@@ -14,12 +14,12 @@ Use the [model importer](models.md) through `asset.import` or a licensed `fab.im
 }
 ```
 
-* With no `clustered` key, the cooker tries a hierarchy on a model with at least 65,536 source triangles, once the scene's models of that size hold at least 262,144 triangles across their placements. See [When clusters pay](#when-clusters-pay) for the measurements behind both numbers. It keeps ordinary levels if the foundation needs more than half the source indices or when an explicit coarse budget already leaves a single level. Explicit `true` or an object bypasses these heuristics. Use `false` to keep conventional levels. `geometry.visuals.clusterPolicy` in `renderer.report()` gives the verdict for each model.
+* Clusters are off unless asked. `true` or an object builds a hierarchy at cook time, whatever the model's size. With no `clustered` key, or `false`, the model keeps conventional levels. Scenery prototypes follow the same switch. [When to turn clusters on](#when-to-turn-clusters-on) gives the measured guidance, and `geometry.visuals.clusterAdvice` in `renderer.report()` says for each conventional model whether clusters would likely pay.
 * `leafTriangles` ranges from 64 to 512 and controls the partition target. `pageKiB` ranges from 32 to 2,048 and controls the packing target for model data. A sibling set is atomic and may exceed the target. Scenery prototypes share the original named page.
 * `pixelError` ranges from 0.05 to 64. The default is 1.25 at Standard. Compact multiplies this value by 1.65. This controls the projected simplification estimate, without promising an exact pixel difference on textured or perforated surfaces.
 * [`nearSupportKiB`](near-support.md) requests an extra 0 to 32 KiB of source faces per asset to reduce gaps on close approaches. It defaults to zero. The scene budget may reduce the allocation.
 * A placement whose transform the simulation drives keeps the hierarchy. This covers a `Driver`, a body that is not static and any child of either. See [Moving placements](#moving-placements).
-* A skinned model and a model playing clips keep the hierarchy. See [Skinned models](#skinned-models). A bound deformation on any placement (`animated`), a blend shape (`deformed`), or a translucent surface or transmissive material (`transparent`) keeps the entire shared model on its ordinary path. The same applies to irreducible meshes and hierarchies beyond the scene budget. Inspect `refinement.conventional` for the reason keyed by model slot. Repeated copies share the source buffers and pages, with independent cuts per instance, whether they move or not.
+* A skinned model and a model playing clips keep the hierarchy. See [Skinned models](#skinned-models). When a model asks, a bound deformation on any placement (`animated`), a blend shape (`deformed`), or a translucent surface or transmissive material (`transparent`) keeps the entire shared model on its ordinary path. The same applies to irreducible meshes and hierarchies beyond the scene budget. An invalid `clustered` object fails the build. Inspect `refinement.conventional` for the reason keyed by model slot. Repeated copies share the source buffers and pages, with independent cuts per instance, whether they move or not.
 * An alpha-tested surface keeps its covered area at every level. See [Cutout coverage](#cutout-coverage).
 * Input triangle limits still apply. Leaf triangles recover the imported fine mesh after any preparation and reduction. A conventional `threshold` controls whole-model transitions where a hierarchy is absent.
 
@@ -33,18 +33,18 @@ This `script.run` body reads the current revision, previews the change and stage
 const id = ctx.input.id
 const base = ctx.revision
 const original = await call("asset.inspect", {revision:base, id, verify:true})
-const policy = {
+const change = {
   base, id, digest:original.asset.digest, mode:"on",
   settings:{contourSupport:true, pageKiB:144}
 }
 const preview = await call("models.refinement", {
-  ...policy, dryRun:true, requestKey:ctx.task+"/preview"
+  ...change, dryRun:true, requestKey:ctx.task+"/preview"
 })
 if (!preview.details.changed) return {revision:base, details:preview.details}
-return await call("models.refinement", {...policy, requestKey:ctx.task+"/apply"})
+return await call("models.refinement", {...change, requestKey:ctx.task+"/apply"})
 ```
 
-`mode:"on"` replaces the entire clustering policy. Omitted settings use defaults. `mode:"off"` selects conventional levels. `mode:"auto"` removes the override. Omit `settings` in both cases. To recover a previous override, inspect `details.previous` in the response. A missing value is represented by `null`. A mismatched asset digest, invalid field or stale base fails without changing the asset. The receipt includes the verified byte hash, resolved settings and users. Eligibility still depends on the placements in the next build.
+`mode:"on"` asks for clusters and replaces the whole `clustered` setting. Omitted settings use defaults. `mode:"off"` records `clustered:false`. `mode:"auto"` removes the setting, which keeps conventional levels just as `off` does. Omit `settings` in both cases. To recover a previous override, inspect `details.previous` in the response. A missing value is represented by `null`. A mismatched asset digest, invalid field or stale base fails without changing the asset. The receipt includes the verified byte hash, resolved settings and users. Whether an asked-for model keeps its hierarchy still depends on its placements in the next build.
 
 ## Inspect the draw
 
@@ -199,20 +199,38 @@ The relief fixture adds a rippled 15,360-triangle sheet with an alpha cutoff of 
 
 The coarsest level is the sheet's last apex level. Covered pixels changed by at most 0.11% across levels, and the check allows 3%. At Compact the default cut drew 5,120 triangles near and 1,790 far, covering 66,654 and 6,558 pixels.
 
-## When clusters pay
+## When to turn clusters on
 
-A cut costs GPU time every frame, whatever it draws. The visibility pass ranks, allocates and packs it, and the depth cut draws the previous cut's depth, builds a pyramid and selects again. The cut saves the triangles that the conventional path draws near the camera and into the shadow maps. The cooker builds a hierarchy unasked only where that saving measured larger than the cost.
+Clusters are off unless a model's settings ask for them. A cut costs GPU time every frame, whatever it draws. The visibility pass ranks, allocates and packs it, and the depth cut draws the previous cut's depth, builds a pyramid and selects again. The cut saves the triangles that the conventional path draws near the camera and into the shadow maps. Whether that saving beats the cost depends on the cameras and on how large the model appears. The cooker sees neither, so it never decides for a model. The numbers below are guidance for the author, and they come from one Mac.
 
-### The automatic rule
+**Turn it on** for models of about 65,536 source triangles or more, in levels that place a few hundred thousand of their triangles, about 262,144 across all placements of such models, where the camera comes near them. Dense architecture, rock faces and a detailed prop the player walks around are typical. The saving grew with the triangles the conventional path drew near the camera. One 327,680-triangle sheet gained 0.30 to 0.69 ms near. With 64 copies, a street view fell from 12.19 to 3.21 ms.
 
-With no `clustered` key, an eligible model gets a hierarchy when both hold:
+**Leave it off** in these cases:
 
-* It has at least 65,536 source triangles, counted on the imported fine mesh.
-* The scene's models of that size, with any set to cluster explicitly, hold at least 262,144 source triangles across all their placements. A model kept on its ordinary path by a translucent placement, a blend shape or a bound deformation is left out of the sum.
+* **Small or distant props.** Below 65,536 triangles the result was mixed, from a small gain to a small loss. Copies of 5,120 triangles broke even. A crowd of 63 copies of a 30,720-triangle relief, most at a third of its size, lost up to 0.2 ms.
+* **Light scenes.** Four 81,920-triangle sheets, 327,680 triangles placed, came out about even.
+* **Views mostly from afar.** The far shot was slower clustered in every scene, by 0.06 to 0.52 ms. Every copy then draws its apex floor, and the cut passes still run.
+* **Where download size matters.** The hierarchy made the scenery files 1.1 to 1.9 times larger and the package up to 24% larger. The 327,680-triangle sheet shipped 650 files against 65. Pages stream as the cut asks for them, so startup loads only the foundation.
 
-A smaller model reports `small`, and a large model in a scene below the sum reports `light scene`. Explicit `true` or an object always builds a hierarchy, `false` never does, and [`models.refinement`](#change-a-prepared-model) sets the same choice on a prepared model. Scenery prototypes keep the earlier 2,048-triangle rule, which this measurement did not cover. The choice belongs to the cook, so every profile shares it. Compact and Mobile change the pixel target and the output budget, not the choice.
+**What it costs.** The cut's fixed GPU time in the crowd was 0.13 to 0.20 ms of visibility and 0.20 to 0.33 ms of depth cut. With 21 million placed triangles these rose to 0.39 and 0.79 ms at most. The cut buffers took 4 to 20 MiB, and the renderer's memory estimate grew by 4 to 26 MiB in these scenes. CPU time was negligible: on the desktop player, cut selection took 0.006 to 0.007 ms per frame for 64 placements. The choice is made at cook time, so Standard, Compact and Mobile share it. Compact and Mobile change the pixel target and the output budget, not the choice.
 
-`renderer.report().geometry.visuals.clusterPolicy` and the `policy` field of `clusterSnapshot` give the rule, both thresholds, the scene's sum as `placedTriangles`, how many models went each way and one reason per model slot. Examples are `clustered: 81920 source triangles, 655360 placed in the scene`, `small: 30720 source triangles`, `light scene: 163840 source triangles placed` and `clustered: asked for`. A build cooked before the rule reports only `conventional`.
+All of this ran on one GPU: this Mac's Apple GPU, which discards hidden fragments before shading them. The browser was Chromium 147 at 960 × 540, and the desktop player agreed on the direction in the largest scene. A GPU that shades hidden fragments, a phone or another resolution can move both thresholds. Measure representative cameras before keeping a choice.
+
+### Ask or leave as is
+
+`clustered:true` or an object builds a hierarchy. `false` records conventional levels, and no key also keeps them. [`models.refinement`](#change-a-prepared-model) sets the same choice on a prepared model or a static prototype. If an asked-for model cannot keep a hierarchy, `refinement.conventional` gives the reason by model slot: `animated`, `deformed`, `transparent`, `unplaced`, a budget or `no reducible cluster`. A conventional model that did not ask reports `not requested`, and one set to `false` reports `disabled`.
+
+Earlier builds tried a hierarchy unasked. They tried every placed model of at least 2,048 source triangles without blend shapes, bound deformations or translucent surfaces, and every placed scenery prototype of that size. They kept conventional levels when the foundation needed more than half the source indices, or when a coarse budget left a single level. An existing project that relied on this now cooks conventional levels until its models ask. Four Banners' `arcade` and `oldwall` prototypes ask explicitly.
+
+### Read the advice
+
+`renderer.report().geometry.visuals.clusterAdvice`, and the `advice` field of `clusterSnapshot`, apply this guidance to the cooked scene. Neither decides anything. `guidance` gives both thresholds and where they were measured. `denseTriangles` adds up the source triangles across all placements of the scene's models of at least 65,536 triangles that are clustered or could be. Each entry of `models` gives the model slot, `source`, `placements`, `sourceTriangles`, `clustered`, `asked` and `reason`:
+
+* `asked for`: the model is clustered because its settings asked.
+* `not requested` or `disabled`: the author left the model conventional. `likelyPays` says whether the guidance suggests clusters would pay here, and `advice` says why. Two examples are `81920 source triangles and 655360 across the placements of the scene's dense models: likely to pay where these copies are seen near the camera` and `30720 source triangles, below about 65536: clusters seldom pay at this size`.
+* Any other reason: the model asked, but the cooker could not keep a hierarchy.
+
+Built-in shapes are not listed.
 
 ### A triangle-limited scene
 
@@ -258,6 +276,8 @@ The renderer's memory estimate and the package grew with the hierarchy:
 The clustered sheet of 327,680 triangles shipped as 294 pages and 650 files against 65. Pages stream as the cut asks for them, so startup loads the foundation, not the whole package.
 
 At Compact the largest scene took 2.36 / 7.47 ms street, 2.29 / 4.72 aerial, 2.03 / 4.78 edge, 1.64 / 1.25 far and 1.31 / 3.60 away, with memory estimates of 80.3 / 59.1 MiB. The crowd took 1.51 / 1.51 ms near, 1.44 / 1.44 close, 1.31 / 1.51 far and 1.57 / 1.57 wide, at 58.5 / 50.0 MiB. Mobile has not been measured on a phone.
+
+The vertex tangents, a third sun cascade and one more forward texture arrived after these runs. The deciding scenes were then cooked again and measured with one run per build free of other sessions' GPU tests. The largest scene kept its direction. At Standard it took 4.06 / 16.65 ms street, 5.31 / 15.01 aerial, 4.46 / 12.06 edge, 3.60 / 2.75 far and 2.49 / 8.59 away, at 121.2 / 94.9 MiB. At Compact it took 2.56 / 11.08, 3.34 / 6.75, 3.01 / 7.01, 2.62 / 2.10 and 2.03 / 5.70 ms. With the Mobile tier's budgets on this Mac it took 3.15 / 8.52, 3.01 / 2.62, 2.75 / 4.72, 2.42 / 2.03 and 1.70 / 5.70 ms, at 64.2 / 42.5 MiB. The crowd at the Mobile tier took 2.75 / 1.57 ms near and 1.84 / 2.56 wide, at 39.4 / 32.8 MiB. Single runs of the smaller scenes came out up to 2.9 ms slower than the earlier runs, for both builds alike. That comes from load the check could not see or from the added passes, so these runs do not refine the thresholds.
 
 The CPU work of cut selection is small. On the desktop player, `prepare` took 0.006 to 0.007 ms per frame for 64 placements, and the whole renderer update took 0.12 to 0.14 ms clustered against 0.12 to 0.18 ms conventional. The browser's clock reads in 0.1 ms steps here, and read zero for `prepare` and 0.1 to 0.2 ms for the update in both builds.
 
@@ -320,6 +340,7 @@ node tests/cluster-measure.mjs target/crowd-check --compact
 python3 tests/dense_geometry.py --out target/dense-check
 node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2
 node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2 --compact
+node tests/cluster-measure.mjs target/dense-check --shots dense --burst 3 --repeat 4 --clean 2 --mobile
 ./scripts/native.sh
 python3 tests/dense_desktop.py --out target/dense-check --repeat 2
 python3 tests/clustered_geometry.py --out target/valley-check --battle examples/four-banners --agent
@@ -359,7 +380,7 @@ On the Standard relief view, enabling current-frame depth rejection reduced subm
 
 Before apex levels, every placement drew at least its roots, about 2,480 triangles per copy against the 1,600-triangle coarse level of the conventional path. The far shot then drew 156,668 triangles and the wide shot 192,518. The far copies now draw their first apex level, and both shots draw fewer triangles than the conventional path.
 
-The clustered build drew 6 to 57 times fewer triangles near and behind the occluder, half as many far and 12% fewer wide. GPU time did not follow (the steadier burst timings in [When clusters pay](#when-clusters-pay) agree): the clustered build was faster in 3 of the 8 paired measurements and slower far in both runs. The depth prepass, pyramid and cut passes take 0.39 ms in the visibility interval, against 0.07 ms on the conventional path. At this scale this GPU is not limited by triangles. Both builds' totals ran about 1 ms above the previous measurement on the same machine and moved by up to 20% between runs, so read the direction of each comparison, not its size.
+The clustered build drew 6 to 57 times fewer triangles near and behind the occluder, half as many far and 12% fewer wide. GPU time did not follow (the steadier burst timings in [When to turn clusters on](#when-to-turn-clusters-on) agree): the clustered build was faster in 3 of the 8 paired measurements and slower far in both runs. The depth prepass, pyramid and cut passes take 0.39 ms in the visibility interval, against 0.07 ms on the conventional path. At this scale this GPU is not limited by triangles. Both builds' totals ran about 1 ms above the previous measurement on the same machine and moved by up to 20% between runs, so read the direction of each comparison, not its size.
 
 The memory estimate was 102.5 MB against 89.2 MB, down from 117.3 MB before the shared output. The cut buffers take 12.2 MB, down from 27.0 MB when every placement reserved its terminal triangles. The page pool held 2.0 MB. At Compact the clustered build drew 35,087 against 242,589 triangles near, 48,336 against 100,974 far and 80,737 against 159,218 wide. Its GPU totals were 3.47 against 3.60 ms near and 3.60 against 3.74 ms far, and its memory estimate was 61.3 MB against 52.4 MB, with 8.0 MB of cut buffers.
 
@@ -592,10 +613,10 @@ node tests/silhouette-sweep.mjs "$APP" wall.json --only=oldwall --paired --opaqu
 Bounded residency, moving and skinned placements, a shared output with a coarser floor, cutout simplification that keeps covered area, and higher domain limits are in place. A compute rasterizer for very small triangles is not.
 
 * **Blend shapes and bound deformations** keep conventional levels, reported as `deformed` and `animated`. Skinned node bounds are posed on the CPU every frame for every skinned placement, at a cost that grows with nodes times joints per node. A box around transformed boxes is conservative but loose where a joint turns far from its bind pose. Projected error grows with the largest stretch among a node's joints, not by how far each joint moved. The locks where the dominant joint changes keep more triangles near each bend.
-* **Cutout coverage** is kept as surface and texture area, because the cooker has no texture data for models. Each level keeps both areas within 1.5% and 0.5% of what its children cover, so a deep hierarchy can drift by a few percent from the source. A level that cannot keep them stops the branch there. The simplifier keeps every disconnected part, so a model made mostly of separate cards can leave its foundation above half the source indices and keep conventional levels. Cards are neither thinned nor merged. The stall coverage pass still uses opaque masks.
+* **Cutout coverage** is kept as surface and texture area, because the cooker has no texture data for models. Each level keeps both areas within 1.5% and 0.5% of what its children cover, so a deep hierarchy can drift by a few percent from the source. A level that cannot keep them stops the branch there. The simplifier keeps every disconnected part, so a model made mostly of separate cards keeps most of its source indices in the foundation and gains little from asking. Cards are neither thinned nor merged. The stall coverage pass still uses opaque masks.
 * **Shared output** sheds whole placements, not nodes. When the nearest buckets fill the budget, every placement beyond them draws its floor for that frame, and the error scale rises over the next frames because it follows the readback ring. A placement just past the edge goes straight to its floor. Scenery prototypes have no apex, because the scenery's near-only suffix follows the foundation. Their floor stays at the roots.
 * **Very small triangles** go through hardware rasterization like every other cluster. Triangles far below a pixel waste most of each 2 × 2 shading quad. Drawing them well would need a compute rasterizer for small clusters. It would write depth and a cluster-triangle ID into a 64-bit visibility buffer with atomic min, followed by a material resolve pass. The apex lowers the far floor where the cooker makes one.
 * **Residency** covers model hierarchy pages only. Prototype hierarchy pages, conventional detail levels and the foundation stay resident. The hold is a fixed eight observed frames. A compaction moves every resident page at once, on the frame that admits the page: 2.0 MB in the relief fixture. A deferred page is fetched again only after a cut misses it while room exists.
-* **The automatic rule** was measured on one GPU, this Mac's Apple GPU, which discards hidden fragments before shading them. Its thresholds come from rippled sheets on a grid and one crowd of reliefs, at 960 × 540 in the browser. The rule counts source triangles. It cannot see the cameras or how large a model appears, and a model whose triangles are much smaller than a pixel gains more than its count suggests. Every profile shares one cook, so Mobile cannot choose differently from Standard, and Mobile was not measured on a phone. A scene just above the sum gains little, so where download size matters more than a fraction of a millisecond, set `clustered:false`. Scenery prototypes keep the 2,048-triangle rule, which was not measured.
+* **The guidance** was measured on one GPU, this Mac's Apple GPU, which discards hidden fragments before shading them. Its thresholds come from rippled sheets on a grid and one crowd of reliefs, at 960 × 540 in the browser. Source triangles are only a proxy. A model whose triangles are much smaller than a pixel gains more than its count suggests, and a large model seen only from far away gains nothing. Every profile shares one cook, so Mobile cannot choose differently from Standard. The Mobile tier was measured only on this Mac, not on a phone. Scenery prototypes were not measured.
 * **The depth cut** cost more than it saved on this GPU in both measured scenes. It stays on by default. See [Overhead at small scale](#overhead-at-small-scale).
 * **Moving placements** take their motion vectors from the previous placement row, as conventional draws do. The frame after a teleport carries a vector across the jump.
