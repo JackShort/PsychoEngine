@@ -144,7 +144,7 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
         // it reads the visibility-weighted field rather than the nearest probe.
         var field=vec3f(0.);
         if h.mesh{field=indirect(p+h.n*.05,h.n);}else{field=bounce(p,h.n);}
-        incident+=min(vec3f(3.1),field)*.78;
+        incident+=min(vec3f(3.1),field);
     }
     return min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission);
 }
