@@ -161,10 +161,109 @@ function runFrame(frame) {
       if(!actor)return null
       return structuredClone(key?actor.components[key]??null:actor)
     }
+    function requireGraph(){
+      if(!frame.sceneGraph)throw new Error("scene_graph_disabled: enable play.sdk.sceneGraph or sdk.version >= 2")
+    }
+    function targetHandle(target){
+      const t=target===undefined?ref:target
+      if(!t)throw new Error("missing_target")
+      return handle(t)
+    }
+    function parent(target){
+      requireGraph()
+      const h=targetHandle(target)
+      const pid=actors[h.id]?.parent
+      return pid&&actors[pid]?{...actors[pid].handle}:null
+    }
+    function children(target){
+      requireGraph()
+      const h=targetHandle(target)
+      const kids=actors[h.id]?.children||[]
+      const out=[]
+      for(const k of kids)if(actors[k])out.push({...actors[k].handle})
+      return out
+    }
+    function ancestors(target){
+      requireGraph()
+      let cur=targetHandle(target).id
+      const out=[]
+      for(let i=0;i<32;i++){
+        const pid=actors[cur]?.parent
+        if(!pid||!actors[pid])break
+        out.push({...actors[pid].handle})
+        cur=pid
+      }
+      return out
+    }
+    function isHandleLike(v){
+      return typeof v==="string"||(v&&typeof v==="object"&&typeof v.id==="string"&&typeof v.world==="string"&&typeof v.generation==="number")
+    }
+    function descendants(targetOrOpts,maybeOpts){
+      requireGraph()
+      let target=ref,opts={}
+      if(targetOrOpts!==undefined){
+        if(isHandleLike(targetOrOpts)){target=targetOrOpts;opts=maybeOpts||{}}
+        else if(typeof targetOrOpts==="object"&&targetOrOpts!==null&&!Array.isArray(targetOrOpts)){opts=targetOrOpts}
+        else throw new Error("invalid_descendants_args")
+      }
+      if(!opts||typeof opts!=="object"||Array.isArray(opts))throw new Error("invalid_descendants_options")
+      const maxDepth=opts.maxDepth===undefined||opts.maxDepth===null?32:opts.maxDepth
+      if(!Number.isInteger(maxDepth)||maxDepth<1||maxDepth>32)throw new Error("invalid_maxDepth")
+      const tags=opts.tags??(opts.tag?[opts.tag]:null)
+      if(tags!==null&&(!Array.isArray(tags)||tags.length>32||tags.some(t=>typeof t!=="string"||!t.length)))throw new Error("invalid_tags")
+      const rootId=targetHandle(target).id
+      const out=[]
+      function walk(id,depth){
+        if(depth>=maxDepth)return
+        const kids=actors[id]?.children||[]
+        for(const k of kids){
+          const a=actors[k]
+          if(!a)continue
+          if(!tags||!tags.length||tags.some(t=>a.tags.includes(t)))out.push({...a.handle})
+          walk(k,depth+1)
+        }
+      }
+      walk(rootId,0)
+      return out
+    }
+    function findChild(nameOrTag,target){
+      requireGraph()
+      if(typeof nameOrTag!=="string"||!nameOrTag.length)throw new Error("findChild requires a nonempty name or tag")
+      const rootId=targetHandle(target).id
+      let level=(actors[rootId]?.children||[]).filter(k=>!!actors[k])
+      for(let depth=0;depth<32&&level.length;depth++){
+        for(const k of level){
+          const a=actors[k]
+          if(a.name===nameOrTag||k===rootId+"--"+nameOrTag||k.endsWith("--"+nameOrTag))return {...a.handle}
+        }
+        for(const k of level){
+          const a=actors[k]
+          if(a.tags&&a.tags.includes(nameOrTag))return {...a.handle}
+        }
+        const next=[]
+        for(const k of level){
+          const kids=actors[k]?.children||[]
+          for(const c of kids)if(actors[c])next.push(c)
+        }
+        level=next
+      }
+      return null
+    }
+    function hierarchySend(op,key,data=null,options={}){
+      requireGraph()
+      if(options!==undefined&&options!==null&&(typeof options!=="object"||Array.isArray(options)))throw new Error(op+" options must be an object")
+      const opts=options||{}
+      for(const k of Object.keys(opts))if(!["maxDepth","tags","target","from"].includes(k))throw new Error("unknown "+op+" option "+k)
+      const src=opts.target??opts.from??ref
+      command(op,{target:handle(src),key,data,maxDepth:opts.maxDepth??null,tags:opts.tags??null})
+    }
     const ctx={
       ...row,...instruments(row.owner),tick:frame.tick,seat:frame.seat,dt:frame.dt,seed:frame.seed,
       input:{...frame.input},pressed:{...frame.pressed},released:{...frame.released},weather:structuredClone(frame.weather),
       draw,valid,ref:handle,read,query,scene,readMany:(ids,key)=>ids.map(id=>read(id,key)),
+      parent,children,ancestors,descendants,findChild,
+      sendUp:(key,data=null,options={})=>hierarchySend("sendUp",key,data,options),
+      sendDown:(key,data=null,options={})=>hierarchySend("sendDown",key,data,options),
       write:(target,key,value)=>command("write",{target:handle(target),key,value}),
       add:(target,key,value)=>command("add",{target:handle(target),key,value}),
       remove:(target,key)=>command("remove",{target:handle(target),key}),

@@ -82,7 +82,18 @@ impl Stamp {
             .prefabs
             .get(&self.prefab)
             .ok_or_else(|| format!("stamp {}: unknown prefab {}", self.id, self.prefab))?;
-        if !prefab.extensions.is_empty() || prefab.camera.is_some() || prefab.player.is_some() || prefab.formation.is_some() {
+        if p.scene.is_tree_prefab(&self.prefab) {
+            let expanded = p.scene.expand_prefab(&self.prefab)?;
+            if expanded.len() > 1 && self.scale != [1., 1.] {
+                return Err(format!("stamp {}: nested prefab trees require unit scale [1,1]", self.id));
+            }
+            for node in &expanded {
+                let c = &node.components;
+                if !c.extensions.is_empty() || c.camera.is_some() || c.player.is_some() || c.formation.is_some() {
+                    return Err(format!("stamp {}: a stamped prefab cannot hold extensions, a camera, a player or a formation", self.id));
+                }
+            }
+        } else if !prefab.extensions.is_empty() || prefab.camera.is_some() || prefab.player.is_some() || prefab.formation.is_some() {
             return Err(format!("stamp {}: a stamped prefab cannot hold extensions, a camera, a player or a formation", self.id));
         }
         Ok(())
@@ -125,21 +136,67 @@ impl Stamp {
             let s = self.scale[0] + (self.scale[1] - self.scale[0]) * next();
             let Some([x, z]) = spot else { continue };
             placed.push([x, z]);
-            let mut components = prefab.clone();
-            let base = components.transform.clone();
-            components.transform = crate::Transform {
-                translation: [x, self.lift + base.translation[1], z],
-                // glam's scalar path is identical natively and under Wasm.
-                rotation: { let h = glam::Vec2::from_angle(yaw * 0.5); [0., h.y, 0., h.x] },
-                scale: base.scale.map(|v| v * s),
-            };
-            out.push(Entity {
-                id: format!("{}.{cell_name}.{k}", self.id),
-                name: self.prefab.clone(),
-                parent: None,
-                tags: self.tags.clone(),
-                components,
-            });
+            let root_id = format!("{}.{cell_name}.{k}", self.id);
+            let rot = { let h = glam::Vec2::from_angle(yaw * 0.5); [0., h.y, 0., h.x] };
+            if p.scene.is_tree_prefab(&self.prefab)
+                && let Ok(expanded) = p.scene.expand_prefab(&self.prefab)
+            {
+                let mut ids = Map::new();
+                for node in &expanded {
+                    let eid = if node.path.is_empty() {
+                        root_id.clone()
+                    } else {
+                        let cand = format!("{root_id}--{}", node.path.replace('/', "--"));
+                        if cand.len() <= 96 && valid_id(&cand) {
+                            cand
+                        } else {
+                            format!("{root_id}--n_{}", &crate::fingerprint(&(&root_id, &node.path))[..16])
+                        }
+                    };
+                    let mut components = node.components.clone();
+                    let parent = if node.path.is_empty() {
+                        let base = components.transform.clone();
+                        components.transform = crate::Transform {
+                            translation: [x, self.lift + base.translation[1], z],
+                            rotation: rot,
+                            scale: base.scale.map(|v| v * s),
+                        };
+                        None
+                    } else {
+                        node.parent.as_deref().and_then(|pp| ids.get(pp)).cloned()
+                    };
+                    let mut tags = node.tags.clone();
+                    if node.path.is_empty() {
+                        for t in &self.tags {
+                            if !tags.contains(t) { tags.push(t.clone()); }
+                        }
+                    }
+                    ids.insert(node.path.clone(), eid.clone());
+                    out.push(Entity {
+                        id: eid,
+                        name: node.name.clone(),
+                        parent,
+                        tags,
+                        components,
+                    });
+                }
+            } else {
+                let mut components = prefab.clone();
+                let base = components.transform.clone();
+                components.transform = crate::Transform {
+                    translation: [x, self.lift + base.translation[1], z],
+                    // glam's scalar path is identical natively and under Wasm.
+                    rotation: rot,
+                    scale: base.scale.map(|v| v * s),
+                };
+                out.push(Entity {
+                    id: root_id,
+                    name: self.prefab.clone(),
+                    parent: None,
+                    tags: self.tags.clone(),
+                    components,
+                });
+            }
         }
     }
 }
