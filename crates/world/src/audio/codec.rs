@@ -490,17 +490,6 @@ impl<'a> BitReader<'a> {
         Self { bytes, byte: 0, bit: 0 }
     }
     #[inline]
-    fn read_bit(&mut self) -> Result<u32> {
-        let b = *self.bytes.get(self.byte).ok_or("unexpected end of FLAC bitstream")?;
-        let out = u32::from((b >> (7 - self.bit)) & 1);
-        self.bit += 1;
-        if self.bit == 8 {
-            self.bit = 0;
-            self.byte += 1;
-        }
-        Ok(out)
-    }
-    #[inline]
     fn read_u32(&mut self, mut n: u32) -> Result<u32> {
         let mut out = 0u32;
         while n > 0 {

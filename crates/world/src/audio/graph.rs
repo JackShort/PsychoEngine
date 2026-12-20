@@ -367,8 +367,8 @@ impl Op {
                 ..
             } => {
                 if !valid_id(file)
-                    || *start >= 96_000 * 180
-                    || end.is_some_and(|e| *start >= e || e > 96_000 * 180)
+                    || *start >= 96_000 * codec::MAX_SECONDS as u32
+                    || end.is_some_and(|e| *start >= e || e > 96_000 * codec::MAX_SECONDS as u32)
                 {
                     return Err(
                         "expected a project WAV ID and nonempty sample interval [start,end)".into(),

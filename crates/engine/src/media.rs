@@ -86,8 +86,18 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         s["projection"]=json!("equirectangular");
         ("sky",data)
     }else{
+        let streamed=match s.get("stream"){
+            None|Some(Value::Null)=>false,
+            Some(v)=>v.as_bool().context("settings.stream must be true or false")?,
+        };
         let (wav,report)=audio(bytes,&name,&s)?;
         if s.get("cue").is_none(){s["cue"]=json!(key)}
+        if streamed{
+            let info=crate::audio::stream::parse(&wav)?.context("invalid cooked stream")?.describe();
+            s["stream"]=info;
+        }else if let Some(obj)=s.as_object_mut(){
+            obj.remove("stream");
+        }
         s["audio"]=report;
         ("wav",wav)
     };
@@ -208,11 +218,21 @@ impl Dome{
 pub(crate) fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{crate::audio::isolated::memory(&raw,name,s)}
 /// The decode itself. Only the audio child process calls it.
 pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
+    if let Some(flag)=s.get("stream").filter(|v|!v.is_null()){
+        let want=flag.as_bool().context("settings.stream must be true or false")?;
+        if want{
+            return crate::audio::stream::cook_bytes(raw,&ext(name),s);
+        }
+    }
     use symphonia::core::{io::MediaSourceStream,probe::Hint,audio::SampleBuffer,errors::Error};
     let start=s.get("start").and_then(Value::as_f64).unwrap_or(0.);
     let seconds=s.get("seconds").and_then(Value::as_f64).unwrap_or(10.);
     let gain=s.get("gain").and_then(Value::as_f64).unwrap_or(1.)as f32;
     let fade=s.get("fade").and_then(Value::as_f64).unwrap_or(0.006);
+    let mono=match s.get("mono"){
+        None|Some(Value::Null)=>false,
+        Some(v)=>v.as_bool().context("settings.mono must be true or false")?,
+    };
     ensure!((0.0..=300.).contains(&start)&&(0.01..=90.).contains(&seconds)&&(0.0..=8.).contains(&gain)&&(0.0..=3.).contains(&fade),"invalid audio edit");
     let mut hint=Hint::new();hint.with_extension(&ext(name));
     crate::audio::stream::check_waves(&raw)?;
@@ -222,6 +242,7 @@ pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Valu
     let id=track.id;
     let mut decoder=symphonia::default::get_codecs().make(&track.codec_params,&Default::default())?;
     let mut spec=None;
+    let mut folder=None;
     let mut offset=0usize;
     let mut pcm=Vec::new();
     for _ in 0..100_000{
@@ -233,19 +254,32 @@ pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Valu
         let cfg=*data.spec();
         ensure!(spec.is_none_or(|old|old==cfg),"sample rate changed within track");
         let ch=cfg.channels.count();let rate=cfg.rate as f64;
-        ensure!((1..=2).contains(&ch)&&(8000.0..=96000.).contains(&rate)&&data.capacity()<=1_048_576,"unsupported recording format");
-        spec=Some(cfg);
+        ensure!((1..=8).contains(&ch)&&(8000.0..=96000.).contains(&rate)&&data.capacity()<=1_048_576,"unsupported recording format");
+        if spec.is_none(){
+            spec=Some(cfg);
+            folder=Some(crate::audio::stream::FoldMap::new(cfg.channels,mono)?);
+        }
+        let map=folder.as_ref().unwrap();
+        let out_ch=map.out_channels();
         let mut buf=SampleBuffer::<f32>::new(data.capacity()as u64,cfg);
         buf.copy_interleaved_ref(data);
-        let a=((start*rate).round()as usize*ch).saturating_sub(offset);
-        let b=(((start+seconds)*rate).round()as usize*ch).saturating_sub(offset);
-        let len=buf.samples().len();
-        if a<len{pcm.extend_from_slice(&buf.samples()[a..b.min(len)])}
-        offset+=len;
-        if b<=len{break}
+        let start_frame=(start*rate).round()as usize;
+        let end_frame=((start+seconds)*rate).round()as usize;
+        let packet_frames=buf.samples().len()/ch;
+        let a=start_frame.saturating_sub(offset);
+        let b=end_frame.saturating_sub(offset).min(packet_frames);
+        if a<b{
+            for f in a..b{
+                let folded=map.fold(&buf.samples()[f*ch..(f+1)*ch]);
+                pcm.extend_from_slice(&folded[..out_ch]);
+            }
+        }
+        offset+=packet_frames;
+        if end_frame<=offset{break}
     }
     let cfg=spec.context("empty recording")?;
-    let ch=cfg.channels.count()as u16;
+    let src_ch=cfg.channels.count();
+    let ch=folder.as_ref().unwrap().out_channels() as u16;
     let size=pcm.len()*2;
     ensure!(size>0&&size<=23*1024*1024,"audio selection empty or larger than 23 MiB");
     let mut bytes=vec![];
@@ -262,7 +296,12 @@ pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Valu
         ensure!(v.is_finite(),"non-finite audio sample");peak=peak.max(v.abs());
         bytes.extend(((v.clamp(-1.,1.)*32767.).round()as i16).to_le_bytes())
     }
-    Ok((bytes,json!({"channels":ch,"rate":cfg.rate,"frames":frames,"peakBeforeClipping":peak})))
+    let mut report=json!({"channels":ch,"rate":cfg.rate,"frames":frames,"peakBeforeClipping":peak});
+    if src_ch>2{
+        report["sourceChannels"]=json!(src_ch);
+        report["folded"]=json!(true);
+    }
+    Ok((bytes,report))
 }
 #[cfg(test)]
 mod backdrop_validation {

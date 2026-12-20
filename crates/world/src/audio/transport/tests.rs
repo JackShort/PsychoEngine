@@ -99,3 +99,42 @@ fn graph_window_preserves_source_phase_and_stops_on_sample() {
     input.events[0].window.as_mut().unwrap().source_sample = 480.;
     assert!(render(&mut bank, &input).is_err());
 }
+
+#[test]
+fn streamed_assets_drive_sound_cursors_with_seek_and_eof() {
+    let assets = BTreeMap::from([(
+        "long_flac".into(),
+        crate::Asset {
+            source: "assets/data/0.wav".into(),
+            digest: "0".repeat(64),
+            format: "wav".into(),
+            license: "MIT".into(),
+            author: "Test".into(),
+            distribute: true,
+            bytes: 1024,
+            settings: json!({
+                "cue": "speech",
+                "stream": {"sampleRate": 48000, "frames": 5000, "channels": 2, "codec": "flac", "blockFrames": 2048}
+            }),
+        },
+    )]);
+    let audio = json!({"cues":{"speech":{"file":"long_flac"}}});
+    let sources = Sources::from_parts(&audio, &assets);
+    let mut tr = Transport::default();
+    tr.command(&sources, 0, json!({"instance":"s1","cue":"speech","rate":1.0}))
+        .unwrap();
+    tr.advance(1, false).unwrap();
+    let c = tr.get("s1").unwrap();
+    assert_eq!(c.source_rate, 48000);
+    assert_eq!(c.source_sample, 800);
+    assert!(c.playing());
+    // Seek near the end and advance to EOF.
+    tr.command(
+        &sources,
+        2,
+        json!({"instance":"s1","action":"seek","sourceSample":4500}),
+    )
+    .unwrap();
+    tr.advance(3, false).unwrap();
+    assert_eq!(tr.get("s1").unwrap().status, Status::Ended);
+}
