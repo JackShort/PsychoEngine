@@ -241,9 +241,18 @@ for(const other of extra){
 // absolute difference over the reference's (which includes the reference's
 // own noise); noise the reference's summed standard error over its
 // luminance; within the share of pixels within a quarter of the reference,
-// allowing two standard errors. docs/mesh-tracing.md says what the
-// reference leaves out.
+// allowing two standard errors. All but lamp irradiance are summed over
+// the pixels the `modelled` channel marks, the surfaces the reference
+// shades as they are drawn. docs/mesh-tracing.md says what the reference
+// leaves out.
 const referenceSamples=+(process.env.REFERENCE_SAMPLES??1024)
+// The most the traced draw's summed bias may stray from the reference, with
+// a margin over what it measured (docs/mesh-tracing.md has the table).
+// Probe light is held tighter in the courtyard, whose large boxes the probe
+// grid resolves; the showcase's small near-field emitters and steps it
+// does not.
+const held={reflection:.15,probe:.25,color:.15}
+const heldProbe={interior:.07,courtyard:.07,contacts:.07,far_domain:.12}
 for(const other of extra){
   const scene=JSON.parse(await readFile(join(other,'author.json')))
   const client='app-'+scene.build
@@ -262,24 +271,26 @@ for(const other of extra){
         for(const [name,extra] of Object.entries({traced:{},boxes:{shading:{meshTracing:false}}})){
           await draw({...c,...extra,cut:true,clearGi:true},1)
           await draw({...c,...extra},150)
-          const o=await r.diagnosticFrame(g,JSON.stringify({passes:Object.values(pairs)}))
+          const o=await r.diagnosticFrame(g,JSON.stringify({passes:[...Object.values(pairs),'modelled']}))
           realtime[name]=Object.fromEntries(Object.entries(pairs).map(([k,channel])=>{
             const bits=new Uint16Array(o[channel].buffer,o[channel].byteOffset,o[channel].byteLength/2)
             const rgb=new Float32Array(bits.length/4*3)
             for(let i=0;i<bits.length/4;i++)for(let j=0;j<3;j++)rgb[i*3+j]=half(bits[i*4+j])
             return [k,rgb]
           }))
+          const marks=new Uint16Array(o.modelled.buffer,o.modelled.byteOffset,o.modelled.byteLength/2)
+          realtime[name].modelled=Uint8Array.from({length:marks.length/4},(_,i)=>half(marks[i*4])>.5?1:0)
         }
         // The reference of the traced draw's frame, which is the last one.
         const started=performance.now()
         let ref
         for(let done=0;done<samples;done+=256)ref=await r.referenceFrame(g,JSON.stringify({samples:Math.min(256,samples-done),reset:done===0}))
         const report=JSON.parse(ref.report)
-        const compare=(k,rt)=>{
+        const compare=(k,rt,modelled)=>{
           const e=ref[k],cap=k==='color'?36:Infinity
           let total=0,seen=0,off=0,se=0,inside=0,n=0
           for(let i=0;i<e.length/4;i++){
-            if(e[i*4+3]<0)continue
+            if(e[i*4+3]<0||k!=='lamps'&&!modelled[i])continue
             // The forward diagnostic keeps colour under 36 a channel.
             const lr=.2126*Math.min(cap,e[i*4])+.7152*Math.min(cap,e[i*4+1])+.0722*Math.min(cap,e[i*4+2])
             const lt=.2126*rt[i*3]+.7152*rt[i*3+1]+.0722*rt[i*3+2]
@@ -291,7 +302,8 @@ for(const other of extra){
           return {bias:seen/total-1,error:off/total,noise:se/total,within:inside/n,meanReference:total/n,meanRealtime:seen/n}
         }
         const out={report,traceMs:performance.now()-started,estimates:{}}
-        for(const k of Object.keys(pairs))out.estimates[k]={traced:compare(k,realtime.traced[k]),boxes:compare(k,realtime.boxes[k])}
+        for(const k of Object.keys(pairs))out.estimates[k]={traced:compare(k,realtime.traced[k],realtime.traced.modelled),
+          boxes:compare(k,realtime.boxes[k],realtime.boxes.modelled)}
         window.referenceImages={width:report.width,height:report.height,reference:ref.color,traced:realtime.traced.color}
         return out
       },{samples:referenceSamples,view})
@@ -327,6 +339,11 @@ for(const other of extra){
       // can match closely: hold it there.
       const lamps=t.estimates.lamps.traced
       if(!lamps.empty)check(Math.abs(lamps.bias)<.05,`Lamp irradiance must stay within 5% of the reference: ${view.name} ${lamps.bias}`)
+      // Ambient reflections, probe light and the whole forward radiance.
+      for(const [k,bound] of Object.entries({...held,probe:heldProbe[view.name]??held.probe})){
+        const v=t.estimates[k].traced
+        if(!v.empty)check(Math.abs(v.bias)<bound,`Traced ${k} must stay within ${bound*100}% of the reference: ${view.name} ${v.bias}`)
+      }
     }
     results[scene.build]={...results[scene.build],reference:truth}
     check.deepEqual(errors,[])
