@@ -8,8 +8,10 @@ mod camera_arm;
 pub use camera_arm::CameraArm;
 mod haptics;
 mod seats;
+pub mod xr;
 pub use seats::{SeatView,MAX_VIEWS};
-pub use haptics::{MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
+pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
+pub use xr::{ReferenceSpace,XrController,XrHand,XrPose,XrState};
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -181,6 +183,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub previous_views:Vec<SeatView>,
     pub controls:BTreeMap<String,i16>,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
     pub physics:Physics,
     pub poses:BTreeMap<String,Presentation>,
     pub previous:BTreeMap<String,Presentation>,
@@ -355,7 +358,7 @@ impl Arcade{
         let state=if config.state.is_null(){json!({})}else{config.state.clone()};
         let params=crate::params::RuntimeParams::start(&config.params,&config.triggers)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],state,
-            ui:json!({}),controls:Default::default(),hits:json!({}),params,debug:Default::default()};
+            ui:json!({}),controls:Default::default(),xr:None,hits:json!({}),params,debug:Default::default()};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -391,6 +394,9 @@ impl Arcade{
         Some(actor)
     }
     pub(crate) fn frame(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>)->Result<Value>{
+        self.frame_with_xr(stage,tick,seed,previous,self.xr.as_ref())
+    }
+    pub(crate) fn frame_with_xr(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<Value>{
         let mut actors=serde_json::Map::new();
         let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
         let view=projection.filter(|v|v.pose_only());
@@ -419,10 +425,12 @@ impl Arcade{
         for (key,v) in previous{
             if *v!=0&&self.controls.get(key).copied().unwrap_or(0)==0{released.insert(key.clone(),json!(true));}
         }
+        xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
         let contacts=self.physics.pending_contacts();
         if contacts.len()>1024||receiving>512{return Err("gameplay input exceeds 512 active actors or 1024 contacts, filter layers or disable Driver.receive".into())}
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
             "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
+        if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["actors"]=Value::Object(actors);
         let joints=self.physics.named_joints();
         if !joints.is_empty(){frame["joints"]=json!(joints)}
@@ -545,6 +553,10 @@ pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
             for item in list{crate::params::parse_trigger_item(item)?;}
             continue
         }
+        if name=="xr"{
+            xr::parse_opt(v)?;
+            continue
+        }
         let value=v.as_f64().ok_or("input action must be a number")?;
         if !valid_id(name)||!(-1.0..=1.).contains(&value){return Err("invalid control or range, expected -1..1".into())}
         let n=(value*1000.).round()as i16;
@@ -560,6 +572,7 @@ impl State{
         let mut game=self.play.as_ref().ok_or("missing game state")?.clone();
         let tick=self.tick+1;
         let held=game.controls.clone();
+        let prev_xr=game.xr;
         let mut step=Step::default();
         let mut fired_triggers=Vec::new();
         for cmd in commands{
@@ -569,6 +582,7 @@ impl State{
                 let axes=controls(&cmd.input)?;
                 let params_only=cmd.input.as_object().is_some_and(|o|!o.is_empty()&&o.keys().all(|k|matches!(k.as_str(),"params"|"triggers")));
                 if !params_only{game.controls=axes;}
+                if let Some(xr_val)=cmd.input.get("xr"){game.xr=xr::parse_opt(xr_val)?;}
                 if let Some(map)=cmd.input.get("params").and_then(Value::as_object){
                     for (k,v) in map{game.params.set(&stage.param_specs,k,v,crate::params::ParamSource::Host,tick)?;}
                 }
@@ -591,7 +605,7 @@ impl State{
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;
         temp.mark(crate::sdk::Cut::Perception);
-        let mut view=game.frame(stage,tick,self.seed,&held)?;
+        let mut view=game.frame_with_xr(stage,tick,self.seed,&held,prev_xr.as_ref())?;
         view["seat"]=json!(self.player);
         let messages=commands.iter().filter(|c|c.action==Action::Input&&c.seat==self.player)
           .filter_map(|c|c.input["uiEvents"].as_array()).flatten().collect::<Vec<_>>();
