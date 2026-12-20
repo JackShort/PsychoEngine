@@ -13,7 +13,7 @@ mod sheet;
 const BUDGET: usize = 96 * 1024 * 1024;
 const FLOATS: &[&str] = &[
     "color", "direct", "indirect", "specular", "shadow", "albedo", "bounce", "emission", "fog",
-    "normals", "material", "velocity", "localRadiance", "airVisibility",
+    "normals", "material", "velocity", "localRadiance", "airVisibility", "skin",
 ];
 const OVERLAYS: &[&str] = &["bounds", "colliders", "skeleton", "joints", "navigation"];
 const SIGHT: &[&str] = &["depth", "deviceDepth", "ids", "materialIds"];

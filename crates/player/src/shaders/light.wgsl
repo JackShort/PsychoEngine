@@ -22,33 +22,62 @@ fn probe_pack_pos(pos:vec3f,valid:f32,rays:u32,age:u32)->vec4u{
    let packed=select(0u,1u,valid>.5)|((rays&0x7FFFu)<<1u)|(min(age,65535u)<<16u);
    return vec4u(bitcast<u32>(pos.x),bitcast<u32>(pos.y),bitcast<u32>(pos.z),packed);
 }
+// `kind` is the lamp's packed shape when it shades as one (area.wgsl), or
+// zero for a point.
 struct Incident{
-    wi:vec3f, radiance:vec3f, cosine:f32,
+    wi:vec3f, radiance:vec3f, cosine:f32, kind:u32,
 }
-fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{
+// Light from one lamp. Every caller shares this one body, so the shadow
+// lookup is compiled into a shader once. `mode` 0 is a surface lit on the
+// side `n` faces, with the lookup leaning along `side`. 1 is a fibre or a
+// thin card, lit from either side, the lookup leaning towards the lamp. 2 is
+// the side `side` names, whichever way the surface turns to the lamp. Modes
+// 1 and 2 keep the sign of the cosine against `side`. Adding 8 asks for the
+// plain shadow comparison, for probe updates. A rectangle or tube returns
+// the direction and radiance that reproduce its irradiance.
+fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{
     let light=lights[index];
     var result:Incident;
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
-    if dd>=sq(light.pos_radius.w)||dot(d,n)<=0.||dd<.000001{return result;}
-    let wi=d*inverseSqrt(dd);
-    let flux=source_power(light,wi,dd);
+    let shape=(mode&3u);
+    let plain=shape==0u;
+    let kind=select(0u,lamp_kind(light),(f.shading.x&AREA_BIT)!=0u);
+    if dd>=sq(light.pos_radius.w)||dd<.000001{return result;}
+    var wi=vec3f(0.);
+    var flux=vec3f(0.);
+    if kind==1u||kind==2u{
+        let area=area_light(lamp_area(light),p,n,plain);
+        if area.w<=0.{return result;}
+        wi=area.xyz;
+        flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/sq(light.pos_radius.w)))*area.w);
+    }else{
+        if plain&&dot(d,n)<=0.{return result;}
+        wi=d*inverseSqrt(dd);
+        flux=source_power(light,wi,dd);
+    }
     if all(flux<=vec3f(0.)){return result;}
-    let transmittance=local_visibility(index,light,p,gn);
+    let facing=dot(wi,side);
+    let transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u);
     if transmittance<=0.{return result;}
-    return Incident(wi,flux*transmittance,sat(dot(wi,n)));
+    return Incident(wi,flux*transmittance,select(facing,sat(dot(wi,n)),plain),kind);
 }
+fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}
+// Probe updates take the plain comparison: they average many directions.
 fn lamps(p:vec3f,n:vec3f)->vec3f{
    if f.counts.z==0u{return vec3f(0.);}
    var total=vec3f(0.);
    let list=lamp_list(p);
    for(var i=0u;i<list.count;i++){
-      let sample=local_light(lamp_at(list,i),p,n,n);
+      let sample=lamp_sample(lamp_at(list,i),p,n,n,8u);
       total+=sample.radiance*sample.cosine;
    }
    return total;
 }
 // Sun cascades. The near and far pair keep the textures and sampling
-// that GPU extensions share. Wider cascades are layers of one array.
+// that GPU extensions share. Wider cascades are layers of one array, and
+// its last layer holds cascade 4: the detail cascade, a small square over
+// the near part of the view, drawn every frame (distant_shadow.rs).
+const SUN_DETAIL:u32=4u;
 fn sun_clip(i:u32)->mat4x4f{
    if i==0u{return f.sun_near;}
    if i==1u{return f.sun_far;}
@@ -58,6 +87,14 @@ fn sun_side(i:u32)->f32{
    if i<2u{return f32(textureDimensions(oe_shadow_a).x);}
    return f32(textureDimensions(sun_distant).x);
 }
+// Texel size, clip depth span and centre depth of a cascade. The detail
+// cascade shares the near cascade's depth reach.
+fn sun_pitch(i:u32)->f32{
+   if i==SUN_DETAIL{return f.soft.w;}
+   return f.cascade_pitch[i];
+}
+fn sun_span(i:u32)->f32{return f.cascade_depth[select(i,0u,i==SUN_DETAIL)];}
+fn sun_mid(i:u32)->f32{return f.cascade_mid[select(i,0u,i==SUN_DETAIL)];}
 fn sun_compare(i:u32,uv:vec2f,z:f32)->f32{
    if i==0u{return textureSampleCompareLevel(oe_shadow_a,oe_shadow_compare,uv,z);}
    if i==1u{return textureSampleCompareLevel(oe_shadow_b,oe_shadow_compare,uv,z);}
@@ -81,9 +118,9 @@ fn sun_disk(k:u32,count:u32,spin:f32)->vec2f{
 // follows the receiver's own plane so a wide disk does not shade a slope.
 fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    let clip=sun_clip(i);
-   let metres=f.cascade_pitch[i];
+   let metres=sun_pitch(i);
    let texel=1./sun_side(i);
-   let span=f.cascade_depth[i];
+   let span=sun_span(i);
    let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
    let ay=vec3f(clip[0].y,clip[1].y,clip[2].y);
    let az=vec3f(clip[0].z,clip[1].z,clip[2].z);
@@ -95,7 +132,10 @@ fn sun_soft(i:u32,uv:vec2f,z:f32,n:vec3f,px:vec2f)->f32{
    // The pattern turns with the temporal jitter and is fixed without it.
    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
    let spin=TAU*fract(52.9829189*fract(dot(px,vec2f(.06711056,.00583715)))+phase);
-   let reach=clamp(f.soft.z/metres,1.5,24.)*texel;
+   // The detail cascade searches as far in metres as the near one, so a
+   // wide penumbra keeps its width across the detail cascade's border.
+   let widest=24.*select(metres,f.cascade_pitch[0],i==SUN_DETAIL);
+   let reach=clamp(f.soft.z,1.5*metres,widest)/metres*texel;
    let bias=(.5*metres+.02)/span;
    var near=0.;var found=0.;
    for(var k=0u;k<f.cascade.y;k++){
@@ -123,7 +163,7 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    if i<2u&&!soft{
       return oe_sun_cascade_sample(i==0u,p,n,f.sun.xyz,filtered,sun_clip(i),f.cascade_pitch[i]);
    }
-   let spacing=f.cascade_pitch[i];
+   let spacing=sun_pitch(i);
    let ndl=sat(dot(n,f.sun.xyz));
    let q=p+n*(.68-.44*ndl)*spacing+f.sun.xyz*spacing*.34;
    let coord=sun_clip(i)*vec4f(q,1.);
@@ -141,13 +181,28 @@ fn sun_cascade(i:u32,p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
 // square's footprint along the ground past the casters the cascade drew.
 fn sun_edge(i:u32,p:vec3f)->f32{
    let c=sun_clip(i)*vec4f(p,1.);
-   if f.cascade.x<=2u{return max(abs(c.x),abs(c.y));}
-   let half=.5*f.cascade_pitch[i]*sun_side(i);
-   return length(vec3f(c.xy*half,(c.z-f.cascade_mid[i])*f.cascade_depth[i]))/half;
+   // The detail square lies well inside the near cascade's depth reach.
+   if f.cascade.x<=2u||i==SUN_DETAIL{return max(abs(c.x),abs(c.y));}
+   let half=.5*sun_pitch(i)*sun_side(i);
+   return length(vec3f(c.xy*half,(c.z-sun_mid(i))*sun_span(i)))/half;
+}
+// Surfaces inside the detail cascade read it first and blend into the
+// cascades beyond across its border. Probes and the far side of skin ask
+// for no filtered lookup and skip it.
+fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
+   if wide&&f.cascade.w>0u{
+      let edge=sun_edge(SUN_DETAIL,p);
+      if edge<.985{
+         let a=sun_cascade(SUN_DETAIL,p,n,wide,px);
+         if edge<=.88{return a;}
+         return mix(a,sun_walk(p,n,wide,px),smoothstep(.88,.985,edge));
+      }
+   }
+   return sun_walk(p,n,wide,px);
 }
 // Walk outward to the first cascade that holds the point and blend into
 // the next one across its border. Beyond the last cascade the sun is open.
-fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
+fn sun_walk(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    let count=f.cascade.x;
    var i=0u;var edge=0.;
    for(;i<count;i++){

@@ -204,7 +204,10 @@ impl Dome{
     }
 }
 
-pub(crate) fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
+/// Decodes in a child process, so a decoder that panics on a damaged file fails the import only.
+pub(crate) fn audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{crate::audio::isolated::memory(&raw,name,s)}
+/// The decode itself. Only the audio child process calls it.
+pub(crate) fn decode_audio(raw:Vec<u8>,name:&str,s:&Value)->Result<(Vec<u8>,Value)>{
     use symphonia::core::{io::MediaSourceStream,probe::Hint,audio::SampleBuffer,errors::Error};
     let start=s.get("start").and_then(Value::as_f64).unwrap_or(0.);
     let seconds=s.get("seconds").and_then(Value::as_f64).unwrap_or(10.);

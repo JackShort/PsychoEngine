@@ -10,6 +10,7 @@ pub mod radiance;
 pub mod backdrop;
 pub mod refinement;
 pub mod visual;
+pub mod trace;
 pub mod landscape;
 mod cover;
 pub mod cast;

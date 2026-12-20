@@ -53,7 +53,7 @@ The optional `cameraArm.anticipation` report identifies the predicted `entity`, 
 
 ## Check a presented frame
 
-With a development attachment, request `runtime.query` with `parts: ["camera"]`. The resolved camera is in `camera`. The matching per-frame correction report is in `presentation.stamp.cameraArm` when the browser observed that armed frame. Check the report's tick and frame against the associated tick and GPU frame. An absent report carries no collision evidence.
+With a development attachment, request `runtime.query` with `parts: ["camera"]`. The resolved camera is in `camera`. The matching per-frame correction report is in `presentation.stamp.cameraArm` when the browser observed that armed frame. Check the report's tick and frame against the associated tick and GPU frame. An absent report says nothing about collision.
 
 Use the exported page module's existing read-only `inspect()` function on a playing page.
 

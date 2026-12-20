@@ -67,6 +67,8 @@ impl Grid {
                     tex(30, &self.scatter[i]),
                     tex(32, &self.scatter[1 - i]),
                     tex(33, &local.image.view),
+                    buf(44, &local.book),
+                    tex(45, &local.profiles.view),
                     sample(34, filter),
                 ],
             )

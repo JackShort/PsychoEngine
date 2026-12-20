@@ -25,8 +25,10 @@ export class LevelStream {
   }
   async fetch(id,controller,job){
     const started=this.now()
-    const prefix=this.index.scenes[id]
-    if(!Object.hasOwn(this.index.scenes,id) || id!==this.index.initial && !/^levels\/[0-9a-f]{20}\/$/.test(prefix)){
+    // A streamed world has one shell for every cell. Cells arrive separately.
+    const shell=!!this.index.stream && !Object.hasOwn(this.index.scenes,id) && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(id)
+    const prefix=shell?'':this.index.scenes[id]
+    if(!shell && (!Object.hasOwn(this.index.scenes,id) || id!==this.index.initial && !/^levels\/[0-9a-f]{20}\/$/.test(prefix))){
       throw Error('Unknown level '+id)
     }
     const deadline=setTimeout(()=>controller.abort(),this.timeoutMs)
@@ -255,5 +257,45 @@ export class LevelStream {
       if(job)this.report(job,'rollback',message(error))
       throw error
     }
+  }
+}
+
+// Catalogue pages and cell packages of a streamed world. The worker asks the
+// renderer what it would draw, fetches a few files at a time and installs
+// them between frames. Arrival order only changes what is drawn.
+export class CellFeed {
+  constructor(files,asset,{limit=4,every=8}={}){
+    this.files=files
+    this.asset=asset
+    this.limit=limit
+    this.every=every
+    this.frame=0
+    this.flight=new Set()
+    this.ready=[]
+    this.failed=new Map()
+    this.bytes=0
+    this.installed=0
+  }
+  tick(renderer,game){
+    while(this.ready.length){
+      const bytes=this.ready.shift()
+      try{renderer.cellData(new TextDecoder().decode(bytes));this.installed++}
+      catch(e){this.failed.set('decode',String(e?.message||e))}
+    }
+    if((this.frame++)%this.every)return
+    const want=JSON.parse(renderer.cellWants(game))
+    if(!want)return
+    this.stats=want
+    for(const key of [...want.cells,...want.pages]){
+      if(this.flight.size>=this.limit)break
+      if(this.flight.has(key)||!this.files[key]||(this.failed.get(key)||0)>=3)continue
+      this.flight.add(key)
+      this.asset(key,false).then(bytes=>{this.bytes+=bytes.byteLength;this.ready.push(bytes)})
+        .catch(()=>this.failed.set(key,(this.failed.get(key)||0)+1))
+        .finally(()=>this.flight.delete(key))
+    }
+  }
+  report(){
+    return {inFlight:this.flight.size,installed:this.installed,bytes:this.bytes,failed:this.failed.size,...(this.stats||{})}
   }
 }

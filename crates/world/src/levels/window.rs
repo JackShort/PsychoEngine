@@ -8,6 +8,7 @@ mod collision;
 pub use collision::{Collision,Solids};
 mod tiles;
 pub use tiles::{Patch, Tiles};
+pub(crate) use tiles::{noise, rgb};
 mod segment;
 pub use segment::{Segment, Trace};
 

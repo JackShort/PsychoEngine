@@ -169,7 +169,9 @@ fn animated_glb_materials_inverse_bind_and_packets() {
     let model = &package.imported.model;
     let stream = &package.imported.stream;
     assert_eq!(package.report["inputTriangles"], 2);
-    assert_eq!(package.report["textureLayers"], 2);
+    // Colour, the relief map holding its occlusion, and emission.
+    assert_eq!(package.report["textureLayers"], 3);
+    assert_eq!(package.report["relief"]["materials"]["alloy"], json!({"occlusion":true,"heightMm":null,"anisotropy":null}));
     assert_eq!(package.report["size"], json!([4., 4., 0.]));
     assert_eq!(package.report["min"], json!([-2., 0., 0.]));
     assert_eq!(model.rig.joint_count(), 2);
@@ -198,7 +200,16 @@ fn animated_glb_materials_inverse_bind_and_packets() {
     let m = model.pieces[0].material;
     assert_eq!(m.cutoff, 0.43);
     assert_eq!(m.texture, Some(0));
-    assert_eq!(m.emissive_map, Some(1));
+    assert_eq!((m.relief_map, m.height), (Some(1), 0.));
+    assert_eq!(m.emissive_map, Some(2));
+    // Occlusion leaves the colour for the relief map: lossless height and
+    // strength at their rest values, the occlusion's square root in red.
+    let relief = material::parse(&package.maps[1]).unwrap();
+    assert_eq!(relief.iter().map(|t| t.edge).collect::<Vec<_>>(), material::EDGES);
+    let tile = relief[0].decode().unwrap();
+    assert_eq!(tile.flags, material::MODEL);
+    assert!(tile.color.chunks(4).all(|p| p[3] == 255 && p[2] == 255));
+    assert!(tile.response.chunks(4).all(|p| p[2] == 0));
     assert_eq!(
         m.emissive_average,
         Some([20., 50., 80.].map(|x| x * x / 65025.))
@@ -207,7 +218,13 @@ fn animated_glb_materials_inverse_bind_and_packets() {
     let maps = material::parse(&package.maps[0]).unwrap();
     assert_eq!(maps.len(), 3);
     let tile = maps[0].decode().unwrap();
-    assert_eq!(tile.flags, material::MODEL | material::ALPHA);
+    // A mask keeps its own test level, so each mip holds the cover of the
+    // full image at 0.43 and not at one half.
+    assert_eq!(
+        tile.flags,
+        material::MODEL | material::ALPHA | material::cutout(m.cutoff / m.color[3])
+    );
+    assert_eq!(material::threshold(tile.flags), 110);
     assert_eq!(tile.color[3], 173);
     assert_eq!(tile.response[3], 43);
     assert!(tile.response[2].abs_diff(90) < 5);
@@ -228,6 +245,144 @@ fn animated_glb_materials_inverse_bind_and_packets() {
     assert!(
         Vec3::from_array(average).abs_diff_eq(Vec3::from_array(m.emissive_average.unwrap()), 0.01)
     );
+}
+
+#[test]
+fn relief_maps_hold_occlusion_carried_height_and_khr_anisotropy() {
+    let (mut doc, bin) = animated_panel(true);
+    doc["extensionsUsed"] = json!(["KHR_texture_transform", "KHR_materials_emissive_strength", "KHR_materials_anisotropy"]);
+    doc["materials"][0]["extensions"]["KHR_materials_anisotropy"] =
+        json!({"anisotropyStrength":0.6,"anisotropyRotation":std::f64::consts::FRAC_PI_2});
+    doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,"height":{"index":3},"heightMm":4}});
+    let bytes = glb((doc, bin));
+    let package = convert("panel.glb", &bytes, &json!({})).unwrap();
+    let m = package.imported.model.pieces[0].material;
+    assert_eq!((m.relief_map, m.height), (Some(1), 0.004));
+    assert_eq!(
+        package.report["relief"]["materials"]["alloy"],
+        json!({"occlusion":true,"heightMm":4.0,"anisotropy":{"strength":0.6000000238418579,"rotation":std::f32::consts::FRAC_PI_2,"map":false}})
+    );
+    let tile = material::parse(&package.maps[1]).unwrap()[0].decode().unwrap();
+    // Height comes from the red of the fourth image, without loss. A
+    // quarter turn takes the direction from the tangent to the bitangent.
+    assert!(tile.color.chunks(4).all(|p| p[3] == 20));
+    assert!(tile.color[0].abs_diff(175) < 4, "occlusion is stored as its square root");
+    assert!(tile.response[0].abs_diff(128) < 4 && tile.response[1] > 250 && tile.response[2].abs_diff(153) < 4);
+    // Settings win over the file, and relief:false keeps occlusion in the colour.
+    let flat = convert("panel.glb", &bytes, &json!({"relief":false})).unwrap();
+    let f = flat.imported.model.pieces[0].material;
+    assert_eq!((f.relief_map, f.height, flat.report["textureLayers"].as_u64()), (None, 0., Some(2)));
+    let base = |p: &Package| material::parse(&p.maps[0]).unwrap()[0].decode().unwrap().color[1];
+    assert!(base(&flat) < base(&package), "occlusion darkens the colour only without a relief map");
+    let named = convert("panel.glb", &bytes, &json!({"materials":{"alloy":{"heightMm":0,"anisotropy":null}}})).unwrap();
+    assert_eq!(named.report["relief"]["materials"]["alloy"], json!({"occlusion":true,"heightMm":null,"anisotropy":null}));
+    assert!(convert("panel.glb", &bytes, &json!({"materials":{"alloy":{"heightMm":80}}})).is_err());
+    assert!(convert("panel.glb", &bytes, &json!({"maps":{"anisotropy":{"strength":2}}})).is_err());
+    // Skin keeps occlusion in its colour and says height goes unused.
+    let skin = convert("panel.glb", &bytes, &json!({"shading":{"family":"skin","weight":0.5,"roughness":0.5,"ior":1.4}})).unwrap();
+    assert_eq!(skin.imported.model.pieces[0].material.relief_map, None);
+    assert!(skin.report["warnings"].to_string().contains("draw without relief"));
+}
+
+#[test]
+fn a_second_layer_cooks_its_own_maps_and_a_mask_in_the_relief_map() {
+    let (mut doc, bin) = animated_panel(true);
+    doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,"height":{"index":3},"heightMm":4}});
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let config = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("panel.glb", glb((doc, bin))),
+        ("moss.png", png([40, 120, 30, 255])),
+        ("mask.png", png([64, 64, 64, 255])),
+    ] {
+        zip.start_file(name, config).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let layer = json!({"color":"moss.png","mask":"mask.png","roughness":0.9,"sharpness":1});
+    let package = convert("panel.zip", &archive, &json!({"materials":{"alloy":{"layer":layer}}})).unwrap();
+    let m = package.imported.model.pieces[0].material;
+    // Colour, relief, the second layer and emission.
+    assert_eq!(package.report["textureLayers"], 4);
+    assert_eq!((m.texture, m.relief_map), (Some(0), Some(1)));
+    assert_eq!(m.layer_map, Some(2));
+    // With a height to follow, the edge reaches into hollows by half.
+    assert_eq!(m.layer_edge, [0.5, 1.]);
+    assert_eq!(
+        package.report["relief"]["materials"]["alloy"]["layer"],
+        json!({"maps":["color"],"roughness":0.8999999761581421,"metallic":0.0,"height":0.5,"sharpness":1.0})
+    );
+    // The mask's square root lies in the relief map's green, beside the
+    // occlusion and the lossless height.
+    let relief = material::parse(&package.maps[1]).unwrap()[0].decode().unwrap();
+    assert!(relief.color.chunks(4).all(|p| p[1] == 128 && p[3] == 20));
+    // The layer is a colour pair of its own, at the constant roughness.
+    let second = material::parse(&package.maps[2]).unwrap();
+    assert_eq!(second.iter().map(|t| t.edge).collect::<Vec<_>>(), material::EDGES);
+    let tile = second[0].decode().unwrap();
+    assert_eq!(tile.flags, material::MODEL);
+    assert!(tile.color.chunks(4).all(|p| p[1] > p[0] && p[1] > p[2]));
+    assert!(tile.response.chunks(4).all(|p| p[2].abs_diff(229) <= 1 && p[3] == 0));
+    // It survives the package round trip, and validation holds it to a mask.
+    let mut loaded = Package::read(&package.encode().unwrap()).unwrap();
+    assert_eq!(loaded.imported.model.pieces[0].material.layer_map, Some(2));
+    let loose = &mut loaded.imported.model.pieces[0].material;
+    (loose.relief_map, loose.height) = (None, 0.);
+    assert!(loaded.encode().map_or(true, |bytes| Package::read(&bytes).is_err()));
+    // Without a height, the edge follows the mask alone; a mask is required.
+    let flat = convert("panel.zip", &archive, &json!({"materials":{"alloy":{"heightMm":0,"layer":layer}}})).unwrap();
+    assert_eq!(flat.imported.model.pieces[0].material.layer_edge, [0., 1.]);
+    assert!(convert("panel.zip", &archive, &json!({"materials":{"alloy":{"layer":{"color":"moss.png"}}}})).is_err());
+    assert!(convert("panel.zip", &archive, &json!({"materials":{"alloy":{"layer":{"color":"moss.png","mask":"mask.png","sharpness":2}}}})).is_err());
+    // relief:false and skin have no relief map to hold the mask.
+    let off = convert("panel.zip", &archive, &json!({"relief":false,"materials":{"alloy":{"layer":layer}}})).unwrap();
+    assert_eq!(off.imported.model.pieces[0].material.layer_map, None);
+    assert!(off.report["warnings"].to_string().contains("second layer"));
+    // A file can carry its second layer, naming its own textures.
+    let (mut doc, bin) = animated_panel(true);
+    doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,
+        "layer":{"color":{"index":0},"mask":{"index":3},"metallic":0.25,"sharpness":0.2}}});
+    let carried = convert("panel.glb", &glb((doc, bin)), &json!({})).unwrap();
+    let c = carried.imported.model.pieces[0].material;
+    assert_eq!((c.layer_map, c.layer_edge), (Some(2), [0., 0.2]));
+    assert_eq!(carried.report["relief"]["materials"]["alloy"]["layer"]["metallic"], 0.25);
+}
+
+#[test]
+fn skin_keeps_its_scattering_and_cavity_in_a_relief_map_of_its_own() {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let config = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("panel.glb", glb(animated_panel(true))),
+        ("reach.png", png([64, 0, 0, 255])),
+        ("cavity.png", png([200, 0, 0, 255])),
+    ] {
+        zip.start_file(name, config).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let skin = json!({"family":"skin","weight":1,"roughness":0.5,"ior":1.4});
+    let settings = json!({"shading":skin,"maps":{"scattering":"reach.png","cavity":"cavity.png"}});
+    let package = convert("panel.zip", &archive, &settings).unwrap();
+    let m = package.imported.model.pieces[0].material;
+    assert_eq!((m.relief_map, m.height, m.layer_map), (Some(1), 0., None));
+    assert_eq!(
+        package.report["relief"]["materials"]["alloy"],
+        json!({"occlusion":false,"heightMm":null,"anisotropy":null,"scattering":true,"cavity":true})
+    );
+    // Scattering as its square root, beside no occlusion and no height.
+    let tile = material::parse(&package.maps[1]).unwrap()[0].decode().unwrap();
+    assert!(tile.color.chunks(4).all(|p| p[0] == 255 && p[2] == 128 && p[3] == 255));
+    assert!(tile.response.chunks(4).all(|p| p[3] == 200));
+    // Occlusion stays in skin's colour, as without the maps.
+    let plain = convert("panel.zip", &archive, &json!({"shading":skin})).unwrap();
+    let base = |p: &Package| material::parse(&p.maps[0]).unwrap()[0].decode().unwrap().color[1];
+    assert_eq!(base(&package), base(&plain));
+    assert_eq!(plain.imported.model.pieces[0].material.relief_map, None);
+    // Other families say the maps go unused.
+    let metal = convert("panel.zip", &archive, &json!({"maps":{"cavity":"cavity.png"}})).unwrap();
+    assert!(metal.report["warnings"].to_string().contains("not skin"));
+    assert!(metal.report["relief"]["materials"]["alloy"].get("cavity").is_none());
 }
 
 #[test]
@@ -358,6 +513,82 @@ fn rigid_batching_keeps_mirrored_winding_normals_and_source_dimensions() {
     }
 }
 
+/// Two quads facing +Z, the second mirrored in texture space, placed by
+/// `nodes`, with an authored `TANGENT` for every vertex when given.
+fn tangent_cards(tangent: Option<[f32; 4]>, nodes: Value) -> Vec<u8> {
+    let mut f = Document::default();
+    let points = [
+        [0f32, 1., 0.], [1., 1., 0.], [1., 0., 0.], [0., 0., 0.],
+        [2., 1., 0.], [3., 1., 0.], [3., 0., 0.], [2., 0., 0.],
+    ];
+    let pos = f.add("VEC3", 5126, &points);
+    f.accessors[pos]["min"] = json!([0, 0, 0]);
+    f.accessors[pos]["max"] = json!([3, 1, 0]);
+    let normal = f.add("VEC3", 5126, &[[0f32, 0., 1.]; 8]);
+    let uv = f.add(
+        "VEC2",
+        5126,
+        &[[0f32, 0.], [1., 0.], [1., 1.], [0., 1.], [1., 0.], [0., 0.], [0., 1.], [1., 1.]],
+    );
+    let indices = f.add("SCALAR", 5123, &[0u16, 3, 2, 0, 2, 1, 4, 7, 6, 4, 6, 5]);
+    let mut attributes = json!({"POSITION":pos,"NORMAL":normal,"TEXCOORD_0":uv});
+    if let Some(t) = tangent {
+        attributes["TANGENT"] = json!(f.add("VEC4", 5126, &[t; 8]));
+    }
+    let count = nodes.as_array().map_or(0, Vec::len);
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":(0..count).collect::<Vec<_>>()}],"nodes":nodes,
+        "materials":[{"name":"panel"}],
+        "meshes":[{"primitives":[{"attributes":attributes,"indices":indices,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    glb((doc, f.data))
+}
+
+/// Every vertex's tangent runs along its triangles' +U, and the handedness
+/// turns cross(normal, tangent) toward their -V, up the image.
+fn assert_tangents_follow_texture(g: &Stream) {
+    use art::visual::tangent::decode;
+    for tri in g.indices.chunks_exact(3) {
+        let v = [tri[0], tri[1], tri[2]].map(|k| g.vertices[k as usize]);
+        let p = v.map(|v| Vec3::from_array(v.pos));
+        let uv = v.map(|v| glam::Vec2::from_array(v.uv));
+        let (e1, e2, d1, d2) = (p[1] - p[0], p[2] - p[0], uv[1] - uv[0], uv[2] - uv[0]);
+        let r = d1.x * d2.y - d2.x * d1.y;
+        let along_u = ((e1 * d2.y - e2 * d1.y) / r).normalize();
+        let along_v = ((e2 * d1.x - e1 * d2.x) / r).normalize();
+        for x in v {
+            let (t, w) = decode(x.tangent).expect("a tangent on every vertex");
+            let n = Vec3::new(x.normal[0] as f32, x.normal[1] as f32, x.normal[2] as f32).normalize();
+            assert!(t.dot(along_u) > 0.99, "tangent {t} against +U {along_u}");
+            assert!(n.cross(t).dot(along_v) * w < -0.99, "handedness {w} against +V {along_v}");
+        }
+    }
+}
+
+#[test]
+fn tangents_are_generated_kept_when_authored_and_turn_with_mirrored_nodes() {
+    use art::visual::tangent::decode;
+    let one = json!([{"name":"cards","mesh":0}]);
+    let plain = convert("cards.glb", &tangent_cards(None, one.clone()), &json!({})).unwrap();
+    let g = &plain.imported.stream;
+    assert_tangents_follow_texture(g);
+    // The second card mirrors the first in texture space.
+    let hand = |x: f32| g.vertices.iter().find(|v| v.pos[0] > x).map(|v| decode(v.tangent).unwrap().1).unwrap();
+    assert_eq!(hand(-1.) * hand(1.5), -1.);
+    // A mirrored node merges with the frame turned over.
+    let pair = json!([{"name":"cards","mesh":0},{"name":"mirror","mesh":0,"scale":[-1,2,1],"translation":[8,0,0]}]);
+    let merged = convert("cards.glb", &tangent_cards(None, pair), &json!({})).unwrap();
+    assert_eq!(merged.imported.model.pieces.len(), 1);
+    assert_tangents_follow_texture(&merged.imported.stream);
+    // An authored tangent is kept as glTF has it, even one that does not
+    // follow +U.
+    let authored = convert("cards.glb", &tangent_cards(Some([0., 1., 0., -1.]), one), &json!({})).unwrap();
+    for v in &authored.imported.stream.vertices {
+        assert_eq!(decode(v.tangent), Some((Vec3::Y, -1.)));
+    }
+}
+
 struct Workspace(PathBuf);
 impl Drop for Workspace {
     fn drop(&mut self) {
@@ -410,7 +641,9 @@ fn public_asset_import_compiles_and_deduplicates_model_maps() {
     assert_eq!(exported.simulation_id(), p.simulation_id());
     let manifest: art::scene::Manifest = project::json_file(output.join("scenery.json")).unwrap();
     assert_eq!(manifest.visuals.models.len(), 2);
-    assert_eq!(manifest.materials.len(), 2);
+    assert_eq!(manifest.materials.len(), 3);
+    // The colour layer links to its relief map.
+    assert_eq!(manifest.materials[0].relief, Some(manifest.materials[1].slot));
     assert_eq!(manifest.labels[&2001], "unit-a");
     assert!(output.join("materials/1-512.mat").is_file());
     assert!(output.join("materials/coarse.mat").is_file());
@@ -434,11 +667,12 @@ fn public_asset_import_compiles_and_deduplicates_model_maps() {
         p.assets.insert(format!("reserved-{n}"), a);
     }
     let assigned = for_project(&base, &p).unwrap();
-    assert_eq!(assigned.materials.len(), 2);
+    assert_eq!(assigned.materials.len(), 3);
     assert_eq!(assigned.materials[0].0.slot, 32);
+    assert_eq!(assigned.materials[0].0.relief, Some(33));
     assert_eq!(
         assigned.models["b"].model.pieces[0].material.emissive_map,
-        Some(33)
+        Some(34)
     );
 }
 
@@ -632,5 +866,401 @@ fn material_layers_are_imported_with_per_piece_overrides() {
             &json!({"shading":{"family":"fabric","weight":1.7}})
         )
         .is_err()
+    );
+}
+
+#[test]
+fn skin_preserves_optics_and_textured_roughness_through_the_package() {
+    let (mut doc, data) = animated_panel(true);
+    let mat = &mut doc["materials"][0];
+    mat["pbrMetallicRoughness"]["roughnessFactor"] = json!(0.49);
+    mat["pbrMetallicRoughness"]["metallicFactor"] = json!(0.);
+    mat["extensions"]["KHR_materials_specular"] = json!({"specularFactor":0.58});
+    mat["extensions"]["KHR_materials_ior"] = json!({"ior":1.42});
+    mat["extras"]["psychoengine"] = json!({"version":1,"shading":{"family":"skin"}});
+    let bytes = glb((doc, data));
+    let cook = |settings: Value| convert("panel.glb", &bytes, &settings).unwrap();
+    let inherited = cook(json!({"shading":{"family":"hair"}}));
+    let surface = inherited.imported.model.pieces[0].material;
+    let skin = surface.shading.unwrap();
+    assert_eq!(surface.roughness, 0.49);
+    assert_eq!((skin.ior, skin.skin_specular), (1.42, Some(0.58)));
+
+    let override_layer = |layer: Value| cook(json!({"materials":{"alloy":{"shading":layer}}}));
+    let authored = override_layer(json!({"family":"skin","roughness":0.58}));
+    let decoded = Package::read(&authored.encode().unwrap()).unwrap();
+    let surface = decoded.imported.model.pieces[0].material;
+    assert_eq!(surface.roughness, 0.58);
+    assert_eq!(surface.shading.unwrap().skin_specular, Some(0.58));
+    assert_eq!(decoded.maps, inherited.maps);
+    let tile = material::parse(&decoded.maps[0]).unwrap()[0].decode().unwrap();
+    assert!(tile.response[2].abs_diff(90) < 5);
+
+    let custom = override_layer(json!({"family":"skin","ior":1.36,"skinSpecular":0.}));
+    let skin = custom.imported.model.pieces[0].material.shading.unwrap();
+    assert_eq!((skin.ior, skin.skin_specular), (1.36, Some(0.)));
+    for layer in [
+        Value::Null,
+        json!({"family":"skin","weight":0.,"roughness":0.87}),
+        json!({"family":"hair","roughness":0.87}),
+    ] {
+        let other = override_layer(layer).imported.model.pieces[0].material;
+        assert_eq!(other.roughness, 0.49);
+        assert!(other.shading.and_then(|s| s.skin_specular).is_none());
+    }
+}
+
+#[test]
+fn skin_defaults_and_unsupported_specular_inputs_are_explicit() {
+    let (mut doc, data) = animated_panel(true);
+    let cook = |doc: &Value, layer: Value| {
+        convert("panel.glb", &glb((doc.clone(), data.clone())), &json!({"shading":layer}))
+    };
+    let skin = json!({"family":"skin"});
+    let plain = cook(&doc, skin.clone()).unwrap();
+    let surface = plain.imported.model.pieces[0].material;
+    assert_eq!(surface.roughness, 0.8);
+    assert_eq!(surface.shading.unwrap().skin_specular, None);
+    let spec = "KHR_materials_specular";
+    doc["materials"][0]["extensions"][spec] = json!({
+        "specularFactor":0.,"specularTexture":{"index":2},"specularColorFactor":[0.7,0.8,0.9]
+    });
+    let tinted = cook(&doc, skin.clone()).unwrap();
+    let surface = tinted.imported.model.pieces[0].material;
+    assert_eq!(surface.shading.unwrap().skin_specular, Some(0.));
+    assert!(tinted.report["warnings"].to_string().contains("Specular textures"));
+    assert!(cook(&doc, json!({"family":"skin","skinSpecular":1.1})).is_err());
+    assert!(cook(&doc, json!({"family":"fabric","skinSpecular":0.6})).is_err());
+    doc["materials"][0]["extensions"][spec]["specularFactor"] = json!(1.1);
+    assert!(cook(&doc, skin).is_err());
+}
+
+/// A closed box of `size` units, four cells to a face, under a node that
+/// scales it a hundredfold down: an ear lobe modelled in centimetres.
+fn lobe(size: [f32; 3]) -> Vec<u8> {
+    lobe_with(size, None)
+}
+/// The same box with a depth in metres authored on every vertex whose index
+/// `given` accepts, and none on the rest.
+fn lobe_with(size: [f32; 3], given: Option<(f32, fn(usize) -> bool)>) -> Vec<u8> {
+    let mut f = Document::default();
+    let (mut points, mut normals, mut indices) = (vec![], vec![], vec![]);
+    for axis in 0..3 {
+        for sign in [-1f32, 1.] {
+            let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+            let mut normal = [0f32; 3];
+            normal[axis] = sign;
+            let base = points.len() as u16;
+            for j in 0..5u16 {
+                for i in 0..5u16 {
+                    let mut p = [0f32; 3];
+                    p[axis] = sign * size[axis] / 2.;
+                    p[a] = (i as f32 / 2. - 1.) * size[a] / 2.;
+                    p[b] = (j as f32 / 2. - 1.) * size[b] / 2.;
+                    points.push(p);
+                    normals.push(normal);
+                }
+            }
+            for j in 0..4 {
+                for i in 0..4 {
+                    let k = base + i + j * 5;
+                    indices.extend([k, k + 1, k + 5, k + 1, k + 6, k + 5]);
+                }
+            }
+        }
+    }
+    let pos = f.add("VEC3", 5126, &points);
+    f.accessors[pos]["min"] = json!(size.map(|v| -v / 2.));
+    f.accessors[pos]["max"] = json!(size.map(|v| v / 2.));
+    let normal = f.add("VEC3", 5126, &normals);
+    let indices = f.add("SCALAR", 5123, &indices);
+    let mut attributes = json!({"POSITION":pos,"NORMAL":normal});
+    if let Some((metres, chosen)) = given {
+        let depths = (0..points.len()).map(|i| if chosen(i) { metres } else { 0. }).collect::<Vec<f32>>();
+        attributes["_THICKNESS"] = json!(f.add("SCALAR", 5126, &depths));
+    }
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"mesh":0,"name":"lobe","scale":[0.01,0.01,0.01]}],
+        "materials":[{"name":"flesh"}],
+        "meshes":[{"primitives":[{"attributes":attributes,"indices":indices,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    glb((doc, f.data))
+}
+
+#[test]
+fn skin_vertices_carry_thickness_in_metres_and_other_materials_do_not() {
+    use art::visual::skin;
+    let flesh = json!({"materials":{"flesh":{"shading":{"family":"skin","weight":1.0}}}});
+    let depths = |package: &Package| {
+        package
+            .imported
+            .stream
+            .vertices
+            .iter()
+            .map(|v| skin::decode(v.normal[3]))
+            .collect::<Vec<_>>()
+    };
+    // Four millimetres thick once the node's scale applies. Vertices away
+    // from the box's hard edges, where no ray starts outside, read just that.
+    let ear = convert("lobe.glb", &lobe([5., 6., 0.4]), &flesh).unwrap();
+    assert_eq!(ear.imported.stream.vertices.len(), 150);
+    let mut faces = 0;
+    for (v, d) in ear.imported.stream.vertices.iter().zip(depths(&ear)) {
+        let d = d.unwrap();
+        if v.normal[2] != 0 && v.pos[0].abs() < 0.02 && v.pos[1].abs() < 0.025 {
+            assert!((0.0038..0.0042).contains(&d), "{d}");
+            faces += 1;
+        }
+    }
+    assert_eq!(faces, 18);
+    assert_eq!(ear.report["skinThickness"]["vertices"], 150);
+    assert!(ear.report["skinThickness"]["thinVertices"].as_u64().unwrap() >= 18);
+    assert!(ear.report["skinThickness"]["thinnestMm"].as_f64().unwrap() <= 4.2);
+    // A piece left under its node measures the same once scaled.
+    let kept = convert("lobe.glb", &lobe([5., 6., 0.4]), &json!({"mergeStatic":false,"materials":flesh["materials"]})).unwrap();
+    assert_eq!(depths(&kept), depths(&ear));
+    // A block the size of a head passes nothing.
+    let head = convert("lobe.glb", &lobe([16., 20., 18.]), &flesh).unwrap();
+    assert!(depths(&head).iter().all(|d| d.unwrap() > 0.03));
+    assert_eq!(head.report["skinThickness"]["thinVertices"], 0);
+    // Without the skin family the byte stays clear, as in every model
+    // cooked before it existed.
+    let plain = convert("lobe.glb", &lobe([5., 6., 0.4]), &json!({})).unwrap();
+    assert!(plain.imported.stream.vertices.iter().all(|v| v.normal[3] == 0));
+    assert!(plain.report.get("skinThickness").is_none());
+    // The stored model reads back with the same bytes.
+    let again = Package::read(&ear.encode().unwrap()).unwrap();
+    assert_eq!(depths(&again), depths(&ear));
+    // A depth the model brings is kept, in metres whatever the node's scale.
+    // Vertices it leaves at zero are measured as before. The last face in
+    // the file is the one that looks along +Z.
+    let face: fn(usize) -> bool = |i| i >= 125;
+    let given = convert("lobe.glb", &lobe_with([5., 6., 0.4], Some((0.012, face))), &flesh).unwrap();
+    assert_eq!(given.report["skinThickness"]["authored"], 25);
+    assert_eq!(given.report["skinThickness"]["vertices"], 150);
+    let key = |v: &art::visual::ModelVertex| (v.pos.map(f32::to_bits), [v.normal[0], v.normal[1], v.normal[2]]);
+    let measured = ear.imported.stream.vertices.iter().map(key).zip(depths(&ear)).collect::<BTreeMap<_, _>>();
+    assert_eq!(measured.len(), 150);
+    for (v, d) in given.imported.stream.vertices.iter().zip(depths(&given)) {
+        if v.normal[2] > 0 {
+            assert!((d.unwrap() - 0.012).abs() < 0.012 * 0.02, "{d:?}");
+        } else {
+            assert_eq!(d, measured[&key(v)]);
+        }
+    }
+    // It means nothing on another family, and neither does a fibre's
+    // direction on skin.
+    let all: fn(usize) -> bool = |_| true;
+    let plain = convert("lobe.glb", &lobe_with([5., 6., 0.4], Some((0.012, all))), &json!({})).unwrap();
+    assert!(plain.imported.stream.vertices.iter().all(|v| v.normal[3] == 0));
+    let strands = json!({"materials":{"flesh":{"shading":{"family":"hair"}}}});
+    let combed = convert("lobe.glb", &lobe_with([5., 6., 0.4], Some((0.012, all))), &strands).unwrap();
+    assert!(combed.report.get("skinThickness").is_none());
+    assert_eq!(combed.report["fibreFlow"]["authored"], 0);
+    let error = convert("lobe.glb", &lobe_with([5., 6., 0.4], Some((-1., all))), &flesh).err().expect("a negative depth");
+    assert!(format!("{error:#}").contains("_THICKNESS"), "{error:#}");
+}
+
+/// Two hair cards side by side. The second mirrors the first in texture
+/// space, as one half of a symmetric beard does.
+fn hair_cards(authored: Option<[f32; 3]>, rotation: Option<[f32; 4]>) -> Vec<u8> {
+    hair_cards_with(authored, rotation, None)
+}
+/// The same cards, with `extras` on their material.
+fn hair_cards_with(authored: Option<[f32; 3]>, rotation: Option<[f32; 4]>, extras: Option<Value>) -> Vec<u8> {
+    let mut f = Document::default();
+    let points = [
+        [0f32, 1., 0.], [1., 1., 0.], [1., 0., 0.], [0., 0., 0.],
+        [2., 1., 0.], [3., 1., 0.], [3., 0., 0.], [2., 0., 0.],
+    ];
+    let pos = f.add("VEC3", 5126, &points);
+    f.accessors[pos]["min"] = json!([0, 0, 0]);
+    f.accessors[pos]["max"] = json!([3, 1, 0]);
+    let normal = f.add("VEC3", 5126, &[[0f32, 0., 1.]; 8]);
+    // glTF's V runs down the image, so the root row holds V 0.
+    let uv = f.add(
+        "VEC2",
+        5126,
+        &[[0f32, 0.], [1., 0.], [1., 1.], [0., 1.], [1., 0.], [0., 0.], [0., 1.], [1., 1.]],
+    );
+    let indices = f.add("SCALAR", 5123, &[0u16, 3, 2, 0, 2, 1, 4, 7, 6, 4, 6, 5]);
+    let mut attributes = json!({"POSITION":pos,"NORMAL":normal,"TEXCOORD_0":uv});
+    if let Some(direction) = authored {
+        attributes["_FLOW"] = json!(f.add("VEC3", 5126, &[direction; 8]));
+    }
+    let mut node = json!({"mesh":0,"name":"cards"});
+    if let Some(q) = rotation {
+        node["rotation"] = json!(q);
+    }
+    let mut material = json!({"name":"locks","doubleSided":true});
+    if let Some(extras) = extras {
+        material["extras"] = extras;
+    }
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[node],
+        "materials":[material],
+        "meshes":[{"primitives":[{"attributes":attributes,"indices":indices,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    glb((doc, f.data))
+}
+
+#[test]
+fn a_material_can_carry_its_own_shading_and_groom() {
+    use art::visual::Tress;
+    use world::shading::Family;
+    let carried = |payload: Value| hair_cards_with(None, None, Some(json!({"psychoengine":payload,"studio":{"anything":true}})));
+    let groom = json!({"strands":40,"segments":4,"pixels":300});
+    let file = carried(json!({"version":1,"shading":{"family":"hair","weight":0.6,"roughness":0.4},"groom":groom}));
+    // With no settings at all the file's own apply.
+    let own = convert("cards.glb", &file, &json!({})).unwrap();
+    let shading = own.imported.model.pieces[0].material.shading.unwrap();
+    assert_eq!((shading.family, shading.weight, shading.roughness), (Family::Hair, 0.6, 0.4));
+    assert_eq!(own.imported.model.pieces.iter().map(|p| p.tress).collect::<Vec<_>>(), [Some(Tress::Cards), Some(Tress::Strands)]);
+    assert_eq!(own.report["groom"]["strands"], 40);
+    assert_eq!(own.report["carried"], json!({"version":1,"materials":["locks"]}));
+    // A setting given for the material at import wins, key by key.
+    let fewer = convert("cards.glb", &file, &json!({"materials":{"locks":{"groom":{"strands":12,"segments":4}}}})).unwrap();
+    assert_eq!(fewer.report["groom"]["strands"], 12);
+    assert_eq!(fewer.imported.model.pieces[0].material.shading.unwrap().weight, 0.6);
+    let shorn = convert("cards.glb", &file, &json!({"materials":{"locks":{"groom":false}}})).unwrap();
+    assert!(shorn.report.get("groom").is_none() && shorn.imported.model.pieces.len() == 1);
+    // A carried setting wins over one for the whole model.
+    let whole = convert("cards.glb", &file, &json!({"groom":{"strands":90,"segments":4}})).unwrap();
+    assert_eq!(whole.report["groom"]["strands"], 40);
+    // A file without the payload imports as before, and other extras pass.
+    let plain = convert("cards.glb", &hair_cards_with(None, None, Some(json!({"studio":1}))), &json!({})).unwrap();
+    assert!(plain.report.get("carried").is_none() && plain.imported.model.pieces[0].material.shading.is_none());
+    // Mistakes are named.
+    let fails = |payload: Value| format!("{:#}", convert("cards.glb", &carried(payload), &json!({})).err().unwrap());
+    assert!(fails(json!({"version":2,"shading":{"family":"hair"}})).contains("reads version 1"));
+    assert!(fails(json!({"shading":{"family":"hair"}})).contains("reads version 1"));
+    assert!(fails(json!({"version":1,"shadng":{}})).contains("unknown setting shadng"));
+    assert!(fails(json!({"version":1,"groom":true})).contains("hair family"));
+    assert!(fails(json!(3)).contains("must be an object"));
+}
+
+#[test]
+fn hair_grows_strands_beside_its_cards_only_when_asked() {
+    use art::visual::{Tress, flow};
+    let ask = |groom: Value| json!({"materials":{"locks":{"shading":{"family":"hair"},"groom":groom}}});
+    let grown = convert("cards.glb", &hair_cards(None, None), &ask(json!({"strands":40,"segments":4,"widthMm":2,"cover":0,"depthMm":0,"pixels":300}))).unwrap();
+    let model = &grown.imported.model;
+    assert_eq!(model.pieces.iter().map(|p| p.tress).collect::<Vec<_>>(), [Some(Tress::Cards), Some(Tress::Strands)]);
+    assert_eq!(model.strand_pixels, 300.);
+    let report = &grown.report["groom"];
+    assert_eq!(
+        [&report["strands"], &report["cards"], &report["bare"], &report["vertices"], &report["triangles"]],
+        [&json!(40), &json!(2), &json!(0), &json!(400), &json!(320)]
+    );
+    assert_eq!((&report["widthMm"], &report["pixels"]), (&json!(2.0), &json!(300.0)));
+    // A metre of card, and a little more for the sway of a lock.
+    assert!((1000.0..1010.0).contains(&report["meanLengthMm"].as_f64().unwrap()), "{report}");
+    // The reduced level holds the cards and one point for the strands. The
+    // detailed level holds both in full.
+    let detail = model.detail.as_ref().unwrap();
+    assert_eq!((model.pieces[0].count, model.pieces[1].count), (12, 3));
+    assert_eq!((detail.ranges[0][1], detail.ranges[1][1]), (12, 960));
+    let [first, count] = detail.ranges[1];
+    let stream = &grown.imported.detail;
+    for &i in &stream.indices[first as usize..(first + count) as usize] {
+        let v = &stream.vertices[i as usize];
+        // Root to tip down the card, leaning a little into its lock, a
+        // millimetre to each side of the line.
+        assert!(flow::decode(v.normal).unwrap().dot(Vec3::NEG_Y) > 0.95);
+        assert!((v.uv[0].abs() - 0.001).abs() < 1e-6 || v.uv[1] > 0.5, "{:?}", v.uv);
+        assert!((0.0..=1.0).contains(&v.uv[1]) && v.pos[1] > -0.01 && v.pos[1] < 1.01);
+    }
+    // Left to itself the width grows until the strands cover their cards:
+    // forty across two metres of card, three and a half deep.
+    let wide = convert("cards.glb", &hair_cards(None, None), &ask(json!({"strands":40,"widestMm":5}))).unwrap();
+    assert_eq!(wide.report["groom"]["widthMm"], 5.0);
+    let wider = convert("cards.glb", &hair_cards(None, None), &ask(json!({"strands":2000,"widestMm":5}))).unwrap();
+    assert_eq!(wider.report["groom"]["widthMm"], 3.5);
+    // With no number asked, two metres of card would take 36,000 strands.
+    // A model grows 12,000 that way at most.
+    let many = convert("cards.glb", &hair_cards(None, None), &ask(json!(true))).unwrap();
+    assert_eq!(many.report["groom"]["strands"], 12000);
+    assert_eq!(many.report["groom"]["widthMm"], 0.3);
+    assert_eq!(grown.report["fibreFlow"], wide.report["fibreFlow"]);
+    assert_eq!(grown.report["fibreFlow"]["fromUv"], 8);
+    // Strands carry their own colour and pass no test. The cards keep theirs.
+    let (cards, hair) = (&model.pieces[0].material, &model.pieces[1].material);
+    assert_eq!((hair.texture, hair.cutoff, hair.shading), (None, 0., cards.shading));
+    // The stored model reads back with both forms.
+    let again = Package::read(&grown.encode().unwrap()).unwrap();
+    assert_eq!(again.imported.model.strand_pixels, 300.);
+    assert_eq!(again.imported.model.pieces[1].tress, Some(Tress::Strands));
+    assert_eq!(again.imported.detail.vertices.len(), stream.vertices.len());
+    // Hair not asked to grow is as it was.
+    for settings in [ask(json!(false)), json!({"materials":{"locks":{"shading":{"family":"hair"}}}})] {
+        let plain = convert("cards.glb", &hair_cards(None, None), &settings).unwrap();
+        assert_eq!(plain.imported.model.pieces.len(), 1);
+        assert_eq!((plain.imported.model.pieces[0].tress, plain.imported.model.strand_pixels), (None, 0.));
+        assert!(plain.report.get("groom").is_none() && plain.imported.model.detail.is_none());
+    }
+    // A setting for the whole model skips what is not hair. One on a
+    // material that is not hair is refused, as is a setting it cannot read.
+    let cloth = convert("cards.glb", &hair_cards(None, None), &json!({"groom":true})).unwrap();
+    assert!(cloth.report.get("groom").is_none());
+    for (settings, word) in [
+        (json!({"materials":{"locks":{"groom":true}}}), "hair family"),
+        (ask(json!({"strand":40})), "unknown groom setting"),
+        (ask(json!({"segments":0})), "groom.segments"),
+        (ask(json!(3)), "groom must be"),
+    ] {
+        let error = convert("cards.glb", &hair_cards(None, None), &settings).err().expect(word);
+        assert!(format!("{error:#}").contains(word), "{error:#}");
+    }
+}
+
+#[test]
+fn hair_vertices_carry_root_to_tip_and_other_materials_do_not() {
+    use art::visual::flow;
+    let hair = json!({"materials":{"locks":{"shading":{"family":"hair","weight":0.66,"roughness":0.47}}}});
+    let directions = |package: &Package| {
+        package
+            .imported
+            .stream
+            .vertices
+            .iter()
+            .map(|v| flow::decode(v.normal))
+            .collect::<Vec<_>>()
+    };
+    // From the texture: V grows down both cards, mirrored or not.
+    let plain = convert("cards.glb", &hair_cards(None, None), &hair).unwrap();
+    assert_eq!(plain.imported.stream.vertices.len(), 8);
+    for d in directions(&plain) {
+        assert!(d.unwrap().dot(Vec3::NEG_Y) > 0.999, "{d:?}");
+    }
+    assert_eq!(
+        plain.report["fibreFlow"],
+        json!({"authored":0,"fromUv":8,"perPixel":0,"collapsedTriangles":0,"mirroredTriangles":2})
+    );
+    // An authored direction wins over the texture.
+    let drawn = convert("cards.glb", &hair_cards(Some([1., 0., 0.]), None), &hair).unwrap();
+    for d in directions(&drawn) {
+        assert!(d.unwrap().dot(Vec3::X) > 0.999, "{d:?}");
+    }
+    assert_eq!(drawn.report["fibreFlow"]["authored"], 8);
+    // A static node's rotation turns it with the surface. A quarter turn
+    // about Z takes the mesh's +X to the world's +Y.
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let turned = convert("cards.glb", &hair_cards(Some([1., 0., 0.]), Some([0., 0., s, s])), &hair).unwrap();
+    for d in directions(&turned) {
+        assert!(d.unwrap().dot(Vec3::Y) > 0.999, "{d:?}");
+    }
+    // Without the hair family the byte stays clear, as in every model
+    // cooked before it existed.
+    let cloth = convert("cards.glb", &hair_cards(None, None), &json!({})).unwrap();
+    assert!(cloth.imported.stream.vertices.iter().all(|v| v.normal[3] == 0));
+    assert!(cloth.report.get("fibreFlow").is_none());
+    // The stored model reads back with the same bytes.
+    let again = Package::read(&plain.encode().unwrap()).unwrap();
+    assert_eq!(
+        again.imported.stream.vertices.iter().map(|v| v.normal).collect::<Vec<_>>(),
+        plain.imported.stream.vertices.iter().map(|v| v.normal).collect::<Vec<_>>()
     );
 }

@@ -1,6 +1,6 @@
 # Reproduce the VFX material checks
 
-The [SDK 220 measurements](../../../../docs/evidence/sdk220/vfx.json) compare VFX 0.10.0 and 0.11.0 on the same player. The [SDK 221 upgrade checks](../../../../docs/evidence/sdk221/vfx-recook.json) use both sets of input digests as independent controls.
+The SDK 220 measurements compare VFX 0.10.0 and 0.11.0 on the same player. The SDK 221 upgrade checks use both sets of input digests as independent controls.
 
 Use a source checkout with the VFX tests, Python 3.10 or newer, Node, Playwright and pngjs, and a WebGPU-enabled Chromium. Use a fresh output directory for every run. These are local development fixtures with synthetic scenes. Session data, recordings and temporary exports under the output directory are private.
 

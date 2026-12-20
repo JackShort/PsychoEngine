@@ -34,6 +34,9 @@ pub struct Grid {
     pub rates: Rates,
     #[serde(default)]
     pub tracks: Map<String, Track>,
+    /// Automatic streaming of live cells around focus actors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<super::stream::Config>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -218,6 +221,9 @@ impl Grid {
         {
             return Err("cells.rates requires 1 <= neighborTicks <= distantTicks <= 3600 and neighborRadius 1–128".into());
         }
+        if let Some(s) = &self.stream {
+            s.validate(p, config, self)?;
+        }
         if self.tracks.len() > 64 {
             return Err("at most 64 persistent activity tracks".into());
         }
@@ -261,7 +267,9 @@ impl Plan {
         }
     }
     fn schedule(&self, key: &str) -> (&'static str, u32, bool) {
-        let d = distance(self.origin, self.grid.origins[&self.owners[key]]);
+        let owner = &self.owners[key];
+        let home = self.grid.origins.get(owner).copied().or_else(|| super::stream::parse(owner)).unwrap_or(self.origin);
+        let d = distance(self.origin, home);
         let r = self.grid.rates;
         let enabled = match self.grid.tracks[key].scope {
             Scope::Always => true,
@@ -473,6 +481,11 @@ impl Storage {
         out.schedule(next);
         Ok(out)
     }
+    /// A streamed frame moved its origin. Clocks keep their progress.
+    pub(crate) fn recenter(&mut self, origin: Cell) {
+        self.origin = origin;
+        self.hint = None;
+    }
     pub fn prefetch(&self) -> Option<&str> {
         self.hint.as_ref().map(|h| h.to.as_str())
     }
@@ -628,6 +641,10 @@ impl Arcade {
         let level = self.level.as_mut().ok_or("missing active level")?;
         let storage = level.cells.as_mut().ok_or("missing cell state")?;
         storage.advance(plan, tick, commands, step)?;
+        if plan.grid.stream.is_some() {
+            storage.focus = Address::new(plan.origin, local, plan.grid.size)?;
+            return self.advance_stream(stage, tick, step);
+        }
         storage.update_hint(plan, local)?;
         if level.pending.is_some() {
             storage.hint = None;

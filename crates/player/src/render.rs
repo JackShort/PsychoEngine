@@ -15,6 +15,7 @@ use frame_graph::{Journal,Pass};
 #[path="medium.rs"]mod medium;
 #[path="local_shadow.rs"]mod local_shadow;
 #[path="distant_shadow.rs"]mod distant_shadow;
+#[cfg(target_arch="wasm32")]
 #[path="diagnostics.rs"]mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
@@ -25,6 +26,13 @@ use super::quality;
 mod level_render;
 #[path="replacement.rs"]
 mod replacement;
+#[path="far_field.rs"]
+mod far_field;
+#[cfg(not(target_arch="wasm32"))]
+#[path="native.rs"]
+pub mod native;
+#[cfg(not(target_arch="wasm32"))]
+pub use level_render::PreparedLevel;
 use serde_json::{json,Value};
 
 #[derive(Deserialize)]
@@ -42,7 +50,7 @@ struct Camera{
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
-    live_view:Option<diagnostics::LiveView>,
+    #[cfg(target_arch="wasm32")]live_view:Option<diagnostics::LiveView>,
     /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
     views:Vec<Lens>,
     /// Headset eyes in the session's reference space, placed at eye and
@@ -53,10 +61,17 @@ impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
       grade:None,optics:None,_arm:None,shading:Default::default(),cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,live_view:None,views:vec![],stereo:vec![]}}
+      sun:None,strength:None,rain:None,fog:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],
+      #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
+    /// Opaque skin and hair. Their lighting is a large share of the surface
+    /// shader, and a program that holds it runs slower on every surface, so
+    /// `solid` is compiled without it and these take the rest.
+    living:RenderPipeline,
+    /// Pieces with a relief map, and eyes, which read more of the material.
+    deep:RenderPipeline,
 }
 #[path = "extensions/scene.rs"]
 mod opaque;
@@ -70,7 +85,7 @@ struct SurfacePrograms{
 }
 impl SurfacePrograms{
  fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
-    let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail)),true);
+    let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail,signals.feedback)),true);
     let attachments=signals.formats();
     let shadow=|vs:&str|raster(d,&lighting,vs,None,&[],true);
     Self{
@@ -79,6 +94,8 @@ impl SurfacePrograms{
            shadow:std::array::from_fn(|i|raster(d,&lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
            coverage:std::array::from_fn(|i|raster(d,&lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
            solid:forward_surface(d,&lighting,"visual","model_surface",attachments,forward),
+           living:forward_surface(d,&lighting,"visual","living_surface",attachments,forward),
+           deep:forward_surface(d,&lighting,"visual","deep_surface",attachments,forward),
            blend:forward_surface(d,&lighting,"visual","transparent",attachments,forward),
        }),
        fixed:[raster(d,&lighting,"terrain_near",Some("cutout"),&[],true),raster(d,&lighting,"terrain_far",Some("cutout"),&[],true)],animated:[shadow("figure_near"),shadow("figure_far")],
@@ -102,12 +119,15 @@ struct Programs{
     contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
     dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,
+    /// Spreads diffuse light under skin. Present with its attachment.
+    skin:Option<RenderPipeline>,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
  fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
-    let gi=shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true);
+    #[cfg(not(target_arch="wasm32"))]let gi=crate::ray_query::probe_module(d);
+    #[cfg(target_arch="wasm32")]let gi=shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true);
     let fx=shader(d,"eye and ground particles",include_str!("shaders/particles.wgsl"),false);
     let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
@@ -122,6 +142,7 @@ impl Programs{
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
+       skin:signals.scatter.then(||crate::skin::pipeline(d)),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
        compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
@@ -138,7 +159,7 @@ struct Persistent{
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:[Image;2],uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],blend:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
 }
 struct SteadyBindings{
     medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
@@ -147,10 +168,17 @@ struct SteadyBindings{
     scenery:[BindGroup;2],figures:[BindGroup;2]
 }
 fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials,pass:&RenderPipeline,entries:&[w::BindGroupEntry<'a>])->BindGroup {
-    if !p.detail{return group(d,pass,entries)}
-    let [small,large]=maps.detail_views();
+    if !p.detail&&!p.signals.feedback{return group(d,pass,entries)}
     let mut inputs=entries.to_vec();
-    inputs.extend([tex(35,small),tex(36,large)]);
+    if p.detail{
+        let [small,large]=maps.detail_views();
+        inputs.extend([tex(35,small),tex(36,large)]);
+    }
+    if p.signals.feedback{
+        // Virtual layers: page table, tile cache, layer table and filter.
+        let (pages,cache)=maps.tiles.views();
+        inputs.extend([tex(40,pages),tex(41,cache),buf(42,&maps.tiles.table),sample(43,&maps.tiles.sampler)]);
+    }
     group(d,pass,&inputs)
 }
 impl SteadyBindings{
@@ -163,31 +191,45 @@ impl SteadyBindings{
  fn for_visuals(d:&Device,p:&Programs,r:&Persistent,maps:&crate::materials::Materials,models:Option<&crate::visual::Visuals>)->Self{
     let u=&r.uniform;
     let t=&r.transport;
-    let gi=std::array::from_fn(|i|group(d,&p.update,&[
-        buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+    let gi=std::array::from_fn(|i|{
+        #[allow(unused_mut)]
+        let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
-    ]));
+        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)];
+        #[cfg(not(target_arch="wasm32"))]
+        if let Some(h)=&t.hardware{list.extend(h.entries())}
+        group(d,&p.update,&list)
+    });
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
         let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)];
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{list.push(buf(26,&models.unwrap().deltas))}
         }
         material_group(d,p,maps,program,&list)
     };
+    // Tile feedback reads textured decals from the cluster words. The ID
+    // diagnostic's coverage writes no feedback.
+    let decals=p.signals.feedback.then(||buf(29,&t.cluster_words));
     let coverage=std::array::from_fn(|i|{
         let mut bindings=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)];
         if i%2==1{bindings.push(buf(7,&r.world.poses))}
+        if i<2{bindings.extend(decals.clone())}
         material_group(d,p,maps,&p.coverage[i],&bindings)
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
-        let visibility=|pass:&RenderPipeline|material_group(d,p,maps,pass,&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(26,&models.deltas)]);
+        let visibility=|pass:&RenderPipeline,feedback:bool|{
+            let mut list=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(26,&models.deltas)];
+            if feedback{list.extend(decals.clone())}
+            material_group(d,p,maps,pass,&list)
+        };
         VisualBindings{
-            shadow:std::array::from_fn(|i|visibility(&programs.shadow[i])),
-            coverage:std::array::from_fn(|i|visibility(&programs.coverage[i])),
+            shadow:std::array::from_fn(|i|visibility(&programs.shadow[i],false)),
+            coverage:std::array::from_fn(|i|visibility(&programs.coverage[i],i==0)),
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
+            living:std::array::from_fn(|i|forward(i,&programs.living,Some((14,&models.joints)))),
+            deep:std::array::from_fn(|i|forward(i,&programs.deep,Some((14,&models.joints)))),
             blend:std::array::from_fn(|i|forward(i,&programs.blend,Some((14,&models.joints)))),
         }
     });
@@ -214,6 +256,8 @@ struct Targets{
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
     select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],
+    /// The skin filter's inputs: light on skin and scene depth.
+    skin:Option<BindGroup>,
     vel_tile_bg:[BindGroup;2],vel_neighbor_bg:BindGroup,mb_bg:[BindGroup;2],
     dof_pre_bg:[BindGroup;3],dof_dilate_bg:BindGroup,dof_bokeh_bg:BindGroup,
     filter:[BindGroup;3],hist:[BindGroup;3],adapt:BindGroup,out:[BindGroup;3],debug:BindGroup,
@@ -227,7 +271,7 @@ impl Targets{
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
         tex(8,&r.shadow[0].view),tex(25,&r.shadow[1].view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
         buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
-        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter)
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)
     ]))
  }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
@@ -299,6 +343,8 @@ impl Targets{
     let bloom_down=group(d,&p.bloom_down,&[sample(4,&p.sampler),tex(6,&bloom_m1.view),tex(12,&bloom_m2.view),tex(16,&bloom_m3.view),tex(17,&bloom_m4.view)]);
     let bloom_up=group(d,&p.bloom_up,&[tex(1,&bloom_m1.view),sample(4,&p.sampler),tex(6,&bloom_m4.view),tex(10,&bloom_m3.view),tex(11,&bloom_m2.view),tex(12,&bloom_up1.view)]);
     let u=&r.uniform;let s=&r.world;
+    let signals=p.signals.allocate(d,w,h);
+    let skin=p.skin.as_ref().zip(signals.scatter.as_ref()).map(|(filter,light)|crate::skin::bind(d,filter,u,&light.view,&depth.view));
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
     let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow[0].view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
@@ -320,7 +366,7 @@ impl Targets{
     let out=std::array::from_fn(|i|output(post_sources[i]));
     let debug=output(&color);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals:p.signals.allocate(d,w,h),custom,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
+    Self{signals,skin,custom,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post_hdr,vel_tile,vel_max,dof_coc,dof_near_tile,dof_near,dof_far,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa,vel_tile_bg,vel_neighbor_bg,mb_bg,dof_pre_bg,dof_dilate_bg,dof_bokeh_bg,filter,hist,adapt,out,debug}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -335,9 +381,16 @@ pub struct Renderer{
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,fault:Arc<Mutex<Option<String>>>,
-   survey:Option<survey::Survey>,live:Option<diagnostics::LiveInspector>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
+   survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
+   #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
+   #[cfg(target_arch="wasm32")]reference:std::cell::RefCell<Option<diagnostics::Reference>>,
+   #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
+   #[cfg(target_arch="wasm32")]presented:crate::output::Presented,
+   cells:far_field::Field,
+   /// SDR or extended-range presentation, and the display's headroom.
+   output_mode:crate::output::Output,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
@@ -360,6 +413,7 @@ fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier)->[u32;4]{
 struct Context{
     device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
+    output_mode:crate::output::Output,
 }
 /// Optional trailing argument of `Renderer.connect`. Absent fields keep the
 /// automatic choice, so existing callers are unaffected.
@@ -372,6 +426,13 @@ pub(crate) struct ConnectOptions{
     /// Quality tier: `standard`, `compact` or `mobile`. Absent, the
     /// `compact` argument selects Standard or Compact as before.
     tier:Option<String>,
+    /// Display output: `auto`, `sdr` or `hdr`. Absent, SDR as before.
+    output:Option<String>,
+    /// `high` or `standard`, from the page's `dynamic-range` media query,
+    /// which a worker cannot evaluate.
+    display_range:Option<String>,
+    /// Fixed HDR headroom: the multiple of SDR white highlights may reach.
+    headroom:Option<f32>,
 }
 impl ConnectOptions{
     fn parse(text:Option<String>)->JsResult<Self>{
@@ -394,14 +455,22 @@ fn texture_feature(available:w::Features,forced:Option<&str>)->JsResult<w::Featu
     };
     Ok(match format{Format::Bc7=>bc,Format::Astc4x4=>astc,Format::Etc2Rgba8=>etc2,Format::Rgba8=>w::Features::empty()})
 }
-async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
+#[cfg(target_arch="wasm32")]
+type Canvas=web_sys::OffscreenCanvas;
+#[cfg(target_arch="wasm32")]
+fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::OffscreenCanvas(canvas)}
+#[cfg(not(target_arch="wasm32"))]
+use native::{Canvas,surface_target};
+async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
       let instance=w::Instance::default();
-      let output=instance.create_surface(w::SurfaceTarget::OffscreenCanvas(canvas)).map_err(err)?;
+      let output=instance.create_surface(surface_target(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       let features=adapter.features();
       let blocks=texture_feature(features,options.textures.as_deref())?;
       let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
+      #[cfg(not(target_arch="wasm32"))]
+      let requested=requested|if crate::ray_query::wanted(features){w::Features::EXPERIMENTAL_RAY_QUERY}else{w::Features::empty()};
       let has=|f|requested.contains(f);
       let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
@@ -411,13 +480,20 @@ async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32,options:&Co
          "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC),
          "astcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_ASTC),
          "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
-         "textureCompression":texture_format.name()});
-      let (device,queue)=adapter.request_device(&w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()}).await.map_err(err)?;
+         "textureCompression":texture_format.name(),"rayQueries":requested.contains(w::Features::EXPERIMENTAL_RAY_QUERY)});
+      #[allow(unused_mut)]
+      let mut descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()};
+      #[cfg(not(target_arch="wasm32"))]
+      native::ray_queries(&mut descriptor,&adapter);
+      let (device,queue)=adapter.request_device(&descriptor).await.map_err(err)?;
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
          let text=e.to_string();
+         #[cfg(target_arch="wasm32")]
          web_sys::console::error_1(&text.clone().into());
+         #[cfg(not(target_arch="wasm32"))]
+         eprintln!("{text}");
          *errors.lock().unwrap()=Some(text);
       }));
       let loss=fault.clone();
@@ -425,9 +501,17 @@ async fn connect_surface(canvas:web_sys::OffscreenCanvas,w:u32,h:u32,options:&Co
          *loss.lock().unwrap()=Some(format!("device_lost: {reason:?} {message}"))
       });
       let dim=dims(w,h,1.);
-      let config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
+      #[cfg_attr(not(target_arch="wasm32"),allow(unused_mut))]
+      let mut config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
+      #[cfg(not(target_arch="wasm32"))]
+      let mut config=native::surface_config(&output,&adapter,config);
+      let hint=match options.display_range.as_deref(){None=>None,Some("high")=>Some(true),Some("standard")=>Some(false),
+         Some(other)=>return Err(err(format!("unknown display range {other}: expected high or standard")))};
+      if options.headroom.is_some_and(|h|!(1. ..=world::grading::MAX_HEADROOM).contains(&h)){return Err(err("headroom must be in [1,64]"))}
+      let request=crate::output::Request::parse(options.output.as_deref()).map_err(err)?;
+      let output_mode=crate::output::Output::configure(&output,&adapter,&mut config,request,hint,options.headroom);
       output.configure(&device,&config);
-      Ok(Context{device,queue,output,config,device_info,clock,fault})
+      Ok(Context{device,queue,output,config,device_info,clock,fault,output_mode})
 }
 fn acquire(output:&w::Surface<'static>,device:&Device,config:&w::SurfaceConfiguration)->JsResult<Option<w::SurfaceTexture>>{
     Ok(Some(match output.get_current_texture(){
@@ -442,15 +526,28 @@ impl Renderer{
         (&self.steady.world.manifest,self.targets.dimensions(),self.steady.world.model_generation)
     }
 }
+#[cfg(target_arch="wasm32")]
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
    pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
+      Self::assemble(canvas,game,manifest_text,base,human,horse,compact,w,h,scale,fixed_products,resolve_w,resolve_h,options).await
+   }
+   #[wasm_bindgen(js_name=backgroundSlice)]
+   pub fn background_slice(&mut self,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{self.background_rows(data,offset)}
+   /// A JS-owned prepared packet, not a Rust slice. No full-pyramid copy.
+   /// Return the byte offset for the next turn, or zero when published.
+   #[wasm_bindgen(js_name=materialSlice)]
+   pub fn material_slice(&mut self,slot:u32,edge:u32,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{self.material_rows(slot,edge,data,offset)}
+}
+impl Renderer{
+   #[allow(clippy::too_many_arguments)]
+   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
       let options=ConnectOptions::parse(options)?;
       let tier=crate::tier::Tier::new(compact,options.tier.as_deref()).map_err(err)?;
       let compact=tier.compact();
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
-      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h,&options).await?;
+      let Context{device,queue,output,config,device_info,clock,fault,output_mode}=connect_surface(canvas,w,h,&options).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier);
@@ -462,14 +559,15 @@ impl Renderer{
       let detail=!compact&&manifest.materials.iter().any(|m|m.detail_edge.is_some());
       // Unknown clients, changing worlds and input timelines keep all bindings.
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
-      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?;
+      // The compact profile never spreads light on screen, so it holds no target for it.
+      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
+         .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()));
       let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let shadow_size=tier.sun_shadow();
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=[Image::new(&device,"near sun",shadow_size,shadow_size,DEPTH),Image::new(&device,"far sun",shadow_size,shadow_size,DEPTH)];
-      let transport=Transport::new(&device,&manifest,compact,game.project.game.terrain(),&game.project.game.environment);
       let noise=grain_map(&device,&queue);
       let mut cast=Cast::new(&game.project);
       let actors=[("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{
@@ -484,29 +582,41 @@ impl Renderer{
          }))
       }).collect::<Result<Vec<_>,String>>().map_err(err)?;
       let materials=super::materials::Materials::new(&device,&manifest.materials,compact).map_err(err)?;
-      let world=Resources::new(&device,&queue,&game.project,manifest,&base,compact,&actors).map_err(err)?;
+      let world=Resources::new(&device,&queue,&game.project,manifest,&base,tier,&actors).map_err(err)?;
+      let transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
       for actor in actors{cast.install(actor.body).map_err(err)?;}
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
       let exposure=views::exposure_buffer(&device);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,compact),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,tier),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,tier.lens_effects());
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,live:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![]})
+      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],cells:Default::default(),
+         #[cfg(target_arch="wasm32")]live:None,
+         #[cfg(target_arch="wasm32")]reference:Default::default(),
+         #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
+         #[cfg(not(target_arch="wasm32"))]capture:None})
    }
+   fn background_rows(&mut self,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
+       let (next,publish)=self.steady.dome.background_slice(&self.device,&self.queue,data,offset).map_err(err)?;
+       if publish {self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);}
+       Ok(next)
+   }
+   fn material_rows(&mut self,slot:u32,edge:u32,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
+      let (next,rebind)=self.steady.materials.material_slice(&self.device,&self.queue,slot,edge,data,offset).map_err(err)?;
+      if next==0{self.material_ready(rebind)}
+      Ok(next)
+   }
+}
+#[wasm_bindgen]
+impl Renderer{
    pub fn sky(&mut self,data:&[u8])->JsResult<()>{
        self.steady.dome.install(&self.queue,data).map_err(err)?;
        self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);
        Ok(())
-   }
-   #[wasm_bindgen(js_name=backgroundSlice)]
-   pub fn background_slice(&mut self,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{
-       let (next,publish)=self.steady.dome.background_slice(&self.device,&self.queue,data,offset).map_err(err)?;
-       if publish {self.bind.sky=SteadyBindings::sky_group(&self.device,&self.program,&self.steady);}
-       Ok(next)
    }
    #[wasm_bindgen(js_name=materialDemand)]
    pub fn material_demand(&self)->Vec<f32>{
@@ -519,13 +629,52 @@ impl Renderer{
       self.material_ready(rebind);
       Ok(())
    }
-   /// A JS-owned prepared packet, not a Rust slice. No full-pyramid copy.
-   /// Return the byte offset for the next turn, or zero when published.
-   #[wasm_bindgen(js_name=materialSlice)]
-   pub fn material_slice(&mut self,slot:u32,edge:u32,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{
-      let (next,rebind)=self.steady.materials.material_slice(&self.device,&self.queue,slot,edge,data,offset).map_err(err)?;
-      if next==0{self.material_ready(rebind)}
-      Ok(next)
+   /// The tile cache now exists: bind it where the stand-in was.
+   fn tiles_ready(&mut self){
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+      self.extensions.material_change();self.invalidate_live_inspector();
+   }
+   /// A level or model replacement that first brings virtual layers adds
+   /// tile feedback, as `admit_skin` adds skin light, when the forward
+   /// attachments have room. True when it rebuilt the targets.
+   pub(crate) fn admit_tiles(&mut self)->bool{
+      let p=&mut self.program;
+      let held=!self.compact&&self.steady.materials.tiles.active();
+      if p.signals.feedback||!p.signals.with_feedback(held).feedback{return false}
+      p.signals.feedback=true;
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail);
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.tier.lens_effects());
+      self.extensions.targets_changed();
+      true
+   }
+   fn virtual_report(&self)->Value{
+      let mut report=self.steady.materials.tiles.report();
+      report["feedback"]=json!(self.program.signals.feedback);
+      if !self.program.signals.feedback&&self.steady.materials.tiles.active(){
+         report["reason"]=json!("The forward attachments have no room for tile feedback. Layers draw from the 512 array.");
+      }
+      report["timing"]=match self.clock.as_ref().and_then(|c|c.lighting(6)){
+         Some((frame,ms))=>json!({"frame":frame,"gatherMs":ms,"source":"timestamp-query"}),
+         None=>json!({"unavailable":"No completed timestamp batch for an interactive frame."}),
+      };
+      report
+   }
+   /// Virtual pages the camera needs, five numbers each: slot, level,
+   /// column, row and a mask of the page's tiles.
+   #[wasm_bindgen(js_name=virtualRequests)]
+   pub fn virtual_requests(&self)->Vec<u32>{
+      if !self.program.signals.feedback{return vec![]}
+      self.steady.materials.virtual_requests()
+   }
+   /// Block format code the decoder must prepare pages in.
+   #[wasm_bindgen(js_name=virtualFormat)]
+   pub fn virtual_format(&self)->u32{art::material::tiled::format_code(self.steady.materials.tiles.format)}
+   /// A page prepared by `prepare_virtual_page`. Tiles upload over the next frames.
+   #[wasm_bindgen(js_name=virtualTiles)]
+   pub fn virtual_tiles(&mut self,slot:u32,data:&[u8])->JsResult<u32>{
+      self.steady.materials.virtual_receive(slot,data).map(|n|n as u32).map_err(err)
    }
    fn material_ready(&mut self,rebind:bool){
       if rebind {
@@ -553,9 +702,12 @@ impl Renderer{
        if value==self.targets.dimensions()||!self.ports.is_empty(){return}
        self.targets=Targets::new(&self.device,&self.program,&self.steady,value,self.tier.lens_effects());
        self.extensions.targets_changed();
-       self.live=None;
+       #[cfg(target_arch="wasm32")]{self.live=None;}
        self.generation=0;
    }
+   // The live inspector is a browser diagnostic. The desktop player has none.
+   #[cfg(not(target_arch="wasm32"))]
+   pub(crate) fn invalidate_live_inspector(&mut self){}
    pub fn instrument(&mut self,enabled:bool){if let Some(c)=&mut self.clock{c.instrument(enabled)}}
    pub fn span_width(&self)->u32{crate::timing::Timer::span_width()}
    pub fn pass_spans(&self)->Vec<f64>{self.clock.as_ref().map(|c|c.layout()).unwrap_or_default()}
@@ -594,6 +746,8 @@ impl Renderer{
        // A separate member keeps the literal above inside the macro's depth.
        report["shading"]=self.shading_report();
        report["tier"]=self.tier.report();
+       report["virtualTexture"]=self.virtual_report();
+       report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
        report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
@@ -613,6 +767,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
       if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>crate::lighting::clusters::MAX_LAMPS){return Err(err("presentation capacity exceeded"))}
+      // The local shadow atlas changes size only here, before any view of
+      // this frame binds it. Later views rebuild their groups by stamp.
+      if self.steady.local.resize(&self.device,&self.queue){
+          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+          self.invalidate_live_inspector();
+      }
       if !lenses.is_empty()||!self.ports.is_empty(){
           self.arrange(&game.project,&lenses,camera.scale).map_err(err)?;
       }else if (camera.scale-self.frame.lens.w).abs()>0.002{
@@ -705,7 +866,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height);
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
-      let mut display_params=grade.compile().params;
+      if !offline{self.output_mode.refresh(&self.output);}
+      let mut display_params=grade.compile().with_headroom(if offline{0.}else{self.output_mode.headroom(stereo)}).params;
       if offline{display_params[4].z=0.;}
       let mut f=Frame{
           display:display_params,optics,
@@ -765,8 +927,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,camera.alpha.clamp(0.,1.),camera.debug==0&&camera.effects,r.fx.count);
       let casters=[quality.cascades.casters(0),quality.cascades.casters(1)];
       r.world.instances.focus=center;r.world.instances.reach=casters;r.world.instances.pair=quality.cascades.pair();
-      if let Some(v)=&mut r.world.visuals{v.shadow_range(center,quality.cascades.pair(),casters)}
+      if let Some(v)=&mut r.world.visuals{v.shadow_range(center,quality.cascades.pair(),casters);v.allow_strands(quality.has(quality::STRANDS))}
       r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
+      // Skin near enough for its light to cross pixels leaves that light to
+      // the screen filter. Farther off the surface shader keeps it all, and
+      // neither the mark nor the pass costs anything.
+      let flesh=r.world.visuals.as_ref().map_or(0.,|v|v.flesh());
+      f.shading[1]=(self.targets.skin.is_some()&&quality.has(quality::SUBSURFACE)&&camera.debug==0&&flesh>=crate::skin::NEAR[0])as u32;
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}));
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),camera.lights.as_deref());
@@ -774,8 +941,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.
       let posed=layered.as_ref().unwrap_or(&game.run.state);
-      if r.decals.update(quality.has(quality::DECALS),[center.x,center.z],|id|posed.presentation(id,camera.alpha)){
+      if r.decals.update(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],|id|posed.presentation(id,camera.alpha),|id|r.materials.slot(id)){
           self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
+      }
+      // Each material's relief map follows the decal rows.
+      if let Some((offset,links))=r.decals.links(&r.materials.links){
+          self.queue.write_buffer(&r.transport.cluster_words,(offset*4)as u64,bytemuck::cast_slice(&links));
       }
       f.decal=r.decals.header();f.decal_grid=r.decals.grids();
       let signature=if camera.boxes.is_empty(){String::new()}else{world::fingerprint(&camera.boxes)};
@@ -792,12 +963,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           dynamic.as_slice()
       }else{r.cast.proxies.as_slice()};
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
-      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes));
+      f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
+      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
-      let deforming=!r.cast.proxies.is_empty()||(r.world.shadow_count>0&&f.weather.x!=0.);
+      // Rigged actors draw over cached static depth. Wind moves terrain cards.
+      let actors=r.cast.proxies.iter().map(|b|{let (lo,hi)=(Vec4::from_array(b.min).truncate(),Vec4::from_array(b.max).truncate());
+          crate::shadows::Caster{center:(lo+hi)*0.5,radius:(hi-lo).length()*0.5,stamp:0}}).collect::<Vec<_>>();
+      let wind=r.world.shadow_count>0&&f.weather.x!=0.;
       let skip_maps=offline&&matches!(f.settings[2],4|12);
-      r.local.prepare(&self.queue,&mut f,lights,shadow_keys,deforming,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps);
-      r.distant.prepare(&self.queue,&mut f,quality.cascades,center,sun_position,self.frames,reset||offline,skip_maps);
+      r.local.prepare(&self.device,&self.queue,&mut f,lights,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights());
+      r.distant.prepare(&self.queue,&mut f,quality.cascades,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       if offline && !camera.film_lights.is_empty()
         && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
          return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
@@ -815,7 +990,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref(),(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;}
       self.frame=f;
+      self.prepare_cells(game,camera.alpha.clamp(0.,1.));
       self.grade=grade;self.optics=lens;self.quality=quality;
+      if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
@@ -825,6 +1002,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
       }
       if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
+      #[cfg(target_arch="wasm32")]
       if !offline && let (Some(lv), Some(destination)) = (camera.live_view.as_ref().filter(|v| v.active), display.as_ref()) {
          self.encode_live_view(game, &mut commands, destination, lv)?;
       }
@@ -838,6 +1016,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1))}else{None};
       self.queue.submit([commands.finish()]);
+      #[cfg(not(target_arch="wasm32"))]
+      if let Some(tex)=&tex{self.record_capture(&tex.texture)}
+      #[cfg(target_arch="wasm32")]
+      if let Some(tex)=&tex{self.presented.copy(&self.device,&self.queue,&tex.texture)}
       self.extensions.collect();
       self.journal=journal;
       if let (Some(data),Some(clock))=(sample,&mut self.clock){clock.collect(data)}
@@ -879,6 +1061,35 @@ impl Renderer{
       report["refraction"]["timing"]=match pass(4){
           Some((frame,ms))=>json!({"frame":frame,"transparentMs":ms,"source":"timestamp-query","includes":"every transparent surface of the frame; the scene copy before it is not timed"}),
           None=>json!({"unavailable":"No completed timestamp batch drew glass."}),
+      };
+      // The filter runs only on frames with skin near the camera.
+      let skin=&mut report["subsurface"];
+      skin["available"]=json!(self.targets.skin.is_some());
+      skin["drawn"]=json!(self.journal.has_subsurface());
+      skin["reachPx"]=json!(self.steady.world.visuals.as_ref().map_or(0.,|v|v.flesh()));
+      skin["lightBytes"]=json!(self.targets.signals.scatter.as_ref().map_or(0,|i|i.bytes));
+      skin["timing"]=match pass(5){
+          Some((frame,ms))=>json!({"frame":frame,"filterMs":ms,"source":"timestamp-query","includes":"the screen filter alone; skin shading is inside the forward pass"}),
+          None=>json!({"unavailable":"No completed timestamp batch drew the skin filter."}),
+      };
+      // Strands draw only for hair that holds them, once it is wide enough.
+      let (widest,parts,triangles)=self.steady.world.visuals.as_ref().map_or((0.,0,0),|v|v.strands());
+      let hair=&mut report["strands"];
+      hair["drawn"]=json!(parts>0);
+      hair["parts"]=json!(parts);
+      hair["triangles"]=json!(triangles);
+      hair["widestPx"]=json!(widest);
+      // Probe rays trace in the indirect pass and reflections in the forward pass.
+      let traced=&self.steady.transport.traced;
+      let mesh=&mut report["meshTracing"];
+      mesh["enabled"]=json!(self.quality.has(quality::MESH_TRACING)&&traced.tree>0);
+      mesh["scene"]=crate::traced::summary(&traced.summary,traced.rows,traced.capacity,self.compact,traced.reason.as_deref());
+      #[cfg(not(target_arch="wasm32"))]
+      {mesh["rayQueries"]=self.steady.transport.hardware.as_ref().map_or(Value::Null,|h|h.summary());}
+      mesh["timing"]=match (recent(3),recent(4)){
+          (Some((frame,indirect)),forward)=>json!({"frame":frame,"indirectMs":indirect,"forwardMs":forward.map(|v|v.1),"source":"timestamp-query",
+              "includes":"indirectMs: every probe and local reflection update; forwardMs: all shading in the forward pass, traced reflections included"}),
+          _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
       };
       report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
       report
@@ -951,12 +1162,14 @@ impl Renderer{
         journal.add(Pass::DistantShadows);
         r.distant.record(e,geo,p,&b.distant,&r.cast,timer);
     }
-    if !r.local.plan.updates.is_empty(){
+    if r.local.busy(){
         journal.add(Pass::LocalShadows);
         r.local.record(e,geo,p,&b.local,&r.cast,timer);
     }
     journal.add(Pass::Bounce);
-    dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32+r.transport.reflection_rays).div_ceil(64),1,compute(3));
+    #[cfg(not(target_arch="wasm32"))]
+    if let Some(h)=&r.transport.hardware{h.record(e)}
+    dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));
     }
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
@@ -965,7 +1178,7 @@ impl Renderer{
         journal.add(Pass::Depth);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("cluster visibility prepass"),
             timestamp_writes:render(17),
-            color_attachments:&v.forward_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach(&v.depth.view),..Default::default()});
+            color_attachments:&v.forward_attachments(false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false);
         drop(pass);
         for (cut,_) in geo.cuts(){e.clear_buffer(&cut.feedback,0,None)}
@@ -986,7 +1199,7 @@ impl Renderer{
     {
         journal.add(Pass::Forward);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
-            color_attachments:&v.forward_attachments(depth_cut)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
+            color_attachments:&v.forward_attachments(depth_cut,self.frame.shading[1]&1!=0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
         if !depth_cut{self.record_coverage(&mut pass,ids);}
         if !ids{
         pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
@@ -995,27 +1208,44 @@ impl Renderer{
         geo.instances.draw(&mut pass,&geo.source,false);
         pass.set_pipeline(&p.figures);pass.set_bind_group(0,&b.figures[i],&[]);geo.draw_actors(&mut pass,&r.cast);
         if let Some(((v,program),bind))=models{
-            pass.set_pipeline(&program.solid);pass.set_bind_group(0,&bind.solid[i],&[]);
-            v.draw(&mut pass,false,false);
+            use crate::visual::Program;
+            for (kind,pipeline,group) in [(Program::Plain,&program.solid,&bind.solid),(Program::Deep,&program.deep,&bind.deep),(Program::Living,&program.living,&bind.living)]{
+                if !v.uses(kind){continue}
+                pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
+                v.draw_opaque(&mut pass,kind);
+            }
         }
+        self.cells.draw(&mut pass,&self.queue,&self.frame);
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
         if let (Some(((m,program),bind)),Some(scene))=(models,v.refract.as_ref()){
             // Glass in view ends the pass here: the transparent surfaces
             // then draw over a copy of the opaque scene and read its depth.
             let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
-            if refract{
+            // Light spreads under skin before anything transparent draws
+            // over it, and before glass takes its copy of the scene.
+            let spread=p.skin.as_ref().zip(v.skin.as_ref()).filter(|_|self.frame.shading[1]&1!=0);
+            if refract||spread.is_some(){
                 drop(pass);
-                e.copy_texture_to_texture(v.color.texture.as_image_copy(),v.scene.texture.as_image_copy(),
-                    w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1});
-                journal.add(Pass::Refraction);
-                // Rough glass reads a blurred scene. Each level is a small pass.
-                if m.frosted(){
-                    for (view,source) in &v.scene_levels{
-                        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
-                        pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+                if let Some((filter,inputs))=spread{
+                    journal.add(Pass::Subsurface);
+                    let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("skin diffusion"),
+                        timestamp_writes:render(crate::timing::Timer::lighting_pair(5)),
+                        color_attachments:&[attach(&v.color.view,true)],..Default::default()});
+                    pass.set_pipeline(filter);pass.set_bind_group(0,inputs,&[]);pass.draw(0..3,0..1);
+                }
+                if refract{
+                    e.copy_texture_to_texture(v.color.texture.as_image_copy(),v.scene.texture.as_image_copy(),
+                        w::Extent3d{width:v.color.width,height:v.color.height,depth_or_array_layers:1});
+                    journal.add(Pass::Refraction);
+                    // Rough glass reads a blurred scene. Each level is a small pass.
+                    if m.frosted(){
+                        for (view,source) in &v.scene_levels{
+                            let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("refraction scene level"),color_attachments:&[attach(view,false)],..Default::default()});
+                            pass.set_pipeline(&p.scene_mip);pass.set_bind_group(0,source,&[]);pass.draw(0..3,0..1);
+                        }
                     }
                 }
-                pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the refracted scene"),
+                pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
                     timestamp_writes:render(crate::timing::Timer::lighting_pair(4)),
                     color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
                     depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
@@ -1025,6 +1255,11 @@ impl Renderer{
             m.draw(&mut pass,false,true);
         }
         }
+    }
+    // The coverage test has written every pixel's tile request by now.
+    // Every view adds its own; the last one reads them back.
+    if let Some(requests)=v.signals.feedback.as_ref(){
+        r.materials.tiles.encode(&self.device,&self.queue,e,&requests.view,[requests.width,requests.height],compute(crate::timing::Timer::lighting_pair(6)),k==0,k+1>=self.ports.len());
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
@@ -1105,6 +1340,9 @@ fn halton(n:u32)->Vec2{
     vec2(radical(2),radical(3))
 }
 // All readbacks are local, on demand and independent of the game state.
+#[cfg(not(target_arch="wasm32"))]
+use native::mapped;
+#[cfg(target_arch="wasm32")]
 async fn mapped(buffer:&Buffer)->JsResult<Vec<u8>>{
     let ready=js_sys::Promise::new(&mut |ok,fail|{
         buffer.map_async(w::MapMode::Read,..,move|result|{
@@ -1167,6 +1405,28 @@ impl Renderer{
         let img=&self.targets.history[((self.frames-1)%2) as usize];
         let data=self.hdr_region(img,x,y,width,height).await?;
         Ok(rgb16(&data,width,height))
+    }
+}
+#[cfg(target_arch="wasm32")]
+#[wasm_bindgen]
+impl Renderer{
+    /// The live output mode, as `report().output` gives it.
+    #[wasm_bindgen(js_name=outputReport)]
+    pub fn output_report(&self)->String{self.output_mode.status(&self.config,self.clock.as_ref()).to_string()}
+    /// Copy the next presented frame, UI included, for `presentedPixels`.
+    /// Only an extended-range surface can be read.
+    #[wasm_bindgen(js_name=capturePresented)]
+    pub fn capture_presented(&mut self)->JsResult<()>{
+        if !self.config.usage.contains(w::TextureUsages::COPY_SRC){return Err(err("this surface cannot be read back"))}
+        self.presented.arm();Ok(())
+    }
+    /// Encoded RGB of the frame copied after `capturePresented`, three
+    /// floats a pixel, top row first: 1 is SDR white.
+    #[wasm_bindgen(js_name=presentedPixels)]
+    pub async fn presented_pixels(&mut self)->JsResult<Vec<f32>>{
+        let (buffer,width,_,pitch,format)=self.presented.take().ok_or_else(||err("no frame was presented since capturePresented"))?;
+        let data=mapped(&buffer).await?;
+        Ok(crate::output::decode(&data,width,pitch,format))
     }
 }
 fn rgb16(data:&[u8],width:u32,height:u32)->Vec<f32>{

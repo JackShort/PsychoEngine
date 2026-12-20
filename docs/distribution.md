@@ -32,7 +32,7 @@ Each platform archive carries the engine's MIT license, a target-specific invent
 
 ### Historical local run on December 17 (dry03)
 
-The [dry-run matrix](evidence/distribution/dry03/builds.json) includes checksums and the host execution flag for each executable, catalog counts and license review items. All four targets compiled. Apple Silicon was the only host tested. The local Mac installation verified 688 files. A separately signed [upgrade fixture](evidence/distribution/dry03/receipt.json) connected MCP, installed Phase and Ocean in a blank project and exported the Psychoscript game. [Frame 62](evidence/distribution/dry03/input.png) shows input after 52 ticks. The same instance remained connected through the installation switch and was rediscovered at frame 246. The test rejected six invalid installation or rollback cases. This evidence uses disposable keys. Production signing and dependency review remain open.
+All four targets compiled. Apple Silicon was the only host tested. The local Mac installation verified 688 files. A separately signed upgrade fixture connected MCP, installed Phase and Ocean in a blank project and exported the Psychoscript game. Frame 62 showed input after 52 ticks. The same instance remained connected through the installation switch and was rediscovered at frame 246. The test rejected six invalid installation or rollback cases. This run used disposable keys. Production signing and dependency review remain open.
 
 ## Test an upgrade without a remote release
 

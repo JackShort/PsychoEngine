@@ -61,7 +61,7 @@ A missing field stays absent. `read` returns null for a component left out of th
 
 Pose fields are `translation`, `rotation`, `scale`, `visible`, `clip`, `seconds`, `tint`, `emission`, `opacity` and `data`. The engine skips the full physics and animation snapshot for roots using only these fields and no behaviors. Other supported fields include `animation`, `clipDuration`, `clipTime`, `clipEnded`, `markers`, `rootDelta`, `light`, `emitter`, `velocity`, `angularVelocity`, `mass`, `inertia`, `centerOfMass`, `worldCenterOfMass`, `autoInertia`, `grounded`, `enabled`, `movement`, `support`, `sleeping`, `wheels` and `navigation`. Complex projections still prepare the relevant complete snapshot before filtering.
 
-Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. The [240-actor comparison](evidence/host177/README.md) shows the effect on one workload. Omit the setting for existing games. The field was added after Core 176.
+Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the setting for existing games. The field was added after Core 176.
 
 ## Execution contract
 

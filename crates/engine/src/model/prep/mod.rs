@@ -32,7 +32,7 @@ fn load(root: &DiskPath, asset: &Asset) -> Result<Package> {
     let bytes = assets::bytes(root, asset)?;
     let package = Package::for_asset(asset, &bytes)?;
     for p in &package.imported.model.pieces {
-        for slot in [p.material.texture, p.material.emissive_map]
+        for slot in [p.material.texture, p.material.emissive_map, p.material.relief_map, p.material.layer_map]
             .into_iter()
             .flatten()
         {
@@ -148,6 +148,7 @@ fn raw_piece(imported:&Imported, fine:bool, i:usize, lookup:&mut [u32]) -> RawPi
         node: part.node,
         skin: part.skin,
         material: part.material,
+        tress: part.tress,
     }
 }
 
@@ -267,7 +268,7 @@ impl Source {
         let used = self
             .pieces
             .iter()
-            .flat_map(|p| [p.material.texture, p.material.emissive_map])
+            .flat_map(|p| [p.material.texture, p.material.emissive_map, p.material.relief_map, p.material.layer_map])
             .flatten()
             .collect::<BTreeSet<_>>();
         let mut mapping = BTreeMap::new();
@@ -279,7 +280,7 @@ impl Source {
             }
         }
         for p in &mut self.pieces {
-            for index in [&mut p.material.texture, &mut p.material.emissive_map]
+            for index in [&mut p.material.texture, &mut p.material.emissive_map, &mut p.material.relief_map, &mut p.material.layer_map]
                 .into_iter()
                 .flatten()
             {

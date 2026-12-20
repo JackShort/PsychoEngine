@@ -124,7 +124,9 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     crate::levels::cook(p,root,dir)?;
     let mut c=p.clone();
     c.game.native_extensions.clear();
-    c.scene.recipes.clear();c.scene.instances.clear();c.scene.prefabs.clear();
+    // A streamed world stamps its cells from prefabs while it runs.
+    let stamped=p.game.play.as_ref().and_then(|v|v.levels.as_ref()?.cells.as_ref()?.stream.as_ref()).map(|s|s.stamps.iter().map(|v|v.prefab.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    c.scene.recipes.clear();c.scene.instances.clear();c.scene.prefabs.retain(|k,_|stamped.contains(k));
     c.ui=Value::Null;
     c.routes.clear();c.documents.clear(); c.scripts.clear();c.scripts.insert(c.game.rules.clone(),String::new());
     if let Some(sdk)=c.game.play.as_ref().and_then(|v|v.sdk.as_ref()){
@@ -143,6 +145,8 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
             if let Some(pcm)=asset.settings.get("pcm"){meta["pcm"]=pcm.clone()}
             meta
         }else if poses && asset.format=="actor"{serde_json::json!({"actor":asset.settings["actor"]})}
+        // The player builds its light profile texture from the raster.
+        else if asset.format=="profile"{serde_json::json!({"profile":asset.settings["profile"]})}
         else if let Some(m)=asset.settings.get("motion"){serde_json::json!({"motion":m})}else{Value::Null};
         if let Some(data)=binding{asset.settings[world::plugins::simulation::bones::asset::FIELD]=data;}
     }

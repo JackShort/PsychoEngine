@@ -32,14 +32,17 @@ pub struct Frame {
     pub storm:Vec4,pub air_counts:[u32;4],pub air:[AirCell;world::climate::MAX_VOLUMES],pub material_ids:[[u32;4];4],
     pub ground_layers:[[u32;4];2],pub ground_rates:[[f32;4];2],pub ground_albedo:[Vec4;5],pub sky_diffuse:[Vec4;9],
     pub reflection_counts:[u32;4],pub reflections:[ReflectionBox;world::reflections::MAX_PROBES],
-    pub shadow_slots:[[[u32;4];32];clusters::MAX_LAMPS/128],pub shadow_clip:[Mat4;crate::shadows::CAPACITY],pub shadow_pitch:Vec4,
+    pub shadow_slots:[[[u32;4];32];clusters::MAX_LAMPS/128],pub shadow_clip:[Mat4;crate::shadows::LEGACY],pub shadow_pitch:Vec4,
     pub display:[Vec4;5],pub optics:Vec4,
     pub solar:Vec4,pub lunar:Vec4,pub direct:Vec4,pub aerial:Vec4,
     pub domain:Vec4,pub exposure_ctrl:Vec4,pub prev_eye:Vec4,pub motion_ctrl:Vec4,
     pub shading:[u32;4],pub occlusion:Vec4,pub occlusion_range:Vec4,
     pub cluster:[u32;4],pub cluster_grid:[[f32;4];clusters::LEVELS],
-    pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::DISTANT],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,pub refraction:Vec4,
+    pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::LAYERS],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,pub refraction:Vec4,
     pub decal:[u32;4],pub decal_grid:[[f32;4];clusters::LEVELS],
+    /// Traced geometry: first row, instance tree rows, uses, visits per
+    /// probe ray. Reflection reach, roughness fade and visits. See trace.wgsl.
+    pub mesh:[u32;4],pub mesh_reach:Vec4,
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
@@ -115,6 +118,15 @@ pub(crate) fn unpack_probes(bytes:&[u8])->Vec<f32>{
     }
     out
 }
+/// Static proxies whose entity the traced rows replace keep a negative
+/// emission, which traced probe rays skip. Lamp visibility reads them all.
+fn cover(proxies:&[BoxProxy],covered:&std::collections::BTreeSet<u32>)->Vec<BoxProxy>{
+    proxies.iter().map(|p|{
+        let mut p=*p;
+        if p.min[3]>=0.&&covered.contains(&(p.min[3]as u32)){p.max[3]=-1.-p.max[3];}
+        p
+    }).collect()
+}
 fn mid(a:&BoxProxy)->Vec3{(Vec4::from_array(a.min)+Vec4::from_array(a.max)).truncate()*0.5}
 /// Depth-first stackless traversal. A miss jumps to the next sibling, or exits the root.
 /// A leaf stores the material regardless of which visual page is resident.
@@ -181,14 +193,31 @@ fn dirty_lamps(pending:&mut [u32],frame:&Frame,old:&[Radiance],now:&[Radiance]){
         }
     }
 }
+/// Traced geometry after the box rows of the occluder buffer.
+#[derive(Default)]
+pub struct Traced{
+ pub capacity:usize,pub rows:usize,pub tree:u32,pub summary:crate::traced::Mesh,
+ /// Whether the last update traced it, and why it cannot.
+ pub active:bool,pub reason:Option<String>,dirty:bool,
+}
+/// First row of the traced geometry in the occluder buffer.
+pub const TRACE_BASE:u32=rigid::ROWS as u32;
+/// Uses of the traced geometry in `Frame::mesh`.
+pub const TRACE_PROBES:u32=1;
+pub const TRACE_REFLECTIONS:u32=2;
+pub const TRACE_LAMPS:u32=4;
+/// Threads that share one probe's rays in update_probes (probes.wgsl).
+pub const PROBE_LANES:u32=16;
 pub struct Transport{
- rigid:rigid::Records,
+ rigid:rigid::Records,pub traced:Traced,
  pub count:usize,pub dims:[[u32;4];2],pub buffers:[Buffer;2],pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;2],pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
  pub reflection_map:Image,pub reflection_write:w::TextureView,probes:Vec<world::reflections::ReflectionProbe>,pub reflection_rays:u32,
+ /// The traced rows as ray-query structures, where the device traces in hardware.
+ #[cfg(not(target_arch="wasm32"))]pub hardware:Option<crate::ray_query::Scene>,
 }
 fn dim(w:u32,h:u32)->[u32;4]{[w,h,w,w*h*w]}
 fn sample_terrain(t:&world::Terrain,water_y:f32,ox:f32,oz:f32)->Vec<f32>{
@@ -214,7 +243,8 @@ fn sample_terrain(t:&world::Terrain,water_y:f32,ox:f32,oz:f32)->Vec<f32>{
    terrain
 }
 impl Transport{
- pub fn new(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment)->Self{
+ /// `mesh` holds the traced rows from row `rigid::ROWS`. See traced.rs.
+ pub fn new(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment,mut mesh:crate::traced::Mesh)->Self{
    let water_y=env.water_y;
    let probes=env.reflection_probes.iter().take(world::reflections::MAX_PROBES).cloned().collect::<Vec<_>>();
    // The producer writes six 2D layers per box. The forward pass uses
@@ -239,7 +269,14 @@ impl Transport{
    let common=B::STORAGE|B::COPY_DST;
    let size=count*PROBE_SIZE;
    let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
-   let acceleration=empty(d,"occluder hierarchy",common,rigid::ROWS*48);
+   let acceleration=if mesh.rows.is_empty(){empty(d,"occluder hierarchy",common,rigid::ROWS*48)}else{
+       let mut rows=vec![[0f32;12];rigid::ROWS];
+       rows.extend_from_slice(&mesh.rows);
+       upload(d,"occluder hierarchy and traced geometry",common,&rows)
+   };
+   #[cfg(not(target_arch="wasm32"))]
+   let hardware=crate::ray_query::enabled(d).then(||crate::ray_query::Scene::new(d,mesh.rows.len(),&mesh));
+   let traced=Traced{capacity:mesh.rows.len(),rows:mesh.rows.len(),tree:mesh.tree,reason:None,active:false,dirty:false,summary:{mesh.rows=vec![];mesh}};
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
    // Decals keep their grid and rows after the light clusters.
    let cluster_words=empty(d,"light clusters",common,(clusters::WORDS+crate::decals::WORDS)*4);
@@ -247,10 +284,27 @@ impl Transport{
    let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"GI dirty cells",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
-   let mut statics=Vec::new();flatten(&mut statics,&mut manifest.proxies.clone(),0);
-   Self{rigid:rigid::Records::default(),probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;2],heights,changes,statics,
+   let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
+   Self{rigid:rigid::Records::default(),traced,probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;2],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
-       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes}
+       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes,
+       #[cfg(not(target_arch="wasm32"))]hardware}
+ }
+ /// Write the traced rows of replaced models. Rows that outgrow the level's
+ /// allocation leave the trace off until the level loads again.
+ pub fn install_traced(&mut self,q:&w::Queue,mut mesh:crate::traced::Mesh){
+    if mesh.rows.len()>self.traced.capacity{
+        self.traced.reason=Some(format!("{} traced rows exceed the level's {} rows; load the level again",mesh.rows.len(),self.traced.capacity));
+        self.traced.tree=0;self.traced.rows=0;
+    }else{
+        if !mesh.rows.is_empty(){q.write_buffer(&self.acceleration,(rigid::ROWS*48)as u64,bytemuck::cast_slice(&mesh.rows));}
+        #[cfg(not(target_arch="wasm32"))]
+        if let Some(h)=&mut self.hardware{h.install(&mesh)}
+        self.traced.reason=None;self.traced.tree=mesh.tree;self.traced.rows=mesh.rows.len();
+    }
+    mesh.rows=vec![];
+    self.traced.summary=mesh;
+    self.traced.dirty=true;
  }
  pub fn assign(&mut self,q:&w::Queue,lights:&[Radiance]){
     let lights=&lights[..lights.len().min(clusters::MAX_LAMPS)];
@@ -274,7 +328,7 @@ impl Transport{
     self.bright.truncate(lights.len());
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)])){
+ pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
     let step=if self.compact{1.65}else{1.22};
     let y_step=if self.compact{1.36}else{1.04};
     // Unpinned camera-relative fine & coarse GI grids and 8 m-snapped light tiles.
@@ -306,7 +360,13 @@ impl Transport{
     f.grid_params.x=if self.compact{2.63}else{2.16};f.grid_params.y=y_step;
     let mut dynamic=Vec::with_capacity(actors.len()+extra.len());
     dynamic.extend_from_slice(actors);dynamic.extend_from_slice(extra);
-    let changed=dynamic.len()!=self.last.len()||invalidate||coarse_shifted;
+    // Switching the trace changes what every probe sees.
+    let trace=traced&&self.traced.tree>0;
+    let changed=dynamic.len()!=self.last.len()||invalidate||coarse_shifted||trace!=self.traced.active||std::mem::take(&mut self.traced.dirty);
+    self.traced.active=trace;
+    f.mesh[0]=rigid::ROWS as u32;
+    f.mesh[1]=if trace{self.traced.tree}else{0};
+    f.mesh[2]=if trace{TRACE_PROBES|TRACE_REFLECTIONS|TRACE_LAMPS}else{0};
     let relight=self.bright!=lights;
     if relight||changed{
         self.history=4;
@@ -421,6 +481,34 @@ impl Transport{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn shaders_share_the_probe_lanes_and_trace_uses(){
+    let probes=include_str!("shaders/probes.wgsl");
+    assert!(probes.contains(&format!("const PROBE_LANES={PROBE_LANES}u;")));
+    // Groups of lanes must not straddle a workgroup of 64 threads.
+    assert!(64%PROBE_LANES==0&&probes.contains("@compute @workgroup_size(64) fn update_probes"));
+    let walk=include_str!("shaders/trace_walk.wgsl");
+    for (name,bit) in [("MESH_PROBES",TRACE_PROBES),("MESH_REFLECTIONS",TRACE_REFLECTIONS),("MESH_LAMPS",TRACE_LAMPS)]{
+       assert!(walk.contains(&format!("const {name}={bit}u;")),"{name}");
+    }
+ }
+ #[test]fn covered_proxies_stay_occluders_and_keep_their_glow(){
+    // Traced probe rays skip a leaf whose glow is negative and decode the
+    // glow as max(w,-1-w). Lamp visibility reads the bounds alone.
+    let lit=BoxProxy::bounds(Vec3::ZERO,Vec3::ONE,Vec3::splat(0.5),7,2.5);
+    let dark=BoxProxy::bounds(Vec3::splat(2.),Vec3::splat(3.),Vec3::splat(0.5),7,0.);
+    let open=BoxProxy::bounds(Vec3::splat(4.),Vec3::splat(5.),Vec3::splat(0.5),9,1.5);
+    let covered=[7u32].into_iter().collect();
+    let mut flagged=cover(&[lit,dark,open],&covered);
+    let mut out=vec![];
+    flatten(&mut out,&mut flagged,0);
+    let leaves:Vec<_>=out.iter().filter(|n|n.max[3]!=0.).collect();
+    assert_eq!(leaves.len(),3);
+    let glow=|w:f32|w.max(-1.-w);
+    let find=|x:f32|leaves.iter().find(|n|n.min[0]==x).unwrap().albedo[3];
+    assert!(find(0.)<0.&&find(2.)<0.&&find(4.)>=0.);
+    assert_eq!([glow(find(0.)),glow(find(2.)),glow(find(4.))],[2.5,0.,1.5]);
+    assert!(leaves.iter().all(|n|n.max[3]==1.&&n.max[0]==n.min[0]+1.));
+ }
  #[test]fn probe_inspection_preserves_all_coefficients_and_meta(){
     fn f32_to_f16(v:f32)->u16{
         let b=v.to_bits();

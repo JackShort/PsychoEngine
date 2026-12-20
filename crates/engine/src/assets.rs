@@ -10,6 +10,8 @@ use serde_json::{Value,json};
 const MAX_FILE:usize=24*1024*1024;
 pub fn users(p:&Project,id:&str)->Vec<String>{
     let mut out=p.scene.entities.iter().filter(|e|e.components.prop.as_ref().and_then(|v|v.asset.as_deref())==Some(id)||e.components.visual.as_ref().is_some_and(|v|v.uses(id))).map(|e|e.id.clone()).collect::<Vec<_>>();
+    // A spot light shaped by a photometric or projected profile.
+    out.extend(p.scene.entities.iter().filter(|e|e.components.light.as_ref().and_then(|l|l.profile.as_ref()).is_some_and(|q|q.asset==id)).map(|e|format!("light:{}",e.id)));
     if let Some(surface)=&p.game.terrain().surfaces{out.extend(surface.users(id))}
     out.extend(crate::geometry::collision_users(p,id));
     if let Some(play)=&p.game.play{
@@ -52,7 +54,7 @@ pub fn validate(p:&Project)->Result<()>{
     for(k,asset)in &p.assets{
         id(k)?;
         ensure!(asset.bytes>0&&asset.bytes<=MAX_FILE&&asset.digest.len()==64&&asset.digest.bytes().all(|b|b.is_ascii_hexdigit()),"invalid source metadata for {k}");
-        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"actor"|"prototype"|"model"),"unsupported format {}",asset.format);
+        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"actor"|"prototype"|"model"|"profile"),"unsupported format {}",asset.format);
         ensure!(asset.source==source_name(&asset.digest,&asset.format),"asset {k} has a noncanonical source path");
         ensure!(!asset.license.trim().is_empty()&&asset.license.len()<=4096&&!asset.author.trim().is_empty()&&asset.author.len()<=256,"enter an author and license for {k}");
         if asset.format=="wav"{ensure!(world::valid_id(asset.settings.text("cue")?),"audio requires a cue event")}
@@ -143,7 +145,7 @@ pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
     validate(p)?;
     let mut out=BTreeMap::new();let mut vertices=0usize;
     for(k,v)in &p.assets{
-        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"actor"|"model"){continue}
+        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"actor"|"model"|"profile"){continue}
         if v.format!="prototype"&&!p.scene.entities.iter().any(|e|e.components.prop.as_ref().and_then(|p|p.asset.as_deref())==Some(k.as_str())){continue}
         let b=bytes(base,v)?;
         if v.format=="prototype"{
@@ -167,6 +169,10 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let path=project::local(root,source)?;
     let format=path.extension().and_then(|s|s.to_str()).context("missing file extension")?.to_ascii_lowercase();
     let surface=a["settings"].opt("kind")==Some("surface");
+    let profile=a["settings"].opt("kind")==Some("profile");
+    if profile{
+        ensure!(matches!(format.as_str(),"ies"|"png"|"jpg"|"jpeg"),"use an IES file or a PNG or JPEG image for a light profile");
+    }
     if surface{
         ensure!(matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"|"tga"|"ktx2"|"zip"|"glb"),"use a PNG, JPEG, WebP, TGA, KTX2, GLB or ZIP for a named surface");
         ensure!(!a["settings"].flag("interface"),"import UI images and PBR surfaces separately");
@@ -196,12 +202,26 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let mut settings=a.get("settings").cloned().unwrap_or_else(||json!({}));
     ensure!(settings.is_object(),"settings must be an object");
     let file=path.file_name().and_then(|s|s.to_str()).context("invalid asset filename")?;
-    let (format,raw,report)=if surface{
+    let (format,raw,report)=if profile{
+        let raster=if format=="ies"{
+            let text=std::str::from_utf8(&raw).context("an IES file must be text")?;
+            world::light_profile::photometric(&world::light_profile::parse_ies(text).map_err(anyhow::Error::msg)?)
+        }else{
+            let image=::image::load_from_memory(&raw).context("unreadable profile image")?.to_rgba8();
+            world::light_profile::projected(image.as_raw(),image.width() as usize,image.height() as usize).map_err(anyhow::Error::msg)?
+        };
+        let report=json!({"mapping":raster.mapping.name(),"size":world::light_profile::SIZE,"channels":raster.channels,
+            "solidAngle":raster.solid_angle,"peakCandela":raster.peak_candela,"lumens":raster.lumens,"source":file});
+        settings=json!({"kind":"profile","profile":raster.settings(),"sourceDigest":hash,"report":report,"importer":1});
+        ("profile".to_string(),raw,report)
+    }else if surface{
         let (packed,report)=crate::surfaces::import_local(p,key,&format,&raw,&settings)?;
+        within_limit(&packed,&report)?;
         settings=json!({"slot":report["slot"],"flags":report["flags"],"sourceDigest":hash,"recipe":settings,"report":report,"importer":1});
         ("surface".to_string(),packed,report)
     }else if convert{
         let (packed,mut report)=model::pipeline::import_local(file,&raw,&settings)?;
+        within_limit(&packed,&report)?;
         model::pipeline::separate_motion(&mut settings,&mut report);
         settings["sourceDigest"]=json!(hash);settings["report"]=report.clone();settings["importer"]=json!(2);
         ("model".to_string(),packed,report)
@@ -225,6 +245,18 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         (format,raw,json!({"vertices":m.verts.len(),"triangles":m.indices.len()/3,"sphere":m.bounds(),"meters":true,"material":"baked vertex PBR"}))
     };
     finish(root,p,a,key,format,raw,settings,report)
+}
+/// A cooked model or surface is stored like any source, at most 24 MiB.
+/// Virtual material pages count toward it, so say what they take.
+fn within_limit(packed:&[u8],report:&Value)->Result<()>{
+    if packed.len()<=MAX_FILE{return Ok(())}
+    let virt=&report["virtualTexture"];
+    let pages=virt["bytes"].as_u64().unwrap_or(0)+virt["layers"].as_array().into_iter().flatten().filter_map(|l|l["bytes"].as_u64()).sum::<u64>();
+    let mib=|n:f64|n/(1024.*1024.);
+    if pages>0{
+        anyhow::bail!("the cooked asset is {:.1} MiB, over the 24 MiB asset limit. Its virtual material pages take {:.1} MiB. Lower textureEdge to 2048 on some materials",mib(packed.len() as f64),mib(pages as f64))
+    }
+    anyhow::bail!("the cooked asset is {:.1} MiB, over the 24 MiB asset limit",mib(packed.len() as f64))
 }
 #[allow(clippy::too_many_arguments)]
 fn finish(root:&Path,p:&mut Project,a:&Value,key:&str,format:String,raw:Vec<u8>,settings:Value,report:Value)->Result<Value>{

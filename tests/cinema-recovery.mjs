@@ -237,7 +237,7 @@ async function verifyRecovery(){
 }
 
 function verifyArchive(){
-  const {plan}=JSON.parse(fs.readFileSync(path.join(root,'docs/evidence/g11.json')))
+  const {plan}=JSON.parse(fs.readFileSync(path.join(root,'tests/records/g11.json')))
   const folder=path.join(root,'examples/four-banners')
   const manifest=path.join(folder,'.engine/films',plan,'manifest.json')
   const initial=stamp(manifest)

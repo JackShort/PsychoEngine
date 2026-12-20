@@ -18,21 +18,385 @@ const stage = {
 | `standard` | Base PBR surface, direct and indirect lighting and reflections |
 | `clearcoat` | Dielectric reflection, local light and sky with attenuation below the coat |
 | `glass` | Transparent pane or solid with angle-dependent opacity, refraction, highlights, fractional GI and dithered shadows |
-| `skin` | RGB diffuse wrap and backlit colour for shallow scattering |
-| `hair` | Two specular lobes along the V direction of the UVs, with partial backlighting |
+| `skin` | [Diffuse light spread under the surface](#skin), two highlight lobes, pore relief and light through thin parts |
+| `hair` | [Fibre reflection, transmission and coloured glints](#hair) along a root-to-tip direction, for every light |
 | `fabric` | Pigment-tinted grazing sheen and a softer diffuse edge |
 | `foliage` | Two-sided light transmission and damped metallic response |
+| `eye` | [Cornea refraction onto a deeper iris](#eyes), a darkened limbus and a sharp cornea highlight apart from the sclera |
 
-Each piece uses one family. Weight and layer roughness range from 0 to 1. Defaults are 1 and 0.18. The index of refraction `ior` ranges from 1 to 2.5, default 1.5. The shader uses this value for dielectric reflectance and, on glass, to [bend the view](lighting-depth.md#refraction) of the opaque scene behind it. Layer roughness blurs that view, and the glass colour tints it more along longer paths through the piece. Smooth glass also reflects the opaque scene around it. Skin and hair use local approximations. Retain PBR maps for variation within a surface. All families share one shader.
+Each piece uses one family. Weight and layer roughness range from 0 to 1. Defaults are 1 and 0.18. The index of refraction `ior` ranges from 1 to 2.5, default 1.5. The shader uses this value for dielectric reflectance and, on glass, to [bend the view](lighting-depth.md#refraction) of the opaque scene behind it. Layer roughness blurs that view, and the glass colour tints it more along longer paths through the piece. Smooth glass also reflects the opaque scene around it. Retain PBR maps for variation within a surface. All families share one shader.
 glTF scalar `KHR_materials_clearcoat`, `KHR_materials_transmission` and `KHR_materials_ior` are read on import. Transmission takes precedence when both optical layers are active. The report warns about separate coat or transmission maps the importer cannot represent. Override or clear the layer using `settings.materials.<name>.shading` with the desired values or `null`.
 
 ## Tiling and cutouts
 
 `uvMeters:[2,1]` gives a two-by-one-metre tile in local primitive space. Boxes use separate face dimensions. A plane uses X and Z. Cylinders, tubes and cones unwrap their measured perimeter and height and use planar dimensions for the caps. The cone's texture narrows with its surface. `size` contributes to physical tiling. Subsequent instance transforms can stretch the final result. `repeat` multiplies the UVs and defaults to 1. Imported geometry retains its own UV islands. Use the [geometry tools](geometry.md) for splines or arbitrary meshes.
 
-Legacy FBX materials can link an opacity image through `TransparentColor` and roughness through `ShininessExponent`. These auxiliary paths require a matching image name. A named override can supply a file or disable the link with `alpha:null`. The half-alpha cutout test is distinct from blended transparency. Coverage compensation applies only to the default 0.5 mask threshold, while all alpha layers weight colour and response by opacity when downsampling. No separate shadow texture is required.
+Legacy FBX materials can link an opacity image through `TransparentColor` and roughness through `ShininessExponent`. These auxiliary paths require a matching image name. A named override can supply a file or disable the link with `alpha:null`. The cutout test is distinct from blended transparency. All alpha layers weight colour and response by opacity when downsampling. No separate shadow texture is required.
+
+A cutout keeps its covered area at every mip, at the cutoff its material names. The cooker measures the share of the first level that passes the cutoff, as a bilinear sample would see it, and shifts each smaller level's alpha until the same share passes. The tile records the cutoff as a test level, and the colour, depth, motion, shadow and ID passes all test against that one level. A cutoff of 0.5 cooks as it always did, and tiles cooked earlier read as 0.5. Two more steps keep thin cards whole. Texels outside the triangles of a card are filled from its border for 1/32 of the map's edge before the mips are made, so clear ground does not thin the border. A card seen edge on takes up to four alpha samples along the stretched axis instead of one blurred sample. The alpha test is fixed, so a strand thinner than a pixel is either drawn or not: lashes at 0.055 lose about a quarter of their covered pixels between 1× and 8× reduction, where hair at 0.27 stays within 1%. `tests/character_coverage.py` measures this for any model.
+
+A test against a level that differs at every pixel would keep such a strand as a share of its pixels. It was weighed for cards and left out. It needs each mip to hold the share of texels that pass, which the fixed test cannot read, and a tile has one alpha plane. Its noise is about ±50% of a pixel at half coverage in any one frame and only settles across frames, in the colour, depth, shadow and ID passes alike, and a shadow map keeps no history to settle it in. Cards keep the fixed test. [Strands](#strands) use the changing test up close, where the temporal resolve settles it.
 
 The importer recognises masked materials named for leaves, fronds, foliage and grass. `settings.materials.<name>.foliage` can force or suppress that texture flag. Set `cutoff` for a region to a value from 0 to 1. Zero requests opaque treatment.
+
+## Relief maps
+
+A model material can carry three channels besides colour, normal, roughness and metalness: ambient occlusion, height and an anisotropy direction. The importer moves them into a relief map, a second material slot that only the forward program for detailed surfaces reads. A surface without one draws with the plain program and pays nothing for it.
+
+| Channel | From | Used for |
+| --- | --- | --- |
+| Occlusion | glTF `occlusionTexture` (red), an `_ao` member of a map archive, or `maps.occlusion` | Indirect diffuse light and environment reflections. The sun and lamps are not occluded by it. |
+| Height | `extras.psychoengine.height` as `{"index":N}` on the glTF material, or `maps.height` / `materials.<name>.height` naming an image. Red is read, white is the top. | Parallax |
+| Anisotropy | `KHR_materials_anisotropy`, or an `anisotropy` setting | [Anisotropy](#anisotropy) |
+| Blend mask | The `mask` of a `layer` setting | [Two-layer blend](#two-layer-blend) |
+| Scattering and cavity | `scattering` and `cavity` maps on skin | [Skin](#skin) |
+
+Height spans `heightMm` millimetres, 0 to 63.75, default 10, in quarter millimetres. Set it in the import settings for the whole model or for one material, or carry it in `extras.psychoengine`. `relief: false` keeps occlusion folded into the colour map as it was before and drops height and anisotropy. Skin and hair draw with their own program, which reads no relief map, so their occlusion stays in colour, and a lightmapped material keeps its occlusion in the lightmap; both are warned about when they carry height or anisotropy.
+
+```json
+{"visual":true,"materials":{"Wall":{"heightMm":24,"height":"wall_height.png"}}}
+```
+
+The relief map takes one more slot of the 128. Occlusion and the blend mask sit in its colour, height in the lossless fourth channel, and the anisotropy direction and strength in its response. Skin uses the colour's third channel for its scattering and the response's fourth for its cavity, and nothing else. The import report lists `relief.materials` with, per material, `occlusion`, `heightMm` (null without a height map) and `anisotropy` (`strength`, `rotation` and whether it has a `map`), plus `layer` on a material with a second layer and `scattering` and `cavity` on skin.
+
+**Parallax.** The standard profile marches the view through the height field: 8 steps seen head on, up to 32 at a grazing angle, and never more steps than the relief spans pixels. It then traces 8 steps toward the sun and darkens the point by the relief that rises over that ray, softly, so a low sun leaves the shadow of each brick in the joint beside it. The compact profile moves the texture once, by the height under the pixel, and casts no shadow. Neither runs where the whole relief spans less than half a pixel on screen. A view more grazing than 78° moves the texture no further than at 78°. Colour, normal, roughness and metalness are all read at the moved point.
+
+`renderer.report().shading` reports `occlusionMaps` and `parallax` with its `method` (`occlusion`, `offset` or `off`), `steps`, `shadowSteps` and `minimumPx`. A draw switches each off with `shading: {occlusionMaps: false}` or `{parallax: false}`. `graphics.forwardPrograms` in the report, and `metrics.graphics.forwardPrograms` on the presented player, counts opaque pieces by program, `plain`, `deep` and `living`, and lists in `clusters` the programs that draw clustered placements. Each program draws only its own placements from the shared cut.
+
+### Limits
+
+Parallax moves the texture, not the surface: silhouettes stay flat, the depth buffer and shadows cast on other surfaces keep the flat surface, and a cutout's edge is tested where the surface is, not where its texture moved. A cluster cut draws all its pieces with the most detailed program any of them needs. Surface assets imported on their own keep occlusion in their colour; only model materials get a relief map. The anisotropy direction travels in the lossy response channel and can turn by a few degrees. A bundle keeps one relief map per colour map, so two materials that share a colour map must share their relief map, second layer and heights too; the build names the asset that breaks this.
+
+### With other features
+
+- **Virtual tiles.** On a material whose colour streams as [virtual tiles](virtual-texturing.md), parallax marches the relief map, which keeps the conventional array, and reads colour, normal, roughness and metalness from the tiles at the moved point. The shading fixture checks that the moved texture is as sharp as the tiles hold and as far moved as with the array.
+- **Area lights.** A [rectangle or tube light](local-shadows.md#area-lights) widens a highlight by its size. A stretched highlight is widened by its own width along the stretch, so it keeps 88% of the energy of the round highlight under the same panel (87% compact), where it kept 44% before. The fixture checks it stays within 0.8 to 1.25 of the round one.
+- **Traced reflections.** [Mesh tracing](mesh-tracing.md) skips reflections whose Fresnel weight is under 0.04. A cornea is always traced, whatever its weight, so an eye shows a sharp catchlight of the room. Clearcoats still fall under the cutoff: a coat of weight 1 reflects about 0.04 head on, so it traces only toward grazing angles.
+
+## Two-layer blend
+
+A model material can carry a second layer, such as moss, dust, rust or paint, that covers it where a mask says. The layer has its own colour, normal, roughness and metalness. Set it in the import settings for the whole model (`maps.layer`) or for one material (`materials.<name>.layer`):
+
+```json
+{"visual":true,"materials":{"Wall":{"heightMm":24,"height":"wall_height.png",
+  "layer":{"color":"moss.png","normal":"moss_normal.png","roughness":0.9,"mask":"moss_mask.png","height":0.6,"sharpness":0.75}}}}
+```
+
+| Key | Value |
+| --- | --- |
+| `color`, `mask` | Images, required. Red of the mask is read: 0 bare, 1 covered. |
+| `normal` | An image, optional. |
+| `roughness`, `metallic` | An image, or a number 0 to 1. Default 1 and 0. |
+| `height` | 0 to 1: how far the material's height draws the layer into hollows before it covers what stands above them. Default 0.5 with a height map, and 0 without one. |
+| `sharpness` | 0 to 1: how quickly the edge goes from bare to covered. Default 0.5. |
+
+A glTF file can carry the same object as `extras.psychoengine.layer` on the material, with each image as `{"index":N}`, a texture of the file. The importer cooks the layer as a colour map of its own, one more slot, and puts the mask in the relief map, so a material with a second layer always has a relief map. The import report lists `relief.materials.<name>.layer` with the `maps` it got, `roughness`, `metallic`, `height` and `sharpness`.
+
+Where the mask is 0 the material draws as it would without the layer, and where it is 1 the layer replaces it. Between the two, a point is covered once `mask + height × (mask − material height)` passes one half, softened by the sharpness: mortar joints fill before brick tops. The blend reads the layer at the point parallax moved to, so the layer lies in the hollows the march found. Anisotropy fades under the layer.
+
+`shading.layerBlend` in the report says whether the draw used it, and `shading: {layerBlend: false}` draws the material bare. It is on in every profile.
+
+### Limits
+
+The mask comes from the relief map only. Vertex colour cannot drive the blend: its RGB tints the albedo and its alpha is coverage, cutouts and shadow opacity, and the one spare vertex byte belongs to skin and hair. A vertex mask needs a vertex channel neither uses, and the vertex format is not changed here. The material's colour factor and the piece's tint stay with the first layer. The layer is drawn only by the detailed program, so skin, hair, lightmapped materials and `relief: false` drop it with a warning. The layer keeps the conventional texture sizes and does not stream as virtual tiles. There are two layers, not more, and one mask.
+
+## Anisotropy
+
+Brushed metal and similar finishes reflect light in a highlight stretched across the brushing. `KHR_materials_anisotropy` on a glTF material is read on import: `anisotropyStrength`, `anisotropyRotation` in radians counter-clockwise from the texture's U direction, and `anisotropyTexture`, whose red and green hold a direction and blue a strength. An import can set it, or replace a file's, with `anisotropy` in `maps` or `materials.<name>`: `{"strength":0.8,"rotation":0,"map":"brushed_direction.png"}`, or `null` to clear it.
+
+The standard and clearcoat families take it. Following the extension, roughness along the direction grows toward 1 by the square of the strength, and roughness across it stays. The sun and every lamp use the anisotropic GGX lobe with the same shadowing and Fresnel as the round one, and the environment is read along a normal bent toward the stretched lobe, as in the extension's sample renderer. A clearcoat's own coat stays round over an anisotropic base. `shading.anisotropy` in the report lists the `lights` it applies to, and `shading: {anisotropy: false}` draws the round lobe.
+
+### Limits
+
+A model draws the direction in its vertex tangent frame (see [Vertex tangents](#vertex-tangents)), so it turns smoothly across triangles. A model without tangents, such as a package written before them, takes the direction from how U and V change across each triangle, and on a coarse curved mesh a strongly anisotropic highlight steps at triangle edges. Skin, hair, glass, fabric and foliage ignore anisotropy.
+
+## Vertex tangents
+
+Normal maps and anisotropy turn in a tangent frame: the unit tangent along the texture's +U and the bitangent up the image, toward −V, as glTF has them. A map's red tilts the normal along the tangent and its green along the bitangent, and an anisotropy direction or `anisotropyRotation` is read in the same frame, counter-clockwise from the tangent. Every model vertex carries the tangent and a handedness that turns `cross(normal, tangent)` into that bitangent, so the frame turns smoothly from triangle to triangle.
+
+Where the tangent comes from:
+
+- glTF `TANGENT` is kept as authored. A primitive drawn with a lightmap layout or a `KHR_texture_transform` has its tangents generated instead, because the authored ones describe other coordinates.
+- Everything else is generated when the model is stored, from its final texture coordinates: after any atlas or topology rebuild, before levels are reduced. As in MikkTSpace, each triangle's +U, laid into the plane of the vertex normal, is summed over the triangles around a corner, weighted by the angle each makes there. Corners with the same position, normal and coordinates share one sum, so a seam in colour or joints does not show. Triangles that mirror the texture sum apart, and the side with more angle sets the handedness. A vertex whose triangles have no extent in the texture gets no tangent.
+- Procedural `shape` primitives generate theirs when built.
+- Static merges and skinned rest-pose bakes turn tangents with the node, and a mirroring node turns the handedness over. Coarse levels and clustered pages keep whole vertices, so they keep the tangent; clustering needed no change.
+
+The vertex stage turns the tangent with the instance or its skin and passes it on, and the surface keeps it in the plane of the final normal, which morphs and deformation may have moved. Parallax still steps along screen gradients. Where a vertex has no tangent, a model falls back to a frame built from screen gradients, which is constant across each triangle and stretches with the texture. Scenery and terrain always use that frame. `shading.vertexTangents` in the report gives `enabled` and `bytesPerVertex`, and `shading: {vertexTangents: false}` draws models with the gradient frame.
+
+Before vertex tangents, a model's normal maps turned in a gradient frame that ran along −U and −V, because WebGPU's `dpdy` points down the screen, so a map's red tilted the normal the wrong way. Anisotropy read its direction along +U and +V, so a non-zero `anisotropyRotation` turned clockwise on the image. Models now read both as glTF defines, in either frame. Scenery's own tiles keep the old frame.
+
+### Measured
+
+The shading fixture's tangent row holds spheres of 8 rings and 16 segments. `tests/material-depth.mjs` draws each with the vertex frame and with the gradient frame, in both profiles at 960 by 540:
+
+| Reading | Vertex frame | Gradient frame |
+| --- | --- | --- |
+| Normal map tilting every normal 20° along +U: mean angle from the true sphere's tilted normal | 1.38° (95th percentile 2.99°) | 8.73° (10.96°) |
+| The same tilt along green: mean angle from a tilt up the image | 1.49° | 1.47° |
+| Brushed metal (strength 0.9, roughness 0.3): mean difference from the dense sphere's highlight in the same view, over its mean, standard | 0.063 | 0.128 |
+| The same, compact | 0.046 | 0.114 |
+| Pixel-to-pixel change across the brushed sphere, standard (dense sphere 0.029) | 0.036 | 0.044 |
+| The same, compact (dense sphere 0.023) | 0.024 | 0.031 |
+
+The vertex frame follows a coarse sphere within the 8-bit tangent's precision. The gradient frame's error is its constant frame per face and its stretch with the texture: this sphere's U spans twice the distance its V does.
+
+### Cost
+
+A vertex grows from 40 to 44 bytes: four signed bytes, the tangent's direction and its handedness. Weights and tangent share one vertex attribute as two words, because the instance takes locations 6 to 15 and a pipeline reads at most 16. The forward programs pass one more four-component varying.
+
+Measured before and after on two fixtures. Before is `main` at 1c7a6b6, its engine and client; after is this build. The shading rows author the scene as it was before its tangent row, so both builds hold the same models:
+
+| Fixture | Reading | Before | After |
+| --- | --- | --- | --- |
+| Shading | Brushed sphere package, 5,994 vertices over its two levels | 425,032 bytes | 449,008 bytes (+5.6%) |
+| Shading | Eye package | 246,930 bytes | 260,494 bytes (+5.5%) |
+| Shading | Exported model pages, raw and gzip | 766,960 and 233,985 bytes | 822,200 and 262,060 bytes |
+| Shading | GPU geometry: vertices, indices, instances, joints, morphs and cluster pool | 1,183,268 bytes | 1,238,516 bytes (+4.7%) |
+| Clustered relief | Cooked pages, raw and gzip | 3,632,368 and 1,124,910 bytes in 59 pages | 3,882,012 and 1,231,310 bytes in 61 pages |
+| Clustered relief | Resident before the eviction phase, Standard | 3,260,376 bytes in 58 pages | 3,490,216 bytes in 60 pages (+7.0%) |
+| Clustered relief | Peak geometry buffers, Standard | 14,372,336 bytes | 14,621,988 bytes (+1.7%) |
+
+A package grows by 4 bytes a vertex and keeps its indices, textures and manifest. Clustered pages fill their byte budget sooner, so the relief splits into two more pages and repeats the vertices they share, which is why it grows by a little more than its vertices do. A textured quad grows by 16 bytes.
+
+Forward pass time in milliseconds, median of the frames in each run, Apple M3 Max, Chrome 147 on Metal, 1280 by 720, the same two builds drawing the shading fixture's stages, whose spheres are models without maps. Runs alternate between the builds:
+
+| Stage | Profile | Before | After |
+| --- | --- | --- | --- |
+| Seven families | standard | 2.228 in all three runs | 2.294 to 2.359 |
+| Standard surfaces | standard | 1.638 to 1.704 | 1.704 to 1.769 |
+| Seven families | compact | 1.049 to 1.442 | 1.245 to 1.376 |
+| Standard surfaces | compact | 1.245 to 1.638 | 1.245 to 1.835 |
+
+In the standard profile every model pays 0.07 to 0.13 ms on this frame for the larger vertex and the extra varying: each run measured the after build one or two of the timer's 0.066 ms steps slower. The compact rows come from four alternating pairs; three earlier pairs changed GPU clock between runs and are left out. Their differences scatter from −0.13 to +0.33 ms, medians +0.10 and +0.03, so no compact cost stands out from the scatter. The frame itself costs nothing: the coarse brushed sphere drew 0.24 ms faster with the vertex frame than with the gradient frame in the standard profile, and 0.02 ms slower in the compact one (see [Profiles and cost](#profiles-and-cost)).
+
+### Limits
+
+- The tangent is stored in signed bytes, steps of about half a degree.
+- The atlas bake turns normal maps between flat per-triangle frames, and a model draws with the smooth vertex frame. On a strongly curved chart a baked normal map leans by the difference, at most half the angle between neighbouring faces.
+- Morph targets carry no tangent. The tangent is kept in the plane of the morphed normal, which holds where a morph bends the surface and not where it shears the texture across it.
+- Hair strands and fibres follow their flow direction, not the tangent.
+- Scenery and terrain keep the gradient frame, with a normal map's red along −U.
+
+## Eyes
+
+The `eye` family draws an eyeball whose base colour holds the sclera and, centred on the texture, the iris. `iris` is the iris's radius in texture units from the centre, 0.05 to 0.5, default 0.16. `depth` is how far the iris lies under the cornea's apex, as a share of that radius, 0 to 1, default 0.45. `ior` sets the cornea's index of refraction, 1.376 for a human eye; like every family it defaults to 1.5.
+
+```json
+{"materials":{"Eye":{"shading":{"family":"eye","iris":0.16,"depth":0.45,"ior":1.376}}}}
+```
+
+Over the iris the view refracts at the cornea and travels down to an iris that lies deepest at its centre, so the iris shifts away from the viewer at an angle and the cornea magnifies it a little head on. The rim of the iris darkens into the limbus. The iris is lit on a normal turned toward the eye's axis, which is found from how the surface normal turns across the texture, so it needs no extra data. The cornea is a clear coat of roughness 0.02 on the eyeball's own smooth normal over the iris and limbus: it gives a sharp highlight of the sun and lamps and a sharp reflection, while the iris beneath repeats neither. The sclera keeps the material's own roughness and highlight. MetaHuman eye parts import as this family.
+
+`shading.eyes` in the report says whether the draw used it, and `shading: {eyes: false}` draws an eye as a standard surface.
+
+### Limits
+
+The texture must be centred on the iris and laid out so that U and V turn the normal evenly, as a planar projection along the eye's axis does. There is no caustic on the iris and no light scattered inside the sclera. The cornea's bulge is not modelled in the silhouette.
+
+## Profiles and cost
+
+Relief maps, anisotropy, eyes, the two-layer blend, skin's own maps and vertex tangents are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
+
+A piece draws with one of three forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, and `living` for skin and hair. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map in its skin branch. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p player --test material_detail` checks.
+
+Forward pass time in milliseconds, Apple M3 Max, Chrome 147 on Metal, 1280 by 720, mean of the frames in each run, three runs of each build in alternating order. Both builds draw the shading fixture's two stages as they were before this work, so the frames are the same:
+
+| Stage | Profile | Before | After |
+| --- | --- | --- | --- |
+| Seven families | standard | 1.81 to 2.07 | 1.77 to 2.07 |
+| Standard surfaces | standard | 2.39 to 2.65 | 2.29 to 2.72 |
+| Seven families | compact | 1.84 to 1.88 | 1.87 to 2.04 |
+| Standard surfaces | compact | 2.05 to 2.43 | 2.16 to 2.38 |
+
+The ranges overlap and a run varies by about 0.3 ms, so no change in the cost of plain surfaces can be measured. The stages of the current fixture, which adds the detail row out of their view, measure 0.2 to 0.5 ms faster on the same build; that comes from the scene, not from a feature, and is left out of the comparison.
+
+Measured again on the combined build, with virtual tiles, traced reflections, area lights and local shadow maps merged in. One engine authored one fixture, the stages as they were before the two-layer blend and skin maps, and only the client differs: the merged build before this work's second round, and after it. Each session ran six to eight runs per client in rotating order, and each cell spans the medians of two or three sessions:
+
+| Stage | Profile | Before | After |
+| --- | --- | --- | --- |
+| Seven families | standard | 1.17 to 1.19 | 1.31 to 1.37 |
+| Standard surfaces | standard | 1.47 to 1.53 | 1.45 to 1.49 |
+| Seven families | compact | 1.51 to 1.60 | 1.63 to 1.67 |
+| Standard surfaces | compact | 1.71 to 1.92 | 1.74 to 1.76 |
+
+Plain surfaces cost what they did. The seven families stage gained about 0.1 ms in the standard profile, and clients built at each commit place it at the stretched highlight under area lights, 0.08 ms; a client without the skin-map read measures the same as the final one. The compact differences are inside the spread between runs.
+
+What each feature adds to the forward pass, as the median of twelve differences between alternating blocks of 48 frames with it on and off in one session:
+
+| Feature | View | Standard | Compact |
+| --- | --- | --- | --- |
+| Relief map, everything | Brick tile over about half the frame | +0.12 | −0.09 |
+| Parallax alone | The same | +0.14 | +0.07 |
+| Occlusion map alone | The same | −0.02 | −0.06 |
+| Anisotropy | Brushed sphere over about a quarter of the frame | +0.02 | 0.00 |
+| Eye | One eye over about half the frame | +0.09 | +0.10 |
+| Eye, combined build | The same, its cornea now traced | +0.30 | 0.00 |
+| Two-layer blend | Layered brick tile over about half the frame | +0.11 | −0.03 |
+| Skin maps | Skin tile over about a third of the frame | +0.09 | +0.09 |
+| Vertex tangent frame, against the gradient frame | Coarse brushed sphere over about a quarter of the frame | −0.24 | +0.02 |
+
+Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five; the vertex tangent row comes from a third. The same session measured the other features again at +0.11 standard and +0.04 compact for anisotropy, +0.21 and +0.06 for the eye, +0.12 and +0.03 for the blend and +0.03 and +0.02 for skin maps, inside the scatter of the earlier figures. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export.
+
+## Skin
+
+Skin is the `skin` family on a material: `settings.materials.<name>.shading = {"family":"skin"}`. The surface keeps its own base colour, normal and roughness maps.
+
+**Light under the surface.** One profile, the normalized diffusion of Christensen and Burley (2015), describes how far diffuse light travels before it leaves. Its shape `d` is 0.45, 0.09 and 0.072 mm for red, green and blue at full scale, and the mean distance is 2.5 `d`. `weight` scales these distances in sevenths, `round(7 × weight)` from 1 to 7, so the default of 1 is full scale and 0.57 gives four sevenths. The same profile is used in three ways.
+
+- Near the camera a screen pass spreads the light. The forward pass writes diffuse light on skin to its own `Rgba16Float` target, and the pass filters that target alone with 16 taps placed where the red profile holds equal energy. Each tap is weighed per colour by its distance on the surface, taken from its radius on screen and its step in depth, so light does not cross a silhouette. Two bodies in contact do not share light. The brightness of the base colour is divided out before filtering and restored after, so freckles and paint stay where they are. The result is added before any transparent surface draws. Highlights, eyes, hair, cloth and armour are not in that target and stay sharp.
+- At a distance the surface shader holds the profile integrated over the local curvature: Lambert with the terminator softened per colour, same total. Red sees the smoothest normal.
+- Between the two the blend follows the mean red distance in pixels, from 0.75, where the pass starts, to 2, where it carries all of it. Both sides compute the same number, so a face keeps its complexion as the camera moves.
+
+The pass does not run when no visible skin could reach 0.75 pixels, on the compact profile, in a diagnostic view, or on a draw that sets `shading.subsurface` to `false`. A world with no skin does not allocate the target, and nor does the compact profile. A project whose plugins request normals, object IDs and material IDs together leaves no room for it, and skin then uses the distant form at every range.
+
+**Highlights.** The two GGX lobes use 0.75 and 1.3 times the surface roughness, mixed 85 to 15. The normal-variance filter keeps highlights stable at a distance. At import, an explicit `roughness` on an active skin layer sets the surface roughness factor. Omit it to keep the model's factor. In both cases the roughness texture still multiplies that factor. An instance layer uses the existing surface roughness.
+
+`ior` sets the Fresnel curve. `skinSpecular` scales the reflected light from 0 to 1 without changing diffuse light, pore relief or scattering distance. Its default is 1. For example, `{"family":"skin","roughness":0.58,"skinSpecular":0.6}` on an imported material broadens the highlights of a smoother surface and keeps 60% of its reflection strength.
+
+On glTF skin, the importer reads `KHR_materials_ior.ior` and `KHR_materials_specular.specularFactor` unless the selected layer supplies the corresponding field. A zero factor turns reflections off. The import report warns about unsupported specular textures and tint. Reimport the model and rebuild the game to pick up these values from an existing file.
+
+**Pores.** The shader adds fine relief from tiling noise, about 21 mm to a tile whatever the unwrap. It bends the highlight normal, never the diffuse one, and dims the highlight in pores. Once the relief is smaller than a pixel it widens the highlight instead.
+
+**Scattering and cavity maps.** Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
+
+```json
+{"materials":{"Head":{"shading":{"family":"skin"},"scattering":"head_scatter.png","cavity":"head_cavity.png"}}}
+```
+
+They go in a relief map of their own, which the program for skin reads; skin's occlusion stays in its colour. The scattering share scales the profile in sevenths like `weight`, `round(7 × weight × share)` from 1 to 7, for the screen pass, the distant form and the light through thin parts alike. The cavity multiplies the dimming of the pore noise, on the sun's, the lamps' and the environment's highlights. `shading.skinMaps` in the report says whether a draw used them, and `shading: {skinMaps: false}` leaves them out. Other families warn that the maps are not used.
+
+The screen pass takes each pixel's spread from the pixel it filters, so where the scattering share changes sharply, light from a neighbour that scatters farther is spread as far as the pixel's own share allows.
+
+**Light through thin parts.** Each skin vertex stores how much body lies under it. The share of light that crosses is `¼e^(−s/d) + ¾e^(−s/3d)` per colour, so red passes first. The sun is tested for shadow on the far side. A lamp is looked up a second time only where the skin is thin enough to matter.
+
+The importer measures that depth at the rest pose: 12 rays into the body from each vertex, combined so that a sheet reads its own thickness and one long path cannot hide a short one. It stores 0.5 to 64 mm in the fourth normal byte, 18 steps to a doubling. A glTF primitive can supply it instead as `_THICKNESS`, one float per vertex in metres whatever the node's scale. A vertex left at zero is measured. The import report lists `skinThickness` with `vertices`, `authored`, `thinVertices` and `thinnestMm`.
+
+The fourth normal byte belongs to the family the import names. Set skin and hair there. A `shading` on an instance that turns another family's piece into skin finds no depth in it.
+
+Check it with the `skin` pass of `render.capture` or `view.diagnose`: red is thinness, green the share of scattering left to the screen pass and blue its reach in pixels. `shading.subsurface` in the renderer's report says whether the pass was `available`, whether the last frame `drawn` it and the `reachPx` that decided.
+
+## Hair
+
+Hair, beards, brows and lashes are the `hair` family on cards or a cap. `weight` is the share of the fibre response over the plain surface, `roughness` the width of the highlight along the fibre and `ior` the fibre's reflectance.
+
+**Direction.** A fibre needs a root-to-tip direction at every point. In order:
+
+1. `_FLOW` on a glTF primitive, three floats per vertex in the mesh's own space. It is stored as an angle around the vertex normal in the fourth normal byte and follows skinning.
+2. Otherwise the importer derives it from the texture: the direction in which V increases on each triangle, averaged at the vertex. Mirrored islands keep root to tip.
+3. Where a triangle's UVs collapse, the shader takes the direction of V from screen derivatives, checks it against the size of its own inputs, projects it onto the surface and falls back to a fixed tangent of the normal if nothing is left.
+
+The import report lists `fibreFlow` with `authored`, `fromUv`, `perPixel`, `collapsedTriangles` and `mirroredTriangles`.
+
+**Light.** Three paths after Marschner and others (2003): a narrow white highlight shifted towards the root, light passed through the fibre and a broader pigment-tinted glint shifted towards the tip. The sun and every lamp in the cluster each get their own highlight, shadow and falloff. Thin wisps and rims pass more light than a dense card facing the camera. The environment contributes one wide lobe.
+
+**Coverage.** Hair cards are cutouts and follow [the rules above](#tiling-and-cutouts).
+
+### Strands
+
+`groom` on a hair material grows strands on its cards at import. The cards are the guides: a strand runs from root to tip along one line of a card's texture, so V must run from root to tip, as it does for the direction above. Every strand point is tied to a card triangle and follows its bones and morph targets, so strands move with whatever moves the cards. Set it under `settings.materials[name]` for one material or at the top of the settings for every hair material.
+
+```json
+{"materials":{"Hair.long":{"shading":{"family":"hair","weight":0.66,"roughness":0.47},"groom":true}}}
+```
+
+`true` takes every default. An object changes some:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `strands` | by width | Strands to grow on this material. Without it a material grows 18 to a millimetre of card width, and all of a model's hair shares 12,000. |
+| `segments` | 6 | Straight pieces to a full-length strand. A strand takes up to four times as many where its card curves. |
+| `sagMm` | 1.5 | How far a straight piece may sink under a curved card before it is split. |
+| `widthMm` | 0.1 | Least width at the root. |
+| `cover` | 3.5 | Layers of strand over the cards. The width grows from `widthMm` until the strands cover the cards this many times. |
+| `widestMm` | 0.3 | Most the width grows to. |
+| `depthMm` | 2.5 | Strands sit up to this far above their card. |
+| `taper` | 0.4 | Share of the length over which a strand narrows to its tip. |
+| `clump` | 0.5 | How far strands lean into locks and sway, 0 to 1. |
+| `spread` | auto | Share of strands rooted part of the way down a card and that much shorter, 0 to 1. Cards wider than long take 0.65 and others 0. |
+| `pixels` | 280 | Width of the hair on screen at which the player draws its strands. |
+| `seed` | 1 | Changes the pattern. |
+
+Strands take their colour from the card's texture and stop where its paint does. Brows and lashes are too small to gain from them.
+
+The import report lists `groom` with `strands`, `cards` that grew some, `bare` strands dropped for lack of paint, `vertices`, `triangles`, `meanLengthMm`, `widthMm` after `cover` and `pixels`. Strands live in the detailed level and are not in the reduced one. At about a kilobyte a strand they are the larger part of a character's detailed level, so grow them on characters seen in close-up.
+
+The cards always draw and always cast the hair's shadow. Once the hair is `pixels` wide and its detailed level has loaded, strands fade in over the cards across eight frames. They go again below 0.82 of that width. Each strand is a ribbon turned to face the camera, never drawn thinner than a pixel. It is lit as part of its lock: its card's normal says which side the light is on, from any view. A thinner strand covers that share of its pixels by a pattern that changes every frame and settles in the temporal resolve. Nothing of hair changes at play distance.
+
+`shading.strands:false` on a draw leaves strands out. The compact profile never draws them. `shading.strands` in the renderer's report gives `enabled`, `drawn`, `parts`, `triangles` and `widestPx`. `tests/character-skin.mjs --feature strands` draws an exported stage with and without them and checks these rules.
+
+`tests/character_stage.py` lights any character GLB with fixed cameras under snow daylight, firelight, a low sun from behind and a torch carried round the head, and writes matched frames per engine build. With `--export` it also seals a web build that `tests/character-skin.mjs` draws with the skin pass on and off. `--export-view portrait play21` seals one more build per named view with the camera held there, for the desktop player, which takes no camera from a script.
+
+`tests/character-timing.mjs` draws that build from a portrait of each character, the dialogue view, three play distances and an empty view, and writes GPU time per frame, frame intervals and memory for each. The desktop player reports the same two close-up states under `metrics.graphics.closeUps`.
+
+**Cost.** Opaque skin and hair draw with a forward program of their own. Their lighting is a large share of the surface shader, and one program holding all of it shaded every other surface more slowly, 0.7 ms a frame at 2560 by 1440 on the adapter measured. The program for everything else is compiled without it.
+
+Whole-frame GPU time in milliseconds, median of each view, for four characters on one adapter (Apple M3 Max, Chrome on Metal, 2560 by 1440, standard profile). "Close-ups off" is the same build with `shading.subsurface` and `shading.strands` false.
+
+| View | Before | After, close-ups off | After |
+| --- | --- | --- | --- |
+| Portrait, one face fills the frame | 4.9 to 5.2 | 5.2 to 5.7 | 6.7 to 7.1 |
+| Dialogue, from 2 m | 5.2 | 5.5 | 6.1 |
+| Play, the party from 16 to 26 m | 4.9 | 4.9 to 5.0 | 4.8 to 4.9 |
+| No character in view | 4.1 | 4.5 | 4.1 |
+
+The 95th percentile sits 0.1 to 0.9 ms above the median with a character in view, on every build. After, the 99th percentile of a portrait is 7.3 to 7.8 ms. At 1280 by 720 every view on every build reads 3 to 5 ms and the builds cannot be told apart. Neither close-up feature draws at play distance, and play reads within 0.2 ms of what it did across two sessions.
+
+Memory for the same four characters goes from 307 to 368 MiB at 2560 by 1440, from 140 to 180 MiB at 1280 by 720, and from 88 to 121 MiB on the compact profile. Strand geometry is 33 MiB of that on every profile, because it is part of the detailed level, whose buffers are sized when the world loads. The skin target is the rest: 28 MiB at 2560 by 1440, 7 MiB at 1280 by 720 and none on compact.
+
+`tests/character_desktop.py` plays the held views in the desktop player and records what it reports. The player presents with the display and chooses 120 or 60 Hz from the GPU time it measures, and the GPU clocks to the load, so a reading there says which rate a run held and little about cost: 4 to 6.6 ms at 120 Hz and 10 to 12 ms at 60 Hz for the same work. On the same machine at 1920 by 1080 with the resolution held, twelve runs of each view on each build:
+
+| View | Before | After |
+| --- | --- | --- |
+| Portrait, runs held at 120 Hz | 9 of 12 | 6 of 12 |
+| Portrait, median reading at 120 Hz | 6.0 | 6.0 |
+| Play from 21 m, runs held at 120 Hz | 9 of 12 | 10 of 12 |
+| Play from 21 m, median reading at 120 Hz | 5.6 | 6.3 |
+
+Twelve runs do not separate nine from six, and the portrait is the view to watch. The player also sizes its frame to the time it measures, and that was held here so the builds drew the same pixels. Memory there goes from 228 to 276 MiB.
+
+Run `tests/character-timing.mjs` on a stage before and after a change to these shaders to see whether the figures still hold.
+
+## Character exports
+
+A character GLB needs nothing new to import. Everything below is optional, and a file without it reads as it did before: families come from the import settings, hair direction from the UVs, skin depth from the mesh, and no strands grow.
+
+| In the file | Form | Read as | Without it |
+| --- | --- | --- | --- |
+| Base colour texture | sRGB, alpha in the fourth channel | Colour. Bake no lighting or scattering tint into skin. Alpha is coverage on a `MASK` material. | The material's colour factor |
+| `alphaCutoff` on a `MASK` material | 0 to 1 | The level every pass tests coverage at, and the level the mips keep their covered area at | 0.5 |
+| Normal texture | Linear, tangent space, green up as glTF has it | The mapped normal. On skin it lights diffuse and highlights; pores are added on top for highlights alone. `flipGreen` reads the other convention. | The vertex normal |
+| Occlusion, roughness, metallic texture | Linear: occlusion in red, roughness in green, metallic in blue | Roughness sets both skin highlights and the width of the hair highlight | The material's factors |
+| `TEXCOORD_0` on hair cards | V grows from root to tip | Fibre direction, and the line each strand follows | Direction from screen derivatives |
+| `_FLOW` on a hair primitive | `VEC3` of floats, the mesh's own space before any node transform, any length | Root-to-tip direction at the vertex. It follows skinning. A vector with no part in the surface leaves the vertex to its UVs. | Direction from the UVs |
+| `_THICKNESS` on a skin primitive | `SCALAR` float, metres whatever the node's scale | Depth of body under the vertex, stored from 0.5 to 64 mm. Zero leaves the vertex to be measured. | Measured at the rest pose |
+| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `relief` and `heightMm`, and a `height` texture as `{"index":N}` | The import settings |
+| `KHR_materials_anisotropy` on a material | Strength, rotation and texture | [Anisotropy](#anisotropy) on the standard and clearcoat families | Round highlights |
+
+Positions are in metres on glTF's axes. Material names are matched exactly.
+
+A material can carry its own settings, so a character keeps its skin and hair wherever it is imported:
+
+```json
+{"name":"Example.hair","alphaMode":"MASK","alphaCutoff":0.27,
+ "extras":{"psychoengine":{"version":1,
+   "shading":{"family":"hair","weight":0.66,"roughness":0.47},
+   "groom":{"strands":4000,"widthMm":0.08}}}}
+```
+
+`shading`, `groom`, `relief` and `heightMm` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
+
+`tests/character_payload.py` writes such a file, with a head, hair cards and both attributes, imports it and checks the report. Use it as the pattern for an exporter:
+
+```sh
+python3 -B tests/character_payload.py --engine ./pe --keep target/example-character.glb
+```
+
+[Scattering and cavity maps](#skin) have a slot in skin's relief map. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. Region masks and wrinkle maps have no slot:
+
+- A mask over skin would drive a second layer such as makeup. The [two-layer blend](#two-layer-blend) puts its mask in the same relief map, but the program for skin does not draw the second layer.
+- Wrinkle maps need two more normal maps, one stretched and one compressed, a mask of up to four face regions, and a weight per region each frame from the face's animation. That is three slots and per-instance weights, which no free relief channel holds.
+
+Paint freckles, lips, scars and cosmetics into the base colour and roughness.
 
 ## Check a build
 
@@ -44,3 +408,5 @@ REPORT=target/light-stage FRAMES=target/light-stage-view W=1280 H=720 node tests
 ```
 
 The script compares the seven families with a second row of standard surfaces under matching lights. The camera switches with Space. It checks the actual family counts, samples 14,071 pixels per surface at this resolution and verifies that all six specialised layers alter the image. Indirect light and spatial variation can affect even the control surface. The measurement detects a missing response and cannot certify an exact BRDF.
+
+It then opens the same build in the test harness, in both profiles, and draws the fixture's detail row, out of view of both stages, with each material depth feature on and with it off. The models come from `tests/fixtures/shading.assets`, written by `tests/fixtures/material_depth_assets.py`, which `scripts/author.py` imports before the scene. A brick tile with a 24 mm height map must move its texture under parallax, shadow its own joints from a low sun in the standard profile and not in the compact one, and lose at least 15% of its indirect light to its occlusion map while its direct light changes by less than 0.5%. A brushed metal sphere's highlight must be more than three times as wide as it is tall under the sun and under a lamp, and round within 30% without anisotropy, and its reflection of the surroundings must change. Through an eye's cornea the pupil must look larger, the limbus must darken the iris, the cornea's highlight must be crisp and lie over the iris, and the iris must keep less than 70% of the specular light it shows as a standard surface. On the tangent row, a coarse sphere's normal map must tilt within 3° of the true sphere's on average, and within 5° at the 95th percentile, and less than half as far off as with the gradient frame; its green must tilt up the image in either frame; and the coarse brushed sphere must differ from the dense one by less than 70% of what the gradient frame leaves, with smaller steps between faces. The readings go to `material-depth.json` in `FRAMES`.

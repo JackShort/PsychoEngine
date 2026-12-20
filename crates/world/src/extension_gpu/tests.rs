@@ -203,7 +203,8 @@ fn deformation_variant_and_storage_budget(){
 #[test]
 fn linked_forward_variant_validates(){
     let prefix=[include_str!("../../../player/src/shaders/global.wgsl"),
-        illumination::NATIVE_LOCAL,illumination::NATIVE_SUN,""].join("\n");
+        illumination::NATIVE_LOCAL,illumination::NATIVE_SUN,
+        include_str!("../../../player/src/shaders/trace.wgsl"),""].join("\n");
     let src=deformation::link(include_str!("../../../player/src/shaders/main.wgsl").to_owned());
     assert!(!src.contains("/*OE_STREAM"));
     let code=format!("{prefix}{src}");

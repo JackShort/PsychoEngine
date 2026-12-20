@@ -1,0 +1,230 @@
+# Traced meshes for indirect light and reflections
+
+On the standard profile the renderer traces rays against the triangles of a level's static opaque geometry, in a compute-friendly hierarchy that runs on the WebGPU baseline. Three consumers use it: the irradiance probe update, whose rays now stop at real surfaces and take their colour; glossy reflections, which find off-screen and hidden static geometry where they used to fall back to the 18 × 18 box reflection probes or the sky; and lamp shadows that fall back to proxies, which now see through hollow meshes. Skinned, moving and deforming meshes, foliage, blended and cut-out surfaces keep the box proxies, and the compact profile uses only box proxies.
+
+## Switch it off for one draw
+
+```js
+r.draw(game, JSON.stringify({eye, target, fov, shading: {meshTracing: false}}))
+```
+
+As with the other [lighting depth](lighting-depth.md) features, the member can only remove work: the compact profile cannot be asked to trace. `renderer.report().shading.meshTracing` holds:
+
+| Field | Meaning |
+| --- | --- |
+| `requested` | The profile and the draw allow tracing. |
+| `enabled` | The last draw traced meshes: tracing was requested and the level holds traced rows. |
+| `probeVisits`, `reflectionReachM`, `reflectionRoughness`, `reflectionVisits` | The profile values in the settings table below. |
+| `scene` | What the level holds: `instances`, `models`, `triangles`, `rows`, `capacityRows`, `bytes`, `buildMs`, `cookedTrees` (model trees fitted from a plan in the package), `coveredScenery`, `refusedTriangles` and `rowBudget`. `unavailable` says why there is nothing to trace. |
+| `timing` | `indirectMs` of the indirect pass, which holds every probe and box reflection update, and `forwardMs` of the forward pass, which holds the traced reflections, with the frame they were measured on. Neither is the tracing alone: compare a draw with `meshTracing: false`. |
+
+## Design
+
+Three representations were considered for the WebGPU baseline.
+
+**Mesh signed distance fields**, as in Lumen's software path. Each mesh gets a distance volume at cook time and a global field merges them near the camera. Cone and sphere tracing are cheap and give soft visibility. Against it: a wall thinner than a voxel disappears, which is the leak this work set out to remove; colour needs a separate surface cache, a second large system; per-mesh volumes need 3D textures, and the forward shader already sits near the portable limit of 16 sampled textures per stage; and a distance field cannot give a mirror reflection a sharp edge.
+
+**A triangle hierarchy traced in compute.** Exact hits on the actual surfaces, a colour per triangle, and nothing but storage buffers. Each ray pays for a divergent walk of the tree. Memory grows with triangles, at about 1.8 rows of 48 bytes per triangle in the scenes measured below.
+
+**A hybrid**, distance fields for long diffuse rays and triangles for short rays and mirrors, is the best quality for the cost at scale but needs both systems built, stored and kept in step.
+
+The renderer uses the **triangle hierarchy**. It matches the existing box hierarchy closely enough to reuse its storage: the probe pass already binds seven of the eight storage buffers a WebGPU stage may use, and the traced rows share the 48-byte layout of the box rows, so they sit in the same buffer after the box rows and add no binding. Hollow and concave shapes, which the box proxies fill in, come out right, and reflections can show sharp outlines.
+
+The hierarchy has two levels. Each model has one triangle tree in model space, built with a binned surface area heuristic (12 bins on each axis, at most 4 triangles per leaf). One instance tree in world space places the models. Both trees are stackless and depth first: each node holds the row after its subtree, so a ray that misses a node jumps ahead and a ray that enters it reads on. An instance leaf holds the inverse of its world matrix, its tint, emission, model and the source tag; a ray is moved into model space once per instance. Triangle rows hold one corner, two edges, the colour, emission and whether the triangle is single- or two-sided. A model whose welded triangles close a volume is single-sided, so a ray from inside it knows it is inside; open surfaces are two-sided. Models of the same kind share a tree: every plain box shape of a level, whatever its size or colour, is one tree placed many times.
+
+### Native ray queries
+
+wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, native only and marked experimental. Its back ends turn it on for Vulkan, for Direct3D 12 at ray tracing tier 1.1 with shader model 6.5, and for Metal devices that support ray tracing. Where the adapter offers it, the desktop player requests it, which also means accepting wgpu's experimental-features token, and traces the probe update pass through it (`crates/player/src/ray_query.rs`, `shaders/trace_native.wgsl`):
+
+- Each traced model becomes one bottom-level structure of its triangles, in model space, and each placement one instance of it, with the placement's matrix, in a top-level structure.
+- A second buffer holds one row per placement slot with its tint and emission, then every model's triangle rows in the order of its geometry. An instance's custom data is the row of its model's first triangle, so a hit reads the same row the walk would.
+- The linker renames the walk to `mesh_trace_walk` and adds a `mesh_trace` that takes the same arguments and keeps its rules. A shadow ray weighs each candidate and passes the back faces of closed models; any other ray takes the nearest hit, with the normal turned to face the ray and the triangle's colour times the placement's tint.
+- Both the structures and the buffer are sized for the rows the level loaded with, so replacing models rebuilds them in place without new bindings. The build is recorded just before the next probe update.
+
+Everything else stays as it was: the browser, the compact profile, and in the forward pass the traced reflections and the traced lamp shadows still run the walk. Probe hits light themselves with lamps whose visibility also calls `mesh_trace`, so inside the probe pass those shadow rays use the hardware as well. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` counts the `models`, `instances` and `triangles` built, the `bytes` of the row buffer, and a `reason` when they did not fit; it is `null` on the walk. `device.rayQueries` says whether the device has the feature.
+
+## What is traced
+
+The trees hold the resident coarse geometry of the level, gathered when it loads. The shape of each model's tree comes cooked in the package (see [cooked tree shapes](#cooked-tree-shapes)); the builder in `crates/art/src/trace.rs` builds any tree the package does not describe.
+
+- **Model parts** whose entity has no controller and is visible, with probe lighting on, no rig, no deformation and full opacity. Within such a part, a piece is traced unless it is skinned, morphed, attached to a node, a hair tress, blended, cut out or transmissive. Imported pieces take their vertex colour times their material colour and the average of their colour map, tinted by the part; shapes take the part's colour. Emission follows the part.
+- **Scenery** from the base page, when every triangle of an entity is in a solid material class. Instanced and moving scenery stays out.
+
+The box proxies of a traced piece stay in the box hierarchy, marked by a flag in the sign of their emission. Probe rays and lamp shadows skip them. The compact profile still reads them, and probe relocation reads them with the check described under indirect light.
+
+| | Compact | Standard | Film |
+| --- | --- | --- | --- |
+| Traced rows | none | up to 196,608 for model parts and 65,536 for scenery | as standard |
+| Triangles in one model | | 65,536 | 65,536 |
+| Steps of one probe ray | | 4,096 | 8,192 |
+| Reflection reach | | 48 m | 96 m |
+| Reflection roughness | | full to 0.2, none from 0.42 | full to 0.22, none from 0.45 |
+| Steps of one reflection ray | | 1,024 | 4,096 |
+| Steps of one lamp shadow ray | | 1,024 | 4,096 |
+
+A step is one node or one triangle test. A ray that runs out keeps its nearest hit so far. A model that does not fit keeps its box proxies whole, and the report counts its triangles in `refusedTriangles`. The buffer holds 8,192 box rows and the level's traced rows, at most 12.4 MiB.
+
+### Cooked tree shapes
+
+When it compiles a package, the cooker (`crates/art/src/trace/cook.rs`) gathers the same triangles the player will trace, from the base page's coarse geometry, and plans one tree for each model and set of traced pieces, and one for the scenery. A plan records only the order of the triangles and the shape of the tree, in base64 in the scene manifest's `traced` member: 19.8 KB of text for the courtyard's 9 models and 5,100 triangles, 50.4 KB for the showcase's 25 models and 13,124 triangles. At load the player checks that a plan names each of its triangles once, then computes every node's bounds from the triangles. A plan that does not suit the triangles can only make the walk slower, never give a wrong hit. Where the package has no plan, or the plan does not fit, the player builds the tree as before, so packages cooked before plans existed still load. The instance tree is small and is still built at load.
+
+Fitting is about ten times faster than building: 2 ms against 24 ms natively for a 60,000-triangle model. In the browser the courtyard's trees now take 0.7 to 0.9 ms at load instead of 4.7 ms, and the showcase's 1.0 to 1.2 ms instead of 7.4 ms. The cooker plans every still placement's model without reading a shape's finish, so a glass shape gets a plan the player never uses: the showcase package holds 25 plans, and the player fits 22 trees, as many as it traces, leaving the plans of its three glass shapes unused.
+
+### Streaming and moving placements
+
+Traced rows are copies. The player writes them into the occluder buffer when the level loads or its models are replaced, from the coarse geometry that stays resident for the whole level; for a clustered model that is its hierarchy's root clusters, which come first in each piece's foundation, before its support spans and the coarser apex levels drawn at distance. No row points into the cluster page pool, so evicting or compacting pages cannot leave the traced trees reading stale data, and pages that stream in later do not change what is traced.
+
+A skinned model is not traced, whether or not it keeps a cluster hierarchy: it has a rig, and its pieces carry a skin. A placement with a driver or a body anywhere above it is not traced, whatever the kind of body. That includes moving placements that keep their cluster hierarchy: they trace, shadow and reflect as their box proxies, up to 24 boxes from the cooked voxel grid or else their bounds, which move with them every frame. A model with both still and moving placements is traced at its still placements only.
+
+## Indirect light
+
+Each probe ray first walks the box hierarchy, skipping covered proxies, then the traced hierarchy, and keeps the nearer hit. Sixteen threads share each probe, each tracing every sixteenth of its rays, and the first sums them. With one thread a probe, every ray waited on its own chain of dependent node reads: in the courtyard the indirect pass took 0.8 ms with boxes alone and 2.6 ms traced. It now takes 0.2 to 0.26 ms with boxes and 0.6 to 0.66 ms traced. The box-only path gains as well. A traced hit takes the triangle's colour. Its bounce light comes from the visibility-weighted probe field at the hit, not from the nearest probe as box hits do: the nearest probe to a point inside a thin-walled room can stand outside it. With the nearest probe, the floor inside the fixture's sealed pipe read 0.0077; with the field it reads 0.0023, the same as the box control. A ray that meets the back of a closed surface returns no light and counts a fifth of its length in the probe's depth moments. A probe more than a quarter of whose rays end inside closed surfaces is marked invalid.
+
+Probe relocation still moves a probe out of a proxy box, except out of a covered one: there it first casts one ray up through the traced meshes and moves the probe only if that ray leaves through a back face. The fixture pipe's proxy is a ring of eight boxes around a square channel; a probe inside one of those boxes, which is inside the pipe's hollow, stays where it is.
+
+## Reflections
+
+Opaque surfaces trace one ray along the reflected direction, spread by roughness and turned per pixel and with the temporal jitter. A hit replaces the box-projected reflection probes, lit with the sun and its shadow, lamps and the probe field; a miss keeps the box probes and the sky. The weight fades with roughness, over the last quarter of the reach, and with the size of the reflection in the pixel: where the reflection's weight is under 4 percent in every channel nothing is traced, and it reaches full weight at 10 percent. This leaves out the head-on reflections of most dielectrics. A clear coat traces its own ray, mirrored about the coat's normal without the base layer's anisotropy and weighted by the coat's Fresnel term times its weight. An eye's cornea does the same about the eyeball's smooth normal. Both reflect about 2 to 4 percent head-on, so like other dielectrics they reach the 4 percent threshold only toward grazing angles; their head-on catchlights come from lamps and the reflection probes.
+
+The screen-space reflection march in the composite runs as before. Where it misses, it used to blend toward a probe estimate; with traced reflections active it keeps the forward result, which already holds the traced hit.
+
+## Lamp shadows
+
+A lamp with proxy shadows, the default `shadow: "proxy"`, and a mapped lamp's face that has no atlas view both walk the box hierarchy. That walk now skips covered proxies, then casts one shadow ray through the traced hierarchy from the lamp toward the shaded point. The ray stops at the first surface it meets from outside and passes the back faces of closed models, so a lamp inside a closed housing still shines out of it, as the box walk allows. Forward shading, fog and the probe update all use this visibility. Lamps with shadow maps keep them; the maps already see the real triangles. The walk is in `trace_walk.wgsl`, linked with the native light sources.
+
+## Path-traced reference
+
+`await renderer.referenceFrame(game, JSON.stringify({samples, bounces, reset}))` path traces the committed frame for ground truth. It is a diagnostic, like `diagnosticFrame`, not a way to draw: it needs a committed real-time frame at the game's tick and no film, and it returns numbers. Each call adds `samples` paths a pixel (default 16, at most 65,536); samples keep accumulating while the camera, sun, tick, size, lamp and box counts and `bounces` (default 12, at most 64) stay the same, and `reset` starts again. The result holds four `Float32Array`s of four floats a pixel, linear RGB and the standard error of the luminance, −1 where no surface is, and a JSON `report` with `samples`, `surfacePixels`, `msPerSample` and the scene counts:
+
+| Estimate | Compare with the channel | What it is |
+| --- | --- | --- |
+| `probe` | `bounce` | Light arriving from every surface and the sky, without the sun and lamps directly, as cosine-weighted radiance (irradiance over π): what the probe field stands for. |
+| `reflection` | `reflection` | Specular light reflected toward the eye, from the GGX lobe of the pixel's `reflectance` and `lobe` channels. The real-time channel holds what the box probes, sky and traced hits give it, before ambient occlusion. |
+| `lamps` | `lampIrradiance` | Irradiance from lamps, with their shadows, before diffuse reflectance. |
+| `color` | `color` | The whole radiance toward the eye. Compare under 36 a channel, where the forward diagnostic clamps it. |
+
+The reference starts where the diagnostic raster replay of the frame starts (`diagnostics/raster.rs`): the replay draws the normal, base colour, reflectance, lobe and glow of the nearest surface, so primary visibility and materials match the real-time frame exactly. From each pixel the compute pass `shaders/reference.wgsl` follows paths through the same scene the probes trace: the floor and terrain heights, the box proxies that are not covered, rigid oriented leaves and the traced triangles, which it walks even when the draw switched tracing off. Secondary surfaces are Lambertian with the triangle's or box's colour and emission. At every vertex it samples the sun, with its cloud shadow, and one lamp chosen in proportion to its unshadowed power, and casts a shadow ray to it. Point and spot lamps use the real-time falloff and beam; rectangle, tube and sphere lamps are sampled over their area or solid angle. Rays that leave the scene take the sky. After the first bounce, Russian roulette ends paths in proportion to their throughput. The specular estimate samples visible GGX normals and weighs them with Schlick's Fresnel and the height-correlated Smith term; the diffuse uses the real-time diffuse colour, `base × (1 − 0.698 × metal)`. All sampling is unbiased, apart from the limits below.
+
+What the reference does not model:
+
+- Textures past the first surface: a traced hit has its triangle's colour, which is the vertex colour times the piece's average texture colour, as the probes see it.
+- Objects that are not traced: skinned, moving and deforming models, foliage and anything else outside the traced set count as their box proxies, as the probes see them.
+- Glass, transmission, translucency, water and cut-outs: every first surface is opaque, and the raster replay draws only the nearest surface.
+- Clear coat, sheen, skin scattering, hair, anisotropy and relief at the first surface: it shades a single GGX lobe over a Lambertian base.
+- Fog, the atmosphere between surfaces, clouds other than their shadow on the sun, and screen-space effects: bloom, exposure and tone mapping are left out of the numbers too.
+- Lamps exactly: a lamp's window is taken at the distance from its centre, as the real-time renderer takes it; a tube is a line with its radius as a near limit; a lamp's glow is not a surface paths can hit. Shadow-mapped and proxy-shadowed lamps alike cast real shadow rays through the traced scene.
+- Paths longer than `bounces`.
+
+`tests/mesh-tracing.mjs` compares the reference with the real-time frame at every staged camera of each scene passed after the first folder, drawn traced and with box proxies, after 150 frames. Per estimate it reports, over the pixels with a surface: `bias`, the summed real-time luminance over the reference's, less one; `error`, the summed absolute difference over the reference's luminance; `noise`, the reference's summed standard error over its luminance, which also sets a floor under `error`; and `within`, the share of pixels within a quarter of the reference, allowing two standard errors. Every estimate must converge to `noise` under 0.15, and traced lamp irradiance must stay within 5 percent of the reference.
+
+Results on the same machine as the measurements below, at 960 × 540, standard profile, 1,024 paths a pixel, as bias / error in percent; — where no lamp lights the view:
+
+| Scene | Camera | Probe light, traced | Probe light, boxes | Reflection, traced | Reflection, boxes | Lamps, traced | Lamps, boxes | Whole, traced | Reference noise: probe / reflection / whole |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Courtyard | `interior` | −15 / 17 | −9 / 14 | −18 / 29 | −16 / 40 | −1 / 3 | −1 / 3 | −6 / 8 | 6 / 5 / 2 |
+| Courtyard | `courtyard` | −7 / 11 | −8 / 11 | −29 / 55 | −30 / 56 | −1 / 2 | −1 / 2 | −5 / 9 | 4 / 5 / 2 |
+| Courtyard | `far_domain` | +6 / 9 | +7 / 10 | +9 / 40 | +3 / 47 | −1 / 2 | −2 / 3 | −5 / 7 | 3 / 4 / 1 |
+| Courtyard | `contacts` | −5 / 13 | −5 / 13 | +29 / 71 | +28 / 70 | −1 / 1 | −1 / 1 | −5 / 12 | 4 / 5 / 1 |
+| Showcase | `glass_ssr` | +9 / 21 | +35 / 39 | −18 / 31 | +15 / 109 | −1 / 2 | −2 / 3 | −10 / 47 | 10 / 4 / 2 |
+| Showcase | `water_caustics` | +18 / 24 | +17 / 23 | +17 / 73 | +17 / 73 | — | — | +9 / 14 | 3 / 5 / 2 |
+| Showcase | `volumetrics_clouds` | +0 / 14 | −1 / 14 | +51 / 86 | +51 / 86 | — | — | +11 / 21 | 4 / 6 / 3 |
+| Showcase | `bokeh_dof` | −21 / 36 | −16 / 38 | +5 / 91 | +10 / 99 | +0 / 2 | +1 / 3 | +0 / 15 | 7 / 8 / 1 |
+| Showcase | `motion_blur` | +9 / 14 | +9 / 14 | +56 / 93 | +56 / 93 | — | — | +7 / 24 | 3 / 5 / 2 |
+
+What the numbers say:
+
+- **Lamp light and shadows** are within about 1 percent of the reference in every view that has lamps, and the error per pixel is 1 to 3 percent. With box proxies the bias reaches 2 percent. The courtyard's lamps all have shadow maps, so there this checks falloff, beams, area integration and the maps more than traced shadow rays.
+- **Probe light** is off by −21 to +18 percent overall and by 9 to 36 percent per pixel. Tracing makes the largest difference where hollow and thin shapes stand close to the camera: in `glass_ssr` the box proxies overestimate it by 35 percent and the traced probes by 9. Inside the courtyard's room the traced probes are darker than the reference, by 15 percent, and further from it than the boxes, at 9 percent. That room is lit through its doorway, and the coarse probe grid samples that light at few points; why the traced probes lose more of it was not looked into.
+- **Reflections** are the weakest estimate: 29 to 93 percent per pixel, and fewer than 60 percent of pixels within a quarter of the reference in every view. Tracing cuts the error where off-screen surfaces stand close, from 109 to 31 percent in `glass_ssr` and from 40 to 29 percent in the courtyard's room; elsewhere it changes little. In the open views the real-time reflection is 51 to 56 percent too bright. The channel is taken before ambient occlusion, which darkens it in the frame, and the reference reflects the ground and walls where the box probes and sky do not; which of the two accounts for more of the excess was not measured.
+- **The whole frame** is within −10 to +11 percent. Its per-pixel error is largest in `glass_ssr`, 47 percent, where the reference draws the glass as opaque.
+
+Each view took 3 to 25 ms a sample, 3 to 25 seconds for 1,024 samples; rooms cost the most, since their paths live longest.
+
+
+## Measurements
+
+The fixture ran in Chrome 147 on an Apple M3 Max (40-core GPU) through WebGPU on Metal, at 960 × 540, standard profile. Each reading is a 5 × 5 pixel mean of resolved linear light, 90 frames after clearing the probes.
+
+| Case | Traced | Box control |
+| --- | --- | --- |
+| Floor in the middle of an open pipe, luminance | 0.0087 | 0.0033 |
+| Floor 2.8 m inside its open end | 0.0162 | 0.0087 |
+| Floor in the middle of the same pipe sealed with 12 cm caps | 0.0023 | 0.0021 |
+| Open ground beside the pipe | 0.414 | 0.422 |
+| Red panel above the frame, reflected in a metal floor: red minus the larger of green and blue, inside its image | 2.02 | 0.146 |
+| The same, 1 m outside its image, mean of both sides | 0.009 | 0.012 |
+| At night, a lamp with proxy shadows on the axis 1 m outside one end of the pipe: a wall 2.4 m past the other end, lit through the edge of the hollow, mean of two spots | 0.053 | 0.0074 |
+| The same wall on the axis | 0.055 | 0.051 |
+| Ground beside a pipe with a lamp inside it | 0.011 | 0.0086 |
+| Ground 2.5 m beyond that pipe's open end | 0.026 | 0.019 |
+
+The box proxy of the pipe is a ring of eight boxes, a sixth of the pipe's width thick, around a square channel. The box control still leaves the pipe's inside almost black; why the open channel does not light it was not looked into. Traced, the inside is lit through the open ends and falls off away from them; sealed, it is as dark as the control. The traced reflection of the panel is about 14 times as strong as the box-probe estimate and stops at the panel's outline: the ratio of inside to outside is 221 against 12 for the control. The lamp outside the pipe throws a round patch of light on the wall; the box control throws the shape of the ring's square channel, so light that passes close to the pipe's wall is lost. A lamp inside the pipe lights the ground beside it no more than the control does, and lights the ground beyond the open end a little more, through the full width of the hollow. In the compact profile every reading is identical with and without `meshTracing`.
+
+GPU time on the same machine at 1280 × 720, standard profile, from each scene's own camera, as traced − box control. Two runs are shown: the cost section of `tests/mesh-tracing.mjs` (median of 192 frames per variant, the variants alternating in six rounds) and ten alternating rounds of 30 frames. Chrome rounds timestamps to about 0.07 ms, and other work shared the GPU, so the box-only frame total itself moved by 0.4 ms between runs. The frame total is shorter than the sum of the passes because they overlap.
+
+| Scene | Traced rows (bytes) | Fit at load | Indirect pass | Forward pass | Frame |
+| --- | --- | --- | --- | --- | --- |
+| [Courtyard benchmark](../tests/fixtures/bench-courtyard.psy), 45 instances, 5,100 triangles | 9,218 (442 KB) | 0.7–0.9 ms | 0.26 → 0.66 and 0.26 → 0.59 ms: **+0.33 to +0.39 ms** | 3.08 → 3.15 and 2.75 → 2.69 ms: **−0.07 to +0.07 ms** | 4.52 → 4.33 and 4.13 → 3.80 ms: **no increase measured** |
+| [Showcase](../tests/fixtures/v030-showcase.psy), 107 instances, 8,556 triangles | 15,425 (740 KB) | 1.0–1.2 ms | 0.26 → 0.39 and 0.20 → 0.33 ms: **+0.13 ms** | 1.11 → 1.18 and 1.05 → 1.05 ms: **0 to +0.07 ms** | 4.26 → 4.13 and 3.67 → 4.00 ms: **−0.13 to +0.33 ms** |
+
+The first version cost the courtyard +1.0 to +1.6 ms a frame: +1.5 to +1.8 ms in the indirect pass and +1.0 to +1.6 ms in the forward pass. Sharing each probe between sixteen threads took the indirect pass's traced share down to the figures above. The forward pass's share fell into the noise in the same change, though the forward pass gained work, the traced lamp shadows. Its old excess was most likely time spent overlapping the long probe pass. Before that change four other cuts were measured, each in three or more alternating rounds, and none moved a pass by more than the timestamp step: tracing only the fine probe level, lighting probe hits from the nearest probe instead of the probe field, skipping reflections whose weight is under 8 percent, and a quarter of the step limits. None was kept.
+
+In the desktop player on the same machine, through Metal, at 1280 × 720 from each scene's opening camera, `tests/ray_queries.py` compares the probe update through native ray queries with the compute walk (`PSYCHOENGINE_RAY_QUERY=off`), alternating in four rounds. Pass times are medians of the frames each variant drew; the ranges include two earlier runs of the same comparison.
+
+| Scene | Built | Indirect pass, walk → ray queries | Forward pass, walk → ray queries | Same image |
+| --- | --- | --- | --- | --- |
+| Courtyard | 9 models, 45 instances, 5,100 triangles; 553 KB of rows | 0.563 → 0.499 ms: **−0.06 to −0.10 ms**, 11 to 16 percent | 4.88 → 4.85 ms | 0.04 steps of 255 apart, two walk runs 0.003 |
+| Showcase | 22 models, 107 instances, 8,556 triangles; 926 KB of rows | 0.310 → 0.301 ms: **−0.01 to −0.04 ms**, 3 to 12 percent | 4.76 → 4.71 ms | 0.01 steps apart, two walk runs 0.61 |
+
+The hardware saves less than the traced share of the pass, which the browser measured at 0.33 to 0.39 ms in the courtyard: each probe ray still walks the box hierarchy in software first, and lights its hit with the sun's shadow, the lamps and the probe field, none of which the ray query replaces. The forward pass does not change, since its traced reflections and lamp shadows still walk. The ray-query row buffer takes 553 KB and 926 KB on top of the walk's rows, which stay in the occluder buffer for the forward pass; the acceleration structures' own memory is not reported. The compact profile, with nothing traced, builds an empty top-level structure and draws without errors.
+
+The indirect pass traces 27,504 probe rays and 2,400 box reflection probe rays a frame on the standard profile, whichever representation is on; traced, each ray also walks the triangle hierarchy, and each that ends on a traced surface reads the probe field there. In the forward pass a traced reflection lights its hit with the sun and its shadow, every lamp and the probe field, and each lamp with proxy shadows casts one shadow ray. Switching traced lamp shadows off alone took about 0.07 ms off the indirect pass in the showcase and in the lighting-depth fixture, whose lamps have proxy shadows. In the forward pass the difference was within run-to-run noise. The courtyard's lamps all have shadow maps.
+
+### Limits
+
+- The package carries the shape of each model's tree, not its rows; the player gathers the triangles and fits the bounds at load, and builds the instance tree there.
+- Only static opaque geometry is traced. Skinned characters, moving or driven objects, prototype instances, foliage, glass, cut-out and blended surfaces keep their box proxies, so they light, reflect and shadow lamps as boxes. A hollow moving object still fills in. A placement with a static body is left out too, though it never moves.
+- Colour is per vertex times the piece's average texture colour. A texture's pattern does not appear in bounce light or traced reflections.
+- Scenery is traced only for entities whose every triangle is in a solid class, as one world-space model. Its row count is estimated before the build; if the estimate is short the scenery is not traced at all.
+- Replacing models at run time traces the new set only if it fits in the rows the level loaded with. Otherwise `scene.unavailable` says so and probes use the box proxies until the level loads again. Editing a controller-less entity at run time does not rebuild the trees.
+- The probe grid is coarse. Light still bleeds through thin walls from the interpolation in shading near a wall: in the sealed pipe the inside of the wall reads 2.4 percent of the open ground traced and 2.7 percent in the box control.
+- A reflection takes one ray. Rough reflections up to roughness 0.42 are noisy without temporal accumulation, and the traced hit is lit without its own specular response.
+- Box hits and traced hits are separate walks, so a ray pays for both.
+- Native ray queries trace only the probe update pass, and only in the desktop player. Traced reflections and lamp shadows in the forward pass, and every browser, run the compute walk.
+
+## Verification
+
+```sh
+cargo test --locked -p art trace
+cargo test --locked -p player traced
+cargo test --locked -p player quality
+cargo test --locked -p player covered_proxies
+cargo test --locked -p player shaders_share_the_probe_lanes
+cargo test --locked -p player static_opaque_parts
+cargo test --locked -p player --test wgsl
+cargo test --locked -p player shapes_and_placements
+cargo test --locked -p player ray_query_probe_shader
+cargo test --locked -p player reference_shader
+python3 scripts/author.py tests/fixtures/mesh-tracing.psy --out target/mesh-tracing
+node tests/mesh-tracing.mjs target/mesh-tracing
+```
+
+The Rust checks build hierarchies and compare a CPU walk of the packed rows, written to match the shader, with a brute-force test of every triangle, for placed, scaled, rotated and mirrored models. They check that a cooked plan survives the manifest's text, fits only the triangles it describes and gives the same rows as a build, that a package cooked before plans existed still loads, and that the shaders' probe lanes and use bits match the Rust constants. They check the escape links of every subtree, the inside test of closed and open models, the packing of colour, emission and sides, the build time and size of a 60,000-triangle model, instance offsets after assembly, row budgets, which scenery is covered, which model parts are traced and that their proxies are flagged, that flagged proxies keep their emission, and the profile settings and overrides.
+
+The [fixture](../tests/fixtures/mesh-tracing.psy) has five rows. A hollow pipe, 12 m long and 4 m across, lies on open ground in the sun: the traced draw must light the floor in its middle at least twice as brightly as the box control, keep the open ground within 15 percent, and stay darker in the middle than near the open end. The same pipe sealed with caps must stay within a quarter of the box control inside, under 3 percent of the open ground and under half the open pipe's middle. Two more pipes stand at night with lamps whose shadows fall back to proxies. A lamp on the axis outside one end must light two spots on a wall beyond the other end, reached only through the edge of the hollow, at least 2.5 times as brightly as the box control. The wall on the axis must stay within a quarter of the control, the pipe's inside at least nine tenths of it, and the ground beside the lamp within 15 percent. A lamp inside the other pipe must light the ground beside it less than 1.5 times as brightly as the control, and the ground beyond its open end at least nine tenths as brightly. The model report must count 13 instances of 2 models and 2 cooked trees. A red emissive panel hangs above the frame over a mirror-smooth metal floor: its traced reflection must be at least 1.5 times the box-probe estimate and four times brighter inside its mirrored outline than 1 m outside it, with twice the contrast of the control, and floor away from the image must keep its light within 15 percent. The compact profile must draw every reading the same with and without `meshTracing` and report the trace unavailable. Pass more authored folders after the first to measure the traced and box draws of other scenes, as in the cost table above:
+
+```sh
+python3 scripts/author.py tests/fixtures/bench-courtyard.psy --out target/bench-courtyard
+node tests/mesh-tracing.mjs target/mesh-tracing target/bench-courtyard
+```
+
+The same extra folders get the reference comparison described under [Path-traced reference](#path-traced-reference), at every camera the scene stages, with `REFERENCE_SAMPLES` paths a pixel (default 1,024). Results go to `mesh-tracing.json` in the first folder, with screenshots in its `mesh-tracing-standard` and `mesh-tracing-compact` folders, and for each staged camera the tone-mapped reference and traced frame as `reference-<camera>-reference.png` and `reference-<camera>-traced.png` in the scene's folder.
+
+The native comparison needs the desktop player beside the engine:
+
+```sh
+./scripts/build.sh && scripts/native.sh
+python3 tests/ray_queries.py target/bench-courtyard target/v030-showcase
+```
+
+It exports each folder as a desktop game, plays it in a window from its opening camera with ray queries and with `PSYCHOENGINE_RAY_QUERY=off`, alternating in four rounds, and reads the pass timestamps the player keeps in `metrics.graphics.gpu`. Where the adapter offers ray queries, the hardware run must have built every placement and triangle the scene traces, report no errors, and draw the same image as the walk. Runs of either path settle in one of a few slightly different states, two runs of the walk in the courtyard differing by 2.4 steps of 255 on average or by 0.004, so the check pairs the closest captures, taken at the same tick: the closest hardware and walk captures must differ by less than twice the closest two walk captures plus half a step, with the share of pixels more than 8 steps apart under twice theirs plus 1 percent. Results go to `target/ray-queries/ray-queries.json`.

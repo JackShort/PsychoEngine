@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use world::grading::{Grade, Optics, srgb};
+use world::grading::{Grade, MAX_HEADROOM, Optics, srgb, srgb_extended};
 
 fn range(min: f32, max: f32) -> Value {
     json!({"type":"number","minimum":min,"maximum":max})
@@ -71,6 +71,12 @@ pub fn inspect(p: &world::Project, rev: &str, a: &Value) -> Result<Value> {
     let exposure = number("exposure", env.exposure)?;
     let fov = number("fov", cam.map_or(50., |c| c.fov))?;
     let height = number("height", 1080.)?;
+    // One is SDR: the picture an SDR surface shows.
+    let headroom = number("headroom", 1.)?;
+    ensure!(
+        (1.0..=MAX_HEADROOM).contains(&headroom),
+        "headroom must be in [1,64]"
+    );
     ensure!(
         (0.0..=64.).contains(&exposure),
         "exposure must be in [0,64]"
@@ -84,7 +90,7 @@ pub fn inspect(p: &world::Project, rev: &str, a: &Value) -> Result<Value> {
         .map(|o| o.compile(fov, height))
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let transform = grade.compile();
+    let transform = grade.compile().with_headroom(headroom);
     let mut rows = vec![];
     let defaults =
         json!([{"rgb":[0,0,0]},{"rgb":[0.18,0.18,0.18]},{"rgb":[1,1,1]},{"rgb":[4,4,4]}]);
@@ -124,14 +130,21 @@ pub fn inspect(p: &world::Project, rev: &str, a: &Value) -> Result<Value> {
             (Vec2::from_array(uv) - 0.5).length_squared(),
         );
         let display = linear.to_array().map(srgb);
-        rows.push(json!({"index":i,"rgb":s.rgb,"uv":uv,"depthMeters":s.depth_meters,"blurRadiusPx":radius,
+        let mut row = json!({"index":i,"rgb":s.rgb,"uv":uv,"depthMeters":s.depth_meters,"blurRadiusPx":radius,
            "linearDisplay":linear.to_array(),"sRGB":display,"rgb8":display.map(|v|(v*255.).round()as u8),
-           "atWhite":linear.to_array().map(|v|v>=1.)}));
+           "atWhite":linear.to_array().map(|v|v>=1.)});
+        if headroom > 1. {
+            // What an extended-range surface receives, and what reaches its peak.
+            row["encoded"] = json!(linear.to_array().map(srgb_extended));
+            row["atPeak"] = json!(linear.to_array().map(|v| v >= headroom * 0.999));
+        }
+        rows.push(row);
     }
     Ok(
         json!({"revision":rev,"grade":grade,"optics":optics,"fov":fov,"height":height,
-         "exposure":exposure,"exposureMultiplier":exposure*grade.stops.exp2(),"rows":rows,
-         "input":"scene-linear sRGB D65 after spatial filters","output":"sRGB D65 before grain and UI",
+         "exposure":exposure,"exposureMultiplier":exposure*grade.stops.exp2(),"rows":rows,"headroom":headroom,
+         "input":"scene-linear sRGB D65 after spatial filters",
+         "output":if headroom > 1. {"extended sRGB D65, 1 at SDR white, before grain and UI"} else {"sRGB D65 before grain and UI"},
          "excluded":["sharpen","bloom","lens gather","grain","UI"]}),
     )
 }

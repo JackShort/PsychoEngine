@@ -55,7 +55,7 @@ For a direct A/B check, put two players and a sealed asset directory beneath one
 node tests/visual_samples.mjs --root=target/check --content=app --reference=reference --client=candidate --actors=240 --out=target/check/report
 ```
 
-The [paired evidence](evidence/visual-samples.json) covers five locally prepared model routes without modifying their scripts, plugin modules or placements. Each route ran both profiles in Chromium with WebGPU at 640 × 360. All 60 observations matched the prior player on authoritative state, audit clocks and submission counts. The rendered object IDs, material IDs, depths and motion vectors matched byte for byte. Every observed frame had 240 visible placements, 3,840 submitted parts and 23,040 triangles.
+The paired comparison covered five locally prepared model routes without modifying their scripts, plugin modules or placements. Each route ran both profiles in Chromium with WebGPU at 640 × 360. All 60 observations matched the prior player on authoritative state, audit clocks and submission counts. The rendered object IDs, material IDs, depths and motion vectors matched byte for byte. Every observed frame had 240 visible placements, 3,840 submitted parts and 23,040 triangles.
 
 | Route | Pose evaluations at tick 48 | Uploaded bytes at tick 48 |
 |---|---:|---:|
@@ -71,7 +71,7 @@ The native planner test additionally compares complete joint rows, instance data
 
 Run the same comparison with `--ticks=0,48 --width=1280 --height=720 --timing=120`, then repeat with the reference and candidate reversed and `--strict=0` to disable the new-counter requirement on the old build. Use separate output directories. Each browser runs 24 warmup draws and 120 measured draws in Standard. The camera stays fixed. Interpolation sweeps 40 fractions of tick 48, and the simulation digest must stay unchanged. The second half of the pair reverses the order to reduce the effect of machine load.
 
-The table shows mean milliseconds per draw over 240 observations per build and row. Instance preparation is part of CPU draw time. The evidence file includes medians, 95th percentiles and the per-run means for instance preparation.
+The table shows mean milliseconds per draw over 240 observations per build and row. Instance preparation is part of CPU draw time.
 
 | Other browser work | Route | Instance preparation, prior → shared | CPU draw, prior → shared |
 |---|---|---:|---:|
