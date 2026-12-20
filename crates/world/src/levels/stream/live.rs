@@ -335,6 +335,15 @@ impl Arcade {
                     Live::mark(&mut live.absent, id, false);
                 }
             }
+            for &(start, end) in &content.trees {
+                if end > start + 1 {
+                    for child in &content.entities[start + 1..end] {
+                        if !world::mobile(&child.components) && self.poses.contains_key(&child.id) {
+                            self.release_actor(&child.id)?;
+                        }
+                    }
+                }
+            }
             // A home cell that leaves forgets who was missing from it.
             let gone = live.absent.iter().filter(|id| w.home(id) == Some(c)).cloned().collect::<Vec<_>>();
             for id in gone {
@@ -422,6 +431,45 @@ impl Arcade {
                 at[1] += content.ground.height(local[0], local[2]);
                 self.insert_actor(e, at, e.components.transform.rotation, tick)?;
                 count += 1;
+            }
+            // Also install static child colliders from nested Scene Graph prefabs at composed world poses.
+            for &(start, end) in &content.trees {
+                if end <= start + 1 {
+                    continue;
+                }
+                let root = &content.entities[start];
+                let r_local = root.components.transform.translation;
+                let mut r_at = place(c, r_local, live.origin, size);
+                r_at[1] += content.ground.height(r_local[0], r_local[2]);
+                let r_q = glam::Quat::from_array(root.components.transform.rotation).normalize();
+                let mut frames: Map<&str, (glam::Vec3, glam::Quat, glam::Vec3)> = Map::new();
+                frames.insert(
+                    root.id.as_str(),
+                    (
+                        glam::Vec3::from_array(r_at),
+                        r_q,
+                        glam::Vec3::from_array(root.components.transform.scale),
+                    ),
+                );
+                for child in &content.entities[start + 1..end] {
+                    let (pt, pq, ps) = child
+                        .parent
+                        .as_deref()
+                        .and_then(|pid| frames.get(pid).copied())
+                        .unwrap_or((glam::Vec3::from_array(r_at), r_q, glam::Vec3::ONE));
+                    let tr = &child.components.transform;
+                    let wt = pt + pq * (ps * glam::Vec3::from_array(tr.translation));
+                    let wq = (pq * glam::Quat::from_array(tr.rotation).normalize()).normalize();
+                    let ws = ps * glam::Vec3::from_array(tr.scale);
+                    frames.insert(child.id.as_str(), (wt, wq, ws));
+                    if !self.poses.contains_key(&child.id)
+                        && child.components.driver.is_none()
+                        && child.components.body.as_ref().is_some_and(|b| b.kind == crate::BodyKind::Static)
+                    {
+                        self.insert_actor(child, wt.to_array(), wq.to_array(), tick)?;
+                        count += 1;
+                    }
+                }
             }
             let back = live.parked.iter().filter(|p| p.at.cell == c).map(|p| p.id.clone()).collect::<Vec<_>>();
             for id in back {
