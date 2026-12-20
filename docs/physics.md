@@ -293,7 +293,41 @@ From Rust, an animation system uses these calls and keeps ownership of the skele
 | `drive(world, Some((pose, drive)))` | Pull every joint toward a target pose with springs given as a natural `frequency` in Hz, a `dampingRatio` and an optional `maxAcceleration`. `None` returns the body to limp. |
 | `exit(world)` | Disable the parts again. |
 
-An animation system written in Rust can drive the parts directly. It has `pose` for the simulated bones, `drive` for powered ragdolls and partial strength, `enter` with velocities for a seamless switch, and named joints (`<prefix>.<bone>.joint`) for per-joint tuning. `Ragdoll::link` builds the link and `physics::ragdoll::Bones` is the `PoseSource` that the game tick passes to the animation side. The [character-animation plugin](../plugins/character-animation) keeps its own physical-motion solver for now.
+An animation system written in Rust can drive the parts directly. It has `pose` for the simulated bones, `drive` and `drive_profile` for powered ragdolls with per-region/per-bone strength, `enter` with velocities for a seamless switch, and named joints (`<prefix>.<bone>.joint`) for per-joint tuning. `Ragdoll::link` builds the link (including per-part region, parent, joint name, inertia, rest angle and damping metadata) and `physics::ragdoll::Bones` is the `PoseSource` that the game tick passes to the animation side. The [character-animation plugin](../plugins/character-animation) keeps its own physical-motion solver for now.
+
+### Active (powered) ragdolls, partial-body blending and impact triggers
+
+Active ragdolls, per-bone/per-region physics weights and deterministic impact triggers can be configured either declaratively on the scene entity under `components.Ragdoll` or dynamically from gameplay under `animation.ragdoll`:
+
+```json
+{
+  "Ragdoll": {
+    "blendIn": 0.1,
+    "blendOut": 0.4,
+    "drive": {
+      "frequency": 10.0,
+      "dampingRatio": 0.85,
+      "maxAcceleration": 80.0,
+      "regions": {"upperArm": {"frequency": 2.0, "dampingRatio": 0.5}},
+      "bones": {"Head": {"frequency": 14.0, "dampingRatio": 1.0}}
+    },
+    "weights": {
+      "default": 0.0,
+      "regions": {"chest": 0.7, "upperArm": 1.0}
+    },
+    "impactTrigger": {
+      "impulse": 12.0,
+      "regions": ["chest", "head"],
+      "blendIn": 0.05,
+      "impulseScale": 0.75
+    }
+  }
+}
+```
+
+- **Powered motor springs (`drive`)**: On every tick while `phase` is `simulated`, the simulation evaluates the actor's pure animated pose (without the ragdoll overlay) and calls `Link::drive`, tuning each linked ragdoll joint's implicit angular spring (`frequency` in Hz `0..=30`, `dampingRatio` `0..=100`, optional `maxAcceleration` in rad/s² `0..=1000000`) to track that animated pose dynamically. Per-region (`pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin`, `foot`) and per-bone overrides allow hit reactions or limp limbs while the rest of the body fights gravity. Set `"drive": null` to go completely limp.
+- **Partial-body physics blend (`weights`)**: Multiplies the ragdoll's overall blend weight per region or bone (`0..=1`) during pose evaluation. Legs can remain 100% animated (`default: 0`) while an upper body or injured arm blends into simulated physics (`regions: {"upperArm": 1.0}`).
+- **Deterministic impact triggers (`impactTrigger`)**: When an entity carries `components.Ragdoll` or arms `animation.ragdoll.impactTrigger` (with `phase:"armed"`), the simulation inspects every contact after `step_bodies`. If a non-sensor contact on the actor (or any linked ragdoll part matching `regions`/`bones`) exceeds `impulse` N·s (`0.001..=1000000`), the simulation automatically activates the ragdoll from the actor's animated pose with inherited bone velocities, applies the impact impulse scaled by `impulseScale` (`0..=2`) to the nearest hit part, records `lastImpact` in actor state, and emits a deterministic `ragdoll.impact` event (`{actor, other, impulse, region, node, point, normal}`) visible in `run.events`. All active drive, weight and impact state is stored in actor snapshots for bit-for-bit seek, restore and native/Wasm replay.
 
 A hard landing can open a ragdoll joint by a few hundredths of a radian or about a centimetre for a tick or two before it closes again. The limits are met at rest.
 

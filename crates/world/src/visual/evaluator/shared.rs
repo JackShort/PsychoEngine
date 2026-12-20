@@ -27,13 +27,17 @@ impl ClipTime {
         if layers.active()
             || sample.animation.is_some_and(|a| {
                 a.transition.is_some()
+                    || a.inertialize.is_some()
                     || a.locomotion.is_some()
                     || a.graph.is_some()
                     || a.ragdoll.is_some()
                     || !a.look.is_empty()
                     || !a.ik.is_empty()
+                    || a.fbik.is_some()
+                    || !a.constraints.is_empty()
                     || !a.layers.is_empty()
                     || !a.morphs.is_empty()
+                    || a.expressions.is_some()
             })
         {
             return None;

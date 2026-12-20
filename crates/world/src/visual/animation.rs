@@ -101,6 +101,588 @@ impl Default for Ik {
         }
     }
 }
+pub const MAX_FBIK_EFFECTORS: usize = 16;
+pub const MAX_BONE_LIMITS: usize = 64;
+pub const MAX_CONSTRAINTS: usize = 32;
+pub const MAX_INERTIALIZE_CHAIN: usize = 2;
+
+/// Transition style between clips/states.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransitionMode {
+    /// Traditional two-pose crossfade (evaluates outgoing and incoming clips).
+    #[default]
+    Blend,
+    /// Velocity-preserving C² quintic inertialization (single-pose evaluation after cut).
+    Inertialize,
+}
+impl TransitionMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Blend
+    }
+}
+
+/// One frozen clip sample at a cut boundary, used once to compute the initial
+/// pose/velocity offset for inertialization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CutSample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<String>,
+    pub seconds: f32,
+    pub rate: f32,
+    #[serde(default = "yes_bool", skip_serializing_if = "is_yes_bool")]
+    pub looping: bool,
+    #[serde(default = "full_mix", skip_serializing_if = "is_one_f32")]
+    pub weight: f32,
+    /// True when `seconds`/`rate` are in Presentation units (scaled by `Playback::speed`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scaled: bool,
+}
+
+/// Serializable cut-boundary state for single-pose inertialization decay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Inertialize {
+    pub serial: u32,
+    pub elapsed: f32,
+    pub duration: f32,
+    pub from: Vec<CutSample>,
+    pub to: Vec<CutSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Box<Inertialize>>,
+}
+
+impl Inertialize {
+    pub fn step(&mut self) -> bool {
+        self.elapsed = advance(self.elapsed, 1.);
+        self.elapsed < self.duration
+    }
+    pub fn chain(
+        prior: Option<Box<Self>>,
+        serial: u32,
+        duration: f32,
+        from: Vec<CutSample>,
+        to: Vec<CutSample>,
+    ) -> Box<Self> {
+        fn trim(node: Option<Box<Inertialize>>, depth: usize) -> Option<Box<Inertialize>> {
+            let mut n = node?;
+            if depth == 0 || n.elapsed >= n.duration {
+                return None;
+            }
+            n.prior = trim(n.prior, depth - 1);
+            Some(n)
+        }
+        Box::new(Self {
+            serial,
+            elapsed: 0.,
+            duration,
+            from,
+            to,
+            prior: trim(prior, MAX_INERTIALIZE_CHAIN),
+        })
+    }
+    pub(crate) fn subframe_from(current: Option<&Self>, old: Option<&Self>, t: f32) -> Option<Box<Self>> {
+        if t >= 1. {
+            return current.cloned().map(Box::new);
+        }
+        match (current, old) {
+            (Some(now), Some(before)) if now.serial == before.serial => {
+                let mut out = now.clone();
+                out.elapsed = before.elapsed + (now.elapsed - before.elapsed) * t;
+                Some(Box::new(out))
+            }
+            (Some(now), _) => {
+                // Fresh cut on this tick (elapsed == 0): stay at 0 across the tick boundary.
+                Some(Box::new(now.clone()))
+            }
+            (None, Some(before)) if advance(before.elapsed, 1.) >= before.duration => {
+                let mut ended = before.clone();
+                let next = advance(before.elapsed, 1.);
+                ended.elapsed = before.elapsed + (next - before.elapsed) * t;
+                (ended.elapsed < ended.duration).then(|| Box::new(ended))
+            }
+            (None, _) => None,
+        }
+    }
+}
+
+/// Multi-effector full-body IK configuration (`animation.fbik`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Fbik {
+    #[serde(skip_serializing_if = "is_yes_bool")]
+    pub enabled: bool,
+    pub root: String,
+    pub effectors: Vec<FbikEffector>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<BoneLimit>,
+    #[serde(skip_serializing_if = "is_default_fbik_iters")]
+    pub iterations: u8,
+    #[serde(skip_serializing_if = "is_default_fbik_damping")]
+    pub damping: f32,
+    #[serde(skip_serializing_if = "is_default_pelvis_shift")]
+    pub pelvis_shift: f32,
+    #[serde(skip_serializing_if = "is_default_pelvis_twist")]
+    pub pelvis_twist: f32,
+    #[serde(skip_serializing_if = "is_one_f32")]
+    pub weight: f32,
+    #[serde(skip_serializing_if = "is_default_fbik_tolerance")]
+    pub tolerance: f32,
+}
+impl Default for Fbik {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            root: String::new(),
+            effectors: vec![],
+            limits: vec![],
+            iterations: 10,
+            damping: 0.65,
+            pelvis_shift: 0.35,
+            pelvis_twist: 0.5,
+            weight: 1.,
+            tolerance: 1e-3,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct FbikEffector {
+    pub node: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain_root: Option<String>,
+    pub target: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pole: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "is_one_f32")]
+    pub weight: f32,
+    #[serde(skip_serializing_if = "is_one_f32")]
+    pub rotation_weight: f32,
+    #[serde(skip_serializing_if = "is_one_f32")]
+    pub pull: f32,
+    #[serde(skip_serializing_if = "is_one_f32")]
+    pub priority: f32,
+}
+impl Default for FbikEffector {
+    fn default() -> Self {
+        Self {
+            node: String::new(),
+            chain_root: None,
+            target: [0.; 3],
+            rotation: None,
+            pole: None,
+            weight: 1.,
+            rotation_weight: 1.,
+            pull: 1.,
+            priority: 1.,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoneLimit {
+    pub node: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swing: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist_axis: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hinge_axis: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hinge: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub stiffness: f32,
+}
+impl Default for BoneLimit {
+    fn default() -> Self {
+        Self {
+            node: String::new(),
+            swing: None,
+            twist_axis: None,
+            twist: None,
+            hinge_axis: None,
+            hinge: None,
+            stiffness: 0.,
+        }
+    }
+}
+
+/// Target for an `aim` constraint: either a world-space point or a rig node with optional local offset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ConstraintTarget {
+    Point([f32; 3]),
+    Node {
+        node: String,
+        #[serde(default, skip_serializing_if = "is_zero3")]
+        offset: [f32; 3],
+    },
+}
+impl Default for ConstraintTarget {
+    fn default() -> Self {
+        Self::Point([0.; 3])
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConstraintSpace {
+    #[default]
+    Local,
+    Model,
+}
+impl ConstraintSpace {
+    fn is_default(&self) -> bool {
+        *self == Self::Local
+    }
+}
+
+/// Declarative post-pose rig constraint (`animation.constraints`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Constraint {
+    Aim {
+        node: String,
+        target: ConstraintTarget,
+        #[serde(default = "axis_z", skip_serializing_if = "is_axis_z")]
+        axis: [f32; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_axis: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        world_up: Option<[f32; 3]>,
+        #[serde(default = "pi_limit", skip_serializing_if = "is_pi")]
+        limit: f32,
+        #[serde(default = "full_mix", skip_serializing_if = "is_one_f32")]
+        weight: f32,
+    },
+    ParentSpace {
+        node: String,
+        /// Driving rig node name, or `"@world"` for world space.
+        parent: String,
+        #[serde(default, skip_serializing_if = "is_zero3")]
+        offset_translation: [f32; 3],
+        #[serde(default = "ident_quat", skip_serializing_if = "is_ident_quat")]
+        offset_rotation: [f32; 4],
+        #[serde(default = "yes_bool", skip_serializing_if = "is_yes_bool")]
+        translate: bool,
+        #[serde(default = "yes_bool", skip_serializing_if = "is_yes_bool")]
+        rotate: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        scale: bool,
+        #[serde(default = "full_mix", skip_serializing_if = "is_one_f32")]
+        weight: f32,
+    },
+    Twist {
+        node: String,
+        source: String,
+        #[serde(default = "axis_y", skip_serializing_if = "is_axis_y")]
+        axis: [f32; 3],
+        #[serde(default = "half_f32")]
+        factor: f32,
+        #[serde(default = "yes_bool", skip_serializing_if = "is_yes_bool")]
+        additive: bool,
+        #[serde(default = "full_mix", skip_serializing_if = "is_one_f32")]
+        weight: f32,
+    },
+    CopyTransform {
+        node: String,
+        source: String,
+        #[serde(default, skip_serializing_if = "ConstraintSpace::is_default")]
+        space: ConstraintSpace,
+        #[serde(default = "yes_bool", skip_serializing_if = "is_yes_bool")]
+        translate: bool,
+        #[serde(default = "yes_bool", skip_serializing_if = "is_yes_bool")]
+        rotate: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        scale: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        additive: bool,
+        #[serde(default = "full_mix", skip_serializing_if = "is_one_f32")]
+        weight: f32,
+    },
+    Clamp {
+        node: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_translation: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_translation: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_scale: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_scale: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_swing: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twist_axis: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twist: Option<[f32; 2]>,
+        #[serde(default = "full_mix", skip_serializing_if = "is_one_f32")]
+        weight: f32,
+    },
+}
+
+fn yes_bool() -> bool { true }
+fn is_yes_bool(b: &bool) -> bool { *b }
+fn is_false(b: &bool) -> bool { !*b }
+fn is_zero_f32(x: &f32) -> bool { *x == 0. }
+fn is_one_f32(x: &f32) -> bool { *x == 1. }
+fn is_zero3(v: &[f32; 3]) -> bool { *v == [0.; 3] }
+fn axis_y() -> [f32; 3] { [0., 1., 0.] }
+fn is_axis_y(v: &[f32; 3]) -> bool { *v == [0., 1., 0.] }
+fn axis_z() -> [f32; 3] { [0., 0., 1.] }
+fn is_axis_z(v: &[f32; 3]) -> bool { *v == [0., 0., 1.] }
+fn ident_quat() -> [f32; 4] { [0., 0., 0., 1.] }
+fn is_ident_quat(q: &[f32; 4]) -> bool { *q == [0., 0., 0., 1.] }
+fn half_f32() -> f32 { 0.5 }
+fn pi_limit() -> f32 { std::f32::consts::PI }
+fn is_pi(x: &f32) -> bool { *x == std::f32::consts::PI }
+fn is_default_fbik_iters(n: &u8) -> bool { *n == 10 }
+fn is_default_fbik_damping(x: &f32) -> bool { *x == 0.65 }
+fn is_default_pelvis_shift(x: &f32) -> bool { *x == 0.35 }
+fn is_default_pelvis_twist(x: &f32) -> bool { *x == 0.5 }
+fn is_default_fbik_tolerance(x: &f32) -> bool { *x == 1e-3 }
+
+fn valid_unit_quat(q: &[f32; 4]) -> bool {
+    let v = Quat::from_array(*q);
+    v.is_finite() && (0.98..=1.02).contains(&v.length_squared())
+}
+fn valid_nonzero_axis(a: &[f32; 3]) -> bool {
+    valid_point(a) && Vec3::from_array(*a).length_squared() >= 1e-12
+}
+fn valid_angle_range(r: [f32; 2]) -> bool {
+    let pi = std::f32::consts::PI;
+    r[0].is_finite() && r[1].is_finite() && r[0] <= r[1] && r[0] >= -pi && r[1] <= pi
+}
+
+impl Fbik {
+    pub fn validate(&mut self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let pi = std::f32::consts::PI;
+        if !valid_name(&self.root)
+            || self.effectors.is_empty()
+            || self.effectors.len() > MAX_FBIK_EFFECTORS
+            || self.limits.len() > MAX_BONE_LIMITS
+            || !(1..=32).contains(&self.iterations)
+            || !(0.05..=1.0).contains(&self.damping)
+            || !(0.0..=2.0).contains(&self.pelvis_shift)
+            || !(0.0..=std::f32::consts::FRAC_PI_2).contains(&self.pelvis_twist)
+            || !unit(self.weight)
+            || !(1e-5..=0.1).contains(&self.tolerance)
+        {
+            return Err(format!(
+                "fbik requires root, 1..={MAX_FBIK_EFFECTORS} effectors, 0..={MAX_BONE_LIMITS} limits, iterations 1..=32, damping 0.05..=1, pelvisShift 0..=2, pelvisTwist 0..=PI/2 and weight 0..=1"
+            ));
+        }
+        let mut nodes = std::collections::BTreeSet::new();
+        for eff in &mut self.effectors {
+            if !valid_name(&eff.node)
+                || !nodes.insert(eff.node.clone())
+                || eff.chain_root.as_ref().is_some_and(|r| !valid_name(r))
+                || !valid_point(&eff.target)
+                || eff.pole.as_ref().is_some_and(|p| !valid_point(p))
+                || eff.rotation.as_ref().is_some_and(|q| !valid_unit_quat(q))
+                || !unit(eff.weight)
+                || !unit(eff.rotation_weight)
+                || !unit(eff.pull)
+                || !(0.0..=10.0).contains(&eff.priority)
+            {
+                return Err(
+                    "fbik effector requires unique node, finite target, unit rotation, weights 0..=1 and priority 0..=10"
+                        .into(),
+                );
+            }
+            if let Some(q) = eff.rotation.as_mut() {
+                *q = Quat::from_array(*q).normalize().to_array();
+            }
+        }
+        let mut limit_nodes = std::collections::BTreeSet::new();
+        for lim in &self.limits {
+            if !valid_name(&lim.node)
+                || !limit_nodes.insert(lim.node.as_str())
+                || lim.swing.is_some_and(|s| !(0.0..=pi).contains(&s))
+                || lim.twist_axis.as_ref().is_some_and(|a| !valid_nonzero_axis(a))
+                || lim.twist.is_some_and(|r| !valid_angle_range(r))
+                || lim.hinge_axis.as_ref().is_some_and(|a| !valid_nonzero_axis(a))
+                || lim.hinge.is_some_and(|r| !valid_angle_range(r))
+                || !unit(lim.stiffness)
+            {
+                return Err(
+                    "fbik limit requires unique node, swing 0..=PI, twist/hinge ranges within -PI..=PI, nonzero axes and stiffness 0..=1"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn interpolate(&mut self, old: &Self, t: f32) {
+        if self.root != old.root {
+            return;
+        }
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let xyz = |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), t).to_array();
+        self.weight = mix(old.weight, self.weight);
+        for b in &mut self.effectors {
+            let Some(a) = old.effectors.iter().find(|e| e.node == b.node) else {
+                continue;
+            };
+            b.target = xyz(a.target, b.target);
+            b.weight = mix(a.weight, b.weight);
+            b.rotation_weight = mix(a.rotation_weight, b.rotation_weight);
+            if let (Some(p), Some(q)) = (a.pole, b.pole) {
+                b.pole = Some(xyz(p, q));
+            }
+            if let (Some(qa), Some(qb)) = (a.rotation, b.rotation) {
+                b.rotation = Some(
+                    Quat::from_array(qa)
+                        .slerp(Quat::from_array(qb), t)
+                        .normalize()
+                        .to_array(),
+                );
+            }
+        }
+    }
+}
+
+impl Constraint {
+    pub fn validate(&mut self) -> Result<()> {
+        let pi = std::f32::consts::PI;
+        match self {
+            Self::Aim { node, target, axis, up_axis, world_up, limit, weight } => {
+                let target_ok = match target {
+                    ConstraintTarget::Point(p) => valid_point(p),
+                    ConstraintTarget::Node { node: n, offset } => valid_name(n) && valid_point(offset),
+                };
+                if !valid_name(node)
+                    || !target_ok
+                    || !valid_nonzero_axis(axis)
+                    || up_axis.as_ref().is_some_and(|a| !valid_nonzero_axis(a))
+                    || world_up.as_ref().is_some_and(|a| !valid_nonzero_axis(a))
+                    || !(0.0..=pi).contains(limit)
+                    || !unit(*weight)
+                {
+                    return Err("aim constraint requires node, target, nonzero axis, limit 0..=PI and weight 0..=1".into());
+                }
+            }
+            Self::ParentSpace { node, parent, offset_translation, offset_rotation, weight, .. } => {
+                if !valid_name(node)
+                    || !valid_name(parent)
+                    || node == parent
+                    || !valid_point(offset_translation)
+                    || !valid_unit_quat(offset_rotation)
+                    || !unit(*weight)
+                {
+                    return Err("parentSpace constraint requires distinct node and parent (or @world), finite offset, unit offsetRotation and weight 0..=1".into());
+                }
+                *offset_rotation = Quat::from_array(*offset_rotation).normalize().to_array();
+            }
+            Self::Twist { node, source, axis, factor, weight, .. } => {
+                if !valid_name(node)
+                    || !valid_name(source)
+                    || !valid_nonzero_axis(axis)
+                    || !(-2.0..=2.0).contains(factor)
+                    || !unit(*weight)
+                {
+                    return Err("twist constraint requires node, source, nonzero axis, factor -2..=2 and weight 0..=1".into());
+                }
+            }
+            Self::CopyTransform { node, source, weight, .. } => {
+                if !valid_name(node) || !valid_name(source) || !unit(*weight) {
+                    return Err("copyTransform constraint requires node, source and weight 0..=1".into());
+                }
+            }
+            Self::Clamp {
+                node,
+                min_translation,
+                max_translation,
+                min_scale,
+                max_scale,
+                max_swing,
+                twist_axis,
+                twist,
+                weight,
+            } => {
+                let pair_ok = |lo: Option<[f32; 3]>, hi: Option<[f32; 3]>, positive: bool| {
+                    let check = |v: [f32; 3]| {
+                        valid_point(&v) && (!positive || v.iter().all(|&x| x >= 1e-4 && x <= 1000.))
+                    };
+                    lo.is_none_or(check)
+                        && hi.is_none_or(check)
+                        && match (lo, hi) {
+                            (Some(a), Some(b)) => (0..3).all(|i| a[i] <= b[i]),
+                            _ => true,
+                        }
+                };
+                if !valid_name(node)
+                    || !pair_ok(*min_translation, *max_translation, false)
+                    || !pair_ok(*min_scale, *max_scale, true)
+                    || max_swing.is_some_and(|s| !(0.0..=pi).contains(&s))
+                    || twist_axis.as_ref().is_some_and(|a| !valid_nonzero_axis(a))
+                    || twist.is_some_and(|r| !valid_angle_range(r))
+                    || !unit(*weight)
+                {
+                    return Err("clamp constraint requires node, ordered finite bounds, swing 0..=PI, twist within -PI..=PI and weight 0..=1".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    fn interpolate(&mut self, old: &Self, t: f32) {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let xyz = |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), t).to_array();
+        match (old, self) {
+            (
+                Self::Aim { node: na, target: ta, weight: wa, .. },
+                Self::Aim { node: nb, target: tb, weight: wb, .. },
+            ) if na == nb => {
+                *wb = mix(*wa, *wb);
+                if let (ConstraintTarget::Point(pa), ConstraintTarget::Point(pb)) = (ta, tb) {
+                    *pb = xyz(*pa, *pb);
+                }
+            }
+            (
+                Self::ParentSpace { node: na, parent: pa, offset_translation: ta, offset_rotation: ra, weight: wa, .. },
+                Self::ParentSpace { node: nb, parent: pb, offset_translation: tb, offset_rotation: rb, weight: wb, .. },
+            ) if na == nb && pa == pb => {
+                *wb = mix(*wa, *wb);
+                *tb = xyz(*ta, *tb);
+                *rb = Quat::from_array(*ra).slerp(Quat::from_array(*rb), t).normalize().to_array();
+            }
+            (
+                Self::Twist { node: na, source: sa, factor: fa, weight: wa, .. },
+                Self::Twist { node: nb, source: sb, factor: fb, weight: wb, .. },
+            ) if na == nb && sa == sb => {
+                *fb = mix(*fa, *fb);
+                *wb = mix(*wa, *wb);
+            }
+            (
+                Self::CopyTransform { node: na, source: sa, weight: wa, .. },
+                Self::CopyTransform { node: nb, source: sb, weight: wb, .. },
+            ) if na == nb && sa == sb => {
+                *wb = mix(*wa, *wb);
+            }
+            (
+                Self::Clamp { node: na, weight: wa, .. },
+                Self::Clamp { node: nb, weight: wb, .. },
+            ) if na == nb => {
+                *wb = mix(*wa, *wb);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Transition {
@@ -114,6 +696,8 @@ pub struct Transition {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Animation {
     pub fade: f32,
+    #[serde(skip_serializing_if = "TransitionMode::is_default")]
+    pub fade_mode: TransitionMode,
     pub rate: f32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Layer>,
@@ -121,8 +705,17 @@ pub struct Animation {
     pub look: Vec<Look>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ik: Vec<Ik>,
+    /// Multi-effector full-body IK solve (pelvis shift/twist + bone angular limits).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fbik: Option<Box<Fbik>>,
+    /// Declarative post-pose rig constraint stack (`aim`, `parentSpace`, `twist`, `copyTransform`, `clamp`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<Constraint>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub morphs: Vec<MorphControl>,
+    /// Runtime facial expression controls and optional inline corrective rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expressions: Option<Box<crate::visual::evaluator::Expressions>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locomotion: Option<Box<Locomotion>>,
     /// An authored state machine that owns the base pose in place of `clip`.
@@ -133,6 +726,9 @@ pub struct Animation {
     pub ragdoll: Option<Box<ragdoll::Ragdoll>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// Active single-pose inertialization decay for plain/matching clip cuts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inertialize: Option<Box<Inertialize>>,
     #[serde(skip_serializing_if = "FadeHistory::is_empty")]
     pub history: FadeHistory,
 }
@@ -140,15 +736,20 @@ impl Default for Animation {
     fn default() -> Self {
         Self {
             fade: 0.,
+            fade_mode: TransitionMode::Blend,
             rate: 1.,
             layers: vec![],
             look: vec![],
             ik: vec![],
+            fbik: None,
+            constraints: vec![],
             morphs: vec![],
+            expressions: None,
             locomotion: None,
             graph: None,
             ragdoll: None,
             transition: None,
+            inertialize: None,
             history: FadeHistory::default(),
         }
     }
@@ -157,11 +758,15 @@ impl Default for Animation {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnimationChange {
     pub fade: Option<f32>,
+    pub fade_mode: Option<TransitionMode>,
     pub rate: Option<f32>,
     pub layers: Option<Vec<LayerInput>>,
     pub look: Option<Vec<Look>>,
     pub ik: Option<Vec<Ik>>,
+    pub fbik: Option<Fbik>,
+    pub constraints: Option<Vec<Constraint>>,
     pub morphs: Option<Vec<MorphControl>>,
+    pub expressions: Option<crate::visual::evaluator::ExpressionsRequest>,
     pub locomotion: Option<LocomotionRequest>,
     pub graph: Option<graph::Request>,
     pub ragdoll: Option<ragdoll::Request>,
@@ -231,14 +836,37 @@ impl Animation {
         if let Some(fade) = changes.fade {
             self.fade = fade
         }
+        if let Some(fade_mode) = changes.fade_mode {
+            self.fade_mode = fade_mode
+        }
         if let Some(look) = changes.look {
             self.look = look
         }
         if let Some(ik) = changes.ik {
             self.ik = ik
         }
+        if let Some(mut fbik) = changes.fbik {
+            fbik.validate()?;
+            if fbik.enabled {
+                self.fbik = Some(Box::new(fbik));
+            } else {
+                self.fbik = None;
+            }
+        }
+        if let Some(mut constraints) = changes.constraints {
+            if constraints.len() > MAX_CONSTRAINTS {
+                return Err(format!("animation budget is {MAX_CONSTRAINTS} rig constraints"));
+            }
+            for c in &mut constraints {
+                c.validate()?;
+            }
+            self.constraints = constraints;
+        }
         if let Some(morphs) = changes.morphs {
             self.morphs = morphs
+        }
+        if let Some(request) = changes.expressions {
+            crate::visual::evaluator::Expressions::apply_request(request, &mut self.expressions)?;
         }
         if let Some(request) = changes.locomotion {
             request.validate()?;
@@ -399,6 +1027,15 @@ pub fn interpolate(current: &Presentation, old: &Presentation, t: f32) -> Option
             }
         }
     }
+    if let (Some(a), Some(b)) = (last.fbik.as_deref(), pose.fbik.as_deref_mut()) {
+        b.interpolate(a, t);
+    }
+    for (a, b) in last.constraints.iter().zip(&mut pose.constraints) {
+        b.interpolate(a, t);
+    }
+    if let (Some(a), Some(b)) = (last.expressions.as_deref(), pose.expressions.as_deref_mut()) {
+        b.interpolate(a, t);
+    }
     if let (Some(a), Some(b)) = (&last.locomotion, &mut pose.locomotion) {
         b.interpolate(a, t)
     }
@@ -441,14 +1078,39 @@ impl Presentation {
                         gait.previous_looping = gait.looping;
                         gait.decision = None;
                     }
-                    let next = (a.fade > 0.).then(|| Transition {
-                        clip: self.clip.clone(),
-                        seconds: self.seconds,
-                        rate,
-                        elapsed: 0.,
-                        duration: a.fade,
-                    });
-                    a.history.replace(&mut a.transition, next, previous_looping);
+                    if a.fade > 0. && a.fade_mode == TransitionMode::Inertialize {
+                        let serial = a.inertialize.as_deref().map_or(1, |i| i.serial.wrapping_add(1));
+                        let from = vec![CutSample {
+                            clip: self.clip.clone(),
+                            seconds: self.seconds,
+                            rate,
+                            looping: previous_looping.unwrap_or(true),
+                            weight: 1.,
+                            scaled: true,
+                        }];
+                        let to = vec![CutSample {
+                            clip: clip.clone(),
+                            seconds: 0.,
+                            rate: a.rate,
+                            looping: a.locomotion.as_ref().map_or(true, |g| g.looping),
+                            weight: 1.,
+                            scaled: true,
+                        }];
+                        let prior = a.inertialize.take();
+                        a.inertialize = Some(Inertialize::chain(prior, serial, a.fade, from, to));
+                        a.transition = None;
+                        a.history.clear();
+                    } else {
+                        let next = (a.fade > 0.).then(|| Transition {
+                            clip: self.clip.clone(),
+                            seconds: self.seconds,
+                            rate,
+                            elapsed: 0.,
+                            duration: a.fade,
+                        });
+                        a.history.replace(&mut a.transition, next, previous_looping);
+                        a.inertialize = None;
+                    }
                 }
                 self.seconds = 0.;
                 self.clip = clip;
@@ -478,6 +1140,9 @@ impl Presentation {
                 if t.elapsed >= t.duration {
                     a.transition = None;
                 }
+            }
+            if a.inertialize.as_deref_mut().is_some_and(|i| !i.step()) {
+                a.inertialize = None;
             }
             a.history.step(a.transition.is_some());
             if a.ragdoll.as_deref_mut().is_some_and(|r| !r.step()) {
@@ -601,6 +1266,7 @@ impl Timelines {
             .and_then(Value::as_object_mut)
         {
             view.remove("bones");
+            view.remove("nodeRegions");
         }
         let Some(binding) = self.actors.get(id) else {
             return Ok(());
@@ -1002,5 +1668,132 @@ mod tests {
         run.restore(&saved).unwrap();
         run.advance(59).unwrap();
         assert_eq!(run.state.digest(), digest);
+    }
+
+    #[test]
+    fn fbik_and_constraints_validate_interpolate_and_reject_invalid_inputs() {
+        let mut pose = Presentation::default();
+        pose.animate(
+            None,
+            None,
+            Some(command(json!({
+                "fbik": {
+                    "root": "pelvis",
+                    "iterations": 12,
+                    "damping": 0.7,
+                    "pelvisShift": 0.3,
+                    "pelvisTwist": 0.4,
+                    "effectors": [{"node": "hand_l", "target": [0, 1, 1], "weight": 0.2}],
+                    "limits": [{"node": "spine", "swing": 0.5}]
+                },
+                "constraints": [
+                    {"type": "aim", "node": "head", "target": [0, 2, 4], "weight": 0.2},
+                    {"type": "parentSpace", "node": "prop", "parent": "hand_r", "offsetTranslation": [0, 0, 0], "weight": 0.4},
+                    {"type": "twist", "node": "twist_l", "source": "hand_l", "factor": 0.2, "weight": 1.0},
+                    {"type": "copyTransform", "node": "m", "source": "hand_l", "space": "model", "weight": 0.5},
+                    {"type": "clamp", "node": "head", "maxSwing": 0.6, "weight": 1.0}
+                ]
+            }))),
+        )
+        .unwrap();
+        let old = pose.clone();
+        pose.animate(
+            None,
+            None,
+            Some(command(json!({
+                "fbik": {
+                    "root": "pelvis",
+                    "effectors": [{"node": "hand_l", "target": [2, 1, 1], "weight": 1.0}]
+                },
+                "constraints": [
+                    {"type": "aim", "node": "head", "target": [2, 2, 4], "weight": 1.0},
+                    {"type": "parentSpace", "node": "prop", "parent": "hand_r", "offsetTranslation": [0, 1, 0], "weight": 1.0},
+                    {"type": "twist", "node": "twist_l", "source": "hand_l", "factor": 0.8, "weight": 1.0},
+                    {"type": "copyTransform", "node": "m", "source": "hand_l", "space": "model", "weight": 1.0},
+                    {"type": "clamp", "node": "head", "maxSwing": 0.6, "weight": 1.0}
+                ]
+            }))),
+        )
+        .unwrap();
+        let mid = pose.sample(&old, 0.5).animation.unwrap();
+        let fbik = mid.fbik.as_ref().unwrap();
+        assert_eq!(fbik.effectors[0].target, [1., 1., 1.]);
+        assert!((fbik.effectors[0].weight - 0.6).abs() < 1e-5);
+        match &mid.constraints[0] {
+            Constraint::Aim { target: ConstraintTarget::Point(p), weight, .. } => {
+                assert_eq!(*p, [1., 2., 4.]);
+                assert!((*weight - 0.6).abs() < 1e-5);
+            }
+            _ => panic!("expected Aim"),
+        }
+        match &mid.constraints[2] {
+            Constraint::Twist { factor, .. } => assert!((*factor - 0.5).abs() < 1e-5),
+            _ => panic!("expected Twist"),
+        }
+        // Disable fbik cleanly.
+        pose.animate(None, None, Some(command(json!({"fbik": {"enabled": false}})))).unwrap();
+        assert!(pose.animation.as_ref().unwrap().fbik.is_none());
+        // Reject malformed fbik & constraints atomically.
+        let before = pose.clone();
+        for bad in [
+            json!({"fbik": {"root": "pelvis", "effectors": []}}),
+            json!({"fbik": {"root": "pelvis", "iterations": 99, "effectors": [{"node": "hand_l", "target": [0, 0, 0]}]}}),
+            json!({"fbik": {"root": "pelvis", "effectors": [{"node": "hand_l", "target": [0, 0, 0], "rotation": [0, 0, 0, 2]}]}}),
+            json!({"constraints": [{"type": "aim", "node": "head", "target": [0, 0, 0], "axis": [0, 0, 0]}]}),
+            json!({"constraints": [{"type": "parentSpace", "node": "a", "parent": "a"}]}),
+            json!({"constraints": [{"type": "twist", "node": "a", "source": "b", "factor": 5.0}]}),
+            json!({"constraints": [{"type": "clamp", "node": "a", "minTranslation": [2, 0, 0], "maxTranslation": [1, 0, 0]}]}),
+        ] {
+            assert!(pose.animate(None, None, Some(command(bad.clone()))).is_err(), "{bad}");
+            assert_eq!(pose, before);
+        }
+    }
+
+    #[test]
+    fn expressions_validate_interpolate_and_reject_invalid_rules() {
+        let mut pose = Presentation::default();
+        pose.animate(
+            None,
+            None,
+            Some(command(json!({
+                "expressions": {
+                    "controls": {"smileL": 0.2, "blinkL": 0.4},
+                    "rules": [{
+                        "name": "smile_blink_corr",
+                        "inputs": [{"source": "smileL"}, {"source": "blinkL"}],
+                        "morphs": [{"node": "head", "target": "smileL_blinkL", "weight": 1.0}]
+                    }]
+                }
+            }))),
+        )
+        .unwrap();
+        let old = pose.clone();
+        pose.animate(
+            None,
+            None,
+            Some(command(json!({
+                "expressions": {
+                    "controls": {"smileL": 0.8}
+                }
+            }))),
+        )
+        .unwrap();
+        let mid = pose.sample(&old, 0.5).animation.unwrap();
+        let expr = mid.expressions.as_ref().unwrap();
+        assert!((expr.controls["smileL"] - 0.5).abs() < 1e-5);
+        assert!((expr.controls["blinkL"] - 0.2).abs() < 1e-5);
+        assert_eq!(expr.rules.len(), 1);
+        pose.animate(None, None, Some(command(json!({"expressions": {"enabled": false}})))).unwrap();
+        assert!(pose.animation.as_ref().unwrap().expressions.is_none());
+        let before = pose.clone();
+        for bad in [
+            json!({"expressions": {"controls": {"bad": 99.0}}}),
+            json!({"expressions": {"rules": [{"name": "empty", "inputs": []}]}}),
+            json!({"expressions": {"rules": [{"name": "bad_q", "inputs": [{"source": "a"}], "joints": [{"node": "jaw", "rotation": [0, 0, 0, 3]}]}]}}),
+            json!({"expressions": {"rules": [{"name": "bad_clamp", "inputs": [{"source": "a"}], "clamp": [1.0, 0.0]}]}}),
+        ] {
+            assert!(pose.animate(None, None, Some(command(bad.clone()))).is_err(), "{bad}");
+            assert_eq!(pose, before);
+        }
     }
 }

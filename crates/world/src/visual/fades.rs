@@ -78,6 +78,9 @@ impl FadeHistory {
     pub fn len(&self) -> usize {
         self.0.len()
     }
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
     pub(crate) fn sources(&self) -> &[Source] {
         &self.0
     }
@@ -172,6 +175,11 @@ impl Animation {
             return;
         }
         let last = old.animation.as_ref();
+        self.inertialize = super::Inertialize::subframe_from(
+            self.inertialize.as_deref(),
+            last.and_then(|a| a.inertialize.as_deref()),
+            t,
+        );
         let before = last.and_then(|a| a.transition.as_ref());
         let switched =
             old.clip != current.clip || self.locomotion.as_ref().is_some_and(|g| g.jumped);

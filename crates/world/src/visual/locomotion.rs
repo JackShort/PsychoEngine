@@ -166,6 +166,9 @@ pub struct LocomotionRequest {
     pub toe_plant: f32,
     pub interval: u32,
     pub fade: f32,
+    /// Transition mode for matching cuts: `"blend"` (default) or `"inertialize"`.
+    #[serde(skip_serializing_if = "TransitionMode::is_default")]
+    pub transition_mode: TransitionMode,
     pub min_rate: f32,
     pub max_rate: f32,
     pub step_height: f32,
@@ -188,6 +191,7 @@ impl Default for LocomotionRequest {
             toe_plant: 1.,
             interval: 6,
             fade: 0.14,
+            transition_mode: TransitionMode::Blend,
             min_rate: 0.65,
             max_rate: 1.45,
             step_height: 0.38,

@@ -1,12 +1,14 @@
 //! MetaHuman character exports. A character arrives as separate body and
 //! face meshes with authored levels of detail, a face skeleton of several
 //! hundred joints and textures that no file links to a material. This module
-//! plans one import from that folder and reports what it could not carry
-//! over. It reads no DNA file and does not evaluate Epic's rig logic.
+//! plans one import from that folder, compiles any binary `.dna` behavior
+//! tables into deterministic expression rules in pure Rust, and reports what
+//! it could not carry over.
 use super::*;
 use serde::Deserialize;
 use world::shading::{Family, Shading};
 
+mod dna;
 mod face;
 mod names;
 mod scan;
@@ -172,6 +174,8 @@ struct Plan<'a> {
     manual: bool,
     order: Vec<usize>,
     poses: Option<face::Poses>,
+    dna: Vec<dna::CompiledDna>,
+    dna_skipped: Vec<String>,
 }
 
 fn tag(part: Part) -> Shading {
@@ -208,7 +212,15 @@ fn finish(part: Part, overlays: bool) -> Option<Option<Shading>> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(files: &'a Files, settings: &'a Value, options: Options, inventory: Inventory, detected: Vec<String>) -> Result<Self> {
+    fn new(
+        files: &'a Files,
+        settings: &'a Value,
+        options: Options,
+        inventory: Inventory,
+        detected: Vec<String>,
+        dna: Vec<dna::CompiledDna>,
+        dna_skipped: Vec<String>,
+    ) -> Result<Self> {
         let mut plan = Self {
             files,
             settings,
@@ -222,6 +234,8 @@ impl<'a> Plan<'a> {
                 .any(|k| settings.get(*k).is_some()),
             order: vec![],
             poses: None,
+            dna,
+            dna_skipped,
         };
         for (file, model) in plan.inventory.models.iter().enumerate() {
             for (mesh, info) in model.meshes.iter().enumerate() {
@@ -565,6 +579,16 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
     let mut merged = BTreeSet::new();
     let mut apart = BTreeSet::new();
     let mut shapes = json!({"source":0,"standard":0,"correctives":0,"read":0});
+    let dna_shapes: BTreeSet<String> = plan
+        .dna
+        .iter()
+        .flat_map(|d| d.referenced_shapes.iter().cloned())
+        .collect();
+    let dna_joints: BTreeSet<String> = plan
+        .dna
+        .iter()
+        .flat_map(|d| d.referenced_joints.iter().cloned())
+        .collect();
     let mut fbx = false;
     let mut read = vec![];
     for &file in &plan.order {
@@ -585,7 +609,11 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
             if info.shapes.is_empty() || plan.settings["morphs"] == false {
                 continue;
             }
-            let chosen = face::select(&info.shapes, &options.shapes);
+            let chosen = face::select(
+                &info.shapes,
+                &options.shapes,
+                (!dna_shapes.is_empty()).then_some(&dna_shapes),
+            );
             for (key, n) in [
                 ("source", info.shapes.len()),
                 ("standard", chosen.standard),
@@ -594,10 +622,11 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
             ] {
                 shapes[key] = json!(shapes[key].as_u64().unwrap() as usize + n);
             }
-            if chosen.correctives > 0 && options.shapes != "all" {
+            let unkept_correctives = chosen.correctives.saturating_sub(chosen.dna_correctives);
+            if unkept_correctives > 0 && options.shapes != "all" {
                 notes.dropped.insert(format!(
-                    "{} corrective blend shapes on {}. They refine poses of Epic's joint rig and are not expressions on their own",
-                    chosen.correctives, info.name
+                    "{unkept_correctives} corrective blend shapes on {}. They refine poses of Epic's joint rig and are not expressions on their own",
+                    info.name
                 ));
             } else if chosen.dropped > 0 {
                 notes.dropped.insert(format!(
@@ -710,10 +739,13 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
         .collect::<BTreeSet<_>>();
     let mut skeleton_report = json!({"sourceNodes":source.rig.nodes.len(),"mergedJoints":merged.len()});
     if options.face_joints == "driven" {
-        let keep = [names::JAW, names::EYE_LEFT, names::EYE_RIGHT]
+        let mut keep: BTreeSet<String> = [names::JAW, names::EYE_LEFT, names::EYE_RIGHT]
             .map(String::from)
             .into_iter()
             .collect();
+        for name in dna_joints.iter().take(dna::MAX_DNA_FACIAL_JOINTS) {
+            keep.insert(name.clone());
+        }
         let folded = skeleton::collapse(&mut source, &keep)?;
         if folded.facial > 0 {
             skeleton_report["facialJoints"] = json!(folded.facial);
@@ -752,6 +784,28 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
     }
     source.morph_samples = source.pieces.iter().map(RawPiece::target_count).sum();
     source.check_morph_budget(0, 0)?;
+    if !plan.dna.is_empty() {
+        let mut compiled_rules = Vec::new();
+        let mut dna_summaries = Vec::new();
+        for compiled in &plan.dna {
+            let (rules, summary) = compiled.bind(&source.rig)?;
+            let room = world::visual::evaluator::MAX_EXPRESSION_RULES
+                .saturating_sub(compiled_rules.len());
+            let added = rules.len().min(room);
+            compiled_rules.extend(rules.into_iter().take(room));
+            notes.mapped.insert(format!(
+                "DNA {} (v{}): compiled {added} expression rules ({} PSD correctives, {} morph drives, {} joint drives)",
+                compiled.path,
+                compiled.version,
+                summary["psdRules"].as_u64().unwrap_or(0),
+                summary["morphDrives"].as_u64().unwrap_or(0),
+                summary["jointDrives"].as_u64().unwrap_or(0),
+            ));
+            dna_summaries.push(summary);
+        }
+        source.rig.expressions = compiled_rules;
+        face_report["dna"] = json!(dna_summaries);
+    }
     let (expressions, bindings, missing) = face::controls(&source.rig);
     let has_jaw_shape = expressions.get("jawOpen").is_some();
     if options.jaw_clip && !has_jaw_shape && jaw_clip(&mut source, basis)? {
@@ -824,7 +878,7 @@ fn build(plan: &Plan, attempt: Attempt) -> Result<Built> {
             "strand groom {path}. Strand hair is not supported. Export hair cards as a skeletal or static mesh"
         ));
     }
-    for path in &plan.inventory.dna {
+    for path in &plan.dna_skipped {
         notes.dropped.insert(format!(
             "{path}. DNA files are not read. Rig logic, joint-driven expressions and corrective shapes stay in Unreal Engine"
         ));
@@ -992,6 +1046,66 @@ fn aside(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Read binary `.dna` entries from a ZIP archive (or loose files map) and
+/// compile them into deterministic expression tables. Non-binary placeholders
+/// (not starting with `b"DNA"`) are listed as skipped rather than failing import.
+fn read_dna_entries(
+    files: &Files,
+    bytes: &[u8],
+    paths: &[String],
+) -> Result<(Vec<dna::CompiledDna>, Vec<String>)> {
+    if paths.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let mut zip = if bytes.starts_with(b"PK") {
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()
+    } else {
+        None
+    };
+    let mut compiled = Vec::new();
+    let mut skipped = Vec::new();
+    for path in paths {
+        let raw = if let Some(b) = files.get(path) {
+            ensure!(
+                b.len() <= dna::MAX_DNA_BYTES,
+                "MetaHuman DNA {path} exceeds {} bytes",
+                dna::MAX_DNA_BYTES
+            );
+            b.clone()
+        } else if let Some(archive) = zip.as_mut() {
+            let entry = archive
+                .by_name(path)
+                .with_context(|| format!("missing DNA archive entry {path}"))?;
+            ensure!(
+                entry.size() <= dna::MAX_DNA_BYTES as u64,
+                "MetaHuman DNA {path} exceeds {} bytes",
+                dna::MAX_DNA_BYTES
+            );
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(entry, dna::MAX_DNA_BYTES as u64 + 1),
+                &mut buf,
+            )
+            .with_context(|| format!("could not read MetaHuman DNA {path}"))?;
+            ensure!(
+                buf.len() <= dna::MAX_DNA_BYTES,
+                "MetaHuman DNA {path} exceeds {} bytes",
+                dna::MAX_DNA_BYTES
+            );
+            buf
+        } else {
+            skipped.push(path.clone());
+            continue;
+        };
+        if dna::is_dna_binary(&raw) {
+            compiled.push(dna::CompiledDna::compile(path, &raw)?);
+        } else {
+            skipped.push(path.clone());
+        }
+    }
+    Ok((compiled, skipped))
+}
+
 /// `None` leaves the archive to the ordinary single-model import.
 pub(super) fn convert(files: &Files, bytes: &[u8], file: &str, settings: &Value) -> Result<Option<Package>> {
     let aside = aside(bytes);
@@ -1053,7 +1167,16 @@ pub(super) fn convert(files: &Files, bytes: &[u8], file: &str, settings: &Value)
         !inventory.models.is_empty(),
         "no FBX, GLB or glTF model in {file}. A MetaHuman DCC export holds DNA files, which are not read. Export the skeletal meshes from Unreal Engine as FBX"
     );
-    let plan = Plan::new(files, settings, options, inventory, detected)?;
+    let (compiled_dna, dna_skipped) = read_dna_entries(files, bytes, &inventory.dna)?;
+    let plan = Plan::new(
+        files,
+        settings,
+        options,
+        inventory,
+        detected,
+        compiled_dna,
+        dna_skipped,
+    )?;
     let triangles = settings.int("triangles", 32_000)? as usize;
     let mut attempt = Attempt {
         head: plan.options.texture_edge,

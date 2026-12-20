@@ -10,6 +10,418 @@ use super::*;
 mod tests;
 
 pub const MAX_BONES: usize = 128;
+pub const MAX_REGIONS: usize = 16;
+
+/// Canonical camelCase ragdoll region names matching `physics::ragdoll::Region`.
+pub const REGIONS: [&str; 10] = [
+    "pelvis", "spine", "chest", "head", "upperArm", "forearm", "hand", "thigh", "shin", "foot",
+];
+
+pub fn valid_region(name: &str) -> bool {
+    REGIONS.contains(&name)
+}
+
+/// Classify a bone name by common naming conventions when no physics link
+/// supplies an explicit region mapping.
+pub fn guess_region(name: &str) -> Option<&'static str> {
+    let n = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect::<String>();
+    let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    if has(&[
+        "thumb", "index", "middle", "ring", "pinky", "finger", "toe", "twist", "roll", "pole",
+        "eye", "jaw", "shoulder", "clavicle", "collar", "neck", "end",
+    ]) || n.starts_with("ik")
+        || n.ends_with("ik")
+    {
+        return None;
+    }
+    Some(if has(&["head"]) {
+        "head"
+    } else if has(&["forearm", "lowerarm", "elbow"]) {
+        "forearm"
+    } else if has(&["arm"]) {
+        "upperArm"
+    } else if has(&["hand", "wrist"]) {
+        "hand"
+    } else if has(&["upleg", "thigh", "upperleg"]) {
+        "thigh"
+    } else if has(&["shin", "calf", "lowerleg", "knee", "leg"]) {
+        "shin"
+    } else if has(&["foot", "ankle"]) {
+        "foot"
+    } else if has(&["hips", "pelvis"]) {
+        "pelvis"
+    } else if has(&["chest"]) {
+        "chest"
+    } else if has(&["spine", "torso", "abdomen", "waist"]) {
+        "spine"
+    } else {
+        return None;
+    })
+}
+
+fn is_zero(x: &f32) -> bool {
+    *x == 0.
+}
+fn is_one(x: &f32) -> bool {
+    *x == 1.
+}
+fn canon(x: f32) -> f32 {
+    if x == 0. { 0. } else { x }
+}
+
+/// Spring motor response for active / powered ragdoll joints, independent of limb size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DriveParams {
+    /// Natural frequency in Hz (0..=30). Zero leaves the limb limp.
+    pub frequency: f32,
+    /// Damping ratio (0..=100). 1 is critically damped.
+    pub damping_ratio: f32,
+    /// Maximum angular acceleration in rad/s² (0..=1e6). Zero is unbounded.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_acceleration: f32,
+}
+
+impl DriveParams {
+    pub fn validate(&self) -> Result<()> {
+        if !(0.0..=30.).contains(&self.frequency)
+            || !(0.0..=100.).contains(&self.damping_ratio)
+            || !(0.0..=1.0e6).contains(&self.max_acceleration)
+        {
+            return Err(
+                "ragdoll drive requires frequency 0..30 Hz, dampingRatio 0..100 and maxAcceleration 0..1000000"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn normalize(&mut self) {
+        self.frequency = canon(self.frequency);
+        self.damping_ratio = canon(self.damping_ratio);
+        self.max_acceleration = canon(self.max_acceleration);
+    }
+}
+
+/// Flat declarative motor profile with optional per-region and per-bone overrides.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DriveProfile {
+    /// Base natural frequency in Hz (0..=30).
+    pub frequency: f32,
+    /// Base damping ratio (0..=100).
+    pub damping_ratio: f32,
+    /// Base maximum angular acceleration in rad/s² (0..=1e6).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_acceleration: f32,
+    /// Per-region motor overrides (e.g. "upperArm", "chest").
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub regions: BTreeMap<String, DriveParams>,
+    /// Per-bone / node motor overrides (highest precedence).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bones: BTreeMap<String, DriveParams>,
+}
+
+impl DriveProfile {
+    pub fn validate(&self) -> Result<()> {
+        DriveParams {
+            frequency: self.frequency,
+            damping_ratio: self.damping_ratio,
+            max_acceleration: self.max_acceleration,
+        }
+        .validate()?;
+        if self.regions.len() > MAX_REGIONS || self.bones.len() > MAX_BONES {
+            return Err(format!(
+                "ragdoll drive allows at most {MAX_REGIONS} region overrides and {MAX_BONES} bone overrides"
+            ));
+        }
+        for (region, params) in &self.regions {
+            if !valid_region(region) {
+                return Err(format!("ragdoll drive names unknown region {region}"));
+            }
+            params.validate()?;
+        }
+        for (bone, params) in &self.bones {
+            if !valid_name(bone) {
+                return Err(format!("ragdoll drive names invalid bone {bone}"));
+            }
+            params.validate()?;
+        }
+        Ok(())
+    }
+    pub fn normalize(&mut self) {
+        self.frequency = canon(self.frequency);
+        self.damping_ratio = canon(self.damping_ratio);
+        self.max_acceleration = canon(self.max_acceleration);
+        for d in self.regions.values_mut() {
+            d.normalize();
+        }
+        for d in self.bones.values_mut() {
+            d.normalize();
+        }
+    }
+    pub fn is_active(&self) -> bool {
+        self.frequency > 0.
+            || self.regions.values().any(|d| d.frequency > 0.)
+            || self.bones.values().any(|d| d.frequency > 0.)
+    }
+    pub fn resolve(&self, node: &str, region: Option<&str>) -> DriveParams {
+        if let Some(&d) = self.bones.get(node) {
+            return d;
+        }
+        if let Some(d) = region.and_then(|r| self.regions.get(r).copied()) {
+            return d;
+        }
+        DriveParams {
+            frequency: self.frequency,
+            damping_ratio: self.damping_ratio,
+            max_acceleration: self.max_acceleration,
+        }
+    }
+}
+
+/// Per-bone and per-region physics blend multipliers (0..=1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlendWeights {
+    /// Default physics weight for unlisted bones (0..=1, default 1).
+    #[serde(skip_serializing_if = "is_one")]
+    pub default: f32,
+    /// Per-region physics blend weights (0..=1).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub regions: BTreeMap<String, f32>,
+    /// Per-bone / node physics blend weights (0..=1, highest precedence).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bones: BTreeMap<String, f32>,
+}
+
+impl Default for BlendWeights {
+    fn default() -> Self {
+        Self {
+            default: 1.,
+            regions: BTreeMap::new(),
+            bones: BTreeMap::new(),
+        }
+    }
+}
+
+impl BlendWeights {
+    pub fn is_default(&self) -> bool {
+        self.default == 1. && self.regions.is_empty() && self.bones.is_empty()
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !unit(self.default) {
+            return Err("ragdoll weights.default must be in 0..1".into());
+        }
+        if self.regions.len() > MAX_REGIONS || self.bones.len() > MAX_BONES {
+            return Err(format!(
+                "ragdoll weights allow at most {MAX_REGIONS} regions and {MAX_BONES} bones"
+            ));
+        }
+        for (region, &w) in &self.regions {
+            if !valid_region(region) || !unit(w) {
+                return Err(format!(
+                    "ragdoll weights.regions.{region} needs a valid region name and weight 0..1"
+                ));
+            }
+        }
+        for (bone, &w) in &self.bones {
+            if !valid_name(bone) || !unit(w) {
+                return Err(format!(
+                    "ragdoll weights.bones.{bone} needs a valid node name and weight 0..1"
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn normalize(&mut self) {
+        self.default = canon(self.default);
+        for w in self.regions.values_mut() {
+            *w = canon(*w);
+        }
+        for w in self.bones.values_mut() {
+            *w = canon(*w);
+        }
+    }
+    pub fn for_bone(&self, node: &str, region: Option<&str>) -> f32 {
+        self.bones
+            .get(node)
+            .copied()
+            .or_else(|| region.and_then(|r| self.regions.get(r).copied()))
+            .unwrap_or(self.default)
+            .clamp(0., 1.)
+    }
+    fn subframe(&mut self, old: &Self, t: f32) {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let next = self.clone();
+        self.default = mix(old.default, next.default);
+        for (region, w) in &mut self.regions {
+            let from = old.regions.get(region).copied().unwrap_or(old.default);
+            *w = mix(from, *w);
+        }
+        for (region, &from) in &old.regions {
+            if !self.regions.contains_key(region) {
+                self.regions.insert(region.clone(), mix(from, next.default));
+            }
+        }
+        for (bone, w) in &mut self.bones {
+            let from = old.for_bone(bone, guess_region(bone));
+            *w = mix(from, *w);
+        }
+        for (bone, &from) in &old.bones {
+            if !self.bones.contains_key(bone) {
+                let to = next.for_bone(bone, guess_region(bone));
+                self.bones.insert(bone.clone(), mix(from, to));
+            }
+        }
+    }
+}
+
+/// Deterministic physics contact impulse trigger that enters ragdoll automatically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImpactTrigger {
+    /// Minimum contact impulse in N·s (0.001..=1e6) required to trigger ragdoll.
+    pub impulse: f32,
+    /// Optional region filter (e.g. ["chest", "head"]). Empty accepts any region.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<String>,
+    /// Optional bone/node name filter. Empty accepts any bone when `regions` is also empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bones: Vec<String>,
+    /// Blend-in seconds on impact (0..=10, default 0).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub blend_in: f32,
+    /// Optional drive profile activated on impact (e.g. powered hit reaction).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveProfile>,
+    /// Optional per-bone / per-region physics blend weights activated on impact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weights: Option<BlendWeights>,
+    /// Share of the contact impulse transferred onto the hit ragdoll body (0..=2, default 1).
+    #[serde(skip_serializing_if = "is_one")]
+    pub impulse_scale: f32,
+}
+
+impl Default for ImpactTrigger {
+    fn default() -> Self {
+        Self {
+            impulse: 0.,
+            regions: vec![],
+            bones: vec![],
+            blend_in: 0.,
+            drive: None,
+            weights: None,
+            impulse_scale: 1.,
+        }
+    }
+}
+
+impl ImpactTrigger {
+    pub fn validate(&self) -> Result<()> {
+        if !(0.001..=1.0e6).contains(&self.impulse)
+            || !(0.0..=10.).contains(&self.blend_in)
+            || !(0.0..=2.).contains(&self.impulse_scale)
+            || self.regions.len() > MAX_REGIONS
+            || self.bones.len() > MAX_BONES
+            || self.regions.iter().any(|r| !valid_region(r))
+            || self.bones.iter().any(|b| !valid_name(b))
+        {
+            return Err(
+                "ragdoll impactTrigger requires impulse 0.001..1000000, blendIn 0..10, impulseScale 0..2, valid regions and bone names"
+                    .into(),
+            );
+        }
+        if let Some(d) = &self.drive {
+            d.validate()?;
+        }
+        if let Some(w) = &self.weights {
+            w.validate()?;
+        }
+        Ok(())
+    }
+    pub fn normalize(&mut self) {
+        self.impulse = canon(self.impulse);
+        self.blend_in = canon(self.blend_in);
+        self.impulse_scale = canon(self.impulse_scale);
+        if let Some(d) = &mut self.drive {
+            d.normalize();
+        }
+        if let Some(w) = &mut self.weights {
+            w.normalize();
+        }
+    }
+    pub fn matches(&self, node: Option<&str>, region: Option<&str>) -> bool {
+        if self.regions.is_empty() && self.bones.is_empty() {
+            return true;
+        }
+        let region_hit = region.is_some_and(|r| self.regions.iter().any(|want| want == r));
+        let bone_hit = node.is_some_and(|n| self.bones.iter().any(|want| want == n));
+        region_hit || bone_hit
+    }
+}
+
+/// Deterministic record of the contact that triggered a ragdoll.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImpactRecord {
+    pub tick: u32,
+    pub impulse: f32,
+    pub other: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// Entity-level declarative ragdoll defaults (`components.Ragdoll`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weights: Option<BlendWeights>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_trigger: Option<ImpactTrigger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend_in: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend_out: Option<f32>,
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(d) = &self.drive {
+            d.validate()?;
+        }
+        if let Some(w) = &self.weights {
+            w.validate()?;
+        }
+        if let Some(t) = &self.impact_trigger {
+            t.validate()?;
+        }
+        for value in [self.blend_in, self.blend_out].into_iter().flatten() {
+            if !(0.0..=10.).contains(&value) {
+                return Err("Ragdoll blendIn and blendOut take 0 to 10 seconds".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_patch<'de, T, D>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 /// World-space transform of one simulated bone on one tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +448,8 @@ pub trait PoseSource {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
+    /// Armed with an `impactTrigger`, waiting for a qualifying collision.
+    Armed,
     /// Physics drives the bones. The weight eases in over `blendIn`.
     #[default]
     Simulated,
@@ -95,6 +509,14 @@ pub struct Request {
     pub blend_in: Option<f32>,
     pub blend_out: Option<f32>,
     pub get_up: Option<GetUp>,
+    /// Motor spring drive profile for active ragdolls (`null` or 0 Hz goes limp).
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    pub drive: Option<Option<DriveProfile>>,
+    /// Per-bone and per-region physics blend weights (0..=1).
+    pub weights: Option<BlendWeights>,
+    /// Declarative contact impulse trigger (`null` disarms).
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    pub impact_trigger: Option<Option<ImpactTrigger>>,
     /// `false` drops the ragdoll at once with no blend.
     pub enabled: Option<bool>,
 }
@@ -113,6 +535,21 @@ pub struct Ragdoll {
     pub bones: Vec<Bone>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Recovery>,
+    /// Active motor spring profile (omitted when limp).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveProfile>,
+    /// Per-bone / per-region blend weights (omitted when uniformly 1.0).
+    #[serde(skip_serializing_if = "BlendWeights::is_default")]
+    pub weights: BlendWeights,
+    /// Declarative contact impulse trigger, if armed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_trigger: Option<ImpactTrigger>,
+    /// Last contact impact that entered ragdoll automatically.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactRecord>,
+    /// Explicit node -> region map populated by physics links when present.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_regions: BTreeMap<String, String>,
 }
 impl Default for Ragdoll {
     fn default() -> Self {
@@ -124,6 +561,11 @@ impl Default for Ragdoll {
             blend_out: 0.4,
             bones: vec![],
             recovery: None,
+            drive: None,
+            weights: BlendWeights::default(),
+            impact_trigger: None,
+            impact: None,
+            node_regions: BTreeMap::new(),
         }
     }
 }
@@ -166,20 +608,100 @@ pub fn check(bones: &mut [Bone]) -> Result<()> {
 }
 
 impl Ragdoll {
+    /// Create an armed ragdoll slot from entity-level `components.Ragdoll` defaults.
+    pub fn from_config(config: &Config) -> Option<Self> {
+        if config.impact_trigger.is_none()
+            && config.drive.is_none()
+            && config.weights.as_ref().is_none_or(BlendWeights::is_default)
+            && config.blend_in.is_none()
+            && config.blend_out.is_none()
+        {
+            return None;
+        }
+        let mut r = Self {
+            phase: Phase::Armed,
+            weight: 0.,
+            elapsed: 0.,
+            blend_in: config.blend_in.unwrap_or(0.),
+            blend_out: config.blend_out.unwrap_or(0.4),
+            drive: config.drive.clone().filter(DriveProfile::is_active),
+            weights: config.weights.clone().unwrap_or_default(),
+            impact_trigger: config.impact_trigger.clone(),
+            ..Default::default()
+        };
+        if let Some(d) = &mut r.drive {
+            d.normalize();
+        }
+        r.weights.normalize();
+        if let Some(t) = &mut r.impact_trigger {
+            t.normalize();
+        }
+        Some(r)
+    }
+
+    /// Resolve per-bone physics blend multiplier (0..=1) for `node`.
+    pub fn bone_weight(&self, node: &str) -> f32 {
+        if self.weights.is_default() {
+            return 1.;
+        }
+        let region = self
+            .node_regions
+            .get(node)
+            .map(String::as_str)
+            .or_else(|| guess_region(node));
+        self.weights.for_bone(node, region)
+    }
+
+    /// Enter ragdoll automatically from a qualifying deterministic physics impact.
+    pub fn trigger_impact(&mut self, trigger: &ImpactTrigger, record: ImpactRecord) {
+        self.phase = Phase::Simulated;
+        self.elapsed = 0.;
+        self.blend_in = trigger.blend_in;
+        self.recovery = None;
+        if let Some(mut drive) = trigger.drive.clone() {
+            drive.normalize();
+            self.drive = drive.is_active().then_some(drive);
+        }
+        if let Some(mut weights) = trigger.weights.clone() {
+            weights.normalize();
+            self.weights = weights;
+        }
+        self.impact = Some(record);
+        self.weight = self.eased();
+    }
+
     fn eased(&self) -> f32 {
         match self.phase {
+            Phase::Armed => 0.,
             Phase::Simulated => smooth(self.elapsed, self.blend_in),
             Phase::Recovering => 1. - smooth(self.elapsed, self.blend_out),
         }
     }
 
     /// One fixed tick. Returns false on the tick after the recovery
-    /// reached zero, so the last subframes still ease toward it.
+    /// reached zero (unless an `impactTrigger` stays armed), so the last
+    /// subframes still ease toward it.
     pub(super) fn step(&mut self) -> bool {
+        if self.phase == Phase::Armed {
+            self.weight = 0.;
+            return true;
+        }
         let done = self.phase == Phase::Recovering && self.weight <= 0.;
+        if done {
+            if self.impact_trigger.is_some() {
+                self.phase = Phase::Armed;
+                self.elapsed = 0.;
+                self.weight = 0.;
+                self.bones.clear();
+                self.recovery = None;
+                self.impact = None;
+                return true;
+            }
+            return false;
+        }
         self.elapsed = advance(self.elapsed, 1.);
         self.weight = self.eased();
-        !done
+        true
     }
 
     fn release(&mut self, plan: Option<&GetUp>) -> Result<()> {
@@ -241,18 +763,65 @@ impl Request {
             *slot = None;
             return Ok(());
         }
+        // Validate additive fields up front so an error never mutates state.
+        let mut next_drive = match self.drive {
+            Some(Some(mut d)) => {
+                d.validate()?;
+                d.normalize();
+                Some(d.is_active().then_some(d))
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+        let mut next_weights = match self.weights {
+            Some(mut w) => {
+                w.validate()?;
+                w.normalize();
+                Some(w)
+            }
+            None => None,
+        };
+        let mut next_trigger = match self.impact_trigger {
+            Some(Some(mut t)) => {
+                t.validate()?;
+                t.normalize();
+                Some(Some(t))
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+        for value in [self.blend_in, self.blend_out].into_iter().flatten() {
+            if !(0.0..=10.).contains(&value) {
+                return Err("ragdoll blendIn and blendOut take 0 to 10 seconds".into());
+            }
+        }
         if self.active == Some(true) {
             let restart = slot
                 .as_ref()
-                .is_none_or(|r| r.phase == Phase::Recovering);
+                .is_none_or(|r| r.phase != Phase::Simulated);
             if restart {
                 let old = slot.take();
-                *slot = Some(Box::new(Ragdoll {
-                    // A hit during the get-up starts from the frozen pose.
-                    bones: old.map(|r| r.bones).unwrap_or_default(),
-                    ..Default::default()
-                }));
+                let mut fresh = Ragdoll::default();
+                if let Some(prev) = old {
+                    // A hit during get-up starts from the frozen pose and preserves config.
+                    fresh.bones = prev.bones;
+                    if prev.phase == Phase::Armed {
+                        fresh.blend_in = prev.blend_in;
+                        fresh.blend_out = prev.blend_out;
+                    }
+                    fresh.drive = prev.drive;
+                    fresh.weights = prev.weights;
+                    fresh.impact_trigger = prev.impact_trigger;
+                    fresh.node_regions = prev.node_regions;
+                }
+                *slot = Some(Box::new(fresh));
             }
+        } else if slot.is_none() && matches!(next_trigger, Some(Some(_))) {
+            *slot = Some(Box::new(Ragdoll {
+                phase: Phase::Armed,
+                weight: 0.,
+                ..Default::default()
+            }));
         }
         let Some(ragdoll) = slot.as_deref_mut() else {
             // A script may keep sending `active:false` after the recovery.
@@ -261,16 +830,20 @@ impl Request {
             }
             return Ok(());
         };
-        for (value, target) in [
-            (self.blend_in, &mut ragdoll.blend_in),
-            (self.blend_out, &mut ragdoll.blend_out),
-        ] {
-            if let Some(seconds) = value {
-                if !(0.0..=10.).contains(&seconds) {
-                    return Err("ragdoll blendIn and blendOut take 0 to 10 seconds".into());
-                }
-                *target = seconds;
-            }
+        if let Some(seconds) = self.blend_in {
+            ragdoll.blend_in = seconds;
+        }
+        if let Some(seconds) = self.blend_out {
+            ragdoll.blend_out = seconds;
+        }
+        if let Some(drive) = next_drive.take() {
+            ragdoll.drive = drive;
+        }
+        if let Some(weights) = next_weights.take() {
+            ragdoll.weights = weights;
+        }
+        if let Some(trigger) = next_trigger.take() {
+            ragdoll.impact_trigger = trigger;
         }
         if let Some(mut bones) = self.bones
             && ragdoll.phase == Phase::Simulated
@@ -286,8 +859,16 @@ impl Request {
                     state,
                     blend: 0.,
                     offset: 0.,
+                    ..Default::default()
                 });
             }
+        } else if ragdoll.phase == Phase::Armed
+            && ragdoll.impact_trigger.is_none()
+            && ragdoll.drive.is_none()
+            && ragdoll.weights.is_default()
+        {
+            *slot = None;
+            return Ok(());
         } else {
             ragdoll.weight = ragdoll.eased();
         }
@@ -302,6 +883,9 @@ impl Ragdoll {
         let before = old.map_or(0., |o| o.weight);
         self.weight = before + (self.weight - before) * t;
         let Some(old) = old else { return };
+        if !self.weights.is_default() || !old.weights.is_default() {
+            self.weights.subframe(&old.weights, t);
+        }
         for bone in &mut self.bones {
             let Some(last) = old.bones.iter().find(|b| b.node == bone.node) else {
                 continue;

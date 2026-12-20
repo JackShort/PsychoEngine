@@ -693,6 +693,7 @@ pub struct Components {
     #[serde(skip_serializing_if="Option::is_none")] pub visual:Option<crate::Visual>,
     #[serde(skip_serializing_if="Option::is_none")] pub body:Option<crate::Body>,
     #[serde(skip_serializing_if="Option::is_none")] pub driver:Option<crate::Driver>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub ragdoll:Option<crate::visual::ragdoll::Config>,
     #[serde(skip_serializing_if="Option::is_none", rename="battle.Formation")]
     pub formation:Option<Formation>,
     #[serde(skip_serializing_if="Option::is_none")]pub player:Option<crate::Player>,

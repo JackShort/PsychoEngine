@@ -244,15 +244,52 @@ impl MotionIndex {
                     .as_ref()
                     .and_then(|c| self.clips.get(c))
                     .map_or(gait.looping, |c| c.looping);
-                let next =
-                    (q.fade > 0. && !preview && pose.clip.is_some()).then(|| Transition {
+                let next_rate = if q.mode != SearchMode::Manual {
+                    (selected.rate / speed).clamp(0., 32.)
+                } else {
+                    anim.rate
+                };
+                if q.transition_mode == TransitionMode::Inertialize
+                    && q.fade > 0.
+                    && !preview
+                    && pose.clip.is_some()
+                {
+                    let serial = anim
+                        .inertialize
+                        .as_deref()
+                        .map_or(1, |i| i.serial.wrapping_add(1));
+                    let from = vec![CutSample {
                         clip: pose.clip.clone(),
                         seconds: pose.seconds,
                         rate: anim.rate,
-                        elapsed: 0.,
-                        duration: q.fade,
-                    });
-                anim.history.replace(&mut anim.transition, next, Some(previous_looping));
+                        looping: gait.previous_looping,
+                        weight: 1.,
+                        scaled: true,
+                    }];
+                    let to = vec![CutSample {
+                        clip: Some(selected.clip.clone()),
+                        seconds: selected.seconds / speed,
+                        rate: next_rate,
+                        looping: clip.looping,
+                        weight: 1.,
+                        scaled: true,
+                    }];
+                    let prior = anim.inertialize.take();
+                    anim.inertialize = Some(Inertialize::chain(prior, serial, q.fade, from, to));
+                    anim.transition = None;
+                    anim.history.clear();
+                } else {
+                    let next =
+                        (q.fade > 0. && !preview && pose.clip.is_some()).then(|| Transition {
+                            clip: pose.clip.clone(),
+                            seconds: pose.seconds,
+                            rate: anim.rate,
+                            elapsed: 0.,
+                            duration: q.fade,
+                        });
+                    anim.history.replace(&mut anim.transition, next, Some(previous_looping));
+                    anim.inertialize = None;
+                }
                 pose.clip = Some(selected.clip.clone());
                 pose.seconds = selected.seconds / speed;
                 gait.jumped = true;

@@ -1,11 +1,11 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadHub,Haptics,ActionQueue,PlayCursor} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
-import {Stereo,support as headsetSupport} from './xr.mjs'
+import {Stereo,support as headsetSupport,anchorDiegetic} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
@@ -31,7 +31,7 @@ let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
 const input=new ActionQueue((source,binding,down,value)=>{
   device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
-}),pads=new PadHub(),haptics=new Haptics(pads),levelMetrics=[]
+}),pads=new PadHub(),haptics=new Haptics(pads),xrInput=new XrInput(),levelMetrics=[]
 haptics.enabled=preference('game.input.haptics')!=='off'
 // Touch look follows each finger from its own last position, so it does not
 // depend on movementX. A finger that lands on an interactive part of the
@@ -42,6 +42,40 @@ const onControl=(x,y)=>semantics.some(({interactive,disabled,bounds:b})=>interac
 let bindingState={mode:'default'},focused=true
 // A WebXR session, while one is open. Its frames replace the page's.
 let stereo=null,stereoWait=null,xr={supported:false,active:false}
+let xrDiegeticConfig={mode:'auto',distance:1.5,width:1.5,curvatureRadius:2.0,segments:8,depth:'always',twoSided:true,follow:'anchor'}
+let xrDiegeticAnchor=null
+let xrComfort={snapTurn:false,snapAngleDeg:30,snapDeadzone:0.65,snapCooldownMs:250}
+let xrPendingGesture=null,xrClearPending=false
+const xrTriggerNodes=new Set()
+const xrButtonAt=(x,y)=>semantics.find(({id,interactive,disabled,xr:xrAttr,bounds:b})=>interactive&&!disabled&&b&&
+  (xrAttr==='enter'||xrTriggerNodes.has(id))&&x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
+function diegeticActive(){
+  if(!stereo)return false
+  if(xrDiegeticConfig.mode==='off')return false
+  if(xrDiegeticConfig.mode==='always')return true
+  return phase!=='playing'||!!feedback.modal||!!feedback.editing
+}
+function consumeXrGesture(e){
+  if(!e?.isTrusted||!ready)return
+  if(xrPendingGesture){
+    const pending=xrPendingGesture
+    xrPendingGesture=null
+    xr={...xr,pendingGesture:false}
+    if(now()-pending.armedAt<5000){
+      enterXR(pending.options).catch(()=>{})
+      return
+    }
+  }
+  if(stereo||xr.starting||!xr.supported)return
+  if(e.type==='pointerup'&&xrButtonAt(e.clientX,e.clientY)){
+    enterXR().catch(()=>{})
+  }else if(e.type==='keydown'&&(e.code==='Enter'||e.code==='Space')){
+    const focusedNode=semantics.find(n=>n.id===feedback.focus&&n.interactive&&!n.disabled)
+    if(focusedNode&&(focusedNode.xr==='enter'||xrTriggerNodes.has(focusedNode.id))){
+      enterXR().catch(()=>{})
+    }
+  }
+}
 const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
 let releasedAt=-Infinity
@@ -96,7 +130,7 @@ function size(){
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
 }
-function resetInput(){input.clear();aim=[0,0];fingers.clear();pending={};pendingCount=0;pads.reset();sentControls=''}
+function resetInput(){input.clear();aim=[0,0];fingers.clear();pending={};pendingCount=0;pads.reset();xrInput.reset();sentControls=''}
 function bind(mapping){
    controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
 }
@@ -108,8 +142,9 @@ function route(event){
 }
 function change(next){
   if(phase!==next){if(next!=='playing'){cursor.release();haptics.stop()}
-    // The 2D interface is not drawn in a headset, so menus end the session.
-    if(next!=='playing'&&next!=='replay')stereo?.stop().catch(e=>{xr={...xr,error:e.message}})
+    // Keep any open WebXR session alive across pause, menu and result phases;
+    // re-anchor the diegetic 3D headset panel when entering an interactive UI phase.
+    if(stereo)xrDiegeticAnchor=null
     resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick);resetInput();cut=true;previous=0}
 }
 // Audio initialization can take hundreds of milliseconds on the first click.
@@ -176,7 +211,15 @@ function accessibility(packet){
          if(n.interactive){
            el.tabIndex=-1
            el.type='button'
-           el.addEventListener('click',()=>{if(!el.disabled){sound();route({type:'activate',node:n.id,source:'accessibility'})}})
+           el.addEventListener('click',ev=>{
+             if(el.disabled)return
+             sound()
+             if(ev.isTrusted&&!stereo&&!xr.starting&&xr.supported){
+               const cur=semantics.find(s=>s.id===el.dataset.node)
+               if(cur&&(cur.xr==='enter'||xrTriggerNodes.has(cur.id)))enterXR().catch(()=>{})
+             }
+             route({type:'activate',node:el.dataset.node,source:'accessibility'})
+           })
          }
        }
        const role=['text','label'].includes(n.role)?'group':n.role
@@ -367,8 +410,24 @@ function command(c){
        cut=!!d.cut;break
     }
     case 'xr':
-       if(d.exit)stereo?.stop().catch(e=>{xr={...xr,error:e.message}})
-       else enterXR().catch(()=>{})
+       if(d.exit){xrPendingGesture=null;stereo?.stop().catch(e=>{xr={...xr,error:e.message}})}
+       else if(d.recenter){recenterXR()}
+       else if(d.snapTurn){stereo?.snapTurn(d.snapTurn,(Number(d.angleDeg??xrComfort.snapAngleDeg)||30)*Math.PI/180)}
+       else{
+         if(d.diegetic&&typeof d.diegetic==='object'){Object.assign(xrDiegeticConfig,d.diegetic);xrDiegeticAnchor=null}
+         if(d.comfort&&typeof d.comfort==='object')Object.assign(xrComfort,d.comfort)
+         if(d.diegetic||d.comfort){if(!d.enter&&stereo)break}
+         if(feedback.focus)xrTriggerNodes.add(feedback.focus)
+         if(!stereo&&!xr.starting){
+           enterXR(d).catch(err=>{
+             const msg=String(err?.message||err||'')
+             if(err?.name==='SecurityError'||err?.name==='NotAllowedError'||/user gesture|activation/i.test(msg)){
+               xrPendingGesture={options:d,armedAt:now()}
+               xr={...xr,pendingGesture:true,error:msg}
+             }
+           })
+         }
+       }
        break
     case 'select':selection=(d.ids||[]).filter(x=>Number.isInteger(x)&&x>=0).slice(0,256);break
     case 'order':
@@ -377,15 +436,28 @@ function command(c){
     default:sample(errors,'Unknown platform command '+c.name,24)
   }
 }
-function pollDevices(){
+function pollDevices(xrMeta,time,diegeticOn){
    // Every connected controller is polled. An unfocused page sees none,
    // which releases whatever they held.
    let list=[]
    if(focused)try{list=[...(navigator.getGamepads?.()||[])]}catch{}
    const menu=phase!=='playing'||feedback.modal||feedback.editing
    const analog=pads.poll(list,controls,!!menu,input,route)
+   const uiActive=!!xrMeta&&(diegeticOn||(xrMeta.inputs?.count||0)>0)
+   const xrSample=xrInput.poll(xrMeta,controls,{
+     menu:!!menu,uiActive,time,comfort:xrComfort,
+     onSnapTurn:(dir,angle)=>stereo?.snapTurn(dir,angle),
+   },input,route)
+   for(const k in xrSample.analog){
+     if(Math.abs(xrSample.analog[k])>Math.abs(analog[k]||0))analog[k]=xrSample.analog[k]
+   }
    if(!cursor.locked&&(aim[0]||aim[1])){analog.lookX=aim[0];analog.lookY=aim[1]}
-   return menu||!focused?{}:input.sample(analog)
+   const values=menu||!focused?{}:input.sample(analog)
+   if(phase==='playing'){
+     if(xrSample.xr){values.xr=xrSample.xr;xrClearPending=false}
+     else if(xrClearPending){values.xr=null}
+   }
+   return {values,xrPulse:xrSample.pulse}
 }
 function actions(){
   addEventListener('keydown',e=>{
@@ -416,7 +488,7 @@ function actions(){
        e.preventDefault();events.length=0;change('paused');return
      }
      if(e.code==='Escape'&&now()-releasedAt<150)return
-     if(!feedback.editing)cursor.arm(e)
+     if(!feedback.editing){cursor.arm(e);consumeXrGesture(e)}
      if(bindingState.listening){
         e.preventDefault()
         if(e.repeat)return
@@ -504,7 +576,7 @@ function actions(){
        finger.x=x;finger.y=y
      }else if(device!=='touch'&&type==='pointermove'&&inGame()&&controls.look)look(e)
      if(type==='pointercancel')resetInput()
-     if(type==='pointerup')fingers.delete(e.pointerId)
+     if(type==='pointerup'){fingers.delete(e.pointerId);consumeXrGesture(e)}
      route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks})
   }
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
@@ -539,6 +611,7 @@ function feedbackReceived(packet,list){
    if(phase==='playing'&&!feedback.modal){
      for(const [i,event] of list.entries()){
        if(event.type!=='pointerdown'&&event.type!=='pointerup')continue
+       if(event.device?.startsWith('xr-'))continue
        const b=axes.find(b=>b.mouse===event.button)
        if(!b)continue
        const key=event.device==='mouse'?'mouse'+event.button:'point'+event.id+'-'+event.button
@@ -662,6 +735,7 @@ function receive({data:d}){
       if(frame.phase===phase&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
       if(tick>frame.tick&&frame.phase==='playing'){
         const signature=JSON.stringify(frame.values)
+        if(frame.values?.xr===null)xrClearPending=false
         if(frame.pulse||signature!==sentControls){
           sample(actionTrace,{tick:frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
           sentControls=frame.pulse?'':signature
@@ -708,15 +782,24 @@ function step(time,eyes){
  if(!ready||restoring||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
  if(busy){busyCallbacks++;return 0}
  const active=phase==='playing'||phase==='replay'
- if(!cadence.due(time,active,events.length>0)){heldCallbacks++;return 0}
+ if(!eyes&&!cadence.due(time,active,events.length>0)){heldCallbacks++;return 0}
  const ms=previous?time-previous:0
  if(previous&&active)sample(intervals,ms,180)
  previous=time
- const values=pollDevices(),ui=events
+ const diegeticOn=!!eyes&&diegeticActive()
+ if(diegeticOn){
+   if(!xrDiegeticAnchor||xrDiegeticConfig.follow==='head'){
+     xrDiegeticAnchor=anchorDiegetic(eyes.meta?.head,xrDiegeticConfig,view.viewport.size)
+   }
+ }else{
+   xrDiegeticAnchor=null
+ }
+ const {values,xrPulse}=pollDevices(eyes?.meta,time,diegeticOn),ui=events
  events=[];busy=true;lastInput=values
  // Look deltas are displacements. Apply each to one simulation step and
  // only retire it when that step commits, including at high refresh rates.
  let pulse=pendingCount>0&&phase==='playing'?pending:undefined
+ if(xrPulse&&phase==='playing')pulse={...pulse,...xrPulse}
  let movement
  if(cursor.locked&&inGame()&&(aim[0]||aim[1])){
    movement=aim.map(x=>Math.max(-1,Math.min(1,x)))
@@ -729,12 +812,18 @@ function step(time,eyes){
    hz:active?cadence.selected:30,displayMs:cadence.refresh,busyCallbacks,heldCallbacks}
  busyCallbacks=heldCallbacks=0
  const activeInput=phase==='playing'?values:undefined
+ const xrDisplay={
+   supported:xr.supported,active:xr.active,
+   ...(stereo&&{space:stereo.spaceType,diegetic:diegeticOn,hands:{left:!!stereo.inputs?.left,right:!!stereo.inputs?.right}}),
+   ...(xrPendingGesture&&{pending:true}),
+ }
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
-    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:{supported:xr.supported,active:xr.active}},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
  const shape=eyes?headsetShape(eyes.size):view
+ const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
-    interface:{model,viewport:view.viewport,timeMs:time,events:ui},
+    interface:uiPacket,
     stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false
  return sequence
@@ -752,33 +841,45 @@ function settleStereo(sequence,image){
  else image?.close()
 }
 // Open an immersive session. Browsers require a user gesture, so call it from
-// an input handler or the `xr` platform command of a button.
+// an input handler or the `xr` platform command of a button. Sessions stay open
+// across menu, play, pause and result phases via the diegetic 3D headset panel.
 export async function enterXR(options={}){
  if(stereo||xr.starting)return xr
+ if(options.diegetic&&typeof options.diegetic==='object')Object.assign(xrDiegeticConfig,options.diegetic)
+ if(options.comfort&&typeof options.comfort==='object')Object.assign(xrComfort,options.comfort)
  const session=new Stereo({
-   render:(eyes,size,time)=>{
-     const sent=step(time,{eyes,size})
+   render:(eyes,size,time,meta)=>{
+     const sent=step(time,{eyes,size,meta})
      return sent?new Promise(resolve=>{stereoWait={sequence:sent,resolve}}):null
+   },
+   onRecenter:head=>{
+     if(diegeticActive())xrDiegeticAnchor=anchorDiegetic(head,xrDiegeticConfig,view.viewport.size)
    },
    onEnd:()=>{
      stereo=null;cut=true;previous=0
+     xrDiegeticAnchor=null;xrClearPending=true
+     haptics.attachXR(null)
+     xrInput.detach(input)
      stereoWait?.resolve(null);stereoWait=null
      xr={...xr,active:false,last:session.inspect()}
    }})
  try{
-   if(!ready||!(phase==='playing'||phase==='replay'))throw Error('A headset session starts during play.')
+   if(!ready)throw Error('The player is not ready for a headset session.')
    // The page keeps drawing while the browser asks the player for consent.
-   xr={...xr,starting:true}
+   xr={...xr,starting:true,pendingGesture:false}
+   xrPendingGesture=null
    await session.start(navigator.xr,options)
-   stereo=session;cut=true;previous=0
-   xr={...xr,starting:false,active:true,error:undefined}
+   stereo=session;cut=true;previous=0;xrDiegeticAnchor=null
+   haptics.attachXR(session)
+   xr={...xr,starting:false,active:true,space:session.spaceType,error:undefined}
  }catch(e){
    xr={...xr,starting:false,active:false,error:e.message}
    throw e
  }
  return xr
 }
-export async function exitXR(){await stereo?.stop()}
+export async function exitXR(){xrPendingGesture=null;await stereo?.stop()}
+export function recenterXR(){return stereo?.recenter()??null}
 export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
@@ -786,7 +887,7 @@ export function inspect(){
     persistence,metrics:{load:latestMetrics,resolution:resolution.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
-    xr:{...xr,...(stereo&&{session:stereo.inspect()})},
+    xr:{...xr,pendingGesture:!!xrPendingGesture,diegetic:xrDiegeticAnchor,comfort:{...xrComfort},pointer:xrInput.lastPointer,...(stereo&&{session:stereo.inspect()})},
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
     audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),fingers:[...fingers.values()].map(f=>({control:f.control})),padConnected:pads.connected,pads:pads.inspect(),haptics:haptics.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
 }

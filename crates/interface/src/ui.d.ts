@@ -15,9 +15,19 @@ interface Viewport {
   contrast: boolean
   variables: Record<string, string>
 }
+interface XrDisplayState {
+  supported: boolean
+  active: boolean
+  space?: "local" | "local-floor"
+  pending?: boolean
+  diegetic?: boolean
+  hands?: { left?: boolean, right?: boolean }
+}
 interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<string, unknown>> {
   game: Readonly<{ tick: number, phase: string, title: string, state: Gameplay,
-    hud: Record<string, unknown>, outcome?: unknown, [field: string]: unknown }>
+    hud: Record<string, unknown>, outcome?: unknown,
+    display?: Readonly<{ xr?: XrDisplayState, [field: string]: unknown }>,
+    [field: string]: unknown }>
   state: State
   viewport: Viewport
   focus: string
@@ -38,6 +48,17 @@ interface WorldSurface {
   twoSided?: boolean
   ignore?: string
   mask?: number
+}
+interface DiegeticPanelConfig {
+  mode?: "auto" | "always" | "off"
+  distance?: number
+  width?: number
+  height?: number
+  curvatureRadius?: number
+  segments?: number
+  depth?: "always" | "scene"
+  twoSided?: boolean
+  follow?: "anchor" | "head"
 }
 interface TextSelection {
   /** Directed extended grapheme offsets in the committed input value. */
@@ -65,9 +86,10 @@ interface InterfaceEvent {
     /** onDismiss: what asked the dialog to close. */
     reason?: "escape" | "back" | "backdrop",
     /** Drag and drop: the source's dragKind and dragData, how it was moved, and whether it landed. */
-    kind?: string | null, data?: unknown, input?: "pointer" | "touch" | "keyboard" | "gamepad", dropped?: boolean,
+    kind?: string | null, data?: unknown, input?: "pointer" | "touch" | "keyboard" | "gamepad" | "xr", dropped?: boolean,
+    hand?: "left" | "right" | "head",
     world?: Position3, ray?: { origin: Position3, direction: Position3 },
-    surface?: { id: string, uv: Point, local: Point, point: Position3 }, [field: string]: unknown }
+    surface?: { id: string, uv: Point, local: Point, point: Position3, distance?: number }, [field: string]: unknown }
 }
 interface ElementProps {
   id?: string
@@ -119,6 +141,8 @@ interface ElementProps {
   meters?: number
   surface?: WorldSurface
   depth?: "always" | "scene"
+  /** Mark a button as a synchronous WebXR gesture trigger ("enter" | "exit" | "recenter"). */
+  xr?: "enter" | "exit" | "recenter"
   onPress?: string
   onPointerDown?: string
   onPointerUp?: string
@@ -155,6 +179,12 @@ declare function t(key: string, fallback?: string): string
 declare function local<T extends object>(key: string, initial: T): T
 declare function emit(action: string, value?: number): void
 declare function send(event: Record<string, unknown>): void
+declare function command(name: "xr", data?: {
+  exit?: boolean, enter?: boolean, recenter?: boolean,
+  snapTurn?: number, angleDeg?: number,
+  diegetic?: DiegeticPanelConfig,
+  comfort?: { snapTurn?: boolean, snapAngleDeg?: number, snapDeadzone?: number, snapCooldownMs?: number },
+}): void
 declare function command(name: string, data?: Record<string, unknown>): void
 declare function virtualize<T>(id: string, items: T[], rowHeight: number, count: number,
   render: (item: T, index: number) => JSX.Element, overscan?: number,

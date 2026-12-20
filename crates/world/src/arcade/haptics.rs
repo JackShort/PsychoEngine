@@ -8,11 +8,17 @@ pub const MAX_RUMBLES:usize=8;
 pub const MAX_RUMBLE_TICKS:u32=300;
 pub const MAX_LOCAL_SEATS:u8=4;
 
+#[derive(Debug,Clone,Copy,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="lowercase")]
+pub enum Hand{Left,Right,Both}
+
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Rumble{
     /// Zero-based local seat. Omit to reach every assigned controller.
     #[serde(default)]seat:Option<u8>,
+    /// Optional WebXR controller hand target (`left`, `right`, or `both`).
+    #[serde(default)]hand:Option<Hand>,
     /// Low-frequency motor, 0..1.
     #[serde(default)]strong:f32,
     /// High-frequency motor, 0..1.
@@ -36,6 +42,7 @@ pub(super) fn emit(list:Vec<Rumble>,step:&mut Step,tick:u32)->Result<()>{
     for r in list{
         let mut detail=json!({"strong":r.strong,"weak":r.weak,"ticks":r.ticks});
         if let Some(seat)=r.seat{detail["seat"]=json!(seat)}
+        if let Some(hand)=r.hand{detail["hand"]=json!(hand)}
         step.events.push(Event::new(tick,"haptic",None,None,None,&detail.to_string()));
     }
     Ok(())
@@ -86,7 +93,7 @@ mod tests{
     }
     #[test]fn invalid_rumble_rejects_the_tick_atomically(){
         for bad in ["[{strong:2,ticks:1}]","[{weak:-0.1,ticks:1}]","[{strong:1}]","[{strong:1,ticks:0}]","[{strong:1,ticks:301}]",
-            "[{seat:4,strong:1,ticks:1}]","[{strong:1,ticks:1,pad:0}]","{strong:1,ticks:1}","[1]",
+            "[{seat:4,strong:1,ticks:1}]","[{hand:'center',strong:1,ticks:1}]","[{strong:1,ticks:1,pad:0}]","{strong:1,ticks:1}","[1]",
             "Array.from({length:9},()=>({strong:1,ticks:1}))"]{
             let mut r=start(&format!("if(f.tick===2){{out.events=[{{kind:'a'}}];out.rumble={bad}}}"));
             r.step().unwrap();

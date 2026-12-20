@@ -26,7 +26,7 @@ A MetaHuman has a body mesh on the `metahuman_base_skel` skeleton and a face mes
 2. Right-click each mesh in the Content Browser and choose **Asset Actions › Export**. Choose FBX. In the export options set **Level of Detail** on so every level is written, and **Export Morph Targets** on if you want the file to carry blend shapes.
 3. Optional but recommended: bake a face pose clip, described in the next section. Export it with the face mesh.
 4. Export the material textures you want to keep, such as the head and body base colour and normal maps, the teeth and eye base colour, and eyelash and hair card coverage maps. Use names that say the part and the channel, for example `T_Head_Basecolor.png` or `T_Eyelashes_Coverage.png`.
-5. Put the FBX files and textures in one ZIP under the project's `assets/` folder. Leave strand grooms (`.abc`) and DNA files out, or keep them in. They are listed in the report and not read.
+5. Put the FBX files, textures and any binary `.dna` face file in one ZIP under the project's `assets/` folder. Binary MetaHuman `.dna` files (v2.1 and v2.2+) are compiled at import time into deterministic expression rules; strand grooms (`.abc`) and non-binary `.dna` placeholders are listed in the report and skipped.
 6. Import the ZIP.
 
 ```js
@@ -46,17 +46,18 @@ The engine drives faces with blend shapes. The importer gives the face a set nam
 
 There were three options:
 
-- **Evaluate Epic's rig logic.** This needs the DNA file and a native dependency. [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic) is MIT licensed, but adding it is a decision for the engine owner. It would also put several hundred joints and a solver on every face in the deterministic simulation. Not done.
-- **Keep the face joints as ordinary skinning.** The joints come through, but nothing in the engine knows how to drive several hundred of them, and an exported clip only plays back what was recorded. On its own this gives a face that cannot form new expressions.
-- **Bake a set of standard blend shapes.** Chosen. Shapes are cheap at runtime, need nothing new in the player and already work with expressions, speech and live swaps.
+- **Evaluate Epic's C++ RigLogic at runtime.** This requires a native C++ dependency (`OpenRigLogic`) and bloats WebAssembly builds. Not done.
+- **Keep the face joints as ordinary skinning.** On its own this gives a face that cannot form new expressions without authored clips.
+- **Bake standard blend shapes AND compile binary `.dna` behavior tables at import time in pure Rust.** Chosen. Standard ARKit shapes remain fast and compatible with `profile.expressions` and speech plugins, while a bundled binary `.dna` file (v2.1 `SectionLookupTable` or v2.2+ tagged `IndexTable`) is read directly at import time in pure Rust—zero C++ dependency, zero Wasm bloat—and compiled into deterministic `rig.expressions` rules (GUI-to-raw conditionals, `RawPSDMatrix` corrective combinations such as `mouthSmileLeft * eyeBlinkLeft`, corrective `RawBlendShapeChannels`, and arc-preserving `RawJointGroup` joint rotations/translations).
 
 So the importer does this:
 
 1. If a face mesh carries shapes with standard names (`jawOpen`, `eyeBlink_L`, `CTRL_expressions_mouthSmileLeft` and similar spellings), they are read.
-2. If the face file has a **pose clip**, each frame after a neutral first frame is one pose. The importer skins the face at every frame and stores the difference from rest as a blend shape. The clip is then removed.
-3. MetaHuman's own shapes, named `head_lod0_mesh__<name>`, are correctives and are dropped by default.
-4. The face joints are folded into the few the engine can drive: `FACIAL_C_Jaw`, `FACIAL_L_Eye`, `FACIAL_R_Eye` and any joint the kept clips animate. Each vertex keeps its rest position exactly. `faceJoints:"all"` keeps every joint instead.
-5. With no standard shapes and no pose clip, a one-key additive clip `face.jawOpen` rotates the jaw joint so the mouth can at least open for speech.
+2. If the archive includes a binary MetaHuman `.dna` file (`b"DNA"` header, v2.1 or v2.2+), its `Descriptor` (units), `Definition` (control, joint and blendshape names) and `Behavior` (`RawControls` conditionals + `RawPSDMatrix`, `RawJoints` `RawJointGroup` matrices, and `RawBlendShapeChannels`; skipping `animatedMaps`/wrinkle maps and geometry) are compiled into bounded `rig.expressions` rules (`<= 256`). Any corrective shapes and facial joints referenced by compiled `.dna` rules are automatically retained under `shapes:"auto"` and `faceJoints:"driven"` (up to 64 DNA-driven facial joints), and reported under `report.metahuman.face.dna`.
+3. If the face file has a **pose clip**, each frame after a neutral first frame is one pose. The importer skins the face at every frame and stores the difference from rest as a blend shape. The clip is then removed.
+4. MetaHuman's own shapes, named `head_lod0_mesh__<name>`, that are not referenced by a compiled `.dna` are dropped by default (`shapes:"auto"`).
+5. Remaining face joints are folded into `FACIAL_C_Jaw`, `FACIAL_L_Eye`, `FACIAL_R_Eye`, any DNA-driven facial joints and any joint the kept clips animate. Each vertex keeps its rest position exactly. `faceJoints:"all"` keeps every joint instead.
+6. With no standard shapes and no pose clip, a one-key additive clip `face.jawOpen` rotates the jaw joint so the mouth can at least open for speech.
 
 ### Bake a pose clip
 
@@ -141,7 +142,7 @@ The ordinary import settings still apply. `triangles`, `coarseTriangles`, `clips
 - `detected`: what the recognition was based on. `files`: models, textures, DNA files and grooms found.
 - `lod`: chosen level, available levels, triangle count and reason, per component.
 - `skeleton`: source and final node counts, merged joints, face joints folded and kept, roles and retarget maps.
-- `face`: blend shape counts by kind, the pose bake, the jaw clip and expression names, and the standard shapes still missing.
+- `face`: blend shape counts by kind, any compiled `.dna` expression table summaries (`face.dna`), the pose bake, the jaw clip and expression names, and the standard shapes still missing.
 - `materials`: each material's part, the textures bound to it and its texture edge. `pieces`: the part of each prepared piece, in order.
 - `mapped`, `approximated` and `dropped`: plain sentences about what came through, what was changed and what was left behind.
 - `profile` and `characterAnimation`: ready to pass to `models.assemble` and the speech plugin.
@@ -161,7 +162,7 @@ The engine does not acquire MetaHumans, so there is no acceptance step like [Fab
 
 ## Limits
 
-- DNA files and rig logic are not read. Joint-driven expressions beyond the baked shapes, corrective shapes and animated wrinkle maps stay in Unreal Engine.
+- Animated wrinkle maps (`animatedMaps`), ML deformer behavior (`mlbh`) and DNA geometry sections are not read; DNA-only DCC exports without FBX/glTF meshes still stop and point to the FBX route. Compiled DNA expression tables are capped at 256 rules and 64 driven facial joints per rig.
 - Strand grooms are not supported. Export cards or a hair mesh.
 - Four skin influences per vertex are kept. The face has up to 12 at level 0.
 - Eyes are opaque and their cornea does not bulge in the silhouette. Skin uses the engine's skin family without Epic's scatter profile or peach fuzz.
@@ -170,7 +171,7 @@ The engine does not acquire MetaHumans, so there is no acceptance step like [Fab
 
 ## What is verified
 
-Tests in `crates/engine/src/model/metahuman/tests.rs` run against a synthetic ZIP built from boxes. It has body and face FBX files with the documented joint counts, eight face levels with sections per part, 669 correctives named like a DNA export, baked material names, hair cards, a groom and DNA placeholder, and a texture set. They cover recognition, the skeleton merge and rest-pose preservation, face joint folding, the pose bake against the clip it came from, shapes with standard names, the jaw clip, level selection, material families and textures, budget reduction, a glTF conversion, and the full route through `asset.import`, `models.prepare` with retargeting and locomotion, `models.assemble` and `models.character`.
+Tests in `crates/engine/src/model/metahuman/tests.rs` run against a synthetic ZIP built from boxes. It has body and face FBX files with the documented joint counts, eight face levels with sections per part, 669 correctives named like a DNA export, baked material names, hair cards, a groom and DNA placeholder, and a texture set. They cover recognition, the skeleton merge and rest-pose preservation, face joint folding, the pose bake against the clip it came from, shapes with standard names, pure-Rust `.dna` v2.1 and v2.2 binary parsing and end-to-end corrective/arc-preserving expression evaluation, malformed `.dna` rejection, the jaw clip, level selection, material families and textures, budget reduction, a glTF conversion, and the full route through `asset.import`, `models.prepare` with retargeting and locomotion, `models.assemble` and `models.character`.
 
 A real export is needed to confirm:
 
