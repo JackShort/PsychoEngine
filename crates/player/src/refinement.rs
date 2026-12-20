@@ -198,6 +198,9 @@ pub(crate) struct Cuts{
     /// shared output holds. Read back, so it lags the frame by a few.
     pub scale:f32,
     adjusted:u64,
+    /// CPU milliseconds of the last `prepare`: placements, the error scale
+    /// and skinned poses.
+    pub cpu_ms:f32,
     compacted:Buffer,
     nodes:Buffer,placements:Buffer,addresses:Buffer,floors:Buffer,
     pipelines:Pipelines,
@@ -328,7 +331,7 @@ impl Cuts{
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
         let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback,&floors,&grants].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
         Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,
-            sizing,bones,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,status,commands,compacted,feedback,
+            sizing,bones,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,cpu_ms:0.,status,commands,compacted,feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
     /// Publish a page after its vertex and index writes are queued.
@@ -372,6 +375,7 @@ impl Cuts{
         if next!=self.scale{self.scale=next;self.adjusted=self.frame;}
     }
     pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32){
+        let begin=crate::timestamp();
         self.frame+=1;
         self.adapt(pixels);
         self.committed.clone_from(&self.offsets);
@@ -402,6 +406,7 @@ impl Cuts{
             let floor=Floor{lower:lo.extend(low.lower[3]).to_array(),upper:hi.extend(low.upper[3]).to_array(),..low};
             q.write_buffer(&self.floors,(e*std::mem::size_of::<Floor>()) as u64,bytemuck::bytes_of(&floor));
         }
+        self.cpu_ms=(crate::timestamp()-begin) as f32;
     }
 
     /// `view` selects which cached bindings to use, so several views with
@@ -529,7 +534,7 @@ impl Cuts{
             "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
             "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.output,"outputLimit":self.cap,
             "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale,
-            "skinned":self.elements.iter().filter(|e|e.bones[1]>e.bones[0]).count()})
+            "skinned":self.elements.iter().filter(|e|e.bones[1]>e.bones[0]).count(),"cpuMs":self.cpu_ms})
     }
 }
 
