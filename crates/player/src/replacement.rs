@@ -209,7 +209,11 @@ impl Renderer {
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.bind = bindings;
-        self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        // A surface that brings in the first virtual layer needs the tile
+        // feedback attachment, as a model or scene replacement does.
+        if !self.admit_tiles() {
+            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        }
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed materials".into();

@@ -18,6 +18,12 @@ material and whose vault holds the 4096 walls, so the renderer first meets
 tiles at the level change. It plays the sealed build in Chromium and, with
 --desktop, in the desktop player, and writes levels.json.
 
+--swap builds one project twice, the walls at 512 and then re-imported at
+4096, and replaces the models in a running game (models.swap) so the
+renderer first meets tiles at the replacement; then it rolls back and swaps
+again. A second project does the same for a plane's surface, which
+runtime.apply replaces as a material swap. It writes swap.json.
+
 --desktop exports the same build natively and plays it in the desktop player
 (built by scripts/native.sh), then writes what its renderer reports about
 tiles to desktop.json beside a screenshot.
@@ -365,6 +371,115 @@ def play_levels(c, state, out, native):
     return result
 
 
+def swap_builds(c, out, kind):
+    """One project, two builds: the walls model (or, for "surface", a plane's
+    surface) at 512 with no tiles, then re-imported at 4096."""
+    stage = out / ("swap-" + kind)
+    c("project.create", path=str(stage), template="blank", requestKey="create")
+    opened = c("session.open", project=str(stage), requestKey="open")
+    c.session = opened["session"]
+    meta = dict(author="Engine test", license="Original generated fixture", distribute=True)
+    if kind == "model":
+        source = stage / "assets/walls.glb"
+        source.parent.mkdir(exist_ok=True)
+        walls(source)
+        load = lambda base, edge, key: c("asset.import", base=base, id="walls", path="assets/walls.glb", requestKey=key,
+                                         settings=dict(visual=True, textureEdge=edge), **meta)["revision"]
+        thing = dict(op="create", id="walls", at=[0, 0, 0], components={"Visual": dict(kind="model", asset="walls")})
+    else:
+        source = stage / "assets/grid.png"
+        source.parent.mkdir(exist_ok=True)
+        source.write_bytes(grid())
+        load = lambda base, edge, key: c("asset.import", base=base, id="grid", path="assets/grid.png", requestKey=key,
+                                         settings=dict(kind="surface", textureEdge=edge), **meta)["revision"]
+        thing = dict(op="create", id="plate", at=[0, 2, 0], components={"Visual": dict(
+            kind="plane", size=[4, 1, 4], uvMeters=[4, 4], material="grid", rotation=[.7071068, 0, 0, .7071068])})
+    first = load(opened["revision"], 512, "import-512")
+    ops = [
+        dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
+        dict(op="game.set", field="play", value=dict(state=dict(n=0))),
+        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
+        dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 2, 0], fov=50)),
+        thing,
+    ]
+    small = c("scene.patch", base=first, ops=ops, requestKey="scene")["revision"]
+    large = load(small, EDGE, "import-4096")
+    builds = {}
+    for name, revision in (("small", small), ("large", large)):
+        job = c("build.create", revision=revision, requestKey="build-" + name)["id"]
+        result = c("job.wait", job=job, timeoutMs=300000)
+        assert result["state"] == "succeeded", result
+        builds[name] = result["result"]["build"]
+    scenery = json.loads((stage / ".engine/builds" / builds["large"] / ("app-" + builds["large"]) / "scenery.json").read_text())
+    edges = [m["virtualEdge"] for m in scenery["materials"] if m.get("virtualEdge")]
+    assert edges == ([EDGE, EDGE] if kind == "model" else [EDGE]), scenery["materials"]
+    return dict(kind=kind, session=c.session, small=builds["small"], large=builds["large"])
+
+
+def live_swap(c, state, out):
+    """A running game whose model replacement brings in its first tiles."""
+    nonce = str(time.time_ns())
+    call = lambda op, key, **params: c(op, requestKey=nonce + "-" + key, **params)
+    plan = dict(fromBuild=state["small"], build=state["large"])
+    model = state["kind"] == "model"
+    if model:
+        preflight = c("models.preflight", **plan)
+        assert preflight["compatible"] and [x["id"] for x in preflight["changed"]] == ["walls"], preflight
+    else:
+        preflight = c("runtime.preflight", **plan)
+        assert preflight["compatible"], preflight
+
+    def swap(key, control, **target):
+        if model:
+            return call("models.swap", key, attachment=control, **target)
+        # The planner picks a material swap when only surfaces change.
+        applied = call("runtime.apply", key, attachment=control, **target)
+        kinds = [a.get("kind") for a in applied["applied"]]
+        assert kinds == ["materialSwap"], applied
+        return dict(applied["applied"][0], rollback=applied["rollback"], tick=applied["applied"][0].get("tick"))
+    instance = call("runtime.open", "open", build=state["small"], controls=True, width=960, height=540)["instance"]
+    rows = []
+    try:
+        read = call("runtime.attach", "read", instance=instance)["attachment"]
+        control = call("runtime.attach", "control", instance=instance, access="control")["attachment"]
+
+        def sample(label, build, done, seconds=40):
+            deadline = time.monotonic() + seconds
+            while True:
+                q = c("runtime.query", attachment=read, parts=["renderer", "memory"])
+                vt = q["renderer"].get("virtualTexture") or {}
+                assert q["memory"]["streaming"]["errors"] == [], q["memory"]["streaming"]
+                if q["modelBuild"] == build and done(vt):
+                    break
+                assert time.monotonic() < deadline, (label, q["modelBuild"], vt)
+                time.sleep(0.1)
+            row = dict(label=label, modelBuild=q["modelBuild"], generation=q["renderer"]["geometry"]["modelGeneration"],
+                       **{k: vt.get(k) for k in ("enabled", "feedback", "slots", "requestedTiles", "residentTiles",
+                                                 "missingTiles", "pagesReceived", "uploads", "cacheBytes")})
+            rows.append(row)
+            print("swap", state["kind"], json.dumps(row), flush=True)
+            return row
+
+        call("runtime.input", "play", attachment=control, actions=[dict(type="press", key="Enter"), dict(type="wait", ms=520)])
+        before = sample("512", state["small"], lambda vt: True, 12)
+        assert not before["enabled"], before
+        settled = lambda vt: vt.get("enabled") and vt.get("feedback") and vt.get("residentTiles", 0) > 0 and \
+            vt.get("missingTiles", 1) <= vt.get("requestedTiles", 0) // 10
+        forward = swap("forward", control, **plan)
+        tiles = sample("4096", state["large"], settled)
+        back = swap("back", control, **forward["rollback"])
+        sample("512 again", state["small"], lambda vt: not vt.get("residentTiles"))
+        again = swap("again", control, **plan)
+        tiles_again = sample("4096 again", state["large"], settled)
+        result = dict(state, preflight=dict(changed=preflight.get("changed")), swaps=[forward.get("tick"), back.get("tick"), again.get("tick")],
+                      rows=rows)
+        assert tiles["generation"] < tiles_again["generation"]
+        return result
+    finally:
+        call("runtime.close", "close", instance=instance)
+
+
 def desktop(c, state, out):
     """The scene in the desktop player: its tile report after streaming."""
     native = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
@@ -406,10 +521,25 @@ def main():
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--levels", action="store_true")
+    parser.add_argument("--swap", action="store_true")
     args = parser.parse_args()
     out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="virtual-check-"))
     out.mkdir(parents=True, exist_ok=True)
     c = Client(args.engine.resolve(), out / "state")
+    if args.swap:
+        results = {}
+        for kind in ("model", "surface"):
+            trip = out / ("swap-" + kind + "-state.json")
+            client = Client(args.engine.resolve(), out / ("state-swap-" + kind))
+            if trip.exists():
+                state = json.loads(trip.read_text())
+                client.session = state["session"]
+            else:
+                state = swap_builds(client, out, kind)
+                trip.write_text(json.dumps(state, indent=2))
+            results[kind] = live_swap(client, state, out)
+        (out / "swap.json").write_text(json.dumps(results, indent=2))
+        return results
     if args.levels:
         trip = out / "levels-state.json"
         client = Client(args.engine.resolve(), out / "state-levels")
