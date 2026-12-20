@@ -939,7 +939,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let wind=r.world.shadow_count>0&&f.weather.x!=0.;
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       r.local.prepare(&self.device,&self.queue,&mut f,lights,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights());
-      r.distant.prepare(&self.queue,&mut f,quality.cascades,center,sun_position,self.frames,reset||offline,skip_maps);
+      r.distant.prepare(&self.queue,&mut f,quality.cascades,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       if offline && !camera.film_lights.is_empty()
         && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
          return Err(err(format!("film light {id} exceeds the light cluster tile limit")));

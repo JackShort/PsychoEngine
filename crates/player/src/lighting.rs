@@ -38,7 +38,7 @@ pub struct Frame {
     pub domain:Vec4,pub exposure_ctrl:Vec4,pub prev_eye:Vec4,pub motion_ctrl:Vec4,
     pub shading:[u32;4],pub occlusion:Vec4,pub occlusion_range:Vec4,
     pub cluster:[u32;4],pub cluster_grid:[[f32;4];clusters::LEVELS],
-    pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::DISTANT],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,pub refraction:Vec4,
+    pub cascade:[u32;4],pub sun_wide:[Mat4;crate::cascades::LAYERS],pub cascade_pitch:Vec4,pub cascade_depth:Vec4,pub soft:Vec4,pub cascade_mid:Vec4,pub refraction:Vec4,
     pub decal:[u32;4],pub decal_grid:[[f32;4];clusters::LEVELS],
     /// Traced geometry: first row, instance tree rows, uses, visits per
     /// probe ray. Reflection reach, roughness fade and visits. See trace.wgsl.

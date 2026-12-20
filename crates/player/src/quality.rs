@@ -25,6 +25,9 @@ pub const AREA_LIGHTS: u32 = 512;
 pub const LOCAL_MAPS: u32 = 1024;
 /// Spot lights with a profile shape their light by it. See docs/light-profiles.md.
 pub const LIGHT_PROFILES: u32 = 2048;
+/// A detail sun cascade, finer than the near one, holds the near part of
+/// the view. See docs/sun-detail.md.
+pub const SUN_DETAIL: u32 = 1 << 13;
 /// Occlusion held in a material's relief map darkens the light that
 /// reaches it indirectly and the environment it reflects.
 pub const OCCLUSION_MAPS: u32 = 1 << 16;
@@ -68,6 +71,7 @@ pub struct Overrides {
     pub area_lights: Option<bool>,
     pub local_shadow_maps: Option<bool>,
     pub light_profiles: Option<bool>,
+    pub sun_detail: Option<bool>,
     pub occlusion_maps: Option<bool>,
     pub parallax: Option<bool>,
     pub anisotropy: Option<bool>,
@@ -153,6 +157,9 @@ impl Quality {
         if request.light_profiles.unwrap_or(true) {
             features |= LIGHT_PROFILES;
         }
+        if request.sun_detail.unwrap_or(true) {
+            features |= SUN_DETAIL;
+        }
         for (asked, feature) in [
             (request.occlusion_maps, OCCLUSION_MAPS),
             (request.parallax, PARALLAX),
@@ -184,7 +191,8 @@ impl Quality {
             (3., 4., 0.18)
         };
         let radius = if features & AMBIENT_OCCLUSION != 0 { 1.1 } else { 0. };
-        let cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        let mut cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        cascades.detail = features & SUN_DETAIL != 0;
         Self {
             cascades,
             features,
@@ -238,6 +246,8 @@ impl Quality {
             "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"},
             "lightProfiles":{"enabled":self.has(LIGHT_PROFILES),"taps":if self.has(LIGHT_PROFILES){1}else{0},
                 "appliesTo":"spot lights with a photometric or projected profile; the plain cone when off"},
+            "sunDetail":{"enabled":self.has(SUN_DETAIL),"widthM":crate::cascades::DETAIL_WIDTH,
+                "appliesTo":"sunlit surfaces near the camera, inside the detail cascade; the near cascade when off"},
             "occlusionMaps":{"enabled":self.has(OCCLUSION_MAPS),"appliesTo":"indirect light and environment reflections of materials with a relief map"},
             "parallax":self.parallax(),
             "anisotropy":{"enabled":self.has(ANISOTROPY),"lights":["sun","local","environment"],
@@ -281,7 +291,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | MATERIAL_DEPTH, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | MATERIAL_DEPTH, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -332,6 +342,11 @@ mod tests {
         assert_eq!(q.report()["localSoftShadows"]["comparisonTaps"], 4);
         assert_eq!(compact.report()["localSoftShadows"]["comparisonTaps"], 1);
         assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS) && compact.has(LIGHT_PROFILES));
+        // The detail cascade is on in every profile and follows its switch.
+        assert!(standard.cascades.detail && compact.cascades.detail && film.cascades.detail);
+        let coarse: Overrides = serde_json::from_value(json!({"sunDetail":false})).unwrap();
+        let q = Quality::new(true, false, &coarse, 480.);
+        assert!(!q.has(SUN_DETAIL) && !q.cascades.detail && q.report()["sunDetail"]["enabled"] == false);
     }
     #[test]
     fn material_depth_is_on_in_every_profile_and_each_part_switches_off_alone() {
