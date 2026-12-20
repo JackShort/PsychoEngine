@@ -379,7 +379,7 @@ def export(p,run,marks,schedule):
     replay=p.out/"recording.json"
     save(replay,c("run.recording",run=run)["recording"])
     portable=json.loads(subprocess.check_output(
-        ["node",HOME/"tests/navigation_sdk.mjs",base,replay,json.dumps(marks)]))
+        ["node",HOME/"tests/plugins/navigation_sdk.mjs",base,replay,json.dumps(marks)]))
     save(p.out/"schedule.json",dict(schedule,build=build))
     return dict(build=build,player=player,revision=p.rev,portable=portable)
 

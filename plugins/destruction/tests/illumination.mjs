@@ -6,7 +6,7 @@ import {pathToFileURL} from "node:url"
 import {readFile,writeFile,mkdir} from "node:fs/promises"
 const root=resolve(process.argv[2])
 const sdk=process.env.ENGINE_HOME
-const {fixture}=await import(pathToFileURL(join(sdk,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(join(sdk,"tests/runtime/harness.mjs")))
 const route=JSON.parse(await readFile(join(root,"route.json"),"utf8"))
 const expected=Object.fromEntries(route.checkpoints.map(row=>[row.tick,row.digest]))
 const client="app-"+route.build, summary={}

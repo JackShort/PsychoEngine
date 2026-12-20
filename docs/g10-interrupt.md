@@ -7,31 +7,24 @@ This test follows a rider while detail is unavailable, including a delayed page 
 Use Node 24, Playwright and the same WebGPU setup as [the original motion sweep](motion-sweep.md). Set `APP` to the exported `app-<build>` directory alongside `index.html`. Use fresh output directories outside the app. The first command checks the mask calculation, two synthetic temporal cases and a moving sentinel on the CPU. The last one reads only the local results.
 
 ```sh
-node tests/g10-raster-test.mjs
+node tests/unit/g10-raster-test.mjs
 for profile in standard compact
 do
   for take in 1 2
   do
-    node tests/g10-interrupt.mjs --build="$APP" --profile="$profile" --case=sweep \
       --out="target/g10-$profile-$take"
   done
-  node tests/g10-interrupt.mjs --build="$APP" --profile="$profile" --case=regions \
     --out="target/g10-$profile-regions"
-  node tests/g10-interrupt.mjs --build="$APP" --profile="$profile" --case=sweep \
     --jitter=0 --out="target/g10-$profile-control"
-  node tests/g10-motion.mjs --build="$APP" --profile="$profile" \
     --sweep="target/g10-$profile-1" --out="target/g10-$profile-motion"
-  node tests/g10-worker.mjs --build="$APP" --profile="$profile" --out="target/g10-$profile-worker"
 done
 for profile in standard compact
 do
   other=compact
   if test "$profile" = compact; then other=standard; fi
-  node tests/g10-handoff.mjs --build="$APP" --profile="$profile" \
     --sweep="target/g10-$profile-1" --motion="target/g10-$profile-motion" \
     --other="target/g10-$other-motion" --out="target/g10-$profile-handoff"
 done
-node tests/g10-evidence.mjs --repeat --worker --controls --motion --handoff \
   target/g10-standard-1 target/g10-standard-2 target/g10-standard-regions target/g10-standard-worker \
   target/g10-compact-1 target/g10-compact-2 target/g10-compact-regions target/g10-compact-worker \
   target/g10-standard-control target/g10-standard-motion \

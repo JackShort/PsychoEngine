@@ -14,7 +14,7 @@ from routes import formation
 from film import open_project
 
 HOME=Path(os.environ["ENGINE_HOME"])
-sys.path.insert(0,str(HOME/"tests"))
+sys.path.insert(0,str(HOME/"tests/plugins"))
 from motion_roster import copy_project
 
 DYES=[[.025,.19,.094],[.67,.238,.027],[.028,.14,.405],[.534,.024,.04]]

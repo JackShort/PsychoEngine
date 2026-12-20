@@ -286,7 +286,6 @@ The end-to-end check starts real engine processes: a 16-seat room over WebSocket
 
 ```sh
 ./scripts/build.sh
-./scripts/with-env node tests/network-depth.mjs
 ```
 
 Pass `seats`, `migration`, `close`, `datagram` or `dedicated` to run one part. All but `datagram` need no browser: `node tests/network-depth.mjs seats migration close dedicated`.

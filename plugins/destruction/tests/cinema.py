@@ -16,7 +16,7 @@ import village
 from cache import bake, dependencies, encode, exposure, record, render, sample, timeline, validate
 from publish import publish
 from solid import Problem
-sys.path.append(str(gb.cli().parent/"tests"))
+sys.path.append(str(gb.cli().parent/"tests/plugins"))
 from film_deformation import read_exr
 
 
@@ -320,7 +320,7 @@ def exercise(name,folder,webm=False):
         report=inspect(name,cut,delivered)
         if webm:
             encode(cut,delivered,out)
-            subprocess.run(["node",gb.cli().parent/"tests/cinema-review.mjs",
+            subprocess.run(["node",gb.cli().parent/"tests/plugins/cinema-review.mjs",
                             cut["project"].root,delivered["report"]["plan"],out/"review.html"],check=True)
         rates[fps]=report
         gb.write(out/"analysis.json",report)

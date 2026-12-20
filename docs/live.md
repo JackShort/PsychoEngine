@@ -2,7 +2,7 @@
 
 `runtime.open` starts a development browser on a sealed build. The host connects a private, local inspector to that game’s page and its actual worker. It verifies the original scripts and appends inspection hooks in memory for that browser only. The simulation and renderer use the same Wasm module as the static export. `runtime.list` discovers still-running instances in the project owned by the current actor. Use `runtime.attach` to join one. Opening another instance or playing a route starts a different world.
 
-The development observer binds to the worker’s own `player.js` module, even when the renderer starts through a dynamic import. It uses the same game and renderer instances for the full attachment lifetime. The [loader regression test](../tests/live-worker.test.mjs) checks static and dynamic imports with both renderers. The [standalone check](../tests/standalone.mjs) independently launches the export and checks that the development controls are absent.
+The development observer binds to the worker’s own `player.js` module, even when the renderer starts through a dynamic import. It uses the same game and renderer instances for the full attachment lifetime. The loader regression test checks static and dynamic imports with both renderers. The standalone check independently launches the export and checks that the development controls are absent.
 
 The default attachment is read-only. A host created with `controls:true` also accepts a separate `access:"control"` attachment if the caller has the execute grant. Reads, control requests and direct interventions are distinct. `runtime.input` logs actions with receipts. Only use ordinary key or pointer actions to show what a player can do. A direct node activation, viewport override or injected screen is an experiment. `runtime.detach` releases that attachment and its watches. The game continues. `runtime.close` ends the instance and all its attachments. A hidden idle host expires after 30 minutes by default. Set `idleMs` from 60,000 to 86,400,000 on open.
 
@@ -82,7 +82,7 @@ The [display prediction](grading.md) takes one scene-linear value at a time. A s
 
 ## Measure a draw on the presented frame
 
-An attachment with read access can request one installed plugin draw on the next observation. Use the plugin and pass IDs from the build. This example uses the [overlapping layer fixture](../tests/coverage.py).
+An attachment with read access can request one installed plugin draw on the next observation. Use the plugin and pass IDs from the build. This example uses the overlapping layer fixture.
 
 ```js
 const sample = await call("runtime.capture", {
@@ -122,13 +122,8 @@ The drawer communicates exclusively with the local engine-side broker (`tools/li
 - **`revisionDiff`**: Expands a structured diff panel grouped by **Entities** (component/field `before → after`), **Scripts**, **UI**, **Environment**, **Assets**, and **Game**. When viewport snapshots have been captured on both a revision and its parent (via **Snap** / `captureSnapshot`, which retains evidence via `runtime.capture`), a **Visual Diff** tab compares them with `view.compare` (`Changed %`, `MAE`, `Peak`, exposure delta, edge alignment) alongside Side-by-Side, Before, After, and amplified Pixel Diff views.
 - **`revertRevision`**: One-click **Revert** invokes transactional `revision.revert`, builds the reverted revision, validates compatibility with `runtime.preflight`, and hot-swaps the running browser in place via `runtime.apply`. If preflight rejects the edit or any live swap step fails, `runtime.apply` rolls back earlier swaps and the broker immediately reverts the failed revert commit in the journal, keeping both the session head and the live instance consistent and reporting the rollback in a toast notification.
 
-Verified by [the Studio Activity Feed test](../tests/studio-activity-feed.test.mjs).
+Verified by [the Studio Activity Feed test](../tests/e2e/studio-activity-feed.test.mjs).
 
 ## Reproduce
 
-Use [the three-client test](../tests/live.py) with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent [motion fixture](../tests/motion.py) exercises timing, an obstructed camera, custom spans and the Perfetto trace.
-
-```sh
-./scripts/with-env python3 tests/live.py --session SESSION --build BUILD --out target/live-check
-./scripts/with-env python3 tests/motion.py --out target/motion-check
-```
+Use the three-client test with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent motion fixture exercises timing, an obstructed camera, custom spans and the Perfetto trace.

@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
 const root=resolve(process.argv[2]), sha=bytes=>createHash('sha256').update(bytes).digest('hex')
 const record=JSON.parse(await readFile(resolve(root,'route.json')))
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const client='app-'+record.build
 const pose=(eye,target,fov=60)=>({eye,target,fov})
 const path={

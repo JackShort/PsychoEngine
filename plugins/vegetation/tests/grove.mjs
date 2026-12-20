@@ -5,7 +5,7 @@ import path from 'node:path'
 import {pathToFileURL} from 'node:url'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-const {fixture,openGPU}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture,openGPU}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const dir=path.resolve(process.argv[2]),compactOnly=process.argv.includes('--compact')
 const records=JSON.parse(await readFile(path.join(dir,'grove.json')))
 const results={}

@@ -1,6 +1,6 @@
 // Use the exported game after removal from the source project's current revision.
 // Only ordinary browser controls and the shipping game's public telemetry.
-import {exercise} from "../../../tests/device.mjs"
+import {exercise} from "../../../tests/plugins/device.mjs"
 await exercise(async({capture,wait,check,key,down,up,phase,tick})=>{
     await key("Enter")
     await phase("playing")

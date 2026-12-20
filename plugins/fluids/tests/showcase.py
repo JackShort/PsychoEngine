@@ -49,7 +49,7 @@ def rehearse(p,report,quick=False):
     assert h2==same['digest'] and s2==samples[-1]['state']
     base=next(Path(report['export']).rglob('world.json')).parent
     env=dict(p.env,TRACE=str(SDK/'target/debug/examples/trace'),CLIENT=str(base))
-    test=subprocess.run(['node',SDK/'tests/trace.mjs',base,p.temp/'recording.json'],
+    test=subprocess.run(['node',SDK/'tests/plugins/trace.mjs',base,p.temp/'recording.json'],
             env=env,text=True,capture_output=True,timeout=360)
     assert test.returncode==0 and h2 in test.stdout,(test.stdout[-800:],test.stderr[-1200:])
     save(p.temp/'parity.json',dict(take=recording['digest'],native=h2,trace=test.stdout.strip(),seek=same['digest'],restore=h2))

@@ -549,7 +549,7 @@ fn tracer_folds_materials_softens_edges_and_respects_filters() {
 /// Both must reach these digests of the floating point samples.
 #[test]
 fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
-    let v: Value = serde_json::from_str(include_str!("../../../../../tests/spatial-audio.json")).unwrap();
+    let v: Value = serde_json::from_str(include_str!("../../../../../tests/fixtures/spatial-audio.json")).unwrap();
     let mut bank = Bank::compile(&v["config"]).unwrap();
     for (stem, key) in [(Value::Null, "mix"), (json!("effects"), "effects")] {
         let mut request = v["mix"].clone();

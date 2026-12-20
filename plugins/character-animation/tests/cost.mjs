@@ -2,7 +2,7 @@
 import {readFile,writeFile} from 'node:fs/promises'
 import {pathToFileURL} from 'node:url'
 import path from 'node:path'
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const output=[]
 for(const arg of process.argv.slice(2)) {
   const dir=path.resolve(arg)

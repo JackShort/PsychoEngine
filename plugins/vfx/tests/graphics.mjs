@@ -1,5 +1,5 @@
 // Exercise a static build with both project buffers and no authoring service.
-import {exercise} from "../../../tests/device.mjs"
+import {exercise} from "../../../tests/plugins/device.mjs"
 await exercise(async({capture,key,phase,tick,check})=>{
     await key("Enter")
     await phase("playing")

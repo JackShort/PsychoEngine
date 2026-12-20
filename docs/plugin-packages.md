@@ -290,9 +290,7 @@ Run these from an engine checkout with a matching host, web player and the indep
 
 ```sh
 cargo test --offline -p engine --lib packages::
-python3 -B tests/plugin_packages.py --engine target/release/engine --web
-python3 -B tests/plugin_c_guest.py --engine target/release/engine --exact --web
-python3 -B tests/plugin_template_gpu.py target/package-captures
+python3 -B tests/plugins/plugin_packages.py --engine target/release/engine --web
 ```
 
 GitHub transport tests use a local mirror and a simulated read adapter. These runs made no GitHub connections or uploads. The separate plugin repository includes its own catalog generation, CI definition and maintainer release tooling.

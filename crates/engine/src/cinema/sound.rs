@@ -5,7 +5,7 @@ use super::*;
 
 const OUTPUT: f64 = 48000.;
 const TICK: f64 = OUTPUT / world::HZ as f64;
-// Same leading guard as tests/cinema-mix.mjs. Align playback-rate automation
+// Same leading guard as tests/runtime/cinema-mix.mjs. Align playback-rate automation
 // to Web Audio's k-rate control blocks even when the cut is between blocks.
 const GUARD: u64 = 432;
 const QUANTUM: u64 = 128;

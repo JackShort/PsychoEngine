@@ -33,10 +33,8 @@ Use a fresh receipt directory from [the authoring client](../scripts/author.py).
 ```sh
 for profile in standard compact
 do
-  SKY_FRAMES=144 PROFILE="$profile" ./scripts/with-env node tests/radiance.mjs \
     target/witchlight09 "target/witchlight09-skycheck-$profile"
 done
-./scripts/with-env python3 tests/radiance.py --tag skycheck --out target/skycheck.json target/witchlight09
 ```
 ## Box-projected local reflections
 
@@ -72,9 +70,6 @@ Inspect `renderer.lighting.reflections` through a live connection for the active
 
 ```sh
 ./scripts/with-env python3 scripts/author.py tests/fixtures/reflections.psy --out target/hall --browser
-./scripts/with-env python3 tests/reflections.py target/hall --browser
-./scripts/with-env node tests/reflections.mjs target/hall
-./scripts/with-env node tests/radiance-edges.mjs target/hall
 ```
 
-The [test scene](../tests/fixtures/reflections.psy) reflects a red light source and a blue one, both outside the view, then passes a shutter between the source and panel. It checks actual ID coverage, the first rendered response, the local and specular terms and a no-source control. The [API test](../tests/reflections.py) compares predictions from all three host interfaces, rejects invalid input and reads a center pixel through `view.buffer`. The [edge study](../tests/radiance-edges.mjs) records the top edge of a straight reflected source across the middle of the screen. It keeps raw pixel rows and GPU samples alongside the build and simulation digest.
+The [test scene](../tests/fixtures/reflections.psy) reflects a red light source and a blue one, both outside the view, then passes a shutter between the source and panel. It checks actual ID coverage, the first rendered response, the local and specular terms and a no-source control. The API test compares predictions from all three host interfaces, rejects invalid input and reads a center pixel through `view.buffer`. The edge study records the top edge of a straight reflected source across the middle of the screen. It keeps raw pixel rows and GPU samples alongside the build and simulation digest.

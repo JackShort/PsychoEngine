@@ -1,0 +1,132 @@
+// One bounded request per line from the Rust worker. Only a verified build
+// and the fixed engine runtime are visible to the private browser origin.
+import {openGPU} from './harness.mjs'
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {randomBytes,createHash} from 'node:crypto'
+import {createInterface} from 'node:readline'
+
+const home=path.dirname(fileURLToPath(import.meta.url))
+const [build,client,work]=process.argv.slice(2).map(x=>path.resolve(x))
+const key=randomBytes(24).toString('hex')
+const manifest=JSON.parse(fs.readFileSync(path.join(build,'manifest.json')))
+const entry=path.join(build,'app-'+manifest.build)
+const output=path.join(work,'readback.bin')
+// These host limits apply to every session. No scene, script or job can
+// reduce the operator's reserve or influence the simulation clock.
+function integer(name,fallback,max){
+  const n=Number(process.env[name]??fallback)
+  if(!Number.isSafeInteger(n)||n<0||n>max)throw Error('invalid '+name)
+  return n
+}
+const reserveGiB=integer('ENGINE_CINEMA_RESERVE_GIB',1,1048576)
+const delayMs=integer('ENGINE_CINEMA_DELAY_MS',0,250)
+function requireSpace(bytes){
+  const {bsize,bavail}=fs.statfsSync(work,{bigint:true})
+  const free=bsize*bavail
+  const reserve=BigInt(reserveGiB)*1073741824n
+  if(free<reserve+BigInt(bytes))throw Error(
+    'film worker has '+free+' bytes free, needs '+bytes+' bytes above '+reserveGiB+
+    ' GiB reserve. Keep the committed frames and use film.resume once space is available')
+}
+const files=new Map()
+for(const [name,item] of Object.entries(manifest.files)){
+  if(/^(orders\.psbc|levels\.json|world\.json|(actors|audio)\/[A-Za-z0-9_.-]+\.(act|wav))$/.test(name)||
+    /^(levels\/[0-9a-f]{20}\/)?(scenery\.json|world\.sky|background\.sky|scenery\/[A-Za-z0-9_.-]+\.mesh|materials\/[A-Za-z0-9_.-]+\.mat)$/.test(name)){
+    files.set(name,[path.join(entry,name),item.sha256])
+  }
+}
+files.set('manifest.json',[path.join(build,'manifest.json')])
+for(const file of ['player.js','player_bg.wasm'])files.set(file,[path.join(client,file)])
+for(const file of ['audio.mjs','audio-graphs.mjs'])files.set(file,[path.join(home,'../../web/'+file)])
+files.set('runtime.mjs',[path.join(home,'cinema-runtime.mjs')])
+files.set('mix.mjs',[path.join(home,'cinema-mix.mjs')])
+let sink=null
+const server=http.createServer(async(req,res)=>{
+  try{
+    const fail=()=>{res.writeHead(404);res.end()}
+    if(!req.url.startsWith('/'+key+'/'))return fail()
+    const name=req.url.slice(key.length+2)
+    res.setHeader('Cache-Control','no-store')
+    res.setHeader('Cross-Origin-Resource-Policy','same-origin')
+    if(req.method==='POST'&&name==='readback'&&sink&&req.headers.origin===origin){
+      const total=Number(req.headers['content-length'])
+      if(!Number.isSafeInteger(total)||total<=0||total>16777216||sink.offset+total>sink.limit)throw Error('invalid capture stripe')
+      const before=sink.offset
+      for await(const data of req){
+        if(sink.offset+data.length>before+total)throw Error('oversized capture stripe')
+        let n=0
+        while(n<data.length)n+=fs.writeSync(sink.fd,data,n,data.length-n)
+        sink.offset+=data.length
+      }
+      if(before+total!==sink.offset)throw Error('partial GPU capture')
+      res.writeHead(204);res.end();return
+    }
+    if(req.method!=='GET')return fail()
+    if(!name){
+      res.setHeader('Content-Type','text/html')
+      res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src data:")
+      res.end('<!doctype html><meta charset="UTF-8"><link rel="icon" href="data:,">')
+      return
+    }
+    const file=files.get(name)
+    if(!file)return fail()
+    const raw=await fs.promises.readFile(file[0])
+    if(file[1]&&createHash('sha256').update(raw).digest('hex')!==file[1])throw Error('build hash mismatch: '+name)
+    res.setHeader('Content-Type',/\.m?js$/.test(name)?'text/javascript':name.endsWith('.wasm')?'application/wasm':'application/octet-stream')
+    res.setHeader('Content-Length',raw.length);res.end(raw)
+  }catch(e){res.writeHead(500);res.end(String(e.message))}
+})
+const messages=createInterface({input:process.stdin,crlfDelay:Infinity})
+let browser,origin,page,setup,errors=[]
+const emit=data=>process.stdout.write(JSON.stringify(data)+'\n')
+async function close(){
+  if(browser)await browser.close().catch(()=>{})
+  if(server.listening){server.closeAllConnections();server.close()}
+}
+process.stdin.once('end',()=>{if(browser)void close()})
+process.once('SIGTERM',()=>close().finally(()=>process.exit(1)))
+async function start(opts){
+  if(setup||manifest.build!==opts.build)throw Error('wrong or repeated film setup')
+  opts.delayMs=delayMs
+  setup=opts
+  await new Promise((resolve,reject)=>{server.on('error',reject);server.listen(0,'127.0.0.1',resolve)})
+  origin='http://127.0.0.1:'+server.address().port
+  browser=await openGPU()
+  page=await browser.newPage({viewport:{width:64,height:64},serviceWorkers:'block'})
+  page.on('console',msg=>{if(msg.type()==='error'&&errors.length<4)errors.push(msg.text().slice(0,3000))})
+  page.on('pageerror',e=>errors.push(e.message.slice(0,3000)))
+  await page.route('**/*',route=>route.request().url().startsWith(origin+'/'+key+'/')?route.continue():route.abort())
+  await page.goto(origin+'/'+key+'/')
+  const report=await page.evaluate(async opts=>{
+    const api=await import(new URL('runtime.mjs',document.baseURI).href)
+    window.film=api
+    return api.start(opts)
+  },opts)
+  return {...report,browser:browser.version(),reserveGiB,sampleDelayMs:delayMs}
+}
+try{
+  for await(const line of messages){
+    const msg=JSON.parse(line)
+    if(msg.op==='close')break
+    let report
+    if(msg.op==='start')report=await start(msg)
+    else{
+      if(!setup||!['plane','mix','masks'].includes(msg.op))throw Error('unknown film operation')
+      const limit=msg.op==='masks'?setup.width*setup.height*4*msg.tags.length:msg.op==='plane'?setup.width*setup.height*16:msg.samples*8
+      requireSpace(Math.max(limit*2,setup.width*setup.height*64))
+      sink={fd:fs.openSync(output,'w',0o600),limit,offset:0}
+      try{
+        report=await page.evaluate(async msg=>window.film[msg.op](msg),msg)
+        if(sink.offset!==limit)throw Error('truncated film data: '+sink.offset+' / '+limit)
+      }finally{fs.closeSync(sink.fd);sink=null}
+    }
+    if(errors.length)throw Error(errors.join('\n'))
+    emit({ok:true,report})
+  }
+}catch(e){
+  emit({ok:false,error:[...errors,e?.stack||String(e)].join('\n').slice(0,9000)})
+  process.exitCode=1
+}finally{await close()}

@@ -3,7 +3,7 @@ import {strict as assert} from "node:assert"
 import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {join,resolve} from "node:path"
 import {pathToFileURL} from "node:url"
-const {fixture}=await import(pathToFileURL(join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const folder=resolve(process.argv[2])
 const {spec,samples,build}=JSON.parse(await readFile(join(folder,"lod.json")))
 const client="app-"+build

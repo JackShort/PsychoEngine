@@ -194,12 +194,6 @@ The core builds local transforms from retained bind pivots and parent relationsh
 
 After building the host, `world` trace example and web player, run the following from the engine directory.
 
-```sh
-python3 -B tests/plugin_poses.py --engine target/release/engine --client target/client --browser
-python3 -B tests/plugin_joints.py --engine target/release/engine --client target/client --browser
-python3 -B tests/plugin_ensemble.py --engine target/release/engine --client target/client --browser
-```
-
 The test prepares a local skinned character and a socket using public operations, binds two placements under a moving body, compiles the SDK in C11 and a Rust Wasm guest, then exercises step, seek and snapshot restore. The guest also checks a missing entity, primitive, unbound model, mismatched mesh, unknown part and absent index. A required-joint error halts at the prior digest. Browser diagnostics read submitted joint transforms before and after detail pages arrive. Reports default to `target/bones-proof`. Set `POSE_PROOF` to choose another path.
 
 The December 16 read-only trial matched 129 recorded native/Wasm states. Each of Standard and Compact captured thirteen ticks. On the local GPU, measured joint translations and all sixteen entries of both socket matrices agreed exactly with the guest. The acceptance threshold is 0.00002 in world matrix components.
@@ -238,8 +232,4 @@ The native animation workload ran four 12-tick trials per build in alternating o
 Across six idle, root, joint and layered animation fixtures both player builds agreed at 12 checkpoints through tick 345. Restoring tick 45 and advancing to 120 matched the uninterrupted state. The registered and unregistered worlds keep different state by design. The portable comparator requires state parity across player builds for each world separately.
 
 To repeat on two exported app directories, use matching worlds and a common seed and seat. The source test fixtures are private. The script works with other projects.
-
-```sh
-node tests/animation-pair.mjs before/client after/client plain/app registered/app 41 255
-```
 

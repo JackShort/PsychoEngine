@@ -32,10 +32,6 @@ Pin the expected game, build and lowercase SHA-256 of the exported `manifest.jso
 
 ## Record and check
 
-```sh
-node tests/gameplay-record.mjs EXPORT recipe.json take
-```
-
 Choose a fresh output directory outside the export. The test checks the manifest, entry, listed files and available compressed variants. It reads the player's public `inspect()` and stores input observations plus a sampled timeline of camera, phase, frame, tick and audio state. Recordings must stay in gameplay. The test rejects a missing audio bus, empty or silent decoded sound, missing video, static or black samples and inconsistent durations. Only use takes with a completed `receipt.json` and a successful command exit.
 
 | File | What it records |
@@ -53,8 +49,6 @@ Add two named assets to a [presentation plan](presentation-review.md). Give both
 ```sh
 python3 -B tools/collect_presentation.py plan.json pack
 python3 -B tools/collect_presentation.py --check pack
-node tests/presentation_view.mjs pack
-node tests/gameplay-review.mjs pack take
 ```
 
 The last test opens the local review with networking and GPU rendering disabled, plays the video through to the end, exercises seeking and standalone audio playback, and re-decodes the reviewed video audio. Its PCM bytes must match the WAV payload. Other decoders can round samples differently. The reported frame counts describe offline playback only. Machine collection and human approval remain separate.

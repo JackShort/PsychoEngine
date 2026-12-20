@@ -68,7 +68,7 @@ impl Worker {
     ) -> Result<(Child, mpsc::Receiver<String>)> {
         let mut process = crate::browser::command()?
             .current_dir(root)
-            .arg(root.join("tests/cinema-worker.mjs"))
+            .arg(root.join("tests/runtime/cinema-worker.mjs"))
             .arg(build)
             .arg(client)
             .arg(&work)

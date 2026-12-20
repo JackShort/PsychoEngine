@@ -7,7 +7,7 @@ The G10 fixture tests the real-time renderer against a sealed Four Banners build
 With a release host, current web client, local WebGPU dependencies and an authorized Four Banners project available, run the following from the engine directory. Choose an unused output folder.
 
 ```sh
-python3 tests/motion_roster.py --both --out target/motion-ledger
+python3 tests/plugins/motion_roster.py --both --out target/motion-ledger
 ```
 
 The script copies source records and prepared data into a private project, opens a session, runs `build.create`, then runs `tests/motion-sweep.mjs` on that sealed client and content. Standard and Compact use the same binary. It checks the source hashes and uses `view.diagnose` and `view.records` on the same build to inspect a mounted pair. The test does not need the original project's sessions, marketplace downloads or changes to the battle script.
@@ -155,7 +155,7 @@ Each draw preserved the authoritative digest. Seeking to zero, advancing without
 
 Development player 200 keeps more history on supported subpixel edges with a stationary camera. It reduces history as motion and reactivity rise, bounds the correction by the local HDR range and resets on a camera cut. It uses the existing five current-frame texture samples. Optical flow and gameplay scripts are unchanged.
 
-[Reconstruction test](../tests/reconstruction.mjs) compares the settled image and four points of a 4.2-pixel camera pan with a separate integration of eight full-resolution, unfiltered jitter samples at each camera. Luminance uses `Y/(0.18+Y)`. Contrast is the mean absolute horizontal and vertical luminance difference relative to that reference. Stationary variation uses all eight adjacent phase pairs, including wraparound. Every scene ran at 640 × 360 and tick 12. The nine rows cover five full-size views, Compact court, hall and orbit at 80%, and Standard coast at 82%. The hall and orbit were held out during tuning.
+Reconstruction test compares the settled image and four points of a 4.2-pixel camera pan with a separate integration of eight full-resolution, unfiltered jitter samples at each camera. Luminance uses `Y/(0.18+Y)`. Contrast is the mean absolute horizontal and vertical luminance difference relative to that reference. Stationary variation uses all eight adjacent phase pairs, including wraparound. Every scene ran at 640 × 360 and tick 12. The nine rows cover five full-size views, Compact court, hall and orbit at 80%, and Standard coast at 82%. The hall and orbit were held out during tuning.
 
 | Mean of nine cases | Original | Detail pass | Filtered |
 |---|---:|---:|---:|
@@ -166,6 +166,6 @@ Development player 200 keeps more history on supported subpixel edges with a sta
 | Still contrast retained | 81.40% | 91.25% | 90.05% |
 | Moving contrast retained | 70.80% | 77.90% | 78.34% |
 
-Stationary variation fell 37.6% against the detail pass. The Compact hall regressed by 0.000205 in that metric. The largest still contrast loss was 5.25 percentage points on the Compact court. Reference error improved on all nine views, both still and moving. This is a comparison of three complete development clients. [The report builder](../tests/reconstruction_report.py) checks source hashes, camera, dimensions, tick, simulation digest, cut reset and case sets before comparing.
+Stationary variation fell 37.6% against the detail pass. The Compact hall regressed by 0.000205 in that metric. The largest still contrast loss was 5.25 percentage points on the Compact court. Reference error improved on all nine views, both still and moving. This is a comparison of three complete development clients. The report builder checks source hashes, camera, dimensions, tick, simulation digest, cut reset and case sets before comparing.
 
 On the 268-frame battle route the twelve temporal holds covered three cameras, two profiles and both jitter settings. Each retained group had at most two pixels. With jitter enabled, Standard retained five saddle and six banner pixels and Compact retained two and six. With jitter disabled both counts were zero. No departed pixel changed by more than 0.05 between holds 16 and 48. The largest mean blend reconstruction error was 0.000059. All four runs retained the tick-268 digest above. These checks measure a finite set of paths. They do not cover every animation, display rate or resolution.

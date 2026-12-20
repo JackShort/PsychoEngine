@@ -4,7 +4,7 @@ import path from 'node:path'
 import {pathToFileURL} from 'node:url'
 
 const [sdk,folder]=process.argv.slice(2)
-const {fixture}=await import(pathToFileURL(path.join(sdk,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(sdk,'tests/runtime/harness.mjs')))
 const receipt=JSON.parse(await fs.readFile(path.join(folder,'author.json')))
 const client='app-'+receipt.build
 await fixture(async page=>{

@@ -46,7 +46,7 @@ The Mac builds use Xcode's compiler and linker, with an 11.0 minimum target by d
 ## Tests
 
 ```sh
-python3 -B tests/cross_build.py -v
+python3 -B tests/unit/cross_build.py -v
 ```
 
 These tests run offline without compiling. They cover plan isolation, toolchain provenance, archive paths and checksums, dependency cache integrity, compiler argument translation, architecture checks, cache locking and atomic publication. They also check that a failed compile cannot replace an existing binary.
@@ -54,8 +54,8 @@ These tests run offline without compiling. They cover plan isolation, toolchain 
 After preparing a target, use the optional link probe to compile a tiny Rust executable that calls C and C++ through the same wrappers. It runs the resulting program only if the target matches the host. The inspection command reads the full binary without running it.
 
 ```sh
-python3 -B tests/cross_build.py --probe linux-x64
-python3 -B tests/cross_build.py --inspect linux-x64 target/linux-x64/pe
+python3 -B tests/unit/cross_build.py --probe linux-x64
+python3 -B tests/unit/cross_build.py --inspect linux-x64 target/linux-x64/pe
 ```
 
 Inspection reports SHA-256, byte count and linkage. For a Mac executable it checks for system libraries using `otool`. For Linux it checks the ELF program headers and dynamic table. For Windows it reads the PE import table, rejects common external compiler runtime DLLs and checks for high-entropy ASLR, dynamic base and NX compatibility.

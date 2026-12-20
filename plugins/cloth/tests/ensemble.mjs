@@ -9,7 +9,7 @@ const loadJSON=async name=>JSON.parse(await readFile(path.join(dir,name+".json")
 const proof=await loadJSON("native"), game=await loadJSON("ensemble")
 assert.equal(proof.package,game.package)
 const client="app-"+game.build
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const report={package:proof.package,build:game.build,profiles:{}}
 for(const mode of ["standard","compact"]){
  const compact=mode==="compact",width=compact?1280:1920,height=compact?720:1080

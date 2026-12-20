@@ -5,7 +5,7 @@ import {join,resolve} from "node:path"
 import {pathToFileURL} from "node:url"
 import {createRequire} from "node:module"
 import assert from "node:assert/strict"
-const {fixture}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(join(process.env.VFX_SDK,"tests/runtime/harness.mjs")))
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?join(process.env.NODE_LIB,"pngjs"):"pngjs")
 const [folder,profile]=process.argv.slice(2)
 assert(["compact","standard"].includes(profile))

@@ -72,7 +72,6 @@ The search samples up to 48 stratified frames in each of 16 bins. It compares th
 Run the independent [kit test](../plugins/audio/tests/kit/loops.py) on a fresh output path. Supply the installed Audio package directory containing `plugin.json` and the same SDK for the launcher, client and browser resources.
 
 ```sh
-python3 -B plugins/audio/tests/kit/loops.py --sdk "$ENGINE_SDK" \
   --package "$AUDIO_PACKAGE" --out target/audio-loop-check
 ```
 

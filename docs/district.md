@@ -76,10 +76,9 @@ The source record includes the seed, bounds, inputs, dependency digests, layer I
 
 ## Reproduce the acceptance check
 
-The [test](../tests/district.py) uses the [recipe](../tests/fixtures/district.json) with an authored channel, height brush, local test surface and two deliberately off-centre models in an isolated blank project. It compares seasons and seeds, stages and commits one reviewed plan, measures mesh seams and real colliders, changes the grade, preserves a hand-moved and a deleted tree, retires a biome and restores it. It tests the exported player with ordinary controls in headless Chromium.
+The test uses the [recipe](../tests/fixtures/district.json) with an authored channel, height brush, local test surface and two deliberately off-centre models in an isolated blank project. It compares seasons and seeds, stages and commits one reviewed plan, measures mesh seams and real colliders, changes the grade, preserves a hand-moved and a deleted tree, retires a biome and restores it. It tests the exported player with ordinary controls in headless Chromium.
 
 ```sh
-DISTRICT_REPORT=target/district-proof python3 -B tests/district.py \
   --engine target/release/engine --client target/client --browser
 ```
 

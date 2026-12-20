@@ -1,7 +1,7 @@
 // Exercise the real game HUD and keyboard in the sealed player.
 import {pathToFileURL} from 'node:url'
 import {resolve} from 'node:path'
-const {exercise}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/device.mjs')))
+const {exercise}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/plugins/device.mjs')))
 await exercise(async({capture,click,phase,wait,tick,key,check})=>{
  const text=(s,id)=>s.ui.semantics.find(n=>n.id===id)?.name
  await click('begin')

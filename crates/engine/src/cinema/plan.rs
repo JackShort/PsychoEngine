@@ -333,10 +333,10 @@ pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
     for file in [
         "web/audio.mjs",
         "web/audio-graphs.mjs",
-        "tests/harness.mjs",
-        "tests/cinema-runtime.mjs",
-        "tests/cinema-worker.mjs",
-        "tests/cinema-mix.mjs",
+        "tests/runtime/harness.mjs",
+        "tests/runtime/cinema-runtime.mjs",
+        "tests/runtime/cinema-worker.mjs",
+        "tests/runtime/cinema-mix.mjs",
     ] {
         hashes[file] = json!(pack::sha(&fs::read(project::local(&home, file)?)?));
     }

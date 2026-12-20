@@ -3,7 +3,7 @@ import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {pathToFileURL} from "node:url"
 import path from "node:path"
 import assert from "node:assert/strict"
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const folder=path.resolve(process.argv[2])
 const app=JSON.parse(await readFile(path.join(folder,"rider.json")))
 const compact=process.argv.includes("--compact"),profile=compact?"compact":"standard"

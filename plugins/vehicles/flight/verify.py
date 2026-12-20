@@ -140,7 +140,7 @@ def fly(p,a):
 def compare_trace(p,a,recording,entries,same,new):
     base=next(Path(a['export']).rglob('world.json')).parent
     env=dict(p.env,TRACE=str(SDK/'target/debug/examples/trace'),CLIENT=str(base))
-    compare=subprocess.run(['node',SDK/'tests/trace.mjs',base,p.temp/'recording.json'],
+    compare=subprocess.run(['node',SDK/'tests/plugins/trace.mjs',base,p.temp/'recording.json'],
         env=env,text=True,capture_output=True,timeout=360)
     assert compare.returncode==0 and entries[-1]['digest']in compare.stdout,(compare.stdout,compare.stderr[-1500:])
     print(compare.stdout.strip(),flush=True)

@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {pathToFileURL} from 'node:url'
 import path from 'node:path'
 import assert from 'node:assert/strict'
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const out=path.resolve(process.argv[2]), file=p=>path.join(out,p)
 const book=JSON.parse(await readFile(file('species.json')))
 const width=768,height=768

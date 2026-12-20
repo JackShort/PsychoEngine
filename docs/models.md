@@ -269,7 +269,7 @@ return prepared.details.report.preparation.rigging.weights
 - Use direct inline meshes with explicit triangle `indices` and a newly generated rig. A group stays inside one piece and skin. Imported assets, cooked `source` references, procedural primitive addresses, existing skins, `settings.topology` and `settings.uv` remapping are unsupported. Original per-vertex `mesh.uv` and normal arrays are supported.
 - The optional `weights.weightCopies` report counts groups, destinations and changed destination records. `nonzeroBefore` and `nonzeroAfter` count nonzero influence slots across destinations. `quantizedSum` is 255 per record and `unweighted` is zero. The parent histogram and unused joints reflect the final assignments across all original records. Omit the option for the ordinary solve and report.
 
-[The public proof](../tests/model_weight_copies.py) exercises a translated panel, both levels, a 903-group script and rejection without revising the scene. Use `--limits` to exercise both maximum counts in one direct CLI request.
+The public proof exercises a translated panel, both levels, a 903-group script and rejection without revising the scene. Use `--limits` to exercise both maximum counts in one direct CLI request.
 
 ### Author and retarget clips
 
@@ -364,7 +364,7 @@ Check `overlapComplete` before relying on `overlapPairs`. Coverage is reported f
 
 For a part validation error, read the asset ID and zero-based part number in the job message. Open `models.inspect` with the asset `id` and `table:"pieces"`. If present, the error also carries the rig node index and name. For a static merged part the node is unbound. A path like `material.color[3]` identifies the alpha channel. `boxes[2].y` means the third generated box has an invalid Y interval. Equal endpoints are legal for a plane. Report a generated-box error with the model digest, settings and engine pin. A geometry rebuild should preserve the original endpoints.
 
-[The regression](../tests/mesh_proxy.py) imports six opposing flat triangles via public APIs and checks every proxy against its model bounds after a complete Web export.
+The regression imports six opposing flat triangles via public APIs and checks every proxy against its model bounds after a complete Web export.
 
 ## Drive animation at runtime
 
@@ -415,8 +415,6 @@ This is a continuity fix. A clip crossfade alone cannot plant a foot. On the scr
 To repeat the browser comparison, set `app` to the sealed Witchlight app directory and `client` to a second player directory under `target`. Use fresh output directories. Pick `compact` in both invocations for a second profile.
 
 ```sh
-node tests/interrupted-motion.mjs "$app" "$app" target/before-motion - standard
-node tests/interrupted-motion.mjs "$app" "$client" target/after-motion target/before-motion standard
 cargo test -j1 -p world --lib visual::animation::fades
 ```
 
@@ -489,12 +487,6 @@ The development host validates the target manifest, fetches verified streams, st
 * `morphParts` and `morphTargets` count active rows, including previous-frame weights needed for motion. `morphUpload` reports dynamic bytes this frame. `morphBytes` reports the GPU allocation, including reserved detail data and an empty binding when unused. The camera audit includes `morphCount` and the first 64 weight records per entity. Use `models.pose` for the full paged list.
 
 After building the native engine and web client, run these tests from the engine directory. They use isolated temporary projects and local procedural sources.
-
-```sh
-python3 tests/models.py --build --browser
-python3 tests/models.py --bank --build --browser
-python3 tests/model_morphs.py
-```
 
 The first test exercises Psychoscript and MCP, checks the native replay digest across replacement and rollback, and captures the original, replacement and restored WebGPU frames. The bank test streams 40 distinct textured models with 120 placements and 24 skinned instances. It checks for 40 opaque draws, fine geometry, high texture residency and no streaming errors. Use `--build` alone for the browser-independent checks. Reuse a saved output directory with `--out PATH --resume --browser` and repeat `--bank` for the bank test.
 

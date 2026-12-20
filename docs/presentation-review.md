@@ -63,7 +63,7 @@ PNG inputs must be noninterlaced 8-bit grayscale or RGB with optional alpha, up 
 
 ## Optional roster sweep
 
-A motion study uses the output of `tests/motion-sweep.mjs` and optional `tests/motion_roster.py` diagnostics. Add a `motions` array to the plan. Each study supplies one game and build. The default profiles are Standard and Compact. Request a subset explicitly for a single-profile study.
+A motion study uses the output of `tests/motion-sweep.mjs` and optional `tests/plugins/motion_roster.py` diagnostics. Add a `motions` array to the plan. Each study supplies one game and build. The default profiles are Standard and Compact. Request a subset explicitly for a single-profile study.
 
 ```json
 {
@@ -95,9 +95,8 @@ The machine-readable `review.json` contains `schema`, `games`, `collections`, `i
 ## Tests
 
 ```sh
-python3 -B tests/presentation_review.py
-python3 -B tests/presentation_review.py complete-collection-plan.json
-node tests/presentation_view.mjs review-pack
+python3 -B tests/unit/presentation_review.py
+python3 -B tests/unit/presentation_review.py complete-collection-plan.json
 ```
 
 The optional second run uses a local plan with complete underlying files and a device capture. It checks relocation, altered media, source receipts and build-specific requirements on temporary copies. The optional viewer test uses Playwright and Chromium in offline mode with GPU disabled. Supply `PSYCHOENGINE_PLAYWRIGHT` and `CHROMIUM` for explicit paths, or use the existing development test environment.

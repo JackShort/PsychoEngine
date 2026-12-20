@@ -162,7 +162,7 @@ Measured with `sdk.invoke` on the example catalogs: `view` about 4,100 steps for
 
 ```sh
 ./scripts/with-env cargo test --locked -p engine --lib kit::gameplay
-./scripts/with-env python3 tests/dialogue.py --browser
+./scripts/with-env python3 tests/plugins/dialogue.py --browser
 ```
 
 The Rust tests cover entry conditions, stale and unknown choices, hidden and disabled choices, every condition kind, a choice whose second effect fails leaving all three states untouched, quest rewards, walking away, the typed-state schema, catalog faults, rejected sections, and one save slot restoring inventory, quests and dialogue in a run that replays by recording and by seeking and in a second run that receives the slot as a document. The Python check sends 21 requests through `sdk.invoke`, plays the same requests through the example game on the native and browser runners with a save and a load in the middle, and carries the slot between two CLI runs. It needs `target/release/engine` and the WebAssembly player from `scripts/build.sh`.

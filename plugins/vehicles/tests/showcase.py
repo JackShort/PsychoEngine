@@ -81,7 +81,7 @@ def check(p, report):
     assert replay["digest"]==rows[-1]["digest"]
     base = next(p.dist.rglob("world.json")).parent
     env = dict(p.env, TRACE=str(SDK/"target/debug/examples/trace"), CLIENT=str(base))
-    output = subprocess.run(["node", SDK/"tests/trace.mjs", base, p.temp/"recording.json"],
+    output = subprocess.run(["node", SDK/"tests/plugins/trace.mjs", base, p.temp/"recording.json"],
                             text=True, env=env, capture_output=True, timeout=120)
     assert output.returncode == 0, output.stderr[-2000:]
     assert rows[-1]["digest"] in output.stdout

@@ -170,10 +170,7 @@ cargo test --locked -p engine virtual_
 cargo test --locked -p player --lib materials::tiles
 cargo test --locked -p player --test material_detail
 cargo test --locked -p player --lib tile_feedback
-node --test tests/virtual-pages.test.mjs
-python3 -B tests/virtual_texturing.py
-python3 -B tests/virtual_texturing.py --desktop
-python3 -B tests/virtual_texturing.py --levels --desktop
+node --test tests/unit/virtual-pages.test.mjs
 ```
 
 The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.

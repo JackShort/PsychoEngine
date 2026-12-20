@@ -207,16 +207,6 @@ Run from the engine directory with a current release host and web client. Select
 cargo test --locked -p art --features cook
 cargo test --locked -p player
 cargo test --locked -p engine diagnostics
-python3 tests/clustered_geometry.py --out target/relief-check --agent --conventional
-python3 tests/clustered_geometry.py --out target/relief-check --compact
-node tests/cluster-stream.mjs target/relief-check
-node tests/cluster-measure.mjs target/relief-check
-python3 tests/clustered_geometry.py --out target/crowd-check --crowd 60 --prepare --conventional
-node tests/cluster-measure.mjs target/crowd-check
-node tests/cluster-measure.mjs target/crowd-check --compact
-python3 tests/clustered_geometry.py --out target/valley-check --battle examples/four-banners --agent
-python3 tests/clustered_geometry.py --out target/valley-check --compact
-node tests/cluster-stream.mjs target/valley-check
 ```
 
 The first case generates and imports a textured two-material relief, repeats it with nonuniform scale, adds a driven copy that slides and turns every tick and places an occluder. It also adds a skinned tube playing a bending clip and an alpha-tested sheet. `--conventional` also builds the same revision with conventional levels for `cluster-measure.mjs`, and `--crowd` adds driven rows for a heavier measurement. The residency route then lowers the ceiling and checks that the full cut keeps its pages, that looking away evicts down to the ceiling and releases the evicted IDs, that returning requests them again, and that restoring the budget recovers the full cut. Its output phase lowers the shared output, checks that the farthest placements draw their floor, that the error scale widens until nothing is shed and that restoring the limit brings back the same cut. The motion phase checks the mover's cut, per-pixel motion vectors and occlusion. The skinned phase checks the bent tube against current depth and at every level. The cutout phase counts the sheet's covered pixels at every level. Each phase checks that its geometry choice leaves both digests alone. The Four Banners case needs authorized local sources. It operates on a private project copy. The browser fixture also sends corrupt page bytes, reads the same view twice and checks a mixed cut before and after installation. The separate worker check exercises the unmodified published player over localhost at 20 Mbps with 50 ms RTT and an extra 1.2 s delay on the first two hierarchy requests. It requires a visible parent substitution, convergence to zero visible misses and no duplicate or invalid requests.
@@ -258,13 +248,6 @@ The memory estimate was 102.5 MB against 89.2 MB, down from 117.3 MB before the 
 ### Opaque coverage follow-up
 
 Run these checks against an unpacked app directory containing the web client, scene and page files. `--reference` reuses the cameras from a prior run. Use `--single --only=subjectName --captures` to save matching lit parent and resident views. Omit `--paired` to test the entire scene transitioning from cold to resident in one step.
-
-```sh
-node tests/silhouette-sweep.mjs "$APP" standard.json --paired --opaque
-node tests/silhouette-sweep.mjs "$APP" compact.json --paired --compact --opaque
-node tests/silhouette-sweep.mjs "$APP" wall.json --paired --grazing --only=oldwall
-node tests/silhouette-sweep.mjs "$APP" lit.json --paired --single --captures --only=pavilion,mill,cottage_0,oldwall
-```
 
 The private Four Banners comparison recooked scenery from the local source copy for build `2014ad3cfd95b0eacb7c`. Both scenes used one updated WebGPU client. The test took ID masks at tick zero, 512 × 320, with fixed cameras and wind and no jitter. It installed one page between paired observations so an unrelated tree with the same ID could not change simultaneously. Each sample is a resident pixel more than five pixels inside the silhouette, measured with Chebyshev distance. The two profiles have different scatter placements.
 
@@ -337,15 +320,11 @@ The separate four-frame shaded wall comparison used the same diagnostic client a
 
 #### Limit of the earlier leaf-only rule
 
-The [ray certificate](../tests/records/g10-ray-pairs.json) gives a lower bound for one branch of the retained wall. Its root has 734 ordinary triangles. The four immediate children have 212, 213, 208 and 267 triangles. With the earlier first-split cap, that allowed only 166 additional faces while waiting. The [independent verifier](../tests/verify-coverage-bound.py) reads the actual mesh pages and checks all 211 rays with double-precision triangle intersections. Each ray misses the entire ordinary cut and intersects exactly two source faces owned by that branch. All 9 × 257 samples in its surrounding four-row margin have source coverage.
+The ray certificate gives a lower bound for one branch of the retained wall. Its root has 734 ordinary triangles. The four immediate children have 212, 213, 208 and 267 triangles. With the earlier first-split cap, that allowed only 166 additional faces while waiting. The independent verifier reads the actual mesh pages and checks all 211 rays with double-precision triangle intersections. Each ray misses the entire ordinary cut and intersects exactly two source faces owned by that branch. All 9 × 257 samples in its surrounding four-row margin have source coverage.
 
 The face pairs form disjoint sets. In each set every pair has its own ray. Omitting any two faces leaves their ray uncovered, so a set of size `k` needs at least `k − 1` selected faces. The certificate contains 97 sets of two, 34 of three and two of four. They need at least `97 + 34 × 2 + 2 × 3 = 171` faces. Consequently, at least five of these rays must remain uncovered under the earlier immediate-child allowance with candidates limited to terminal faces. This bound is on model-local probes. It does not predict a specific number of missed screen pixels.
 
 Run the verifier against the retained geometry or an equivalent recook. It checks the position fingerprint and hierarchy before replaying the rays. Neither the cooker nor the player reads this certificate.
-
-```sh
-python3 tests/verify-coverage-bound.py "$APP"
-```
 
 ### Mixed support while awaiting a page
 
@@ -390,28 +369,12 @@ At the deepest miss, two triangles meet at a single vertex. The survey saw each 
 
 To verify the revised cook, run the strict 211-ray test, then replay the four independent perspective misses. Both commands check each selected triangle against its source branch and validate the split and terminal budgets.
 
-```sh
-python3 tests/verify-coverage-bound.py "$APP" --require-hit
-python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json
-```
-
 The second command reports the four residuals. Adding `--require-hit` to it intentionally fails on this earlier build. The current cook hits all four. For a fresh browser test, derive a seed from a new cook after freezing its geometry. Use `--paired --opaque` with a reference carrying the exact same cameras. Preserve the earlier seeds separately as regression tests.
 
 
 #### Repeat the checks
 
 Keep both unpacked apps in separate directories. Capture the baseline first, then reuse its cameras. Add `--compact` to both calls for that profile. The strict `--opaque` option fails on any protected miss. Without it the sweep writes a report even when a hole remains.
-
-```sh
-node tests/silhouette-sweep.mjs "$OLD" prior-wall.json --paired --grazing --only=oldwall
-node tests/silhouette-sweep.mjs "$APP" wall.json --paired --grazing --only=oldwall --opaque --reference=prior-wall.json
-node tests/silhouette-sweep.mjs "$OLD" prior-orbit.json --paired --parallax --only=oldwall
-node tests/silhouette-sweep.mjs "$APP" orbit.json --paired --parallax --only=oldwall --opaque --reference=prior-orbit.json
-node tests/silhouette-sweep.mjs "$OLD" prior-seeded.json --paired --seed=0xe88c9e96 --only=oldwall
-node tests/silhouette-sweep.mjs "$APP" seeded.json --paired --only=oldwall --reference=prior-seeded.json
-node tests/silhouette-sweep.mjs "$APP" leaves.json --paired --parallax --only=oldwall --reference=prior-orbit.json --leaves
-node tests/silhouette-sweep.mjs "$APP" isolated.json --paired --single --captures --isolated --cuts --only=oldwall
-```
 
 Choose a fresh unsigned 32-bit `--seed` **after** cooking for an independent 192-view check. It generates 48 each of near-horizontal, broad elevation, close and distant cameras. A reference file carries the seed and the exact camera positions into the comparison.
 
@@ -453,11 +416,6 @@ A separate count in source-index space found that 53 selected faces could be rem
 The geometrically inferred pairs complicate that substitution. Even if all 36 possible new faces appeared together, just nine existing faces would lack a sole measured or predicted obligation outside those new faces. Exactly 14 substitutions would therefore lose at least five measured or predicted groups. This bound applies to a minimum-size edit. It leaves open the possibility of a larger rearrangement. The engine receives no camera list, gap positions or manual substitutions. Arbitrary views can still expose holes.
 
 Run the strict test for all 211 rays and the previous four misses. Run the regression set separately to inspect its remaining gaps and disjointness bound. Adding `--require-hit` to the latter fails on that earlier cook. The second pass below addresses these samples.
-
-```sh
-python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json --require-hit
-python3 tests/verify-coverage-bound.py "$APP" --regression tests/records/g10-perspective-regression.json
-```
 ### Second pass over the terminal surface
 
 The post-206 comparison uses an independent terminal-only section pass when a hierarchy contains repeated sharp corners and intermediate simplifications. It starts with all the primary faces already in the fallback. Another sequence of up to 2,048 section stacks and 48 directions per stack finds rays with one or two remaining intersections. The cooker also tracks pairs that share an edge, have distinct opposite vertices and occur in a single interior group with other blockers. Such an edge can be exposed from a slightly different angle. The added triangles come from the original terminal mesh in the same branch, preserving attributes and winding.
@@ -474,9 +432,6 @@ The command below accepts an unpacked application, a prototype slot and piece, a
 
 ```sh
 cargo run -p art --release --example coverage -- "$APP" 7340038 0 0xa5d3069a
-python3 tests/verify-coverage-bound.py "$APP" --held-out tests/records/g10-mixed-support.json \
-  --regression tests/records/g10-perspective-regression.json --require-hit
-node tests/silhouette-sweep.mjs "$APP" wall.json --only=oldwall --paired --opaque --seed=0xc7fa0acd
 ```
 
 ## Limits

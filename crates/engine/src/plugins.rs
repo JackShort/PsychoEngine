@@ -139,7 +139,7 @@ fn interface() -> Value {
                 "previous:vec3","previousLumens:f32","linearRGB:vec3","lumens:f32"],
             "requires":["psy_v2.publish","channel.write","lights.write"],
             "priority":"Scene and film first, then descending priority, package id, local id.",
-            "diagnostics":"renderer.pluginLights","fixture":"tests/lamp_publish.py"});
+            "diagnostics":"renderer.pluginLights"});
     catalog["gpuScene"]["lighting"]=json!({
         "version":1, "field":"manifest.gpu.passes[].lighting", "stages":["draw","post"],
         "permission":"gpu.scene","guide":"docs/extension-gpu.md#read-scene-lighting",
@@ -159,14 +159,13 @@ fn interface() -> Value {
             "fields":["wi:vec3f","radiance:vec3f","cosine:f32","position:vec3f","range:f32",
                 "visibility:f32","source:u32","complete:bool"],
             "returns":"Sum radiance * cosine. Source 0 is empty. Visibility is included in radiance. Incomplete means an upper bound.",
-            "proxyVisitLimit":world::extension_gpu::illumination::PROXY_VISITS},
-        "fixture":"tests/illumination.py"
+            "proxyVisitLimit":world::extension_gpu::illumination::PROXY_VISITS}
     });
     catalog["gpuScene"]["overdraw"]=json!({
         "operation":"render.sweep","measureDraw":{"plugin":"vfx","pass":"sprite"},
         "output":"tiles[].coverage","channels":["depthPassed","positiveWeight"],
         "attachment":"rg16float","saturation":2048,"requires":"draw with OESurface result",
-        "fixture":"tests/coverage.py","guide":"docs/extension-gpu.md#measure-overdraw"
+        "fixture":"tests/plugins/coverage.py","guide":"docs/extension-gpu.md#measure-overdraw"
     });
     catalog["massProperties"]["readInertia"]=json!("Body-axis diagonal. Off-diagonal terms are omitted. Legacy writes reset the basis.");
     catalog["massFrame"]=json!({

@@ -88,7 +88,7 @@ pub extern "C" fn step(token:u32) -> i32 {
 }
 ```
 
-Declare imports `psy_v2.mass_frame`, `psy_v2.set_mass_frame`, `psy_v2.mass`, `psy_v2.result` and `psy_v2.frame`. Grant `body.read`, `body.mass`, `method.write` and `time.tick`. Declare `prePhysics`, a component binding on `load` and a query `measure` with `moments:vec3`, `axes:quat` and `legacy:vec3` results. Query the installed extension with `f.extension("basis").methods.measure({})`. The [integration test](../tests/mass-frames.py) compiles both examples and exercises the public commands.
+Declare imports `psy_v2.mass_frame`, `psy_v2.set_mass_frame`, `psy_v2.mass`, `psy_v2.result` and `psy_v2.frame`. Grant `body.read`, `body.mass`, `method.write` and `time.tick`. Declare `prePhysics`, a component binding on `load` and a query `measure` with `moments:vec3`, `axes:quat` and `legacy:vec3` results. Query the installed extension with `f.extension("basis").methods.measure({})`. The integration test compiles both examples and exercises the public commands.
 
 ## Reconstructing the tensor
 
@@ -98,7 +98,7 @@ The 128-byte `Body` guest record and 32-byte `MassProperties` remain unchanged. 
 
 ## Reproduce the measurements
 
-The checks use blank projects, public commands and the exported player. The [pair test](../tests/mass-pairs.py) constructs ten independent assemblies from two cuboids each. It computes the parallel-axis terms and diagonalizes the combined tensor outside the solver. All ten separate at tick 61 in free flight. Each child starts with its point velocity and the assembly spin. The test uses no compensating impulse. It compares both bodies' combined momentum and energy against tick 60, then restores tick 60 and replays through tick 68.
+The checks use blank projects, public commands and the exported player. The pair test constructs ten independent assemblies from two cuboids each. It computes the parallel-axis terms and diagonalizes the combined tensor outside the solver. All ten separate at tick 61 in free flight. Each child starts with its point velocity and the assembly spin. The test uses no compensating impulse. It compares both bodies' combined momentum and energy against tick 60, then restores tick 60 and replays through tick 68.
 
 | Maximum absolute change | Diagonal control | Principal frame |
 | --- | ---: | ---: |
@@ -115,9 +115,5 @@ From the engine root, choose a matching host and player. The browser option requ
 ```sh
 HOST=target/release/engine
 CLIENT=target/client
-python3 -B tests/mass-frames.py --engine "$HOST" --client "$CLIENT" --browser
-python3 -B tests/mass-pairs.py --engine "$HOST" --client "$CLIENT" --browser
-MASS_DIAGONAL_CONTROL=1 python3 -B tests/mass-pairs.py --engine "$HOST"
 cargo build -p world --features compiler --example trace
-python3 -B tests/mass-properties.py --engine "$HOST" --client "$CLIENT"
 ```

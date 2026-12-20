@@ -8,8 +8,8 @@ import {resolve,join} from "node:path"
 import {pathToFileURL} from "node:url"
 
 const {fixture}=await import(process.env.VFX_SDK
-  ?pathToFileURL(resolve(process.env.VFX_SDK,"tests/harness.mjs")).href
-  :"../../../tests/harness.mjs")
+  ?pathToFileURL(resolve(process.env.VFX_SDK,"tests/runtime/harness.mjs")).href
+  :"../../../tests/runtime/harness.mjs")
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?join(process.env.NODE_LIB,"pngjs"):"pngjs")
 const [root,profile="standard"]=process.argv.slice(2)
 assert(["standard","compact"].includes(profile))

@@ -1,6 +1,6 @@
 // Local development transport. Start once per running game, independent of
 // attachment lifetime. Only the engine-side broker constructs messages.
-import {serve,openGPU,listenLocal} from '../../tests/harness.mjs'
+import {serve,openGPU,listenLocal} from '../../tests/runtime/harness.mjs'
 import {installCoverageProbe} from './coverage.mjs'
 import {feel} from './feel.mjs'
 import {profileWindow} from './window.mjs'

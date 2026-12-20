@@ -6,7 +6,7 @@ import {createRequire} from 'node:module'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import assert from 'node:assert/strict'
-const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const {PNG}=createRequire(import.meta.url)(process.env.NODE_LIB?resolve(process.env.NODE_LIB,'pngjs'):'pngjs')
 const digest=b=>createHash('sha256').update(b).digest('hex')
 const read=async f=>JSON.parse(await readFile(f))

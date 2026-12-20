@@ -4,7 +4,7 @@ import argparse,os,subprocess
 from collections import Counter
 
 SDK=Path(os.environ["ENGINE_HOME"])
-sys.path.insert(0,str(SDK/"tests"))
+sys.path.insert(0,str(SDK/"tests/plugins"))
 from motion_roster import copy_project
 
 

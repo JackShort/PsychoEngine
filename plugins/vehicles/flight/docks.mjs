@@ -3,7 +3,7 @@
 import path from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {measure} from './metrics.mjs'
-const {exercise}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/device.mjs')).href)
+const {exercise}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/plugins/device.mjs')).href)
 const text=(s,id)=>s.ui.semantics.find(n=>n.id===id)?.name
 const read=(s,id)=>parseFloat(text(s,id))
 const space=process.env.PRESET==='spacecraft'

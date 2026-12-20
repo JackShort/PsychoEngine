@@ -45,7 +45,7 @@ def main():
     parser.add_argument(
         "--tier",
         action="append",
-        choices=["unit-node", "unit-py", "headless-cli", "browser-gpu", "study"],
+        choices=["unit-node", "unit-py", "e2e", "runtime", "plugin-sdk", "helper"],
         help="Tier(s) to list or execute (may be repeated).",
     )
     parser.add_argument(
@@ -87,7 +87,7 @@ def main():
             if args.dry_run:
                 print(" ".join(cmd))
                 continue
-            state_dir = Path(tmp) / (Path(name).stem + "-state")
+            state_dir = Path(tmp) / (name.replace("/", "_").replace(".", "_") + "-state")
             state_dir.mkdir(parents=True, exist_ok=True)
             env = {
                 **os.environ,

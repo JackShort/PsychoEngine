@@ -32,11 +32,11 @@ See the [browser embedding SDK](embed.md) to mount the player inside a host page
 
 The CLI and MCP server start workers for `script.submit`, `build.create` and film rendering. The submitting command may exit once it returns a job ID. Use `job.status` to observe progress without starting work. Use `job.wait` to wait for completion or resume an interrupted job in its original session. After a timeout, keep the same ID. Retrying the original request with its key is safe. A lease prevents a late worker from publishing over its replacement.
 
-The [detached job test](../tests/cli_jobs.py) starts a new CLI for each call. It requires completion before the first wait or retry. Library embedders use in-process threads by default and must keep their own host alive.
+The detached job test starts a new CLI for each call. It requires completion before the first wait or retry. Library embedders use in-process threads by default and must keep their own host alive.
 
 ## Prepared player
 
-A packaged installation supplies a verified compressed copy of the WebAssembly player. `pe cache warm` reports the current transfer policy, module and stream digests, sizes and origin. An installation hit avoids writing another copy to account state. A source build or an installation missing the matching record can prepare it in the controller cache. Both paths validate the decoded bytes against the current module. No project assets go into that record. The [first-export test](../tests/installation-cache.py) compares every file in two independent blank exports with and without the record.
+A packaged installation supplies a verified compressed copy of the WebAssembly player. `pe cache warm` reports the current transfer policy, module and stream digests, sizes and origin. An installation hit avoids writing another copy to account state. A source build or an installation missing the matching record can prepare it in the controller cache. Both paths validate the decoded bytes against the current module. No project assets go into that record. The first-export test compares every file in two independent blank exports with and without the record.
 
 ## Incremental packaging
 
@@ -44,16 +44,15 @@ A queued `build.create` can reuse unchanged encoded payloads from the most recen
 
 The optimization applies to files at least 32 KiB in size. The copy may use filesystem cloning when available. An exported game stays independent of the original directory. Replacing or editing one copy leaves the others intact. Disk savings depend on the filesystem.
 
-Inspect `job.wait` at `result.reuse`. The build ID under `source` names the prior manifest, `files` counts logical files, `inputBytes` counts matching uncompressed bytes and `outputBytes` includes the copies in each encoding. `failedCopies` counts fallback attempts after a match. The [rebuild check](../tests/build-reuse.py) compares two unchanged builds, a private scene change and a rebuild of the original revision. The [native test](../crates/engine/src/pack_reuse.rs) also changes individual raw, gzip and Brotli bytes and checks recovery.
+Inspect `job.wait` at `result.reuse`. The build ID under `source` names the prior manifest, `files` counts logical files, `inputBytes` counts matching uncompressed bytes and `outputBytes` includes the copies in each encoding. `failedCopies` counts fallback attempts after a match. The rebuild check compares two unchanged builds, a private scene change and a rebuild of the original revision. The [native test](../crates/engine/src/pack_reuse.rs) also changes individual raw, gzip and Brotli bytes and checks recovery.
 
 ## Collect multiple independent exports
 
-Use the same player binary and scripts for a collection. The optional [collection specification](../examples/collection.json) supplies title, category, control text and the name of an in-play screenshot for each game. Provide one `author.json` folder per project and its matching `-device` folder. A [device test](../tests/device.mjs) logs actual player actions and captures. A screenshot may be taken between two worker results, so the test records the tick and frame numbers on both sides of the screenshot. Use [live capture](live.md) when you need the GPU frame paired with one exact simulation observation.
+Use the same player binary and scripts for a collection. The optional [collection specification](../examples/collection.json) supplies title, category, control text and the name of an in-play screenshot for each game. Provide one `author.json` folder per project and its matching `-device` folder. A device test logs actual player actions and captures. A screenshot may be taken between two worker results, so the test records the tick and frame numbers on both sides of the screenshot. Use [live capture](live.md) when you need the GPU frame paired with one exact simulation observation.
 
 ```sh
 ./scripts/with-env python3 scripts/author.py examples/programs/periastron.psy \
   --session SESSION --out target/flight --browser
-REPORT=target/flight ./scripts/with-env node tests/periastron.mjs
 ```
 
 That example assumes a session on the local project with its licensed assets available. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
@@ -63,11 +62,11 @@ set -- target/four-banners12 target/periastron16 target/after-hours10 target/wit
 out="target/review-games"
 python3 scripts/collection.py --spec examples/collection.json --out "$out" "$@"
 ./engine verify "$out"
-./scripts/with-env node tests/delivery.mjs "$out" target/review-launch
+./scripts/with-env node tests/e2e/delivery.mjs "$out" target/review-launch
 python3 scripts/catalog.py --fab-only --out target/review-sources "$@"
 ```
 
-For each player run `./scripts/with-env node tests/shipping.mjs "$out/games/ID" target/RECEIPT/shipping.json`. Then correlate all results.
+For each player run `./scripts/with-env node tests/plugins/shipping.mjs "$out/games/ID" target/RECEIPT/shipping.json`. Then correlate all results.
 
 ```sh
 python3 scripts/release.py --collection "$out" --browser target/review-launch/delivery.json \
@@ -83,8 +82,5 @@ The delivery test launches the actual CLI server, measures overflow at three vie
 `tests/variant.py` creates a private project branch at the supplied receipt, applies a Psychoscript patch and exports a new build. It checks that the original revision remains current, tracks matching files and closes its own session. The following example makes a very short match where all four rosters are still equal when time expires. Its result describes the fixture only. It never changes the normal time limit.
 
 ```sh
-python3 tests/variant.py target/four-banners12 target/early-draw \
   '[{"op":"game.set","field":"tickLimit","value":90}]'
-DRAW=1 REPORT=target/early-draw ./scripts/with-env node tests/seats.mjs
-REPORT=target/four-banners12 FRAMES=target/ordinary-match ./scripts/with-env node tests/seats.mjs
 ```

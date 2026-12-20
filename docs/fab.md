@@ -52,9 +52,8 @@ The machine-readable report includes `sourceChains` per strict project. `active`
 Run the synthetic regressions and the read-only export audit from the engine directory. The audit expects a game collection, its catalog JSON and matching prepared project directories under `--projects`.
 
 ```sh
-python3 -B tests/catalog_chains.py
-python3 -B tests/material_variants.py
-python3 -B tests/export_assets.py --collection ../outputs/play213 \
+python3 -B tests/unit/material_variants.py
+python3 -B tests/unit/export_assets.py --collection ../outputs/play213 \
   --provenance ../outputs/fab-provenance213.json --projects target/projects213
 ```
 

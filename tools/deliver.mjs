@@ -1,12 +1,12 @@
 // Replay a public, exported web build against native committed simulation hashes.
-// Input is a route receipt produced by the author. Run through SDK tests/harness.mjs.
+// Input is a route receipt produced by the author. Run through SDK tests/runtime/harness.mjs.
 import assert from "node:assert/strict"
 import {mkdir,readFile,writeFile} from "node:fs/promises"
 import {join,resolve} from "node:path"
 import {pathToFileURL} from "node:url"
 const sdk=process.env.ENGINE_HOME
 if(!sdk)throw Error("Set ENGINE_HOME to the pinned public SDK folder.")
-const {fixture}=await import(pathToFileURL(join(sdk,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(join(sdk,"tests/runtime/harness.mjs")))
 
 export async function replay(folder,{
   compact=false,width=1152,height=648,stride=3,select=()=>true,

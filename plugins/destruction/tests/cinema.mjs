@@ -5,7 +5,7 @@ import {readFile,writeFile,mkdir} from "node:fs/promises"
 import {join,resolve} from "node:path"
 import {createHash} from "node:crypto"
 import {pathToFileURL} from "node:url"
-const {fixture}=await import(pathToFileURL(join(process.env.ENGINE_HOME,"tests/harness.mjs")))
+const {fixture}=await import(pathToFileURL(join(process.env.ENGINE_HOME,"tests/runtime/harness.mjs")))
 const folder=resolve(process.argv[2])
 const read=async name=>JSON.parse(await readFile(join(folder,name+".json"),"utf8"))
 const [take,info]=await Promise.all([read("cache"),read("playback")])

@@ -3,7 +3,7 @@
 import {readFileSync} from "node:fs"
 import {resolve} from "node:path"
 import {pathToFileURL} from "node:url"
-const {exercise}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,"tests/device.mjs")))
+const {exercise}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,"tests/plugins/device.mjs")))
 const scene=JSON.parse(readFileSync(resolve(process.env.REPORT,"author.json"))).scenario
 const rig=!!scene.rig,ramp=!!scene.ramp
 await exercise(async({page,menu,phase,capture,key,down,up,click,check,wait,tick,inspect})=>{

@@ -133,7 +133,7 @@ def playable(home, folder, cameras, variant):
     play = folder / "play"
     env = dict(os.environ, REPORT=str(folder), FRAMES=str(play), GAME="",
                W="1152", H="648", SHORT="1", INPUTS=json.dumps(sequence))
-    subprocess.run(["node", home / "tests/playable.mjs"], env=env, check=True)
+    subprocess.run(["node", home / "tests/plugins/playable.mjs"], env=env, check=True)
     observations = {}
     for i, name in enumerate(("bow", "waterline", "toggle", "stern")):
         row = read(play / (name + ".json"))

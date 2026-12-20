@@ -92,9 +92,4 @@ Publish complete 64-byte little-endian rows with `psy_v2.publish`. The order in 
 
 Inspect `lights` or `renderer` on a [live attachment](live.md). `pluginLights.sources` identifies each publisher and its last committed tick. `published` includes every row, `admitted` counts global entries and `tiled` counts sources in at least one cluster cell. A row can report `override`, `unlit`, `capacity`, `tileLimit`, `partial` or `admitted`. The cell counts describe light assignment. Visibility at a particular surface also depends on occlusion and distance. Use the pair `plugin` and `lightId` for stable identity. The index describes just this presentation.
 
-[The producer test](../tests/lamp_publish.py) compiles the exact Rust example, hands two independently granted modules to Psychoscript and exports the resulting game. [The browser check](../tests/lamp_publish.mjs) compares actual HDR pixels, probe sums, admission, tick interpolation, play and offline replay.
-
-```sh
-python3 -B tests/lamp_publish.py target/point-proof --engine target/release/engine
-node tests/lamp_publish.mjs target/point-proof
-```
+The producer test compiles the exact Rust example, hands two independently granted modules to Psychoscript and exports the resulting game. The browser check compares actual HDR pixels, probe sums, admission, tick interpolation, play and offline replay.

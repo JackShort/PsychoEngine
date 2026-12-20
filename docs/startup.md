@@ -6,7 +6,7 @@ The player, exported scripts and sealed content have the same interfaces across 
 
 The v7 packer retains the original payloads, gzip and optional standard Brotli variants. The player module uses Brotli quality 11 with a 4 MiB window for modules at least 1 MiB in size. Startup geometry, actor and interface files from 128 KiB through 2 MiB retain quality 10 and the same window. Other eligible resources keep quality 8. A Brotli variant is published only when smaller than gzip. Serve each asset according to `Accept-Encoding` and include `Vary: Accept-Encoding`. Set the MIME type for Wasm to `application/wasm`. Changing the encoder changes the build identity.
 
-Production `web` and `release` builds omit the optional WebAssembly `name` section. The development and verification profiles retain function names. The stripped module has a different hash. Pin its hash in the SDK, package, cache and game manifest. Keep existing releases and replay records attached to their original bytes. The [symbols check](../tests/startup-symbols.py) uses the original linker output and matching bindgen version to recreate a private module with function names. It verifies that every other section, including all executable bytes, and the JavaScript bindings are identical. Keep the linker output or save this private copy before replacing your build.
+Production `web` and `release` builds omit the optional WebAssembly `name` section. The development and verification profiles retain function names. The stripped module has a different hash. Pin its hash in the SDK, package, cache and game manifest. Keep existing releases and replay records attached to their original bytes. The symbols check uses the original linker output and matching bindgen version to recreate a private module with function names. It verifies that every other section, including all executable bytes, and the JavaScript bindings are identical. Keep the linker output or save this private copy before replacing your build.
 
 `engine verify` checks the SHA-256 and exact length of the original and each published encoding, then verifies the decoded bytes. The v4, v5 and v6 generations still require their gzip digests. The verifier preserves the original v6 rules for explicit delivery and keeps each older build on its own manifest. Earlier exports without gzip pins are checked by decoding. Keep the original build manifest and seal if you need to verify a specific published revision.
 
@@ -40,7 +40,7 @@ Read all three totals on a static export. Each counts the entry, one manifest an
 | `initialDirectBytes` | Marked binary copies served directly, remaining resources over gzip |
 | `initialGzipBytes` | Canonical URLs over gzip only, with no explicit copies |
 
-The [profiler](profiling.md) charges each observed startup representation at its response size. A separate [delivery test](../tests/startup-fallback.mjs) lists direct copies, checks both decoders, reconciles the actual responses and compares an independent `delivery.declared` calculation with the measured wire cost. Interpret `initialDirectBytes` only where the explicit response paths are available. A retry or a server without those paths can exceed that forecast.
+The [profiler](profiling.md) charges each observed startup representation at its response size. A separate delivery test lists direct copies, checks both decoders, reconciles the actual responses and compares an independent `delivery.declared` calculation with the measured wire cost. Interpret `initialDirectBytes` only where the explicit response paths are available. A retry or a server without those paths can exceed that forecast.
 
 ## Browser handoff
 
@@ -54,8 +54,6 @@ Use a fresh output directory for each benchmark trial. A trial reads a project a
 
 ```sh
 python3 scripts/benchmark.py target/receipt --out target/cold --cold 5 --warm 0
-CHECK_STARTUP=1 node tests/startup-trace.mjs target/receipt target/trace
-node tests/startup-integrity.mjs target/receipt target/integrity.json
 ```
 
 The second and third commands are instrumented diagnostics for an exported portable game with a start button. They also accept an export folder. The trace uses the same public controls and shaped link as the benchmark. It records browser and worker resource entries, frame callbacks, control transitions and Web Audio setup. The integrity check tests a transient or permanent module mismatch, an incomplete response, recovery after a missing response, a host without Wasm MIME, and unavailable silent output. It serves the unchanged game locally and injects faults only into test responses.
@@ -67,13 +65,7 @@ The short cold route evaluates startup. Full G7 qualification additionally requi
 For a controlled release comparison, use the matching toolchain and a fresh private output directory. The old and new exports should use identical project inputs and source gameplay. Each browser command opens a separate cold test.
 
 ```sh
-python3 -B tests/startup-symbols.py target/wasm32-unknown-unknown/web/player.wasm target/client target/private-symbols
-node --test tests/startup-transfer.test.mjs
-node tests/startup-roundtrip.mjs "$ORIGINAL" "$EXPORT" target/roundtrip.json
-node tests/startup-fallback.mjs "$EXPORT" target/preferred.json preferred compact
-node tests/startup-fallback.mjs "$EXPORT" target/direct.json direct compact
-node tests/startup-fallback.mjs "$EXPORT" target/identity.json identity compact
-node tests/startup-fallback-integrity.mjs "$EXPORT" target/direct-integrity.json
+node --test tests/unit/startup-transfer.test.mjs
 ```
 
 ## Four Banners transfer comparison

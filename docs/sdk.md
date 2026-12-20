@@ -10,7 +10,7 @@ Run these from the engine directory after building the CLI and Wasm player. Choo
 
 ```sh
 python3 scripts/author.py tests/fixtures/echo.psy --out target/example-echo --browser
-python3 tests/sdk.py --folder target/gate-12
+python3 tests/e2e/sdk.py --folder target/gate-12
 ```
 
 The [project](../tests/fixtures/echo.psy) binds one pressure-plate behavior to two pads. Its [game script](../tests/fixtures/echo.game.psy) records motion, allocates a copy and sends it the path. A [rewind behavior](../tests/fixtures/echo.modules/rewind.psy) consumes positions in reverse, holds for a configurable duration and expires. The [interface](../tests/fixtures/echo.ui/game.jsx) shows the remaining time and the state of each pad. The project's scripts own the rule for opening the gate. Hold Space, move right with D, stop on the far switch and release Space.
@@ -125,7 +125,7 @@ Use at most eight named aggregate paths with eight segments each, 32 component c
 
 ### Continue a page across transports
 
-Keep the same run, committed tick, filters, field order and limit when continuing `play.actors` with a returned `cursor`. The order of object properties in JSON can change when switching between CLI, MCP and Psychoscript. Array order and the values still matter. If the game advances, start a new query. The [transport regression](../tests/cursor-order.py) checks all 24 orders and stale cursors.
+Keep the same run, committed tick, filters, field order and limit when continuing `play.actors` with a returned `cursor`. The order of object properties in JSON can change when switching between CLI, MCP and Psychoscript. Array order and the values still matter. If the game advances, start a new query. The transport regression checks all 24 orders and stale cursors.
 
 ## Debug and verify
 

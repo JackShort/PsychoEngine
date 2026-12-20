@@ -29,7 +29,7 @@ def measure(root,destination,profile,warm,seconds):
     destination.mkdir(parents=True,exist_ok=False)
     (destination/"request.json").write_text(json.dumps(request,indent=2)+"\n")
     before=time.monotonic()
-    subprocess.run(["node",sdk/"tests/measure.mjs",root/"web",destination],check=True,text=True,
+    subprocess.run(["node",sdk/"tests/runtime/measure.mjs",root/"web",destination],check=True,text=True,
               input=json.dumps(request),timeout=duration+250)
     data=json.loads((destination/"report.json").read_text())
     if data["build"]!=route["build"] or data.get("errors") or "metrics" not in data:

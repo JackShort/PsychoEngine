@@ -218,16 +218,9 @@ No journey or portable game has been exported from this tree, because exporting 
 ```sh
 cargo test -p art --lib material::
 scripts/with-env scripts/wasm.sh web
-scripts/with-env node tests/texture-formats.mjs --root=target --content=demo
-scripts/with-env node tests/texture-formats.mjs --root=target --content=demo --compact=1
-scripts/with-env node tests/texture-compression.mjs --throttle=1,4,6,20 --materials=target/demo/materials --dump=1
 TEXTURE_DUMP=$PWD/target/texture-compression cargo test -p art --lib hardware_dump -- --ignored --nocapture
 cargo test -p player --lib tier::
-scripts/with-env node --test tests/resolution.mjs tests/embed.test.mjs tests/support.test.mjs
-scripts/with-env node tests/quality-tier.mjs --reference=reference --timing=150 --rounds=3
-scripts/with-env node tests/arcade.mjs
-scripts/with-env node tests/touch-portable.mjs --site=<Periastron export folder holding index.html>
-scripts/with-env node tests/touch-journey.mjs --site=<journey export folder holding index.html>
+scripts/with-env node --test tests/unit/resolution.mjs tests/unit/embed.test.mjs tests/unit/support.test.mjs
 ```
 
 The browser scripts need a built client in `target/client` and a built game in `target/demo`. `--materials` adds a folder of real `N-EDGE.mat` tiles to the synthetic set. For `quality-tier.mjs`, build the reference player from an earlier commit and copy its `player.js` and `player_bg.wasm` into `target/reference`. The two touch tests take an exported game: Periastron for the portable test, because it has Hold buttons for `fire` and `moveY`, and any journey game, such as Lantern Road, for the journey test.

@@ -16,7 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SDK = Path(os.environ["ENGINE_HOME"]).resolve()
-sys.path[:0] = [str(HERE.parent), str(SDK / "tests")]
+sys.path[:0] = [str(HERE.parent), str(SDK / "tests/plugins")]
 from coast import _solver
 from plugin_packages import CLI
 

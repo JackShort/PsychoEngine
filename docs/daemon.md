@@ -89,7 +89,7 @@ Cross-compile the Windows CLI and inspect the result without running it (see [cr
 ```sh
 ./scripts/with-env python3 -B scripts/cross_build.py \
   --target windows-x64 --output target/windows-x64/pe.exe --jobs 2 --bootstrap
-./scripts/with-env python3 -B tests/cross_build.py --inspect windows-x64 target/windows-x64/pe.exe
+./scripts/with-env python3 -B tests/unit/cross_build.py --inspect windows-x64 target/windows-x64/pe.exe
 ```
 
 The caller flow over a real Unix socket, against a built CLI. It builds a web game, so it needs the web player first, and it waits at most 65 seconds per build, which a debug engine does not meet:
@@ -97,7 +97,7 @@ The caller flow over a real Unix socket, against a built CLI. It builds a web ga
 ```sh
 ./scripts/with-env scripts/wasm.sh web
 ./scripts/with-env cargo build --locked --release -p engine
-./scripts/with-env python3 tests/agent.py --socket --engine target/release/engine
+./scripts/with-env python3 tests/e2e/agent.py --socket --engine target/release/engine
 ```
 
 Full workspace:

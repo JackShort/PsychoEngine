@@ -1,4 +1,4 @@
-import {fixture} from "../../../tests/harness.mjs"
+import {fixture} from "../../../tests/runtime/harness.mjs"
 import {readFile,writeFile} from "node:fs/promises"
 import {join,resolve} from "node:path"
 import assert from "node:assert/strict"

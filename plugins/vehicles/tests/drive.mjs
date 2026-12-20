@@ -2,7 +2,7 @@
 // Inspect visible WGPU text through accessibility semantics.
 import path from 'node:path'
 import {pathToFileURL} from 'node:url'
-const {exercise}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/device.mjs')).href)
+const {exercise}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/plugins/device.mjs')).href)
 const text=(s,id)=>s.ui.semantics.find(n=>n.id===id)?.name
 const speed=s=>Number(text(s,'speed'))
 const turn=s=>Math.abs(Number(text(s,'load0'))-Number(text(s,'load1')))

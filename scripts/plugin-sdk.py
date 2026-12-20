@@ -190,7 +190,7 @@ def package(out,source,trace,notes,revision=None,test_base=None):
             dst.chmod(0o755 if src.stat().st_mode&0o111 else 0o644)
         for folder in ["web","tools/live","sdk","examples/native","examples/programs","licenses","kits","tests"]:
             for rel in files(source/folder):
-                if folder=="tests" and len(rel.parts)>1 and rel.parts[0]!="fixtures":
+                if folder=="tests" and (len(rel.parts)==1 or rel.parts[0] not in {"fixtures","runtime","plugins"}):
                     continue
                 if not any(k.startswith(".") or k in {"node_modules","__pycache__","target","dist"} for k in rel.parts) and sdk_input(folder,rel):
                     copy(Path(folder)/rel)

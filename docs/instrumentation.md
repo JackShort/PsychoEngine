@@ -109,11 +109,10 @@ Each arm must agree on prefix and final state digests, effect events and input r
 ## Reproduce the check
 
 ```sh
-INSTRUMENTATION_REPORT=target/instrumentation python3 -B tests/instrumentation.py \
   --engine target/release/engine --client target/client --browser
 ```
 
-The [authoring program](../tests/instrumentation.psy) starts in a new blank project. The [native test](../tests/instrumentation.py) queries the CLI and MCP, verifies parentage and exclusive time, exercises refusals, rewinds a cursor, and profiles the same route after reducing the artificial workload. It compares input and output digests and game events. The [Wasm test](../tests/instrumentation.mjs) drives two copies of the exported player, compares the enabled and disabled ledgers, recordings, events and receipts at every tick, and checks the live window and compressed Perfetto path. Omit `--browser` to test Wasm under Node. Omit `--client` as well for a native-only check.
+The authoring program starts in a new blank project. The native test queries the CLI and MCP, verifies parentage and exclusive time, exercises refusals, rewinds a cursor, and profiles the same route after reducing the artificial workload. It compares input and output digests and game events. The Wasm test drives two copies of the exported player, compares the enabled and disabled ledgers, recordings, events and receipts at every tick, and checks the live window and compressed Perfetto path. Omit `--browser` to test Wasm under Node. Omit `--client` as well for a native-only check.
 
 One release run on macOS arm64 and CPU-only Chromium 147.0.7727.15 produced 49 matching states, 768 Wasm marks, 282 native trace events and 241 events in the live-format trace. Both numeric and elapsed-time spike selection located tick 24. The authored work at that tick went from 6,000 iterations to two. The named span measured 0.1683 ms then 0.0020 ms with the same authoritative outcome. Eight matched pairs over ticks 20–28 measured medians of 0.1892 ms/tick in ordinary play and 0.2710 ms/tick with full native recording. The signed differences had a median of +0.0799 ms/tick and a median absolute deviation of 0.0156 ms/tick. One pair was negative. These are single-machine diagnostic observations under uncontrolled host load. No device qualification or statistical significance follows from them.
 

@@ -144,7 +144,7 @@ The deterministic `cell.warm` field is a **hint**. Actual residency and timing a
 
 ## Trace dependencies
 
-`level.inspect` exposes the grid, scheduling policy and track definitions. Each scene row includes `origin`, `neighbors`, `tracks` and `dependencies`. Source digests help identify whether a change affects visuals, terrain, collision, navigation, audio or gameplay. The [agent test](../tests/levels_cells.py) repaints one gate and checks that only its scene's visual digest changes. `level.members` pages through exact membership, addresses, owner IDs and track assignments.
+`level.inspect` exposes the grid, scheduling policy and track definitions. Each scene row includes `origin`, `neighbors`, `tracks` and `dependencies`. Source digests help identify whether a change affects visuals, terrain, collision, navigation, audio or gameplay. The agent test repaints one gate and checks that only its scene's visual digest changes. `level.members` pages through exact membership, addresses, owner IDs and track assignments.
 
 The sealed `levels.json` contains `cells.shared` and `cells.packages`. Shared dependencies include `world.json` for authoritative definitions, `orders.psbc` for gameplay and any declared audio files. Each cell lists its foundation files, byte cost, optional detail pages and track IDs. `build.verify` reconstructs the index and verifies that referenced packages and shared files exist.
 
@@ -162,11 +162,6 @@ Run the following commands from the engine directory with an existing native CLI
 
 ```sh
 cargo test -p world --features compiler --lib levels
-node tests/levels_stream.mjs
-node tests/levels_cells_stream.mjs
-CELLS_REPORT=target/cells-proof python3 -B tests/levels_cells.py --client target/client --browser
-CELLS_WINDOW_REPORT=target/cells-window-proof python3 -B tests/levels_cells_window.py --client target/client --browser
-python3 -B tests/levels_collision.py --client target/client
 ```
 
 Supply `--engine` and `--trace` if using different native binaries. Omit `--client target/client --browser` for an authoring and native-only check. The fixture covers three cells. A delivery completes at tick 57 with its associated actor unloaded. The script permits travel at tick 60. At tick 64 a neighboring scene reuses its speculative package and rebases the actor exactly across the boundary. A deliberate loading delay holds tick 159 until the third package arrives. The browser check reads colors from the presented frames. The replay test compares all 241 states including tick zero across native Rust and WebAssembly.

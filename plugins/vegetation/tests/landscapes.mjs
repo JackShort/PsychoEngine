@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {pathToFileURL} from 'node:url'
 import path from 'node:path'
 import assert from 'node:assert/strict'
-const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/harness.mjs')))
+const {fixture}=await import(pathToFileURL(path.join(process.env.ENGINE_HOME,'tests/runtime/harness.mjs')))
 const quick=process.argv.includes('--quick')
 const paths=process.argv.slice(2).filter(x=>!x.startsWith('--')).map(x=>path.resolve(x))
 const hash=x=>createHash('sha256').update(x).digest('hex')

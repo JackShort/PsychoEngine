@@ -8,10 +8,9 @@ From the engine directory, use a new output folder on each run.
 
 ```sh
 python3 scripts/author.py tests/fixtures/extension-grid.psy --out target/grid-example --browser
-python3 tests/extension-grid.py target/grid-test
 ```
 
-The first command assembles and exports a blank project. The second repeats authoring, inspects real GPU storage, draws on Standard and Compact and connects to a playing instance. Use the [Psychoscript author](../tests/fixtures/extension-grid.psy), [complete declaration and shaders](../tests/fixtures/extension-grid.data.json) and [WebGPU test](../tests/extension-grid.mjs) as executable examples. It is a diagnostic grid with 256 moving pieces, suitable for testing visibility, coverage and clock changes.
+The first command assembles and exports a blank project. The second repeats authoring, inspects real GPU storage, draws on Standard and Compact and connects to a playing instance. Use the [Psychoscript author](../tests/fixtures/extension-grid.psy), [complete declaration and shaders](../tests/fixtures/extension-grid.data.json) and WebGPU test as executable examples. It is a diagnostic grid with 256 moving pieces, suitable for testing visibility, coverage and clock changes.
 
 ```js
 const edit = await call("plugin.install", {
@@ -82,7 +81,7 @@ All sizes and alignments are in bytes. Storage uses little-endian 32-bit words i
 
 Add `"missingElevationMm":-10000000` to a terrain resource when the algorithm needs a distinct value for empty space. The optional signed 32-bit integer represents millimetres. The example fills a level with `form:"void"` with −10,000 metres. For a flat surface at sea level, zero remains a valid height. Choose a value outside the range your level can use. There is no extra buffer, grant, shader binding or automatic interpretation of the value.
 
-This follows the `ground` flag on the simulation surface query. Currently the flag applies to the entire height field. Other meshes and water bodies do not create a terrain surface. Omitting the option keeps the original numeric height samples, including the authored elevation on a void level. [The verification fixture](../tests/terrain_gpu.py) reads a legacy and an opted-in grid side by side from a live game.
+This follows the `ground` flag on the simulation surface query. Currently the flag applies to the entire height field. Other meshes and water bodies do not create a terrain surface. Omitting the option keeps the original numeric height samples, including the authored elevation on a void level. The verification fixture reads a legacy and an opted-in grid side by side from a live game.
 
 #### Moving terrain windows
 
@@ -105,7 +104,7 @@ Bind a normal channel buffer separately if the shader needs the same offsets. Fo
 
 Moving grids share a limit of 65,536 cells per plugin and 262,144 per project. Each cell costs four GPU bytes in its declared buffer and four bytes of host cache. A new allocation samples every cell. On an offset change the host moves overlapping values, samples only exposed strips and writes one full row-major buffer before the plugin runs. Unchanged offsets need no terrain sampling or terrain upload. A rewind can recreate the buffer. Fixed-tick film checkpoint restoration rebuilds these read-only inputs from committed channels. The plugin owns how its writable history follows the change, for example by reprojection or clearing invalid edges.
 
-Inspect `extensions.packages[].terrainWindows` in the renderer report for resource, channel, `publishedTick`, `syncedTick`, `offsetCells`, `origin` in metres, `empty`, `sampledCells` and `uploadBytes` on the last sync. `cacheBytes`, `totalSamples` and `uploads` describe the current allocation. Static resources keep their original manifest and sampling behavior. Run [the export fixture](../tests/terrain_window.py) followed by [the two-profile GPU comparison](../tests/terrain_window.mjs) to check the actual buffers.
+Inspect `extensions.packages[].terrainWindows` in the renderer report for resource, channel, `publishedTick`, `syncedTick`, `offsetCells`, `origin` in metres, `empty`, `sampledCells` and `uploadBytes` on the last sync. `cacheBytes`, `totalSamples` and `uploads` describe the current allocation. Static resources keep their original manifest and sampling behavior. Run the export fixture followed by the two-profile GPU comparison to check the actual buffers.
 
 ### Engine inputs
 
@@ -123,7 +122,7 @@ All engine inputs use `access:"read"`. The table describes `binding.resource`. C
 | `@response:grass` | `texture_2d<f32>`. Tangent normal XY, roughness and metallic. Decode XY as `max(vec2f(-1.),(texel.xy * 255. - 128.) / 127.)`. |
 | `@repeat`, `@clamp` | Filtering samplers. Repeat for tiling surfaces and sky longitude. Clamp latitude within the pole pixels. |
 
-For [film shots with variable clipping planes](cinema-clipping.md), reconstruct positions from `oe.inverseClip` each sample. Given a top-left pixel UV and its `@depth` value z, compute `let p=oe.inverseClip*vec4f((uv-.5)*vec2f(2.,-2.),z,1.);`. For this perspective projection, `1./p.w` is axial depth in metres and `p.xyz/p.w` gives a world point. Depth 1 can represent an empty pixel at the far plane. A water surface in `@scene` may be closer than the opaque depth. The directed lens [test](../tests/film-clipping.py) measures both in a public post pass.
+For [film shots with variable clipping planes](cinema-clipping.md), reconstruct positions from `oe.inverseClip` each sample. Given a top-left pixel UV and its `@depth` value z, compute `let p=oe.inverseClip*vec4f((uv-.5)*vec2f(2.,-2.),z,1.);`. For this perspective projection, `1./p.w` is axial depth in metres and `p.xyz/p.w` gives a world point. Depth 1 can represent an empty pixel at the far plane. A water surface in `@scene` may be closer than the opaque depth. The directed lens test measures both in a public post pass.
 
 Use the exact surface asset ID or cooked model layer such as `stone/0` in place of `grass`. Material views cover a single layer, with mip 0 at its highest resident resolution. The renderer refreshes the binding as fine mips arrive. Missing layers fail the level cook. Plugin readback exposes only the plugin's own resources.
 
@@ -279,13 +278,7 @@ Supply a world position in metres and a unit normal. The result is direct diffus
 * `source:u32` is the one-based index into the current frame's packed list. It is zero for an empty or out-of-bounds slot. Never persist it across frames. `position:vec3f` and `range:f32` are in world metres. `wi:vec3f` points toward the light. `radiance:vec3f` is scene-linear RGB including power, radial attenuation, cone and visibility. `cosine:f32` is the nonnegative normal dot product and is applied separately. `visibility:f32` is already included in radiance. Unused, out-of-range, back-facing or rejected samples contribute zero. `complete:bool` is false if the proxy walk ran out of visits. In this case visibility is an upper bound. The flag describes the selected source alone. Lights omitted by the eight-slot tile cap remain visible in the renderer's light assignment statistics.
 * The call is read-only. Engine geometry casts onto the sampled points. To deform an existing shadow caster, use [vertex streams](deformation.md). A late draw does not become a caster just by reading the maps.
 
-The frame graph names the sampled shadow images and buffer groups. `extensions.lighting` reports the tick's packed counts, tap count, upload bytes, atlas availability and visit limit on the corresponding presentation. See the [reference draw](../tests/fixtures/illumination.wgsl) and [photometry check](../tests/illumination.mjs). To run the test, use an empty output path.
-
-```sh
-python3 -B tests/illumination.py target/lamp-test
-node tests/illumination.mjs target/lamp-test
-node tests/illumination-film.mjs target/lamp-test
-```
+The frame graph names the sampled shadow images and buffer groups. `extensions.lighting` reports the tick's packed counts, tap count, upload bytes, atlas availability and visit limit on the corresponding presentation. See the [reference draw](../tests/fixtures/illumination.wgsl) and photometry check. To run the test, use an empty output path.
 
 ## Read local weather
 
@@ -311,7 +304,7 @@ All members other than `radiance:vec4f` are `f32`. The eye and surface use the s
 
 The engine filters the committed [weather field](atmosphere.md#a-portable-field-provider) in X, Y and Z, then fades it into the scripted weather near the inside edges. Outside, after a clear or with no provider, `weight` is zero, density and both gains are one, extinction is zero and scripted weather applies. Unselected lanes always contain their fallback values. Unused rows are zero. The receiver never binds another package's channel.
 
-Reserve 8,272 additional bytes once per graph using the feature, on top of 1,200 lighting bytes and 400 frame bytes. The renderer shares one uniform across consumers. `extensions.lighting.atmosphere` reports the grid dimensions, mask, current activity and bytes. [The example](../tests/field_sampler.py) exports an independent publisher and receiver, including a zero-gain eye. [The browser check](../tests/field-sampler.mjs) compares both shader stages to native gameplay queries.
+Reserve 8,272 additional bytes once per graph using the feature, on top of 1,200 lighting bytes and 400 frame bytes. The renderer shares one uniform across consumers. `extensions.lighting.atmosphere` reports the grid dimensions, mask, current activity and bytes. The example exports an independent publisher and receiver, including a zero-gain eye. The browser check compares both shader stages to native gameplay queries.
 
 ## Measure overdraw
 
@@ -323,6 +316,6 @@ Both channels report covered pixels, total fragments, pixels hit more than once,
 
 To inspect a running development instance, place the same `measureDraw` selection on `runtime.query` or `runtime.capture` and ask for `parts:["renderer"]`. The result is `renderer.extensions.coverage`. Check its `frame` against `stamp.gpuFrame` and its `tick` against `stamp.tick`. A selection applies to one instrumented frame. A later ordinary query omits coverage. Read-only attachment is sufficient. A missing pass, unsupported pass or unknown plugin fails the request. The selection also works beyond the first 16 entries in the abbreviated renderer summary.
 
-[Live verification](../tests/live_coverage.py) pairs masks with color, checks those stamps and reattaches during a running session. The counters add work, so measure frame time separately with the counters disabled.
+Live verification pairs masks with color, checks those stamps and reattaches during a running session. The counters add work, so measure frame time separately with the counters disabled.
 
-Use [the public fixture](../tests/coverage.py) for depth, discard, overlap and saturation, and [the Psychoscript waterfall](../plugins/vfx/tests/coverage.psy) for candidate sweeps with paired unmeasured images. The test checks frame identity, simulation digest and bytewise color equality on Standard and Compact.
+Use the public fixture for depth, discard, overlap and saturation, and [the Psychoscript waterfall](../plugins/vfx/tests/coverage.psy) for candidate sweeps with paired unmeasured images. The test checks frame identity, simulation digest and bytewise color equality on Standard and Compact.

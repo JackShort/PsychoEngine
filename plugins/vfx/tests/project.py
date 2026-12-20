@@ -10,7 +10,7 @@ import sys
 SDK=Path(os.environ['VFX_SDK']).resolve() if os.environ.get('VFX_SDK') else None
 PLUGIN=Path(__file__).resolve().parents[1]
 ROOT=PLUGIN.parents[1]
-sys.path.insert(0,str((SDK or ROOT)/'tests'))
+sys.path.insert(0,str((SDK or ROOT)/'tests/plugins'))
 from gpu_fixture import Client,key,record,build,digest
 from author import with_libraries
 # Keep package-local fixtures ahead of similarly named SDK test drivers.

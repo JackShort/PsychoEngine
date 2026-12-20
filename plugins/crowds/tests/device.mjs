@@ -2,7 +2,7 @@
 import {resolve} from "node:path"
 import {readFileSync} from "node:fs"
 import {pathToFileURL} from "node:url"
-const {exercise}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,"tests/device.mjs")))
+const {exercise}=await import(pathToFileURL(resolve(process.env.ENGINE_HOME,"tests/plugins/device.mjs")))
 const spec=JSON.parse(readFileSync(resolve(process.env.REPORT,"author.json"))).scenario
 const gate=Boolean(spec.groups[0]?.gate||spec.scene==="arena"||spec.logical)
 const holds=Boolean(spec.groups.length||spec.logical)

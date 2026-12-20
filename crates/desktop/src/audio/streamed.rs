@@ -157,7 +157,7 @@ impl Playhead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The cooker's layout and arithmetic, as tests/audio-stream.mjs writes
+    /// The cooker's layout and arithmetic, as tests/unit/audio-stream.mjs writes
     /// it. Returns the file and what it decodes to, one vector per channel.
     fn cook(rate: u32, pcm: &[Vec<i16>]) -> (Vec<u8>, Vec<Vec<f32>>) {
         let (n, frames) = (pcm.len(), pcm[0].len());

@@ -4,7 +4,7 @@ import {strict as assert} from 'node:assert'
 import {readFile, writeFile} from 'node:fs/promises'
 import path from 'node:path'
 import {pathToFileURL} from 'node:url'
-const {fixture} = await import(pathToFileURL(path.join(process.env.ENGINE_HOME, 'tests/harness.mjs')))
+const {fixture} = await import(pathToFileURL(path.join(process.env.ENGINE_HOME, 'tests/runtime/harness.mjs')))
 const out = path.resolve(process.argv[2])
 const receipt = JSON.parse(await readFile(path.join(out,'fixture.json')))
 const root = path.join(out,'project/dist/test')

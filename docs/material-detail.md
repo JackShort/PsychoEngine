@@ -102,7 +102,7 @@ Both Compact runs used the same shader, memory and texture resolutions. Compact'
 
 ### Large transfers
 
-A six-run alternating test of a 2K pair in Chromium at 640 × 360 measured a median peak synchronous call of 39.1 ms for the previous path and 0.8 ms across the three runs using bounded copies. Total median CPU time per pair changed from 39.1 to 9.4 ms. The final optional map was ready about 0.11 s later. This trades completion latency for smaller interruptions to play. It does not reduce the size of the decoded source. The [fixture](../tests/material-slices.md) checked all 44,739,240 bytes across the two layers and 12 mip levels, replacement during an upload and an interrupted profile switch.
+A six-run alternating test of a 2K pair in Chromium at 640 × 360 measured a median peak synchronous call of 39.1 ms for the previous path and 0.8 ms across the three runs using bounded copies. Total median CPU time per pair changed from 39.1 to 9.4 ms. The final optional map was ready about 0.11 s later. This trades completion latency for smaller interruptions to play. It does not reduce the size of the decoded source. The fixture checked all 44,739,240 bytes across the two layers and 12 mip levels, replacement during an upload and an interrupted profile switch.
 
 ### Regression tests
 

@@ -259,49 +259,39 @@ Run these from the repository root. `./scripts/with-env` finds the local Node, P
 ./scripts/with-env cargo test --locked -p world --lib arcade::
 ./scripts/with-env cargo test --locked -p interface --features compiler
 ./scripts/with-env cargo test --locked -p player --lib -- lens stereo ui
-./scripts/with-env node --test tests/pads.test.mjs tests/xr.test.mjs
+./scripts/with-env node --test tests/unit/pads.test.mjs tests/unit/xr.test.mjs
 ```
 
 The browser tests need the player built into `target/client` and three web exports under `target/`: the Four Banners battle demo as `demo`, and exports of `tests/fixtures/bench-courtyard.psy` and `tests/fixtures/bench-canopy.psy` as `bench-courtyard` and `bench-canopy`.
 
 ```bash
 ./scripts/with-env scripts/wasm.sh web
-./scripts/with-env node tests/views.mjs
-./scripts/with-env node tests/views.mjs --content=demo --apart=50 --out=target/views-demo
-./scripts/with-env node tests/stereo.mjs
 ```
 
-`tests/stereo.mjs` draws a headset-like pair of eyes on `bench-courtyard`, compares each eye with the same eye drawn alone, verifies `local-floor` standing alignment vs crouch displacement, checks eye/floorOffset validation, and exercises deterministic 6DoF XR controller/hand input on `Game.controls`.
+`tests/e2e/stereo.mjs` draws a headset-like pair of eyes on `bench-courtyard`, compares each eye with the same eye drawn alone, verifies `local-floor` standing alignment vs crouch displacement, checks eye/floorOffset validation, and exercises deterministic 6DoF XR controller/hand input on `Game.controls`.
 
 `tests/view-baseline.mjs` compares single-view images and timing with an earlier build. Build that build's player into `target/client-baseline` first, then save its images and compare.
-
-```bash
-./scripts/with-env node tests/view-baseline.mjs --clients=client-baseline --rounds=1 --save=target/view-baseline/base
-./scripts/with-env node tests/view-baseline.mjs --clients=client-baseline,client --rounds=4 --against=target/view-baseline/base
-```
 
 `tests/couch.mjs` drives two virtual controllers through a sealed export of `tests/fixtures/couch.psy`. Write the export with `scripts/author.py` and pass its folder as `REPORT`.
 
 ```bash
 ./scripts/with-env python3 -B scripts/author.py tests/fixtures/couch.psy --engine target/release/engine --out target/couch
-REPORT=target/couch ./scripts/with-env node tests/couch.mjs
 ```
 
 `tests/split.mjs` plays the two-player fixture `tests/fixtures/split.psy` with the keyboard and one virtual controller.
 
 ```bash
 ./scripts/with-env python3 -B scripts/author.py tests/fixtures/split.psy --engine target/release/engine --out target/split
-REPORT=target/split ./scripts/with-env node tests/split.mjs
 ```
 
-`tests/desktop_split.py` plays the same fixture in the desktop player. Build the player with `scripts/native.sh` first.
+`tests/e2e/desktop_split.py` plays the same fixture in the desktop player. Build the player with `scripts/native.sh` first.
 
 ```bash
-./scripts/with-env python3 -B tests/desktop_split.py --out target/desktop-split
+./scripts/with-env python3 -B tests/e2e/desktop_split.py --out target/desktop-split
 ```
 
-`tests/headset.mjs` opens a simulated `local-floor` headset session with 6DoF right controller and left articulated hand on the same export. It checks eye layout, upright layer presentation, 6DoF trigger gameplay input, pausing via controller B without closing VR, aiming the laser pointer at the curved diegetic 3D panel's Resume button to return to play with zero keyboard/mouse, and clean `exitXR()`.
+`tests/e2e/headset.mjs` opens a simulated `local-floor` headset session with 6DoF right controller and left articulated hand on the same export. It checks eye layout, upright layer presentation, 6DoF trigger gameplay input, pausing via controller B without closing VR, aiming the laser pointer at the curved diegetic 3D panel's Resume button to return to play with zero keyboard/mouse, and clean `exitXR()`.
 
 ```bash
-REPORT=target/split ./scripts/with-env node tests/headset.mjs
+REPORT=target/split ./scripts/with-env node tests/e2e/headset.mjs
 ```

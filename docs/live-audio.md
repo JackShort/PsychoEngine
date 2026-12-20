@@ -160,13 +160,9 @@ For example, `lateListenerCommands:1` with `lateTransportCommands:0` means one p
 
 ## Verified scope
 
-```sh
-python3 -B tests/live-audio.py --engine target/release/engine --client target/client --browser
-```
-
 The 182 run authored a fresh game through public commands, including MCP. Nine complete 48 kHz live taps covered two synthesized test WAVs, substitution and restore, continuous parameter edits, simultaneous sample and graph voices, a graph revision, an absolute post-limiter interval and two keyboard-driven captures of the same sustained voice. The restored PCM16 hash matched the original. Read-only access, a wrong digest, an invalid control and restoration by the wrong attachment were rejected. The original export contained no development audio hook.
 
-A separate private regression in [live-game-loop.py](../tests/live-game-loop.py) used an authorized recorded game source and a loop repair. Three complete stereo takes of 127,200 frames each were observed at 48 kHz. Restoring the original cue reproduced the first playable PCM16 hash. The tested repair lowered the measured source seam residual from 0.01144 to 0.000244. Its licensed media, project and capture artifacts stay private.
+A separate private regression in live-game-loop.py used an authorized recorded game source and a loop repair. Three complete stereo takes of 127,200 frames each were observed at 48 kHz. Restoring the original cue reproduced the first playable PCM16 hash. The tested repair lowered the measured source seam residual from 0.01144 to 0.000244. Its licensed media, project and capture artifacts stay private.
 
 Charts use machine-readable axes. Source newer than 182 also prints calibrated labels around the same sample-bearing pixels. The rendering test uses a synthesized antiphase signal to guard against accidental mono cancellation in the spectrum.
 
@@ -182,7 +178,6 @@ A continuous reader looped the [smooth version](../plugins/audio/tests/review/gr
 A finite graph used two readers. Replacing one with a mono 44.1 kHz recording brought in 440 Hz while the unmodified 48 kHz reader retained its 660 Hz tone. Replacing both moved the second tone to 880 Hz. A separate sibling cue sharing the original file remained byte-identical during the continuous audition. The test also verifies the packet pin, wrong-owner refusal, cleanup on detach, previewing a graph with a previously unshipped logical file ID and an unchanged static manifest.
 
 ```sh
-python3 -B plugins/audio/tests/kit/graph.py --sdk "$ENGINE_SDK" \
   --package "$AUDIO_PACKAGE" --out target/audio-graph-check
 ```
 
