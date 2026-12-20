@@ -59,7 +59,7 @@ impl Renderer {
             next,
             geometry.visuals,
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
-            self.tier.geometry_budget(),
+            self.tier,
         )?;
         let mut materials = Materials::new(&self.device, &next.materials, self.compact)?;
         materials.install(&self.queue, coarse)?;

@@ -8,7 +8,15 @@ use wgpu::{self as w,Buffer,BufferUsages as B,Device,Queue,BindGroup};
 use serde_json::{json,Value};
 use std::{cell::RefCell,collections::BTreeSet,sync::{Arc,Mutex}};
 
-const FIELDS:usize=16;
+/// Counters before the request keys, as `FIELDS` in refinement.wgsl.
+/// 16 apex draws, 17 floors drawn for lack of room, 18 indices wanted by
+/// every placement together, 19 distance buckets served whole.
+pub(crate) const FIELDS:usize=20;
+/// Bytes of one per-placement grant: wanted, least, first, mode, floor
+/// source index, first node and two spare words.
+pub(crate) const GRANT:usize=32;
+pub(crate) const APEX:u32=1;
+pub(crate) const SHED:u32=2;
 const PIPELINE_DEPTH:usize=3;
 pub(crate) const COMMAND:usize=20;
 
@@ -21,21 +29,36 @@ pub(crate) struct Job{
     index:usize,
     tag:u32,
     pub instance:Option<u32>,
+    /// The forward program that shades this placement's clusters.
+    pub program:u32,
     matrix:Mat4,
+    /// Model-space skinning matrices of a skinned placement's skin.
+    joints:Vec<Mat4>,
 }
 impl Jobs{
     pub fn add(&mut self,index:usize,tag:u32)->usize{
         let entry=self.rows.len();
-        self.rows.push(Job{index,tag,instance:None,matrix:Mat4::IDENTITY});
+        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY,joints:vec![]});
         entry
     }
     pub fn reset(&mut self){
         for row in &mut self.rows{row.instance=None;}
     }
     pub fn submit(&mut self,index:usize,instance:usize,matrix:Mat4){
+        self.submit_with(index,instance,matrix,0)
+    }
+    pub fn submit_with(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32){
         let row=&mut self.rows[index];
         row.instance=Some(instance as u32);
+        row.program=program;
         row.matrix=matrix;
+        row.joints.clear();
+    }
+    /// A skinned placement also hands over its skin's current matrices,
+    /// from which its node bounds are posed.
+    pub fn submit_skinned(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32,joints:&[Mat4]){
+        self.submit_with(index,instance,matrix,program);
+        self.rows[index].joints.extend_from_slice(joints);
     }
 }
 
@@ -54,18 +77,70 @@ struct Placement{
     control:[u32;4],
     span:[u32;4],
 }
+/// The coarsest level of a placement and the apex levels to choose from,
+/// as `Floor` in refinement.wgsl.
+#[repr(C)]
+#[derive(Clone,Copy,Pod,Zeroable,Default,Debug)]
+pub(crate) struct Floor{
+    pub lower:[f32;4],
+    pub upper:[f32;4],
+    pub range:[u32;4],
+    pub first:[u32;4],
+    pub count:[u32;4],
+    pub error:[f32;4],
+}
 pub(crate) struct Element{
     pub tag:u32,
     pub slot:u32,
     pub piece:u32,
-    pub first:u32,
+    /// Indices of the largest valid cut, the leaves and their support.
     pub capacity:u32,
+    /// The foundation range drawn instead of the cut: the coarsest apex
+    /// level when the group has one, else every root.
+    pub floor:[u32;2],
+    /// First index and count of each apex level, finest first.
+    pub apex:Vec<[u32;2]>,
     pub nodes:[u32;2],
     pub instance:Option<u32>,
+    pub program:u32,
+    /// Range of `Cuts::bones` for a skinned element, and its root count.
+    pub bones:[u32;2],
+    pub roots:u32,
+}
+/// One joint's bind-pose box over a node of a skinned placement.
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct Posed{
+    pub record:u32,
+    pub joint:u16,
+    pub min:Vec3,
+    pub max:Vec3,
+}
+impl Element{
+    /// What the element costs when it draws its floor, or its whole cut
+    /// when that is smaller.
+    pub fn least(&self)->u32{self.floor[1].min(self.capacity)}
+}
+/// What one domain's elements need from the shared output.
+#[derive(Default,Debug,Clone,Copy,PartialEq)]
+pub(crate) struct Sizing{
+    /// Every element's largest cut together.
+    pub whole:usize,
+    /// Every element's floor together.
+    pub floors:usize,
+    pub largest:usize,
+}
+impl Sizing{
+    /// Indices of the shared output: the profile's budget, but never less
+    /// than every floor plus the largest cut, and never more than every
+    /// cut together.
+    pub fn output(&self,budget:usize)->usize{
+        budget.max(self.floors+self.largest).min(self.whole)
+    }
 }
 struct Pipelines{
     classify:w::ComputePipeline,
     rank:w::ComputePipeline,
+    allocate:w::ComputePipeline,
     compact:w::ComputePipeline,
     reject:w::ComputePipeline,
 }
@@ -73,6 +148,7 @@ struct Bindings{
     depth:w::TextureView,
     classify:BindGroup,
     rank:BindGroup,
+    allocate:BindGroup,
     compact:BindGroup,
     reject:BindGroup,
 }
@@ -107,8 +183,23 @@ pub(crate) struct Cuts{
     pub status:Buffer,
     pub commands:Buffer,
     pub feedback:Buffer,
+    pub grants:Buffer,
+    pub sizing:Sizing,
+    /// Bind-pose joint boxes of every skinned node, by element.
+    pub bones:Vec<Posed>,
+    floor_rows:Vec<Floor>,
+    /// Scratch for one element's posed records.
+    posed:Vec<Record>,
+    /// Indices of the shared output every element draws into.
+    pub output:usize,
+    /// The part of it allocate may grant: all of it unless a test lowers it.
+    pub cap:usize,
+    /// Multiplies the profile pixel limit while the cut wants more than the
+    /// shared output holds. Read back, so it lags the frame by a few.
+    pub scale:f32,
+    adjusted:u64,
     compacted:Buffer,
-    nodes:Buffer,placements:Buffer,addresses:Buffer,
+    nodes:Buffer,placements:Buffer,addresses:Buffer,floors:Buffer,
     pipelines:Pipelines,
     bindings:RefCell<Vec<Option<Bindings>>>,
     ring:[Buffer;PIPELINE_DEPTH],
@@ -124,20 +215,48 @@ fn stretch(m:Mat4)->f32{
     row(a).max(row(b)).max(row(c)).sqrt()
 }
 
-fn flatten(groups:&[Group],jobs:&Jobs)->Result<(Vec<Record>,Vec<Element>,usize),String>{
+/// The coarsest apex level, or the contiguous roots, with the roots'
+/// bounds and every apex level.
+fn floor(g:&Group)->Floor{
+    let roots=&g.nodes[..g.roots as usize];
+    let min=roots.iter().fold(Vec3::INFINITY,|m,n|m.min(n.min.into()));
+    let max=roots.iter().fold(Vec3::NEG_INFINITY,|m,n|m.max(n.max.into()));
+    let range=g.apex.last().map_or_else(||[roots[0].geometry[1],roots.iter().map(|n|n.geometry[2]).sum()],|a|[a.first,a.count]);
+    let mut floor=Floor{lower:min.extend(0.).to_array(),upper:max.extend(g.pixels).to_array(),
+        range:[range[0],range[1],g.apex.len().min(4) as u32,0],..Default::default()};
+    for (k,a) in g.apex.iter().take(4).enumerate(){
+        (floor.first[k],floor.count[k],floor.error[k])=(a.first,a.count,a.error);
+    }
+    floor
+}
+
+type Flat=(Vec<Record>,Vec<Element>,Vec<Floor>,Sizing,Vec<Posed>);
+fn flatten(groups:&[Group],jobs:&Jobs)->Result<Flat,String>{
+    let mut bones=vec![];
     let mut records=vec![];
     let mut elements=vec![];
-    let mut budget=0usize;
+    let mut floors=vec![];
+    let mut sizing=Sizing::default();
     for (i,placement) in jobs.rows.iter().enumerate(){
         let g=groups.get(placement.index).ok_or("cluster group binding missing")?;
         let capacity=g.capacity();
         let start=records.len();
-        if start+g.nodes.len()>MAX_PLACED_NODES||i>=MAX_PLACED_GROUPS||budget+capacity>MAX_CUT_INDICES{
+        let low=floor(g);
+        let first=bones.len() as u32;
+        for (k,list) in g.bones.iter().enumerate(){
+            bones.extend(list.iter().map(|b|Posed{record:(start+k) as u32,joint:b.0,min:b.1.into(),max:b.2.into()}));
+        }
+        let element=Element{slot:g.slot,piece:g.piece,tag:placement.tag,instance:None,program:0,capacity:capacity as u32,
+            floor:[low.range[0],low.range[1]],apex:g.apex.iter().take(4).map(|a|[a.first,a.count]).collect(),nodes:[start as u32,g.nodes.len()as u32],
+            bones:[first,bones.len() as u32],roots:g.roots};
+        sizing.whole+=capacity;
+        sizing.floors+=element.least() as usize;
+        sizing.largest=sizing.largest.max(capacity);
+        if start+g.nodes.len()>MAX_PLACED_NODES||i>=MAX_PLACED_GROUPS||sizing.floors+sizing.largest>MAX_CUT_INDICES{
             return Err("placed clusters exceed portable indirect budget".into())
         }
-        elements.push(Element{slot:g.slot,piece:g.piece,tag:placement.tag,instance:None,first:budget as u32,capacity:capacity as u32,
-            nodes:[start as u32,g.nodes.len()as u32]});
-        budget+=capacity;
+        elements.push(element);
+        floors.push(low);
         let mut link=vec![(u32::MAX,0u32);g.nodes.len()];
         for (k,n)in g.nodes.iter().enumerate(){
             let (parent,depth)=link[k];
@@ -149,31 +268,67 @@ fn flatten(groups:&[Group],jobs:&Jobs)->Result<(Vec<Record>,Vec<Element>,usize),
                 mesh:[id,first,count,page],tree:[parent,i as u32,extra,depth|(amount<<8)]});
         }
     }
-    Ok((records,elements,budget))
+    Ok((records,elements,floors,sizing,bones))
+}
+
+/// The box around a matrix's image of a box.
+fn transformed(m:Mat4,min:Vec3,max:Vec3)->(Vec3,Vec3){
+    let center=m.transform_point3((min+max)*0.5);
+    let half=(max-min)*0.5;
+    let extent=Vec3::new(m.row(0).truncate().abs().dot(half),m.row(1).truncate().abs().dot(half),m.row(2).truncate().abs().dot(half));
+    (center-extent,center+extent)
+}
+/// Pose one skinned element's records: each node's box becomes the box
+/// around every joint's transform of that joint's bind-pose box, and its
+/// error grows with the largest joint stretch. Returns the posed records
+/// in node order, and the box of the posed roots.
+fn pose(records:&[Record],bones:&[Posed],first:u32,roots:u32,joints:&[Mat4],out:&mut Vec<Record>)->Option<(Vec3,Vec3)>{
+    out.clear();
+    out.extend(records.iter().map(|r|Record{lower:[f32::INFINITY,f32::INFINITY,f32::INFINITY,0.],upper:[f32::NEG_INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY,r.upper[3]],..*r}));
+    for b in bones{
+        let m=*joints.get(b.joint as usize)?;
+        let (lo,hi)=transformed(m,b.min,b.max);
+        let r=out.get_mut((b.record-first) as usize)?;
+        r.lower=Vec3::from_slice(&r.lower).min(lo).extend(r.lower[3].max(stretch(m))).to_array();
+        r.upper=Vec3::from_slice(&r.upper).max(hi).extend(r.upper[3]).to_array();
+    }
+    let mut floor=(Vec3::INFINITY,Vec3::NEG_INFINITY);
+    for (k,(r,rest)) in out.iter_mut().zip(records).enumerate(){
+        if !(r.lower[0]<=r.upper[0]){return None}
+        r.lower[3]*=rest.lower[3];
+        if k<roots as usize{floor=(floor.0.min(Vec3::from_slice(&r.lower)),floor.1.max(Vec3::from_slice(&r.upper)));}
+    }
+    Some(floor)
 }
 
 impl Cuts{
-    pub fn new(device:&Device,groups:&[Group],jobs:&Jobs,prototype:bool)->Result<Option<Self>,String>{
+    /// `budget` is the profile's shared output in indices; see `Sizing::output`.
+    pub fn new(device:&Device,groups:&[Group],jobs:&Jobs,prototype:bool,budget:usize)->Result<Option<Self>,String>{
         if jobs.rows.is_empty(){return Ok(None)}
-        let (records,elements,capacity)=flatten(groups,jobs)?;
+        let (records,elements,floor_rows,sizing,bones)=flatten(groups,jobs)?;
+        let output=sizing.output(budget);
         let pages=records.iter().map(|v|v.mesh[0]).filter(|&p|p!=0).collect::<BTreeSet<_>>();
         let last=*pages.last().ok_or("cluster hierarchy requires detail pages")?;
         if last>=1056{return Err("cluster page id exceeds portable budget".into())}
         let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
         let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
         let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
-        let pipelines=Pipelines{classify:cs(device,&module,"assess"),rank:cs(device,&module,"rank_cut"),compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
-        let nodes=upload(device,"cluster bounds, errors and links",B::STORAGE,&records);
+        let pipelines=Pipelines{classify:cs(device,&module,"assess"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
+            compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
+        let nodes=upload(device,"cluster bounds, errors and links",B::STORAGE|B::COPY_DST,&records);
+        let floors=upload(device,"cluster floors",B::STORAGE|B::COPY_DST,&floor_rows);
+        let grants=empty(device,"cluster output grants",B::STORAGE|B::COPY_SRC,elements.len()*GRANT);
         let placements=empty(device,"cluster transforms",B::STORAGE|B::COPY_DST,elements.len()*std::mem::size_of::<Placement>());
         let addresses=upload(device,"verified geometry pages",B::STORAGE|B::COPY_DST,&offsets);
         let status=empty(device,"cluster cut decisions",B::STORAGE|B::COPY_SRC,records.len()*16);
         let commands=empty(device,"cluster indexed indirect",B::STORAGE|B::INDIRECT|B::COPY_SRC,elements.len()*COMMAND);
-        let compacted=empty(device,"selected cluster indices",B::STORAGE|B::INDEX|B::COPY_SRC,capacity*4);
+        let compacted=empty(device,"selected cluster indices",B::STORAGE|B::INDEX|B::COPY_SRC,output*4);
         // Request keys per page, then one mark per page the cut needed.
         let feedback=empty(device,"cluster demand",B::STORAGE|B::COPY_SRC|B::COPY_DST,(FIELDS+2*offsets.len())*4);
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
-        let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
-        Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,status,commands,compacted,feedback,
+        let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback,&floors,&grants].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
+        Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,
+            sizing,bones,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,status,commands,compacted,feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
     /// Publish a page after its vertex and index writes are queued.
@@ -193,28 +348,60 @@ impl Cuts{
         self.extent[page as usize]=0;
         q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[0u32,0]));
     }
+    /// Lower the shared output a test may use, never below every floor and
+    /// the largest cut, or restore all of it with `None`.
+    pub fn limit(&mut self,indices:Option<usize>)->usize{
+        self.cap=indices.map_or(self.output,|n|n.clamp((self.sizing.floors+self.sizing.largest).min(self.output),self.output));
+        self.cap
+    }
     /// What the readback ring last reported about page use.
     pub fn need(&self)->crate::residency::Demand{
         let s=self.readback.lock().unwrap();
         crate::residency::Demand{seen:s.frame,needed:s.needed.clone()}
     }
+    /// Widen the pixel limit while the cut wants more than the output
+    /// holds, and narrow it back while it uses well under it. Only a reading
+    /// taken after the last change counts, so the lag cannot compound.
+    fn adapt(&mut self,pixels:f32){
+        let s=self.readback.lock().unwrap();
+        if pixels>=0.||s.frame<self.adjusted||s.latest.len()<FIELDS{return}
+        let demand=s.latest[18] as f32;
+        let output=self.cap as f32;
+        let next=if demand>output{(self.scale*1.25).min(16.)}else if demand<0.6*output{(self.scale/1.1).max(1.)}else{self.scale};
+        drop(s);
+        if next!=self.scale{self.scale=next;self.adjusted=self.frame;}
+    }
     pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32){
         self.frame+=1;
+        self.adapt(pixels);
         self.committed.clone_from(&self.offsets);
         self.committed_extent.clone_from(&self.extent);
         self.upload.clear();
         debug_assert_eq!(self.elements.len(),jobs.rows.len());
         for (entry,job) in self.elements.iter_mut().zip(&jobs.rows){
             entry.instance=job.instance;
+            entry.program=job.program;
             let transform=job.matrix.transpose();
             let flags=job.instance.is_some()as u32 | ((self.prototype as u32)<<1);
             self.upload.push(Placement{
                 row:[transform.x_axis,transform.y_axis,transform.z_axis].map(|v|v.to_array()),
-                control:[entry.first,flags,stretch(job.matrix).to_bits(),pixels.to_bits()],
-                span:[entry.nodes[0],entry.nodes[1],entry.capacity,0],
+                control:[self.cap as u32,flags,stretch(job.matrix).to_bits(),pixels.to_bits()],
+                span:[entry.nodes[0],entry.nodes[1],entry.capacity,self.scale.to_bits()],
             });
         }
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
+        // Skinned elements carry this frame's pose in their node bounds.
+        for (e,(entry,job)) in self.elements.iter().zip(&jobs.rows).enumerate(){
+            let [a,b]=entry.bones;
+            if a==b||entry.instance.is_none(){continue}
+            let [first,count]=entry.nodes;
+            let rest=&self.records[first as usize..(first+count) as usize];
+            let Some((lo,hi))=pose(rest,&self.bones[a as usize..b as usize],first,entry.roots,&job.joints,&mut self.posed)else{continue};
+            q.write_buffer(&self.nodes,u64::from(first)*64,bytemuck::cast_slice(&self.posed));
+            let low=self.floor_rows[e];
+            let floor=Floor{lower:lo.extend(low.lower[3]).to_array(),upper:hi.extend(low.upper[3]).to_array(),..low};
+            q.write_buffer(&self.floors,(e*std::mem::size_of::<Floor>()) as u64,bytemuck::bytes_of(&floor));
+        }
     }
 
     /// `view` selects which cached bindings to use, so several views with
@@ -228,11 +415,12 @@ impl Cuts{
         let p=&self.pipelines;
         if cached.as_ref().is_none_or(|v|v.depth!=*depth){
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
-            let rank=group(device,&p.rank,&[buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),buf(8,&self.commands)]);
+            let rank=group(device,&p.rank,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),buf(11,&self.floors),buf(12,&self.grants)]);
+            let allocate=group(device,&p.allocate,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(12,&self.grants)]);
             let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
             let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
-                buf(6,indices),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback)]);
-            *cached=Some(Bindings{depth:depth.clone(),classify,rank,compact,reject});
+                buf(6,indices),buf(7,&self.compacted),buf(9,&self.feedback),buf(12,&self.grants)]);
+            *cached=Some(Bindings{depth:depth.clone(),classify,rank,allocate,compact,reject});
         }
         let bindings=cached.as_ref().unwrap();
         let n=self.records.len()as u32;
@@ -247,9 +435,13 @@ impl Cuts{
         pass.set_pipeline(&p.rank);
         pass.set_bind_group(0,&bindings.rank,&[]);
         pass.dispatch_workgroups(self.elements.len()as u32,1,1);
+        pass.set_pipeline(&p.allocate);
+        pass.set_bind_group(0,&bindings.allocate,&[]);
+        pass.dispatch_workgroups(1,1,1);
         pass.set_pipeline(&p.compact);
         pass.set_bind_group(0,&bindings.compact,&[]);
-        pass.dispatch_workgroups(n,1,1);
+        // One workgroup per node, folded into rows past the dimension limit.
+        pass.dispatch_workgroups(n.min(65535),n.div_ceil(65535),1);
     }
 
     pub fn schedule(&self,encoder:&mut w::CommandEncoder){
@@ -287,10 +479,12 @@ impl Cuts{
             }else{s.errors+=1}
         });
     }
-    pub fn draw(&self,p:&mut w::RenderPass<'_>,instances:&Buffer,stride:u64){
+    /// Draw every submitted placement, or only those of one forward program.
+    pub fn draw(&self,p:&mut w::RenderPass<'_>,instances:&Buffer,stride:u64,program:Option<u32>){
         p.set_index_buffer(self.compacted.slice(..),w::IndexFormat::Uint32);
         for(i,item)in self.elements.iter().enumerate(){
             let Some(instance)=item.instance else{continue};
+            if program.is_some_and(|k|k!=item.program){continue}
             let offset=stride*u64::from(instance);
             p.set_vertex_buffer(1,instances.slice(offset..offset+stride));
             p.draw_indexed_indirect(&self.commands,(i*COMMAND)as u64);
@@ -322,7 +516,8 @@ impl Cuts{
             "frustum":v[3],"occluded":v[4],"descendants":v[5],"inactive":v[6],"invalidRanges":v[7],
             "projectedError":f32::from_bits(v[8]),"missingError":f32::from_bits(v[9]),"indices":v[10],
             "pageMisses":wanted,"requested":pages,"neededPages":needed,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
-            "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>()})
+            "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>(),
+            "apexDraws":v[16],"shedDraws":v[17],"demand":v[18],"servedBuckets":v[19]})
     }
     pub fn report(&self)->Value{
         let s=self.readback.lock().unwrap();
@@ -331,7 +526,9 @@ impl Cuts{
             "frame":self.frame,"feedbackFrame":s.frame,"latest":self.stats(&s.latest),
             "peakError":s.peak,"peakMissingError":s.peak_miss,"substitutions":s.misses,"invalidRanges":s.cumulative,
             "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
-            "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.compacted.size()/4})
+            "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.output,"outputLimit":self.cap,
+            "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale,
+            "skinned":self.elements.iter().filter(|e|e.bones[1]>e.bones[0]).count()})
     }
 }
 
@@ -351,25 +548,80 @@ mod tests{
         let mut group=Group{nodes:vec![root,first,second],slot:5,piece:1,roots:1,pixels:1.25,..Default::default()};
         let mut jobs=Jobs::default();
         for tag in [2000,2100]{jobs.add(0,tag);}
-        let (records,draws,indices)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (records,draws,floors,sizing,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
         assert_eq!(records.len(),6);
-        assert_eq!(indices,30);
+        assert_eq!(sizing,Sizing{whole:30,floors:6,largest:15});
+        assert_eq!(floors[0].range,[9,3,0,0]);
         assert_eq!(records[0].mesh,[0,9,3,32]);
         assert_eq!(records[1].mesh,records[4].mesh);
         assert_eq!(records[3].tree,[u32::MAX,1,0,0]);
         assert_eq!(records[4].tree,[3,1,0,1]);
-        assert_eq!((draws[1].first,draws[1].tag,draws[1].nodes),(15,2100,[3,3]));
+        assert_eq!((draws[1].floor,draws[1].tag,draws[1].nodes),([9,3],2100,[3,3]));
         group.support=vec![[12,6]];
-        let (rows,_,capacity)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
-        assert_eq!(capacity,indices);
+        let (rows,_,_,again,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        assert_eq!(again,sizing);
         assert_eq!(rows[3].tree,[u32::MAX,1,12,6<<8]);
         assert_eq!(rows[4].tree,[3,1,0,1]);
+        // The coarsest apex level replaces the roots as the floor, and the
+        // cut may choose any level.
+        group.apex=vec![art::refinement::Apex{first:18,count:6,error:0.2},art::refinement::Apex{first:24,count:3,error:0.5}];
+        let (_,draws,floors,_,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        assert_eq!((draws[0].floor,&draws[0].apex[..]),([24,3],&[[18,6],[24,3]][..]));
+        assert_eq!((floors[0].range,floors[0].first,floors[0].count,floors[0].error),([24,3,2,0],[18,24,0,0],[6,3,0,0],[0.2,0.5,0.,0.]));
         group.nodes[2].geometry[2]=MAX_CUT_INDICES as u32;
-        assert!(flatten(&[group],&jobs).is_err());
+        assert!(flatten(std::slice::from_ref(&group),&jobs).is_err());
+        // Thousands of copies fit while their floors do: the limit is on
+        // the shared output, no longer on every full cut together.
+        group.nodes[2].geometry[2]=6000;
+        let mut crowd=Jobs::default();
+        for tag in 0..MAX_PLACED_GROUPS as u32{crowd.add(0,tag);}
+        let (_,_,_,sizing,_)=flatten(std::slice::from_ref(&group),&crowd).unwrap();
+        assert!(sizing.whole>MAX_CUT_INDICES&&sizing.floors+sizing.largest<=MAX_CUT_INDICES);
+        crowd.add(0,0);
+        assert!(flatten(&[group],&crowd).is_err());
         jobs.submit(1,5,Mat4::IDENTITY);
         assert_eq!(jobs.rows[1].instance,Some(5));
         jobs.reset();
         assert!(jobs.rows.iter().all(|v|v.instance.is_none()));
+    }
+    #[test]
+    fn posed_skinned_bounds_follow_each_joint_and_enclose_every_child(){
+        use art::refinement::Bone;
+        // A root over two leaves. Joint 0 weights the left leaf, joint 1
+        // the right one; the root holds both.
+        let root=Node{min:[-1.,0.,0.],max:[1.,1.,0.],geometry:[0,0,3],children:[1,2],error:0.1};
+        let left=Node{min:[-1.,0.,0.],max:[0.,1.,0.],geometry:[32,0,3],children:[0;2],error:0.};
+        let right=Node{min:[0.,0.,0.],max:[1.,1.,0.],geometry:[32,3,3],..left};
+        let l=Bone(0,[-1.,0.,0.],[0.,1.,0.]);
+        let r=Bone(1,[0.,0.,0.],[1.,1.,0.]);
+        let group=Group{nodes:vec![root,left,right],roots:1,pixels:1.,bones:vec![vec![l,r],vec![l],vec![r]],..Default::default()};
+        let mut jobs=Jobs::default();
+        jobs.add(0,7);
+        let (records,elements,_,_,bones)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        assert_eq!((elements[0].bones,elements[0].roots,bones.len()),([0,4],1,4));
+        // Joint 1 turns the right leaf up a quarter turn about the origin
+        // and doubles it: the posed root reaches above its rest box.
+        let lift=Mat4::from_rotation_z(art::FRAC_PI_2)*Mat4::from_scale(Vec3::splat(2.));
+        let mut out=vec![];
+        let (lo,hi)=pose(&records,&bones,0,1,&[Mat4::IDENTITY,lift],&mut out).unwrap();
+        assert_eq!(out[1].lower,[-1.,0.,0.,0.]);
+        let close=|a:[f32;4],b:[f32;4]|a.iter().zip(b).all(|(x,y)|(x-y).abs()<1e-5);
+        assert!(close(out[2].lower,[-2.,0.,0.,0.])&&close(out[2].upper,[0.,2.,0.,1.]));
+        assert!(close(out[0].lower,[-2.,0.,0.,0.2])&&close(out[0].upper,[0.,2.,0.,1.]));
+        assert!((lo-Vec3::new(-2.,0.,0.)).length()<1e-5&&(hi-Vec3::new(0.,2.,0.)).length()<1e-5);
+        // The posed parent holds both posed children.
+        for c in [1,2]{
+            assert!((0..3).all(|k|out[0].lower[k]<=out[c].lower[k]&&out[c].upper[k]<=out[0].upper[k]));
+        }
+        // A joint the pose lacks leaves the rest bounds alone.
+        assert!(pose(&records,&bones,0,1,&[Mat4::IDENTITY],&mut out).is_none());
+    }
+    #[test]
+    fn the_shared_output_holds_every_floor_and_never_exceeds_every_cut(){
+        let s=Sizing{whole:900,floors:120,largest:300};
+        assert_eq!(s.output(500),500);
+        assert_eq!(s.output(100),420);
+        assert_eq!(s.output(5000),900);
     }
     #[test]
     fn transformed_error_is_conservative_under_nonuniform_parent_scales(){
@@ -383,6 +635,7 @@ mod tests{
         }
         assert_eq!(std::mem::size_of::<Record>(),64);
         assert_eq!(std::mem::size_of::<Placement>(),80);
+        assert_eq!(std::mem::size_of::<Floor>(),96);
         assert_eq!(words(&[1,2,3,4]),[0x04030201]);
     }
 }

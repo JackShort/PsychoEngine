@@ -137,10 +137,92 @@ await fixture(async page=>{
     check('moving.authoritative',motion.fine.digest===motion.coarse.digest&&motion.fine.proxies===motion.coarse.proxies&&
       motion.fine.valid&&motion.coarse.valid&&motion.fine.indices>motion.coarse.indices,{fine:motion.fine,coarse:motion.coarse})
     report.motion=motion
+    // A skinned copy keeps a hierarchy. Its clip bends the upper part out
+    // through the blocker toward the camera. Node bounds posed from the
+    // joints keep that part in the cut; rest-pose bounds would sit behind
+    // the blocker and current depth would reject them.
+    const skinned=await page.evaluate(async view=>{
+      const tag=Number(Object.entries(meta.labels).find(([key,value])=>value==='bender'||key==='bender')?.[0])
+      if(!tag)throw Error('the relief scene needs its bender')
+      // The clip bends over its first half second of simulation time.
+      g.advance(Math.max(0,90-g.tick()))
+      const near={...view,debug:0,jitter:false,audit:true,seconds:1.5}
+      const snapshot=async()=>{
+        const s=JSON.parse(await r.clusterSnapshot(0,8192))
+        const rows=s.clusters.filter(c=>c.tag===tag)
+        return {valid:s.valid,errors:s.errors,proxies:s.proxies.digest,selected:rows.filter(c=>c.selected).length,
+          occluded:rows.filter(c=>c.reason==='occluded').length,
+          indices:rows.reduce((n,c)=>n+c.drawnIndices,0),levels:[...new Set(rows.filter(c=>c.selected).map(c=>c.level))].sort()}
+      }
+      const capture=async(clusterDepth,clusterError)=>{
+        await draw({...near,cut:false,clusterDepth,clusterError})
+        const o=await r.diagnosticFrame(g,JSON.stringify({passes:['ids','depth']}))
+        return {ids:new Uint32Array(o.sight.buffer,o.sight.byteOffset,o.sight.byteLength/4),...await snapshot()}
+      }
+      const count=ids=>{let n=0;for(let i=0;i<ids.length;i+=4)n+=Number(ids[i]===tag);return n}
+      const off=await capture(false),on=await capture(true)
+      let pixels=0,changed=0
+      for(let i=0;i<off.ids.length;i+=4){
+        if(off.ids[i]!==tag&&on.ids[i]!==tag)continue
+        pixels++
+        if(off.ids[i]!==on.ids[i]||off.ids[i+1]!==on.ids[i+1]||off.ids[i+2]!==on.ids[i+2]||off.ids[i+3]!==on.ids[i+3])changed++
+      }
+      // Every level shows the same bent shape: the roots at the coarsest
+      // setting cover about what the finest cut covers.
+      const fine=await capture(true,0),coarse=await capture(true,1e6)
+      const strip=({ids,...rest})=>rest
+      return {tag,pixels,changed,fine:{...strip(fine),pixels:count(fine.ids),digest:g.digest()},
+        coarse:{...strip(coarse),pixels:count(coarse.ids),digest:g.digest()},on:strip(on)}
+    },view)
+    const k=skinned
+    check('skinned.cut',k.fine.valid&&k.coarse.valid&&k.fine.selected>0&&k.fine.levels.length>0&&k.fine.indices>k.coarse.indices,
+      {fine:k.fine,coarse:k.coarse})
+    check('skinned.occlusion',k.pixels>500&&k.changed===0,{pixels:k.pixels,changed:k.changed,occluded:k.on.occluded})
+    check('skinned.posed',k.coarse.pixels>500&&Math.abs(k.fine.pixels-k.coarse.pixels)<=.1*k.fine.pixels,
+      {fine:k.fine.pixels,coarse:k.coarse.pixels})
+    check('skinned.authoritative',k.fine.digest===k.coarse.digest&&k.fine.proxies===k.coarse.proxies,{fine:k.fine.digest,coarse:k.coarse.digest})
+    report.skinned=skinned
+    // A cutout keeps its covered area at every level: the alpha-tested
+    // pixels of the finest cut, the default cut and the coarsest level
+    // agree, near and far. Every level samples the same texture level.
+    const cutout=await page.evaluate(async()=>{
+      const tag=Number(Object.entries(meta.labels).find(([key,value])=>value==='lattice'||key==='lattice')?.[0])
+      if(!tag)throw Error('the relief scene needs its lattice')
+      const views={near:{eye:[14,1.3,3.4],target:[14,1.3,0],fov:45},far:{eye:[14,1.3,11],target:[14,1.3,0],fov:45}}
+      const rows={}
+      for(const [name,view] of Object.entries(views)){
+        rows[name]={}
+        for(const [level,clusterError] of [['finest',0],['default',undefined],['coarsest',1e6]]){
+          await draw({...view,debug:0,jitter:false,audit:true,seconds:1.5,clusterError})
+          const o=await r.diagnosticFrame(g,JSON.stringify({passes:['ids','depth']}))
+          const ids=new Uint32Array(o.sight.buffer,o.sight.byteOffset,o.sight.byteLength/4)
+          let pixels=0
+          for(let i=0;i<ids.length;i+=4)pixels+=Number(ids[i]===tag)
+          const s=JSON.parse(await r.clusterSnapshot(0,8192))
+          const all=s.clusters.filter(c=>c.tag===tag),mine=all.filter(c=>c.selected)
+          rows[name][level]={pixels,valid:s.valid,errors:s.errors,selected:mine.length,indices:all.reduce((n,c)=>n+c.drawnIndices,0),
+            levels:[...new Set(mine.map(c=>c.level))].sort(),floor:all.find(c=>c.floor)?.floor??null,digest:g.digest(),proxies:s.proxies.digest}
+        }
+      }
+      return rows
+    })
+    const lat=cutout,spread=v=>Math.abs(v.coarsest.pixels-v.finest.pixels)/Math.max(1,v.finest.pixels)
+    const all=Object.values(lat).flatMap(v=>Object.values(v))
+    check('cutout.cut',all.every(v=>v.valid)&&lat.near.finest.indices>lat.near.coarsest.indices&&lat.near.finest.levels.at(-1)>0,
+      Object.fromEntries(Object.entries(lat).map(([k,v])=>[k,Object.fromEntries(Object.entries(v).map(([l,x])=>[l,[x.indices/3,x.levels,x.floor]]))])))
+    check('cutout.coverage',lat.near.finest.pixels>2000&&spread(lat.near)<=.03&&spread(lat.far)<=.03&&
+      Math.abs(lat.near.default.pixels-lat.near.finest.pixels)<=.03*lat.near.finest.pixels,
+      Object.fromEntries(Object.entries(lat).map(([k,v])=>[k,Object.fromEntries(Object.entries(v).map(([l,x])=>[l,x.pixels]))])))
+    check('cutout.authoritative',all.every(v=>v.digest===all[0].digest&&v.proxies===all[0].proxies),all[0].digest)
+    report.cutout=cutout
   }
   const steady=record('coarse')
-  check('coarse',cold.indices-cold.supportIndices===steady.indices&&steady.supportIndices===0,
-    {counts,supportTriangles:cold.supportIndices/3})
+  // The coarsest cut is the roots, or the apex below them where a group
+  // has one and every placement drawing it is far enough to use it.
+  const roots=cold.indices-cold.supportIndices
+  check('coarse',steady.supportIndices===0&&steady.shedDraws===0&&
+    steady.indices<=roots&&(steady.apexDraws>0)===(steady.indices<roots),
+    {counts,roots:roots/3,apexDraws:steady.apexDraws,supportTriangles:cold.supportIndices/3})
   check('support.onlyOnMiss',report.samples.every(v=>v.supportIndices%3===0&&v.supportIndices<=v.indices&&
     (!v.supportIndices||v.substitutions>0)),report.samples.map(v=>v.supportIndices/3))
   report.verdict=report.checks.every(c=>c.pass)?'pass':'fail'

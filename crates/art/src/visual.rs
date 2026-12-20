@@ -207,7 +207,7 @@ impl Catalog {
         }
         let mut indices = 0usize;
         let mut deltas = 0usize;
-        let support = self.hierarchy.iter().map(|g|((g.slot,g.piece),g.support_indices()))
+        let support = self.hierarchy.iter().map(|g|((g.slot,g.piece),g.extra_indices()))
             .collect::<std::collections::BTreeMap<_,_>>();
         for (slot,model) in self.models.iter().enumerate() {
             for (part,piece) in model.pieces.iter().enumerate() {
