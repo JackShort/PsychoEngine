@@ -126,8 +126,8 @@ struct Programs{
 impl Programs{
  fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
-    #[cfg(not(target_arch="wasm32"))]let gi=crate::ray_query::probe_module(d);
-    #[cfg(target_arch="wasm32")]let gi=shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true);
+    #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
+    #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
     let fx=shader(d,"eye and ground particles",include_str!("shaders/particles.wgsl"),false);
     let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
@@ -138,7 +138,7 @@ impl Programs{
        surface:SurfacePrograms::new(d,models,spec,signals,forward,detail),
        forward,signals,graph:graphics::Modules::new(d,spec),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
-       select:scene_order::Stages::new(d,&culling),update:cs(d,&gi,"update_probes"),pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
+       select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
@@ -473,7 +473,8 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
       let requested=requested|if crate::ray_query::wanted(features){w::Features::EXPERIMENTAL_RAY_QUERY}else{w::Features::empty()};
       let has=|f|requested.contains(f);
       let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
-      let device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
+      #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
+      let mut device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
          "model":format!("{:?}",info.device_type),"timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
          "f16Available":features.contains(w::Features::SHADER_F16),"f16Enabled":requested.contains(w::Features::SHADER_F16),
          "bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
@@ -481,11 +482,14 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
          "astcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_ASTC),
          "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
          "textureCompression":texture_format.name(),"rayQueries":requested.contains(w::Features::EXPERIMENTAL_RAY_QUERY)});
-      #[allow(unused_mut)]
-      let mut descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()};
-      #[cfg(not(target_arch="wasm32"))]
-      native::ray_queries(&mut descriptor,&adapter);
+      let descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()};
+      #[cfg(target_arch="wasm32")]
       let (device,queue)=adapter.request_device(&descriptor).await.map_err(err)?;
+      // A request with ray queries that fails is made again without them.
+      #[cfg(not(target_arch="wasm32"))]
+      let (device,queue)=crate::ray_query::request_device(&adapter,descriptor).await.map_err(err)?;
+      #[cfg(not(target_arch="wasm32"))]
+      ray_query_report(&device,&mut device_info);
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
@@ -512,6 +516,22 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
       let output_mode=crate::output::Output::configure(&output,&adapter,&mut config,request,hint,options.headroom);
       output.configure(&device,&config);
       Ok(Context{device,queue,output,config,device_info,clock,fault,output_mode})
+}
+/// Which path the probe rays take, and why, in the report's device.
+#[cfg(not(target_arch="wasm32"))]
+fn ray_query_report(device:&Device,info:&mut Value){
+      info["rayQueries"]=json!(crate::ray_query::enabled(device));
+      info["rayQueryPath"]=crate::ray_query::path(device).report();
+}
+/// Once the traced structures fail, the probe rays take the walk for the
+/// session: drop the structures and rebuild the probe pipeline without
+/// ray queries. Whether it did, so the probe bindings follow.
+#[cfg(not(target_arch="wasm32"))]
+fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transport)->bool{
+      if !transport.hardware.as_ref().is_some_and(|h|h.failed()){return false}
+      transport.hardware=None;
+      program.update=crate::ray_query::probe_pipeline(device);
+      true
 }
 fn acquire(output:&w::Surface<'static>,device:&Device,config:&w::SurfaceConfiguration)->JsResult<Option<w::SurfaceTexture>>{
     Ok(Some(match output.get_current_texture(){
@@ -562,7 +582,8 @@ impl Renderer{
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()));
-      let program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
+      #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
+      let mut program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let shadow_size=tier.sun_shadow();
@@ -583,7 +604,10 @@ impl Renderer{
       }).collect::<Result<Vec<_>,String>>().map_err(err)?;
       let materials=super::materials::Materials::new(&device,&manifest.materials,compact).map_err(err)?;
       let world=Resources::new(&device,&queue,&game.project,manifest,&base,tier,&actors).map_err(err)?;
-      let transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
+      #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
+      let mut transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
+      #[cfg(not(target_arch="wasm32"))]
+      settle_ray_queries(&device,&mut program,&mut transport);
       for actor in actors{cast.install(actor.body).map_err(err)?;}
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
@@ -743,6 +767,9 @@ impl Renderer{
           "pluginLights":r.lamps.published_report(&r.transport.clusters.omitted,&r.transport.clusters.partial),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
           "mode":f.settings[3],"debug":f.settings[2]});
+       // The path can change after connect: the probe pipeline and structures may fail.
+       #[cfg(not(target_arch="wasm32"))]
+       ray_query_report(&self.device,&mut report["device"]);
        // A separate member keeps the literal above inside the macro's depth.
        report["shading"]=self.shading_report();
        report["tier"]=self.tier.report();
@@ -993,6 +1020,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.prepare_cells(game,camera.alpha.clamp(0.,1.));
       self.grade=grade;self.optics=lens;self.quality=quality;
       if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
+      #[cfg(not(target_arch="wasm32"))]
+      if settle_ray_queries(&self.device,&mut self.program,&mut self.steady.transport){
+         self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      }
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
@@ -1167,9 +1198,12 @@ impl Renderer{
         r.local.record(e,geo,p,&b.local,&r.cast,timer);
     }
     journal.add(Pass::Bounce);
+    // A failed build skips one update; the next frame takes the walk.
     #[cfg(not(target_arch="wasm32"))]
-    if let Some(h)=&r.transport.hardware{h.record(e)}
-    dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));
+    let ready=r.transport.hardware.as_ref().is_none_or(|h|h.build(&self.queue));
+    #[cfg(target_arch="wasm32")]
+    let ready=true;
+    if ready{dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));}
     }
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
