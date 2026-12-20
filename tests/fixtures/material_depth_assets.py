@@ -1,7 +1,8 @@
 """Write the small original assets that the shading and lighting-depth
 fixtures import: a relief tile (also streamed as virtual tiles and with a
 second layer), a brushed metal sphere (also coarse), coarse spheres whose
-normal map tilts every normal one way, an eye and a skin sample for
+normal map tilts every normal one way, an eye, a skin sample and skin with
+wrinkle maps for
 tests/fixtures/shading.assets, a decal surface with its glow for
 tests/fixtures/lighting-depth.assets, and a surface whose normal map tilts
 every normal one way for tests/fixtures/normal-frames.assets. Output is deterministic, so running
@@ -63,14 +64,20 @@ class Gltf:
         self.images.append(dict(bufferView=self.view(raw), mimeType="image/png"))
         return len(self.images) - 1
 
-    def glb(self, mesh, material, used=()):
+    def glb(self, mesh, material, used=(), shapes=None):
+        """`shapes` maps blend shape names to (rest weight, position offsets)."""
         positions, normals, uvs, indices = mesh
         attributes = dict(POSITION=self.accessor("VEC3", positions, True), NORMAL=self.accessor("VEC3", normals),
                           TEXCOORD_0=self.accessor("VEC2", uvs))
         primitive = dict(attributes=attributes, indices=self.accessor("SCALAR", indices), material=0)
+        mesh_entry = dict(primitives=[primitive])
+        if shapes:
+            primitive["targets"] = [dict(POSITION=self.accessor("VEC3", offsets, True)) for _, offsets in shapes.values()]
+            mesh_entry["weights"] = [weight for weight, _ in shapes.values()]
+            mesh_entry["extras"] = dict(targetNames=list(shapes))
         doc = dict(asset=dict(version="2.0", generator="material_depth_assets.py"), scene=0,
                    scenes=[dict(nodes=[0])], nodes=[dict(mesh=0, name=material["name"])],
-                   meshes=[dict(primitives=[primitive])], materials=[material],
+                   meshes=[mesh_entry], materials=[material],
                    buffers=[dict(byteLength=len(self.data))], bufferViews=self.views, accessors=self.accessors)
         if self.images:
             doc["images"] = self.images
@@ -208,6 +215,27 @@ def skin_tile():
     return g.glb(quad(0.5), material)
 
 
+def wrinkle_tile():
+    """Skin with wrinkle maps: one region on the left half, one on the right.
+    `raise`, at full weight, stretches the left, whose stretched map tilts
+    along +U; `frown`, at half weight, compresses the right, whose
+    compressed map tilts up the image. The skin's own normal map is flat."""
+    g = Gltf()
+    c = g.image(png(4, 4, lambda x, y: (200, 150, 130, 255)))
+    stretched = g.image(png(4, 4, lambda x, y: (200, 128, 255, 255)))
+    compressed = g.image(png(4, 4, lambda x, y: (128, 200, 255, 255)))
+    regions = g.image(png(64, 64, lambda x, y: (255, 0, 0, 0) if x < 32 else (0, 255, 0, 0)))
+    skin = dict(family="skin", weight=1, roughness=0.45, ior=1.4)
+    wrinkles = dict(stretched=dict(index=stretched), compressed=dict(index=compressed), regions=dict(index=regions),
+                    shapes={"raise": [1, 0], "frown": [0, -1]})
+    material = dict(name="wrinkled-skin", pbrMetallicRoughness=dict(baseColorTexture=dict(index=c),
+                    metallicFactor=0, roughnessFactor=0.45),
+                    extras=dict(psychoengine=dict(version=1, shading=skin, wrinkles=wrinkles)))
+    # The shapes barely move the tile, so it shades as it lies.
+    lift = [(0, 0.0005, 0)] * 4
+    return g.glb(quad(0.5), material, shapes={"raise": (1, lift), "frown": (0.5, lift)})
+
+
 def brushed(rings=48, spokes=96):
     g = Gltf()
     material = dict(name="brushed", pbrMetallicRoughness=dict(baseColorFactor=[0.92, 0.92, 0.95, 1],
@@ -323,6 +351,7 @@ def main():
         "tilted-u.glb": (tilted(0.35, 0), dict(visual=True)),
         "tilted-v.glb": (tilted(0, 0.35), dict(visual=True)),
         "skin-tile.glb": (skin_tile(), dict(visual=True)),
+        "wrinkle-tile.glb": (wrinkle_tile(), dict(visual=True)),
         "eye.glb": (eye(), dict(visual=True, materials=dict(eye=dict(shading=eye_shading)))),
     }
     entries = []

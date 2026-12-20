@@ -280,6 +280,18 @@ export async function material(root,content,compact){
         report:{on:reach.report.on.skinMaps,off:reach.report.off.skinMaps},
       }
     }
+    // Wrinkle maps: the left half's region stretched in full, the right's
+    // compressed by half, read as where the shading normal leans.
+    {
+      const view={eye:[101,.8,.45],target:[101,.3,0],fov:30,sun:[0,.74,-.67]}
+      const box=[.25,.2,.75,.8]
+      const shot=await grab(page,{},{on:{...view,debug:5},off:{...view,debug:5,shading:{wrinkles:false}}},box)
+      const [left,right]=[[.06,.4],[.6,.94]].map(([a,b])=>band(shot,box,view,[101,.3,0],a,b,.5))
+      const axis=c=>(px,i)=>2*px[3*i+c]-1
+      const lean=(name,keep)=>({x:mean(shot,name,axis(0),keep),z:mean(shot,name,axis(2),keep)})
+      out.wrinkles={left:{on:lean('on',left),off:lean('off',left)},right:{on:lean('on',right),off:lean('off',right)},
+        report:{on:shot.report.on.wrinkles,off:shot.report.off.wrinkles}}
+    }
     // Anisotropy: brushed metal under the sun, under a lamp with the sun
     // out, and reflecting its surroundings with the sun behind it.
     const sphere=(x,extra)=>({eye:[x,1,2.6],target:[x,1,0],fov:35,debug:3,...extra})
@@ -390,9 +402,10 @@ export async function material(root,content,compact){
   },{root,client:content,content,width:960,height:540,compact})
   return out
 }
-function verify({virtual,relief,layer,skin,anisotropy,tangents,eye},compact){
+function verify({virtual,relief,layer,skin,wrinkles,anisotropy,tangents,eye},compact){
   const ratio=(a,b)=>a/b
   console.log(compact?'compact':'standard','material depth',JSON.stringify({virtual,relief:{...relief,report:undefined},layer:{...layer,report:undefined},skin:{...skin,report:undefined},
+    wrinkles:{...wrinkles,report:undefined},
     anisotropy:{...anisotropy,report:undefined},tangents:{...tangents,report:undefined},eye:{...eye,report:undefined,traced:{...eye.traced,report:undefined}}},(k,v)=>typeof v==='number'?+v.toFixed(4):v))
   check(virtual.moved>(compact?.03:.07),'Parallax must move a streamed material\'s texture')
   check.equal(virtual.method,compact?'offset':'occlusion')
@@ -422,6 +435,14 @@ function verify({virtual,relief,layer,skin,anisotropy,tangents,eye},compact){
   check.equal(skin.report.off.enabled,false)
   check(skin.reach.right>.05&&Math.abs(skin.reach.on-1/7)<.04&&Math.abs(skin.reach.off-1)<.05,'Skin must scatter as far as its scattering map says')
   check(skin.highlight.left>.01&&Math.abs(skin.highlight.on-4)<.6&&Math.abs(skin.highlight.off-1)<.1,'Skin must keep as much highlight as its cavity map says')
+  check.equal(wrinkles.report.on.enabled,true)
+  check.equal(wrinkles.report.off.enabled,false)
+  // The stretched map leans .57 along +U, here +X; the compressed .57 up
+  // the image, here -Z, at half weight.
+  check(Math.abs(wrinkles.left.on.x-.57)<.1&&Math.abs(wrinkles.left.on.z)<.06,'A stretched region must take its wrinkle map in full')
+  check(Math.abs(wrinkles.right.on.z+.28)<.07&&Math.abs(wrinkles.right.on.x)<.06,'A region compressed by half must lean half way to its wrinkle map')
+  for(const side of ['left','right'])check(Math.abs(wrinkles[side].off.x)<.05&&Math.abs(wrinkles[side].off.z)<.05,
+    'Without wrinkle maps the '+side+' half must keep its flat normal map')
   check.deepEqual(anisotropy.report.on.lights,['sun','local','environment'])
   check.equal(anisotropy.report.off.enabled,false)
   for(const light of ['sun','lamp']){
