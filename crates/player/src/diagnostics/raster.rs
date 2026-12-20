@@ -385,6 +385,50 @@ pub(super) async fn pixels(r: &Renderer, image: &Image, bpp: u32) -> JsResult<Ve
     Ok(bytes)
 }
 
+fn observation(r: &Renderer) -> w::ShaderModule {
+    // Match vertex displacement in the main pass without adding its
+    // optional G-buffer outputs to the diagnostic fragment targets.
+    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback);
+    if r.program.signals.deformation {
+        forward = world::extension_gpu::deformation::link(forward);
+    }
+    shader(
+        &r.device,
+        "observation",
+        &[
+            forward.as_str(),
+            include_str!("../shaders/diagnostics.wgsl"),
+        ]
+        .join("\n"),
+        true,
+    )
+}
+
+/// Shade each of `channels` of the committed frame into an image of its
+/// own, kept on the GPU, and return them with their depth. The path-traced
+/// reference starts from these surfaces.
+pub(super) fn shade_images(r: &Renderer, lists: &Lists, channels: &[u32]) -> (Vec<Image>, Image) {
+    let d = &r.device;
+    let [width, height, _, _] = r.targets.dimensions();
+    let module = observation(r);
+    let depth = Image::new(d, "reference depth", width, height, DEPTH);
+    let pipeline = Stages::make(d, &module, lists, Step::Shade);
+    let mut f = r.frame;
+    f.mask = [0; 4];
+    let images = channels
+        .iter()
+        .map(|&channel| {
+            f.settings[2] = channel;
+            let image = Image::new(d, "reference surface", width, height, HDR);
+            let mut e = d.create_command_encoder(&Default::default());
+            pipeline.draw(&mut e, r, lists, &f, &image, &depth, None, None);
+            r.queue.submit([e.finish()]);
+            image
+        })
+        .collect();
+    (images, depth)
+}
+
 pub(super) async fn capture(
     r: &Renderer,
     options: &Options,
@@ -394,22 +438,7 @@ pub(super) async fn capture(
     let d = &r.device;
     let [width, height, _, _] = r.targets.dimensions();
     let image = |name, format| Image::new(d, name, width, height, format);
-    // Match vertex displacement in the main pass without adding its
-    // optional G-buffer outputs to the diagnostic fragment targets.
-    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback);
-    if r.program.signals.deformation {
-        forward = world::extension_gpu::deformation::link(forward);
-    }
-    let module = shader(
-        d,
-        "observation",
-        &[
-            forward.as_str(),
-            include_str!("../shaders/diagnostics.wgsl"),
-        ]
-        .join("\n"),
-        true,
-    );
+    let module = observation(r);
     let depth = image("diagnostic depth", DEPTH);
     let mut f = r.frame;
     f.mask = if options.isolate {

@@ -231,5 +231,106 @@ for(const other of extra){
     check.deepEqual(errors,[])
   },{root:scene.export,client,content:client,width:1280,height:720,compact:false})
 }
+// Ground truth on the same scenes: the path-traced reference of each staged
+// camera, against the real-time estimates drawn traced and with box
+// proxies. Each estimate is compared where it does not depend on the
+// material: the light the probes stand for (`bounce`, cosine-weighted
+// radiance), the reflected environment light, and lamp irradiance; and the
+// whole forward radiance. Per estimate, over the pixels with a surface: bias
+// is the summed luminance over the reference's, less one; error the summed
+// absolute difference over the reference's (which includes the reference's
+// own noise); noise the reference's summed standard error over its
+// luminance; within the share of pixels within a quarter of the reference,
+// allowing two standard errors. docs/mesh-tracing.md says what the
+// reference leaves out.
+const referenceSamples=+(process.env.REFERENCE_SAMPLES??1024)
+for(const other of extra){
+  const scene=JSON.parse(await readFile(join(other,'author.json')))
+  const client='app-'+scene.build
+  await fixture(async(page,errors)=>{
+    const views=await page.evaluate(()=>world.scene.entities.filter(e=>e.tags?.includes('staged')&&e.components.Camera)
+      .map(e=>({name:e.id,eye:e.components.Transform.translation,target:e.components.Camera.target,fov:e.components.Camera.fov})))
+    check(views.length>0,'The scene must stage cameras for the reference')
+    const truth={}
+    for(const view of views){
+      truth[view.name]=await page.evaluate(async({samples,view})=>{
+        if(!window.loaded){for(const p of meta.pages.slice(1))await load(p.id);g.advance(10);window.loaded=true}
+        const c={jitter:false,effects:false,seconds:g.tick()/60,eye:view.eye,target:view.target,fov:view.fov}
+        const half=h=>{const e=(h>>10)&31,f=h&1023,s=h&0x8000?-1:1;return e?(e===31?NaN:s*(1+f/1024)*2**(e-15)):s*f*2**-24}
+        const pairs={probe:'bounce',reflection:'reflection',lamps:'lampIrradiance',color:'color'}
+        const realtime={}
+        for(const [name,extra] of Object.entries({traced:{},boxes:{shading:{meshTracing:false}}})){
+          await draw({...c,...extra,cut:true,clearGi:true},1)
+          await draw({...c,...extra},150)
+          const o=await r.diagnosticFrame(g,JSON.stringify({passes:Object.values(pairs)}))
+          realtime[name]=Object.fromEntries(Object.entries(pairs).map(([k,channel])=>{
+            const bits=new Uint16Array(o[channel].buffer,o[channel].byteOffset,o[channel].byteLength/2)
+            const rgb=new Float32Array(bits.length/4*3)
+            for(let i=0;i<bits.length/4;i++)for(let j=0;j<3;j++)rgb[i*3+j]=half(bits[i*4+j])
+            return [k,rgb]
+          }))
+        }
+        // The reference of the traced draw's frame, which is the last one.
+        const started=performance.now()
+        let ref
+        for(let done=0;done<samples;done+=256)ref=await r.referenceFrame(g,JSON.stringify({samples:Math.min(256,samples-done),reset:done===0}))
+        const report=JSON.parse(ref.report)
+        const compare=(k,rt)=>{
+          const e=ref[k],cap=k==='color'?36:Infinity
+          let total=0,seen=0,off=0,se=0,inside=0,n=0
+          for(let i=0;i<e.length/4;i++){
+            if(e[i*4+3]<0)continue
+            // The forward diagnostic keeps colour under 36 a channel.
+            const lr=.2126*Math.min(cap,e[i*4])+.7152*Math.min(cap,e[i*4+1])+.0722*Math.min(cap,e[i*4+2])
+            const lt=.2126*rt[i*3]+.7152*rt[i*3+1]+.0722*rt[i*3+2]
+            total+=lr;seen+=lt;off+=Math.abs(lt-lr);se+=e[i*4+3];n++
+            if(Math.abs(lt-lr)<=.25*lr+2*e[i*4+3])inside++
+          }
+          // A view with no lamp light on screen has nothing to compare.
+          if(!(total>1e-4*n))return {empty:true,meanReference:total/Math.max(1,n),meanRealtime:seen/Math.max(1,n)}
+          return {bias:seen/total-1,error:off/total,noise:se/total,within:inside/n,meanReference:total/n,meanRealtime:seen/n}
+        }
+        const out={report,traceMs:performance.now()-started,estimates:{}}
+        for(const k of Object.keys(pairs))out.estimates[k]={traced:compare(k,realtime.traced[k]),boxes:compare(k,realtime.boxes[k])}
+        window.referenceImages={width:report.width,height:report.height,reference:ref.color,traced:realtime.traced.color}
+        return out
+      },{samples:referenceSamples,view})
+      for(const image of ['reference','traced']){
+        await page.evaluate(image=>{
+          const {width,height}=window.referenceImages,src=window.referenceImages[image],step=image==='reference'?4:3
+          const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;canvas.id='reference-view'
+          canvas.style='position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:2147483647'
+          const ctx=canvas.getContext('2d'),img=ctx.createImageData(width,height)
+          for(let i=0;i<width*height;i++){
+            const surface=image!=='reference'||src[i*4+3]>=0
+            for(let j=0;j<3;j++){const v=surface?src[i*step+j]:0;img.data[i*4+j]=255*Math.pow(v/(1+v),1/2.2)}
+            img.data[i*4+3]=255
+          }
+          ctx.putImageData(img,0,0);document.body.append(canvas)
+        },image)
+        await page.screenshot({path:join(other,`reference-${view.name}-${image}.png`)})
+        await page.evaluate(()=>document.getElementById('reference-view').remove())
+      }
+      const t=truth[view.name]
+      console.log('reference',other,view.name,round({samples:t.report.samples,msPerSample:t.report.msPerSample,surfacePixels:t.report.surfacePixels}))
+      const line=v=>v.empty?'nothing on screen':['bias','error','noise','within'].map(k=>k+' '+v[k].toFixed(3)).join('  ')
+      for(const [k,v] of Object.entries(t.estimates))console.log('  ',k.padEnd(10),'traced:',line(v.traced),'| boxes:',line(v.boxes))
+      check.equal(t.report.samples,referenceSamples)
+      check(t.report.surfacePixels>0,'The reference must see surfaces')
+      for(const [k,v] of Object.entries(t.estimates))for(const variant of Object.values(v)){
+        check(Object.values(variant).every(x=>x===true||Number.isFinite(x)),'Reference comparison must be finite: '+k)
+        // The noise is per pixel, so it is also the floor of `error`; the
+        // summed bias is far steadier than that.
+        if(!variant.empty)check(variant.noise<.15,`The reference must converge: ${view.name} ${k}`)
+      }
+      // Lamp light with its shadows is the estimate the real-time renderer
+      // can match closely: hold it there.
+      const lamps=t.estimates.lamps.traced
+      if(!lamps.empty)check(Math.abs(lamps.bias)<.05,`Lamp irradiance must stay within 5% of the reference: ${view.name} ${lamps.bias}`)
+    }
+    results[scene.build]={...results[scene.build],reference:truth}
+    check.deepEqual(errors,[])
+  },{root:scene.export,client,content:client,width:960,height:540,compact:false})
+}
 await writeFile(join(folder,'mesh-tracing.json'),JSON.stringify({build:game.build,results:round(results)},null,2))
 console.log('Passed traced leak and reflection against box proxies',game.build)

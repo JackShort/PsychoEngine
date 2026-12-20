@@ -36,6 +36,18 @@ pub(super) fn surface_config(
     config
 }
 
+/// Let a device that asks for ray queries use them (ray_query.rs): wgpu
+/// still calls them experimental and wants the caller's word.
+pub(super) fn ray_queries(descriptor: &mut w::DeviceDescriptor<'_>, adapter: &w::Adapter) {
+    if descriptor.required_features.contains(w::Features::EXPERIMENTAL_RAY_QUERY) {
+        // SAFETY: wgpu asks the caller to accept that its experimental ray
+        // queries may have bugs. They trace only the probe update pass,
+        // and PSYCHOENGINE_RAY_QUERY=off turns them off.
+        descriptor.experimental_features = unsafe { w::ExperimentalFeatures::enabled() };
+        descriptor.required_limits = descriptor.required_limits.clone().using_acceleration_structure_values(adapter.limits());
+    }
+}
+
 /// Run a renderer future to completion. Adapter, device and error-scope
 /// futures are already resolved on native backends. A buffer mapping
 /// completes while its device is polled.

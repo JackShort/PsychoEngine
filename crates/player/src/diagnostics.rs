@@ -10,10 +10,13 @@ mod overlay;
 mod pose;
 #[path = "diagnostics/raster.rs"]
 mod raster;
+#[path = "diagnostics/reference.rs"]
+mod reference;
 #[path = "diagnostics/spatial.rs"]
 mod spatial;
 
 pub(crate) use live::{LiveInspector, LiveView};
+pub(crate) use reference::Reference;
 
 const CHANNELS: &[(&str, u32)] = &[
     ("color", 0),
@@ -31,6 +34,10 @@ const CHANNELS: &[(&str, u32)] = &[
     ("localRadiance", 17),
     ("airVisibility", 18),
     ("skin", 19),
+    ("reflection", 20),
+    ("lampIrradiance", 21),
+    ("reflectance", 22),
+    ("lobe", 23),
 ];
 
 #[derive(Deserialize, Default)]
