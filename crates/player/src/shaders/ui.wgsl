@@ -72,6 +72,6 @@ fn paintElement(p:Vary,d:Draw)->vec4f{
         c=mix(c,d.edge,smoothstep(-d.shape.y-aa*.5,-d.shape.y+aa*.5,signedDistance));
     }
     let alpha=select(c.a*(1.-smoothstep(-aa*.5,aa*.5,signedDistance)),c.a,d.shape.z<0.||d.shape.z>1.5);
-    if(screen.srgb>0.5){c=vec4f(select(c.rgb/12.92,pow((c.rgb+.055)/1.055,vec3f(2.4)),c.rgb>vec3f(.04045)),c.a);}
+    if(screen.srgb>0.){c=vec4f(select(c.rgb/12.92,pow((c.rgb+.055)/1.055,vec3f(2.4)),c.rgb>vec3f(.04045))*screen.srgb,c.a);}
     return vec4f(c.rgb,alpha);
 }

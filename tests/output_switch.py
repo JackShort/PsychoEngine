@@ -7,11 +7,13 @@ buttons that send the platform's `output` command. tests/output-switch.mjs
 drives the shipped page. With --desktop the exported player presses the
 same buttons through --script: a scripted run starts in SDR, then HDR,
 SDR and auto, each with the game still playing, and the last choice is
-stored for the next start. Writes switch.json and, with --desktop,
-desktop.json into the output folder.
+stored for the next start. Then the same HDR picture through linear scRGB,
+the color space Direct3D 12 and most Vulkan drivers offer, which
+PSYCHOENGINE_HDR_ENCODING=linear selects where Metal offers both. Writes
+switch.json and, with --desktop, desktop.json into the output folder.
 """
 from pathlib import Path
-import argparse, json, subprocess, sys
+import argparse, json, os, struct, subprocess, sys, zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from author import Client, root
 
@@ -24,6 +26,94 @@ def authored(out, engine):
         subprocess.run([sys.executable, "-B", str(root / "scripts/author.py"), str(FIXTURE), "--out", str(out),
                         "--engine", str(engine)], check=True, cwd=root, timeout=900)
     return json.loads(receipt.read_text())
+
+
+def png(path):
+    """8-bit RGB or RGBA rows of a PNG, as one flat bytes object a pixel at a time."""
+    data = path.read_bytes()
+    pos, idat, head = 8, b"", None
+    while pos < len(data):
+        size, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        if kind == b"IHDR":
+            head = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + size
+    width, height, depth, color = head[:4]
+    assert depth == 8 and color in (2, 6), head
+    n = 3 if color == 2 else 4
+    raw, stride, rows, prev = zlib.decompress(idat), width * n, [], bytearray(width * n)
+    for y in range(height):
+        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - n] if i >= n else 0
+            b, c = prev[i], prev[i - n] if i >= n else 0
+            p = a + b - c
+            pred = (0, a, b, (a + b) // 2, a if abs(p - a) <= abs(p - b) and abs(p - a) <= abs(p - c) else b if abs(p - b) <= abs(p - c) else c)[kind]
+            line[i] = (line[i] + pred) & 255
+        rows.append(bytes(line))
+        prev = line
+    return width, height, n, rows
+
+
+def cells(path, across=8, down=10):
+    """Mean color of each cell of a grid over the frame."""
+    width, height, n, rows = png(path)
+    out = []
+    for gy in range(down):
+        for gx in range(across):
+            x0, x1, y0, y1 = gx * width // across, (gx + 1) * width // across, gy * height // down, (gy + 1) * height // down
+            sums = [0, 0, 0]
+            for y in range(y0, y1):
+                line = rows[y]
+                for ch in range(3):
+                    sums[ch] += sum(line[x0 * n + ch:x1 * n:n])
+            out.append([s / ((x1 - x0) * (y1 - y0)) for s in sums])
+    return out
+
+
+def linear(exported, out):
+    """The HDR picture through encoded extended sRGB and through linear scRGB."""
+    work = out / "linear"
+    rows = {}
+    for name, env in (("encoded", {}), ("linear", {"PSYCHOENGINE_HDR_ENCODING": "linear"})):
+        run = work / name
+        run.mkdir(parents=True, exist_ok=True)
+        for stale in run.glob("*.*"):
+            stale.unlink()
+        steps = [{"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}},
+                 {"wait": {"frames": 200}}, {"capture": "frame.png"}, {"inspect": "state.json"}, {"exit": True}]
+        (run / "script.json").write_text(json.dumps(steps))
+        proc = subprocess.run([exported["executable"], "--size", "960x540", "--audio", "null", "--output", "hdr",
+                               "--data", str(run / "data"), "--script", str(run / "script.json")],
+                              capture_output=True, text=True, timeout=600, cwd=run, env={**os.environ, **env})
+        assert not proc.returncode, proc.stderr[-4000:]
+        state = json.loads((run / "state.json").read_text())
+        assert not state["errors"], state["errors"]
+        o = state["metrics"]["graphics"]["output"]
+        rows[name] = dict(output={k: o.get(k) for k in ("mode", "format", "colorSpace", "surfaceWhite", "headroom")},
+                          highlights={k: v for k, v in json.loads((run / "frame.hdr.json").read_text()).items() if k != "output"},
+                          cells=cells(run / "frame.png"))
+    encoded, scrgb = rows["encoded"], rows["linear"]
+    assert encoded["output"]["colorSpace"] == "extended-srgb" and encoded["output"]["mode"] == "hdr", encoded["output"]
+    if scrgb["output"]["colorSpace"] != "extended-srgb-linear":
+        print("linear scRGB: this surface does not offer it", json.dumps(scrgb["output"]))
+        return dict(offered=False, encoded=encoded["output"], linear=scrgb["output"])
+    # macOS scRGB is relative: SDR white is 1, as on the encoded surface.
+    assert scrgb["output"]["surfaceWhite"] == 1, scrgb["output"]
+    # Lit boxes wander by about a code between two runs of one encoding;
+    # the interface's antialiased edges blend in linear light on scRGB.
+    worst = max(abs(a - b) for p, q in zip(encoded["cells"], scrgb["cells"]) for a, b in zip(p, q))
+    assert worst <= 3, worst
+    peaks = encoded["highlights"]["peak"], scrgb["highlights"]["peak"]
+    assert abs(peaks[0] - peaks[1]) <= .03 * peaks[0], peaks
+    above = encoded["highlights"]["aboveWhite"], scrgb["highlights"]["aboveWhite"]
+    assert abs(above[0] - above[1]) <= .002, above
+    result = dict(offered=True, worstCell=round(worst, 2), encoded={**encoded["output"], **encoded["highlights"]},
+                  linear={**scrgb["output"], **scrgb["highlights"]})
+    print("linear scRGB", json.dumps(dict(worstCell=result["worstCell"], peaks=peaks, aboveWhite=above)))
+    return result
 
 
 def desktop(c, receipt, out):
@@ -74,7 +164,8 @@ def desktop(c, receipt, out):
     # The last choice opens the next start (the player's store keeps one file a key).
     stored = (data / "storage/game.renderer.output.json").read_text()
     assert stored == "auto", stored
-    result = dict(build=receipt["build"], stored=stored, device=read("auto.json")["metrics"]["graphics"]["device"], steps=rows)
+    result = dict(build=receipt["build"], stored=stored, device=read("auto.json")["metrics"]["graphics"]["device"], steps=rows,
+                  linear=linear(exported, out))
     (out / "desktop.json").write_text(json.dumps(result, indent=2))
     print("desktop switch", json.dumps({n: (r["tick"], r["output"]["mode"], r["output"]["headroom"]) for n, r in rows.items()}))
     return result

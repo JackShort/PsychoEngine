@@ -124,8 +124,8 @@ fn culled(m: Mark) -> Vary {
             discard;
         }
     }
-    if scene.srgb > .5 {
-        rgb = select(rgb / 12.92, pow((rgb + .055) / 1.055, vec3f(2.4)), rgb > vec3f(.04045));
+    if scene.srgb > 0. {
+        rgb = select(rgb / 12.92, pow((rgb + .055) / 1.055, vec3f(2.4)), rgb > vec3f(.04045)) * scene.srgb;
     }
     return vec4f(rgb, alpha);
 }
