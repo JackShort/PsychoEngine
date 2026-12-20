@@ -124,8 +124,20 @@ pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:us
         Value::Number(n)=>Val::num(n.as_f64().ok_or("component number out of range")?),
         Value::String(s)=>c.string(s),
         Value::Array(list)=>{
-           let items=list.iter().map(|v|component(c,v,depth+1)).collect::<Result<Vec<_>>>()?;
-           c.array(&items)
+           if list.len()<=8{
+               let mut stack=[Val::undefined();8];
+               for (dst,v) in stack.iter_mut().zip(list){
+                   *dst=component(c,v,depth+1)?;
+               }
+               c.array(&stack[..list.len()])
+           }else{
+               let arr=c.array_with_capacity(list.len());
+               for v in list{
+                   let item=component(c,v,depth+1)?;
+                   c.array_push(arr,item).map_err(|e|c.format_val(e))?;
+               }
+               arr
+           }
         }
         Value::Object(fields)=>{
            let obj=c.object_with_capacity(fields.len());
@@ -174,8 +186,11 @@ impl OrderPolicy for Rules{
         if batch.len()>crate::MAX_SOLDIERS{return Err("order batch limit exceeded".into())}
         let answers=self.enter(&limits(),|c,entry|->Result<Vec<Verdict>>{
             let f=c.get_root(entry).ok_or("missing rule module")?;
-            let items=batch.iter().map(|item|marshal(c,item)).collect::<Result<Vec<_>>>()?;
-            let input=c.array(&items);
+            let input=c.array_with_capacity(batch.len());
+            for item in batch{
+                let v=marshal(c,item)?;
+                c.array_push(input,v).map_err(|e|c.format_val(e))?;
+            }
             let reply=c.call(f,Val::undefined(),&[input]).map_err(|e|c.format_val(e))?;
             if c.array_len(reply)!=Some(batch.len()){
                 return Err("rules must return one verdict per request".into())
@@ -183,9 +198,20 @@ impl OrderPolicy for Rules{
             let mut results=Vec::with_capacity(batch.len());
             for (i,want) in batch.iter().enumerate(){
                 let row=c.get_index(reply,i as u32).map_err(|e|c.format_val(e))?;
-                if c.keys(row).len()!=2{return Err("expected a verdict with id and result".into())}
-                let id=c.get(row,"id").map_err(|e|c.format_val(e))?.as_f64();
-                let result=c.get(row,"result").map_err(|e|c.format_val(e))?;
+                let mut count=0usize;
+                let mut id=None;
+                let mut result=None;
+                c.for_each_own(row,|k,v|{
+                    count+=1;
+                    match k{
+                        "id"=>id=v.as_f64(),
+                        "result"=>result=Some(v),
+                        _=>{}
+                    }
+                    Ok(())
+                }).map_err(|e|c.format_val(e))?;
+                if count!=2{return Err("expected a verdict with id and result".into())}
+                let result=result.ok_or("rule verdict is not a string")?;
                 let text=c.text(result).ok_or("rule verdict is not a string")?;
                 if id!=Some(want.id as f64)||!crate::valid_id(&text){
                     return Err("rules must return valid verdicts in request order".into())
@@ -210,11 +236,57 @@ mod tests{
   assert!(cook_rules("return {orders() {while (true) {} }}").is_err());
   assert!(cook_rules("return Date.now()").is_err())
  }
+ #[test] fn json_byte_len_matches_compact_serialization(){
+  let samples=[
+   serde_json::json!(null),
+   serde_json::json!(true),
+   serde_json::json!(0),
+   serde_json::json!(-123.456789),
+   serde_json::json!("plain\n\"quoted\"\\slash\u{0007}π🚀"),
+   serde_json::json!({"z":[1,2,3],"a":{"nested":[true,false,null,"ok"]}}),
+  ];
+  for v in &samples{assert_eq!(crate::json_byte_len(v),v.to_string().len())}
+ }
+ #[test] fn roundtrip_arrays_and_validate_detached_records(){
+  let code=cook_rules("return {step(f){return f.payload}}").unwrap();
+  let mut rules=Rules::new(&code).unwrap();
+  let payload=serde_json::json!({
+   "empty":[],"one":[1],"eight":[0,1,2,3,4,5,6,7],
+   "nine":[0,1,2,3,4,5,6,7,8],"twenty":(0..20).collect::<Vec<_>>(),
+   "nested":{"b":2,"a":{"c":[1,2,3,4,5,6,7,8,9,10]}}
+  });
+  let out=rules.frame(&serde_json::json!({"payload":payload})).unwrap();
+  assert_eq!(out,payload);
+  assert_eq!(out["nested"].as_object().unwrap().keys().collect::<Vec<_>>(),vec!["b","a"]);
+
+  let bad_len=cook_rules("return {step(){const o={};for(let i=0;i<4097;i++)o['k'+i]=1;return o}}").unwrap();
+  let err=Rules::new(&bad_len).unwrap().frame(&serde_json::json!({})).unwrap_err();
+  assert!(err.contains("oversized gameplay record"),"{err}");
+
+  let long_key=format!("return {{step(){{return {{'{}':1}}}}}}","a".repeat(129));
+  let bad_key=cook_rules(&long_key).unwrap();
+  let err=Rules::new(&bad_key).unwrap().frame(&serde_json::json!({})).unwrap_err();
+  assert!(err.contains("invalid result field name"),"{err}");
+
+  for (bad,want) in [
+   ("[{id:0,result:'accept',extra:1}]","expected a verdict with id and result"),
+   ("[{id:0,other:1}]","rule verdict is not a string"),
+   ("[{a:0,result:'accept'}]","valid verdicts in request order"),
+  ]{
+   let body=format!("return {{orders(b){{return b[0].tick===0?[{{id:0,result:'accept'}}]:{bad}}}}}");
+   let code=cook_rules(&body).unwrap();
+   let mut r=Rules::new(&code).unwrap();
+   let item=Intent{id:0,seat:0,owner:0,active:true,valid_goal:true,action:"move",formation:"oak",cooldown:0,queue_size:0,append:false,tick:1,morale:90,components:&Default::default()};
+   let err=r.decide(&[item]).unwrap_err();
+   assert!(err.contains(want),"{body} -> {err}");
+  }
+ }
 }
 /// Bound both the result size and nesting depth. Quantization strips the
 /// last platform-dependent digits of script trigonometric functions.
 pub(crate) fn detached<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str)->Result<serde_json::Value>{
-    detached_value(c,v,allowance,depth,limit,crate::sdk::scene::preserve_f32(),None)
+    let mut state=Detach{allowance,limit,preserve_f32:crate::sdk::scene::preserve_f32(),scratch:Vec::with_capacity(64)};
+    state.value(c,v,depth,None)
 }
 
 enum PathSeg<'a>{
@@ -275,45 +347,77 @@ fn canonical_number(x:f64,preserve_f32:bool)->f64{
     decimal
 }
 
-fn detached_value<'a>(c:&mut HostCtx<'a>,v:Val<'a>,allowance:&mut usize,depth:usize,limit:&str,preserve_f32:bool,path:Option<&PathNode<'_>>)->Result<serde_json::Value>{
-    use serde_json::Value;
-    let charge=|remaining:&mut usize,size:usize|->Result<()>{
-        *remaining=remaining.checked_sub(size).ok_or_else(||at_path(limit,path))?;Ok(())
-    };
-    charge(allowance,8)?;
-    if depth>32{return Err(at_path("cyclic or excessively nested gameplay result",path))}
-    if let Some(x)=v.as_f64(){
-        if !x.is_finite()||x.abs()>9.007199254740991e15{return Err(at_path("invalid gameplay number",path))}
-        let y=canonical_number(x,preserve_f32);
-        return Ok(if y.fract()==0.{Value::from(y as i64)}else{Value::from(y)})
+struct Detach<'a,'b>{
+    allowance:&'b mut usize,
+    limit:&'b str,
+    preserve_f32:bool,
+    scratch:Vec<(String,Val<'a>)>,
+}
+impl<'a> Detach<'a,'_>{
+    fn charge(&mut self,size:usize,path:Option<&PathNode<'_>>)->Result<()>{
+        *self.allowance=self.allowance.checked_sub(size).ok_or_else(||at_path(self.limit,path))?;
+        Ok(())
     }
-    if let Some(b)=v.as_bool(){return Ok(Value::Bool(b))}
-    if v.is_null(){return Ok(Value::Null)}
-    if let Some(s)=c.text(v){charge(allowance,s.len())?;return Ok(Value::String(s.into_owned()))}
-    if let Some(n)=c.array_len(v){
-        if n>8192{return Err(at_path("oversized gameplay list",path))}
-        let mut out=Vec::with_capacity(n);
-        for i in 0..n{
-            let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
-            let next=PathNode{parent:path,seg:PathSeg::Index(i)};
-            out.push(detached_value(c,field,allowance,depth+1,limit,preserve_f32,Some(&next))?)
+    fn value(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>)->Result<serde_json::Value>{
+        use serde_json::Value;
+        self.charge(8,path)?;
+        if depth>32{return Err(at_path("cyclic or excessively nested gameplay result",path))}
+        if let Some(x)=v.as_f64(){
+            if !x.is_finite()||x.abs()>9.007199254740991e15{return Err(at_path("invalid gameplay number",path))}
+            let y=canonical_number(x,self.preserve_f32);
+            return Ok(if y.fract()==0.{Value::from(y as i64)}else{Value::from(y)})
         }
-        return Ok(Value::Array(out))
+        if let Some(b)=v.as_bool(){return Ok(Value::Bool(b))}
+        if v.is_null(){return Ok(Value::Null)}
+        if let Some(s)=c.text(v){self.charge(s.len(),path)?;return Ok(Value::String(s.into_owned()))}
+        if let Some(n)=c.array_len(v){
+            if n>8192{return Err(at_path("oversized gameplay list",path))}
+            let mut out=Vec::with_capacity(n);
+            for i in 0..n{
+                let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
+                let next=PathNode{parent:path,seg:PathSeg::Index(i)};
+                out.push(self.value(c,field,depth+1,Some(&next))?)
+            }
+            return Ok(Value::Array(out))
+        }
+        if c.type_of(v)!="object"{return Err(at_path(format!("gameplay output contains {}",c.type_of(v)),path))}
+        let base=self.scratch.len();
+        let mut oversized=false;
+        if let Err(e)=c.for_each_own(v,|k,field|{
+            if self.scratch.len()-base>=4096{
+                oversized=true;
+                return Err(Val::undefined());
+            }
+            self.scratch.push((k.to_owned(),field));
+            Ok(())
+        }){
+            self.scratch.truncate(base);
+            if oversized{return Err(at_path("oversized gameplay record",path))}
+            return Err(c.format_val(e));
+        }
+        let end=self.scratch.len();
+        let mut out=serde_json::Map::with_capacity(end-base);
+        for i in base..end{
+            let key=std::mem::take(&mut self.scratch[i].0);
+            let field=self.scratch[i].1;
+            if key=="__proto__"||key.len()>128{
+                self.scratch.truncate(base);
+                return Err(at_path("invalid result field name",path));
+            }
+            if let Err(e)=self.charge(key.len(),path){
+                self.scratch.truncate(base);
+                return Err(e);
+            }
+            let next=PathNode{parent:path,seg:PathSeg::Key(&key)};
+            let value=match self.value(c,field,depth+1,Some(&next)){
+                Ok(v)=>v,
+                Err(e)=>{self.scratch.truncate(base);return Err(e);}
+            };
+            out.insert(key,value);
+        }
+        self.scratch.truncate(base);
+        Ok(Value::Object(out))
     }
-    if c.type_of(v)!="object"{return Err(at_path(format!("gameplay output contains {}",c.type_of(v)),path))}
-    let keys=c.keys(v);
-    if keys.len()>4096{return Err(at_path("oversized gameplay record",path))}
-    let mut out=serde_json::Map::new();
-    for k in keys{
-        let key=c.text(k).ok_or_else(||at_path("invalid gameplay key",path))?.into_owned();
-        if key=="__proto__"||key.len()>128{return Err(at_path("invalid result field name",path))}
-        charge(allowance,key.len())?;
-        let field=c.get(v,&key).map_err(|e|c.format_val(e))?;
-        let next=PathNode{parent:path,seg:PathSeg::Key(&key)};
-        let value=detached_value(c,field,allowance,depth+1,limit,preserve_f32,Some(&next))?;
-        out.insert(key,value);
-    }
-    Ok(Value::Object(out))
 }
 // The linked SDK marks the active callback on its private call object.
 // Consult it only on failure and trust only declared handlers and owners

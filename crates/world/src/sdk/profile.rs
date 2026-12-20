@@ -81,7 +81,7 @@ impl Profiler {
             stats.max = stats.max.max(ms)
         }
         if let Ok(data) = reply {
-            let output = data.to_string().len() as u64;
+            let output = crate::json_byte_len(data) as u64;
             let before = stats.commands;
             stats.bytes_out += output;
             stats.queries += data["visits"].as_u64().unwrap_or(0);

@@ -48,6 +48,17 @@ pub use sim::*;
 pub use run::*;
 
 pub fn digest(bytes:&[u8])->String { blake3::hash(bytes).to_hex().to_string() }
+/// Exact compact JSON byte length without allocating an intermediate String or Vec.
+pub(crate) fn json_byte_len(v:&serde_json::Value)->usize{
+    struct Counter(usize);
+    impl std::io::Write for Counter{
+        fn write(&mut self,buf:&[u8])->std::io::Result<usize>{self.0+=buf.len();Ok(buf.len())}
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    let mut c=Counter(0);
+    let _=serde_json::to_writer(&mut c,v);
+    c.0
+}
 pub fn fingerprint<T: serde::Serialize>(v:&T)->String {
     let bytes=serde_json::to_vec(v).expect("serializable state");
     digest(&bytes)

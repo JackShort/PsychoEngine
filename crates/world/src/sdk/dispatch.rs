@@ -120,7 +120,7 @@ impl<'a> Turn<'a>{
         if sg{f["sceneGraph"]=json!(true);}
         f["free"]=json!(free);
         f["tick"]=json!(tick);
-        if f.to_string().len()>1_048_576{return Err("SDK actor view exceeds 1 MiB. Filter unobserved drivers".into())}
+        if crate::json_byte_len(&f)>1_048_576{return Err("SDK actor view exceeds 1 MiB. Filter unobserved drivers".into())}
         Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,remaining:4_000_000,bytes:8*1024*1024})
     }
     fn row(&self,store:&Storage,owner:&str)->Result<Value>{
@@ -235,7 +235,7 @@ impl<'a> Turn<'a>{
         let time=||clock.map_or(0.,|f|f());
         let before=time();
         let view=self.frame(store,module,owners,mode)?;
-        let bytes=view.to_string().len();
+        let bytes=crate::json_byte_len(&view);
         self.bytes=self.bytes.checked_sub(bytes).ok_or("SDK per-tick data budget exceeded")?;
         // A retained-byte reading walks the entire reachable graph. Keep it
         // off both the normal play and the browser marker-only paths.

@@ -385,7 +385,7 @@ impl Scene {
             let reply = self
                 .query(item, &stage, &mut water)
                 .map_err(|e| format!("scene[{i}]: {e}"))?;
-            let size = serde_json::to_vec(&reply).map_err(|e| e.to_string())?.len();
+            let size = crate::json_byte_len(&reply);
             self.charge(size)?;
             self.access.meter.output_bytes += size as u64;
             replies.push(reply);
