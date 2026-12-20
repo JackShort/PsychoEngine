@@ -22,6 +22,10 @@ export function installStudio() {
       .pill:hover{background:rgba(22,34,52,.94);border-color:rgba(112,216,255,.7)}
       .pill.on{background:rgba(32,148,204,.35);border-color:#4ae2ff;color:#fff}
       .pill.warn{border-color:rgba(255,190,85,.5);color:#ffd584}
+      .pill.danger{border-color:rgba(255,108,108,.55);color:#ffb0b0}
+      .pill.danger:hover{background:rgba(120,24,34,.85);border-color:#ff6b6b;color:#fff}
+      .pill:disabled{opacity:.42;cursor:not-allowed}
+      .pill.sm{padding:2px 6px;font-size:10px;border-radius:4px}
       .badge{position:fixed;left:10px;bottom:10px;display:flex;gap:6px;align-items:center}
       .topbar{position:fixed;top:8px;left:8px;right:8px;display:flex;flex-direction:column;gap:6px;pointer-events:none}
       .row{display:flex;flex-wrap:wrap;gap:4px;align-items:center;background:rgba(10,15,24,.88);
@@ -32,6 +36,51 @@ export function installStudio() {
         border-radius:7px;padding:5px 10px;pointer-events:none;font-size:11px;color:#cfe2f7;max-width:70vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .inspector{position:fixed;top:98px;right:10px;width:272px;max-height:calc(100vh - 120px);overflow:auto;
         background:rgba(10,15,24,.92);border:1px solid rgba(120,165,210,.3);border-radius:8px;padding:10px;pointer-events:auto;backdrop-filter:blur(8px)}
+      .history-drawer{position:fixed;top:98px;left:10px;width:376px;max-width:calc(100vw - 296px);max-height:calc(100vh - 148px);
+        display:flex;flex-direction:column;background:rgba(10,15,24,.94);border:1px solid rgba(120,165,210,.34);
+        border-radius:8px;pointer-events:auto;backdrop-filter:blur(8px);overflow:hidden;box-shadow:0 8px 28px rgba(0,0,0,.45)}
+      .history-hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;
+        border-bottom:1px solid rgba(255,255,255,.1);background:rgba(16,24,38,.9)}
+      .history-title{font-weight:700;color:#8ad8ff;display:flex;align-items:center;gap:6px}
+      .history-actions{display:flex;align-items:center;gap:4px}
+      .history-body{overflow:auto;padding:8px;display:flex;flex-direction:column;gap:6px}
+      .history-empty{color:#8fa6bf;font-size:11px;padding:10px 4px;text-align:center}
+      .rev-card{background:rgba(16,23,36,.88);border:1px solid rgba(120,165,210,.22);border-radius:6px;padding:7px 8px;
+        display:flex;flex-direction:column;gap:5px}
+      .rev-card.live{border-color:rgba(74,226,255,.65);background:rgba(18,32,50,.92)}
+      .rev-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+      .rev-id{font-weight:700;color:#dff2ff;font-size:11px}
+      .rev-badges{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+      .rbadge{font-size:9px;font-weight:700;padding:1px 5px;border-radius:3px;letter-spacing:.03em;text-transform:uppercase}
+      .rbadge.live{background:rgba(56,232,255,.22);border:1px solid #38e8ff;color:#b8f6ff}
+      .rbadge.head{background:rgba(91,227,125,.18);border:1px solid rgba(91,227,125,.65);color:#b8f8c7}
+      .rbadge.snap{background:rgba(255,196,86,.18);border:1px solid rgba(255,196,86,.55);color:#ffe2a8}
+      .rev-meta{font-size:10px;color:#8fa6bf;display:flex;justify-content:space-between;gap:6px}
+      .rev-summary{font-size:11px;color:#e6edf7;word-break:break-word}
+      .sub-chips{display:flex;flex-wrap:wrap;gap:3px}
+      .sub-chip{font-size:9px;padding:1px 5px;border-radius:3px;background:rgba(120,165,210,.16);
+        border:1px solid rgba(120,165,210,.3);color:#b7d3ee}
+      .rev-btns{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:2px}
+      .diff-panel{margin-top:4px;padding-top:6px;border-top:1px solid rgba(255,255,255,.1);display:flex;flex-direction:column;gap:6px}
+      .diff-tabs{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap}
+      .diff-group{display:flex;flex-direction:column;gap:3px}
+      .diff-group-hdr{font-size:10px;font-weight:700;color:#8ad8ff;text-transform:uppercase;letter-spacing:.04em}
+      .diff-entity{background:rgba(9,14,22,.82);border:1px solid rgba(120,165,210,.18);border-radius:4px;padding:4px 6px}
+      .diff-entity-name{font-size:10px;font-weight:700;color:#d6ecff;margin-bottom:2px}
+      .diff-row{display:flex;align-items:flex-start;gap:5px;font-size:10px;line-height:1.35;padding:1px 0;word-break:break-word}
+      .dkind{flex:0 0 auto;width:14px;text-align:center;font-weight:700;border-radius:2px}
+      .dkind.add{color:#6df28e;background:rgba(91,227,125,.14)}
+      .dkind.remove{color:#ff8484;background:rgba(255,100,100,.16)}
+      .dkind.replace{color:#ffd275;background:rgba(255,200,85,.14)}
+      .dfield{color:#9cc7e8;font-weight:600}
+      .dval{color:#cfdbe8}
+      .visual-box{display:flex;flex-direction:column;gap:6px;background:rgba(8,13,20,.88);border:1px solid rgba(120,165,210,.22);border-radius:5px;padding:6px}
+      .visual-modes{display:flex;gap:4px;flex-wrap:wrap}
+      .visual-grid{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+      .visual-pane{display:flex;flex-direction:column;gap:2px}
+      .visual-pane span{font-size:9px;color:#8fa6bf}
+      .visual-pane img,.visual-canvas{width:100%;height:auto;border-radius:3px;border:1px solid rgba(255,255,255,.12);background:#05080f;display:block}
+      .visual-metrics{display:flex;flex-wrap:wrap;gap:6px;font-size:10px;color:#b8d7f2;padding-top:2px;border-top:1px solid rgba(255,255,255,.08)}
       .sec{margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.1)}
       .sec:first-child{margin-top:0;padding-top:0;border-top:none}
       .hdr{font-weight:700;color:#8ad8ff;margin-bottom:5px;display:flex;justify-content:space-between;align-items:center}
@@ -82,33 +131,174 @@ export function installStudio() {
     inspector.className = 'inspector hidden'
     shadow.appendChild(inspector)
 
+    const historyDrawer = document.createElement('div')
+    historyDrawer.className = 'history-drawer hidden'
+    historyDrawer.setAttribute('data-panel', 'history')
+    shadow.appendChild(historyDrawer)
+
     const toastEl = document.createElement('div')
     toastEl.className = 'toast hidden'
     shadow.appendChild(toastEl)
 
     let toastTimer = null
+    let lastToast = null
     const notify = (msg, isErr = false) => {
+      lastToast = { message: msg, error: Boolean(isErr), at: Date.now() }
       toastEl.textContent = msg
       toastEl.style.borderColor = isErr ? '#ff6464' : '#38e8ff'
       toastEl.classList.remove('hidden')
       clearTimeout(toastTimer)
-      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2800)
+      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 3200)
     }
 
-    const callBroker = async payload => {
+    let feedState = {
+      loading: false,
+      error: null,
+      head: null,
+      branch: null,
+      liveRevision: null,
+      liveBuild: null,
+      rows: [],
+      loadedOnce: false,
+    }
+    let expandedRev = null
+    let revertingRev = null
+    const diffCache = new Map()
+    const visualModeByRev = new Map()
+    const diffTabByRev = new Map()
+
+    const shortRev = rev => typeof rev === 'string' ? rev.slice(0, 12) : '-'
+    const fmtVal = v => {
+      if (v === undefined) return '∅'
+      if (v === null) return 'null'
+      if (typeof v === 'string') return v.length > 48 ? JSON.stringify(v.slice(0, 45) + '…') : JSON.stringify(v)
+      if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(3).replace(/\.?0+$/, '')
+      if (typeof v === 'boolean') return String(v)
+      try {
+        const s = JSON.stringify(v)
+        return s.length > 56 ? s.slice(0, 53) + '…' : s
+      } catch { return String(v) }
+    }
+    const fmtTime = ts => {
+      if (!Number.isFinite(ts)) return ''
+      const ms = ts > 1e12 ? ts : ts * 1000
+      const deltaSec = Math.max(0, Math.round((Date.now() - ms) / 1000))
+      if (deltaSec < 60) return `${deltaSec}s ago`
+      if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m ago`
+      return `${Math.floor(deltaSec / 3600)}h ago`
+    }
+
+    const callBroker = async (payload, { silentError = false } = {}) => {
       if (typeof globalThis.__peStudioAction !== 'function') {
-        notify('Live broker edits unavailable in read-only mode', true)
+        if (!silentError) notify('Live broker edits unavailable in read-only mode', true)
         return null
       }
       try {
         const res = await globalThis.__peStudioAction(payload)
-        if (res?.error) { notify(res.error, true); return null }
+        if (res?.error) {
+          if (!silentError) notify(res.error, true)
+          return res
+        }
         if (res?.ok && (res.revision || res.build)) edit.setMeta(res)
+        if (res?.ok && ['patch', 'bakePose', 'undo', 'redo'].includes(payload?.op)) {
+          diffCache.clear()
+          if (edit.state().historyOpen) refreshFeed()
+        }
         return res
       } catch (e) {
-        notify(String(e?.message || e), true)
+        const msg = String(e?.message || e)
+        if (!silentError) notify(msg, true)
+        return { error: msg }
+      }
+    }
+
+    const refreshFeed = async () => {
+      if (typeof globalThis.__peStudioAction !== 'function') {
+        feedState = { ...feedState, loading: false, loadedOnce: true, error: 'Live studio broker unavailable (read-only mode)' }
+        renderHistory(edit.state())
+        return feedState
+      }
+      feedState = { ...feedState, loading: true, error: null }
+      renderHistory(edit.state())
+      const res = await callBroker({ op: 'revisionList', limit: 24 }, { silentError: true })
+      if (!res || res.error) {
+        feedState = { ...feedState, loading: false, loadedOnce: true, error: res?.error || 'Failed to load revision history' }
+      } else {
+        feedState = {
+          loading: false,
+          error: null,
+          head: res.head || null,
+          branch: res.branch || null,
+          liveRevision: res.liveRevision || edit.state().revision || null,
+          liveBuild: res.liveBuild || edit.state().build || null,
+          rows: Array.isArray(res.rows) ? res.rows : [],
+          loadedOnce: true,
+        }
+      }
+      renderHistory(edit.state())
+      return feedState
+    }
+
+    const loadDiff = async (revision, base = null, { force = false } = {}) => {
+      if (!force && diffCache.has(revision)) return diffCache.get(revision)
+      diffCache.set(revision, { loading: true })
+      renderHistory(edit.state())
+      const res = await callBroker({ op: 'revisionDiff', revision, base, includeVisual: true }, { silentError: true })
+      if (!res || res.error) {
+        const entry = { error: res?.error || 'Failed to load diff' }
+        diffCache.set(revision, entry)
+        renderHistory(edit.state())
+        return entry
+      }
+      diffCache.set(revision, res)
+      renderHistory(edit.state())
+      return res
+    }
+
+    const toggleDiff = async (revision, base = null) => {
+      if (expandedRev === revision) {
+        expandedRev = null
+        renderHistory(edit.state())
         return null
       }
+      expandedRev = revision
+      return loadDiff(revision, base)
+    }
+
+    const captureStudioSnapshot = async () => {
+      const res = await callBroker({ op: 'captureSnapshot' })
+      if (res?.ok) {
+        notify('Captured viewport snapshot · ' + shortRev(res.snapshot?.revision))
+        diffCache.clear()
+        await refreshFeed()
+        if (expandedRev) {
+          const row = feedState.rows.find(r => r.revision === expandedRev)
+          await loadDiff(expandedRev, row?.parent || null, { force: true })
+        }
+      }
+      return res
+    }
+
+    const revertToRevision = async revision => {
+      if (!revision || revertingRev) return null
+      revertingRev = revision
+      renderHistory(edit.state())
+      const res = await callBroker({ op: 'revertRevision', revision }, { silentError: true })
+      revertingRev = null
+      if (!res || res.error) {
+        const msg = res?.error || 'Revert failed'
+        notify(msg, true)
+        await refreshFeed()
+        return res
+      }
+      if (res.unchanged) {
+        notify('Revision already reverted (' + shortRev(res.revision) + ')')
+      } else {
+        notify(`Reverted ${shortRev(revision)} → ${shortRev(res.revision)}`)
+      }
+      diffCache.clear()
+      await refreshFeed()
+      return res
     }
 
     globalThis.__studioUndo = async () => {
@@ -118,6 +308,21 @@ export function installStudio() {
     globalThis.__studioRedo = async () => {
       const res = await callBroker({ op: 'redo' })
       if (res?.ok) notify('Redo → ' + (res.revision || 'reapplied'))
+    }
+    globalThis.__studioHistoryApi = {
+      refreshFeed,
+      toggleDiff,
+      loadDiff,
+      revertRevision: revertToRevision,
+      captureSnapshot: captureStudioSnapshot,
+      state: () => ({
+        open: edit.state().historyOpen,
+        feed: feedState,
+        expandedRev,
+        revertingRev,
+        diffs: Object.fromEntries(diffCache.entries()),
+        lastToast,
+      }),
     }
 
     // Build top bar static buttons once
@@ -140,9 +345,11 @@ export function installStudio() {
     }, 'pill warn')
     const undoBtn = mkBtn('Undo (⌘Z)', () => globalThis.__studioUndo())
     const redoBtn = mkBtn('Redo', () => globalThis.__studioRedo())
+    const historyBtn = mkBtn('History (H)', () => edit.toggleHistory())
+    historyBtn.setAttribute('data-action', 'toggle-history')
 
     const ovBtns = new Map()
-    ctrlRow.append(statusTag, resumeBtn, isoBtn, xrayBtn, frameBtn, bakeBtn, undoBtn, redoBtn)
+    ctrlRow.append(statusTag, resumeBtn, isoBtn, xrayBtn, frameBtn, bakeBtn, undoBtn, redoBtn, historyBtn)
     const sep = document.createElement('span'); sep.className = 'sep'; ctrlRow.appendChild(sep)
     for (const ov of edit.OVERLAYS) {
       const b = mkBtn(ov, () => edit.toggleOverlay(ov))
@@ -399,6 +606,404 @@ export function installStudio() {
       }
     }
 
+    function drawPixelDiffCanvas(canvas, beforeUrl, afterUrl) {
+      if (!beforeUrl || !afterUrl || typeof Image !== 'function') return
+      try {
+        const imgA = new Image()
+        const imgB = new Image()
+        let loaded = 0
+        const onBoth = () => {
+          if (++loaded < 2) return
+          const w = Math.min(imgA.width || 320, imgB.width || 320)
+          const h = Math.min(imgA.height || 180, imgB.height || 180)
+          if (!w || !h) return
+          canvas.width = w
+          canvas.height = h
+          const ctx = canvas.getContext('2d')
+          if (!ctx) return
+          const tmp = document.createElement('canvas')
+          tmp.width = w; tmp.height = h
+          const tctx = tmp.getContext('2d')
+          if (!tctx) return
+          tctx.drawImage(imgA, 0, 0, w, h)
+          const da = tctx.getImageData(0, 0, w, h).data
+          tctx.clearRect(0, 0, w, h)
+          tctx.drawImage(imgB, 0, 0, w, h)
+          const db = tctx.getImageData(0, 0, w, h).data
+          const out = ctx.createImageData(w, h)
+          for (let i = 0; i < da.length; i += 4) {
+            const dr = Math.abs(da[i] - db[i])
+            const dg = Math.abs(da[i + 1] - db[i + 1])
+            const dblue = Math.abs(da[i + 2] - db[i + 2])
+            const peak = Math.max(dr, dg, dblue)
+            if (peak > 2) {
+              const amp = Math.min(255, peak * 3)
+              out.data[i] = amp
+              out.data[i + 1] = Math.min(255, Math.round(peak * 0.6))
+              out.data[i + 2] = 255
+              out.data[i + 3] = 255
+            } else {
+              out.data[i] = Math.round(db[i] * 0.25)
+              out.data[i + 1] = Math.round(db[i + 1] * 0.25)
+              out.data[i + 2] = Math.round(db[i + 2] * 0.25)
+              out.data[i + 3] = 255
+            }
+          }
+          ctx.putImageData(out, 0, 0)
+        }
+        imgA.onload = onBoth
+        imgB.onload = onBoth
+        imgA.src = beforeUrl
+        imgB.src = afterUrl
+      } catch {}
+    }
+
+    function appendDiffRow(parent, kind, fieldText, before, after) {
+      const row = document.createElement('div')
+      row.className = 'diff-row'
+      const k = document.createElement('span')
+      k.className = 'dkind ' + (kind === 'add' ? 'add' : kind === 'remove' ? 'remove' : 'replace')
+      k.textContent = kind === 'add' ? '+' : kind === 'remove' ? '−' : '~'
+      const body = document.createElement('span')
+      body.className = 'dval'
+      const f = document.createElement('span')
+      f.className = 'dfield'
+      f.textContent = fieldText + ' '
+      body.appendChild(f)
+      if (kind === 'add') body.appendChild(document.createTextNode(fmtVal(after)))
+      else if (kind === 'remove') body.appendChild(document.createTextNode(fmtVal(before)))
+      else body.appendChild(document.createTextNode(`${fmtVal(before)} → ${fmtVal(after)}`))
+      row.append(k, body)
+      parent.appendChild(row)
+    }
+
+    function buildVisualDiffBox(rev, vdiff) {
+      const box = document.createElement('div')
+      box.className = 'visual-box'
+      box.setAttribute('data-visual-diff', rev)
+      if (!vdiff?.available) {
+        const msg = document.createElement('div')
+        msg.className = 'rev-meta'
+        msg.textContent = vdiff?.reason || 'No viewport snapshots available for both revisions.'
+        const capBtn = mkBtn('Capture Snapshot', () => captureStudioSnapshot(), 'pill sm')
+        capBtn.setAttribute('data-action', 'capture-snapshot')
+        box.append(msg, capBtn)
+        return box
+      }
+      const mode = visualModeByRev.get(rev) || 'side'
+      const modesRow = document.createElement('div')
+      modesRow.className = 'visual-modes'
+      for (const [key, label] of [['side', 'Side-by-Side'], ['before', 'Before'], ['after', 'After'], ['diff', 'Pixel Diff']]) {
+        const b = mkBtn(label, () => {
+          visualModeByRev.set(rev, key)
+          renderHistory(edit.state())
+        }, 'pill sm' + (mode === key ? ' on' : ''))
+        b.setAttribute('data-visual-mode', key)
+        modesRow.appendChild(b)
+      }
+      box.appendChild(modesRow)
+
+      const mkImgPane = (title, dataUrl) => {
+        const p = document.createElement('div')
+        p.className = 'visual-pane'
+        const lbl = document.createElement('span')
+        lbl.textContent = title
+        p.appendChild(lbl)
+        if (dataUrl) {
+          const img = document.createElement('img')
+          img.src = dataUrl
+          img.alt = title
+          p.appendChild(img)
+        } else {
+          const na = document.createElement('span')
+          na.textContent = 'Preview bytes unavailable'
+          p.appendChild(na)
+        }
+        return p
+      }
+
+      if (mode === 'side') {
+        const grid = document.createElement('div')
+        grid.className = 'visual-grid'
+        grid.append(
+          mkImgPane('Before · ' + shortRev(vdiff.before?.revision), vdiff.before?.dataUrl),
+          mkImgPane('After · ' + shortRev(vdiff.after?.revision), vdiff.after?.dataUrl),
+        )
+        box.appendChild(grid)
+      } else if (mode === 'before') {
+        box.appendChild(mkImgPane('Before · ' + shortRev(vdiff.before?.revision), vdiff.before?.dataUrl))
+      } else if (mode === 'after') {
+        box.appendChild(mkImgPane('After · ' + shortRev(vdiff.after?.revision), vdiff.after?.dataUrl))
+      } else {
+        const p = document.createElement('div')
+        p.className = 'visual-pane'
+        const lbl = document.createElement('span')
+        lbl.textContent = 'Amplified Pixel Diff (magenta = changed pixels)'
+        const canvas = document.createElement('canvas')
+        canvas.className = 'visual-canvas'
+        p.append(lbl, canvas)
+        box.appendChild(p)
+        drawPixelDiffCanvas(canvas, vdiff.before?.dataUrl, vdiff.after?.dataUrl)
+      }
+
+      if (vdiff.compare?.difference) {
+        const d = vdiff.compare.difference
+        const a = vdiff.compare.analysis || {}
+        const metrics = document.createElement('div')
+        metrics.className = 'visual-metrics'
+        const pct = Number.isFinite(d.fraction) ? (d.fraction * 100).toFixed(2) + '%' : '-'
+        const mae = Number.isFinite(d.meanAbsolute) ? d.meanAbsolute.toFixed(2) : '-'
+        const parts = [`Changed: ${pct}`, `MAE: ${mae}`, `Peak: ${d.peak ?? '-'}`]
+        if (Number.isFinite(a.exposureStops)) parts.push(`EV: ${a.exposureStops >= 0 ? '+' : ''}${a.exposureStops.toFixed(2)}`)
+        if (Number.isFinite(a.edgeAlignment)) parts.push(`Edge: ${(a.edgeAlignment * 100).toFixed(0)}%`)
+        metrics.textContent = parts.join(' · ')
+        box.appendChild(metrics)
+      }
+      return box
+    }
+
+    function buildDiffPanel(row, diff) {
+      const panel = document.createElement('div')
+      panel.className = 'diff-panel'
+      panel.setAttribute('data-diff-panel', row.revision)
+      if (!diff || diff.loading) {
+        const l = document.createElement('div')
+        l.className = 'rev-meta'
+        l.textContent = 'Loading revision diff…'
+        panel.appendChild(l)
+        return panel
+      }
+      if (diff.error) {
+        const e = document.createElement('div')
+        e.className = 'rev-meta'
+        e.style.color = '#ff9a9a'
+        e.textContent = diff.error
+        panel.appendChild(e)
+        return panel
+      }
+      if (diff.root) {
+        const r = document.createElement('div')
+        r.className = 'rev-meta'
+        r.textContent = 'Initial project revision (no parent diff).'
+        panel.appendChild(r)
+        return panel
+      }
+
+      const activeTab = diffTabByRev.get(row.revision) || 'changes'
+      const tabs = document.createElement('div')
+      tabs.className = 'diff-tabs'
+      const tabGroup = document.createElement('div')
+      tabGroup.style.cssText = 'display:flex;gap:4px'
+      const chBtn = mkBtn(`Changes (${diff.total ?? 0})`, () => {
+        diffTabByRev.set(row.revision, 'changes')
+        renderHistory(edit.state())
+      }, 'pill sm' + (activeTab === 'changes' ? ' on' : ''))
+      chBtn.setAttribute('data-diff-tab', 'changes')
+      const visLabel = diff.visualDiff?.available ? 'Visual Diff ●' : 'Visual Diff'
+      const visBtn = mkBtn(visLabel, () => {
+        diffTabByRev.set(row.revision, 'visual')
+        renderHistory(edit.state())
+      }, 'pill sm' + (activeTab === 'visual' ? ' on' : ''))
+      visBtn.setAttribute('data-diff-tab', 'visual')
+      tabGroup.append(chBtn, visBtn)
+      const baseNote = document.createElement('span')
+      baseNote.className = 'rev-meta'
+      baseNote.textContent = `vs ${shortRev(diff.base)}`
+      tabs.append(tabGroup, baseNote)
+      panel.appendChild(tabs)
+
+      if (activeTab === 'visual') {
+        panel.appendChild(buildVisualDiffBox(row.revision, diff.visualDiff))
+        return panel
+      }
+
+      const groups = diff.groups || {}
+      let renderedAny = false
+      if (groups.entities?.length) {
+        renderedAny = true
+        const sec = document.createElement('div'); sec.className = 'diff-group'
+        const hdr = document.createElement('div'); hdr.className = 'diff-group-hdr'
+        hdr.textContent = `Entities (${groups.entities.length})`
+        sec.appendChild(hdr)
+        for (const ent of groups.entities) {
+          const box = document.createElement('div'); box.className = 'diff-entity'
+          const name = document.createElement('div'); name.className = 'diff-entity-name'
+          name.textContent = ent.entity
+          box.appendChild(name)
+          for (const ch of ent.changes) appendDiffRow(box, ch.kind, ch.label || ch.path, ch.before, ch.after)
+          sec.appendChild(box)
+        }
+        panel.appendChild(sec)
+      }
+      if (groups.scripts?.length) {
+        renderedAny = true
+        const sec = document.createElement('div'); sec.className = 'diff-group'
+        const hdr = document.createElement('div'); hdr.className = 'diff-group-hdr'
+        hdr.textContent = `Scripts (${groups.scripts.length})`
+        sec.appendChild(hdr)
+        const box = document.createElement('div'); box.className = 'diff-entity'
+        for (const sc of groups.scripts) appendDiffRow(box, sc.kind, sc.script, sc.before, sc.after)
+        sec.appendChild(box)
+        panel.appendChild(sec)
+      }
+      for (const [key, title] of [['ui', 'UI'], ['environment', 'Environment'], ['assets', 'Assets'], ['game', 'Game'], ['other', 'Other']]) {
+        const items = groups[key]
+        if (!items?.length) continue
+        renderedAny = true
+        const sec = document.createElement('div'); sec.className = 'diff-group'
+        const hdr = document.createElement('div'); hdr.className = 'diff-group-hdr'
+        hdr.textContent = `${title} (${items.length})`
+        sec.appendChild(hdr)
+        const box = document.createElement('div'); box.className = 'diff-entity'
+        for (const item of items) appendDiffRow(box, item.kind, item.asset || item.field || item.path, item.before, item.after)
+        sec.appendChild(box)
+        panel.appendChild(sec)
+      }
+      if (!renderedAny) {
+        const empty = document.createElement('div')
+        empty.className = 'rev-meta'
+        empty.textContent = 'No field differences.'
+        panel.appendChild(empty)
+      }
+      if (diff.truncated) {
+        const more = document.createElement('div')
+        more.className = 'rev-meta'
+        more.textContent = `Showing ${diff.rows?.length || 0} of ${diff.total} changes.`
+        panel.appendChild(more)
+      }
+      return panel
+    }
+
+    let prevHistoryOpen = false
+    function renderHistory(st) {
+      const visible = Boolean(st.paused && st.historyOpen)
+      historyDrawer.classList.toggle('hidden', !visible)
+      if (!visible) {
+        prevHistoryOpen = false
+        return
+      }
+      if (!prevHistoryOpen) {
+        prevHistoryOpen = true
+        if (!feedState.loadedOnce && !feedState.loading) {
+          refreshFeed()
+          return
+        }
+      }
+      historyDrawer.replaceChildren()
+      const hdr = document.createElement('div')
+      hdr.className = 'history-hdr'
+      const title = document.createElement('div')
+      title.className = 'history-title'
+      title.textContent = 'Activity Feed'
+      const livePill = document.createElement('span')
+      livePill.className = 'rbadge live'
+      livePill.textContent = shortRev(st.revision || feedState.liveRevision)
+      title.appendChild(livePill)
+      const acts = document.createElement('div')
+      acts.className = 'history-actions'
+      const snapBtn = mkBtn('Snap', () => captureStudioSnapshot(), 'pill sm')
+      snapBtn.setAttribute('data-action', 'snapshot')
+      const refBtn = mkBtn('Refresh', () => refreshFeed(), 'pill sm')
+      refBtn.setAttribute('data-action', 'refresh')
+      const closeBtn = mkBtn('×', () => edit.setHistoryOpen(false), 'pill sm')
+      closeBtn.setAttribute('data-action', 'close-history')
+      acts.append(snapBtn, refBtn, closeBtn)
+      hdr.append(title, acts)
+      historyDrawer.appendChild(hdr)
+
+      const body = document.createElement('div')
+      body.className = 'history-body'
+      if (feedState.loading && !feedState.rows.length) {
+        const msg = document.createElement('div')
+        msg.className = 'history-empty'
+        msg.textContent = 'Loading session revisions…'
+        body.appendChild(msg)
+      } else if (feedState.error) {
+        const msg = document.createElement('div')
+        msg.className = 'history-empty'
+        msg.style.color = '#ff9a9a'
+        msg.textContent = feedState.error
+        body.appendChild(msg)
+      } else if (!feedState.rows.length) {
+        const msg = document.createElement('div')
+        msg.className = 'history-empty'
+        msg.textContent = 'No revisions recorded yet.'
+        body.appendChild(msg)
+      } else {
+        for (const row of feedState.rows) {
+          const isLive = row.isLive || (st.revision && row.revision === st.revision)
+          const card = document.createElement('div')
+          card.className = 'rev-card' + (isLive ? ' live' : '')
+          card.setAttribute('data-revision', row.revision)
+
+          const top = document.createElement('div')
+          top.className = 'rev-top'
+          const idEl = document.createElement('span')
+          idEl.className = 'rev-id'
+          idEl.textContent = shortRev(row.revision)
+          const badges = document.createElement('div')
+          badges.className = 'rev-badges'
+          if (isLive) {
+            const b = document.createElement('span'); b.className = 'rbadge live'; b.textContent = 'LIVE'; badges.appendChild(b)
+          }
+          if (row.isHead) {
+            const b = document.createElement('span'); b.className = 'rbadge head'; b.textContent = 'HEAD'; badges.appendChild(b)
+          }
+          if (row.hasSnapshot) {
+            const b = document.createElement('span'); b.className = 'rbadge snap'; b.textContent = 'SNAP'; badges.appendChild(b)
+          }
+          top.append(idEl, badges)
+          card.appendChild(top)
+
+          const sum = document.createElement('div')
+          sum.className = 'rev-summary'
+          sum.textContent = row.summary || row.message || 'Revision'
+          card.appendChild(sum)
+
+          const meta = document.createElement('div')
+          meta.className = 'rev-meta'
+          const leftMeta = document.createElement('span')
+          leftMeta.textContent = `${row.actor || 'local'} · ${row.changes ?? 0} chg`
+          const rightMeta = document.createElement('span')
+          rightMeta.textContent = fmtTime(row.time)
+          meta.append(leftMeta, rightMeta)
+          card.appendChild(meta)
+
+          if (Array.isArray(row.invalidated) && row.invalidated.length) {
+            const subs = document.createElement('div')
+            subs.className = 'sub-chips'
+            for (const sub of row.invalidated) {
+              const chip = document.createElement('span')
+              chip.className = 'sub-chip'
+              chip.textContent = sub
+              subs.appendChild(chip)
+            }
+            card.appendChild(subs)
+          }
+
+          const btns = document.createElement('div')
+          btns.className = 'rev-btns'
+          const isExpanded = expandedRev === row.revision
+          const diffBtn = mkBtn(isExpanded ? 'Hide Diff' : 'Diff', () => toggleDiff(row.revision, row.parent), 'pill sm' + (isExpanded ? ' on' : ''))
+          diffBtn.setAttribute('data-action', 'diff')
+          diffBtn.setAttribute('data-revision', row.revision)
+          const isReverting = revertingRev === row.revision
+          const revBtn = mkBtn(isReverting ? 'Reverting…' : 'Revert', () => revertToRevision(row.revision), 'pill sm danger')
+          revBtn.setAttribute('data-action', 'revert')
+          revBtn.setAttribute('data-revision', row.revision)
+          revBtn.disabled = !row.canRevert || Boolean(revertingRev)
+          btns.append(diffBtn, revBtn)
+          card.appendChild(btns)
+
+          if (isExpanded) {
+            card.appendChild(buildDiffPanel(row, diffCache.get(row.revision)))
+          }
+          body.appendChild(card)
+        }
+      }
+      historyDrawer.appendChild(body)
+    }
+
     const render = st => {
       badge.classList.toggle('hidden', st.paused)
       badgeBtn.textContent = `F1 Edit · T:${st.tick}`
@@ -408,6 +1013,7 @@ export function installStudio() {
         statusTag.textContent = `PAUSED · T:${st.tick}${st.revision ? ' · ' + st.revision.slice(0, 8) : ''}`
         isoBtn.classList.toggle('on', st.isolate)
         xrayBtn.classList.toggle('on', st.xray)
+        historyBtn.classList.toggle('on', st.historyOpen)
         for (const [ov, b] of ovBtns) b.classList.toggle('on', st.overlays.includes(ov))
         for (const [m, b] of modeBtns) b.classList.toggle('on', st.viewMode === m)
         const h = st.hover
@@ -416,11 +1022,12 @@ export function installStudio() {
           const bv = h.bufferValue ? h.bufferValue.slice(0, 3).map(v => Number(v).toFixed(3)).join(', ') : '-'
           hoverBar.textContent = `${h.entity || ('#' + h.tag)}  mat:${h.material || ('class ' + h.materialClass)}${h.materialSlot != null ? ' [#' + h.materialSlot + ']' : ''}  xyz:[${xyz}]  z:${Number(h.axialDepth || 0).toFixed(2)}m  ${h.mode}:[${bv}]`
         } else {
-          hoverBar.textContent = `Hover canvas to inspect · WASD/QE fly · Right-drag look · Scroll speed (${st.camera.speed.toFixed(1)}m/s) · Click/Shift-click pick · F frame`
+          hoverBar.textContent = `Hover canvas to inspect · WASD/QE fly · Right-drag look · Scroll speed (${st.camera.speed.toFixed(1)}m/s) · Click/Shift-click pick · F frame · H history`
         }
       }
       renderGizmo(st)
       renderInspector(st)
+      renderHistory(st)
     }
 
     edit.subscribe(render)

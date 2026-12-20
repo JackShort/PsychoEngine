@@ -12,12 +12,595 @@ import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import net from 'node:net'
+import {fileURLToPath} from 'node:url'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createHash} from 'node:crypto'
 const execFileAsync=promisify(execFile)
+
+function decodePtrSegment(seg){
+  return String(seg||'').replace(/~1/g,'/').replace(/~0/g,'~')
+}
+
+function splitPointer(ptr){
+  if(typeof ptr!=='string'||!ptr)return []
+  return ptr.replace(/^\//,'').split('/').map(decodePtrSegment)
+}
+
+function emptyDiffGroups(){
+  return {entities:[],scripts:[],ui:[],environment:[],game:[],assets:[],other:[]}
+}
+
+export function groupDiffRows(rows=[]){
+  const groups=emptyDiffGroups()
+  const entityMap=new Map()
+  for(const row of Array.isArray(rows)?rows:[]){
+    const ptr=String(row?.path||'')
+    const kind=row?.kind||'replace'
+    const before=row?.before
+    const after=row?.after
+    const segs=splitPointer(ptr)
+    if(segs[0]==='scene'&&segs[1]==='entities'&&segs[2]){
+      const entity=segs[2]
+      let entry=entityMap.get(entity)
+      if(!entry){
+        entry={entity,changes:[]}
+        entityMap.set(entity,entry)
+        groups.entities.push(entry)
+      }
+      let component=null,field=''
+      if(segs[3]==='components'&&segs[4]){
+        component=segs[4]
+        field=segs.slice(5).join('.')
+      }else{
+        field=segs.slice(3).join('.')||'(entity)'
+      }
+      entry.changes.push({
+        path:ptr,kind,component,field,
+        label:component?(field?`${component}.${field}`:component):field,
+        before,after,
+      })
+    }else if(segs[0]==='scripts'&&segs[1]){
+      groups.scripts.push({script:segs[1],path:ptr,kind,field:segs.slice(2).join('.'),before,after})
+    }else if(segs[0]==='ui'){
+      groups.ui.push({path:ptr,kind,field:segs.slice(1).join('.')||'ui',before,after})
+    }else if(segs[0]==='game'&&segs[1]==='environment'){
+      groups.environment.push({path:ptr,kind,field:segs.slice(2).join('.')||'environment',before,after})
+    }else if(segs[0]==='game'){
+      groups.game.push({path:ptr,kind,field:segs.slice(1).join('.')||'game',before,after})
+    }else if(segs[0]==='assets'&&segs[1]){
+      groups.assets.push({asset:segs[1],path:ptr,kind,field:segs.slice(2).join('.')||'asset',before,after})
+    }else{
+      groups.other.push({path:ptr,kind,field:segs.join('.')||ptr,before,after})
+    }
+  }
+  return groups
+}
+
+export function summarizeRevisionDiff(rows=[],message=''){
+  const list=Array.isArray(rows)?rows:[]
+  const groups=groupDiffRows(list)
+  const counts={
+    total:list.length,
+    entities:groups.entities.length,
+    scripts:groups.scripts.length,
+    ui:groups.ui.length,
+    environment:groups.environment.length,
+    game:groups.game.length,
+    assets:groups.assets.length,
+    other:groups.other.length,
+  }
+  const parts=[]
+  if(groups.entities.length){
+    const names=groups.entities.slice(0,3).map(e=>e.entity)
+    const extra=groups.entities.length>3?` +${groups.entities.length-3}`:''
+    const labels=[...new Set(groups.entities.flatMap(e=>e.changes.map(c=>c.label)))]
+    const fieldNote=labels.length===1?` · ${labels[0]}`:''
+    parts.push(`${names.join(', ')}${extra}${fieldNote}`)
+  }
+  if(groups.scripts.length){
+    const names=[...new Set(groups.scripts.map(s=>s.script))]
+    parts.push(`script: ${names.slice(0,2).join(', ')}${names.length>2?` +${names.length-2}`:''}`)
+  }
+  if(groups.ui.length)parts.push(`UI (${groups.ui.length})`)
+  if(groups.environment.length)parts.push(`environment (${groups.environment.length})`)
+  if(groups.assets.length){
+    const names=[...new Set(groups.assets.map(a=>a.asset))]
+    parts.push(`assets: ${names.slice(0,2).join(', ')}`)
+  }
+  if(groups.game.length)parts.push(`game (${groups.game.length})`)
+  if(!parts.length&&groups.other.length)parts.push(`${groups.other.length} change${groups.other.length===1?'':'s'}`)
+  const generic=new Set(['','scene.patch','revision.revert','ui.set','game.set','asset.import'])
+  const msg=String(message||'').trim()
+  let text=parts.join(' · ')
+  if(!text)text=msg||'No changes'
+  else if(msg==='revision.revert')text=`Revert · ${text}`
+  else if(msg&&!generic.has(msg))text=`${msg} (${text})`
+  return {text,counts,groups}
+}
+
+function boundedSet(map,key,value,maxSize){
+  if(map.has(key))map.delete(key)
+  map.set(key,value)
+  while(map.size>maxSize)map.delete(map.keys().next().value)
+}
+
+function snapshotSummary(snap){
+  if(!snap)return null
+  return {
+    revision:snap.revision,
+    build:snap.build??null,
+    artifactId:snap.artifactId??null,
+    width:snap.width??null,
+    height:snap.height??null,
+    tick:snap.tick??null,
+    frame:snap.frame??null,
+    capturedAt:snap.capturedAt??null,
+    hasDataUrl:Boolean(snap.dataUrl),
+  }
+}
+
+export function createStudioBroker({
+  config={},
+  runPe,
+  describeParams=async()=>({}),
+  paramPreview=async()=>({ok:true}),
+  settledPoseOps=async()=>[],
+  inspectFrame=null,
+  getLastCapturedFrame=null,
+  swapDirect=null,
+  getLiveState=()=>({build:config.build||null,revision:config.revision||null}),
+  setLiveState=()=>{},
+  ensureAttachment=null,
+}={}){
+  const undoStack=[]
+  const redoStack=[]
+  const diffSummaryCache=new Map()
+  const revisionSnapshots=new Map()
+  const visualCompareCache=new Map()
+  let studioSeq=0
+  const nextKey=tag=>`studio-${tag}-${Date.now()}-${++studioSeq}`
+
+  async function readArtifactDataUrl(artifactId){
+    if(!artifactId||typeof runPe!=='function')return null
+    const chunks=[]
+    let offset=0,total=0
+    while(total<4*1024*1024){
+      const res=await runPe('artifact.read',{id:artifactId,offset,bytes:262144})
+      if(!res?.data)break
+      const buf=Buffer.from(res.data,'base64')
+      chunks.push(buf)
+      total+=buf.length
+      if(res.next==null)break
+      offset=res.next
+    }
+    if(!chunks.length)return null
+    return 'data:image/png;base64,'+Buffer.concat(chunks).toString('base64')
+  }
+
+  async function captureSnapshot(targetRev=null,opts={}){
+    const live=getLiveState()
+    const revision=targetRev||live.revision||config.revision||null
+    if(!revision)throw Error('No active revision for snapshot')
+    if(opts.artifactId||opts.dataUrl){
+      let dataUrl=opts.dataUrl||null
+      if(!dataUrl&&opts.artifactId){
+        try{dataUrl=await readArtifactDataUrl(opts.artifactId)}catch{}
+      }
+      const snap={
+        revision,
+        build:opts.build??live.build??null,
+        artifactId:opts.artifactId||null,
+        dataUrl,
+        width:opts.width??null,
+        height:opts.height??null,
+        tick:opts.tick??null,
+        frame:opts.frame??null,
+        capturedAt:Date.now(),
+      }
+      boundedSet(revisionSnapshots,revision,snap,32)
+      return snap
+    }
+    let artifactId=null,dataUrl=null,width=null,height=null,tick=null,frame=null
+    if(typeof ensureAttachment==='function'&&typeof runPe==='function'){
+      const attachment=await ensureAttachment()
+      const cap=await runPe('runtime.capture',{attachment,parts:['camera'],requestKey:nextKey('snap')})
+      artifactId=cap?.artifact?.id||null
+      width=cap?.width??cap?.artifact?.metadata?.width??null
+      height=cap?.height??cap?.artifact?.metadata?.height??null
+      tick=cap?.stamp?.tick??null
+      frame=cap?.stamp?.frame??null
+      const last=getLastCapturedFrame?.()
+      if(last?.png&&(frame==null||last.stamp?.frame===frame)){
+        dataUrl='data:image/png;base64,'+last.png
+      }else if(artifactId){
+        try{dataUrl=await readArtifactDataUrl(artifactId)}catch{}
+      }
+    }
+    if(!dataUrl&&typeof inspectFrame==='function'){
+      const shot=await inspectFrame({parts:['camera']},true)
+      if(shot?.png)dataUrl='data:image/png;base64,'+shot.png
+      width=width??shot?.width??null
+      height=height??shot?.height??null
+      tick=tick??shot?.stamp?.tick??null
+      frame=frame??shot?.stamp?.frame??null
+    }
+    if(!artifactId&&!dataUrl)throw Error('Viewport snapshot capture is unavailable')
+    const snap={
+      revision,
+      build:live.build??null,
+      artifactId,
+      dataUrl,
+      width,
+      height,
+      tick,
+      frame,
+      capturedAt:Date.now(),
+    }
+    boundedSet(revisionSnapshots,revision,snap,32)
+    return snap
+  }
+
+  async function computeDiff(base,revision,limit=128){
+    const key=`${base}:${revision}:${limit}`
+    if(diffSummaryCache.has(key))return diffSummaryCache.get(key)
+    const raw=await runPe('revision.diff',{base,revision,limit})
+    const rows=Array.isArray(raw?.rows)?raw.rows:[]
+    const total=Number.isFinite(raw?.total)?raw.total:rows.length
+    const invalidated=Array.isArray(raw?.invalidated)?raw.invalidated:[]
+    const summary=summarizeRevisionDiff(rows,'')
+    const entry={
+      base,
+      revision,
+      rows,
+      total,
+      truncated:total>rows.length,
+      invalidated,
+      groups:summary.groups,
+      counts:summary.counts,
+      summary:summary.text,
+    }
+    boundedSet(diffSummaryCache,key,entry,64)
+    return entry
+  }
+
+  async function buildAndSwapRevision(nextRev,poseMode='preserve',expectedTick=null){
+    const live=getLiveState()
+    const key=nextKey('build')
+    const job=await runPe('build.create',{revision:nextRev,requestKey:key})
+    const waited=await runPe('job.wait',{job:job.id,timeoutMs:120000})
+    if(waited.state!=='succeeded'){
+      const err=new Error(waited.result?.error?.message||'Dev build failed')
+      err.details=waited
+      throw err
+    }
+    const nextBuild=waited.result.build
+    if(typeof ensureAttachment==='function'){
+      const preflight=await runPe('runtime.preflight',{fromBuild:live.build,build:nextBuild,poseMode})
+      if(!preflight?.compatible){
+        const issueMsg=(preflight?.issues||[]).map(i=>i.message||i.code).filter(Boolean).join('; ')
+        const err=new Error(issueMsg||'Incompatible live update; restart required')
+        err.details={preflight}
+        throw err
+      }
+      const attachment=await ensureAttachment()
+      const applyArgs={
+        attachment,
+        fromBuild:live.build,
+        build:nextBuild,
+        poseMode,
+        requestKey:nextKey('apply'),
+      }
+      if(Number.isInteger(expectedTick))applyArgs.expectedTick=expectedTick
+      const applied=await runPe('runtime.apply',applyArgs)
+      setLiveState({build:nextBuild,revision:nextRev})
+      return {ok:true,revision:nextRev,build:nextBuild,preflight,applied}
+    }
+    if(typeof swapDirect==='function'){
+      const applied=await swapDirect({
+        fromBuild:live.build,
+        fromRevision:live.revision||'',
+        nextBuild,
+        nextRev,
+        poseMode,
+      })
+      setLiveState({build:nextBuild,revision:nextRev})
+      return {ok:true,revision:nextRev,build:nextBuild,applied}
+    }
+    throw Error('No live swap transport configured')
+  }
+
+  async function handleAction(req){
+    try{
+      const op=req?.op
+      if(op==='describeParams')return await describeParams()
+      if(op==='paramPreview')return await paramPreview({values:req.values||{},preview:true})
+      if(typeof runPe!=='function'||(!config.session&&!config.allowSessionlessPe)){
+        return {error:'No engine session attached for live studio broker'}
+      }
+      if(op==='captureSnapshot'){
+        const snap=await captureSnapshot(req.revision||null,req)
+        return {ok:true,snapshot:snapshotSummary(snap),dataUrl:req.includeDataUrl?snap.dataUrl:undefined}
+      }
+      if(op==='revisionList'||op==='revisionFeed'){
+        const att=await runPe('session.attach',{})
+        const head=att.revision
+        const limit=Math.min(64,Math.max(1,Number.isInteger(req.limit)?req.limit:24))
+        const listArgs={limit}
+        if(req.revision)listArgs.revision=req.revision
+        const list=await runPe('revision.list',listArgs)
+        const live=getLiveState()
+        const rows=[]
+        for(const row of Array.isArray(list?.rows)?list.rows:[]){
+          let changes=0,summary=row.message||'Initial revision',invalidated=[],counts=null
+          if(row.parent&&req.includeDiffs!==false){
+            try{
+              const d=await computeDiff(row.parent,row.revision,64)
+              changes=d.total
+              invalidated=d.invalidated
+              counts=d.counts
+              summary=summarizeRevisionDiff(d.rows,row.message).text
+            }catch{
+              summary=row.message||'Revision'
+            }
+          }else if(!row.parent){
+            summary=row.message||'Initial revision'
+          }
+          const snap=revisionSnapshots.get(row.revision)
+          rows.push({
+            revision:row.revision,
+            parent:row.parent??null,
+            merged:row.merged??null,
+            actor:row.actor||'local',
+            message:row.message||'',
+            time:row.time??null,
+            summary,
+            changes,
+            counts,
+            invalidated,
+            isHead:row.revision===head,
+            isLive:row.revision===live.revision,
+            canRevert:Boolean(row.parent),
+            hasSnapshot:Boolean(snap),
+            snapshot:snapshotSummary(snap),
+          })
+        }
+        return {
+          ok:true,
+          head,
+          branch:att.branch||null,
+          liveRevision:live.revision,
+          liveBuild:live.build,
+          total:list?.total??rows.length,
+          rows,
+        }
+      }
+      if(op==='revisionDiff'){
+        const revision=req.revision
+        if(typeof revision!=='string'||!revision)return {error:'revisionDiff requires a revision ID'}
+        let base=req.base||null
+        if(!base){
+          const hist=await runPe('revision.list',{revision,limit:2})
+          base=hist?.rows?.find(r=>r.revision===revision)?.parent||null
+        }
+        if(!base){
+          return {
+            ok:true,
+            revision,
+            base:null,
+            root:true,
+            total:0,
+            truncated:false,
+            rows:[],
+            groups:emptyDiffGroups(),
+            invalidated:[],
+            summary:'Initial revision',
+            counts:{total:0,entities:0,scripts:0,ui:0,environment:0,game:0,assets:0,other:0},
+            visualDiff:{available:false,reason:'Root revision has no parent to compare against'},
+          }
+        }
+        const limit=Math.min(256,Math.max(1,Number.isInteger(req.limit)?req.limit:128))
+        const diff=await computeDiff(base,revision,limit)
+        let visualDiff={available:false,hasBefore:false,hasAfter:false,reason:'Capture viewport snapshots on both revisions to enable visual diff'}
+        if(req.includeVisual!==false){
+          const beforeSnap=revisionSnapshots.get(base)||null
+          const afterSnap=revisionSnapshots.get(revision)||null
+          if(beforeSnap&&afterSnap){
+            let compare=null,compareError=null
+            if(beforeSnap.artifactId&&afterSnap.artifactId){
+              const cKey=`${beforeSnap.artifactId}:${afterSnap.artifactId}`
+              if(visualCompareCache.has(cKey)){
+                compare=visualCompareCache.get(cKey)
+              }else{
+                try{
+                  compare=await runPe('view.compare',{left:beforeSnap.artifactId,right:afterSnap.artifactId})
+                  boundedSet(visualCompareCache,cKey,compare,64)
+                }catch(ce){
+                  compareError=String(ce?.message||ce)
+                }
+              }
+            }
+            visualDiff={
+              available:true,
+              hasBefore:true,
+              hasAfter:true,
+              before:{...snapshotSummary(beforeSnap),dataUrl:beforeSnap.dataUrl||null},
+              after:{...snapshotSummary(afterSnap),dataUrl:afterSnap.dataUrl||null},
+              compare,
+              ...(compareError?{compareError}:{}),
+            }
+          }else{
+            visualDiff={
+              available:false,
+              hasBefore:Boolean(beforeSnap),
+              hasAfter:Boolean(afterSnap),
+              before:beforeSnap?{...snapshotSummary(beforeSnap),dataUrl:beforeSnap.dataUrl||null}:null,
+              after:afterSnap?{...snapshotSummary(afterSnap),dataUrl:afterSnap.dataUrl||null}:null,
+              reason:beforeSnap||afterSnap
+                ?'Snapshot available on only one revision; capture both to enable visual diff'
+                :'Capture viewport snapshots on both revisions to enable visual diff',
+            }
+          }
+        }
+        return {
+          ok:true,
+          revision,
+          base,
+          root:false,
+          total:diff.total,
+          truncated:diff.truncated,
+          rows:diff.rows,
+          groups:diff.groups,
+          counts:diff.counts,
+          invalidated:diff.invalidated,
+          summary:diff.summary,
+          visualDiff,
+        }
+      }
+      if(op==='revertRevision'){
+        const target=req.revision
+        if(typeof target!=='string'||!target)return {error:'revertRevision requires a revision ID'}
+        const prevState={...getLiveState()}
+        const head=(await runPe('session.attach',{})).revision
+        if(prevState.revision&&!revisionSnapshots.has(prevState.revision)){
+          try{await captureSnapshot(prevState.revision)}catch{}
+        }
+        const revertArgs={
+          base:head,
+          revision:target,
+          message:typeof req.message==='string'&&req.message.trim()?req.message.trim().slice(0,300):`Studio revert ${target.slice(0,12)}`,
+          requestKey:nextKey('revert'),
+        }
+        const reverted=await runPe('revision.revert',revertArgs)
+        if(reverted?.unchanged){
+          return {
+            ok:true,
+            unchanged:true,
+            revertedTarget:target,
+            previousHead:head,
+            revision:head,
+            build:prevState.build,
+            invalidated:reverted.invalidated||[],
+          }
+        }
+        try{
+          const applied=await buildAndSwapRevision(reverted.revision,req.poseMode||'preserve',req.expectedTick??null)
+          undoStack.push({fromRev:head,toRev:reverted.revision})
+          redoStack.length=0
+          let postSnap=null
+          try{postSnap=await captureSnapshot(reverted.revision)}catch{}
+          return {
+            ok:true,
+            revertedTarget:target,
+            previousHead:head,
+            revision:reverted.revision,
+            build:applied.build,
+            changes:reverted.changes??0,
+            diff:reverted.diff||[],
+            invalidated:reverted.invalidated||[],
+            applied:applied.applied||null,
+            snapshot:snapshotSummary(postSnap),
+          }
+        }catch(swapErr){
+          setLiveState(prevState)
+          let rollbackRevision=null,rolledBack=false,rollbackError=null
+          try{
+            const rb=await runPe('revision.revert',{
+              base:reverted.revision,
+              revision:reverted.revision,
+              message:`Studio rollback after failed swap of ${target.slice(0,12)}`,
+              requestKey:nextKey('rollback'),
+            })
+            rollbackRevision=rb?.revision||null
+            rolledBack=true
+          }catch(rbErr){
+            rollbackError=String(rbErr?.message||rbErr)
+          }
+          const msg=String(swapErr?.message||swapErr)
+          return {
+            error:rolledBack
+              ?`Revert live-swap failed and rolled back cleanly: ${msg}`
+              :`Revert live-swap failed (rollback error: ${rollbackError}): ${msg}`,
+            rolledBack,
+            rollbackRevision,
+            rollbackError,
+            previousHead:head,
+            liveRevision:prevState.revision,
+            liveBuild:prevState.build,
+            details:swapErr?.details||null,
+          }
+        }
+      }
+      if(op==='patch'){
+        const prevState={...getLiveState()}
+        const head=(await runPe('session.attach',{})).revision
+        if(prevState.revision&&!revisionSnapshots.has(prevState.revision)&&req.captureSnapshots){
+          try{await captureSnapshot(prevState.revision)}catch{}
+        }
+        const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],requestKey:nextKey('patch')})
+        const applied=await buildAndSwapRevision(patched.revision,req.poseMode||'preserve')
+        undoStack.push({fromRev:head,toRev:patched.revision})
+        redoStack.length=0
+        if(req.captureSnapshots){
+          try{await captureSnapshot(patched.revision)}catch{}
+        }
+        return applied
+      }
+      if(op==='bakePose'){
+        const ops=await settledPoseOps()
+        if(!ops.length)return {ok:true,count:0}
+        const head=(await runPe('session.attach',{})).revision
+        const patched=await runPe('scene.patch',{base:head,ops,requestKey:nextKey('bake')})
+        const applied=await buildAndSwapRevision(patched.revision,'bakeSettled')
+        undoStack.push({fromRev:head,toRev:patched.revision})
+        redoStack.length=0
+        return {...applied,count:ops.length}
+      }
+      if(op==='undo'){
+        const head=(await runPe('session.attach',{})).revision
+        const entry=undoStack.pop()
+        const target=entry?.toRev||head
+        const reverted=await runPe('revision.revert',{base:head,revision:target,requestKey:nextKey('undo')})
+        const applied=await buildAndSwapRevision(reverted.revision,'preserve')
+        redoStack.push({revertRev:reverted.revision})
+        return applied
+      }
+      if(op==='redo'){
+        const entry=redoStack.pop()
+        if(!entry)return {error:'Nothing to redo'}
+        const head=(await runPe('session.attach',{})).revision
+        const reapplied=await runPe('revision.revert',{base:head,revision:entry.revertRev,requestKey:nextKey('redo')})
+        const applied=await buildAndSwapRevision(reapplied.revision,'preserve')
+        undoStack.push({fromRev:head,toRev:reapplied.revision})
+        return applied
+      }
+      return {error:'Unknown studio action'}
+    }catch(e){
+      return {error:String(e?.message||e)}
+    }
+  }
+
+  return {
+    handleAction,
+    captureSnapshot,
+    listSnapshots:()=>[...revisionSnapshots.values()].map(snapshotSummary),
+    getSnapshot:rev=>revisionSnapshots.get(rev)||null,
+  }
+}
+
+function sameEntryPath(a,b){
+  try{return fsSync.realpathSync(a)===fsSync.realpathSync(b)}
+  catch{return path.resolve(a)===path.resolve(b)}
+}
+const isMain=Boolean(process.argv[1])&&sameEntryPath(process.argv[1],fileURLToPath(import.meta.url))
+if(isMain){
+await runHost()
+}
+
+async function runHost(){
 
 const config=JSON.parse(process.argv[2]?await fs.readFile(process.argv[2],'utf8'):
   await (async()=>{let s='';for await(const chunk of process.stdin)s+=chunk;return s})())
@@ -268,8 +851,7 @@ async function swapPlugin(a){
 }
 const receipts=new Map()
 let controls=Promise.resolve()
-let liveBuild=build,liveRevision=config.revision||null,studioSeq=0
-const undoStack=[],redoStack=[]
+let liveBuild=build,liveRevision=config.revision||null,studioAttachment=null,lastCapturedFrame=null
 async function runPe(op,args){
   if(!config.engineBin||!config.session)throw Error('Live studio broker unavailable')
   const argv=['--actor',config.actor||'local','--session',config.session,op,JSON.stringify(args)]
@@ -278,17 +860,22 @@ async function runPe(op,args){
   if(parsed?.ok===false||parsed?.error)throw Error(parsed.message||parsed.error?.message||JSON.stringify(parsed))
   return parsed
 }
-async function readBuildManifest(root){
-  const bytes=await fs.readFile(path.join(root,'manifest.json'))
+async function ensureStudioAttachment(){
+  if(studioAttachment)return studioAttachment
+  const res=await runPe('runtime.attach',{
+    instance,
+    access:'control',
+    requestKey:'studio-att-'+instance+'-'+Date.now(),
+  })
+  studioAttachment=res.attachment
+  return studioAttachment
+}
+async function readBuildManifest(buildDir){
+  const bytes=await fs.readFile(path.join(buildDir,'manifest.json'))
   return {sha256:createHash('sha256').update(bytes).digest('hex'),json:JSON.parse(bytes)}
 }
-async function buildAndSwapRevision(nextRev,poseMode='preserve'){
-  const key='studio-'+Date.now()+'-'+(++studioSeq)
-  const job=await runPe('build.create',{revision:nextRev,requestKey:key+'-b'})
-  const waited=await runPe('job.wait',{job:job.id,timeoutMs:120000})
-  if(waited.state!=='succeeded')throw Error(waited.result?.error?.message||'Dev build failed')
-  const nextBuild=waited.result.build
-  const prevRoot=path.join(config.projectRoot,'.engine','builds',liveBuild)
+async function swapDirect({fromBuild,fromRevision,nextBuild,nextRev,poseMode}){
+  const prevRoot=path.join(config.projectRoot,'.engine','builds',fromBuild)
   const buildRoot=path.join(config.projectRoot,'.engine','builds',nextBuild)
   const [prevM,nextM]=await Promise.all([readBuildManifest(prevRoot),readBuildManifest(buildRoot)])
   const pf=prevM.json.files||{},nf=nextM.json.files||{}
@@ -298,9 +885,9 @@ async function buildAndSwapRevision(nextRev,poseMode='preserve'){
   if(sceneChanged){
     await swapScene(page,worker,server.url,{
       root:buildRoot,
-      fromBuild:liveBuild,
+      fromBuild,
       sceneBuild:nextBuild,
-      fromRevision:liveRevision||'',
+      fromRevision:fromRevision||'',
       sceneRevision:nextRev,
       manifestSha256:nextM.sha256,
       poseMode,
@@ -309,9 +896,9 @@ async function buildAndSwapRevision(nextRev,poseMode='preserve'){
   const nextCode=nf['orders.psbc']
   if(nextCode&&nextCode.sha256!==pf['orders.psbc']?.sha256&&nf['world.json']){
     await swapProgram(worker,{
-      fromBuild:liveBuild,
+      fromBuild,
       programBuild:nextBuild,
-      fromRevision:liveRevision||'',
+      fromRevision:fromRevision||'',
       programRevision:nextRev,
       world:path.join(buildRoot,nf['world.json'].path),
       worldSha256:nf['world.json'].sha256,
@@ -319,63 +906,23 @@ async function buildAndSwapRevision(nextRev,poseMode='preserve'){
       codeSha256:nextCode.sha256,
     })
   }
-  liveBuild=nextBuild
-  liveRevision=nextRev
-  return {ok:true,revision:nextRev,build:nextBuild}
+  return {direct:true}
 }
+const studioBroker=createStudioBroker({
+  config,
+  runPe,
+  describeParams:()=>worker.evaluate(()=>JSON.parse(typeof g?.describe_params==='function'?g.describe_params():'{}')),
+  paramPreview:plan=>worker.evaluate(p=>globalThis.__applyParams(p),plan),
+  settledPoseOps:()=>worker.evaluate(()=>JSON.parse(typeof g?.settledPoseOps==='function'?g.settledPoseOps():'[]')),
+  inspectFrame:(args,cap)=>inspect(args,cap),
+  getLastCapturedFrame:()=>lastCapturedFrame,
+  swapDirect,
+  getLiveState:()=>({build:liveBuild,revision:liveRevision}),
+  setLiveState:({build:b,revision:r})=>{if(b)liveBuild=b;if(r)liveRevision=r},
+  ensureAttachment:config.editable&&config.controls&&config.engineBin&&config.session?ensureStudioAttachment:null,
+})
 if(config.editable&&config.controls){
-  await page.exposeFunction('__peStudioAction',async req=>{
-    try{
-      if(req?.op==='describeParams'){
-        return await worker.evaluate(()=>JSON.parse(typeof g?.describe_params==='function'?g.describe_params():'{}'))
-      }
-      if(req?.op==='paramPreview'){
-        return await worker.evaluate(plan=>globalThis.__applyParams(plan),{values:req.values||{},preview:true})
-      }
-      if(!config.engineBin||!config.session||!config.projectRoot){
-        return {error:'No engine session attached for commits'}
-      }
-      if(req?.op==='patch'){
-        const head=(await runPe('session.attach',{})).revision
-        const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],requestKey:'studio-patch-'+Date.now()+'-'+(++studioSeq)})
-        const applied=await buildAndSwapRevision(patched.revision,req.poseMode||'preserve')
-        undoStack.push({fromRev:head,toRev:patched.revision})
-        redoStack.length=0
-        return applied
-      }
-      if(req?.op==='bakePose'){
-        const ops=await worker.evaluate(()=>JSON.parse(typeof g?.settledPoseOps==='function'?g.settledPoseOps():'[]'))
-        if(!ops.length)return {ok:true,count:0}
-        const head=(await runPe('session.attach',{})).revision
-        const patched=await runPe('scene.patch',{base:head,ops,requestKey:'studio-bake-'+Date.now()+'-'+(++studioSeq)})
-        const applied=await buildAndSwapRevision(patched.revision,'bakeSettled')
-        undoStack.push({fromRev:head,toRev:patched.revision})
-        redoStack.length=0
-        return {...applied,count:ops.length}
-      }
-      if(req?.op==='undo'){
-        const head=(await runPe('session.attach',{})).revision
-        const entry=undoStack.pop()
-        const target=entry?.toRev||head
-        const reverted=await runPe('revision.revert',{base:head,revision:target,requestKey:'studio-undo-'+Date.now()+'-'+(++studioSeq)})
-        const applied=await buildAndSwapRevision(reverted.revision,'preserve')
-        redoStack.push({revertRev:reverted.revision})
-        return applied
-      }
-      if(req?.op==='redo'){
-        const entry=redoStack.pop()
-        if(!entry)return {error:'Nothing to redo'}
-        const head=(await runPe('session.attach',{})).revision
-        const reapplied=await runPe('revision.revert',{base:head,revision:entry.revertRev,requestKey:'studio-redo-'+Date.now()+'-'+(++studioSeq)})
-        const applied=await buildAndSwapRevision(reapplied.revision,'preserve')
-        undoStack.push({fromRev:head,toRev:reapplied.revision})
-        return applied
-      }
-      return {error:'Unknown studio action'}
-    }catch(e){
-      return {error:String(e?.message||e)}
-    }
-  })
+  await page.exposeFunction('__peStudioAction',req=>studioBroker.handleAction(req))
 }
 async function dispatch({op,args:a={},token}){
   if(token!==config.token)throw Error('Connection refused')
@@ -395,6 +942,7 @@ async function dispatch({op,args:a={},token}){
         else if(res?.modelBuild){liveBuild=res.modelBuild;liveRevision=res.modelRevision||liveRevision}
         else if(res?.materialBuild){liveBuild=res.materialBuild;liveRevision=res.materialRevision||liveRevision}
         else if(res?.programBuild){liveBuild=res.programBuild;liveRevision=res.programRevision||liveRevision}
+        else if(op==='pluginSwap'&&(res?.inputBuild||a.inputBuild)){liveBuild=res?.inputBuild||a.inputBuild;liveRevision=res?.inputRevision||a.inputRevision||liveRevision}
         return res
       }
       const task=controls.then(runSwap)
@@ -418,6 +966,8 @@ async function dispatch({op,args:a={},token}){
         overlays:edit?.overlays??[],
         xray:!!edit?.xray,
         isolate:!!edit?.isolate,
+        historyOpen:!!edit?.historyOpen,
+        snapshots:studioBroker.listSnapshots(),
         camera:edit?.camera??null,
         selection:edit?.selection??[],
         hover:edit?.hover??null,
@@ -504,14 +1054,25 @@ async function dispatch({op,args:a={},token}){
         if(Array.isArray(items))e.setSelection(items,{append:!!cmd.append})
         if(cmd.pick)await e.pick(cmd.pick.u,cmd.pick.v,{select:!!cmd.pick.select,shift:!!cmd.pick.shift})
         if(cmd.isolate!==undefined)e.setIsolate(cmd.isolate)
+        if(cmd.historyOpen!==undefined)e.setHistoryOpen(cmd.historyOpen)
         if(cmd.camera)e.setCamera(cmd.camera)
         if(cmd.frameSelection)e.frameSelection()
         return e.state()
       },{cmd:a,items:resolvedSelect?resolvedSelect.items:null})
       return {...state,liveBuild,liveRevision}
     }
+    case 'studioAction':{
+      if(!config.controls||!config.editable)throw Error('Live studio broker requires editable and controls at launch')
+      return studioBroker.handleAction(a)
+    }
     case 'status':return {...await status(),editable:!!config.editable,errors}
-    case 'query':case 'capture':return inspect(a,op==='capture')
+    case 'query':case 'capture':{
+      const item=await inspect(a,op==='capture')
+      if(op==='capture'&&item?.png){
+        lastCapturedFrame={png:item.png,width:item.width,height:item.height,stamp:item.stamp,at:Date.now()}
+      }
+      return item
+    }
     case 'captureClip':return captureClip(a)
     case 'audio':case 'audioCapture':case 'audition':return gameAudio(op,a)
     case 'ui':{
@@ -541,7 +1102,9 @@ async function dispatch({op,args:a={},token}){
       if(bytes.length>32*1024*1024||createHash('sha256').update(bytes).digest('hex')!==a.digest)throw Error('Unsealed UI data')
       const job=worker.evaluate(data=>globalThis.__interfaceSwap(data),bytes.toString('base64'))
       receipts.set(a.requestKey,job)
-      return {...await job,sourceBuild:a.sourceBuild}
+      const res=await job
+      if(a.sourceBuild)liveBuild=a.sourceBuild
+      return {...res,sourceBuild:a.sourceBuild}
     }
     case 'paramSwap':{
       if(!config.controls||!a.requestKey)throw Error('Control attachment required')
@@ -634,3 +1197,4 @@ browser.on('disconnected',stop)
 process.on('SIGTERM',stop)
 process.on('SIGINT',stop)
 setInterval(()=>{if(!config.visible&&Date.now()-heartbeat>config.idleMs)stop()},10000).unref()
+}
