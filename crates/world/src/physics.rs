@@ -28,6 +28,7 @@ mod planar;
 pub use planar::Plane;
 mod query;
 mod solver;
+mod stream;
 pub use solver::{set_threads, threads};
 mod wheel;
 pub use controller::{CharacterMove, Movement};

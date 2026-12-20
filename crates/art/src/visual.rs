@@ -13,6 +13,10 @@ const MAX_PROXY_BOXES: usize = 24;
 mod identity;
 mod morph;
 pub use morph::*;
+pub mod flow;
+pub mod groom;
+pub mod skin;
+pub mod tangent;
 #[cfg(feature = "cook")]
 mod shape;
 #[cfg(feature = "cook")]
@@ -29,11 +33,18 @@ pub use soles::{SoleProbe, SoleSurface};
 pub use cook::compile;
 
 pub const MAX_PARTS: usize = 65_536;
-const MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
-const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ2");
+const MAGIC: u32 = u32::from_le_bytes(*b"VIZ3");
+const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ4");
+/// Streams written before vertices carried a tangent: 40-byte vertices,
+/// read with no tangent.
+const LEGACY_MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
+const LEGACY_MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ2");
 
 /// Distinct from the older scenery format. Float UVs preserve repeat and
 /// mirrored islands. Normalized weights sum to 255, including rigid vertices.
+/// `tangent` follows the texture's +U with a handedness; see [`tangent`].
+/// The renderer reads `weights` and `tangent` as one pair of words, so they
+/// stay last and together.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct ModelVertex {
@@ -43,6 +54,14 @@ pub struct ModelVertex {
     pub joints: [u16; 4],
     pub uv: [f32; 2],
     pub weights: [u8; 4],
+    pub tangent: [i8; 4],
+}
+/// The vertex as streams held it before tangents.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LegacyVertex {
+    head: [u8; 36],
+    weights: [u8; 4],
 }
 impl ModelVertex {
     pub fn new(p: Vec3, n: Vec3, uv: Vec2) -> Self {
@@ -57,6 +76,7 @@ impl ModelVertex {
             joints: [0; 4],
             uv: uv.to_array(),
             weights: [255, 0, 0, 0],
+            tangent: [0; 4],
         }
     }
 }
@@ -122,7 +142,7 @@ impl Stream {
             Ok(items)
         }
         let h = read::<u32>(&mut bytes, 4)?;
-        if !matches!(h[0], MAGIC | MORPH_MAGIC)
+        if !matches!(h[0], MAGIC | MORPH_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
             || h[1] as usize > scene::MAX_VERTICES
             || h[2] as usize > scene::MAX_INDICES
             || h[3] as usize > MAX_KEYS
@@ -132,11 +152,25 @@ impl Stream {
         {
             return Err("invalid visual stream header".into());
         }
+        let legacy = matches!(h[0], LEGACY_MAGIC | LEGACY_MORPH_MAGIC);
+        let vertices = if legacy {
+            read::<LegacyVertex>(&mut bytes, h[1] as usize)?
+                .into_iter()
+                .map(|old| {
+                    let mut v = ModelVertex::zeroed();
+                    bytemuck::bytes_of_mut(&mut v)[..36].copy_from_slice(&old.head);
+                    v.weights = old.weights;
+                    v
+                })
+                .collect()
+        } else {
+            read(&mut bytes, h[1] as usize)?
+        };
         let stream = Self {
-            vertices: read(&mut bytes, h[1] as usize)?,
+            vertices,
             indices: read(&mut bytes, h[2] as usize)?,
             keys: read(&mut bytes, h[3] as usize)?,
-            deltas: if h[0] == MORPH_MAGIC {
+            deltas: if matches!(h[0], MORPH_MAGIC | LEGACY_MORPH_MAGIC) {
                 let count = read::<u32>(&mut bytes, 1)?[0] as usize;
                 if !(1..=MAX_MORPH_DELTAS).contains(&count) {
                     return Err("invalid morph delta count".into());
@@ -204,7 +238,7 @@ impl Catalog {
         }
         let mut indices = 0usize;
         let mut deltas = 0usize;
-        let support = self.hierarchy.iter().map(|g|((g.slot,g.piece),g.support_indices()))
+        let support = self.hierarchy.iter().map(|g|((g.slot,g.piece),g.extra_indices()))
             .collect::<std::collections::BTreeMap<_,_>>();
         for (slot,model) in self.models.iter().enumerate() {
             for (part,piece) in model.pieces.iter().enumerate() {
@@ -277,6 +311,10 @@ pub struct Model {
     pub rig: Rig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correction: Option<[f32; 16]>,
+    /// Width on screen, in pixels, of the grown hair at which its strands
+    /// join its cards. Zero when the model holds no strands.
+    #[serde(default, skip_serializing_if = "address::zero_f32")]
+    pub strand_pixels: f32,
 }
 impl Model {
     pub fn validate_detail(&self, stream: &Stream) -> Result<(), String> {
@@ -396,6 +434,14 @@ pub struct Detail {
     pub threshold: f32,
     pub ranges: Vec<[u32; 2]>,
 }
+/// The two parts of one head of grown hair. The cards always draw and
+/// cast its shadow. Up close the strands draw over them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tress {
+    Cards,
+    Strands,
+}
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Piece {
     pub first: u32,
@@ -414,6 +460,8 @@ pub struct Piece {
     pub detail_morph: Option<MorphSpan>,
     #[serde(default, skip_serializing_if = "Finish::is_default")]
     pub material: Finish,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tress: Option<Tress>,
 }
 impl Piece {
     pub fn measure(stream: &Stream, first: usize) -> Result<Self, String> {
@@ -457,6 +505,21 @@ pub struct Finish {
     pub glow: [f32; 3],
     pub texture: Option<u32>,
     pub emissive_map: Option<u32>,
+    /// Occlusion, height and anisotropy of `texture`. See material::relief.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relief_map: Option<u32>,
+    /// Metres from the lowest to the highest point of the relief map's
+    /// height. Zero leaves the surface flat.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub height: f32,
+    /// A second layer's colour and response maps, laid over `texture` where
+    /// the relief map's mask lets them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer_map: Option<u32>,
+    /// How far the relief's height draws the second layer into hollows
+    /// first, and how sharp its edge is, each 0 to 1.
+    #[serde(skip_serializing_if = "is_zero_pair")]
+    pub layer_edge: [f32; 2],
     /// Linear mean radiance multiplier. Older packages can recover this from
     /// the base tile when loading a model with a mapped emissive channel.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -476,6 +539,10 @@ impl Default for Finish {
             glow: [0.; 3],
             texture: None,
             emissive_map: None,
+            relief_map: None,
+            height: 0.,
+            layer_map: None,
+            layer_edge: [0.; 2],
             emissive_average: None,
             cutoff: 0.,
             blend: false,
@@ -483,6 +550,12 @@ impl Default for Finish {
             average: [1.; 3],
         }
     }
+}
+fn is_zero_pair(v: &[f32; 2]) -> bool {
+    *v == [0.; 2]
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.
 }
 impl Finish {
     fn is_default(&self) -> bool {

@@ -3,7 +3,9 @@
 @group(0) @binding(9) var<storage,read> floor_samples:array<f32>;
 @group(0) @binding(10) var<storage,read> dirty:array<u32>;
 @group(0) @binding(32) var local_radiance:texture_storage_2d_array<rgba16float,write>;
-struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32}
+// `inside` marks a ray that met the back of a closed traced surface and
+// `mesh` any traced triangle hit.
+struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
 fn floor_at(p:vec2f)->f32{
     let uv=clamp(p-f.domain.zw+64.,vec2f(0.),vec2f(127.9999));
     let u=vec2u(floor(uv));let w=fract(uv);
@@ -22,7 +24,10 @@ fn ground_reflectance(xz:vec2f)->vec3f{
     return c*(1.-.27*f.storm.z);
 }
 fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
-    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.);
+    var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false);
+    // Traced models replace the boxes that stand for them, which keep
+    // a negative emission.
+    let traced=mesh_enabled(MESH_PROBES);
     if f.trail.w<.5&&d.y<-.003{
         let t=(floor_at(o.xz)-o.y)/d.y;
         let t2=(floor_at(o.xz+d.xz*min(range,t))-o.y)/d.y;
@@ -46,6 +51,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
         if entry>h.d||exit<max(.009,entry){i=u32(node.lo.w);continue;}
         if node.hi.w>0.{
+           if traced&&node.reflectance.w<0.{i++;continue;}
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
            if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}
@@ -62,9 +68,13 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
                h.d=max(.001,entry);
            }
            h.albedo=node.reflectance.xyz;
-           h.emission=node.reflectance.w;
+           h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
         }
         i++;
+    }
+    if traced{
+        let m=mesh_trace(o,d,.009,h.d,f.mesh.w,false);
+        if m.t<h.d{h=Hit(max(.001,m.t),m.n,m.albedo,m.emission,!m.front,true);}
     }
     return h;
 }
@@ -72,11 +82,18 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
     var q=p;
     q.y=max(p.y,floor_at(p.xz)+.191);
     var i=0u;var valid=1.;
+    let traced=mesh_enabled(MESH_PROBES);
     loop{
        if i>=f.counts.y{break;}
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
+       // A covered box stands for a traced mesh, which may be hollow. Leave
+       // the probe unless a ray from it leaves the mesh through a back face.
+       if traced&&a.reflectance.w<0.&&a.hi.w>=.999{
+          let m=mesh_trace(q,vec3f(0.,1.,0.),.001,1e4,f.mesh.w,false);
+          if m.t>=1e4||m.front{i++;continue;}
+       }
        if a.hi.w>=.999{
           if a.hi.w>=2.{
               let row=nodes[f.counts.y+u32(a.hi.w)-2u];
@@ -116,13 +133,18 @@ fn bounce(p:vec3f,n:vec3f)->vec3f{
 }
 fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if h.d>=max_dist{return sky_light(d);}
+    if h.inside{return vec3f(0.);}
     let p=o+d*h.d;
     let ndl=sat(dot(f.sun.xyz,h.n));
     var sun=vec3f(0.);
     if ndl>0.{sun=sunlight()*ndl*umbra(p,h.n,false,vec2f(0.))*cloud_shadow(p);}
     var incident=(sun+lamps(p,h.n))*.31831;
     if f.settings.w!=1u&&f.counts.w>0u{
-        incident+=min(vec3f(3.1),bounce(p,h.n))*.78;
+        // A mesh hit can lie a wall's width from probes on the far side, so
+        // it reads the visibility-weighted field rather than the nearest probe.
+        var field=vec3f(0.);
+        if h.mesh{field=indirect(p+h.n*.05,h.n);}else{field=bounce(p,h.n);}
+        incident+=min(vec3f(3.1),field)*.78;
     }
     return min(vec3f(16.),incident*min(h.albedo,vec3f(.88))+h.albedo*h.emission);
 }
@@ -158,8 +180,36 @@ fn trace_local_radiance(id:u32){
 fn ramp2(old_packed:u32,fresh:vec2f,w:f32)->u32{
     return pack2x16float(clamp(mix(unpack2x16float(old_packed),fresh,w),vec2f(-65000.),vec2f(65000.)));
 }
-@compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) gid:vec3u){
-    let id=gid.x;if id>=f.trace.x{trace_local_radiance(id-f.trace.x);return;}
+// Probe rays run side by side: PROBE_LANES threads share a probe and
+// trace every PROBE_LANES-th of its rays, and the first thread sums them.
+// One thread a probe tracing its rays in turn left the GPU waiting on each
+// ray's dependent node reads. The dispatch in render.rs counts probes times
+// lanes, then reflection texels.
+const PROBE_LANES=16u;
+struct ProbeSum{color:vec3f,xx:vec3f,yy:vec3f,zz:vec3f,mu:vec3f,mv:vec3f,su:vec3f,sv:vec3f,enclosed:u32}
+var<workgroup> probe_sums:array<ProbeSum,64>;
+// Per probe of the group: where its rays start, and how many it traces
+// this frame or none.
+var<workgroup> probe_starts:array<vec4f,4>;
+var<workgroup> probe_rays:array<u32,4>;
+fn probe_ray(j:u32,total:u32,vertical:f32,azimuth:f32)->vec3f{
+    let y=1.-2.*((f32(j)+vertical)/f32(total));
+    let t=2.39996323*f32(j)+azimuth;
+    let radius=sqrt(max(.0,1.-y*y));
+    return vec3f(cos(t)*radius,y,sin(t)*radius);
+}
+fn probe_weights(ray:vec3f)->array<vec3f,2>{
+    let k=ray*ray;let coeff=k*k*k;
+    let u=select(vec3f(0.),coeff,ray>vec3f(0.));
+    return array<vec3f,2>(u,coeff-u);
+}
+@compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) local:u32){
+    let lanes=f.trace.x*PROBE_LANES;
+    let probe_thread=gid.x<lanes;
+    if !probe_thread{trace_local_radiance(gid.x-lanes);}
+    let id=min(gid.x/PROBE_LANES,max(f.trace.x,1u)-1u);
+    let lane=gid.x%PROBE_LANES;
+    let group=local/PROBE_LANES;
     let fine=id>=f.dims0.w;let level=select(0u,1u,fine);
     let dim=select(f.dims0,f.dims1,fine);
     let org=select(f.grid0,f.grid1,fine);
@@ -170,47 +220,73 @@ fn ramp2(old_packed:u32,fresh:vec2f,w:f32)->u32{
     let old_location=vec3i(round((loc-old_grid.xyz)/step_size));
     let exists=all(old_location>=vec3i(0))&&all(old_location<vec3i(dim.xyz))&&f.counts.w>0u;
     let cache=grid_offset(clamp(old_location,vec3i(0),vec3i(dim.xyz)-1),dim)+select(0u,f.dims0.w,fine);
-    var prev=field[cache];
     let freeze=f.settings.w==2u&&f.counts.w>0u;
     let changed=(dirty[id]&1u)!=0u||f.trace.w>0u;
     let modulus=max(1u,select(f.trace.z,f.trace.z/2u,fine));
-    if freeze||(exists&&!changed&&(id+f.counts.w)%modulus!=0u){
-        let age=min((prev.pos.w>>16u)+1u,65535u);
-        prev.pos.w=(prev.pos.w&0xFFFFu)|(age<<16u);
-        next_field[id]=prev;return;
-    }
-    let start=relocate(loc,step_size.x);
-    let pos=start.xyz;
     let limit=select(22.,11.,fine);
-    let total=select(f.trace.y,f.trace.y*4u,(dirty[id]&2u)!=0u);
     let seq=f32((f.counts.w*29u+id*53u)%997u);
     let azimuth=fract(seq*.61803398)*TAU;
     let vertical=fract(seq*.37613);
-    var color=vec3f(0.);var xx=color;var yy=color;var zz=color;
-    var a=vec3f(.00001);var b=a;
-    var mu=vec3f(0.);var mv=mu;var su=mu;var sv=mu;
-    for(var j=0u;j<total;j++){
-       let y=1.-2.*((f32(j)+vertical)/f32(total));
-       let t=2.39996323*f32(j)+azimuth;
-       let radius=sqrt(max(.0,1.-y*y));
-       let ray=vec3f(cos(t)*radius,y,sin(t)*radius);
+    // The first lane keeps or relocates the probe.
+    if lane==0u{
+        var rays=0u;
+        if probe_thread{
+            if freeze||(exists&&!changed&&(id+f.counts.w)%modulus!=0u){
+                var prev=field[cache];
+                let age=min((prev.pos.w>>16u)+1u,65535u);
+                prev.pos.w=(prev.pos.w&0xFFFFu)|(age<<16u);
+                next_field[id]=prev;
+            }else{
+                probe_starts[group]=relocate(loc,step_size.x);
+                rays=select(f.trace.y,f.trace.y*4u,(dirty[id]&2u)!=0u);
+            }
+        }
+        probe_rays[group]=rays;
+    }
+    workgroupBarrier();
+    let total=probe_rays[group];
+    let pos=probe_starts[group].xyz;
+    var sum:ProbeSum;
+    for(var j=lane;j<total;j+=PROBE_LANES){
+       let ray=probe_ray(j,total,vertical,azimuth);
        let hit=cast_ray(pos,ray,limit);
        let c=ray_color(pos,ray,hit,limit);
-       let k=ray*ray;let coeff=k*k*k;
-       let u=select(vec3f(0.),coeff,ray>vec3f(0.));let v=coeff-u;
-       mu+=hit.d*u;mv+=hit.d*v;su+=sq(hit.d)*u;sv+=sq(hit.d)*v;a+=u;b+=v;
-       color+=c;xx+=c*ray.x;yy+=c*ray.y;zz+=c*ray.z;
+       // A ray inside a traced solid sees no light, and its short depth
+       // keeps the probe from lighting points past that surface.
+       let depth=select(hit.d,hit.d*.2,hit.inside);
+       sum.enclosed+=select(0u,1u,hit.inside);
+       let w=probe_weights(ray);
+       sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=sq(depth)*w[0];sum.sv+=sq(depth)*w[1];
+       sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;
     }
+    probe_sums[local]=sum;
+    workgroupBarrier();
+    if lane!=0u||total==0u{return;}
+    var all:ProbeSum;
+    for(var k=0u;k<PROBE_LANES;k++){
+        let s=probe_sums[local+k];
+        all.color+=s.color;all.xx+=s.xx;all.yy+=s.yy;all.zz+=s.zz;
+        all.mu+=s.mu;all.mv+=s.mv;all.su+=s.su;all.sv+=s.sv;all.enclosed+=s.enclosed;
+    }
+    var a=vec3f(.00001);var b=a;
+    for(var j=0u;j<total;j++){
+       let w=probe_weights(probe_ray(j,total,vertical,azimuth));
+       a+=w[0];b+=w[1];
+    }
+    let start=probe_starts[group];
+    let prev=field[cache];
     let inv=1./f32(total);
     let can_reuse=exists&&distance(start.xyz,probe_pos(prev))<.18&&(prev.pos.w&1u)!=0u;
     let blend=select(1.,select(.157,.542,changed),can_reuse);
-    let rad_n=vec4f(color*inv,zz.r*(1.83*inv));
-    let x_n=vec4f(xx*(1.83*inv),zz.g*(1.83*inv));
-    let y_n=vec4f(yy*(1.83*inv),zz.b*(1.83*inv));
-    let plus_n=mu/a;let minus_n=mv/b;
-    let plus2_n=su/a;let minus2_n=sv/b;
+    let rad_n=vec4f(all.color*inv,all.zz.r*(1.83*inv));
+    let x_n=vec4f(all.xx*(1.83*inv),all.zz.g*(1.83*inv));
+    let y_n=vec4f(all.yy*(1.83*inv),all.zz.b*(1.83*inv));
+    let plus_n=all.mu/a;let minus_n=all.mv/b;
+    let plus2_n=all.su/a;let minus2_n=all.sv/b;
     var probe:Probe;
-    probe.pos=probe_pack_pos(start.xyz,start.w,total,0u);
+    // A probe whose rays mostly start inside a closed surface is buried.
+    let buried=f32(all.enclosed)>.25*f32(total);
+    probe.pos=probe_pack_pos(start.xyz,select(start.w,0.,buried),total,0u);
     probe.sh0=vec4u(
         ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
         ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),

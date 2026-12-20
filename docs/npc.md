@@ -1,6 +1,6 @@
 # NPC perception, memory and decisions
 
-An NPC can be any scripted actor with a `Driver` or `Body`. The engine schedules observations, checks geometry and light, transports gameplay sounds, stores typed facts and captures evidence. Psychoscript decides what an observation means and which action to take. Queries use the authoritative 60 Hz world in headless runs, real-time play and replays.
+An NPC can be any scripted actor with a `Driver` or `Body`. The engine schedules observations, checks geometry and light, transports gameplay sounds, stores typed facts and keeps traces for inspection. Psychoscript decides what an observation means and which action to take. Queries use the authoritative 60 Hz world in headless runs, real-time play and replays.
 
 In [side-view or top-down play](physics-planar.md), distances, sight lines, lighting and hearing use the active plane. A forward vector perpendicular to that plane falls back to local +X. The default −Z uses this fallback in a side view. Target and sound records preserve the source actor and its original world position, including sprite depth.
 
@@ -56,7 +56,7 @@ return {step}
 
 Advance with `run.step`. Use `play.actors` with `id:"watcher"` and `fields:["npc"]`. Read `rows[0].npc`. The same lookup works through the MCP tool `play_actors` or an authoring script's `await call("play.actors", …)`.
 
-| Tick | Evidence available to policy | Selected action |
+| Tick | Observations available to policy | Selected action |
 | --- | --- | --- |
 | 1 | The actor is 4 m ahead. The policy writes a position and then hides the actor. | `follow` |
 | 2 | The actor is hidden. The position remains. A step is emitted behind the obstacle. | `recall` |
@@ -87,7 +87,7 @@ In `game.play.npc`, define `profiles` by name and `agents` by actor ID. An agent
 
 ### Light and visibility
 
-`targets:{player:{offset:[0,1.5,0],exposure:0.8}}` aims at a local point and scales the actor's exposure. The returned `position` is the actor origin. `sample` is the point tested. Use `eye` and `offset` to query around shoulder height. Hidden, transparent, disabled and retired actors cannot produce positive visual evidence. Proximity and gameplay sounds remain separate cues.
+`targets:{player:{offset:[0,1.5,0],exposure:0.8}}` aims at a local point and scales the actor's exposure. The returned `position` is the actor origin. `sample` is the point tested. Use `eye` and `offset` to query around shoulder height. Hidden, transparent, disabled and retired actors cannot produce a positive visual observation. Proximity and gameplay sounds remain separate cues.
 
 Gameplay light is a deterministic approximation that works without a graphics device. Set `ambient` on the NPC configuration, default 1. Add a directional `sun:{direction:[0,1,0],intensity:0.4,distance:256}` or named local `lights:{lamp:{origin:[2,3,-6],radius:8,intensity:2}}`. A moving lamp takes `source` instead of `origin`, optional local `offset` and the source actor's visibility, opacity and emission. Local lights cast shadows by default. Use `shadows:false` to disable them. Both light types accept a physics `mask`.
 
@@ -122,7 +122,7 @@ The declaration's `share` field defaults to `private`. Use `team` for transfers 
 
 Submit one optional `decisions` entry per due actor. Include `selected`, optional `reason`, named `conditions` with `passed` and optional `value` and `expected`, `rejected` alternatives and any additional `inputs` used by the policy. The engine adds the tick and exact pre-write `observed` snapshot. It retains `traceDepth` entries per actor, default 4 and maximum 16. Set zero to disable retention.
 
-Inspection adds `traces`, `probes`, `pendingSounds` and `droppedSounds`. Up to 64 probes explain visibility outcomes including range, cone, darkness and obstruction. Rejection probes are available to inspection separately from the accepted evidence sent to behavior code.
+Inspection adds `traces`, `probes`, `pendingSounds` and `droppedSounds`. Up to 64 probes explain visibility outcomes including range, cone, darkness and obstruction. Rejection probes are available to inspection separately from the accepted observations sent to behavior code.
 
 For a 3D agent pursuing a [navigation goal](navigation.md), request `fields:["npc","navigation"]` together in `play.actors`. Inspect `navigation.target`, `navigation.next` and the decision at the corresponding tick. Use `navigation.query` with `run` and `query:{type:"inspect",actor:"watcher"}` to review the active `follower.path` and route ticket.
 

@@ -35,7 +35,7 @@ The eleven domain packages below (part of the [catalog](CATALOG.md)'s fourteen f
 
 [Harbour](tests/harbour/README.md) installs the nine simulation packages from Ocean through Fluids in one project with [explicit budgets](tests/harbour/project.json). Its headless and browser checks cover a moving sail, changing weather, a blocked pier and a water transfer. The separate `harbour` group in [compositions.json](compositions.json) exercises installation, export, seek and restore against the generated archives in a blank project.
 
-The [eleven-package route](tests/harbour/README.md#eleven-active-packages) adds a live waterfall and a changing sound to that fixture. Its [Core 212 checks](docs/evidence/sdk212/README.md) compare the native run with both browser rendering profiles and the exported audio graph.
+The [eleven-package route](tests/harbour/README.md#eleven-active-packages) adds a live waterfall and a changing sound to that fixture. Its checks compare the native run with both browser rendering profiles and the exported audio graph.
 
 ## Register the official registry
 
@@ -119,7 +119,7 @@ The fourth command verifies target builds. It opens only the staged ZIPs in a ne
 
 The [composition plan](compositions.json) also exercises several releases in one fresh project. The `tutorials` check installs `rhythm` with its `phase` dependency and then `capacitor` for 12 ticks. A change to any member triggers that check under `--targets`. The staged index contains the complete group, with separate SHA-256 and permission checks after each install. A reported fault or partial step fails verification even when a digest is available.
 
-Add a named group with an ordered `roots` array, `ticks` and optional [project limits](docs/plugin-budgets.md) in `budgets`. Budget keys must belong to the resolved group. This covers mixed dependency and replay compatibility in an empty scene. Use separate test routes to check scene-specific behavior, GPU costs and the suitability of the limits for actual gameplay. [Composition results](docs/evidence/composition/README.md)
+Add a named group with an ordered `roots` array, `ticks` and optional [project limits](docs/plugin-budgets.md) in `budgets`. Budget keys must belong to the resolved group. This covers mixed dependency and replay compatibility in an empty scene. Use separate test routes to check scene-specific behavior, GPU costs and the suitability of the limits for actual gameplay.
 
 On hosts with the `examples` flag, catalog checks execute each declared `.psy` example in a constrained VM. The only calls available are `plugin.run` and `plugin.inspect` with an explicit ID in the package dependency closure. The context has no project session. Use at least one call per example. Set `--require-examples` for release checks. SDK preview 165 validates example files as text and reports `metadata-only`. It can run a reviewed example manually in a disposable session through `script.run`, which carries wider privileges.
 

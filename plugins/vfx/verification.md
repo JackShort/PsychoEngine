@@ -2,7 +2,7 @@
 
 ## Core 221 · forces on moving instances
 
-The [0.12.0 measurements](../../docs/evidence/sdk221/vfx-frames.json) compare the local package against 0.11.0. The choice of frame is per update. An omitted frame still means world. [Run the controls](tests/force-frames/README.md) from a source checkout.
+The 0.12.0 measurements compare the local package against 0.11.0. The choice of frame is per update. An omitted frame still means world. [Run the controls](tests/force-frames/README.md) from a source checkout.
 
 * For two copies of the same portal, enabling instance orbits reduced the largest measured difference between their center-relative particle positions from 4.224 m to less than 1 μm. Both default and explicit world settings preserved the 0.11.0 images and submitted particle rows.
 * The animated case mixed five moving forces and world gravity in one emitter. Over seven steps per attachment, the largest position and velocity differences from an independent calculation remained below 0.1 μm and 0.1 μm/s. The anchors were a hand socket and a weighted mesh vertex.
@@ -13,12 +13,12 @@ The [0.12.0 measurements](../../docs/evidence/sdk221/vfx-frames.json) compare th
 
 ## Core 220 and 221 · optional material images
 
-The [0.11.0 results](../../docs/evidence/sdk220/vfx.json) compare against 0.10.0 on one player. The simulation Wasm and all 18 permissions are unchanged. The new package uses `gpu.productVariant.v1`. Core 220 resolves each coverage probe with the same shader and bindings as its draw.
+The 0.11.0 results compare against 0.10.0 on one player. The simulation Wasm and all 18 permissions are unchanged. The new package uses `gpu.productVariant.v1`. Core 220 resolves each coverage probe with the same shader and bindings as its draw.
 
 * Both profiles reproduced the same pixels across package versions at ticks 3 and 15 and after restore. At 640 × 360 the filter excluded 22,558 block pixels and retained 22,468 ground pixels.
 * Immutable exports with no policy saved 921,600 bytes at 640 × 360 and 3,686,400 bytes at 1280 × 720 when no other pass requested material IDs. A separate presentation input preserved the optimization. A second material reader kept one shared image. Live edits kept the conservative graph and restored the original 576-byte table.
 * The [reproduction steps](tests/materials/README.md) include 1,152 GPU frame samples across both profiles and filter states. Timing differences varied on shared hardware. The consistent result was the smaller renderer allocation.
-* The [Core 221 recook checks](../../docs/evidence/sdk221/vfx-recook.json) exercised four combinations of presentation and material products. Updating and rolling back preserved the required input, rejected the wrong compiled digest and kept old runs playable. The native simulation digests matched at ticks 15 and 32.
+* The Core 221 recook checks exercised four combinations of presentation and material products. Updating and rolling back preserved the required input, rejected the wrong compiled digest and kept old runs playable. The native simulation digests matched at ticks 15 and 32.
 
 ## Core 215 · projected decal materials
 
@@ -34,7 +34,7 @@ The local VFX 0.10.0 package `d15f395619605b6d44d7adfe9ef37a1da38a08ae87cac44e76
 
 ### Complete 0.10.0 run
 
-The [verified local report](../../docs/evidence/sdk215/vfx.json) records all 67 successful steps, 26 installed methods and 81 checked artifacts. Both WebGPU profiles completed the portal route with 879 births each. The 24 matching film frames differed by a mean 0.617 on the eight-bit scale. For the waterfall, 49 frames at 24 fps and 121 at 60 fps shared 25 center samples and 75 shutter samples. Each compared state matched. The largest mean image difference was 2.576 on a scale of 255, inside the 8-level limit. The previous source and its evidence remain pinned independently from subsequent variants.
+The verified local run completed all 67 steps, with 26 installed methods and 81 checked artifacts. Both WebGPU profiles completed the portal route with 879 births each. The 24 matching film frames differed by a mean 0.617 on the eight-bit scale. For the waterfall, 49 frames at 24 fps and 121 at 60 fps shared 25 center samples and 75 shutter samples. Each compared state matched. The largest mean image difference was 2.576 on a scale of 255, inside the 8-level limit. The previous source and its evidence remain pinned independently from subsequent variants.
 
 ## Core 213 · programmable fields
 
@@ -44,7 +44,7 @@ VFX 0.9.0 (`711060ea8f81147e8f8884050d4e9ddaa76cf95a4864920363adcff2336dc340`) r
 * At tick 12, 3,054 Standard and 3,052 Compact pixels changed by at least 8/255 in one channel. Clearing at tick 31 left identical frames. Repeating tick 24 and restoring its state reproduced the RGBA hashes. A different camera at the same tick reproduced the grid values.
 * A 16-instance test preserved particle inputs with the display field enabled. The graph reserves 1,692,160 bytes and 34,816 invocations in this release. Its predecessor reserved 1,621,248 bytes and 30,720 invocations. Omitting a field in an effect saves generation work but leaves the reserved capacity in place. These are upper bounds, not measured frame times.
 
-The [full run](../../docs/evidence/sdk213/vfx.json) passed all 67 steps across the nine scenarios. All 81 artifact hashes were verified. At 24 and 60 fps the waterfall bakes shared 25 frame centers and 75 subframes with identical published world rows. The maximum mean absolute image difference was 2.56 levels out of 255. The separate film check found 879 births on each profile over 450 ticks, restored tick 197 and checked 144 poses per profile.
+The full run passed all 67 steps across the nine scenarios. All 81 artifact hashes were verified. At 24 and 60 fps the waterfall bakes shared 25 frame centers and 75 subframes with identical published world rows. The maximum mean absolute image difference was 2.56 levels out of 255. The separate film check found 879 births on each profile over 450 ticks, restored tick 197 and checked 144 poses per profile.
 
 After running both profile checks for [presentation](tests/presentation.py) and [live inspection](tests/grid_live.py), build an offline page from the two evidence directories. It validates hashes, camera poses, the repeated tick and the control captures before copying the selected results to a fresh folder. Use the final command to check the comparison page at three widths.
 
@@ -55,7 +55,7 @@ node plugins/vfx/tests/grid_review.mjs target/review
 
 ## Core 212
 
-Package 0.4.0 (`b586a4d9a18b1ed005e702692cdfbdd26ff3bc53c7a9cdc7d110470713b52856`) passed 67 recorded steps across the same nine fixtures on [Core 212](../../docs/evidence/sdk212/README.md). The tests exposed 23 installed tools and 14 documentation topics. Both graphics profiles ran on the same Mac.
+Package 0.4.0 (`b586a4d9a18b1ed005e702692cdfbdd26ff3bc53c7a9cdc7d110470713b52856`) passed 67 recorded steps across the same nine fixtures on Core 212. The tests exposed 23 installed tools and 14 documentation topics. Both graphics profiles ran on the same Mac.
 
 - In build `0b5c7c4f92a66ed20989`, a named renderer resource changed 9,617 Standard pixels at tick 21. The control at tick 19 was unchanged. The test kept 256 live rows through the switch and checked the restored image. The project comparison accepted the transfer, refused the alternate and identified the exposure change as an incompatible comparison.
 - The live waterfall in `42b5a0f98d2b9fb5fb43` returned observations at committed ticks 55, 130 and 203. At tick 241 the reference pool recorded 640 requests, 530 contacts, 1,584 children and zero reported losses. An independent saturation case admitted 2,048 ribbon points and reported the other 256.
@@ -64,7 +64,7 @@ Package 0.4.0 (`b586a4d9a18b1ed005e702692cdfbdd26ff3bc53c7a9cdc7d110470713b52856
 
 ## Core 210
 
-Package 0.3.0 passed 64 recorded checks on the [Core 210 SDK](../../docs/evidence/sdk210/README.md). Chromium 147 ran Standard and Compact on one Apple Silicon Mac. The nine fixtures cover authoring, replay, rendering, diagnosis, film and portability. The package digest is `0afb7785f117f5e53c7832772d8d5ca79e6174a45ae3e08f7fda4690ed1317b0`. The later 0.4.0 source adds resource selection tests. Its results are tracked separately.
+Package 0.3.0 passed 64 recorded checks on the Core 210 SDK. Chromium 147 ran Standard and Compact on one Apple Silicon Mac. The nine fixtures cover authoring, replay, rendering, diagnosis, film and portability. The package digest is `0afb7785f117f5e53c7832772d8d5ca79e6174a45ae3e08f7fda4690ed1317b0`. The later 0.4.0 source adds resource selection tests. Its results are tracked separately.
 
 - The waterfall in build `591c12b442ec43c3ef91` requested 640 drops. By tick 241, 530 had made first contact, 1,584 child particles had spawned and no spray was lost on the larger pool. The constrained variant reported 1,200 losses. The agent identified `capacity.exhausted`.
 - Publishing a change to a live instance and reverting it produced observations at ticks 43, 161 and 243. Incompatible replacements, stale inputs, tick conflicts and a changed migration receipt were rejected.
@@ -73,7 +73,7 @@ Package 0.3.0 passed 64 recorded checks on the [Core 210 SDK](../../docs/evidenc
 
 ## Core 206
 
-**Local package 0.2.0 on Core 206, Apple Silicon, Chromium 147.** This run used the [sealed public SDK](../../docs/evidence/sdk206/README.md), an independently packaged cook and simulation guest, and two WebGPU profiles on the same Mac. All 50 recorded steps completed, including a Witchlight comparison. See the [checked results](../../docs/evidence/vfx206.json), step times, file hashes and [separate cache and atlas checks](../../docs/evidence/vfx-baking206.json).
+**Local package 0.2.0 on Core 206, Apple Silicon, Chromium 147.** This run used the sealed public SDK, an independently packaged cook and simulation guest, and two WebGPU profiles on the same Mac. All 50 recorded steps completed, including a Witchlight comparison.
 
 - SDK manifest SHA-256 `2694b002c0424d1f629d746977a3993d5a5065a5f2c30f6ab1ec61c8207824e6`
 - Package digest `e0e10c478f444927ec9206f3bf92e29ecc763d1395f9bdc42f7581d463a78e59`
@@ -96,7 +96,7 @@ Package 0.3.0 passed 64 recorded checks on the [Core 210 SDK](../../docs/evidenc
 | Cinema | Both portal profiles agreed on 451 logical ticks. Across 24 paired frames at 24 and 60 fps, mean absolute image difference was 0.714 on an 8-bit scale. Waterfall at 24 fps and 60 fps matched 25 centers and 75 shutter times, including a return to the first angle. All 235,800 atlas pixels matched, including padding. |
 | Transfer and removal | A clean project imported the variant and custom module. The standalone export responded to input, rejected an unsupported device and recovered from device loss. Removal withdrew discovery and invalidated old method calls. A required dependency failure preserved the previous export. Core particles ran again with 256 active slots. |
 
-These tests cover the nine acceptance scenarios. They do not establish a universal frame budget, a second device or an independent visual sign-off. The current guest has 2,048 shared slots. A package that emits [world lights](../../docs/plugin-lights.md) needs `lights.write`. Native transport uses fixed ticks and supports world illumination. The screen transport operates only on rendered pixels. The [renderer reference](render/README.md) describes each channel and approximation. The [Core 204](../../docs/evidence/vfx204.json), [Core 197](../../docs/evidence/vfx197.json) and [Core 191](../../docs/evidence/vfx191.json) reports preserve earlier package checks. A [controlled discard comparison](../../docs/evidence/lighting203/README.md) measured fragment writes separately.
+These tests cover the nine acceptance scenarios. They do not establish a universal frame budget, a second device or an independent visual sign-off. The current guest has 2,048 shared slots. A package that emits [world lights](../../docs/plugin-lights.md) needs `lights.write`. Native transport uses fixed ticks and supports world illumination. The screen transport operates only on rendered pixels. The [renderer reference](render/README.md) describes each channel and approximation.
 
 ## Reproduce
 

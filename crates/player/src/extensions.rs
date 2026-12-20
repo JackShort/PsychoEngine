@@ -1,7 +1,8 @@
 //! GPU ABI 1. A package sees only the resources declared in its grant-checked
 //! graph. No renderer handles, device queues or simulation pointers cross it.
 use super::*;
-use std::{cell::RefCell, collections::BTreeMap as Map, rc::Rc};
+use crate::shared::{Flag, Shared};
+use std::collections::BTreeMap as Map;
 use w::{BindingType as Ty, BufferUsages as B, ShaderStages as Mask, TextureUsages as T};
 use world::extension_gpu::{
     self as abi, Access, Binding, Blend, Depth, Format, Graph, Resource, Stage,
@@ -531,7 +532,10 @@ impl Runtime {
                 .filter_map(|v| v.manifest.gpu.as_ref()),
         )?;
         state.schedule = abi::order::resolve(play)?;
-        if opaque::Demand::new(project,p.signals.fixed_products)? != p.signals {
+        // Skin light is the renderer's own attachment. A scene that gains
+        // skin gains it through `Renderer::admit_skin`.
+        let wanted = opaque::Demand { scatter: p.signals.scatter, feedback: p.signals.feedback, ..opaque::Demand::new(project,p.signals.fixed_products)? };
+        if wanted != p.signals {
             return Err("level changes required opaque GPU inputs".into());
         }
         let mut count = 0;
@@ -614,6 +618,12 @@ impl Runtime {
         if let Some(scene)=self.host.as_mut().and_then(|host|host.lighting.as_mut()){
             scene.atmosphere(q,field,scripted,incident);
         }
+    }
+    /// Whether an installed pass reads local lights, and so the plugin
+    /// copy of the local shadow atlas.
+    pub(super) fn reads_local_lights(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.lighting.is_some())
+            && self.packages.iter().flat_map(|item| &item.passes).any(|pass| pass.spec.lighting.is_some_and(|l| l.local))
     }
     pub(super) fn lighting_changed(&mut self) {
         if let Some(host)=&mut self.host {
@@ -888,7 +898,7 @@ json!({"name":pass.name,"order":pass.index,"beforeGeometry":(pass.index as usize
     }
 }
 
-type Measurements = Rc<RefCell<Option<(u32, Vec<Option<f32>>)>>>;
+type Measurements = Shared<Option<(u32, Vec<Option<f32>>)>>;
 struct Profile {
     set: w::QuerySet,
     results: Buffer,
@@ -896,7 +906,7 @@ struct Profile {
     capacity: u32,
     period: f32,
     sampling: bool,
-    pending: Rc<std::cell::Cell<bool>>,
+    pending: Flag,
     last: Measurements,
 }
 impl Profile {
@@ -917,8 +927,8 @@ impl Profile {
             capacity: count * 2,
             period: q.get_timestamp_period(),
             sampling: false,
-            pending: Rc::default(),
-            last: Rc::default(),
+            pending: Flag::default(),
+            last: Shared::default(),
         })
     }
     fn start(&mut self, frame: u32, offline: bool) {
@@ -1076,6 +1086,7 @@ impl Runtime {
 impl Renderer {
     /// Explicit, bounded inspection. Texture rectangles are returned as
     /// tightly packed native texels. For buffers x and width are byte counts.
+    #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name=extensionData)]
     pub fn extension_data(
         &self,

@@ -280,6 +280,14 @@ pub struct Transform {
     pub params: [Vec4; 5],
 }
 
+/// Film output this bright and below is the same in both modes: scene
+/// values up to 0.48 after exposure, two and a half stops above middle gray.
+pub const FILM_KNEE: f32 = 0.48;
+/// The neutral curve keeps unit slope up to here in both modes.
+pub const NEUTRAL_KNEE: f32 = 0.72;
+/// Brightest highlight an HDR output may ask for, as a multiple of SDR white.
+pub const MAX_HEADROOM: f32 = 64.;
+
 #[inline]
 pub fn luma(rgb: Vec3) -> f32 {
     rgb.dot(vec3(0.2126, 0.7152, 0.0722))
@@ -287,28 +295,62 @@ pub fn luma(rgb: Vec3) -> f32 {
 
 #[inline]
 pub fn srgb(v: f32) -> f32 {
-    let v = v.clamp(0., 1.);
+    srgb_extended(v.clamp(0., 1.))
+}
+/// The sRGB encoding continued above white, as an extended-range surface
+/// reads it: 1 is SDR white and the headroom's code value is its peak.
+#[inline]
+pub fn srgb_extended(v: f32) -> f32 {
+    let v = v.max(0.);
     if v <= 0.0031308 {
         12.92 * v
     } else {
         1.055 * v.powf(1. / 2.4) - 0.055
     }
 }
+/// Film's added highlight share: zero with zero slope up to the knee, then
+/// rising toward one. Its scale grows with the headroom, so a brighter
+/// display spends its range on brighter sources rather than lifting walls.
+#[inline]
+pub fn film_highlight(raw: f32, headroom: f32) -> f32 {
+    let e = (raw - FILM_KNEE).max(0.);
+    let t = e / (e + 0.5 * headroom);
+    t * t
+}
 impl Transform {
+    /// Present to an extended-range surface whose highlights may reach
+    /// `headroom` times SDR white. One or less keeps the SDR transform.
+    pub fn with_headroom(mut self, headroom: f32) -> Self {
+        self.params[4].w = if headroom > 1. { headroom.min(MAX_HEADROOM) } else { 0. };
+        self
+    }
+    /// Zero for SDR output.
+    pub fn headroom(&self) -> f32 {
+        self.params[4].w
+    }
     /// A radius of 0 samples the center. The squared radius to the corner
     /// of the normalized image is 0.5, regardless of aspect ratio.
     pub fn apply(&self, hdr: Vec3, exposure: f32, r2: f32) -> Vec3 {
         let [balance, gain, lift, opt, fin] = self.params;
         let vignette = 1. - opt.x * (0.654 * r2 * r2 + 0.11 * r2);
         let raw = (hdr * (exposure * vignette) * balance.truncate()).max(Vec3::ZERO);
+        // SDR white is 1. An HDR surface reaches `peak` instead.
+        let hdr_out = fin.w > 1.;
+        let peak_out = if hdr_out { fin.w } else { 1. };
         let mut mapped = if balance.w == 0. {
-            ((raw * (2.51 * raw + 0.03)) / (raw * (2.43 * raw + 0.59) + 0.14))
-                .clamp(Vec3::ZERO, Vec3::ONE)
+            let film = (raw * (2.51 * raw + 0.03)) / (raw * (2.43 * raw + 0.59) + 0.14);
+            if hdr_out {
+                film.min(Vec3::ONE) + (fin.w - 1.) * raw.map(|v| film_highlight(v, fin.w))
+            } else {
+                film.clamp(Vec3::ZERO, Vec3::ONE)
+            }
         } else if balance.w == 1. {
             let peak = raw.max_element();
-            if peak > 0.72 {
-                // Continuous unit slope at 0.72 and an asymptote at white.
-                let cap = 1. - 0.0784 / (peak - 0.44);
+            if peak > NEUTRAL_KNEE {
+                // Continuous unit slope at the knee and an asymptote at the
+                // output's white: 1 for SDR, the headroom for HDR.
+                let room = peak_out - NEUTRAL_KNEE;
+                let cap = peak_out - room * room / (peak - (2. * NEUTRAL_KNEE - peak_out));
                 let over = peak - cap;
                 let fade = over / (over + 3.);
                 (raw * (cap / peak)).lerp(Vec3::splat(cap), fade)
@@ -323,7 +365,13 @@ impl Transform {
         }
         let mut display = Vec3::splat(luma(mapped)).lerp(mapped, gain.w);
         display = (display * gain.truncate() + lift.truncate()).max(Vec3::ZERO);
-        if lift.w != 1. {
+        if hdr_out {
+            // Gamma shapes the SDR range and leaves highlights linear.
+            display = display.min(Vec3::splat(peak_out));
+            if lift.w != 1. {
+                display = display.map(|v| if v > 1. { v } else { v.powf(lift.w) });
+            }
+        } else if lift.w != 1. {
             display = display.powf(lift.w);
         }
         display
@@ -427,6 +475,71 @@ mod tests {
         }
         let v = look.apply(vec3(65504., 1., 1.), 1., 0.);
         assert!(v.is_finite() && v.min_element() > 0.999);
+    }
+    #[test]
+    fn hdr_output_keeps_the_sdr_picture_below_each_knee_and_rolls_highlights_to_the_headroom() {
+        for curve in [Curve::Film, Curve::Neutral, Curve::Linear] {
+            let grade = Grade { curve, ..Default::default() };
+            let sdr = grade.compile();
+            assert_eq!(sdr.headroom(), 0.);
+            // One or less is SDR, bit for bit.
+            assert_eq!(sdr.with_headroom(1.).params[4], sdr.params[4]);
+            for headroom in [1.5, 2., 4., 16.] {
+                let hdr = sdr.with_headroom(headroom);
+                assert_eq!(hdr.headroom(), headroom);
+                let mut prior = Vec3::ZERO;
+                for i in 0..20000 {
+                    let x = (i as f32 * 0.0012).exp2() - 1.;
+                    let input = vec3(x, x * 0.7, x * 0.05);
+                    let a = sdr.apply(input, 1., 0.);
+                    let b = hdr.apply(input, 1., 0.);
+                    assert!(b.cmpge(prior - 1e-5).all(), "{curve:?} {headroom} falls at {x}");
+                    assert!(b.max_element() <= headroom + 1e-4, "{curve:?} {headroom} passes its peak at {x}");
+                    // Below the knee both modes display the same value.
+                    let knee = match curve {
+                        Curve::Film => FILM_KNEE / 0.87,
+                        Curve::Neutral => NEUTRAL_KNEE,
+                        Curve::Linear => 1. / 1.014,
+                    };
+                    if x <= knee {
+                        for (p, q) in a.to_array().into_iter().zip(b.to_array()) {
+                            assert!((srgb(p) - srgb_extended(q)).abs() < 1e-6, "{curve:?} {headroom} differs at {x}");
+                        }
+                    }
+                    // Above it HDR is never dimmer than SDR. It may keep more
+                    // colour: the neutral curve fades less toward white.
+                    assert!(b.max_element() >= a.max_element().min(1.) - 1e-5, "{curve:?} {headroom} dims at {x}");
+                    assert!(luma(b) >= luma(a.min(Vec3::ONE)) - 1e-5, "{curve:?} {headroom} darkens at {x}");
+                    prior = b;
+                }
+                // A bright source uses most of the headroom, a white wall little of it.
+                let source = hdr.apply(Vec3::splat(200.), 1., 0.).x;
+                assert!(source > 0.85 * headroom && source <= headroom);
+                if curve == Curve::Film {
+                    let wall = hdr.apply(Vec3::splat(0.9), 1., 0.).x;
+                    assert!(wall < 1.1, "{headroom}: a lit wall reaches {wall}");
+                }
+            }
+        }
+        // The encoding continues the sRGB curve above white.
+        assert_eq!(srgb_extended(1.), srgb(1.));
+        assert!((srgb_extended(4.) - 1.825).abs() < 1e-3);
+        assert_eq!(Grade::default().compile().with_headroom(1000.).headroom(), MAX_HEADROOM);
+    }
+    #[test]
+    fn hdr_gamma_and_contrast_keep_their_sdr_meaning_and_highlights_stay_linear() {
+        let grade = Grade { curve: Curve::Linear, gamma: 1.6, contrast: 1.2, gain: [0.9, 1., 1.1], ..Default::default() };
+        let sdr = grade.compile();
+        let hdr = sdr.with_headroom(4.);
+        for x in [0.02, 0.1, 0.18, 0.4, 0.6] {
+            let (a, b) = (sdr.apply(Vec3::splat(x), 1., 0.), hdr.apply(Vec3::splat(x), 1., 0.));
+            assert!((a - b).abs().max_element() < 1e-6);
+        }
+        // Above white the gamma no longer bends the value: contrast and gain still apply.
+        let v = hdr.apply(Vec3::splat(2.), 1., 0.);
+        let expected = ((2. - 0.18) * 1.2 + 0.18) * vec3(0.9, 1., 1.1);
+        assert!((v - expected).abs().max_element() < 1e-5, "{v}");
+        assert_eq!(hdr.apply(Vec3::splat(100.), 1., 0.), Vec3::splat(4.));
     }
     #[test]
     fn lens_coc_and_view_interpolation_are_bounded() {

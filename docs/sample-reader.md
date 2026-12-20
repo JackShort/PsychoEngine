@@ -58,7 +58,7 @@ python3 -B tests/sample-reader.py --engine target/release/engine --client target
 The fixture authors one stereo signal with loud guard samples outside its crop. It tests exact loop boundaries, a bad crop, missing data, a DSP library, rate automation, 137-frame stream packets, the film mixer, a 44.1 kHz device context and rejection of a changed delivery file.
 
 
-The [184b result](evidence/sample-reader-184b.json) matched native and Wasm PCM16 hashes. Packetized output and the offline film mixer both matched the reference float samples exactly across 48,000 stereo frames. A live 44.1 kHz AudioWorklet retained one active reader through five wraps and the speed change.
+The 184b run matched native and Wasm PCM16 hashes. Packetized output and the offline film mixer both matched the reference float samples exactly across 48,000 stereo frames. A live 44.1 kHz AudioWorklet retained one active reader through five wraps and the speed change.
 
 
 ## Audition another recording

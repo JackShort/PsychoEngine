@@ -23,9 +23,9 @@ The first probe reproduces the [motion sweep](motion-sweep.md#streaming-coverage
 
 For a paired comparison add `--reference=target/foliage-before` using the same web player, scene, gameplay bytecode and detail pages. The comparison requires identical fully loaded masks and triangle counts. Every view must have no increase at any interior threshold, in uncovered area or in excess pixels. At least one interior count must improve.
 
-## Paired WebGPU evidence
+## Paired WebGPU measurements
 
-The [paired measurements and page hashes](evidence/foliage.json) used the player and pages from sealed build `67bd8705644a44fe6b35`. The candidate was an offline replacement of just the foundation geometry and its index in a separate test copy. The shared-ID view named `coping` also sees the forest. On its original Standard bearing all 25 missing pixels were on needle materials 53 and 54. Loading only the imports page produced none of those holes.
+The paired measurements used the player and pages from sealed build `67bd8705644a44fe6b35`. The candidate was an offline replacement of just the foundation geometry and its index in a separate test copy. The shared-ID view named `coping` also sees the forest. On its original Standard bearing all 25 missing pixels were on needle materials 53 and 54. Loading only the imports page produced none of those holes.
 
 | Subject | First bearing, Standard | All 15, Standard | First bearing, Compact | All 15, Compact |
 |---|---:|---:|---:|---:|
@@ -45,7 +45,7 @@ Pixels farther inside the silhouette get more weight. Each overlapping leaf gets
 
 ### Measurements with the SDK 206 player
 
-The [paired measurements](evidence/g10-crown-support.json) compare an isolated Four Banners scenery packet with a variant that changes only the foundation and scene index. The cooker kept all 134 existing beech support quads and copied 134 more from the same 7,010-quad source. An independent check matched every copied triangle to its resident vertices, including UVs, normal, tint, material and tag. It also compared 31,645 unchanged coarse and other support triangles. The resident canopy packet stayed byte-identical.
+The paired measurements compare an isolated Four Banners scenery packet with a variant that changes only the foundation and scene index. The cooker kept all 134 existing beech support quads and copied 134 more from the same 7,010-quad source. An independent check matched every copied triangle to its resident vertices, including UVs, normal, tint, material and tag. It also compared 31,645 unchanged coarse and other support triangles. The resident canopy packet stayed byte-identical.
 
 The counts below compare the waiting beech silhouette with the fully resident one. Silhouette XOR counts all missing and excess pixels. Each bearing contributes three observations with different wind or time settings. Repeated upload orders count once.
 
@@ -57,11 +57,11 @@ The counts below compare the waiting beech silhouette with the fully resident on
 | Compact | 23 | 23,492 → 18,864 | 1,024 → 618 | 3 → 0 | 618,081 → 602,441 |
 | Standard | 19 | 18,725 → 14,828 | 773 → 516 | 8 → 8 | 513,183 → 499,997 |
 
-For every bearing and wind sample, the exterior count, loaded mask hash and loaded triangle count stayed the same. No interior count increased. The 19-sector check retained all 8 misses among 1,444 deep pixels. Its five-pixel count improved. The record identifies each bearing with a deep miss.
+For every bearing and wind sample, the exterior count, loaded mask hash and loaded triangle count stayed the same. No interior count increased. The 19-sector check retained all 8 misses among 1,444 deep pixels. Its five-pixel count improved.
 
 Each affected near tree submitted 268 more triangles while waiting for details. The original bearing had three such instances. The isolated foundation gained 20,368 raw bytes. Across the foundation and scene index the Rust packers measured 7,653 extra gzip bytes or 13,728 extra Brotli bytes. The Node probe uses a different gzip encoder. A separate full scenery cook included the opaque wall changes. Together the two changes added 31,129 raw bytes, 13,461 gzip bytes and 10,360 Brotli bytes across those two files. The figures exclude other startup resources. The comparison used matching compiler settings and kept all 24,950 ordinary triangles unchanged. An optimized single-threaded native replay under concurrent load took about two additional seconds of offline work on this crown.
 
-These samples cannot guarantee coverage at arbitrary angles. A software check on 448 unseen synthetic views found 413 deep misses before and 252 after, normalized to a height of 320 px. A further test applied the chosen cards to all 16 placements at 24 views each. Deep misses fell from 68 to 47 on each profile. All 16 placements improved in aggregate over 5 px. The measurement record lists the software estimates separately.
+These samples cannot guarantee coverage at arbitrary angles. A software check on 448 unseen synthetic views found 413 deep misses before and 252 after, normalized to a height of 320 px. A further test applied the chosen cards to all 16 placements at 24 views each. Deep misses fell from 68 to 47 on each profile. All 16 placements improved in aggregate over 5 px.
 
 Run `cargo test -j1 -p art --features cook refinement::foliage::` for eligibility, opacity, projection and budget checks. Use fresh output directories for each sweep with the commands above. Add `--sectors=17` for both upload orders, then `--sectors=23 --reverse=0 --material=0` for the one-order stress test. The independent check replaces 23 with 19. The geometry check below reads the two app directories directly.
 
@@ -77,7 +77,7 @@ The current selector can add a few upper leaves to the 268-card result above. It
 
 The extra 64 projections sample elevations from about 26° to 64°. The selector scores interior loss without favoring a vertical trunk. Conservative scanline spans reduce the number of raster samples. The two dense passes share the limit of 268,435,456 actual samples and 1.5 million hits. The first pass also retains its original bounding-box budget. If the upper pass exhausts a limit, its candidate leaves do not enter the packet.
 
-The [upper-canopy measurements](evidence/g10-crown-upper.json) retain the earlier pair as controls. In this scene the existing three allocations left 88, 112 and 112 bytes unused. Two more complete source quads cost 304 bytes. Leaf support now totals **73,720 of 73,728 bytes**. Those last eight bytes represent unused capacity for this cook. Other projects can retain the full prior allocation. The change adds four triangles per affected waiting tree, up to twelve in a measured view. It changes neither ordinary distance ranges nor loaded pages.
+The upper-canopy measurements retain the earlier pair as controls. In this scene the existing three allocations left 88, 112 and 112 bytes unused. Two more complete source quads cost 304 bytes. Leaf support now totals **73,720 of 73,728 bytes**. Those last eight bytes represent unused capacity for this cook. Other projects can retain the full prior allocation. The change adds four triangles per affected waiting tree, up to twelve in a measured view. It changes neither ordinary distance ranges nor loaded pages.
 
 | Check | Views | Profile | Missed over 5 px | Missed over 9 px |
 | --- | ---: | --- | ---: | ---: |
@@ -94,7 +94,7 @@ The native replay used 165,427,777 raster samples for all 448 projections. Two i
 
 ## Ground cover and grazing views
 
-The [paired surface study](evidence/g10-surfaces.json) uses an isolated Witchlight shrine, the summit's terrain and its HDR environment. The comparison keeps the same cooked materials and simulation state. The card geometry is generated by the player. These are ground plants that are always resident. They have their own object ID, 1002.
+The paired surface study uses an isolated Witchlight shrine, the summit's terrain and its HDR environment. The comparison keeps the same cooked materials and simulation state. The card geometry is generated by the player. These are ground plants that are always resident. They have their own object ID, 1002.
 
 A named `terrain.surfaces.cover` rectangle can cut through the leaf artwork. One Wild Grass crop already had opaque texels on 93% of its right edge in the 512 px atlas. Changing only the mip level could never remove that edge. The player now aligns the foot of each spray with the terrain and narrows it in proportion to the tuft's aspect ratio. Wind bends the tips while roots remain anchored. The normal's spare byte encodes the card width coordinate. Vertex occlusion varies from 163 to 255 along its length. Those two coordinates feather the exposed sides and stagger the tips in every coverage test, including shadows. The vertex count, stride, index count, bindings and texture budget stay the same.
 
@@ -145,7 +145,7 @@ Use `--compact=1` in both runs and separate output paths for Compact. To select 
 
 ### Matched WebGPU measurements
 
-The [48-pair report](evidence/g10-leaf-light.json) uses the same archived Four Banners scenery on players 188 and 192. The camera, simulation digest, visible target material masks and geometry counts matched for every pair. The second player also contains other code changes. An isolated run with the new leaf shader on player 188 gave the same aggregate luma figures to two decimal places. PNG hashes can vary across repeated captures, so the acceptance checks use the visible masks and report the measured brightness.
+The 48-pair comparison uses the same archived Four Banners scenery on players 188 and 192. The camera, simulation digest, visible target material masks and geometry counts matched for every pair. The second player also contains other code changes. An isolated run with the new leaf shader on player 188 gave the same aggregate luma figures to two decimal places. PNG hashes can vary across repeated captures, so the acceptance checks use the visible masks and report the measured brightness.
 
 | Profile and surface | Visible samples | Mean display luma | Standard deviation |
 | --- | ---: | ---: | ---: |
@@ -193,7 +193,7 @@ Run `python3 -B tests/foliage-atlas.py --engine target/release/engine --client t
 
 ### Atlas study
 
-The [paired report](evidence/g10-cutout-atlas.json) uses the archived Four Banners geometry. A private cooker matched the staged UVs on all 512 foundation and 2,352 detail vertices in this material. At the near opacity threshold of 75, the total source samples included by the crops rose from 52,119 to all 54,472 on the 512 tile and from 14,172 to all 14,759 at 256. Side and top contacts in the outer two texels at 512 fell from 663 to zero. At 256 the one-texel contacts fell from 177 to zero. The bottom stem intentionally reaches the card foot.
+The paired study uses the archived Four Banners geometry. A private cooker matched the staged UVs on all 512 foundation and 2,352 detail vertices in this material. At the near opacity threshold of 75, the total source samples included by the crops rose from 52,119 to all 54,472 on the 512 tile and from 14,172 to all 14,759 at 256. Side and top contacts in the outer two texels at 512 fell from 663 to zero. At 256 the one-texel contacts fell from 177 to zero. The bottom stem intentionally reaches the card foot.
 
 The second measurement concerns switching geometry as pages arrive. Each delayed object-ID mask is compared with its **own** resident mask, which also changes with the new UVs. Each sector includes two wind times and a still-air control. The conifer has no delayed-detail change in Compact at the isolated camera, so the shared forest ID is also measured. The forest can include unrelated objects.
 
@@ -238,7 +238,7 @@ Use [`asset.inspect` with `variants:true`](fab.md#generated-material-identity) o
 
 This earlier shading study used the original support geometry. The [dense crown study](#extra-source-leaves-on-dense-crowns) above keeps that shading and tests the extra leaves separately.
 
-The [comparison record](evidence/g10-broadleaf-response.json) covers verified standalone packages of the existing Four Banners source. Both used the same archived client. At WebGPU shader creation the private test harness supplied the new material selection to the treatment. An older experiment that changed the coverage mask was rejected. On the 23-sector sweep it increased the deepest misses from three to four on each profile and increased the total silhouette differences.
+The comparison covers verified standalone packages of the existing Four Banners source. Both used the same archived client. At WebGPU shader creation the private test harness supplied the new material selection to the treatment. An older experiment that changed the coverage mask was rejected. On the 23-sector sweep it increased the deepest misses from three to four on each profile and increased the total silhouette differences.
 
 For the selected shading-only bake, **all 2,052 pairs of GPU observations matched** across the broadleaf, conifer and shared forest ID. These include intermediate and final page sets. The table counts the final page set once per bearing and wind sample. Each number below applies equally to both builds.
 

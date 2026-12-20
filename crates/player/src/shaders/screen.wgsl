@@ -491,7 +491,10 @@ fn shafts(uv:vec2f)->vec3f{
                let fres=.16+.84*pow(1.-nv,4.);
                let dist_fade=1.-smoothstep(50.,72.,d);
                let hit=reflected_hit(p+n*.048,r,select(22,10,f.settings.x!=0u),v.pos.xy);
-               let fallback=ssr_fallback(p+n*.048,r,sky_light(r));
+               // Traced reflections already reached the forward image, so
+               // a missed march keeps it instead of the probe estimate.
+               var fallback=c;
+               if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
                let refl_rgb=mix(fallback,hit.rgb,hit.a);
                let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
                c=mix(c,refl_rgb,strength);
@@ -800,6 +803,10 @@ fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let lift=f.display[2];
     let vignette=1.-f.display[3].x*(.654*r2*r2+.11*r2);
     let v=max(vec3f(0.),input_rgb*(f.grade.y*vignette)*balance.rgb);
+    // Zero for SDR, else the multiple of SDR white an HDR surface reaches.
+    // world::grading::Transform::apply is the reference for both.
+    let headroom=f.display[4].w;
+    if headroom>1.{return hdr_display_rgb(v,headroom);}
     var mapped=v;
     if balance.w==0.{
         mapped=sat3((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14));
@@ -816,6 +823,30 @@ fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let tinted=max(vec3f(0.),mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb);
     if lift.w==1.{return sat3(tinted);}
     return pow(sat3(tinted),vec3f(lift.w));
+}
+fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
+    let gain=f.display[1];
+    let lift=f.display[2];
+    var mapped=v;
+    if f.display[0].w==0.{
+        // Film below 0.48 as in SDR, then a highlight share toward the peak.
+        let e=max(v-vec3f(.48),vec3f(0.));
+        let t=e/(e+.5*headroom);
+        mapped=min((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14),vec3f(1.))+(headroom-1.)*t*t;
+    }else if f.display[0].w==1.{
+        let peak=max(v.r,max(v.g,v.b));
+        if peak>.72{
+            let room=headroom-.72;
+            let cap=headroom-room*room/(peak-(1.44-headroom));
+            let over=peak-cap;
+            mapped=mix(v*(cap/peak),vec3f(cap),over/(over+3.));
+        }
+    }
+    let contrast=f.display[4].y;
+    if contrast!=1.{mapped=(mapped-.18)*contrast+.18;}
+    let tinted=clamp(mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb,vec3f(0.),vec3f(headroom));
+    if lift.w==1.{return tinted;}
+    return select(pow(tinted,vec3f(lift.w)),tinted,tinted>vec3f(1.));
 }
 fn axial_depth(uv:vec2f,ray_distance:f32)->f32{
     let sensor=(uv*2.-1.)*f.optics.w*vec2f(f.screen.z/f.screen.w,1.);

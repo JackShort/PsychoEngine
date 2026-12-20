@@ -4,7 +4,7 @@ import {PadHub,Haptics,ActionQueue,PlayCursor} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence} from './resolution.mjs'
-import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
+import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
@@ -18,6 +18,7 @@ const profile=['compact','standard','mobile'].includes(preferred)?preferred:phon
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
 const currentFrame=()=>presented.at(-1)?.frame??0
 const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
+let outputChoice=outputOptions().output
 function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence.reset(frame)}
 let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
 let cameraArm
@@ -297,6 +298,11 @@ function command(c){
       if(cadence.configure(d.hz,currentFrame())){
         try{localStorage.setItem('game.renderer.cadence',String(d.hz))}catch{}
       }else sample(errors,'Expected frame limit auto, 30, 40, 60, 90 or 120',24)
+      break
+    case 'output':
+      // A new surface format: the worker reconnects and replies 'recovered'.
+      if(storeOutput(d.mode)){outputChoice=d.mode;busy=true;send('output',{output:outputOptions()})}
+      else sample(errors,'Expected output auto, sdr or hdr',24)
       break
     case 'resolution':
       if(resolution.configure(d.scale,currentFrame())){
@@ -615,7 +621,7 @@ function receive({data:d}){
          const change=resolution.update(d,cadence.selected)
          if(change){view.scale=resolution.scale;mark('game-resolution',change)}
       }
-      mark('game-passes',d);telemetry={level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
+      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
    }
    case 'snapshot':{
       d.tick??=d.hud.tick;d.selection=selection;d.camera=camera;d.nextId=nextId
@@ -724,7 +730,7 @@ function step(time,eyes){
  busyCallbacks=heldCallbacks=0
  const activeInput=phase==='playing'?values:undefined
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
-    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected,xr:{supported:xr.supported,active:xr.active}},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:{supported:xr.supported,active:xr.active}},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
  const shape=eyes?headsetShape(eyes.size):view
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
@@ -794,6 +800,8 @@ try{
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  actions()
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
- send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale},[canvas])
+ send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale,renderer:outputOptions()},[canvas])
+ // Moving to a display with another range changes what auto presents.
+ watchRange(output=>{if(output.output==='auto'&&ready){busy=true;send('output',{output})}})
  requestAnimationFrame(loop)
 }catch(e){fatal(e)}

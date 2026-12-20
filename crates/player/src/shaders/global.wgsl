@@ -73,15 +73,17 @@ struct Frame {
     occlusion_range:vec4f, // fade start and end in metres, largest footprint in pixels, reserved
     cluster:vec4u,       // light cluster levels, lights per cell, lights assigned, list words
     cluster_grid:array<vec4f,3>, // per level: origin xz, cell size, half extent
-    cascade:vec4u,       // sun cascades, blocker search taps, filter taps, reserved
-    sun_wide:array<mat4x4f,2>, // distant cascades after sun_near and sun_far
+    cascade:vec4u,       // sun cascades, blocker search taps, filter taps, detail cascade ready
+    sun_wide:array<mat4x4f,3>, // distant cascades after sun_near and sun_far, then the detail cascade
     cascade_pitch:vec4f, // texel size in metres of every cascade
     cascade_depth:vec4f, // metres spanned by clip depth of every cascade
-    soft:vec4f,          // penumbra radius per metre to the blocker, largest radius m, search radius m, reserved
+    soft:vec4f,          // penumbra radius per metre to the blocker, largest radius m, search radius m, detail cascade texel m
     cascade_mid:vec4f,   // clip depth of every cascade's centre
     refraction:vec4f,    // scene taps per glass pixel, smallest thickness m, largest blur in frame heights, largest thickness m
     decal:vec4u,         // decal grid levels, first grid word, first row word, rows
     decal_grid:array<vec4f,3>, // origin x and z, cell size and half extent of each decal level
+    mesh:vec4u,          // traced geometry: first row, instance tree rows, uses, visits per probe ray
+    mesh_reach:vec4f,    // traced reflections: reach m, roughness fade start and end, visits per ray
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

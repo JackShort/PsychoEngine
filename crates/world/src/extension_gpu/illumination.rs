@@ -11,12 +11,16 @@ pub const SUN: &str = include_str!("illumination/sun.wgsl");
 pub const NATIVE_LOCAL: &str = concat!(
     include_str!("illumination/local.wgsl"),
     "\n",
-    include_str!("../../../player/src/shaders/sources.wgsl")
+    include_str!("../../../player/src/shaders/sources.wgsl"),
+    "\n",
+    include_str!("../../../player/src/shaders/trace_walk.wgsl")
 );
 pub const NATIVE_SUN: &str = concat!(
     include_str!("illumination/sun.wgsl"),
     "\n",
-    include_str!("../../../player/src/shaders/light.wgsl")
+    include_str!("../../../player/src/shaders/light.wgsl"),
+    "\n",
+    include_str!("../../../player/src/shaders/area.wgsl")
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

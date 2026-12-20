@@ -15,13 +15,15 @@ fn fragment_overrides_preserve_resource_layouts() {
         "\n",
         world::extension_gpu::illumination::NATIVE_SUN,
         "\n",
+        include_str!("../src/shaders/trace.wgsl"),
+        "\n",
         include_str!("../src/shaders/main.wgsl"),
     ].concat();
     let module = naga::front::wgsl::parse_str(&source).unwrap();
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .unwrap();
-    for entry in ["surface", "model_surface", "transparent"] {
+    for entry in ["surface", "model_surface", "deep_surface", "transparent"] {
         let mut reference = None;
         for mask in [0u32, 1, 2, 4, 8, 16, 31] {
             let mut constants = PipelineConstants::default();

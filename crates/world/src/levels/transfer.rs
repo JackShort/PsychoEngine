@@ -14,6 +14,12 @@ impl Arcade {
         let carry = &request.carry;
         let previous = old.level.as_ref().ok_or("missing prior level")?;
         let level = self.level.as_mut().ok_or("missing level metadata")?;
+        // Frame origins of both sides. A streamed region names its floating
+        // origin. A plain grid names the scene's own cell.
+        let frames = match (old.level.as_ref().and_then(|l| l.stream.as_ref()), level.stream.as_ref()) {
+            (Some(a), Some(b)) => Some((a.origin, b.origin)),
+            _ => None,
+        };
         let rebase = match (
             previous_stage.level.as_ref().and_then(|c| c.cells.as_ref()),
             stage.level.as_ref().and_then(|c| c.cells.as_ref()),
@@ -30,6 +36,11 @@ impl Arcade {
             (None, None, None) if !carry.rebase => None,
             _ => return Err("incompatible grid during level transfer".into()),
         };
+        let target = level.id.clone();
+        let shift = |grid: &cells::Grid, p: [f32; 3]| match frames {
+            Some((from, to)) => cells::Address::new(from, p, grid.size)?.relative(to, grid.size),
+            None => grid.rebase(&previous.id, &target, p),
+        };
         level.entered = tick;
         level.serial = previous
             .serial
@@ -39,8 +50,8 @@ impl Arcade {
         if carry.camera {
             self.camera.clone_from(&old.camera);
             if let Some(grid) = rebase {
-                self.camera.eye = grid.rebase(&previous.id, &level.id, self.camera.eye)?;
-                self.camera.target = grid.rebase(&previous.id, &level.id, self.camera.target)?;
+                self.camera.eye = shift(grid, self.camera.eye)?;
+                self.camera.target = shift(grid, self.camera.target)?;
                 self.camera.validate()?;
             }
         }
@@ -81,7 +92,7 @@ impl Arcade {
             if let Some(v) = place.and_then(|p| p.translation) {
                 pose.translation = v
             } else if let Some(grid) = rebase {
-                pose.translation = grid.rebase(&previous.id, &level.id, pose.translation)?;
+                pose.translation = shift(grid, pose.translation)?;
             }
             if let Some(v) = place.and_then(|p| p.rotation) {
                 pose.rotation = glam::Quat::from_array(v).normalize().to_array()
@@ -119,6 +130,14 @@ impl Arcade {
             for id in self.poses.keys().filter(|k| !carry.entities.contains(*k)) {
                 let n = level.generations.entry(id.clone()).or_default();
                 *n = n.checked_add(1).ok_or("actor generation exhausted")?;
+                // A streamed actor forgets its generation when its cell is
+                // released. The activation tick keeps handles distinct.
+                if frames.is_some() {
+                    *n = (*n).max(tick.checked_add(1).ok_or("actor generation exhausted")?);
+                }
+            }
+            if frames.is_some() {
+                level.generations.retain(|id, _| self.poses.contains_key(id));
             }
         }
         if let Some(plan) = &stage.npc {

@@ -94,14 +94,16 @@ type SceneReply<Q> = Q extends readonly SceneQuery[] ? { [I in keyof Q]:SceneRep
   : Q extends {type:"spots"} ? SpotsReport : SceneHit[]
 /** Spot cone angles are half angles in degrees. The default local axis is [0,0,-1]. */
 interface LightSpot { direction?:Vec3, inner:number, outer:number }
-/** Set point to true to clear an existing cone. Shadow mode is fixed by the authored Light. */
-type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number }
+/** Emitter size in metres. A rect spans local X by Y and emits towards local -Z. */
+type LightSource = {kind:"sphere",radius:number}|{kind:"rect",width:number,height:number}|{kind:"tube",length:number,radius?:number}
+/** Set point to true to clear an existing cone and source to null to return to a point. Shadow mode is fixed by the authored Light. */
+type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null }
   & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
 /** Only the rate (particles per second) and color of an existing emitter can change. */
 interface EmitterEdit { color?:string, rate?:number }
 interface LightSnapshot {
   color:string, radius:number, lumens:number, scattering?:number,
-  spot?:Required<LightSpot>, whenComplete?:string, emissive?:string
+  spot?:Required<LightSpot>, source?:LightSource, whenComplete?:string, emissive?:string
 }
 type EmitterSnapshot = Required<EmitterEdit>
 type ComponentValue<K extends string> = K extends "Body" ? BodySnapshot|null

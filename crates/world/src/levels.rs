@@ -15,6 +15,7 @@ use std::{
 
 pub mod cells;
 pub mod window;
+pub mod stream;
 mod layout;
 pub(crate) mod loader;
 #[cfg(test)]
@@ -79,6 +80,8 @@ pub struct Context {
     pub(crate) inactive_animation:Set<u32>,
     pub lead_ticks: u32,
     pub cancel_input: Option<String>,
+    /// The live region of a streamed world.
+    pub stream: Option<Arc<stream::Region>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,6 +154,9 @@ pub struct Active {
     /// Storage.generations, including the tombstones of unloaded actors.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub generations: Map<String, u32>,
+    /// Live cells, parked actors and the frame origin of a streamed world.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<stream::Live>,
 }
 fn label(s: &str) -> bool {
     valid_id(s) && !matches!(s, "constructor" | "prototype" | "__proto__")
@@ -171,6 +177,7 @@ impl Active {
             pending: None,
             last: None,
             generations,
+            stream: None,
         })
     }
     pub fn summary(&self) -> Value {
@@ -228,7 +235,10 @@ impl Arcade {
             .iter()
             .map(|(id, owner)| {
                 let handle = self.level_handle(stage, id);
-                let status = if owner.as_ref().is_some_and(|v| *v != active.id) {
+                let streamed = active.stream.is_some() && owner.is_some();
+                let status = if streamed {
+                    if self.poses.contains_key(id) { "loaded" } else { "unloaded" }
+                } else if owner.as_ref().is_some_and(|v| *v != active.id) {
                     "unloaded"
                 } else if handle.is_none() && self.poses.contains_key(id) {
                     "inactive"
@@ -249,6 +259,10 @@ impl Arcade {
                 }
             }
         }
+        if let (Some(live), Some(region)) = (&active.stream, &context.stream) {
+            let foci = stream::live_foci(self, region).unwrap_or_default();
+            view["stream"] = live.view(&region.world, &foci);
+        }
         if let (Some(state), Some(plan)) = (&active.cells, &context.cells) {
             view["cell"]["size"] = json!(plan.grid.size);
             view["cell"]["neighbors"] = json!(plan.neighbors);
@@ -260,7 +274,7 @@ impl Arcade {
 
 impl Request {
     fn check(&self, c: &Context, tick: u32, limit: u32) -> Result<u32> {
-        if !c.names.contains(&self.to) {
+        if !c.names.contains(&self.to) && !c.stream.as_ref().is_some_and(|r| r.resolve(&self.to).is_some()) {
             return Err(format!("unknown level {}", self.to));
         }
         if self.carry.rebase && c.cells.is_none(){return Err("carry.rebase needs a level cell grid".into())}
@@ -358,11 +372,17 @@ pub fn config(p: &Project) -> Option<&Config> {
 }
 /// Authoritative projected scene, without presentation-only neighbors.
 pub fn project(p: &Project, id: &str) -> Result<Project> {
+    if stream::enabled(p) {
+        return stream::region::open(p, id).map(|v| v.0);
+    }
     let config = config(p).ok_or("project has no levels")?;
     Layout::new(p, config)?.project(p, config, id)
 }
 /// Render-only projection, including opt-in static scenery in the surrounding cells.
 pub fn presentation(p:&Project,id:&str)->Result<Project>{
+    if stream::enabled(p) {
+        return stream::region::shell(&Arc::new(stream::World::new(Arc::new(p.clone()))?), id);
+    }
     let c=config(p).ok_or("project has no levels")?;
     Layout::new(p,c)?.presentation(p,c,id)
 }
@@ -379,6 +399,14 @@ pub(crate) fn scoped(p: &Project, id: &str) -> Result<(Project, Navigation)> {
     Ok((active, nav))
 }
 pub(crate) fn start(p: &Project, seed: u32, seat: u8) -> Result<(State, Navigation)> {
+    if stream::enabled(p) {
+        let c = config(p).unwrap();
+        let (active, nav, live) = stream::region::open(p, &c.initial)?;
+        let mut state = State::start(&active, &nav, seed, seat)?;
+        let level = state.play.as_mut().and_then(|g| g.level.as_mut()).ok_or("missing streamed level")?;
+        level.stream = Some(live);
+        return Ok((state, nav));
+    }
     if let Some(c) = config(p) {
         let (active, nav) = scoped(p, &c.initial)?;
         let state = State::start(&active, &nav, seed, seat)?;
@@ -392,6 +420,10 @@ pub(crate) fn start(p: &Project, seed: u32, seat: u8) -> Result<(State, Navigati
 /// Construct the active level with a blank runtime. All activation and transfer
 /// checks finish before the owner replaces either gameplay or navigation.
 pub(crate) fn load(p: &Project, id: &str) -> Result<(Arcade, Navigation)> {
+    if stream::enabled(p) {
+        let (active, nav, live) = stream::region::open(p, id)?;
+        return stream::region::arcade(&active, nav, live);
+    }
     let (active, nav) = scoped(p, id)?;
     let stage = nav.stage.as_deref().ok_or("missing level stage")?;
     let game = Arcade::start(
@@ -403,6 +435,11 @@ pub(crate) fn load(p: &Project, id: &str) -> Result<(Arcade, Navigation)> {
 }
 /// Preflight dormant scenes before publication without retaining their state.
 pub fn preflight(p: &Project) -> Result<()> {
+    if stream::enabled(p) {
+        let c = config(p).unwrap();
+        // Named cells are checked by validation. Open the first region.
+        return load(p, &c.initial).map(|_| ()).map_err(|e| format!("game.play.levels.cells.stream: {e}"));
+    }
     if let Some(c) = config(p) {
         for name in c.scenes.keys().filter(|k| **k != c.initial) {
             load(p, name).map_err(|e| format!("game.play.levels.scenes.{name}: {e}"))?;

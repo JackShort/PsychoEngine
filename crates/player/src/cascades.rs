@@ -5,9 +5,18 @@
 use art::*;
 use serde_json::{Value, json};
 
-/// Layers of the distant depth array.
+/// Distant cascades of the depth array.
 pub const DISTANT: usize = 2;
 const WIDTHS: [f32; DISTANT] = [384., 1024.];
+/// Layer of the depth array that holds the detail cascade: a small square
+/// around the near part of the view, finer than the near cascade, drawn
+/// every frame. Shading names it cascade 4.
+pub const DETAIL: usize = DISTANT;
+/// Layers of the depth array.
+pub const LAYERS: usize = DISTANT + 1;
+/// Metres across the detail cascade in every profile, so its texel is
+/// this over the profile's sun map side: 3.9 mm at 2048 texels.
+pub const DETAIL_WIDTH: f32 = 8.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plan {
@@ -17,6 +26,8 @@ pub struct Plan {
     pub interval: [u32; DISTANT],
     /// Blocker search and filter taps of the soft filter, or zero.
     pub taps: [u32; 2],
+    /// Whether the detail cascade is drawn and shaded.
+    pub detail: bool,
 }
 impl Plan {
     pub fn new(compact: bool, offline: bool, cascades: bool, soft: bool) -> Self {
@@ -31,7 +42,7 @@ impl Plan {
             (true, false) => [8, 12],
             (true, true) => [16, 24],
         };
-        Self { distant, interval: if offline { [1, 1] } else if compact { [3, 3] } else { [2, 4] }, taps }
+        Self { distant, interval: if offline { [1, 1] } else if compact { [3, 3] } else { [2, 4] }, taps, detail: false }
     }
     pub fn width(layer: usize) -> f32 {
         WIDTHS[layer]
@@ -61,6 +72,14 @@ impl Plan {
         if self.distant == 0 { 74. } else { WIDTHS[self.distant - 1] * 0.5 }
     }
 }
+/// Centre of the detail cascade: half its width along the view, or the
+/// focus when that is nearer, so a camera close over the ground keeps the
+/// ground it looks at inside the square.
+pub fn detail_center(eye: Vec3, focus: Vec3) -> Vec3 {
+    let ahead = focus - eye;
+    let distance = ahead.length();
+    if distance < 1e-4 { eye } else { eye + ahead * ((0.5 * DETAIL_WIDTH).min(distance) / distance) }
+}
 /// Orthographic light view of a square `width` metres wide around
 /// `center`, snapped to whole texels so a moving focus does not shimmer.
 /// `reach` is how far the view extends toward and away from the sun.
@@ -84,8 +103,14 @@ pub fn report(plan: &Plan, near: f32, side: u32, distant_side: u32) -> Value {
     widths.extend((0..plan.distant).map(Plan::width));
     let texels: Vec<f32> = widths.iter().enumerate().map(|(i, w)| w / if i < 2 { side } else { distant_side } as f32).collect();
     let refresh = &[1, 1, plan.interval[0], plan.interval[1]][..plan.count() as usize];
+    let detail = if plan.detail {
+        json!({"enabled":true,"widthM":DETAIL_WIDTH,"texelM":DETAIL_WIDTH/distant_side as f32,"refreshFrames":1,
+            "centre":"half its width along the view, or the focus when nearer","casters":"the near pair's"})
+    } else {
+        json!({"enabled":false})
+    };
     json!({"cascades":plan.count(),"widthsM":widths,"texelM":texels,"reachM":plan.reach(),
-        "resolution":[side,distant_side],"refreshFrames":refresh,
+        "resolution":[side,distant_side],"refreshFrames":refresh,"detail":detail,
         "filter":if plan.taps[1]>0{"blocker search and variable disk"}else{"fixed comparison"},
         "blockerTaps":plan.taps[0],"filterTaps":plan.taps[1],"softShadows":plan.taps[1]>0})
 }
@@ -138,6 +163,11 @@ mod tests {
         let b = matrix(vec3(texel * 0.2, 0., texel * 0.2), sun, width, 2048, reach(width));
         let (pa, pb) = (a.project_point3(Vec3::ZERO), b.project_point3(Vec3::ZERO));
         assert!((pa.x - pb.x).abs() < 1e-6 && (pa.y - pb.y).abs() < 1e-6);
+        // The detail cascade sits half its width along the view, or on a
+        // nearer focus.
+        assert_eq!(detail_center(Vec3::ZERO, vec3(0., 0., -10.)), vec3(0., 0., -4.));
+        assert_eq!(detail_center(vec3(0., 1.2, 0.), Vec3::ZERO), Vec3::ZERO);
+        assert_eq!(DETAIL_WIDTH / 2048., 0.00390625);
         // The near pair keeps its original matrix.
         assert_eq!(crate::lighting::shadow_matrix(vec3(3., 1., 2.), sun, 148., 2048), matrix(vec3(3., 1., 2.), sun, 148., 2048, 118.));
     }

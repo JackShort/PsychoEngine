@@ -94,6 +94,10 @@ Portable interfaces can display `v.game.level.id`, `v.game.level.pending` and `v
 - The browser player's `inspect().metrics.levels` holds recent loading phases, destination ID, attempt number, activation tick, wait time and GPU preparation time. Timings are observations only. Bound external tests by a wall-clock timeout.
 - For a custom Wasm host, read `Game.levelStatus()` and `Game.levelHeader()`. Use `Game.prepareLevel()` during prefetch. Stage the destination with `Renderer.prepareLevel` before the activation tick. Commit with `Renderer.commitLevel` after the active serial changes. See `web/levels.mjs` for disposal, cancellation, held frames and restore handling. Finish active offline film capture before swapping level resources.
 
+## Streamed worlds
+
+A cell grid with `cells.stream` turns the catalogue into one continuous world. Cells near the focus load and release by distance in a single runtime, and travel needs no transition. `f.level.id` stays the cell the region opened at. `f.level.stream` reports the frame origin, the focus cell, live, pending and released cells with reasons, parked actors and counts of rebases. `level:{to}` accepts any named or implicit cell (`c{x}_{y}_{z}`) and opens a fresh region there. References to cell-owned actors read `loaded` while their actor is present. See [streamed worlds](streaming.md).
+
 ## Verification
 
 Run `cargo test -p world --features compiler --lib levels` and `node tests/levels_stream.mjs`. The Rust tests exercise inactive actors, carry rules, failed first ticks, stable references, timers, NPC memories, save/seek, branching and SDK reload. The worker tests exercise timeout, late responses, allocation rejection and rollback.

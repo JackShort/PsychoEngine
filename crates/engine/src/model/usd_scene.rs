@@ -1818,6 +1818,7 @@ impl<'a> Scene<'a> {
         }
         for (part, look) in parts.into_iter().zip(&looks) {
             source.add(RawPiece {
+                tress: None,
                 vertices: part.vertices,
                 targets: vec![],
                 indices: part.indices,

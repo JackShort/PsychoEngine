@@ -28,6 +28,7 @@ mod rebake;
 #[cfg(any(test, feature = "compiler"))]
 mod regions;
 mod search;
+pub mod tiles;
 mod volume;
 #[cfg(any(test, feature = "compiler"))]
 pub use proof::{Action, Proof};

@@ -184,7 +184,7 @@ impl Visual {
             .shading
             .is_some_and(|v| !v.valid() || self.kind == "group")
         {
-            return Err("Shading belongs on geometry. Expected weight and roughness in [0,1], ior in [1,2.5]".into());
+            return Err("Shading belongs on geometry. Expected weight and roughness in [0,1], ior in [1,2.5] and skinSpecular in [0,1] on skin only".into());
         }
         if self.uv_meters.is_some_and(|m| {
             !matches!(

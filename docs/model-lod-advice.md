@@ -82,5 +82,5 @@ Advice covers the conventional path. An eligible scene placement can use a separ
 
 ## Measured results
 
-In [six private adoption checks](evidence/model-lod-advice.json), every accepted payload matched its preview after stable-ID replacement. The After Hours window fell from 1,016 to 1,015 startup triangles and from 88,808 to 78,116 raw stream bytes. Four-view silhouette mismatch fell from 47.31% to 0.97%. A ship with a 30,000-face cap produced a verified 14,239-face option. Its original 7,000-face cap returned `noFit` for the requested quality. These are CPU and asset checks. The [earlier browser observations](evidence/model-uv.json) cover a different set of manually selected budgets.
+In six private adoption checks, every accepted payload matched its preview after stable-ID replacement. The After Hours window fell from 1,016 to 1,015 startup triangles and from 88,808 to 78,116 raw stream bytes. Four-view silhouette mismatch fell from 47.31% to 0.97%. A ship with a 30,000-face cap produced a verified 14,239-face option. Its original 7,000-face cap returned `noFit` for the requested quality. These are CPU and asset checks. The [earlier browser observations](models.md#recover-a-distorted-startup-mesh) cover a different set of manually selected budgets.
 

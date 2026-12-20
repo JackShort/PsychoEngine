@@ -877,6 +877,7 @@ impl Source {
                 }
             };
             self.add(RawPiece {
+                tress: None,
                 vertices,
                 targets: vec![],
                 indices,

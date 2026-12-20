@@ -269,6 +269,10 @@ pub struct Light {
     #[serde(default,skip_serializing_if="Option::is_none")] pub spot:Option<crate::illumination::Spot>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub shadow:Option<crate::illumination::Shadow>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub scattering:Option<f32>,
+    /// Size and shape of the emitter. A point light without one.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub source:Option<crate::illumination::Source>,
+    /// A spot's photometric or projected distribution, from a profile asset.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub profile:Option<crate::illumination::Profile>,
     /// Optional source of the switch and the lamp mesh to drive with it.
     #[serde(default,rename="whenComplete",skip_serializing_if="Option::is_none")] pub when_complete:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub emissive:Option<String>,
@@ -295,8 +299,22 @@ pub struct Decal {pub size:[f32;3],pub color:String,
     /// Fraction of the footprint, from the rim inward, over which it fades.
     #[serde(default="decal_edge")]pub edge:f32,
     /// Replaces the roughness of the surface under the decal.
-    #[serde(default,skip_serializing_if="Option::is_none")]pub roughness:Option<f32>}
+    #[serde(default,skip_serializing_if="Option::is_none")]pub roughness:Option<f32>,
+    /// A named surface painted through the box: its colour times `color`,
+    /// its opacity, normal, roughness and metalness.
+    #[serde(default,skip_serializing_if="Option::is_none")]pub texture:Option<String>,
+    /// Replaces the metalness of the surface under the decal.
+    #[serde(default,skip_serializing_if="Option::is_none")]pub metallic:Option<f32>,
+    /// Strength of the texture's normal map, 0 to 2.
+    #[serde(default="decal_normal",skip_serializing_if="is_one")]pub normal:f32,
+    /// Light the decal gives off, as a multiple of its colour, or of the
+    /// colour of `emissive` when that names a surface.
+    #[serde(default,skip_serializing_if="is_zero")]pub emission:f32,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub emissive:Option<String>}
 fn decal_opacity()->f32{1.}
+fn decal_normal()->f32{1.}
+fn is_one(v:&f32)->bool{*v==1.}
+fn is_zero(v:&f32)->bool{*v==0.}
 fn decal_shape()->String{"box".into()}
 fn decal_edge()->f32{0.1}
 impl Decal {
@@ -304,7 +322,10 @@ impl Decal {
     pub fn valid(&self)->bool{
         valid_color(&self.color)&&self.size.iter().all(|v|(0.01..=64.).contains(v))&&(0.0..=1.).contains(&self.opacity)
             &&matches!(self.shape.as_str(),"box"|"disc")&&(0.0..=1.).contains(&self.edge)&&self.roughness.is_none_or(|v|(0.0..=1.).contains(&v))
+            &&self.metallic.is_none_or(|v|(0.0..=1.).contains(&v))&&(0.0..=2.).contains(&self.normal)&&(0.0..=128.).contains(&self.emission)
     }
+    /// Surfaces the decal reads, in the order texture, emissive.
+    pub fn surfaces(&self)->impl Iterator<Item=&String>{self.texture.iter().chain(&self.emissive)}
 }
 
 pub fn valid_id(s:&str)->bool{
@@ -426,6 +447,8 @@ impl Project {
                 }
                 check(l.scattering.is_none_or(|g|(0.0..=4.).contains(&g)),"light.scattering",id,"Use an in-scattering gain in 0–4");
                 check(l.spot.as_ref().is_none_or(|s|s.valid()),"light.spot",id,"Use a nonzero local direction and 0 ≤ inner < outer ≤ 89 degrees");
+                if let Some(Err(message))=l.source.as_ref().map(|s|s.check(l.radius,l.spot.is_some())){check(false,"light.source",id,message)}
+                check(l.profile.as_ref().is_none_or(|q|l.spot.is_some()&&q.roll.is_finite()&&q.roll.abs()<=360.&&self.assets.get(&q.asset).is_some_and(|a|a.format=="profile")),"light.profile",id,"A profile needs a spot light, a roll within ±360° and an imported profile asset");
                 check(valid_color(&l.color)&&(0.1..=100.).contains(&l.radius)&&(0.0..=200000.).contains(&l.lumens),"light.range",id,"Invalid light units");
             }
             if let Some(d)=&c.collider{check(d.radius>0.&&d.radius<=40.,"collider.radius",id,"Radius outside (0,40]")}
@@ -443,6 +466,7 @@ impl Project {
             if let Some(d)=&c.decal{
                 decals+=1;
                 check(d.valid(),"decal.bounds",id,"Invalid decal settings");
+                check(d.surfaces().all(|s|self.assets.get(s).is_some_and(|a|a.format=="surface")),"decal.texture",id,"A decal texture or emissive map must name a surface asset");
                 check(decals<=Decal::LIMIT,"decal.capacity",id,"Scene has more than 256 decals");
             }
             if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&(0.0..=500.).contains(&d.rate),"emitter.bounds",id,"Invalid emitter settings");

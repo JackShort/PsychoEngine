@@ -28,7 +28,7 @@ pub struct Instances{
     pub triangles:usize
 }
 impl Instances{
-    pub fn new(d:&Device,groups:&[Prototype],forest:&[art::refinement::Group])->Result<Self,String>{
+    pub fn new(d:&Device,groups:&[Prototype],forest:&[art::refinement::Group],output:usize)->Result<Self,String>{
         let n=groups.iter().map(|g|g.instances.len()).sum::<usize>();
         if n>50000||groups.len()>512||groups.iter().any(|g|g.instances.iter().any(|v|{
            let m=Mat4::from_cols_array(&v.matrix);
@@ -42,7 +42,7 @@ impl Instances{
             for v in &g.instances{jobs.add(group,v.tag);}
             Some(base)
         }).collect();
-        let cuts=Cuts::new(d,forest,&jobs,true)?;
+        let cuts=Cuts::new(d,forest,&jobs,true,output)?;
         Ok(Self{buffer,cuts,jobs,cluster_base,items:Vec::with_capacity(n*2+1),batches:vec![],shadows:vec![],distant:[vec![],vec![]],focus:Vec3::ZERO,reach:[0.;2],pair:0.,draws:0,fine:0,count:n,deferred:0,peak:0.,requests:vec![],triangles:0})
     }
     pub fn update(&mut self,q:&Queue,groups:&[Prototype],clusters:&[Cluster],sight:Sight<'_>){
@@ -133,6 +133,6 @@ impl Instances{
         p.set_index_buffer(source.slice(..),wgpu::IndexFormat::Uint32);
         let batch=if shadow{&self.shadows}else{&self.batches};
         for item in batch{p.draw_indexed(item.indices.clone(),0,item.placements.clone())}
-        if !shadow&&let Some(c)=&self.cuts{c.draw(p,&self.buffer,std::mem::size_of::<Object>()as u64)}
+        if !shadow&&let Some(c)=&self.cuts{c.draw(p,&self.buffer,std::mem::size_of::<Object>()as u64,None)}
     }
 }

@@ -1,0 +1,301 @@
+//! Desktop entry points for the same renderer. Nothing here is compiled into
+//! the browser module. The page hands over an OffscreenCanvas and lets the
+//! browser drive promises; a native host hands over a window and waits here.
+use super::*;
+use std::{
+    future::Future,
+    task::{Context as Task, Poll, Waker},
+    time::Duration,
+};
+
+/// Any window wgpu can present to, for example `Arc<winit::window::Window>`.
+pub type Canvas = w::SurfaceTarget<'static>;
+pub(super) fn surface_target(canvas: Canvas) -> w::SurfaceTarget<'static> {
+    canvas
+}
+
+/// Present in the same encoding as a browser canvas: the shaders write
+/// display-referred values to a non-sRGB 8-bit target. Fall back to the
+/// adapter's preference, which the present pass also understands.
+pub(super) fn surface_config(
+    output: &w::Surface<'static>,
+    adapter: &w::Adapter,
+    mut config: w::SurfaceConfiguration,
+) -> w::SurfaceConfiguration {
+    let caps = output.get_capabilities(adapter);
+    if let Some(format) = [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm]
+        .into_iter()
+        .find(|f| caps.formats.contains(f))
+    {
+        config.format = format;
+    }
+    // Optional. Only `capture` reads a presented frame back.
+    if caps.usages.contains(w::TextureUsages::COPY_SRC) {
+        config.usage |= w::TextureUsages::COPY_SRC;
+    }
+    config
+}
+
+/// Let a device that asks for ray queries use them (ray_query.rs): wgpu
+/// still calls them experimental and wants the caller's word.
+pub(super) fn ray_queries(descriptor: &mut w::DeviceDescriptor<'_>, adapter: &w::Adapter) {
+    if descriptor.required_features.contains(w::Features::EXPERIMENTAL_RAY_QUERY) {
+        // SAFETY: wgpu asks the caller to accept that its experimental ray
+        // queries may have bugs. They trace only the probe update pass,
+        // and PSYCHOENGINE_RAY_QUERY=off turns them off.
+        descriptor.experimental_features = unsafe { w::ExperimentalFeatures::enabled() };
+        descriptor.required_limits = descriptor.required_limits.clone().using_acceleration_structure_values(adapter.limits());
+    }
+}
+
+/// Run a renderer future to completion. Adapter, device and error-scope
+/// futures are already resolved on native backends. A buffer mapping
+/// completes while its device is polled.
+pub(super) fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut task = Task::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut task) {
+            return value;
+        }
+        match device {
+            Some(d) => {
+                let _ = d.poll(w::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_millis(4)),
+                });
+            }
+            None => std::thread::yield_now(),
+        }
+    }
+}
+
+pub(super) async fn mapped(buffer: &Buffer) -> JsResult<Vec<u8>> {
+    let state = Arc::new(Mutex::new(None));
+    let slot = state.clone();
+    buffer.map_async(w::MapMode::Read, .., move |result| {
+        *slot.lock().unwrap() = Some(result);
+    });
+    std::future::poll_fn(|_| match state.lock().unwrap().take() {
+        Some(result) => Poll::Ready(result),
+        None => Poll::Pending,
+    })
+    .await
+    .map_err(err)?;
+    let bytes = buffer.slice(..).get_mapped_range().map_err(err)?.to_vec();
+    buffer.unmap();
+    Ok(bytes)
+}
+
+/// One presented frame copied before it reaches the display.
+pub(super) struct Capture {
+    pending: bool,
+    frame: Option<(Buffer, u32, u32, u32, TextureFormat)>,
+}
+
+/// Tightly packed RGBA8 rows, top to bottom, exactly as presented. An
+/// extended-range frame is clipped at SDR white here, and `extended` keeps
+/// its encoded RGB, three floats a pixel, where 1 is SDR white.
+pub struct Image8 {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub extended: Vec<f32>,
+}
+
+fn copy_presented(
+    device: &Device,
+    queue: &Queue,
+    config: &w::SurfaceConfiguration,
+    capture: &mut Option<Capture>,
+    texture: &w::Texture,
+) {
+    let Some(capture) = capture.as_mut().filter(|c| c.pending) else {
+        return;
+    };
+    capture.pending = false;
+    if !config.usage.contains(w::TextureUsages::COPY_SRC) {
+        return;
+    }
+    let (width, height) = (texture.width(), texture.height());
+    let pitch = (width * crate::output::texel_bytes(config.format)).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let output = empty(
+        device,
+        "presented frame",
+        w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        (pitch * height) as usize,
+    );
+    let mut cmd = device.create_command_encoder(&Default::default());
+    cmd.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &output,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: None,
+            },
+        },
+        w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([cmd.finish()]);
+    capture.frame = Some((output, width, height, pitch, config.format));
+}
+
+fn read_presented(device: &Device, capture: &mut Option<Capture>) -> JsResult<Option<Image8>> {
+    let Some((buffer, width, height, pitch, format)) = capture.as_mut().and_then(|c| c.frame.take())
+    else {
+        return Ok(None);
+    };
+    let data = wait(Some(device), mapped(&buffer))?;
+    let swap = matches!(
+        format,
+        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
+    );
+    if format == TextureFormat::Rgba16Float {
+        let extended = crate::output::decode(&data, width, pitch, format);
+        let rgba = extended
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 1.].map(|v| (v.clamp(0., 1.) * 255.).round() as u8))
+            .collect();
+        return Ok(Some(Image8 { width, height, rgba, extended }));
+    }
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for row in data.chunks_exact(pitch as usize) {
+        for px in row[..(width * 4) as usize].chunks_exact(4) {
+            rgba.extend_from_slice(&if swap {
+                [px[2], px[1], px[0], 255]
+            } else {
+                [px[0], px[1], px[2], 255]
+            });
+        }
+    }
+    Ok(Some(Image8 {
+        width,
+        height,
+        rgba,
+        extended: vec![],
+    }))
+}
+
+impl Renderer {
+    /// Create the device, pipelines and resident world for a window.
+    /// Arguments match `Renderer.connect` on the page, `options` included.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        canvas: impl Into<Canvas>,
+        game: &Game,
+        manifest_text: String,
+        base: Vec<u8>,
+        human: Vec<u8>,
+        horse: Vec<u8>,
+        compact: bool,
+        width: u32,
+        height: u32,
+        scale: f32,
+        fixed_products: bool,
+        resolve: Option<[u32; 2]>,
+        options: Option<String>,
+    ) -> JsResult<Self> {
+        let (rw, rh) = resolve.map_or((None, None), |[x, y]| (Some(x), Some(y)));
+        wait(
+            None,
+            Self::assemble(
+                canvas.into(),
+                game,
+                manifest_text,
+                base,
+                human,
+                horse,
+                compact,
+                width,
+                height,
+                scale,
+                Some(fixed_products),
+                rw,
+                rh,
+                options,
+            ),
+        )
+    }
+    /// Run pending map callbacks: pass timers, plugin clocks and counters.
+    pub fn pump(&self) {
+        let _ = self.device.poll(w::PollType::Poll);
+    }
+    pub fn background_slice(&mut self, data: &crate::shared::Packet, offset: u32) -> JsResult<u32> {
+        self.background_rows(data, offset)
+    }
+    pub fn material_slice(
+        &mut self,
+        slot: u32,
+        edge: u32,
+        data: &crate::shared::Packet,
+        offset: u32,
+    ) -> JsResult<u32> {
+        self.material_rows(slot, edge, data, offset)
+    }
+    /// Stage a level package and wait for its validation scopes.
+    pub fn prepare_level_now(
+        &self,
+        game: &Game,
+        id: String,
+        manifest_text: String,
+        base: Vec<u8>,
+        coarse: Vec<u8>,
+        sky: Vec<u8>,
+    ) -> JsResult<PreparedLevel> {
+        wait(
+            Some(&self.device),
+            self.prepare_level(game, id, manifest_text, base, coarse, sky),
+        )
+    }
+    /// Copy the next presented frame. A no-op where the surface cannot be read.
+    pub fn request_capture(&mut self) {
+        self.capture = Some(Capture {
+            pending: true,
+            frame: None,
+        });
+    }
+    /// The live output mode, as `report()["output"]` gives it, without a
+    /// whole report.
+    pub fn output_report(&self) -> serde_json::Value {
+        self.output_mode.status(&self.config, self.clock.as_ref())
+    }
+    pub(super) fn record_capture(&mut self, texture: &w::Texture) {
+        copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture)
+    }
+    /// The frame copied since `request_capture`, if it has been presented.
+    pub fn take_capture(&mut self) -> JsResult<Option<Image8>> {
+        read_presented(&self.device, &mut self.capture)
+    }
+}
+
+impl planar::PlanarRenderer {
+    pub fn open(canvas: impl Into<Canvas>, compact: bool, width: u32, height: u32) -> JsResult<Self> {
+        wait(None, Self::assemble(canvas.into(), compact, width, height))
+    }
+    pub fn pump(&self) {
+        let _ = self.device.poll(w::PollType::Poll);
+    }
+    pub fn request_capture(&mut self) {
+        self.capture = Some(Capture {
+            pending: true,
+            frame: None,
+        });
+    }
+    pub(super) fn record_capture(&mut self, texture: &w::Texture) {
+        copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture)
+    }
+    pub fn take_capture(&mut self) -> JsResult<Option<Image8>> {
+        read_presented(&self.device, &mut self.capture)
+    }
+}

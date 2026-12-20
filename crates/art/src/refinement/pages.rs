@@ -70,7 +70,14 @@ impl Packed<crate::Vertex> {
 #[derive(Default, Clone, Copy)]
 struct Use {
     placements: usize,
+    /// A placement whose transform the simulation drives. Presentation
+    /// only: the hierarchy follows the interpolated matrix like any rigid
+    /// draw and never reaches collision or replay.
     moving: bool,
+    /// A clip poses the model's joints, or moves its nodes rigidly.
+    clip: bool,
+    /// A bound deformation rewrites the vertices themselves.
+    deformed: bool,
     blend: bool,
 }
 
@@ -78,7 +85,9 @@ struct Use {
 pub(crate) struct Budget {
     placed_nodes: usize,
     indirect: usize,
-    output: usize,
+    /// The shared output must hold every placed floor and the largest cut.
+    floors: usize,
+    largest: usize,
     vertices: usize,
     indices: usize,
     support: Support,
@@ -92,10 +101,11 @@ impl Budget {
     fn reserve(&mut self, g: &Group, count: usize) -> bool {
         self.placed_nodes += g.nodes.len() * count;
         self.indirect += count;
-        self.output += g.capacity() * count;
+        self.floors += g.floor().min(g.capacity()) * count;
+        self.largest = self.largest.max(g.capacity());
         self.placed_nodes <= MAX_PLACED_NODES
             && self.indirect <= MAX_PLACED_GROUPS
-            && self.output <= MAX_CUT_INDICES
+            && self.floors + self.largest <= MAX_CUT_INDICES
     }
 }
 pub(crate) struct Models {
@@ -109,7 +119,9 @@ impl Models {
             if let Some(name) = &v.asset {
                 let u = out.entry(name.clone()).or_default();
                 u.placements += 1;
-                u.moving |= moving || v.clip.is_some() || v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
+                u.moving |= moving;
+                u.clip |= v.clip.is_some();
+                u.deformed |= v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
                 u.blend |= !opaque || v.shading.is_some_and(|s|s.transmission()>0.);
             }
             for child in &v.parts {
@@ -142,6 +154,13 @@ impl Models {
         Self { uses, budget }
     }
 
+    /// The placement verdict alone, before any mesh is examined.
+    #[cfg(test)]
+    pub(crate) fn cook_reason(&self, name: &str) -> Option<&'static str> {
+        let u = self.uses.get(name)?;
+        Some(if u.deformed { "animated" } else if u.blend { "transparent" } else { "clustered" })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn cook(
         &mut self,
@@ -160,8 +179,8 @@ impl Models {
         let Some(u) = self.uses.get(name) else {
             return Ok("unplaced");
         };
-        if u.moving {
-            return Ok("moving");
+        if u.deformed {
+            return Ok("animated");
         }
         let model = &data.model;
         if u.blend
@@ -172,13 +191,10 @@ impl Models {
         {
             return Ok("transparent");
         }
-        if !model.rig.clips.is_empty()
-            || !model.rig.morphs.is_empty()
-            || model
-                .pieces
-                .iter()
-                .any(|p| p.skin.is_some() || p.morph.is_some())
-        {
+        // Skinning keeps clusters: nodes carry per-joint bounds and the
+        // simplifier keeps weights where the dominant joint changes. Blend
+        // shapes move vertices no bound can follow, so they stay conventional.
+        if !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some()) {
             return Ok("deformed");
         }
         let source = if model.detail.is_some() {
@@ -212,7 +228,7 @@ impl Models {
                 input.len() / 30
             };
             let Some(mut draft) =
-                builder::build(vertices, input, coarse, settings_value, slot, i as u32)
+                builder::build(vertices, input, coarse, Settings { skinned: piece.skin.is_some(), cutout: piece.material.cutoff > 0., ..settings_value }, slot, i as u32)
             else {
                 ranges.push(foundation.append(vertices, input));
                 continue;
@@ -236,6 +252,11 @@ impl Models {
             ranges.push([start, foundation.indices.len() as u32 - start]);
             if piece.material.cutoff==0. {
                 foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support,settings_value.contour_support);
+            }
+            // A cutout's apex levels kept its covered area against the roots.
+            for (ids, error) in std::mem::take(&mut draft.apex) {
+                let [at, count] = foundation.append(vertices, &ids);
+                draft.group.apex.push(Apex { first: base_first + at, count, error });
             }
             for n in 0..draft.group.nodes.len() {
                 let children = draft.group.nodes[n].child_range();
@@ -329,7 +350,7 @@ pub(crate) fn prototype(
     if placements == 0 || high.indices.len() < 2048 * 3 && settings.get("clustered").is_none() {
         return Ok(None);
     }
-    let Some(Draft { mut group, indices }) = builder::build(
+    let Some(Draft { mut group, indices, apex }) = builder::build(
         &high.verts,
         &high.indices,
         low.indices.len() / 3,
@@ -366,6 +387,9 @@ pub(crate) fn prototype(
     if !settings["parts"].as_array().is_some_and(|parts|parts.iter().any(|p|p["leaves"].as_bool()==Some(true))) {
         root.preserve(&high.verts,&indices,&mut group,base,&mut next.support,options.contour_support);
     }
+    // Instanced prototypes keep their roots as the floor. Their foundation
+    // suffix is the near-only support range of the scenery cluster.
+    drop(apex);
     next.vertices += root.vertices.len() + rest.vertices.len();
     next.indices += root.indices.len() + rest.indices.len();
     if next.vertices > crate::scene::MAX_VERTICES / 2

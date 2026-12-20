@@ -3,7 +3,7 @@
 import {PlayerInput,keyName,padName} from './dom-input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
-import {phone,webgpuIssue,failureText,watchViewport} from './support.mjs'
+import {phone,webgpuIssue,failureText,watchViewport,outputOptions} from './support.mjs'
 
 const $=id=>document.getElementById(id)
 const canvas=$('world'),panel=$('panel')
@@ -742,6 +742,6 @@ try{
   worker.onmessage=e=>{try{receive(e)}catch(error){fail(error.message)}}
   worker.onerror=e=>fail(e.message)
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
-  post('init',{canvas:surface,build,width,height,quality,scale},[surface])
+  post('init',{canvas:surface,build,width,height,quality,scale,renderer:outputOptions()},[surface])
   requestAnimationFrame(frame)
 }catch(e){fail(e)}

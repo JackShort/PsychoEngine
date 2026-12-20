@@ -70,7 +70,7 @@ return {partial:report.matches, summary:report.summary, rows:report.rows}
 
 ## Witchlight comparison
 
-[Private project measurements](evidence/film-lights-witchlight.json) compare three frames from the unchanged `ascent` route, build `864141c44e881b38530e`. The isolated development renderer used 640 × 360, 24 fps, a 180° shutter, three temporal samples, one spatial sample, five warm-up draws, 64 GI rays and seed 194. These are small review frames. The original production masters are unchanged.
+Private project measurements compare three frames from the unchanged `ascent` route, build `864141c44e881b38530e`. The isolated development renderer used 640 × 360, 24 fps, a 180° shutter, three temporal samples, one spatial sample, five warm-up draws, 64 GI rays and seed 194. These are small review frames. The original production masters are unchanged.
 
 The first render uses the game lights. The second adds a 62 lm warm key and a 165 lm cool edge light to the current head pose. The camera, exposure gain of 1.29, sample jitter and replay were identical across the nine pairs of shutter samples. All 406 simulation states matched. Every full-frame object ID image was byte-identical to its counterpart. In the summit views the new lights reveal the shoulders, clothing and head while retaining the dark background.
 
@@ -91,11 +91,7 @@ ENGINE_CINEMA_CLIENT="$PWD/target/client" python3 -B tests/film-lights.py \
 
 ## Testing the renderer
 
-The [synthetic comparison record](evidence/film-lights-synthetic.json) includes the build, pinned host and player digests, comparison frame hashes and observed motion and light values. The two pictures show the same moving sphere at the same shutter times. The shot dimmed the orange practical, tracked the subject with a warm spotlight and carried a cool fill with the camera. The original practical kept all six shadow faces while powered. When the dimmer reached zero its allocation was released.
-
-| Game lights | Shot lights |
-| --- | --- |
-| ![Glossy sphere lit from the left](evidence/film-lights-before.png) | ![Matching frame with warm key at the right and a blue reflection at the left](evidence/film-lights-after.png) |
+The synthetic comparison renders the same moving sphere at the same shutter times, first with the game lights and then with shot lights. The shot dimmed the orange practical, tracked the subject with a warm spotlight and carried a cool fill with the camera. The original practical kept all six shadow faces while powered. When the dimmer reached zero its allocation was released.
 
 The engine rejected 17 invalid declarations and another cubic dimmer that exceeded its bounds between keys. A separate two-view dissolve used 24 subframes. Across the aperture samples, the light tied to the rolled camera stayed fixed in world space. The light on the other side of the dissolve rotated with the actor. A dense tile test flagged a partial loss on both shutter samples, rejected a fully omitted key and recovered after a dimmer freed a slot.
 
@@ -105,7 +101,7 @@ A two-metre-radius light at X = +80 m used to disappear because the renderer fai
 
 | Earlier assignment at +80 m | Corrected assignment at +80 m |
 | --- | --- |
-| ![Unlit test card](evidence/film-lights-positive-old.png) | ![Test card receiving the point light](evidence/film-lights-positive-new.png) |
+| Unlit test card | Test card receiving the point light |
 
 Mean absolute change in scene-linear direct diffuse luminance against an unlit control stayed at 0.0625100 on the negative side and rose from 0 to 0.0625077 on the positive side. The residual difference between the two sides was 0.0036%. The images and EXRs used the same build, camera tracks, take and optical seed. The pre-fix player was a private test variant with the new shot interface and the previous tile assignment.
 
@@ -118,7 +114,7 @@ python3 -B tests/film-lights.py --engine target/release/engine --out target/ligh
 
 ## Release 195 check
 
-[The release record](evidence/film-195.json) repeats both lighting tests through CLI `76f51e351a27` and WebGPU player `816c565be922`. Twelve synthetic PNGs matched their reference files byte for byte. Against the earlier implementation, the three directed Witchlight views matched every decoded channel under test, including beauty, PNG, object IDs and both diffuse passes. All object masks and both diffuse passes were also exact in the game-light controls.
+The release check repeated both lighting tests through CLI `76f51e351a27` and WebGPU player `816c565be922`. Twelve synthetic PNGs matched their reference files byte for byte. Against the earlier implementation, the three directed Witchlight views matched every decoded channel under test, including beauty, PNG, object IDs and both diffuse passes. All object masks and both diffuse passes were also exact in the game-light controls.
 
 Two game-light control PNGs differed by at most two 8-bit code values. Their 99th-percentile absolute difference was zero. The largest scene-linear beauty RMSE was 0.0000311. Both hosts used the same reported device. `film.compare` marked every tested channel within tolerance and reported a strict overall mismatch because the renderer fingerprints differ.
 

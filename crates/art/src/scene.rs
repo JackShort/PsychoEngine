@@ -73,8 +73,74 @@ impl Radiance{
         lamp.direction=axis.extend(cos_outer).to_array();
         lamp.cone[0]=cos_inner;
     }
+    if let Some(source)=&light.source{lamp.shape(source,m)}
     lamp
  }
+ /// Pack the emitter into fields a point light leaves at zero. `cone[2]`
+ /// holds eight times the kind plus, for a rectangle, the angle of its
+ /// width axis about the normal in `basis`. Area lights have no cone, so
+ /// `direction` holds the rectangle's normal or the tube's axis and
+ /// `direction[3]` the half width or half length. `cone[3]` holds the half
+ /// height, the tube radius or the sphere radius. Hosts that know nothing
+ /// of shapes, the plugin ABI among them, see a point at the centre.
+ fn shape(&mut self,source:&world::illumination::Source,m:Mat4){
+    use world::illumination::Source;
+    let x=m.transform_vector3(Vec3::X).normalize_or(Vec3::X);
+    match *source{
+        Source::Sphere{radius}=>{self.cone[2]=8.*SHAPE_SPHERE as f32;self.cone[3]=radius;}
+        Source::Rect{width,height}=>{
+            let normal=m.transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+            let (b1,b2)=basis(normal);
+            let tangent=(x-normal*x.dot(normal)).normalize_or(b1);
+            let angle=tangent.dot(b2).atan2(tangent.dot(b1)).rem_euclid(std::f32::consts::TAU);
+            self.direction=normal.extend(0.5*width).to_array();
+            self.cone=[0.,self.cone[1],8.*SHAPE_RECT as f32+angle.min(6.2831),0.5*height];
+        }
+        Source::Tube{length,radius}=>{
+            self.direction=x.extend(0.5*length).to_array();
+            self.cone=[0.,self.cone[1],8.*SHAPE_TUBE as f32,radius];
+        }
+    }
+ }
+ /// Kind of emitter: 0 point, then the `SHAPE_` constants.
+ pub fn shape_kind(&self)->u32{(self.cone[2]*0.125).floor().max(0.) as u32&7}
+ /// Give a spot light profile `layer`, photometric or projected, turned
+ /// `roll` degrees about the beam from the transform's local X towards
+ /// cross(X, beam): counterclockwise seen from above for a downlight. Packs above
+ /// the shape: `cone[2]` = 64 × (2 × layer + projected + 1) + 8 × kind +
+ /// the frame's angle about the beam in `basis`, which the shaders and the
+ /// plugin ABI's shape readers leave alone. The power stays the plain
+ /// spot's: sources.wgsl trades the cone's normalization for the
+ /// profile's gain from the local shadow book.
+ pub fn profile(&mut self,m:Mat4,layer:u32,projected:bool,roll:f32){
+    if self.cone[0]<=0.||layer>=64{return}
+    let axis=Vec3::from_slice(&self.direction[..3]);
+    let (b1,b2)=basis(axis);
+    let x=m.transform_vector3(Vec3::X).normalize_or(b1);
+    let tangent=(x-axis*x.dot(axis)).normalize_or(b1);
+    // A positive roll turns C0 towards C90: from the frame's first axis
+    // towards its second, cross(x, axis), as sources.wgsl builds them.
+    let angle=(tangent.dot(b2).atan2(tangent.dot(b1))-roll.to_radians()).rem_euclid(std::f32::consts::TAU);
+    let code=2*layer+projected as u32+1;
+    self.cone[2]=64.*code as f32+8.*self.shape_kind() as f32+angle.min(6.2831);
+ }
+ /// The profile `profile` packed: layer, projected, angle about the beam.
+ pub fn profile_code(&self)->Option<(u32,bool,f32)>{
+    let k=(self.cone[2]*0.125).floor().max(0.) as u32;
+    let code=k>>3;
+    (code>0).then(||((code-1)/2,(code-1)%2==1,self.cone[2]-8.*k as f32))
+ }
+}
+pub const SHAPE_RECT:u32=1;
+pub const SHAPE_TUBE:u32=2;
+pub const SHAPE_SPHERE:u32=3;
+/// Orthonormal pair around a unit normal (Duff et al. 2017). area.wgsl
+/// builds the same pair to unpack a rectangle's axes.
+pub fn basis(n:Vec3)->(Vec3,Vec3){
+    let sign=if n.z>=0.{1.}else{-1.};
+    let a=-1./(sign+n.z);
+    let b=n.x*n.y*a;
+    (vec3(1.+sign*n.x*n.x*a,sign*b,-sign*n.x),vec3(b,sign+n.y*n.y*a,-n.y))
 }
 #[derive(Clone,Debug,Serialize,Deserialize,Default)]
 pub struct Prototype{
@@ -103,6 +169,9 @@ pub struct Manifest{
  pub proxies:Vec<BoxProxy>,pub lights:Vec<Radiance>,
  #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub switches:BTreeMap<usize,String>,
  pub labels:BTreeMap<u32,String>,
+ /// Shapes of the traced triangle trees. Older packages have none and
+ /// the player builds them at load.
+ #[serde(default,skip_serializing_if="crate::trace::Cooked::is_empty")]pub traced:crate::trace::Cooked,
 }
 #[derive(Debug,Serialize,Deserialize,Default)]
 #[serde(rename_all="camelCase")]
@@ -189,6 +258,66 @@ pub fn entity_matrix(project:&Project,e:&world::Entity)->Mat4{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn area_sources_pack_into_unused_point_fields(){
+    let light:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100,"scattering":0.5,
+        "source":{"kind":"rect","width":2,"height":0.5}})).unwrap();
+    let turn=Quat::from_rotation_y(0.7)*Quat::from_rotation_x(-1.1);
+    let m=Mat4::from_scale_rotation_translation(Vec3::splat(3.),turn,vec3(1.,2.,3.));
+    let lamp=Radiance::local(&light,m);
+    assert_eq!(lamp.shape_kind(),SHAPE_RECT);
+    assert_eq!((lamp.cone[0],lamp.cone[1],lamp.direction[3],lamp.cone[3]),(0.,0.5,1.,0.25));
+    let normal=Vec3::from_slice(&lamp.direction[..3]);
+    assert!(normal.distance(turn*Vec3::NEG_Z)<1e-5);
+    // Unpack as area.wgsl does and recover the width axis.
+    let (b1,b2)=basis(normal);
+    let angle=lamp.cone[2]-8.*SHAPE_RECT as f32;
+    let tangent=b1*angle.cos()+b2*angle.sin();
+    assert!(tangent.distance(turn*Vec3::X)<1e-4,"{tangent}");
+    for n in [Vec3::Z,Vec3::NEG_Z,Vec3::Y,vec3(0.3,-0.8,0.52).normalize()]{
+        let (a,b)=basis(n);
+        assert!(a.dot(b).abs()<1e-6&&a.dot(n).abs()<1e-6&&(a.length()-1.).abs()<1e-6&&b.cross(n).dot(a)>0.);
+    }
+    let tube:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100,
+        "source":{"kind":"tube","length":1.5,"radius":0.03}})).unwrap();
+    let lamp=Radiance::local(&tube,Mat4::from_rotation_z(0.5));
+    assert_eq!((lamp.shape_kind(),lamp.direction[3],lamp.cone[3]),(SHAPE_TUBE,0.75,0.03));
+    assert!(Vec3::from_slice(&lamp.direction[..3]).distance(vec3(0.5f32.cos(),0.5f32.sin(),0.))<1e-5);
+    // A point stays as it was, so existing manifests and hashes keep their bytes.
+    let point:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100})).unwrap();
+    assert_eq!(Radiance::local(&point,Mat4::IDENTITY).shape_kind(),0);
+    assert_eq!(serde_json::to_value(Radiance::local(&point,Mat4::IDENTITY)).unwrap().as_object().unwrap().len(),2);
+ }
+ #[test]fn profiles_pack_above_the_shape_with_their_frame(){
+    let light:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":8,"lumens":1000,
+        "spot":{"inner":20,"outer":60,"direction":[0,-1,0]},"source":{"kind":"sphere","radius":0.05}})).unwrap();
+    let turn=Quat::from_rotation_y(0.4);
+    let m=Mat4::from_rotation_translation(turn,vec3(0.,3.,0.));
+    let mut lamp=Radiance::local(&light,m);
+    lamp.profile(m,5,true,30.);
+    assert_eq!(lamp.shape_kind(),SHAPE_SPHERE);
+    let (layer,projected,angle)=lamp.profile_code().unwrap();
+    assert_eq!((layer,projected),(5,true));
+    // The frame's first axis is local X, turned 30 degrees about the beam
+    // towards the second, as sources.wgsl unpacks it.
+    let axis=Vec3::from_slice(&lamp.direction[..3]);
+    let (b1,b2)=basis(axis);
+    let x=b1*angle.cos()+b2*angle.sin();
+    let local_x=turn*Vec3::X;
+    let y=local_x.cross(axis);
+    assert!(x.distance(local_x*30f32.to_radians().cos()+y*30f32.to_radians().sin())<1e-3,"{x}");
+    // The lamp keeps the plain spot's power: the shader scales it by the
+    // profile only while profiles are on.
+    let mut lamp=Radiance::local(&light,m);
+    let plain=lamp.color_watts;
+    lamp.profile(m,63,false,0.);
+    assert_eq!((lamp.profile_code().unwrap().0,lamp.profile_code().unwrap().1,lamp.shape_kind()),(63,false,SHAPE_SPHERE));
+    assert_eq!(lamp.color_watts,plain);
+    // A point light takes no profile.
+    let point:world::Light=serde_json::from_value(serde_json::json!({"color":"#ffffff","radius":5,"lumens":100})).unwrap();
+    let mut lamp=Radiance::local(&point,Mat4::IDENTITY);
+    lamp.profile(Mat4::IDENTITY,0,false,0.);
+    assert!(lamp.profile_code().is_none());
+ }
  #[test]fn malformed_emergency_spans_cannot_alias_other_draws(){
     let mut g=Geometry::default();
     let mut m=Mesh::default();

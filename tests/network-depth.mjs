@@ -183,6 +183,13 @@ class Wire {
 
 // Engine listener processes started under this test's state directory.
 function workers() {
+  if (process.platform === 'darwin') {
+    // ps -E appends the environment of each process this user owns.
+    const listing = spawnSync('ps', ['-axEww', '-o', 'pid=,command='], {encoding: 'utf8'}).stdout || ''
+    return listing.split('\n')
+      .filter(line => / __network( |$)/.test(line) && ` ${line} `.includes(` ENGINE_STATE=${stateDir} `))
+      .map(line => Number(line.trim().split(/\s+/)[0]))
+  }
   if (process.platform !== 'linux') return []
   const found = []
   for (const pid of fs.readdirSync('/proc')) {
@@ -304,8 +311,10 @@ async function hostMigration(ctx, standby) {
 
   // The host leaves without warning.
   const lastTick = alice.tick
-  if (hostPid.length === 1) process.kill(hostPid[0], 'SIGKILL')
-  else cli('session.close', {session: ctx.session, requestKey: `${key}/host-leaves`})
+  // Closing the session instead would end the room on purpose, which players
+  // are told with a 410 and which no standby takes over.
+  assert.equal(hostPid.length, 1, `expected one listener process to kill, found ${JSON.stringify(hostPid)}`)
+  process.kill(hostPid[0], 'SIGKILL')
   const left = Date.now()
   // Input given during the outage waits for the new authority.
   const during = alice.send({moveX: -1})
