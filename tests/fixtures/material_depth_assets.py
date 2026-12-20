@@ -2,8 +2,9 @@
 fixtures import: a relief tile (also streamed as virtual tiles and with a
 second layer), a brushed metal sphere (also coarse), coarse spheres whose
 normal map tilts every normal one way, an eye and a skin sample for
-tests/fixtures/shading.assets, and a decal surface with its glow for
-tests/fixtures/lighting-depth.assets. Output is deterministic, so running
+tests/fixtures/shading.assets, a decal surface with its glow for
+tests/fixtures/lighting-depth.assets, and a surface whose normal map tilts
+every normal one way for tests/fixtures/normal-frames.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
 
 python3 -B tests/fixtures/material_depth_assets.py
@@ -285,6 +286,22 @@ def decal_sign(n=128):
     return archive.getvalue()
 
 
+def tilt_surface(x=0.3, y=0.15, n=8):
+    """A grey surface whose normal map tilts every normal by x along the
+    texture's +U and y up its image, as glTF reads one."""
+    z = math.sqrt(1 - x * x - y * y)
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z_:
+        for name, pixel in [("tilt_basecolor.png", lambda *_: (180, 180, 180, 255)),
+                            ("tilt_normal.png", lambda *_: (round(128 + 127 * x), round(128 + 127 * y),
+                                                            round(128 + 127 * z), 255)),
+                            ("tilt_roughness.png", lambda *_: (200, 200, 200, 255))]:
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z_.writestr(info, png(n, n, pixel))
+    return archive.getvalue()
+
+
 def decal_glow(n=64):
     """A green ring on black."""
     def pixel(x, y):
@@ -321,6 +338,16 @@ def main():
     entries = [dict(id="decal-sign", file="decal-sign.zip", settings=dict(kind="surface"), **NOTICE),
                dict(id="decal-glow", file="decal-glow.png", settings=dict(kind="surface"), **NOTICE)]
     (depth / "assets.json").write_text(json.dumps(entries, indent=2) + "\n")
+
+    frames = HERE / "normal-frames.assets"
+    frames.mkdir(exist_ok=True)
+    (frames / "tilt.zip").write_bytes(tilt_surface())
+    # Read a quarter turned, as terrain's variation is laid, the second
+    # leans the same way across the ground as the first.
+    (frames / "tilt-turned.zip").write_bytes(tilt_surface(-0.15, 0.3))
+    entries = [dict(id="tilt", file="tilt.zip", settings=dict(kind="surface", slot=2), **NOTICE),
+               dict(id="tilt-turned", file="tilt-turned.zip", settings=dict(kind="surface", slot=12), **NOTICE)]
+    (frames / "assets.json").write_text(json.dumps(entries, indent=2) + "\n")
 
 
 if __name__ == "__main__":
