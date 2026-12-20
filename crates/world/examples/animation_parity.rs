@@ -1,16 +1,24 @@
 //! One character run whose report must be byte-identical on every target.
-//! It drives a state machine, a 1D blend, graph events and a ragdoll with a
-//! get-up through the same calls the simulation makes each tick. Every
-//! checkpoint hashes the saved actor state and the skeleton the evaluator
-//! builds from it, between ticks included. The run is then restored from a
-//! saved snapshot and replayed, which must reach the same hashes.
+//! It drives a state machine with both crossfade and velocity-preserving
+//! inertialization transitions, a 1D blend, graph events, multi-effector FBIK
+//! with pelvis shift/twist and bone limits, all five post-pose rig constraints,
+//! corrective and arc-preserving facial expressions, and an active partial-body
+//! ragdoll with drive profiles, impact triggers and get-up recovery.
+//!
+//! Every checkpoint hashes the saved actor state, the evaluated skeleton and
+//! morph weights at three points of the frame (between ticks included), and
+//! evaluator stats. Saved snapshots at ticks 40, 95, 160 and 200 are then
+//! restored and replayed, and must reach identical hashes.
 //!
 //! Native: `cargo run --locked -p world --example animation_parity`
 //! WebAssembly: `scripts/animation-parity.sh` builds this file for
 //! `wasm32-unknown-unknown`, runs it under Node and compares the reports.
-use glam::Mat4;
+use glam::{Mat4, Quat};
 use serde_json::{Value, json};
-use world::visual::evaluator::{Channel, Clip, Curve, Key, Local, Node, Path, Playback, Pose, Rig};
+use world::visual::evaluator::{
+    Channel, Clip, CombineOp, Curve, ExpressionInput, ExpressionRule, JointDrive, Key, Local,
+    MorphDrive, MorphGroups, MorphTarget, Node, Path, Playback, Pose, PoseStats, Rig,
+};
 use world::visual::graph::Compiled;
 use world::visual::Motion;
 use world::*;
@@ -33,11 +41,11 @@ fn graph() -> Result<Compiled> {
             {"clip":"idle","at":0},{"clip":"walk","at":1},{"clip":"run","at":3}]}},
         "events":{"idle":[{"name":"breath","time":0.5}],"jump":[{"name":"push","time":0.05}]},
         "transitions":[
-            {"from":"*","to":"jump","when":[{"parameter":"jump"}],"blend":0.1},
+            {"from":"*","to":"jump","when":[{"parameter":"jump"}],"blend":0.15,"mode":"inertialize"},
             {"from":"jump","to":"move","exit":0.8,"blend":0.15,"curve":"linear"},
             {"from":"rise","to":"idle","exit":1,"blend":0.2},
             {"from":"roll","to":"idle","exit":1,"blend":0.2},
-            {"from":"idle","to":"move","when":[{"parameter":"speed","op":">","value":0.1}],"blend":0.25},
+            {"from":"idle","to":"move","when":[{"parameter":"speed","op":">","value":0.1}],"blend":0.25,"mode":"inertialize"},
             {"from":"move","to":"idle","when":[{"parameter":"speed","op":"<=","value":0.1}],"blend":0.3,"offset":0.25}
         ]
     });
@@ -69,11 +77,109 @@ fn request(tick: u32) -> Value {
         "rate":if (100..130).contains(&tick) { 1.37 } else { 1. },
         "graph":{"id":"hero","set":{"speed":speed},"fire":fire}
     });
+
+    // Corrective & arc-preserving facial expressions throughout the middle of the run.
+    if (10..260).contains(&tick) {
+        let u = ((tick - 10) % 60) as f64 / 60.;
+        let smile = (u * 1.4).min(1.0);
+        let blink = ((1.0 - u) * 1.2).min(1.0);
+        let jaw = (0.2 + 0.6 * u).min(1.0);
+        animation["morphs"] = json!([
+            {"node":"head","target":"smileL","weight":smile,"mix":1.0},
+            {"node":"head","target":"blinkL","weight":blink,"mix":1.0}
+        ]);
+        animation["expressions"] = json!({
+            "controls":{"jawOpen":jaw},
+            "rules":[{
+                "name":"runtime_squint_combo",
+                "inputs":[{"source":"smileL","from":0.2,"to":1.0},{"source":"jawOpen","from":0.1,"to":0.9}],
+                "combine":"min",
+                "morphs":[{"node":"head","target":"smileL_blinkL_corrective","weight":0.25,"additive":true}]
+            }]
+        });
+    } else if tick == 260 {
+        animation["morphs"] = json!([]);
+        animation["expressions"] = json!({"enabled":false});
+    }
+
+    // Multi-effector FBIK with pelvis shift/twist and bone limits (ticks 70..120).
+    if (70..120).contains(&tick) {
+        let phase = (tick - 70) as f64 / 50.;
+        animation["fbik"] = json!({
+            "root":"hips",
+            "iterations":8,
+            "damping":0.65,
+            "pelvisShift":0.35,
+            "pelvisTwist":0.45,
+            "effectors":[
+                {"node":"hand_l","chainRoot":"hips","target":[-0.35, 1.45 + 0.15 * phase, 0.45],"pole":[-0.4, 1.2, -0.3],"weight":1.0},
+                {"node":"hand_r","chainRoot":"hips","target":[0.35, 1.45 + 0.10 * phase, 0.45],"pole":[0.4, 1.2, -0.3],"weight":0.9}
+            ],
+            "limits":[
+                {"node":"spine","swing":0.5,"twistAxis":[0,1,0],"twist":[-0.4,0.4],"stiffness":0.3},
+                {"node":"elbow_l","hingeAxis":[0,1,0],"hinge":[-0.05,2.2]},
+                {"node":"elbow_r","hingeAxis":[0,1,0],"hinge":[-2.2,0.05]}
+            ]
+        });
+    } else if tick == 120 {
+        animation["fbik"] = json!({"enabled":false});
+    }
+
+    // Declarative post-pose rig constraints stack (ticks 90..150).
+    if (90..150).contains(&tick) {
+        let phase = (tick - 90) as f64 / 60.;
+        animation["constraints"] = json!([
+            {"type":"aim","node":"head","target":[0.4 * phase, 1.9, 2.0],"axis":[0,0,1],"upAxis":[0,1,0],"worldUp":[0,1,0],"limit":1.0,"weight":0.85},
+            {"type":"parentSpace","node":"prop","parent":"hand_r","offsetTranslation":[0.05,0.0,0.08],"weight":1.0},
+            {"type":"twist","node":"twist_l","source":"hand_l","axis":[1,0,0],"factor":0.5,"additive":true,"weight":1.0},
+            {"type":"copyTransform","node":"follower","source":"hand_r","space":"model","translate":false,"rotate":true,"weight":0.5},
+            {"type":"clamp","node":"head","maxSwing":0.75,"twistAxis":[0,1,0],"twist":[-0.6,0.6],"weight":1.0}
+        ]);
+    } else if tick == 150 {
+        animation["constraints"] = json!([]);
+    }
+
+    // Armed ragdoll with powered drive profile, partial-body weights and impactTrigger (ticks 155..170).
+    let drive = json!({
+        "frequency":10.0,
+        "dampingRatio":0.85,
+        "maxAcceleration":80.0,
+        "regions":{"upperArm":{"frequency":4.0,"dampingRatio":0.6}}
+    });
+    let weights = json!({
+        "default":0.25,
+        "regions":{"spine":1.0,"chest":1.0,"upperArm":0.85},
+        "bones":{"head":0.6}
+    });
+    let impact_trigger = json!({
+        "impulse":8.0,
+        "regions":["chest","head"],
+        "blendIn":0.1,
+        "impulseScale":0.5
+    });
+    if (155..170).contains(&tick) {
+        animation["ragdoll"] = json!({
+            "drive":drive,
+            "weights":weights,
+            "impactTrigger":impact_trigger
+        });
+    }
     if (170..215).contains(&tick) {
-        animation["ragdoll"] = json!({"active":true,"blendIn":0.15,"bones":[
-            {"node":"hips","rotation":[-0.70710677,0,0,0.70710677],
-                "translation":[0.031 * (t - 170.), 0.2 + 0.003 * (t - 170.), 1.5]},
-            {"node":"spine","rotation":[-0.6427876,0.1,0,0.7594]}]});
+        animation["ragdoll"] = json!({
+            "active":true,
+            "blendIn":0.15,
+            "drive":drive,
+            "weights":weights,
+            "impactTrigger":impact_trigger,
+            "bones":[
+                {"node":"hips","rotation":[-0.70710677,0,0,0.70710677],
+                    "translation":[0.031 * (t - 170.), 0.2 + 0.003 * (t - 170.), 1.5]},
+                {"node":"spine","rotation":[-0.6427876,0.1,0,0.7594]},
+                {"node":"chest","rotation":[-0.58,0.12,0,0.80572947]},
+                {"node":"head","rotation":[-0.45,0.08,0,0.889438]},
+                {"node":"shoulder_l","rotation":[-0.35,-0.25,0.1,0.8972179]}
+            ]
+        });
     }
     if tick >= 215 {
         animation["ragdoll"] = json!({"active":false,"blendOut":0.35,
@@ -108,13 +214,14 @@ fn tick(actor: &mut Presentation, graph: &Compiled, clips: &Motion, tick: u32) -
     Ok(())
 }
 
-/// hips → spine → head with one translating and one rotating track per clip.
+/// Full test rig covering spine, arms, twist/prop/follower bones, jaw arc,
+/// facial morphs and rig-baked corrective expressions.
 fn rig() -> (Rig, Vec<Key>) {
-    let node = |name: &str, parent, y| Node {
+    let node = |name: &str, parent, translation| Node {
         name: name.into(),
         parent,
         rest: Local {
-            translation: [0., y, 0.],
+            translation,
             ..Default::default()
         },
         matrix: None,
@@ -130,7 +237,12 @@ fn rig() -> (Rig, Vec<Key>) {
         keys.push(Key { time: 0., value: [0., 1., 0., 0.] });
         keys.push(Key { time: length, value: [0.13 * k, 1. - 0.07 * k, 0.05, 0.] });
         for (time, angle) in [(0., 0.1 * k), (length * 0.4, -0.23 * k), (length, 0.31)] {
-            let q = glam::Quat::from_euler(glam::EulerRot::XYZ, angle, 0.5 * angle, -0.3 * angle);
+            let q = Quat::from_euler(glam::EulerRot::XYZ, angle, 0.5 * angle, -0.3 * angle);
+            keys.push(Key { time, value: q.to_array() });
+        }
+        let hand_first = keys.len() as u32;
+        for (time, angle) in [(0., 0.2 * k), (length, -0.35 * k)] {
+            let q = Quat::from_rotation_x(angle);
             keys.push(Key { time, value: q.to_array() });
         }
         let track = |node, path, first, count| Channel {
@@ -146,12 +258,74 @@ fn rig() -> (Rig, Vec<Key>) {
             channels: vec![
                 track(0, Path::Translation, first, 2),
                 track(1, Path::Rotation, first + 2, 3),
+                track(8, Path::Rotation, hand_first, 2),
             ],
         });
     }
+    let mut morphs = MorphGroups::new();
+    morphs.insert(
+        3,
+        vec![
+            MorphTarget { name: "smileL".into(), weight: 0. },
+            MorphTarget { name: "blinkL".into(), weight: 0. },
+            MorphTarget { name: "smileL_blinkL_corrective".into(), weight: 0. },
+            MorphTarget { name: "jawOpen_corrective".into(), weight: 0. },
+        ],
+    );
+    let expressions = vec![
+        ExpressionRule {
+            name: "psd_smile_blink".into(),
+            inputs: vec![
+                ExpressionInput { source: "smileL".into(), ..Default::default() },
+                ExpressionInput { source: "blinkL".into(), ..Default::default() },
+            ],
+            combine: CombineOp::Multiply,
+            morphs: vec![MorphDrive {
+                node: Some("head".into()),
+                target: "smileL_blinkL_corrective".into(),
+                weight: 1.,
+                additive: true,
+            }],
+            ..Default::default()
+        },
+        ExpressionRule {
+            name: "jaw_open_combo".into(),
+            inputs: vec![ExpressionInput { source: "jawOpen".into(), ..Default::default() }],
+            morphs: vec![MorphDrive {
+                node: Some("head".into()),
+                target: "jawOpen_corrective".into(),
+                weight: 0.8,
+                additive: true,
+            }],
+            joints: vec![JointDrive {
+                node: "FACIAL_C_Jaw".into(),
+                rotation: Quat::from_rotation_x(0.45).to_array(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ];
     let rig = Rig {
-        nodes: vec![node("hips", None, 1.), node("spine", Some(0), 0.5), node("head", Some(1), 0.4)],
+        nodes: vec![
+            node("hips", None, [0., 1.0, 0.]),
+            node("spine", Some(0), [0., 0.3, 0.]),
+            node("chest", Some(1), [0., 0.3, 0.]),
+            node("head", Some(2), [0., 0.25, 0.]),
+            node("FACIAL_C_Jaw", Some(3), [0., -0.05, 0.02]),
+            node("chin_tip", Some(4), [0., 0., 0.1]),
+            node("shoulder_l", Some(2), [-0.2, 0.15, 0.]),
+            node("elbow_l", Some(6), [-0.3, 0., 0.]),
+            node("hand_l", Some(7), [-0.28, 0., 0.]),
+            node("twist_l", Some(7), [-0.14, 0., 0.]),
+            node("shoulder_r", Some(2), [0.2, 0.15, 0.]),
+            node("elbow_r", Some(10), [0.3, 0., 0.]),
+            node("hand_r", Some(11), [0.28, 0., 0.]),
+            node("prop", Some(0), [0., 0.2, 0.4]),
+            node("follower", Some(2), [0., 0.1, 0.1]),
+        ],
         clips,
+        morphs,
+        expressions,
         ..Default::default()
     };
     (rig, keys)
@@ -163,13 +337,15 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// Hash the skeleton at three points of the frame that ends on this tick.
-fn skeleton(rig: &Rig, keys: &[Key], now: &Presentation, old: &Presentation) -> String {
+/// Hash the skeleton, morph weights and evaluator stats at three points of the
+/// frame that ends on this tick.
+fn skeleton(rig: &Rig, keys: &[Key], now: &Presentation, old: &Presentation) -> (String, PoseStats) {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut end_stats = PoseStats::default();
     for t in [0.25, 0.5, 1.] {
         let shown = now.sample(old, t);
         let model = Mat4::from_rotation_translation(
-            glam::Quat::from_array(shown.rotation),
+            Quat::from_array(shown.rotation),
             glam::Vec3::from_array(shown.translation),
         );
         let mut pose = Pose::default();
@@ -185,14 +361,35 @@ fn skeleton(rig: &Rig, keys: &[Key], now: &Presentation, old: &Presentation) -> 
             },
             &mut pose,
         );
+        if t == 1. {
+            end_stats = stats;
+        }
         for m in &pose.world {
             for v in (model * *m).to_cols_array() {
                 fnv(&mut hash, &v.to_bits().to_le_bytes());
             }
         }
-        fnv(&mut hash, &[stats.fades as u8, stats.ragdoll as u8, stats.missing_clips as u8]);
+        for (&node, weights) in &pose.morphs {
+            fnv(&mut hash, &(node as u32).to_le_bytes());
+            for w in weights {
+                fnv(&mut hash, &w.to_bits().to_le_bytes());
+            }
+        }
+        fnv(
+            &mut hash,
+            &[
+                stats.fades as u8,
+                stats.inertialized as u8,
+                stats.fbik as u8,
+                stats.constraints as u8,
+                stats.expressions as u8,
+                stats.ragdoll as u8,
+                stats.missing_clips as u8,
+                stats.unresolved as u8,
+            ],
+        );
     }
-    format!("{hash:016x}")
+    (format!("{hash:016x}"), end_stats)
 }
 
 const STOPS: [u32; 19] = [29, 31, 45, 61, 66, 75, 100, 117, 131, 152, 171, 176, 190, 215, 216, 225, 237, 260, 300];
@@ -201,18 +398,47 @@ fn report() -> Result<String> {
     let (graph, clips) = (graph()?, motion()?);
     graph.check(&clips)?;
     let (rig, keys) = rig();
+    rig.validate(&keys)?;
     let mut lines = vec![];
     let mut actor = Presentation::default();
     let mut saved = vec![];
     let mut reached = std::collections::BTreeMap::new();
     let mut heard = 0usize;
+    let mut saw_inertialize = false;
+    let mut saw_fbik = false;
+    let mut saw_constraints = false;
+    let mut saw_expressions = false;
+    let mut saw_ragdoll = false;
     for now in 1..=300 {
         let old = actor.clone();
         tick(&mut actor, &graph, &clips, now)?;
         let machine = actor.animation.as_ref().and_then(|a| a.graph.as_ref()).ok_or("no graph")?;
         heard += machine.events.len();
         if STOPS.contains(&now) {
-            let hashes = (fingerprint(&actor), skeleton(&rig, &keys, &actor, &old));
+            let (skel, stats) = skeleton(&rig, &keys, &actor, &old);
+            if stats.unresolved > 0 || stats.missing_clips > 0 {
+                return Err(format!("tick {now} had unresolved={} missing_clips={}", stats.unresolved, stats.missing_clips));
+            }
+            if now == 31 || now == 61 {
+                let single_clip = now == 61;
+                if stats.inertialized == 0
+                    || !machine.fades.is_empty()
+                    || (single_clip && stats.fades != 0)
+                {
+                    return Err(format!(
+                        "tick {now} expected inertialize without crossfade, got fades={} state_fades={} inertialized={}",
+                        stats.fades,
+                        machine.fades.len(),
+                        stats.inertialized
+                    ));
+                }
+                saw_inertialize = true;
+            }
+            if stats.fbik > 0 { saw_fbik = true; }
+            if stats.constraints > 0 { saw_constraints = true; }
+            if stats.expressions > 0 { saw_expressions = true; }
+            if stats.ragdoll > 0 { saw_ragdoll = true; }
+            let hashes = (fingerprint(&actor), skel);
             lines.push(format!(
                 "run tick {now} state {} skeleton {} in {} heard {heard}",
                 hashes.0, hashes.1, machine.state
@@ -223,6 +449,11 @@ fn report() -> Result<String> {
             saved.push((now, serde_json::to_string(&actor).map_err(text)?));
         }
     }
+    if !(saw_inertialize && saw_fbik && saw_constraints && saw_expressions && saw_ragdoll) {
+        return Err(format!(
+            "missing Area 3 coverage: inertialize={saw_inertialize} fbik={saw_fbik} constraints={saw_constraints} expressions={saw_expressions} ragdoll={saw_ragdoll}"
+        ));
+    }
     // Restore each snapshot from its saved text and replay to the end.
     for (from, snapshot) in saved {
         let mut actor: Presentation = serde_json::from_str(&snapshot).map_err(text)?;
@@ -230,7 +461,8 @@ fn report() -> Result<String> {
             let old = actor.clone();
             tick(&mut actor, &graph, &clips, now)?;
             if now == 216 || now == 300 {
-                let hashes = (fingerprint(&actor), skeleton(&rig, &keys, &actor, &old));
+                let (skel, _) = skeleton(&rig, &keys, &actor, &old);
+                let hashes = (fingerprint(&actor), skel);
                 if reached.get(&now) != Some(&hashes) {
                     return Err(format!("the replay from tick {from} diverged by tick {now}"));
                 }
