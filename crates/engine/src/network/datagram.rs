@@ -26,10 +26,10 @@ use std::{
 };
 use wtransport::{Endpoint as Quic, Identity, ServerConfig, VarInt};
 
-/// Sessions with a completed handshake.
-pub(super) const MAX_SESSIONS: usize = 32;
+/// Sessions with a completed handshake (scaled for 64+ seat rooms + spectators).
+pub(super) const MAX_SESSIONS: usize = 128;
 /// Sessions plus handshakes in progress.
-const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session whose path went dead is dropped after this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -195,8 +195,8 @@ impl Outbound {
 pub(super) trait Room: Send + Sync + 'static {
     /// Whether a session request for this path, from this page, may connect.
     fn admits(&self, path: &str, origin: Option<&str>, authority: &str) -> bool;
-    /// A session opened. `None` refuses it.
-    fn open(&self, out: Outbound) -> Option<Box<dyn Session>>;
+    /// A session opened for `path`. `None` refuses it.
+    fn open(&self, path: &str, out: Outbound) -> Option<Box<dyn Session>>;
 }
 pub(super) trait Session: Send {
     /// One whole frame arrived.
@@ -336,7 +336,8 @@ async fn serve(
     let Ok(Ok(request)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await else {
         return;
     };
-    if !room.admits(request.path(), request.origin(), request.authority()) {
+    let path = request.path().to_owned();
+    if !room.admits(&path, request.origin(), request.authority()) {
         request.forbidden().await;
         return;
     }
@@ -351,7 +352,7 @@ async fn serve(
             next: AtomicU32::new(1),
             loss: Arc::clone(&loss),
         };
-        if let Some(mut session) = room.open(out) {
+        if let Some(mut session) = room.open(&path, out) {
             let mut parts = Reassembly::default();
             let (mut window, mut frames) = (Instant::now(), 0u32);
             while let Ok(datagram) = link.receive_datagram().await {

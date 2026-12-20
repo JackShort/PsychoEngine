@@ -27,12 +27,19 @@ pub(super) fn axis_seats(count: usize) -> Vec<Seat> {
             axes: vec![format!("p{i}")],
             entities: vec![],
             ui: false,
+            team: None,
         })
         .collect()
 }
 
 pub(super) fn scripted_config(source: &Source, seats: Vec<Seat>) -> Config {
     let run = source.run(7).unwrap();
+    let compact_inputs = seats.len() > world::network_view::MAX_V1_FIELDS;
+    let diagnostics = if seats.len() > DIAGNOSTICS_AUTO_OFF_SEATS {
+        DiagnosticsMode::Off
+    } else {
+        DiagnosticsMode::All
+    };
     Config {
         build: "test-build".into(),
         revision: "rev1".into(),
@@ -46,6 +53,15 @@ pub(super) fn scripted_config(source: &Source, seats: Vec<Seat>) -> Config {
         grace_ticks: 2,
         lag_ticks: 12,
         link: Impairment::default(),
+        mode: ReplicationMode::Lockstep,
+        diagnostics,
+        diagnostics_sample: DEFAULT_DIAGNOSTICS_SAMPLE,
+        relevancy: None,
+        compact_inputs,
+        checkpoint_journal: false,
+        retain_recording: false,
+        checkpoint_bytes: 0,
+        checkpoint_ops: 0,
     }
 }
 

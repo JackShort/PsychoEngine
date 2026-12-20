@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const LOBBY_SUBSCRIPTION: &str = "__lobby__";
 pub(super) const DEFAULT_MAX_SPECTATORS: usize = 8;
-pub(super) const MAX_SPECTATORS_CAP: usize = 16;
+pub(super) const MAX_SPECTATORS_CAP: usize = 32;
 const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const BAD_CODE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_BAD_CODES_PER_WINDOW: usize = 60;
@@ -128,6 +128,8 @@ pub(super) struct Spectator {
     pub synced_roster_rev: Option<u64>,
     pub last_actors: Actors,
     pub last_actors_tick: u32,
+    pub projection: relevancy::SeatProjectionState,
+    pub binary_delta: bool,
     pub connected_once: bool,
     pub detached_since: Option<Instant>,
     pub last_seen: Instant,
@@ -324,6 +326,8 @@ impl Lobby {
                 synced_roster_rev: None,
                 last_actors: Actors::new(),
                 last_actors_tick: 0,
+                projection: relevancy::SeatProjectionState::default(),
+                binary_delta: false,
                 connected_once: false,
                 detached_since: None,
                 last_seen: seen,
@@ -571,11 +575,24 @@ impl Lobby {
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| format!("Seat {}", i + 1));
+                let visible_entities: Vec<&String> =
+                    if n.room.config.mode == ReplicationMode::Projected {
+                        let project = n.room.server.run.template();
+                        seat.entities
+                            .iter()
+                            .filter(|eid| {
+                                world::network_view::effective_entity_visibility(project, eid)
+                                    == world::network_view::Visibility::All
+                            })
+                            .collect()
+                    } else {
+                        seat.entities.iter().collect()
+                    };
                 json!({
                     "seat": i,
                     "label": label,
                     "axes": seat.axes,
-                    "entities": seat.entities,
+                    "entities": visible_entities,
                     "ui": seat.ui,
                     "status": status,
                     "client": owner.map(|p| &p.id),
@@ -831,6 +848,7 @@ impl Lobby {
             synced_tick: None,
             synced_clock: None,
             synced_roster_rev: None,
+            binary_delta: false,
         });
         self.names.insert(client_id.clone(), display_name.clone());
         self.ready.insert(client_id.clone(), false);
@@ -920,6 +938,8 @@ impl Lobby {
             detached_since: None,
             last_seen: Instant::now(),
             adopted: None,
+            projection: relevancy::SeatProjectionState::default(),
+            binary_delta: false,
         });
         self.bump();
         let roster = self.roster_json(n, seats, adapter);
