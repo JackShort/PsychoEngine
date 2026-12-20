@@ -81,11 +81,14 @@ pub(super) struct Capture {
     frame: Option<(Buffer, u32, u32, u32, TextureFormat)>,
 }
 
-/// Tightly packed RGBA8 rows, top to bottom, exactly as presented.
+/// Tightly packed RGBA8 rows, top to bottom, exactly as presented. An
+/// extended-range frame is clipped at SDR white here, and `extended` keeps
+/// its encoded RGB, three floats a pixel, where 1 is SDR white.
 pub struct Image8 {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub extended: Vec<f32>,
 }
 
 fn copy_presented(
@@ -103,7 +106,7 @@ fn copy_presented(
         return;
     }
     let (width, height) = (texture.width(), texture.height());
-    let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let pitch = (width * crate::output::texel_bytes(config.format)).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
     let output = empty(
         device,
         "presented frame",
@@ -146,6 +149,14 @@ fn read_presented(device: &Device, capture: &mut Option<Capture>) -> JsResult<Op
         format,
         TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
     );
+    if format == TextureFormat::Rgba16Float {
+        let extended = crate::output::decode(&data, width, pitch, format);
+        let rgba = extended
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 1.].map(|v| (v.clamp(0., 1.) * 255.).round() as u8))
+            .collect();
+        return Ok(Some(Image8 { width, height, rgba, extended }));
+    }
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for row in data.chunks_exact(pitch as usize) {
         for px in row[..(width * 4) as usize].chunks_exact(4) {
@@ -160,12 +171,13 @@ fn read_presented(device: &Device, capture: &mut Option<Capture>) -> JsResult<Op
         width,
         height,
         rgba,
+        extended: vec![],
     }))
 }
 
 impl Renderer {
     /// Create the device, pipelines and resident world for a window.
-    /// Arguments match `Renderer.connect` on the page.
+    /// Arguments match `Renderer.connect` on the page, `options` included.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         canvas: impl Into<Canvas>,
@@ -180,6 +192,7 @@ impl Renderer {
         scale: f32,
         fixed_products: bool,
         resolve: Option<[u32; 2]>,
+        options: Option<String>,
     ) -> JsResult<Self> {
         let (rw, rh) = resolve.map_or((None, None), |[x, y]| (Some(x), Some(y)));
         wait(
@@ -198,7 +211,7 @@ impl Renderer {
                 Some(fixed_products),
                 rw,
                 rh,
-                None,
+                options,
             ),
         )
     }
@@ -239,6 +252,11 @@ impl Renderer {
             pending: true,
             frame: None,
         });
+    }
+    /// The live output mode, as `report()["output"]` gives it, without a
+    /// whole report.
+    pub fn output_report(&self) -> serde_json::Value {
+        self.output_mode.report()
     }
     pub(super) fn record_capture(&mut self, texture: &w::Texture) {
         copy_presented(&self.device, &self.queue, &self.config, &mut self.capture, texture)
