@@ -76,6 +76,9 @@ for(const [name,options] of [['plain',undefined],['auto',{output:'auto'}],['hdr'
    const sets=[]
    for(const curve of curves)sets.push(await frame(curve==='environment'?undefined:graded(curve),4,hdr))
    const adapted=await frame(adapting,90,hdr)
+   // The same frame at a fixed exposure shows the adaptation took effect.
+   // Every run draws it, so the runs reach the menu on the same frame.
+   const fixed=await frame({...adapting,autoExposure:undefined},4,hdr)
    // The game's menu over the graded film frame, and the same frame bare.
    const shot=async(hdr,ui)=>{
      const data=await page.evaluate(async({grade,hdr,ui,client,width,height})=>{
@@ -111,7 +114,7 @@ for(const [name,options] of [['plain',undefined],['auto',{output:'auto'}],['hdr'
      for(let k=0;k+12<=t.length;k+=12)if(Number.isFinite(t[k+1])&&t[k+1]>0)rows.push(t.slice(k,k+12))
      return {rows,output:report.output,memoryEstimate:report.memoryEstimate}
    },{grade:graded('film')})
-   runs[name]={output,sets,adapted,ui:{bare:bare.codes,menu:menu.codes,stack:menu.stack},timing}
+   runs[name]={output,sets,adapted,fixed,ui:{bare:bare.codes,menu:menu.codes,stack:menu.stack},timing}
    check.deepEqual(errors,[])
  },{root,client,content:client,width,height,options})
 }
@@ -154,6 +157,12 @@ for(const s of summary.sets){
   if(s.sdrClippedPoints)check.equal(s.hdrAboveWhitePoints,s.sdrClippedPoints,s.curve+': a clipped highlight stayed at white')
 }
 check(summary.sets.filter(s=>s.curve!=='adapted').every(s=>s.shareAboveWhite>0),'a frame without highlights above white')
+// Eye adaptation moved the picture, by the same amount in both modes.
+{
+  const moved=Math.max(...plain.adapted.shown.flatMap((s,i)=>s.map((v,k)=>Math.abs(v-plain.fixed.shown[i][k])*255)))
+  summary.adaptation={maxCodeChangeFromFixedExposure:moved}
+  check(moved>8,'eye adaptation changed the frame by only '+moved.toFixed(1)+' codes')
+}
 // UI: wherever the menu changes the SDR frame, HDR shows the same codes over
 // midtones, and the menu itself never goes brighter than SDR white.
 {
