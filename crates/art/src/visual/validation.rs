@@ -130,6 +130,9 @@ impl Finish {
         if self.layer_map.is_some() && (self.relief_map.is_none() || self.texture.is_none()) {
             return Err("material.layerMap needs a texture and a relief map that holds its mask".into());
         }
+        if (self.stretched_map.is_some() || self.compressed_map.is_some()) && (self.relief_map.is_none() || self.texture.is_none()) {
+            return Err("material wrinkle maps need a texture and a relief map that holds their regions".into());
+        }
         if !self.layer_edge.iter().all(|v| (0.0..=1.).contains(v)) {
             return Err(format!("material.layerEdge is {:?}, expected two values from 0 to 1", self.layer_edge));
         }
@@ -139,6 +142,8 @@ impl Finish {
             ("emissiveMap", self.emissive_map),
             ("reliefMap", self.relief_map),
             ("layerMap", self.layer_map),
+            ("stretchedMap", self.stretched_map),
+            ("compressedMap", self.compressed_map),
         ] {
             if let Some(i) = slot
                 && i >= layers

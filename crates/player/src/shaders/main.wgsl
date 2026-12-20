@@ -46,19 +46,16 @@ fn baked_grad(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
 // A model's vertex tangent in the plane of the surface, and its handedness
 // in w; zero w holds none. shade_surface sets it for each pixel.
 var<private> vertex_frame:vec4f;
-// A model's maps follow glTF: X along +U and Y up the image, toward -V. The
-// frame from screen gradients runs along -U and -V, since dpdy points down
-// the screen, so a model turns X over; scenery's own tiles were made for the
-// frame as it is.
-var<private> gltf_frame:bool;
 // The unit tangent and bitangent, up the image, of the vertex frame around `n`.
 fn frame_axes(n:vec3f)->mat2x3f{
     let tangent=normalize(vertex_frame.xyz-n*dot(n,vertex_frame.xyz)+vec3f(1e-12,0.,0.));
     return mat2x3f(tangent,cross(n,tangent)*vertex_frame.w);
 }
-// Turn `n` by a normal map's `delta`, along +U and +V. The vertex frame is
-// smooth across triangles; without one, the frame comes from how position
-// and texture coordinates change across the pixel.
+// Turn `n` by a normal map's `delta`, as glTF reads one: X along +U and Y
+// up the image, toward -V. The vertex frame is smooth across triangles;
+// without one, the frame comes from how position and texture coordinates
+// change across the pixel. That frame runs along -U and -V, since dpdy
+// points down the screen, so X turns over.
 fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
     if vertex_frame.w!=0.{
         let axes=frame_axes(n);
@@ -69,8 +66,7 @@ fn cotangent(n:vec3f,delta:vec2f,dx:vec3f,dy:vec3f,s:vec2f,t:vec2f)->vec3f{
     let tangent=a*s.x+b*t.x;
     let bitangent=a*s.y+b*t.y;
     let inv=inverseSqrt(max(1e-15,max(dot(tangent,tangent),dot(bitangent,bitangent))));
-    let along=select(delta.x,-delta.x,gltf_frame);
-    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(tangent*along+bitangent*delta.y)*inv);
+    return normalize(n*sqrt(max(.035,1.-dot(delta,delta)))+(bitangent*delta.y-tangent*delta.x)*inv);
 }
 fn axis_uv(p:vec3f,n:vec3f)->vec2f{
     if abs(n.y)>.84{return p.xz;}
@@ -289,16 +285,19 @@ struct ModelJoint{current:mat4x4f,old:mat4x4f}
 // The upper 24 bits hold a 1-based row offset in the dynamic prefix.
 // Displacements are signed normalized 16-bit pairs, shared across instances.
 @group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
-struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f}
+// `wrinkle` is skin's four wrinkle region weights as signed bytes, from the
+// last word of the morph row's header; zero with no row.
+struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32}
 /*OE_STREAM_FUNCTIONS*/
 fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
-    var result=ShapeSample(v.pos,v.norm.xyz,v.pos);
+    var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
     if row==0u {return result;}
     let head=(row-1u)*4u;
     let vertex=(index-model_deltas[head])*3u;
     let count=model_deltas[head+1u];
+    result.wrinkle=model_deltas[head+3u];
     for(var i=0u;i<count;i++){
         let base=head+(i+1u)*4u;
         let first=model_deltas[base]+vertex;
@@ -403,8 +402,12 @@ fn strand_dither(p:vec2f,own:f32)->f32{
     let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
     o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
     o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
-    // Skin stores thickness in the same byte and needs no direction.
-    if coating(instance.refs.z).family==3u{o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),0.,0.);}
+    // Skin stores thickness in the same byte and needs no direction. Its
+    // wrinkle weights ride in the rest, two bytes to a whole number, which
+    // every pixel of the piece reads back exactly.
+    if coating(instance.refs.z).family==3u{
+        o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
+    }
     /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z;
     let mask=instance.glow.w>0.&&instance.response.w<.5;
@@ -906,7 +909,8 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
                 let t=normalize(across.xyz-n*dot(across.xyz,n)+vec3f(1e-12,0.,0.));
                 let b=normalize(ahead.xyz-n*dot(ahead.xyz,n)+vec3f(1e-12,0.,0.));
                 let d=s.detail*more.z;
-                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x+b*d.y);
+                // Up the image runs toward the box's -Z, against `ahead`.
+                let bent=normalize(n*sqrt(max(.035,1.-dot(d,d)))+t*d.x-b*d.y);
                 out.normal=normalize(mix(out.normal,bent,a)+vec3f(1e-12,0.,0.));
             }
             if more.x>0.{light=tint.rgb*baked(u32(more.x)-1u,uv,span).base;}
@@ -927,6 +931,7 @@ const SHADE_EYES=1048576u;
 const SHADE_LAYER_BLEND=2097152u;
 const SHADE_SKIN_MAPS=4194304u;
 const SHADE_VERTEX_TANGENTS=8388608u;
+const SHADE_WRINKLES=16777216u;
 // Parallax search steps, fewest and most, then steps towards the sun, and
 // the least relief on screen worth a search. Match quality.rs.
 const PARALLAX_STEPS=vec3f(8.,32.,8.);
@@ -1079,6 +1084,25 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     }
     return out;
 }
+// Skin's wrinkle maps are its normal map with the face stretched and with it
+// compressed, at the slots bytes 1 and 2 of its link word name. Four regions
+// in its relief map lay them over the face, each as far as its signed weight
+// asks: stretched above zero, compressed below. See relief::regions.
+fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
+    let weights=unpack4x8snorm(u32(round(packed.x))|(u32(round(packed.y))<<16u));
+    let link=relief_link(slot);
+    if (link&255u)==0u||all(weights==vec4f(0.)){return bump;}
+    let held=baked((link&255u)-1u,uv,max(length(ds),length(dt)));
+    let regions=vec4f(held.base.rg,held.alpha,held.roughness);
+    let stretch=sat(dot(regions,max(weights,vec4f(0.))));
+    let squeeze=sat(dot(regions,max(-weights,vec4f(0.))));
+    let stretched=(link>>8u)&255u;
+    let compressed=(link>>16u)&255u;
+    var out=bump;
+    if stretch>0.&&stretched>0u&&surfaces.layer[stretched-1u].x>0.{out=mix(out,baked_grad(stretched-1u,uv,ds,dt).detail,stretch);}
+    if squeeze>0.&&compressed>0u&&surfaces.layer[compressed-1u].x>0.{out=mix(out,baked_grad(compressed-1u,uv,ds,dt).detail,squeeze);}
+    return out;
+}
 // The mesh format is a pipeline constant. Scenery and cast use packed
 // classes 0..63, while visual() supplies a 64-based material index.
 // Only visual instances carry coating bits. Both paths use the same light
@@ -1101,7 +1125,6 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    // fragment path can avoid varying quad footprints at tiny silhouettes.
    if v.pos.w<=0. { discard; }
    vertex_frame=vec4f(0.);
-   gltf_frame=model_slot;
    if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
        let gn=normalize(v.n+vec3f(1e-15));
        let along=v.tangent.xyz-gn*dot(gn,v.tangent.xyz);
@@ -1187,7 +1210,9 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        var ground=baked(layer.x-1u,p*scale.x+warp,footprint*scale.x);
        if layer.z>0u{
            var variant_tile=baked(layer.z-1u,vec2f(p.y,-p.x)*scale.z+warp.yx,footprint*scale.z);
-           variant_tile.detail=vec2f(-variant_tile.detail.y,variant_tile.detail.x);
+           // Its +U runs along +Z and up its image along +X: in the
+           // ground's frame, X along +X and Y along -Z.
+           variant_tile.detail=vec2f(variant_tile.detail.y,-variant_tile.detail.x);
            let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
            ground=mix_ground(ground,variant_tile,amount);
        }
@@ -1202,12 +1227,14 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            let coast=baked(f.ground_layers[1].x-1u,p*rate+warp.yx,footprint*rate);
            ground=mix_ground(ground,coast,smoothstep(.0,1.,v.uv.y));
        }
-       var detail=vec3f(ground.detail.x,0.,ground.detail.y);
+       // A ground tile's +U runs along +X and up its image along -Z.
+       var detail=vec3f(ground.detail.x,0.,-ground.detail.y);
        if layer.w>0u&&v.n.y<.92{
            let steep=1.-smoothstep(.54,.92,v.n.y+(medium.r-.5)*.19);
            let projection=select(v.p.xy,v.p.zy,abs(v.n.x)>abs(v.n.z));
            let cliff=baked(layer.w-1u,projection*scale.w,max(length(dx),length(dy))*scale.w);
-           let projected=select(vec3f(cliff.detail,0.),vec3f(0.,cliff.detail.yx),abs(v.n.x)>abs(v.n.z));
+           // +U along +X or +Z, and +V up the world, so up the image is down.
+           let projected=select(vec3f(cliff.detail.x,-cliff.detail.y,0.),vec3f(0.,-cliff.detail.y,cliff.detail.x),abs(v.n.x)>abs(v.n.z));
            detail=mix(detail,projected,steep);
            ground=mix_ground(ground,cliff,steep);
        }
@@ -1233,8 +1260,8 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        base=mix(turf,trodden,soil)*broad*1.19;
        let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,v.p.y);
        base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
-       let perturb=mix(mix(meadow.detail,vec2f(-dry.detail.y,dry.detail.x),coverage_mix*.61),trail.detail,soil);
-       n=normalize(v.n+vec3f(perturb.x,.0,perturb.y)*.895);
+       let perturb=mix(mix(meadow.detail,vec2f(dry.detail.y,-dry.detail.x),coverage_mix*.61),trail.detail,soil);
+       n=normalize(v.n+vec3f(perturb.x,.0,-perturb.y)*.895);
        rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
        ao*=.9+broad_noise.b*.166;
    }else if kind==28u&&loaded(9u){
@@ -1286,7 +1313,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            }
            if kind>=32u&&(slot==10u||slot==11u){
               let stone=baked(2u,axis_uv(v.p,v.n)*.64,max(length(dx),length(dy))*.64);
-              n=normalize(n+(stone.detail.x*normalize(dx)+stone.detail.y*normalize(dy))*.44);
+              n=cotangent(n,stone.detail*.44,dx,dy,axis_uv(dx,v.n)*.64,axis_uv(dy,v.n)*.64);
               base*=vec3f(1.81,1.94,2.18)*(.79+stone.base*1.74);
               rough=max(rough,.68);
            }
@@ -1320,6 +1347,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            veil=sample.alpha;
            base*=sample.base;
            var bump=sample.detail;
+           if living&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
            rough*=sample.roughness;
            metal*=sample.metal;
            if detail.blend>0.{
@@ -1634,7 +1662,14 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    }
    // A traced hit replaces the box-projected probes. A miss keeps them.
    // An iris drops this reflection for its cornea's, so it traces no ray.
-   let traced_env=traced_environment(v.p,gn,reflected,spec_rough,v.pos.xy,max(split.x,max(split.y,split.z))*(1.-detail.iris));
+   // One traced ray stands for a narrow lobe. An anisotropic lobe is as
+   // wide along its stretch as gloss_lobe makes it, so the trace fades for
+   // it as for a rough one and the probes give its reflection. One ray
+   // there, nearly the same for a whole column of the surface, catches a
+   // small bright source in scattered pixels at full strength.
+   var trace_rough=spec_rough;
+   if deep&&lobe_axis.w>0.{trace_rough=sqrt(mix(max(.034,spec_rough*spec_rough),1.,lobe_axis.w*lobe_axis.w));}
+   let traced_env=traced_environment(v.p,gn,reflected,trace_rough,v.pos.xy,max(split.x,max(split.y,split.z))*(1.-detail.iris));
    let local_env=traced_env+local_environment(v.p,reflected,spec_rough)*(1.-traced_env.a);
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;

@@ -1,9 +1,11 @@
 """Write the small original assets that the shading and lighting-depth
 fixtures import: a relief tile (also streamed as virtual tiles and with a
 second layer), a brushed metal sphere (also coarse), coarse spheres whose
-normal map tilts every normal one way, an eye and a skin sample for
-tests/fixtures/shading.assets, and a decal surface with its glow for
-tests/fixtures/lighting-depth.assets. Output is deterministic, so running
+normal map tilts every normal one way, an eye, a skin sample and skin with
+wrinkle maps for
+tests/fixtures/shading.assets, a decal surface with its glow for
+tests/fixtures/lighting-depth.assets, and a surface whose normal map tilts
+every normal one way for tests/fixtures/normal-frames.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
 
 python3 -B tests/fixtures/material_depth_assets.py
@@ -62,14 +64,20 @@ class Gltf:
         self.images.append(dict(bufferView=self.view(raw), mimeType="image/png"))
         return len(self.images) - 1
 
-    def glb(self, mesh, material, used=()):
+    def glb(self, mesh, material, used=(), shapes=None):
+        """`shapes` maps blend shape names to (rest weight, position offsets)."""
         positions, normals, uvs, indices = mesh
         attributes = dict(POSITION=self.accessor("VEC3", positions, True), NORMAL=self.accessor("VEC3", normals),
                           TEXCOORD_0=self.accessor("VEC2", uvs))
         primitive = dict(attributes=attributes, indices=self.accessor("SCALAR", indices), material=0)
+        mesh_entry = dict(primitives=[primitive])
+        if shapes:
+            primitive["targets"] = [dict(POSITION=self.accessor("VEC3", offsets, True)) for _, offsets in shapes.values()]
+            mesh_entry["weights"] = [weight for weight, _ in shapes.values()]
+            mesh_entry["extras"] = dict(targetNames=list(shapes))
         doc = dict(asset=dict(version="2.0", generator="material_depth_assets.py"), scene=0,
                    scenes=[dict(nodes=[0])], nodes=[dict(mesh=0, name=material["name"])],
-                   meshes=[dict(primitives=[primitive])], materials=[material],
+                   meshes=[mesh_entry], materials=[material],
                    buffers=[dict(byteLength=len(self.data))], bufferViews=self.views, accessors=self.accessors)
         if self.images:
             doc["images"] = self.images
@@ -207,6 +215,27 @@ def skin_tile():
     return g.glb(quad(0.5), material)
 
 
+def wrinkle_tile():
+    """Skin with wrinkle maps: one region on the left half, one on the right.
+    `raise`, at full weight, stretches the left, whose stretched map tilts
+    along +U; `frown`, at half weight, compresses the right, whose
+    compressed map tilts up the image. The skin's own normal map is flat."""
+    g = Gltf()
+    c = g.image(png(4, 4, lambda x, y: (200, 150, 130, 255)))
+    stretched = g.image(png(4, 4, lambda x, y: (200, 128, 255, 255)))
+    compressed = g.image(png(4, 4, lambda x, y: (128, 200, 255, 255)))
+    regions = g.image(png(64, 64, lambda x, y: (255, 0, 0, 0) if x < 32 else (0, 255, 0, 0)))
+    skin = dict(family="skin", weight=1, roughness=0.45, ior=1.4)
+    wrinkles = dict(stretched=dict(index=stretched), compressed=dict(index=compressed), regions=dict(index=regions),
+                    shapes={"raise": [1, 0], "frown": [0, -1]})
+    material = dict(name="wrinkled-skin", pbrMetallicRoughness=dict(baseColorTexture=dict(index=c),
+                    metallicFactor=0, roughnessFactor=0.45),
+                    extras=dict(psychoengine=dict(version=1, shading=skin, wrinkles=wrinkles)))
+    # The shapes barely move the tile, so it shades as it lies.
+    lift = [(0, 0.0005, 0)] * 4
+    return g.glb(quad(0.5), material, shapes={"raise": (1, lift), "frown": (0.5, lift)})
+
+
 def brushed(rings=48, spokes=96):
     g = Gltf()
     material = dict(name="brushed", pbrMetallicRoughness=dict(baseColorFactor=[0.92, 0.92, 0.95, 1],
@@ -285,6 +314,22 @@ def decal_sign(n=128):
     return archive.getvalue()
 
 
+def tilt_surface(x=0.3, y=0.15, n=8):
+    """A grey surface whose normal map tilts every normal by x along the
+    texture's +U and y up its image, as glTF reads one."""
+    z = math.sqrt(1 - x * x - y * y)
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z_:
+        for name, pixel in [("tilt_basecolor.png", lambda *_: (180, 180, 180, 255)),
+                            ("tilt_normal.png", lambda *_: (round(128 + 127 * x), round(128 + 127 * y),
+                                                            round(128 + 127 * z), 255)),
+                            ("tilt_roughness.png", lambda *_: (200, 200, 200, 255))]:
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z_.writestr(info, png(n, n, pixel))
+    return archive.getvalue()
+
+
 def decal_glow(n=64):
     """A green ring on black."""
     def pixel(x, y):
@@ -306,6 +351,7 @@ def main():
         "tilted-u.glb": (tilted(0.35, 0), dict(visual=True)),
         "tilted-v.glb": (tilted(0, 0.35), dict(visual=True)),
         "skin-tile.glb": (skin_tile(), dict(visual=True)),
+        "wrinkle-tile.glb": (wrinkle_tile(), dict(visual=True)),
         "eye.glb": (eye(), dict(visual=True, materials=dict(eye=dict(shading=eye_shading)))),
     }
     entries = []
@@ -321,6 +367,16 @@ def main():
     entries = [dict(id="decal-sign", file="decal-sign.zip", settings=dict(kind="surface"), **NOTICE),
                dict(id="decal-glow", file="decal-glow.png", settings=dict(kind="surface"), **NOTICE)]
     (depth / "assets.json").write_text(json.dumps(entries, indent=2) + "\n")
+
+    frames = HERE / "normal-frames.assets"
+    frames.mkdir(exist_ok=True)
+    (frames / "tilt.zip").write_bytes(tilt_surface())
+    # Read a quarter turned, as terrain's variation is laid, the second
+    # leans the same way across the ground as the first.
+    (frames / "tilt-turned.zip").write_bytes(tilt_surface(-0.15, 0.3))
+    entries = [dict(id="tilt", file="tilt.zip", settings=dict(kind="surface", slot=2), **NOTICE),
+               dict(id="tilt-turned", file="tilt-turned.zip", settings=dict(kind="surface", slot=12), **NOTICE)]
+    (frames / "assets.json").write_text(json.dumps(entries, indent=2) + "\n")
 
 
 if __name__ == "__main__":

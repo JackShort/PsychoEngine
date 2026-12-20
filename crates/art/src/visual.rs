@@ -520,6 +520,13 @@ pub struct Finish {
     /// first, and how sharp its edge is, each 0 to 1.
     #[serde(skip_serializing_if = "is_zero_pair")]
     pub layer_edge: [f32; 2],
+    /// Skin's wrinkle maps: its normal map with the face stretched and
+    /// compressed, laid over `texture` by the regions in the relief map as
+    /// far as the blend shapes ask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stretched_map: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed_map: Option<u32>,
     /// Linear mean radiance multiplier. Older packages can recover this from
     /// the base tile when loading a model with a mapped emissive channel.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -543,6 +550,8 @@ impl Default for Finish {
             height: 0.,
             layer_map: None,
             layer_edge: [0.; 2],
+            stretched_map: None,
+            compressed_map: None,
             emissive_average: None,
             cutoff: 0.,
             blend: false,

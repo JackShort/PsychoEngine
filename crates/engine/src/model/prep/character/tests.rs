@@ -327,6 +327,7 @@ fn packed_expressions_mix_from_rest_without_touching_action_clocks() {
             .map(|(i, &name)| MorphTarget {
                 name: name.into(),
                 weight: if i == 0 { 0.1 } else { 0. },
+                wrinkle: [0.; 4],
             })
             .collect(),
     );
@@ -425,6 +426,7 @@ fn a_reusable_face_module_drives_both_lods_and_can_be_detached() {
         vec![MorphTarget {
             name: "smile".into(),
             weight: 0.,
+            wrinkle: [0.; 4],
         }],
     );
     let part = &mut src.pieces[0];

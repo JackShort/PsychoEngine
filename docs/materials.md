@@ -108,6 +108,8 @@ The standard and clearcoat families take it. Following the extension, roughness 
 
 ### Limits
 
+One traced ray stands for a narrow lobe. Traced reflections ([mesh tracing](mesh-tracing.md)) therefore fade out for an anisotropic lobe as they do for a round one as wide as it is along its stretch, and the probes give its reflection. One ray there, nearly the same down a whole column of the surface, caught a small bright source in scattered pixels at full strength. On the shading fixture's lamp-lit brushed sphere, pixels more than four times as bright as their neighbours went from 38 to 0 under the lamp and from 4 to 0 under the sun. The reflection of the surroundings changes by 0.180 of its mean with anisotropy, against 0.202 before.
+
 A model draws the direction in its vertex tangent frame (see [Vertex tangents](#vertex-tangents)), so it turns smoothly across triangles. A model without tangents, such as a package written before them, takes the direction from how U and V change across each triangle, and on a coarse curved mesh a strongly anisotropic highlight steps at triangle edges. Skin, hair, glass, fabric and foliage ignore anisotropy.
 
 ## Vertex tangents
@@ -123,7 +125,31 @@ Where the tangent comes from:
 
 The vertex stage turns the tangent with the instance or its skin and passes it on, and the surface keeps it in the plane of the final normal, which morphs and deformation may have moved. Parallax still steps along screen gradients. Where a vertex has no tangent, a model falls back to a frame built from screen gradients, which is constant across each triangle and stretches with the texture. Scenery and terrain always use that frame. `shading.vertexTangents` in the report gives `enabled` and `bytesPerVertex`, and `shading: {vertexTangents: false}` draws models with the gradient frame.
 
-Before vertex tangents, a model's normal maps turned in a gradient frame that ran along −U and −V, because WebGPU's `dpdy` points down the screen, so a map's red tilted the normal the wrong way. Anisotropy read its direction along +U and +V, so a non-zero `anisotropyRotation` turned clockwise on the image. Models now read both as glTF defines, in either frame. Scenery's own tiles keep the old frame.
+Before vertex tangents, a model's normal maps turned in a gradient frame that ran along −U and −V, because WebGPU's `dpdy` points down the screen, so a map's red tilted the normal the wrong way. Anisotropy read its direction along +U and +V, so a non-zero `anisotropyRotation` turned clockwise on the image. Models now read both as glTF defines, in either frame, and so do scenery, terrain and decals: see [Scenery and terrain](#scenery-and-terrain).
+
+### Scenery and terrain
+
+Scenery, terrain and decals read a normal map as models do: red along the texture's +U and green up its image. They have no vertex tangents. Tiled scenery takes its frame from screen gradients, turned over to run along +U; terrain, cliffs and decals lay their maps along the world axes their texture runs along. Before, scenery's gradient frame mirrored red, and terrain, cliffs, the legacy meadow and decals applied green down the image instead of up it. The stone that built-in props of slots 10 and 11 lay over themselves read its map along the screen's axes, so its light turned with the camera; it now uses its texture's frame.
+
+`tests/normal-frames.mjs` lays one constant normal map, 0.3 along +U and 0.15 up the image, on flat ground with a quarter-turned variation blended over it in patches, under a decal and on a built-in wall's stone. It reads where the shading normal leans at 81 points of each, in both profiles at 960 by 540, and checks the mean angle from where glTF says it should lean:
+
+| Place | Before | After |
+| --- | --- | --- |
+| Ground and its variation | 96.5° | 0.5° |
+| Decal | 54.3° | 1.3° |
+| Built-in wall's stone, slot 2 | 125.7° | 1.2° |
+
+The after column reads the same in both profiles. The before column, read in the standard profile, is the same export with the client built from the shader as it was before this change.
+
+What looks different: a normal map with relief that leans one way, such as bricks, planks or ridges, now catches light from the other side; a symmetric or noisy one looks as it did. Models and imported `visual` assets are unchanged. Changed:
+
+- Named surfaces in the slots built-in props use: 2 stone, 3 wood, 4 slate, 5 shingle, 6 plaster, 8 textile and 9 leather and grain, on houses, towers, ruins, walls, tents, fences, bridges and carts. Red turns over.
+- Prototype props and actors, which draw their surfaces in slots of their own. Red turns over.
+- Terrain's ground, trail, variation, rock, shore and cover tiles, cliffs and the legacy meadow slots 0, 1 and 7. Green turns over.
+- Decals that name a surface. Green turns over.
+- The stone over prototype parts in slots 10 and 11, whose light no longer turns with the view.
+
+Of the examples, four-banners draws all of these: prototype props such as its arcade, cloister, beech, pavilion, granite and walls, its actor's plate, built-in houses, towers, ruins, walls, tents, fences and the bridge, and meadow terrain. Witchlight's terrain grass and path, and its cover cards, change. After-hours, low-signal and periastron draw surfaces in the fixed slots 0 to 10. Which of their surfaces carry a normal map is in their cooked data, outside the repository.
 
 ### Measured
 
@@ -175,7 +201,7 @@ In the standard profile every model pays 0.07 to 0.13 ms on this frame for the l
 - The atlas bake turns normal maps between flat per-triangle frames, and a model draws with the smooth vertex frame. On a strongly curved chart a baked normal map leans by the difference, at most half the angle between neighbouring faces.
 - Morph targets carry no tangent. The tangent is kept in the plane of the morphed normal, which holds where a morph bends the surface and not where it shears the texture across it.
 - Hair strands and fibres follow their flow direction, not the tangent.
-- Scenery and terrain keep the gradient frame, with a normal map's red along −U.
+- Scenery and terrain have no vertex tangents. Their frame is constant across each triangle, from screen gradients or from the axes a tile is laid along, so on a coarse curved surface a normal map steps at triangle edges.
 
 ## Eyes
 
@@ -195,9 +221,9 @@ The texture must be centred on the iris and laid out so that U and V turn the no
 
 ## Profiles and cost
 
-Relief maps, anisotropy, eyes, the two-layer blend, skin's own maps and vertex tangents are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
+Relief maps, anisotropy, eyes, the two-layer blend, skin's own maps, wrinkle maps and vertex tangents are on in every profile. The standard profile marches parallax and traces its shadow; the compact profile takes the single offset and no shadow. The Mobile profile renders with the compact settings at a lower resolution. Each can be switched off for one draw, as above.
 
-A piece draws with one of three forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, and `living` for skin and hair. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map in its skin branch. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p player --test material_detail` checks.
+A piece draws with one of three forward programs: `plain`, `deep` for a piece whose colour map has a relief map and for eyes, and `living` for skin and hair. Only `deep` runs the relief, anisotropy, eye and second-layer code; `living` reads skin's relief map and wrinkle maps in its skin branch. Every program keeps one more branch in each lamp's highlight and in each decal a pixel tests, for anisotropy and decal textures. No texture binding was added: a relief map is a slot in the existing material banks, and each forward program still samples the same number of textures, which `cargo test --locked -p player --test material_detail` checks.
 
 Forward pass time in milliseconds, Apple M3 Max, Chrome 147 on Metal, 1280 by 720, mean of the frames in each run, three runs of each build in alternating order. Both builds draw the shading fixture's two stages as they were before this work, so the frames are the same:
 
@@ -234,6 +260,7 @@ What each feature adds to the forward pass, as the median of twelve differences 
 | Two-layer blend | Layered brick tile over about half the frame | +0.11 | −0.03 |
 | Skin maps | Skin tile over about a third of the frame | +0.09 | +0.09 |
 | Vertex tangent frame, against the gradient frame | Coarse brushed sphere over about a quarter of the frame | −0.24 | +0.02 |
+| Wrinkle maps | Wrinkle tile over about a third of the frame | +0.24, +0.05 | −0.03 |
 
 Single blocks scatter by up to 0.4 ms either way on this GPU, so read a figure under about 0.1 ms, or below zero, as no measurable cost. The combined build's rows come from a later session on the same machine, so set them against each other rather than against the first five; the vertex tangent row comes from a third. The same session measured the other features again at +0.11 standard and +0.04 compact for anisotropy, +0.21 and +0.06 for the eye, +0.12 and +0.03 for the blend and +0.03 and +0.02 for skin maps, inside the scatter of the earlier figures. The eye's traced cornea costs most because the eye fills half of the frame; at a normal distance an eye covers a few hundred pixels. `tests/material-depth-timing.mjs` repeats these measurements on any export.
 
@@ -274,6 +301,54 @@ The importer measures that depth at the rest pose: 12 rays into the body from ea
 The fourth normal byte belongs to the family the import names. Set skin and hair there. A `shading` on an instance that turns another family's piece into skin finds no depth in it.
 
 Check it with the `skin` pass of `render.capture` or `view.diagnose`: red is thinness, green the share of scattering left to the screen pass and blue its reach in pixels. `shading.subsurface` in the renderer's report says whether the pass was `available`, whether the last frame `drawn` it and the `reachPx` that decided.
+
+## Wrinkle maps
+
+Skin can lay two more normal maps over its own as the face moves: `stretched`, its normal map with the face stretched, and `compressed`, with the face compressed. Up to four regions say where they apply, one in each channel of a `regions` image, and each blend shape gives, at full weight, how far it stretches (above zero) or compresses (below) each region:
+
+```json
+{"materials":{"Head":{"shading":{"family":"skin"},
+  "wrinkles":{"stretched":"head_stretched_normal.png","compressed":"head_compressed_normal.png",
+    "regions":"head_wrinkle_regions.png",
+    "shapes":{"browInnerUp":[1,1],"browDownLeft":[-1],"browDownRight":[0,-1],"mouthSmileLeft":[0,0,-1],"mouthSmileRight":[0,0,0,-1]}}}}}
+```
+
+Either map may be left out. Without `regions` the first region covers the whole surface. A file carries the same object in `extras.psychoengine.wrinkles`, naming its maps as `{"index":N}`, and an import setting replaces it. `shapes` lists one to four weights from −1 to 1 for each blend shape it names. A name that no blend shape of the model has is refused, and so are two materials that give one shape different weights. Other families, `relief:false` and lightmapped materials warn that the maps are not used. The import report lists them under `relief.materials.<name>.wrinkles`.
+
+Each frame a region's weight is the sum, over the piece's blend shapes, of each shape's weight times what it gives that region, clamped to −1..1. Above zero the region's normal map mixes toward the stretched map by that weight; below zero, toward the compressed one. The two maps are whole normal maps of the face, read in the same glTF frame as its own, so where a region is fully on they replace it. Pores, scattering and the highlights then use the wrinkled normal as they would the skin's own. `shading.wrinkles` in the report says whether a draw used them, and `shading: {wrinkles: false}` draws skin with its own normal map alone.
+
+No texture or buffer binding was added:
+
+- The two maps are normal maps at slots of their own in the material banks, like a second layer's.
+- The regions take the four channels of skin's relief map that skin does not otherwise read: colour red and green as square roots, colour alpha, and the response's blue. See `art::material::relief`.
+- The relief link word names the two maps in the bytes that skin's missing height and second layer leave free.
+- Blend shapes carry their region weights, `wrinkle` on each morph target of the rig, so the weights follow a face into an assembled character. Each frame the player packs a piece's four region weights into four signed bytes in the last word of its morph row's header, which held zero. The vertex stage passes them to the surface in two components of the flow varying that skin leaves unused, two bytes to a whole number.
+
+### Measured
+
+The shading fixture's wrinkle tile, `wrinkle-tile` in `shading.assets`, is skin with a flat normal map, a stretched map that leans 0.57 along +U and a compressed one that leans 0.57 up the image. Its left half is one region and its right half another. `raise` at full weight stretches the left, and `frown` at half weight compresses the right. `tests/material-depth.mjs` reads the mean lean of the shading normal over each half at 960 by 540:
+
+| Reading | Wanted | Standard | Compact |
+| --- | --- | --- | --- |
+| Left half, stretched in full: lean along +X | 0.57 | 0.560 | 0.560 |
+| Right half, compressed by half: lean toward −Z | −0.28 | −0.285 | −0.285 |
+| Either half with `shading: {wrinkles: false}` | 0 | under 0.003 | under 0.003 |
+
+The check allows 0.1 on the stretched half and 0.07 on the compressed one, and 0.05 off.
+
+### Cost
+
+Other surfaces pay nothing, apart from one more word read for each vertex of a piece with blend shapes. Each skin pixel reads its material's link word once more. A skin pixel whose piece has a non-zero region weight then samples its relief map once more, and each wrinkle map with a region in use: at most three samples.
+
+With the wrinkle tile over about a third of the frame, the median of twelve differences between alternating blocks of 48 frames with wrinkle maps on and off was +0.24 and +0.05 ms in two standard sessions and −0.03 ms in a compact one, on the machine and browser of [Profiles and cost](#profiles-and-cost). Blocks scattered from −1.2 to +0.8 ms, so the cost is too small to measure there. In the same sessions anisotropy measured −0.52 ms standard in both runs, since the brushed sphere's pixels no longer trace their reflection (see [Anisotropy](#anisotropy)).
+
+### Limits
+
+- Four regions, with one signed weight each, so a region is stretched or compressed, not both. Shapes that pull one region both ways cancel.
+- A weight belongs to a whole piece, not to each vertex. The regions give it a place on the face.
+- Weights come from blend shapes. A face driven by joints alone gives none. The [MetaHuman importer](metahuman.md) bakes blend shapes but still leaves Epic's animated wrinkle maps and their rig-driven weights out.
+- The maps keep the 512 array. Under a streamed colour map they do not stream as tiles.
+- Skin has no mask for a second layer, since its regions hold the relief map's green.
 
 ## Hair
 
@@ -387,12 +462,7 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 
 `tests/character_payload.py` writes such a file, with a head, hair cards and both attributes, imports it and checks the report. Use it as the pattern for an exporter:
 
-[Scattering and cavity maps](#skin) have a slot in skin's relief map. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. Region masks and wrinkle maps have no slot:
-
-- A mask over skin would drive a second layer such as makeup. The [two-layer blend](#two-layer-blend) puts its mask in the same relief map, but the program for skin does not draw the second layer.
-- Wrinkle maps need two more normal maps, one stretched and one compressed, a mask of up to four face regions, and a weight per region each frame from the face's animation. That is three slots and per-instance weights, which no free relief channel holds.
-
-Paint freckles, lips, scars and cosmetics into the base colour and roughness.
+[Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. A mask over skin for a second layer such as makeup has none: the [two-layer blend](#two-layer-blend) puts its mask in the relief map's green, which skin's wrinkle regions now hold, and the program for skin does not draw a second layer. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
 
 ## Check a build
 
@@ -404,4 +474,11 @@ python3 scripts/author.py tests/fixtures/shading.psy --out target/light-stage --
 
 The script compares the seven families with a second row of standard surfaces under matching lights. The camera switches with Space. It checks the actual family counts, samples 14,071 pixels per surface at this resolution and verifies that all six specialised layers alter the image. Indirect light and spatial variation can affect even the control surface. The measurement detects a missing response and cannot certify an exact BRDF.
 
-It then opens the same build in the test harness, in both profiles, and draws the fixture's detail row, out of view of both stages, with each material depth feature on and with it off. The models come from `tests/fixtures/shading.assets`, written by `tests/fixtures/material_depth_assets.py`, which `scripts/author.py` imports before the scene. A brick tile with a 24 mm height map must move its texture under parallax, shadow its own joints from a low sun in the standard profile and not in the compact one, and lose at least 15% of its indirect light to its occlusion map while its direct light changes by less than 0.5%. A brushed metal sphere's highlight must be more than three times as wide as it is tall under the sun and under a lamp, and round within 30% without anisotropy, and its reflection of the surroundings must change. Through an eye's cornea the pupil must look larger, the limbus must darken the iris, the cornea's highlight must be crisp and lie over the iris, and the iris must keep less than 70% of the specular light it shows as a standard surface. On the tangent row, a coarse sphere's normal map must tilt within 3° of the true sphere's on average, and within 5° at the 95th percentile, and less than half as far off as with the gradient frame; its green must tilt up the image in either frame; and the coarse brushed sphere must differ from the dense one by less than 70% of what the gradient frame leaves, with smaller steps between faces. The readings go to `material-depth.json` in `FRAMES`.
+It then opens the same build in the test harness, in both profiles, and draws the fixture's detail row, out of view of both stages, with each material depth feature on and with it off. The models come from `tests/fixtures/shading.assets`, written by `tests/fixtures/material_depth_assets.py`, which `scripts/author.py` imports before the scene. A brick tile with a 24 mm height map must move its texture under parallax, shadow its own joints from a low sun in the standard profile and not in the compact one, and lose at least 15% of its indirect light to its occlusion map while its direct light changes by less than 0.5%. A brushed metal sphere's highlight must be more than three times as wide as it is tall under the sun and under a lamp, and round within 30% without anisotropy, and its reflection of the surroundings must change. Under a 20 cm sphere lamp it must stretch the same way and keep, within 15%, the energy anisotropy keeps under the point lamp: 0.92 against 0.99 in the standard profile and 0.94 against 1.00 in the compact one, where a lobe the sphere did not widen keeps 0.54. Anisotropy must add no lone bright pixels, more than four times the median of their neighbours, under the lamp or the sun. On the wrinkle tile, the stretched half must lean along +U and the half compressed by half up the image, as far as the [wrinkle maps](#wrinkle-maps) say, and both must lie flat without them. Through an eye's cornea the pupil must look larger, the limbus must darken the iris, the cornea's highlight must be crisp and lie over the iris, and the iris must keep less than 70% of the specular light it shows as a standard surface. On the tangent row, a coarse sphere's normal map must tilt within 3° of the true sphere's on average, and within 5° at the 95th percentile, and less than half as far off as with the gradient frame; its green must tilt up the image in either frame; and the coarse brushed sphere must differ from the dense one by less than 70% of what the gradient frame leaves, with smaller steps between faces. The readings go to `material-depth.json` in `FRAMES`.
+
+Scenery's normal map frames have a fixture of their own, which [Scenery and terrain](#scenery-and-terrain) describes:
+
+```sh
+python3 scripts/author.py tests/fixtures/normal-frames.psy --out target/normal-frames --browser
+node tests/normal-frames.mjs target/normal-frames
+```

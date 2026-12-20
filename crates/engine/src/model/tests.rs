@@ -386,6 +386,90 @@ fn skin_keeps_its_scattering_and_cavity_in_a_relief_map_of_its_own() {
 }
 
 #[test]
+fn skin_wrinkle_maps_cook_beside_their_regions_and_blend_shapes_carry_their_weights() {
+    let (mut doc, bytes) = animated_panel(true);
+    let mut f = Document {
+        data: bytes,
+        views: doc["bufferViews"].take().as_array().unwrap().clone(),
+        accessors: doc["accessors"].take().as_array().unwrap().clone(),
+    };
+    let lift = f.add("VEC3", 5126, &[[0f32, 0., 0.001]; 4]);
+    doc["meshes"][0]["extras"] = json!({"targetNames":["frown","raise"]});
+    doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":lift},{"POSITION":lift}]);
+    doc["buffers"] = json!([{"byteLength":f.data.len()}]);
+    doc["bufferViews"] = json!(f.views);
+    doc["accessors"] = json!(f.accessors);
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let config = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("panel.glb", glb((doc.clone(), f.data.clone()))),
+        ("stretch.png", png([200, 128, 255, 255])),
+        ("squeeze.png", png([56, 128, 255, 255])),
+        ("regions.png", png([64, 255, 128, 32])),
+    ] {
+        zip.start_file(name, config).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let skin = json!({"family":"skin","weight":1,"roughness":0.5,"ior":1.4});
+    let wrinkles = json!({"stretched":"stretch.png","compressed":"squeeze.png","regions":"regions.png",
+        "shapes":{"frown":[0,-1],"raise":[1,0,0,0.5]}});
+    let settings = json!({"shading":skin,"materials":{"alloy":{"wrinkles":wrinkles}}});
+    let package = convert("panel.zip", &archive, &settings).unwrap();
+    let m = package.imported.model.pieces[0].material;
+    assert_eq!((m.texture, m.relief_map, m.stretched_map, m.compressed_map), (Some(0), Some(1), Some(2), Some(3)));
+    assert_eq!(
+        package.report["relief"]["materials"]["alloy"]["wrinkles"],
+        json!({"stretched":true,"compressed":true,"regions":true,"shapes":["frown","raise"]})
+    );
+    // The regions lie in the channels skin leaves free: red and green as
+    // square roots, alpha and the response's blue as they are.
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+    let relief = material::parse(&package.maps[1]).unwrap()[0].decode().unwrap();
+    assert!(relief.color.chunks(4).all(|p| near(p[0], 128) && near(p[1], 255) && near(p[3], 128)));
+    assert!(relief.response.chunks(4).all(|p| near(p[2], 32)));
+    // Each wrinkle map is a normal map at a slot of its own.
+    let lean = |i: usize| material::parse(&package.maps[i]).unwrap()[0].decode().unwrap().response[0];
+    assert!(lean(2) > 180 && lean(3) < 76, "{} {}", lean(2), lean(3));
+    // The blend shapes carry their weights, through the package too.
+    let weights = |p: &Package| {
+        let mut out = p.imported.model.rig.morphs.values().flatten().map(|t| (t.name.clone(), t.wrinkle)).collect::<Vec<_>>();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let expected = vec![("frown".to_string(), [0., -1., 0., 0.]), ("raise".to_string(), [1., 0., 0., 0.5])];
+    assert_eq!(weights(&package), expected);
+    let mut loaded = Package::read(&package.encode().unwrap()).unwrap();
+    assert_eq!(weights(&loaded), expected);
+    assert_eq!(loaded.imported.model.pieces[0].material.compressed_map, Some(3));
+    // Validation holds them to a relief map for their regions.
+    loaded.imported.model.pieces[0].material.relief_map = None;
+    assert!(loaded.encode().map_or(true, |bytes| Package::read(&bytes).is_err()));
+    // A shape the model lacks, or a weight beyond one, is refused by name.
+    let named = |shapes: Value| json!({"shading":skin,"materials":{"alloy":{"wrinkles":{"stretched":"stretch.png","shapes":shapes}}}});
+    let missing = convert("panel.zip", &archive, &named(json!({"smile":[1]}))).err().unwrap();
+    assert!(missing.to_string().contains("no blend shape"), "{missing}");
+    assert!(convert("panel.zip", &archive, &named(json!({"frown":[2]}))).is_err());
+    assert!(convert("panel.zip", &archive, &json!({"shading":skin,"materials":{"alloy":{"wrinkles":{"regions":"regions.png"}}}})).is_err());
+    // Without regions, the first covers the whole surface.
+    let whole = convert("panel.zip", &archive, &named(json!({"frown":[-1]}))).unwrap();
+    let relief = material::parse(&whole.maps[1]).unwrap()[0].decode().unwrap();
+    assert!(relief.color.chunks(4).all(|p| p[0] == 255 && p[1] == 0 && p[3] == 0));
+    assert_eq!(whole.imported.model.pieces[0].material.compressed_map, None);
+    // Other families say the maps go unused.
+    let metal = convert("panel.zip", &archive, &json!({"materials":{"alloy":{"wrinkles":wrinkles}}})).unwrap();
+    assert!(metal.report["warnings"].to_string().contains("wrinkle maps are not used"));
+    assert_eq!(metal.imported.model.pieces[0].material.stretched_map, None);
+    // A file can carry them, naming its own textures.
+    doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,"shading":skin,
+        "wrinkles":{"compressed":{"index":1},"shapes":{"raise":[0.5]}}}});
+    let carried = convert("panel.glb", &glb((doc, f.data)), &json!({})).unwrap();
+    let c = carried.imported.model.pieces[0].material;
+    assert_eq!((c.stretched_map, c.compressed_map), (None, Some(2)));
+    assert!(carried.imported.model.rig.morphs.values().flatten().any(|t| t.name == "raise" && t.wrinkle == [0.5, 0., 0., 0.]));
+}
+
+#[test]
 fn direct_import_preparation_is_identical_to_inspected_stream() {
     let bytes = glb(animated_panel(true));
     let package = convert(

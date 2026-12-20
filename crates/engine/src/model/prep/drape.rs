@@ -214,6 +214,7 @@ fn append_clip(source: &mut Source, cycle: &Cycle) -> Result<()> {
             .map(|i| MorphTarget {
                 name: format!("fold-{i:02}"),
                 weight: 0.,
+                wrinkle: [0.; 4],
             })
             .collect(),
     );

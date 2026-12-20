@@ -155,6 +155,9 @@ pub(super) struct Relief {
     /// Skin's scattering share and cavity. Red is read.
     pub scattering: Option<RgbaImage>,
     pub cavity: Option<RgbaImage>,
+    /// Skin's wrinkle regions, one in each channel, when it has wrinkle
+    /// maps. With no image the first region covers the whole surface.
+    pub regions: Option<Option<RgbaImage>>,
 }
 impl Relief {
     /// One tile per conventional edge, as for a colour map without opacity.
@@ -192,6 +195,7 @@ impl Relief {
         let direction = resize(self.anisotropy.as_ref().and_then(|a| a.map.as_ref()));
         let mask = resize(self.mask.as_ref());
         let (scattering, cavity) = (resize(self.scattering.as_ref()), resize(self.cavity.as_ref()));
+        let regions = self.regions.as_ref().map(|r| resize(r.as_ref()));
         let count = (n * n) as usize;
         let mut rgb = Vec::with_capacity(3 * count);
         let mut response = Vec::with_capacity(3 * count);
@@ -213,6 +217,10 @@ impl Relief {
                 let (mut color, mut params) = art::material::relief::texel(red(&occlusion), cover, red(&height), along, strength);
                 if scattering.is_some() || cavity.is_some() {
                     (color[2], params[3]) = art::material::relief::skin(red(&scattering), red(&cavity));
+                }
+                if let Some(image) = &regions {
+                    let share = image.as_ref().map_or([1., 0., 0., 0.], |i| i.get_pixel(x, y).0.map(|c| c as f32 / 255.));
+                    art::material::relief::regions(&mut color, &mut params, share);
                 }
                 rgb.extend_from_slice(&color[..3]);
                 response.extend_from_slice(&params[..3]);
@@ -289,6 +297,57 @@ impl Second {
     }
 }
 
+/// Skin's wrinkle maps, from the `wrinkles` setting: its normal map with the
+/// face stretched and with it compressed, the regions they cover, one in
+/// each channel of `regions`, and how far each blend shape at full weight
+/// stretches (above zero) or compresses (below) each region.
+pub(super) struct Wrinkles {
+    pub stretched: Option<RgbaImage>,
+    pub compressed: Option<RgbaImage>,
+    pub regions: Option<RgbaImage>,
+    pub shapes: BTreeMap<String, [f32; 4]>,
+}
+impl Wrinkles {
+    /// `read` loads an image named by a setting's path or a carried
+    /// texture's `{"index":N}`.
+    pub fn parse(value: &Value, mut read: impl FnMut(&Value) -> Result<RgbaImage>) -> Result<Option<Self>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let fields = value.as_object().context("wrinkles must be an object or null")?;
+        for key in fields.keys() {
+            ensure!(
+                matches!(key.as_str(), "stretched" | "compressed" | "regions" | "shapes"),
+                "wrinkles has no setting {key}"
+            );
+        }
+        let mut image = |key: &str| -> Result<Option<RgbaImage>> {
+            match fields.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v @ (Value::String(_) | Value::Object(_))) => Ok(Some(read(v)?)),
+                Some(_) => anyhow::bail!("wrinkles.{key} must name an image"),
+            }
+        };
+        let (stretched, compressed, regions) = (image("stretched")?, image("compressed")?, image("regions")?);
+        ensure!(stretched.is_some() || compressed.is_some(), "wrinkles needs a stretched or a compressed map");
+        let mut shapes = BTreeMap::new();
+        if let Some(value) = fields.get("shapes").filter(|v| !v.is_null()) {
+            let named = value.as_object().context("wrinkles.shapes must map blend shape names to region weights")?;
+            for (shape, weights) in named {
+                let list = weights.as_array().filter(|l| (1..=4).contains(&l.len()));
+                let list = list.with_context(|| format!("wrinkles.shapes.{shape} must list one to four region weights"))?;
+                let mut out = [0f32; 4];
+                for (slot, w) in out.iter_mut().zip(list) {
+                    let w = w.as_f64().filter(|w| (-1.0..=1.).contains(w));
+                    *slot = w.with_context(|| format!("wrinkles.shapes.{shape} weights must be in -1..1"))? as f32;
+                }
+                shapes.insert(shape.clone(), out);
+            }
+        }
+        Ok(Some(Self { stretched, compressed, regions, shapes }))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Textures {
     pub data: Maps,
@@ -303,6 +362,8 @@ pub(super) struct Textures {
     /// creases keep. Red is read.
     pub scattering: Option<RgbaImage>,
     pub cavity: Option<RgbaImage>,
+    /// Skin only: wrinkle maps from the `wrinkles` setting.
+    pub wrinkles: Option<Wrinkles>,
     pub alpha: bool,
     pub lightmap: bool,
     /// Every map was redrawn in the lightmap's coordinates.
@@ -365,6 +426,18 @@ impl Textures {
                     .map(Vec::as_slice)
                     .or_else(|| lookup(files, file, path))
                     .with_context(|| format!("missing anisotropy map {path}"))?;
+                source.decode(bytes)
+            })?;
+        }
+        let setting = named.and_then(|v| v.get("wrinkles")).or_else(|| global.and_then(|v| v.get("wrinkles")));
+        if let Some(value) = setting {
+            self.wrinkles = Wrinkles::parse(value, |path| {
+                let path = path.as_str().context("wrinkle maps are named by filename")?;
+                let bytes = files
+                    .get(path)
+                    .map(Vec::as_slice)
+                    .or_else(|| lookup(files, file, path))
+                    .with_context(|| format!("missing wrinkle map {path}"))?;
                 source.decode(bytes)
             })?;
         }
@@ -474,9 +547,20 @@ impl Textures {
             source.warnings.insert(format!("{name} is not skin. Its scattering and cavity maps are not used."));
             (self.scattering, self.cavity) = (None, None);
         }
+        let wrinkles = self.wrinkles.take().or_else(|| fallback.as_mut().and_then(|f| f.wrinkles.take()));
+        if !skin && wrinkles.is_some() {
+            source.warnings.insert(format!("{name} is not skin. Its wrinkle maps are not used."));
+        }
+        if skin && wrinkles.is_some() && (!wanted || self.atlas) {
+            source.warnings.insert(format!("{name} has no relief map to hold its wrinkle regions. Its wrinkle maps are not used."));
+        }
         // Skin's own maps lie in a relief map of their own, read by the
         // program for skin and hair.
-        let skin_maps = skin && wanted && !self.atlas && (self.scattering.is_some() || self.cavity.is_some());
+        let skin_maps = skin
+            && wanted
+            && !self.atlas
+            && (self.scattering.is_some() || self.cavity.is_some() || wrinkles.is_some());
+        let mut wrinkles = wrinkles.filter(|_| skin_maps);
         if living && (self.height.is_some() || self.anisotropy.is_some() || self.layer.is_some()) {
             source.warnings.insert(format!(
                 "{name} is skin or hair, which draw without relief. Its height, anisotropy and second layer are not used."
@@ -513,6 +597,7 @@ impl Textures {
             mask: None,
             scattering: self.scattering.take(),
             cavity: self.cavity.take(),
+            regions: wrinkles.as_mut().map(|w| w.regions.take()),
         });
         let relief = relief.then(|| {
             // Relief packets keep the conventional edges, so prefer the
@@ -529,10 +614,12 @@ impl Textures {
                         mask: mask.clone(),
                         scattering: None,
                         cavity: None,
+                        regions: None,
                     };
-                    (small, Some(Relief { occlusion, height, anisotropy, mask, scattering: None, cavity: None }))
+                    let large = Relief { occlusion, height, anisotropy, mask, scattering: None, cavity: None, regions: None };
+                    (small, Some(large))
                 }
-                None => (Relief { occlusion, height, anisotropy, mask, scattering: None, cavity: None }, None),
+                None => (Relief { occlusion, height, anisotropy, mask, scattering: None, cavity: None, regions: None }, None),
             }
         }).or(skin_relief.map(|skin| (skin, None)));
         // The edge relief and emissive tiles follow, when the colour map
@@ -655,6 +742,24 @@ impl Textures {
                 if skin {
                     held["scattering"] = json!(relief.scattering.is_some());
                     held["cavity"] = json!(relief.cavity.is_some());
+                }
+                // Skin's wrinkle maps are normal maps at slots of their own.
+                if let Some(w) = wrinkles.take() {
+                    let options = json!({"roughness":1.,"metallic":1.,"flipGreen":settings.flag("flipGreen")});
+                    let mut slot = |image: Option<RgbaImage>| -> Result<Option<u32>> {
+                        let Some(normal) = image else { return Ok(None) };
+                        let mut maps = Maps { normal: Some(normal), ..Default::default() };
+                        prepare_color(&mut maps, false);
+                        Ok(Some(source.texture(encode(&maps, None, art::material::MODEL, &options, source.image_edge)?)?))
+                    };
+                    finish.stretched_map = slot(w.stretched)?;
+                    finish.compressed_map = slot(w.compressed)?;
+                    held["wrinkles"] = json!({"stretched":finish.stretched_map.is_some(),"compressed":finish.compressed_map.is_some(),
+                        "regions":relief.regions.as_ref().is_some_and(Option::is_some),"shapes":w.shapes.keys().collect::<Vec<_>>()});
+                    for (shape, weights) in w.shapes {
+                        let prior = source.wrinkles.insert(shape.clone(), weights);
+                        ensure!(prior.is_none_or(|p| p == weights), "Two materials give blend shape {shape} different wrinkle weights");
+                    }
                 }
                 source.relief.insert(name.to_string(), held);
             }

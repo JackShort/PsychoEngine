@@ -164,6 +164,7 @@ mod tests {
             vec![MorphTarget {
                 name: "flex".into(),
                 weight: 1.,
+                wrinkle: [0.; 4],
             }],
         );
         let vertex = |height, weights| ModelVertex {

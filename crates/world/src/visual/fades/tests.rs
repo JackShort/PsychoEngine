@@ -33,6 +33,7 @@ fn fixture() -> (Rig, Vec<Key>) {
         vec![MorphTarget {
             name: "open".into(),
             weight: 0.,
+            wrinkle: [0.; 4],
         }],
     );
     for (name, x) in [
