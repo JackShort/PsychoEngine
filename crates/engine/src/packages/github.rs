@@ -123,7 +123,7 @@ impl Transport for Gh {
                 .get(url)
                 .header(
                     "User-Agent",
-                    &format!("PsychoEngine/{}", env!("CARGO_PKG_VERSION")),
+                    &format!("PsychoEngine/{}", crate::VERSION),
                 )
                 .call()
                 .with_context(|| format!("public HTTPS GET {url} failed"))?;

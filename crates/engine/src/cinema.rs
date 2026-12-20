@@ -52,7 +52,7 @@ use plan::{Plan, Settings};
 use timeline::Sequence;
 
 fn version() -> String {
-    format!("{}-film-v1.5", env!("CARGO_PKG_VERSION"))
+    format!("{}-film-v1.5", crate::VERSION)
 }
 
 pub fn lookup(db: &Db, _s: &Session, id: &str) -> Result<Value> {

@@ -101,7 +101,7 @@ impl Workspace {
             project: seal(&inputs)?,
             project_name: game.game.id.clone(),
             lock: code["Cargo.lock"].clone(),
-            engine: env!("CARGO_PKG_VERSION").to_string(),
+            engine: engine::VERSION.to_string(),
             host_api: world::ENGINE_API,
             save_schema: game.game.schema,
             plugin_lock: seal(&game.game.package_lock)?,
