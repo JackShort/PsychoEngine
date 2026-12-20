@@ -440,8 +440,9 @@ impl Cuts{
         pass.dispatch_workgroups(1,1,1);
         pass.set_pipeline(&p.compact);
         pass.set_bind_group(0,&bindings.compact,&[]);
-        // One workgroup per node, folded into rows past the dimension limit.
-        pass.dispatch_workgroups(n.min(65535),n.div_ceil(65535),1);
+        // One workgroup per 64 nodes, folded into rows past the dimension limit.
+        let groups=n.div_ceil(64);
+        pass.dispatch_workgroups(groups.min(65535),groups.div_ceil(65535),1);
     }
 
     pub fn schedule(&self,encoder:&mut w::CommandEncoder){
