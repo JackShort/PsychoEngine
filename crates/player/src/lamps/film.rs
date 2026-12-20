@@ -142,6 +142,7 @@ mod tests {
                     local: Mat4::IDENTITY,
                 },
                 light,
+                profile: None,
             });
         }
         lamps

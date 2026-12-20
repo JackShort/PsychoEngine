@@ -23,6 +23,8 @@ pub const LOCAL_SOFT: u32 = 256;
 pub const AREA_LIGHTS: u32 = 512;
 /// Mapped local lights read the shadow atlas instead of proxies.
 pub const LOCAL_MAPS: u32 = 1024;
+/// Spot lights with a profile shape their light by it. See docs/light-profiles.md.
+pub const LIGHT_PROFILES: u32 = 2048;
 /// Occlusion held in a material's relief map darkens the light that
 /// reaches it indirectly and the environment it reflects.
 pub const OCCLUSION_MAPS: u32 = 1 << 16;
@@ -65,6 +67,7 @@ pub struct Overrides {
     pub local_soft_shadows: Option<bool>,
     pub area_lights: Option<bool>,
     pub local_shadow_maps: Option<bool>,
+    pub light_profiles: Option<bool>,
     pub occlusion_maps: Option<bool>,
     pub parallax: Option<bool>,
     pub anisotropy: Option<bool>,
@@ -146,6 +149,9 @@ impl Quality {
         }
         if request.local_shadow_maps.unwrap_or(true) {
             features |= LOCAL_MAPS;
+        }
+        if request.light_profiles.unwrap_or(true) {
+            features |= LIGHT_PROFILES;
         }
         for (asked, feature) in [
             (request.occlusion_maps, OCCLUSION_MAPS),
@@ -230,6 +236,8 @@ impl Quality {
             "areaLights":{"enabled":self.has(AREA_LIGHTS),"diffuse":"exact polygon and line irradiance clipped to the surface's horizon",
                 "specular":"linearly transformed cosines fitted to the engine's lobe; spheres keep a representative point","appliesTo":"rect and tube sources; points at their centre when off"},
             "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"},
+            "lightProfiles":{"enabled":self.has(LIGHT_PROFILES),"taps":if self.has(LIGHT_PROFILES){1}else{0},
+                "appliesTo":"spot lights with a photometric or projected profile; the plain cone when off"},
             "occlusionMaps":{"enabled":self.has(OCCLUSION_MAPS),"appliesTo":"indirect light and environment reflections of materials with a relief map"},
             "parallax":self.parallax(),
             "anisotropy":{"enabled":self.has(ANISOTROPY),"lights":["sun","local","environment"],
@@ -273,7 +281,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | MATERIAL_DEPTH, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | MATERIAL_DEPTH, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -317,12 +325,13 @@ mod tests {
         // Local soft shadows follow the sun: standard and film only.
         assert!(standard.has(LOCAL_SOFT) && film.has(LOCAL_SOFT) && !compact.has(LOCAL_SOFT));
         assert_eq!((standard.local_taps(), film.local_taps()), ([8, 12], [16, 24]));
-        let off: Overrides = serde_json::from_value(json!({"localSoftShadows":false,"areaLights":false,"localShadowMaps":false})).unwrap();
+        let off: Overrides = serde_json::from_value(json!({"localSoftShadows":false,"areaLights":false,"localShadowMaps":false,"lightProfiles":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert!(!q.has(LOCAL_SOFT) && !q.has(AREA_LIGHTS) && !q.has(LOCAL_MAPS) && q.has(SOFT_SHADOWS));
+        assert!(!q.has(LOCAL_SOFT) && !q.has(AREA_LIGHTS) && !q.has(LOCAL_MAPS) && !q.has(LIGHT_PROFILES) && q.has(SOFT_SHADOWS));
+        assert_eq!(q.report()["lightProfiles"]["taps"], 0);
         assert_eq!(q.report()["localSoftShadows"]["comparisonTaps"], 4);
         assert_eq!(compact.report()["localSoftShadows"]["comparisonTaps"], 1);
-        assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS));
+        assert!(compact.has(AREA_LIGHTS) && compact.has(LOCAL_MAPS) && compact.has(LIGHT_PROFILES));
     }
     #[test]
     fn material_depth_is_on_in_every_profile_and_each_part_switches_off_alone() {

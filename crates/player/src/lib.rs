@@ -53,6 +53,7 @@ pub(crate) fn timestamp()->f64{
 mod gpu;mod lighting;mod traced;
 mod debug_draw;
 mod lamps;
+mod light_profiles;
 mod quality;mod cascades;mod decals;
 mod skin;
 mod shadows;

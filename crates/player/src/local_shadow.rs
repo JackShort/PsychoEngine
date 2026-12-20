@@ -90,6 +90,9 @@ pub(super) struct Atlas {
     legacy_group: Option<BindGroup>,
     /// The shader's directory of views, binding 44.
     pub book: Buffer,
+    /// Spot light profiles, binding 45. They change with the project, as
+    /// the atlas does, so they live here.
+    pub profiles: crate::light_profiles::Profiles,
     pub plan: Plan,
     uniforms: Vec<Buffer>,
     blits: Blits,
@@ -214,8 +217,11 @@ impl Atlas {
         let uniforms = (0..plan.slots())
             .map(|_| empty(d, "local shadow pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>()))
             .collect();
-        // Whole, once, for the area highlight table at its end. Frames
-        // upload only the views they use.
+        // Whole, once, for the area highlight table and the profile gains
+        // at its end. Frames upload only the views they use.
+        let profiles = crate::light_profiles::Profiles::new(d, project, tier);
+        let mut plan = plan;
+        plan.book.gains = profiles.gains();
         let book = upload(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::slice::from_ref(&*plan.book));
         let legacy_sources = empty(d, "local shadow plugin sources", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, 16 * crate::shadows::LEGACY);
         let blits = Blits::new(d);
@@ -229,6 +235,7 @@ impl Atlas {
             legacy_sources,
             legacy_group,
             book,
+            profiles,
             uniforms,
             plan,
             blits,
@@ -238,7 +245,7 @@ impl Atlas {
         self.cache.as_ref().map_or(0, |_| self.image.bytes)
     }
     pub fn bytes(&self) -> usize {
-        self.image.bytes + self.cache_bytes() + self.legacy.bytes + BOOK_BYTES + self.uniforms.len() * std::mem::size_of::<Frame>()
+        self.image.bytes + self.cache_bytes() + self.legacy.bytes + BOOK_BYTES + self.uniforms.len() * std::mem::size_of::<Frame>() + self.profiles.bytes()
     }
     pub fn bind(
         &self,
@@ -264,6 +271,7 @@ impl Atlas {
         skip: bool,
         plugins: bool,
     ) {
+        self.profiles.upload(q);
         let eye = f.eye.truncate();
         let camera = Camera { eye, forward: (f.view.truncate() - eye).normalize_or_zero(), clip: f.clip, focal: f.lens.x.max(1.) };
         let maps = f.shading[0] & crate::quality::LOCAL_MAPS != 0;
@@ -426,6 +434,7 @@ impl Atlas {
         info["staticBytes"] = json!(self.cache_bytes());
         info["pluginBytes"] = json!(self.legacy.bytes);
         info["bookBytes"] = json!(BOOK_BYTES);
+        info["profiles"] = self.profiles.report();
         // The atlas and its static cache at the profile's largest edge,
         // plus every plugin layer at once.
         let (edge, (side, layers)) = (self.plan.budget.edge as usize, self.plan.budget.legacy);

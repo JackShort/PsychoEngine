@@ -9,7 +9,8 @@
 // art::scene::Radiance packs the shape into a lamp.
 const AREA_BIT:u32=512u;
 struct Area { kind:u32, center:vec3f, normal:vec3f, x:vec3f, y:vec3f, half:vec2f }
-fn lamp_kind(light:OESceneLamp)->u32{return u32(max(0.,floor(light.cone.z*.125)));}
+// The shape sits below a spot's profile code (sources.wgsl).
+fn lamp_kind(light:OESceneLamp)->u32{return u32(max(0.,floor(light.cone.z*.125)))&7u;}
 // A rectangle's normal is `direction`, its half sides `direction.w` and
 // `cone.w`, its width axis an angle about the normal in the basis that
 // art::scene::basis builds. A tube's axis is `direction`, its half length

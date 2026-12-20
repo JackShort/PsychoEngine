@@ -193,11 +193,11 @@ impl SteadyBindings{
     let gi=std::array::from_fn(|i|group(d,&p.update,&[
         buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
         buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
-        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)
+        buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)
     ]));
     let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
         let mut list=vec![buf(0,u),tex(1,&r.shadow[0].view),tex(2,&r.shadow[1].view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)];
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,&r.dome.view),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{list.push(buf(26,&models.unwrap().deltas))}
@@ -266,7 +266,7 @@ impl Targets{
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
         tex(8,&r.shadow[0].view),tex(25,&r.shadow[1].view),buf(26,&r.transport.buffers[i]),tex(22,&r.dome.view),sample(23,&p.tile),
         buf(27,&r.hydrology),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
-        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),sample(34,&p.shadow_filter)
+        buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),sample(34,&p.shadow_filter)
     ]))
  }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){

@@ -228,6 +228,7 @@ impl Stages {
                     tex(32, &t.reflection_map.view),
                     tex(33, &s.local.image.view),
                     buf(44, &s.local.book),
+                    tex(45, &s.local.profiles.view),
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
