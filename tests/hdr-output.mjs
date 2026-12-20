@@ -8,7 +8,7 @@
 // canvas. The plain and auto images must match exactly. Against SDR, HDR
 // keeps scene values, exposure, eye adaptation and every midtone, lets
 // highlights rise above white and never passes the headroom.
-import {fixture} from './harness.mjs'
+import {fixture,serve,openGPU,delay} from './harness.mjs'
 import {readFile,writeFile,mkdir} from 'node:fs/promises'
 import {strict as check} from 'node:assert'
 import {createRequire} from 'node:module'
@@ -202,6 +202,50 @@ check(summary.sets.filter(s=>s.curve!=='adapted').every(s=>s.shareAboveWhite>0),
   // The surface is the platform's; the estimate covers the renderer's own memory.
   check.equal(summary.cost.hdr.memoryEstimate,summary.cost.plain.memoryEstimate)
   for(const c of Object.values(summary.cost))if(c.measured)check(c.reported.presentMs>0,'the report has no present timing: '+JSON.stringify(c.reported))
+}
+// The shipped page: the stored choice travels from the page to the render
+// worker. Without one the page asks for auto, which a standard display
+// keeps SDR. A stored hdr presents to an extended canvas.
+{
+  const server=await serve(root)
+  const browser=await openGPU()
+  summary.page={}
+  try{
+    for(const stored of [null,'hdr']){
+      const context=await browser.newContext({viewport:{width,height},deviceScaleFactor:1,serviceWorkers:'block'})
+      if(stored)await context.addInitScript(mode=>localStorage.setItem('game.renderer.output',mode),stored)
+      const page=await context.newPage(),errors=[]
+      page.on('pageerror',e=>errors.push(e.message))
+      page.on('console',m=>{if(m.type()==='error')errors.push(m.text())})
+      await page.goto(server.url)
+      await page.evaluate(async()=>{window.inspectPage=(await import(document.querySelector('script[type=module]').src)).inspect})
+      const until=async(test,what)=>{
+        const end=performance.now()+60000
+        while(performance.now()<end){
+          const s=await page.evaluate(()=>window.inspectPage())
+          if(s.failure||errors.length)throw Error(s.failure||errors[0])
+          if(test(s))return s
+          await delay(50)
+        }
+        throw Error('Timeout waiting for '+what)
+      }
+      await until(s=>s.phase==='menu','the menu')
+      await page.keyboard.press('Enter')
+      const state=await until(s=>s.phase==='playing'&&s.metrics.graphics?.output?.timing?.presentMs>0,'play with an output report')
+      summary.page[stored??'none']=state.metrics.graphics.output
+      check.deepEqual(errors,[])
+      await context.close()
+    }
+  }finally{
+    await browser.close()
+    await server.close()
+  }
+  const {none,hdr:stored}=summary.page
+  console.log('page',JSON.stringify(summary.page))
+  check.equal(none.requested,'auto');check.equal(none.mode,'sdr');check.equal(none.displayRange,'standard')
+  check.equal(none.reason,'the display reports a standard range')
+  check.equal(stored.requested,'hdr');check.equal(stored.mode,'hdr');check.equal(stored.format,'Rgba16Float')
+  check.equal(stored.headroomSource,'assumed');check.equal(stored.headroom,3)
 }
 // What the host test predicts: the HDR frames' samples and presented values.
 await writeFile(path.join(dir,'display.json'),JSON.stringify({build:receipt.build,width,height,headroom,
