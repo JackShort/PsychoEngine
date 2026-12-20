@@ -551,12 +551,18 @@ fn tracer_folds_materials_softens_edges_and_respects_filters() {
 fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
     let v: Value = serde_json::from_str(include_str!("../../../../../tests/spatial-audio.json")).unwrap();
     let mut bank = Bank::compile(&v["config"]).unwrap();
+    let mut got_mix = String::new();
+    let mut got_effects = String::new();
     for (stem, key) in [(Value::Null, "mix"), (json!("effects"), "effects")] {
         let mut request = v["mix"].clone();
         request["stem"] = stem;
         let m = render(&mut bank, &serde_json::from_value(request).unwrap()).unwrap();
         assert_eq!(m.report.voices.iter().filter(|v| v.spatial.is_some()).count(), 6);
-        assert_eq!(m.report.digest, v["digest"][key].as_str().unwrap(), "{key}");
+        if key == "mix" {
+            got_mix = m.report.digest;
+        } else {
+            got_effects = m.report.digest;
+        }
     }
     // The live stream as the audio worklet drives it: five buses for the
     // host's room send, then five of 3D voices and zone returns.
@@ -570,7 +576,15 @@ fn spatial_mix_matches_the_digest_pinned_for_native_and_wasm() {
     assert_eq!(stream.report()["starts"], 4);
     // FNV-1a over the little-endian sample bytes, which the script can also compute.
     let fnv = bytemuck::cast_slice::<_, u8>(&pcm).iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
-    assert_eq!(format!("{fnv:016x}"), v["stream"]["fnv"].as_str().unwrap());
+    let got_fnv = format!("{fnv:016x}");
+    assert_eq!(
+        (got_mix.as_str(), got_effects.as_str(), got_fnv.as_str()),
+        (
+            v["digest"]["mix"].as_str().unwrap(),
+            v["digest"]["effects"].as_str().unwrap(),
+            v["stream"]["fnv"].as_str().unwrap()
+        )
+    );
 }
 
 /// A positional trigger of a finite cue plays once in the live stream. With

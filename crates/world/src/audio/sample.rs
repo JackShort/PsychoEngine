@@ -18,9 +18,9 @@ enum Backing {
 #[derive(Debug)]
 pub(super) struct Pcm {
     pub hz: u32,
-    channels: u16,
+    pub channels: u16,
     pub frames: u32,
-    encoded: usize,
+    pub encoded: usize,
     backing: Backing,
 }
 impl Pcm {
@@ -166,17 +166,31 @@ impl Bank {
             .values()
             .flat_map(|p| p.spec.nodes.iter().map(|n| &n.op))
     }
-    /// All required project WAV identities after DSP library expansion.
+    /// All required project WAV identities after DSP library expansion,
+    /// including `sample` nodes and imported convolution `ir.file` references.
     pub fn sample_ids(&self) -> Vec<String> {
-        self.file_ops()
-            .filter_map(|op| match op {
-                Op::Sample { file, .. } => Some(file.as_str()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        let mut ids = BTreeSet::new();
+        for op in self.file_ops() {
+            match op {
+                Op::Sample { file, .. } => {
+                    ids.insert(file.as_str());
+                }
+                Op::Reverb {
+                    ir: Some(spec), ..
+                } => {
+                    if let Some(file) = spec.file() {
+                        ids.insert(file);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for z in &self.routing.zones {
+            if let Some(file) = z.ir.as_ref().and_then(convolve::IrSpec::file) {
+                ids.insert(file);
+            }
+        }
+        ids.into_iter().map(str::to_owned).collect()
     }
     pub(super) fn validate_sample_count(&self) -> Result<()> {
         if self.sample_ids().len() > MAX_FILES {
@@ -184,31 +198,82 @@ impl Bank {
         }
         Ok(())
     }
+    pub(super) fn require_zone_irs(&self) -> Result<()> {
+        for z in &self.routing.zones {
+            if let Some(file) = z.ir.as_ref().and_then(convolve::IrSpec::file)
+                && z.compiled.get().is_none()
+            {
+                return Err(format!(
+                    "missing impulse response binding for zone {} ({file})",
+                    z.id
+                ));
+            }
+        }
+        Ok(())
+    }
     /// Each file is bound once, before a referencing voice can start. The
     /// Stream already created by the player sees the same Arc<Plan>.
     pub fn bind_sample(&mut self, id: &str, data: &[u8]) -> Result<()> {
         let mut files = BTreeMap::new();
-        let mut pending = Vec::new();
+        let mut pending_samples = Vec::new();
+        let mut pending_node_irs = Vec::new();
+        let mut pending_zone_irs = Vec::new();
         for op in self.file_ops() {
-            if let Op::Sample {
-                file,
-                clip,
-                start,
-                end,
-                ..
-            } = op
+            match op {
+                Op::Sample {
+                    file,
+                    clip,
+                    start,
+                    end,
+                    ..
+                } => {
+                    if let Some(pcm) = clip.get() {
+                        if file == id {
+                            return Err(format!("sample {id} is already bound"));
+                        }
+                        files.insert(file.as_str(), (pcm.encoded, pcm.is_stream()));
+                    } else if file == id {
+                        pending_samples.push((clip, *start, *end));
+                    }
+                }
+                Op::Reverb {
+                    ir: Some(spec),
+                    compiled,
+                    ..
+                } => {
+                    if let Some(file) = spec.file() {
+                        if let Some(ir) = compiled.get() {
+                            if file == id {
+                                return Err(format!("sample {id} is already bound"));
+                            }
+                            if let Some(meta) = ir.source {
+                                files.insert(file, (meta.encoded, meta.is_stream));
+                            }
+                        } else if file == id {
+                            pending_node_irs.push((spec, compiled));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for z in &self.routing.zones {
+            if let Some(spec) = &z.ir
+                && let Some(file) = spec.file()
             {
-                if let Some(pcm) = clip.get() {
+                if let Some(ir) = z.compiled.get() {
                     if file == id {
                         return Err(format!("sample {id} is already bound"));
                     }
-                    files.insert(file.as_str(), (pcm.encoded, pcm.is_stream()));
+                    if let Some(meta) = ir.source {
+                        files.insert(file, (meta.encoded, meta.is_stream));
+                    }
                 } else if file == id {
-                    pending.push((clip, *start, *end));
+                    pending_zone_irs.push((spec, &z.compiled));
                 }
             }
         }
-        if pending.is_empty() {
+        if pending_samples.is_empty() && pending_node_irs.is_empty() && pending_zone_irs.is_empty() {
             return Err(format!("unreferenced sample {id}"));
         }
         let pcm = Arc::new(Pcm::decode(data).map_err(|e| format!("sample {id}: {e}"))?);
@@ -231,7 +296,7 @@ impl Bank {
                 return Err("sample files exceed 8 MiB per bank".into());
             }
         }
-        for &(_, start, end) in &pending {
+        for &(_, start, end) in &pending_samples {
             let end = end.unwrap_or(pcm.frames);
             if start >= end || end > pcm.frames {
                 return Err(format!(
@@ -240,35 +305,102 @@ impl Bank {
                 ));
             }
         }
-        for (slot, _, _) in pending {
+        // Compile all IR targets before committing any slots so errors leave state intact.
+        let mut compiled_nodes = Vec::with_capacity(pending_node_irs.len());
+        for (spec, slot) in pending_node_irs {
+            let ir = spec
+                .compile_from_pcm(&pcm)
+                .map_err(|e| format!("sample {id}: {e}"))?;
+            compiled_nodes.push((slot, ir));
+        }
+        let mut compiled_zones = Vec::with_capacity(pending_zone_irs.len());
+        for (spec, slot) in pending_zone_irs {
+            let ir = spec
+                .compile_from_pcm(&pcm)
+                .map_err(|e| format!("sample {id}: {e}"))?;
+            compiled_zones.push((slot, ir));
+        }
+        for (slot, _, _) in pending_samples {
             slot.set(pcm.clone())
+                .map_err(|_| format!("sample {id} was already bound"))?
+        }
+        for (slot, ir) in compiled_nodes {
+            slot.set(ir)
+                .map_err(|_| format!("sample {id} was already bound"))?
+        }
+        for (slot, ir) in compiled_zones {
+            slot.set(ir)
                 .map_err(|_| format!("sample {id} was already bound"))?
         }
         Ok(())
     }
     pub(super) fn sample_summary(&self) -> Option<Value> {
+        fn record_ir(
+            files: &mut BTreeMap<String, Value>,
+            ready: &mut bool,
+            bytes: &mut usize,
+            file: &str,
+            compiled: &std::sync::OnceLock<Arc<convolve::PartitionedIr>>,
+        ) {
+            if files.contains_key(file) {
+                return;
+            }
+            let v = if let Some(ir) = compiled.get()
+                && let Some(m) = ir.source
+            {
+                *bytes += m.encoded;
+                let mut entry = json!({"frames":m.frames,"channels":m.channels,"sourceRate":m.hz,
+                    "bytes":m.encoded,"pcmBytes":m.pcm_bytes,"irFrames":ir.len_frames()});
+                if m.is_stream {
+                    entry["stream"] = json!(true);
+                    entry["codec"] = json!(m.codec);
+                }
+                entry
+            } else {
+                *ready = false;
+                Value::Null
+            };
+            files.insert(file.to_string(), v);
+        }
         let mut files = BTreeMap::new();
         let mut ready = true;
         let mut bytes = 0;
         for op in self.file_ops() {
-            if let Op::Sample { file, clip, .. } = op {
-                if files.contains_key(file) {
-                    continue;
-                }
-                let v = if let Some(p) = clip.get() {
-                    bytes += p.encoded;
-                    let mut entry = json!({"frames":p.frames,"channels":p.channels,"sourceRate":p.hz,
-                        "bytes":p.encoded,"pcmBytes":p.pcm_bytes()});
-                    if p.is_stream() {
-                        entry["stream"] = json!(true);
-                        entry["codec"] = json!(p.codec_name());
+            match op {
+                Op::Sample { file, clip, .. } => {
+                    if files.contains_key(file.as_str()) {
+                        continue;
                     }
-                    entry
-                } else {
-                    ready = false;
-                    Value::Null
-                };
-                files.insert(file, v);
+                    let v = if let Some(p) = clip.get() {
+                        bytes += p.encoded;
+                        let mut entry = json!({"frames":p.frames,"channels":p.channels,"sourceRate":p.hz,
+                            "bytes":p.encoded,"pcmBytes":p.pcm_bytes()});
+                        if p.is_stream() {
+                            entry["stream"] = json!(true);
+                            entry["codec"] = json!(p.codec_name());
+                        }
+                        entry
+                    } else {
+                        ready = false;
+                        Value::Null
+                    };
+                    files.insert(file.clone(), v);
+                }
+                Op::Reverb {
+                    ir: Some(spec),
+                    compiled,
+                    ..
+                } => {
+                    if let Some(file) = spec.file() {
+                        record_ir(&mut files, &mut ready, &mut bytes, file, compiled);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for z in &self.routing.zones {
+            if let Some(file) = z.ir.as_ref().and_then(convolve::IrSpec::file) {
+                record_ir(&mut files, &mut ready, &mut bytes, file, &z.compiled);
             }
         }
         (!files.is_empty()).then(|| {
@@ -415,10 +547,24 @@ impl Head {
 impl super::graph::Plan {
     pub(super) fn require_samples(&self) -> Result<()> {
         for node in &self.spec.nodes {
-            if let Op::Sample { file, clip, .. } = &node.op {
-                if clip.get().is_none() {
-                    return Err(format!("missing PCM binding for sample {file}"));
+            match &node.op {
+                Op::Sample { file, clip, .. } => {
+                    if clip.get().is_none() {
+                        return Err(format!("missing PCM binding for sample {file}"));
+                    }
                 }
+                Op::Reverb {
+                    ir: Some(spec),
+                    compiled,
+                    ..
+                } => {
+                    if let Some(file) = spec.file()
+                        && compiled.get().is_none()
+                    {
+                        return Err(format!("missing impulse response binding for {file}"));
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())

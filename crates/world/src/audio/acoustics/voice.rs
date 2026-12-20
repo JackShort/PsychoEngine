@@ -86,8 +86,9 @@ pub struct Renderer {
     direct: Path,
     bent: Option<Box<Path>>,
     rate: Ramp,
-    send: Ramp,
-    zone: usize,
+    /// Per-zone reverb sends ramped smoothly across boundaries so crossing
+    /// between zones crossfades without resetting or dropping outgoing tails.
+    sends: Vec<Ramp>,
     left: u32,
     keys: Vec<(u64, [f32; 4])>,
     cursor: usize,
@@ -109,8 +110,7 @@ impl Renderer {
             direct: Path::new(Aim::new(0., OPEN, 0., None)),
             bent: None,
             rate: Ramp { now: 1., to: 1., ..flat },
-            send: flat,
-            zone: 0,
+            sends: vec![flat; scene.zones.len()],
             left: 0,
             keys: vec![],
             cursor: 0,
@@ -230,12 +230,12 @@ impl Renderer {
 
         let ratio = doppler::ratio(s.speed_of_sound, self.source.doppler, -dir, velocity, head.velocity, self.bounds);
         self.rate.aim(ratio, frames);
-        let (zone, send) = scene.excites(at).unwrap_or((self.zone, 0.));
-        if zone != self.zone {
-            self.send.now = 0.;
-            self.zone = zone;
+        if !self.sends.is_empty() {
+            let (weights, _) = zone::zone_sends(&scene.zones, at.into());
+            for (z, ramp) in self.sends.iter_mut().enumerate() {
+                ramp.aim(weights[z] * self.source.reverb, frames);
+            }
         }
-        self.send.aim(send * self.source.reverb, frames);
         self.left = frames;
 
         let p = &mut self.placed;
@@ -258,21 +258,27 @@ impl Renderer {
         if let Some(path) = &mut self.bent {
             out += path.frame(x, panning, shadow)
         }
-        let send = self.send.now;
+        if let Some(rooms) = rooms {
+            let mono = (x.x + x.y) * 0.5;
+            for (z, ramp) in self.sends.iter().enumerate() {
+                if ramp.now > 0. {
+                    rooms.feed(z, bus, mono * ramp.now);
+                }
+            }
+        }
         if self.left > 0 {
             self.left -= 1;
             if self.left == 0 {
                 self.rate.now = self.rate.to;
-                self.send.now = self.send.to;
+                for ramp in &mut self.sends {
+                    ramp.now = ramp.to;
+                }
             } else {
                 self.rate.now += self.rate.step;
-                self.send.now += self.send.step;
+                for ramp in &mut self.sends {
+                    ramp.now += ramp.step;
+                }
             }
-        }
-        if let Some(rooms) = rooms
-            && send > 0.
-        {
-            rooms.feed(self.zone, bus, (x.x + x.y) * 0.5 * send)
         }
         out
     }

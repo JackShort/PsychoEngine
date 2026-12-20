@@ -2,10 +2,11 @@
 //! share the exact feedback network. Browser workers bake its impulse once
 //! so Web Audio can run the return on the device audio thread.
 use super::*;
-use dsp::Room;
+use dsp::{ReverbEngine, Room};
 
-const MAX_ZONES: usize = 16;
+pub(super) const MAX_ZONES: usize = 16;
 pub(super) const IMPULSE_FRAMES: usize = RATE as usize * 2;
+const ZONE_IDLE: u32 = RATE * 4;
 fn fade() -> f32 {
     1.
 }
@@ -39,6 +40,12 @@ pub struct Zone {
     pub wall: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_lowpass: Option<f32>,
+    /// Optional convolution impulse response (preset name, procedural IR config,
+    /// or imported WAV/stream file reference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir: Option<convolve::IrSpec>,
+    #[serde(skip)]
+    pub(super) compiled: std::sync::OnceLock<std::sync::Arc<convolve::PartitionedIr>>,
 }
 impl Zone {
     pub(super) fn validate(zones: &[Self]) -> Result<()> {
@@ -63,6 +70,14 @@ impl Zone {
                     z.id
                 ));
             }
+            if let Some(ir_spec) = &z.ir {
+                if let Some(compiled) = ir_spec
+                    .compile_procedural()
+                    .map_err(|e| format!("audio zone {}: {e}", z.id))?
+                {
+                    let _ = z.compiled.set(compiled);
+                }
+            }
         }
         Ok(())
     }
@@ -80,6 +95,32 @@ impl Zone {
     }
 }
 
+/// Compute equal-power L2-normalized per-zone wet sends for a point, plus the
+/// strongest raw send (for legacy reports and single-room compatibility).
+pub(super) fn zone_sends(zones: &[Zone], at: [f32; 3]) -> ([f32; MAX_ZONES], f32) {
+    let mut out = [0.0f32; MAX_ZONES];
+    let mut norm_sq = 0.0f32;
+    let mut max_raw = 0.0f32;
+    for (i, z) in zones.iter().enumerate() {
+        if z.send > 0.0 {
+            let raw = z.amount(at);
+            max_raw = max_raw.max(raw);
+            let u = raw / z.send;
+            out[i] = u;
+            norm_sq += u * u;
+        }
+    }
+    let scale = if norm_sq > 1.0 {
+        1.0 / norm_sq.sqrt()
+    } else {
+        1.0
+    };
+    for (i, z) in zones.iter().enumerate() {
+        out[i] *= scale * z.send;
+    }
+    (out, max_raw)
+}
+
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Reverb {
@@ -88,20 +129,86 @@ pub struct Reverb {
     pub peak_send: f32,
 }
 
+struct ZoneLane {
+    zone: Zone,
+    effects: Option<Box<ReverbEngine>>,
+    music: Option<Box<ReverbEngine>>,
+    idle_e: u32,
+    idle_m: u32,
+}
+impl ZoneLane {
+    fn step_bus(
+        slot: &mut Option<Box<ReverbEngine>>,
+        idle: &mut u32,
+        zone: &Zone,
+        i: u32,
+        input: Vec2,
+    ) -> Vec2 {
+        if input != Vec2::ZERO {
+            *idle = 0;
+            let eng = slot.get_or_insert_with(|| Box::new(ReverbEngine::zone(zone)));
+            eng.process(i, input)
+        } else if let Some(eng) = slot.as_mut() {
+            *idle += 1;
+            let limit = ZONE_IDLE.max(eng.tail_frames());
+            if *idle > limit {
+                *slot = None;
+                Vec2::ZERO
+            } else {
+                eng.process(i, Vec2::ZERO)
+            }
+        } else {
+            Vec2::ZERO
+        }
+    }
+}
+
+enum Mode {
+    /// Legacy shared single room when no zone binds a convolution IR.
+    Single { music: Room, effects: Room },
+    /// Per-zone rooms/convolvers with smooth crossfading and tail retention.
+    PerZone(Vec<ZoneLane>),
+}
+
 pub(super) struct Return {
-    music: Room,
-    effects: Room,
+    mode: Mode,
     pub levels: Reverb,
 }
 impl Return {
-    pub fn new() -> Self {
+    pub fn new(zones: &[Zone]) -> Self {
+        let mode = if zones.iter().any(|z| z.ir.is_some()) {
+            Mode::PerZone(
+                zones
+                    .iter()
+                    .cloned()
+                    .map(|zone| ZoneLane {
+                        zone,
+                        effects: None,
+                        music: None,
+                        idle_e: 0,
+                        idle_m: 0,
+                    })
+                    .collect(),
+            )
+        } else {
+            Mode::Single {
+                music: Room::zone(),
+                effects: Room::zone(),
+            }
+        };
         Self {
-            music: Room::zone(),
-            effects: Room::zone(),
+            mode,
             levels: Reverb::default(),
         }
     }
-    pub fn process(&mut self, i: u32, offset: u32, buses: &mut [Vec2; 5], send: f32) {
+    pub fn process(
+        &mut self,
+        i: u32,
+        offset: u32,
+        buses: &mut [Vec2; 5],
+        send: f32,
+        sends: &[f32],
+    ) {
         if i >= offset {
             if i == offset {
                 self.levels.initial_send = send
@@ -111,10 +218,39 @@ impl Return {
         }
         // Keep returns separate so stems sum back to the same mix. The
         // input controls the send. Existing reflections decay past a cut.
-        let e = &mut buses[Bus::Effects as usize];
-        *e += self.effects.process(i, *e * send);
-        let m = &mut buses[Bus::Music as usize];
-        *m += self.music.process(i, *m * (send * 0.7));
+        match &mut self.mode {
+            Mode::Single { music, effects } => {
+                let e = &mut buses[Bus::Effects as usize];
+                *e += effects.process(i, *e * send);
+                let m = &mut buses[Bus::Music as usize];
+                *m += music.process(i, *m * (send * 0.7));
+            }
+            Mode::PerZone(lanes) => {
+                let e_in = buses[Bus::Effects as usize];
+                let m_in = buses[Bus::Music as usize];
+                let mut wet_e = Vec2::ZERO;
+                let mut wet_m = Vec2::ZERO;
+                for (z, lane) in lanes.iter_mut().enumerate() {
+                    let s = sends.get(z).copied().unwrap_or(0.);
+                    wet_e += ZoneLane::step_bus(
+                        &mut lane.effects,
+                        &mut lane.idle_e,
+                        &lane.zone,
+                        i,
+                        e_in * s,
+                    );
+                    wet_m += ZoneLane::step_bus(
+                        &mut lane.music,
+                        &mut lane.idle_m,
+                        &lane.zone,
+                        i,
+                        m_in * (s * 0.7),
+                    );
+                }
+                buses[Bus::Effects as usize] += wet_e;
+                buses[Bus::Music as usize] += wet_m;
+            }
+        }
     }
 }
 

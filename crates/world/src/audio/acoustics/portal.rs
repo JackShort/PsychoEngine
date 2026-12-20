@@ -4,7 +4,7 @@
 //! room's own reverb radiates from its opening toward a listener outside.
 use super::path::{Aim, Path};
 use super::*;
-use crate::audio::dsp::Room;
+use crate::audio::dsp::ReverbEngine;
 use std::sync::Arc;
 
 const MAX_PORTALS: usize = 32;
@@ -113,17 +113,6 @@ impl Scene {
             .iter()
             .position(|z| outside(z.center.into(), z.half_extents.into(), p) == 0.)
             .unwrap_or(self.zones.len())
-    }
-    /// The zone a source excites and its send, strongest first.
-    pub fn excites(&self, p: Vec3) -> Option<(usize, f32)> {
-        let mut best = None;
-        for (i, z) in self.zones.iter().enumerate() {
-            let level = z.amount(p.into());
-            if level > best.map_or(0., |(_, v)| v) {
-                best = Some((i, level))
-            }
-        }
-        best
     }
     fn opening(&self, zone: usize, p: Vec3) -> f32 {
         let mut open = 0f32;
@@ -266,10 +255,11 @@ impl Scene {
 }
 
 struct Lane {
-    room: Room,
+    room: ReverbEngine,
     path: Path,
     input: Vec2,
     idle: u32,
+    max_idle: u32,
 }
 struct Return {
     lanes: [Option<Box<Lane>>; 5],
@@ -310,11 +300,14 @@ impl Rooms {
         let entry = &mut self.zones[zone];
         let lane = entry.lanes[bus as usize].get_or_insert_with(|| {
             let z = &scene.zones[zone];
+            let room = ReverbEngine::zone(z);
+            let max_idle = IDLE.max(room.tail_frames());
             Box::new(Lane {
-                room: Room::sized(z.room.unwrap_or(zone::ROOM), z.damping.unwrap_or(zone::DAMPING)),
+                room,
                 path: Path::new(entry.aim),
                 input: Vec2::ZERO,
                 idle: 0,
+                max_idle,
             })
         });
         lane.input += Vec2::splat(x);
@@ -371,7 +364,7 @@ impl Rooms {
                 let Some(lane) = slot else { continue };
                 let input = std::mem::take(&mut lane.input);
                 lane.idle = if input == Vec2::ZERO { lane.idle + 1 } else { 0 };
-                if lane.idle > IDLE {
+                if lane.idle > lane.max_idle {
                     *slot = None;
                     continue;
                 }

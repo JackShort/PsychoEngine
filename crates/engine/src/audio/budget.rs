@@ -151,6 +151,20 @@ pub(super) fn users(audio: &Value, id: &str) -> Vec<String> {
                     node.opt("id").unwrap_or("?")
                 ));
             }
+            if node["type"] == "reverb" && node["ir"].opt("file") == Some(id) {
+                refs.push(format!(
+                    "audio:graphs.{name}.{}",
+                    node.opt("id").unwrap_or("?")
+                ));
+            }
+        }
+    }
+    for zone in audio["graphMix"]["zones"].as_array().into_iter().flatten() {
+        if zone["ir"].opt("file") == Some(id) {
+            refs.push(format!(
+                "audio:graphMix.zones.{}",
+                zone.opt("id").unwrap_or("?")
+            ));
         }
     }
     refs

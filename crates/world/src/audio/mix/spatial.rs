@@ -8,6 +8,7 @@ pub(in crate::audio) struct Key {
     pub gains: Gains,
     pub tension: f32,
     pub send: f32,
+    pub zone_sends: [f32; zone::MAX_ZONES],
     eye: Vec3,
     forward: Vec3,
     side: Vec3,
@@ -47,12 +48,14 @@ impl Key {
         let up = right.cross(forward);
         let rot = Vec2::from_angle(v.roll);
         let side = right * rot.x + up * rot.y;
+        let (zone_sends, send) = zone::zone_sends(zones, v.eye);
         Ok(Self {
             sample,
             cut: v.cut,
             gains: v.gains,
             tension: v.tension,
-            send: zones.iter().map(|z| z.amount(v.eye)).fold(0., f32::max),
+            send,
+            zone_sends,
             eye,
             forward,
             side,

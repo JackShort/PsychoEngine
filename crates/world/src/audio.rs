@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod bank;
 pub mod codec;
+mod convolve;
+pub use convolve::{IR_PRESETS, IrConfig, IrNormalize, IrSpec};
 mod dsp;
 mod graph;
 mod sample;
