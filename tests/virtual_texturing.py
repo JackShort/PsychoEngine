@@ -392,15 +392,16 @@ def swap_builds(c, out, kind):
         source.write_bytes(grid())
         load = lambda base, edge, key: c("asset.import", base=base, id="grid", path="assets/grid.png", requestKey=key,
                                          settings=dict(kind="surface", textureEdge=edge), **meta)["revision"]
-        thing = dict(op="create", id="plate", at=[0, 2, 0], components={"Visual": dict(
-            kind="plane", size=[4, 1, 4], uvMeters=[4, 4], material="grid", rotation=[.7071068, 0, 0, .7071068])})
+        # As in ground(): a fixed plate under a camera that looks down at it.
+        thing = dict(op="create", id="plate", at=[0, .02, 0], components={"Visual": dict(
+            kind="plane", size=[4, 1, 4], uvMeters=[4, 4], material="grid")})
     first = load(opened["revision"], 512, "import-512")
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
         dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
-        dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 2, 0], fov=50)),
+        dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 2 if kind == "model" else 0, 0], fov=50)),
         thing,
     ]
     small = c("scene.patch", base=first, ops=ops, requestKey="scene")["revision"]
@@ -431,6 +432,7 @@ def live_swap(c, state, out):
         assert preflight["compatible"], preflight
 
     def swap(key, control, **target):
+        target.pop("attachment", None)
         if model:
             return call("models.swap", key, attachment=control, **target)
         # The planner picks a material swap when only surfaces change.
@@ -446,15 +448,23 @@ def live_swap(c, state, out):
 
         def sample(label, build, done, seconds=40):
             deadline = time.monotonic() + seconds
+            stalls = 0
             while True:
-                q = c("runtime.query", attachment=read, parts=["renderer", "memory"])
+                try:
+                    q = c("runtime.query", attachment=read, parts=["renderer", "memory"])
+                except RuntimeError as e:
+                    # A frame may take longer than the host's 6 s observation
+                    # window while new pipelines compile.
+                    assert "runtime_observation" in str(e) and time.monotonic() < deadline, str(e)[:600]
+                    stalls += 1
+                    continue
                 vt = q["renderer"].get("virtualTexture") or {}
                 assert q["memory"]["streaming"]["errors"] == [], q["memory"]["streaming"]
                 if q["modelBuild"] == build and done(vt):
                     break
                 assert time.monotonic() < deadline, (label, q["modelBuild"], vt)
                 time.sleep(0.1)
-            row = dict(label=label, modelBuild=q["modelBuild"], generation=q["renderer"]["geometry"]["modelGeneration"],
+            row = dict(label=label, stalls=stalls, modelBuild=q["modelBuild"], generation=q["renderer"]["geometry"]["modelGeneration"],
                        **{k: vt.get(k) for k in ("enabled", "feedback", "slots", "requestedTiles", "residentTiles",
                                                  "missingTiles", "pagesReceived", "uploads", "cacheBytes")})
             rows.append(row)
