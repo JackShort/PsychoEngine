@@ -187,14 +187,22 @@ impl Output {
     /// toward what it reports. Off the main thread the platform reports
     /// nothing and the last figure stays.
     pub fn refresh(&mut self, surface: &w::Surface<'static>) {
+        let mut reported = None;
         if let Some(adapter) = &self.adapter {
-            if self.frames % REFRESH == 0
-                && let Some(h) = surface.display_hdr_info(adapter).tone_map_headroom().filter(|h| h.is_finite())
-            {
-                self.target = h.clamp(1., world::grading::MAX_HEADROOM);
-                self.source = Source::Display;
+            if self.frames % REFRESH == 0 {
+                reported = surface.display_hdr_info(adapter).tone_map_headroom();
             }
             self.frames = self.frames.wrapping_add(1);
+        }
+        self.follow(reported);
+    }
+    /// One frame's step toward the figure the display reported, if any.
+    /// A window moved to an SDR display reports 1: the transform eases
+    /// back to the SDR picture on the same extended surface.
+    fn follow(&mut self, reported: Option<f32>) {
+        if let Some(h) = reported.filter(|h| h.is_finite()) {
+            self.target = h.clamp(1., world::grading::MAX_HEADROOM);
+            self.source = Source::Display;
         }
         self.headroom += (self.target - self.headroom) * EASE;
         if (self.target - self.headroom).abs() < 1e-3 {
@@ -321,6 +329,65 @@ pub fn highlights(encoded: &[f32]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extended(headroom: f32) -> Output {
+        Output {
+            request: Request::Auto,
+            hdr: true,
+            reason: "",
+            range: Some(true),
+            format: w::TextureFormat::Rgba16Float,
+            headroom,
+            target: headroom,
+            source: Source::Display,
+            adapter: None,
+            frames: 0,
+        }
+    }
+
+    /// Re-read every REFRESH frames, as `refresh` does, until the live
+    /// figure reaches `to`. The frames that took.
+    fn settle(out: &mut Output, to: f32) -> u32 {
+        let mut frame = 0;
+        while out.headroom != to {
+            out.follow((frame % REFRESH == 0).then_some(to));
+            frame += 1;
+            assert!(frame < 1000, "{} never reached {to}", out.headroom);
+        }
+        frame
+    }
+
+    #[test]
+    fn a_window_moved_to_an_sdr_display_eases_back_to_the_sdr_picture_and_returns() {
+        let grade = world::grading::Grade::default().compile();
+        let sdr = grade.with_headroom(0.).params;
+        let mut out = extended(10.75);
+        assert_ne!(grade.with_headroom(out.headroom(false)).params, sdr);
+        // An SDR display reports no room above white.
+        let frames = settle(&mut out, 1.);
+        assert!((60..=100).contains(&frames), "{frames} frames to SDR");
+        assert_eq!(out.headroom(false), 1.);
+        assert_eq!(grade.with_headroom(out.headroom(false)).params, sdr, "the SDR transform, bit for bit");
+        // On the way the picture only darkens toward SDR: no frame jumps.
+        let mut out = extended(10.75);
+        let mut prior = f32::INFINITY;
+        for frame in 0..100 {
+            out.follow((frame % REFRESH == 0).then_some(1.));
+            let h = out.headroom(false);
+            let peak = grade.with_headroom(h).apply(glam::Vec3::splat(200.), 1., 0.).x;
+            // The SDR path saturates in screen.wgsl before the surface.
+            let peak = if h > 1. { peak } else { peak.min(1.) };
+            assert!(peak <= prior + 1e-5 && peak >= 1. - 1e-5, "frame {frame}: {peak}");
+            prior = peak;
+        }
+        // Back on the XDR panel the figure rises again; the mode never changed.
+        settle(&mut out, 10.75);
+        assert!(out.hdr() && out.report()["mode"] == "hdr");
+        assert_eq!(out.report()["headroom"], json!(10.75f32));
+        // A report that is not a number keeps the last figure.
+        out.follow(Some(f32::NAN));
+        assert_eq!(out.target, 10.75);
+    }
 
     #[test]
     fn a_missing_request_keeps_sdr_and_only_a_capable_surface_goes_hdr() {
