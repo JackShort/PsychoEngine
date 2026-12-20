@@ -708,11 +708,12 @@ async function render(data) {
   // geometry and memory figures. A skipped surface must retain the cut.
   if(rebuildLevel||(data.sequence&31)===0){
      rebuildLevel=false
-     const cpu=g.timings(),gpu=renderer.timings()
+     // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(renderer.report())
+     const cpu=g.timings(),gpu=renderer.timings()
      send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,probes:snapshot.lighting,
         internal:snapshot.internal,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
-        profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),
+        profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report()}})},[gpu.buffer,cpu.buffer])
   }
   const feedback=interfacePack?renderer.interface_feedback():null
@@ -808,6 +809,14 @@ async function handle(data) {
     case 'seek':
       try {await navigate(next=>next.seek(data.tick));send('seeked',{id,tick:g.tick()})}
       catch(e){send('invalid',{id,reason:message(e)})}
+      return
+    case 'output':
+      // Another output mode or display range: a new surface configuration.
+      rendererOptions={...rendererOptions,...data.output}
+      suspended=true
+      await connect()
+      suspended=false
+      send('recovered',{id,quality,tick:g.tick()})
       return
     case 'quality':
       if (quality===data.quality) return send('recovered',{id,quality,tick:g.tick()})

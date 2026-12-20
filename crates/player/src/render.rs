@@ -387,7 +387,10 @@ pub struct Renderer{
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
    #[cfg(target_arch="wasm32")]reference:std::cell::RefCell<Option<diagnostics::Reference>>,
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
+   #[cfg(target_arch="wasm32")]presented:crate::output::Presented,
    cells:far_field::Field,
+   /// SDR or extended-range presentation, and the display's headroom.
+   output_mode:crate::output::Output,
 }
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
@@ -410,6 +413,7 @@ fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier)->[u32;4]{
 struct Context{
     device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
+    output_mode:crate::output::Output,
 }
 /// Optional trailing argument of `Renderer.connect`. Absent fields keep the
 /// automatic choice, so existing callers are unaffected.
@@ -422,6 +426,13 @@ pub(crate) struct ConnectOptions{
     /// Quality tier: `standard`, `compact` or `mobile`. Absent, the
     /// `compact` argument selects Standard or Compact as before.
     tier:Option<String>,
+    /// Display output: `auto`, `sdr` or `hdr`. Absent, SDR as before.
+    output:Option<String>,
+    /// `high` or `standard`, from the page's `dynamic-range` media query,
+    /// which a worker cannot evaluate.
+    display_range:Option<String>,
+    /// Fixed HDR headroom: the multiple of SDR white highlights may reach.
+    headroom:Option<f32>,
 }
 impl ConnectOptions{
     fn parse(text:Option<String>)->JsResult<Self>{
@@ -490,11 +501,17 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
          *loss.lock().unwrap()=Some(format!("device_lost: {reason:?} {message}"))
       });
       let dim=dims(w,h,1.);
-      let config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
+      #[cfg_attr(not(target_arch="wasm32"),allow(unused_mut))]
+      let mut config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
       #[cfg(not(target_arch="wasm32"))]
-      let config=native::surface_config(&output,&adapter,config);
+      let mut config=native::surface_config(&output,&adapter,config);
+      let hint=match options.display_range.as_deref(){None=>None,Some("high")=>Some(true),Some("standard")=>Some(false),
+         Some(other)=>return Err(err(format!("unknown display range {other}: expected high or standard")))};
+      if options.headroom.is_some_and(|h|!(1. ..=world::grading::MAX_HEADROOM).contains(&h)){return Err(err("headroom must be in [1,64]"))}
+      let request=crate::output::Request::parse(options.output.as_deref()).map_err(err)?;
+      let output_mode=crate::output::Output::configure(&output,&adapter,&mut config,request,hint,options.headroom);
       output.configure(&device,&config);
-      Ok(Context{device,queue,output,config,device_info,clock,fault})
+      Ok(Context{device,queue,output,config,device_info,clock,fault,output_mode})
 }
 fn acquire(output:&w::Surface<'static>,device:&Device,config:&w::SurfaceConfiguration)->JsResult<Option<w::SurfaceTexture>>{
     Ok(Some(match output.get_current_texture(){
@@ -530,7 +547,7 @@ impl Renderer{
       let tier=crate::tier::Tier::new(compact,options.tier.as_deref()).map_err(err)?;
       let compact=tier.compact();
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
-      let Context{device,queue,output,config,device_info,clock,fault}=connect_surface(canvas,w,h,&options).await?;
+      let Context{device,queue,output,config,device_info,clock,fault,output_mode}=connect_surface(canvas,w,h,&options).await?;
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier);
@@ -580,6 +597,7 @@ impl Renderer{
       Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
+         #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
          #[cfg(not(target_arch="wasm32"))]capture:None})
    }
    fn background_rows(&mut self,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
@@ -729,6 +747,7 @@ impl Renderer{
        report["shading"]=self.shading_report();
        report["tier"]=self.tier.report();
        report["virtualTexture"]=self.virtual_report();
+       report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
        report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
@@ -847,7 +866,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height);
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
-      let mut display_params=grade.compile().params;
+      if !offline{self.output_mode.refresh(&self.output);}
+      let mut display_params=grade.compile().with_headroom(if offline{0.}else{self.output_mode.headroom(stereo)}).params;
       if offline{display_params[4].z=0.;}
       let mut f=Frame{
           display:display_params,optics,
@@ -998,6 +1018,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.queue.submit([commands.finish()]);
       #[cfg(not(target_arch="wasm32"))]
       if let Some(tex)=&tex{self.record_capture(&tex.texture)}
+      #[cfg(target_arch="wasm32")]
+      if let Some(tex)=&tex{self.presented.copy(&self.device,&self.queue,&tex.texture)}
       self.extensions.collect();
       self.journal=journal;
       if let (Some(data),Some(clock))=(sample,&mut self.clock){clock.collect(data)}
@@ -1383,6 +1405,28 @@ impl Renderer{
         let img=&self.targets.history[((self.frames-1)%2) as usize];
         let data=self.hdr_region(img,x,y,width,height).await?;
         Ok(rgb16(&data,width,height))
+    }
+}
+#[cfg(target_arch="wasm32")]
+#[wasm_bindgen]
+impl Renderer{
+    /// The live output mode, as `report().output` gives it.
+    #[wasm_bindgen(js_name=outputReport)]
+    pub fn output_report(&self)->String{self.output_mode.status(&self.config,self.clock.as_ref()).to_string()}
+    /// Copy the next presented frame, UI included, for `presentedPixels`.
+    /// Only an extended-range surface can be read.
+    #[wasm_bindgen(js_name=capturePresented)]
+    pub fn capture_presented(&mut self)->JsResult<()>{
+        if !self.config.usage.contains(w::TextureUsages::COPY_SRC){return Err(err("this surface cannot be read back"))}
+        self.presented.arm();Ok(())
+    }
+    /// Encoded RGB of the frame copied after `capturePresented`, three
+    /// floats a pixel, top row first: 1 is SDR white.
+    #[wasm_bindgen(js_name=presentedPixels)]
+    pub async fn presented_pixels(&mut self)->JsResult<Vec<f32>>{
+        let (buffer,width,_,pitch,format)=self.presented.take().ok_or_else(||err("no frame was presented since capturePresented"))?;
+        let data=mapped(&buffer).await?;
+        Ok(crate::output::decode(&data,width,pitch,format))
     }
 }
 fn rgb16(data:&[u8],width:u32,height:u32)->Vec<f32>{

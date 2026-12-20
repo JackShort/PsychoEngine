@@ -81,6 +81,13 @@ impl View {
     pub fn take_capture(&mut self) -> Res<Option<player::Image8>> {
         both!(self, r => r.take_capture())
     }
+    /// The live output mode. The planar renderer always presents SDR.
+    pub fn output_report(&self) -> Value {
+        match self {
+            View::Spatial(r) => r.output_report(),
+            View::Planar(_) => serde_json::json!({"mode": "sdr", "reason": "the planar renderer presents SDR"}),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -189,6 +196,8 @@ pub struct Runtime {
     interface: Option<Vec<u8>>,
     pub planar: bool,
     pub compact: bool,
+    /// Display output requested of the renderer: auto, sdr or hdr.
+    pub output: String,
     size: Size,
     scripted: bool,
     // Simulation pacing.
@@ -267,6 +276,7 @@ impl Runtime {
         window: Arc<Window>,
         compact: bool,
         size: Size,
+        output: &str,
         mut progress: impl FnMut(f64, &str),
     ) -> Res<(Self, World)> {
         let manifest = &bundle.manifest;
@@ -313,6 +323,7 @@ impl Runtime {
             interface,
             planar,
             compact,
+            output: output.to_string(),
             size,
             scripted: !source["game"]["play"].is_null(),
             source,
@@ -524,6 +535,7 @@ impl Runtime {
                 s.scale as f32,
                 true,
                 Some([s.resolve_width, s.resolve_height]),
+                Some(serde_json::json!({"output": self.output}).to_string()),
             )?)
         };
         if let Some(pack) = &self.interface {
@@ -548,6 +560,18 @@ impl Runtime {
         self.view = Some(next);
         self.held.insert(0);
         self.must_refresh = true;
+        Ok(())
+    }
+    /// Present in another output mode: a new surface configuration and
+    /// pipelines, so it reconnects as a profile change does.
+    pub fn set_output(&mut self, output: &str) -> Res<()> {
+        if output == self.output {
+            return Ok(());
+        }
+        self.output = output.to_string();
+        self.suspended = true;
+        self.connect()?;
+        self.suspended = false;
         Ok(())
     }
     pub fn set_quality(&mut self, compact: bool) -> Res<()> {
@@ -1164,9 +1188,12 @@ impl Runtime {
                 .levels
                 .is_some()
                 .then(|| self.source["game"]["scene"].as_str().unwrap_or_default().to_string());
+            // The report reads the latest timestamp row without taking it,
+            // so it goes before the rows are drained.
+            let report = view.report();
             self.events.push(Event::Statistics {
                 gpu: view.timings(),
-                report: view.report(),
+                report,
                 level,
                 tick,
             });

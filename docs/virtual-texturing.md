@@ -21,7 +21,8 @@ Request `textureEdge: 4096` on a model import, globally or per named material, a
 * A cutout streams tiles. Each tiled level is cut from the finest level as its mips are, so every level keeps the covered area at the material's cutoff, as [materials](materials.md) describes.
 * A blended material keeps the whole-pyramid path, at most 2048, because transparent surfaces write no feedback.
 * A separate emissive map streams tiles whenever its colour map does, at the colour's edge.
-* A [relief map](materials.md) streams tiles beside its colour map at the same edge, when its height source is at least that large. Each relief tile lies under the colour tile of the same texels. A smaller height source keeps its 512 array.
+* A [relief map](materials.md) streams tiles beside its colour map at the same edge, when its largest source is at least that large. The sources are height, occlusion, the anisotropy direction and a [second layer's](materials.md#two-layer-blend) mask. Each relief tile lies under the colour tile of the same texels. Smaller sources keep the relief in its 512 array.
+* A second layer's mask counts because where the layer ends is close-up detail, as height is. Under a streamed colour map the mask streams in the relief tiles. The layer's own colour and response maps stay in their 512 array.
 * Each level is resampled from the source with the same filter as the 512 and 256 packets.
 
 The import report adds `virtualTexture` with one entry per streamed layer: `layer`, `edge`, `pages` and `bytes`, plus `tile` and `border`. Each layer also appears in `textureDetail.layers` with `virtual: true` and `gpuBytes: 0`, because tiles take no space of their own outside the shared cache. A `surface` import reports `virtualTexture` with `edge`, `pages`, `tiles`, `bytes`, `tile` and `border`.
@@ -67,7 +68,7 @@ Parallax moves a relief material's reads by up to the height divided by the cosi
 
 **Several views.** Every view of a frame adds its requests to the same bits: the first view clears them, each view gathers its own pixels with the same rotation, and the last view starts the readback. A split screen therefore asks for what every view sees.
 
-**A level that brings tiles later.** A level commit or live model replacement whose materials stream tiles adds the feedback attachment if the renderer has none, and relinks the surface programs, as a scene that gains skin adds skin light. The old level's attachments are kept, so this happens at most once a session.
+**A level that brings tiles later.** A level commit or live model replacement whose materials stream tiles adds the feedback attachment if the renderer has none, and relinks the surface programs, as a scene that gains skin adds skin light. The old level's attachments are kept, so this happens at most once a session. `tests/virtual_texturing.py --levels` covers this path. Its game opens in a hall with no streamed material and changes level to a vault whose two walls stream 4096 tiles.
 
 **Requests.** Every wanted tile brings its coarser ancestors. The missing ones are ordered coarsest first, since a coarse tile also stands in for every finer one below it. `Renderer.virtualRequests()` lists up to eight pages, each with a mask of the tiles it should deliver.
 
@@ -147,6 +148,10 @@ The centre of the terrain view, from the array alone and with every tile:
 
 **Eviction.** With RGBA8, 441 slots, the camera swept 48 close-ups over both walls at three heights. That needed 2,048 tile uploads and 1,607 evictions. Residency never exceeded 441, and every view settled with no missing tile, so no tile still needed was evicted. Returning to the first view settled again with contrast 0.14470 against 0.14461 at the start.
 
+**A second layer's mask.** A 1024 colour map with a mask-only second layer cooks three maps, and the layer has no pages of its own. The relief pages lie on the colour's grid. On eight decoded tiles of the finest level, the mask channel matched the square root of the source's cover within 14 codes.
+
+**A level change.** In the browser the hall reported no virtual texturing and fetched no page. The vault was entered at tick 62. Its first tiles were resident by tick 94 to 114 over two runs. It settled at 16 and 31 tiles wanted, with 23 and 31 resident and none missing, from 4 page deliveries of 2 fetched pages. Every page came from the vault's level package. In the desktop player the hall reported texturing disabled with no cache allocated. The vault then settled at 205 tiles wanted and 205 resident, none missing, from 16 pages, with the 65,253,888-byte cache allocated at the change. The browser drew 960 × 540 internal pixels and the desktop 1690 × 950, so the desktop's view needed finer levels.
+
 **Desktop player.** `tests/virtual_texturing.py --desktop` exports the first project natively and plays it in a 960 × 540 window on an Apple M3 Max with Metal: Standard, BC7, 1690 × 950 internal pixels at a 1920 × 1080 surface. Forty frames into play the starting view, both walls 6 m away, wanted 205 tiles and held all 205, from 16 pages and 7,583,360 uploaded bytes, with no eviction. The feedback pass took 0.094 and 0.118 ms by timestamp query in two runs. Frames held the display's 16.7 ms. The renderer's memory estimate was 266,396,024 bytes.
 
 ## Limits
@@ -156,7 +161,7 @@ The centre of the terrain view, from the array alone and with every tile:
 * A parallax shift longer than a tile asks for its two ends and nothing between. The largest height, 63.75 mm, can move reads by about 320 mm at a grazing view, which crosses two finest tiles of a 4096 map spread over 4 m. Reads between take the nearest coarser resident tile unless neighbouring pixels asked for theirs.
 * Terrain requests leave out the forward pass's warp of the main ground layers, up to a tenth of their repeat. The tiles around a warped read are usually wanted by neighbouring pixels.
 * Compact and Mobile have no cache. Their 256 arrays hold every material whole.
-* A level or model replacement that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. No fixture changes level with tiles: that path is covered by the build and review only.
+* A level or model replacement that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. The level fixture changes level once. A live model replacement that first brings tiles is covered by the build and review only.
 * When skin light and all three plugin signals fill the forward attachments, feedback is left out and virtual layers draw their arrays.
 * A cooked model, tiles included, must fit in 24 MiB.
 * The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.
@@ -176,6 +181,7 @@ cargo test --locked -p player --lib tile_feedback
 node --test tests/virtual-pages.test.mjs
 python3 -B tests/virtual_texturing.py
 python3 -B tests/virtual_texturing.py --desktop
+python3 -B tests/virtual_texturing.py --levels --desktop
 ```
 
-The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.
+The Rust tests cover the layouts and page validation, relief pages, wrapped borders, cutout coverage across tiled levels, emissive and relief pages beside colour, ancestor and relief requests, the page table, eviction, budgets, the feedback attachment's place and the shader's bindings. The Node test runs the worker's page streamer without a GPU. `tests/virtual_texturing.py` builds the three fixture projects with `target/release/engine`, then runs `tests/virtual-texturing.mjs` in Chromium. Pass `--prepare` to build only. `--desktop` needs the player from `scripts/native.sh` and writes `desktop.json`. `--levels` builds the level-change game instead, plays it in Chromium with `tests/virtual-levels.mjs` and, with `--desktop`, in the desktop player, and writes `levels.json`. Run `node tests/virtual-texturing.mjs <out> --timing` for the alternating GPU sessions. Results, images and difference images are written to the output folder.

@@ -13,6 +13,11 @@ No external assets, downloads or authoring service are needed.
 A third project streams 4096 surface imports: the grid as the terrain's
 ground layer and the smooth gradient on a fixed plane.
 
+--levels authors a two-level game whose opening hall has no virtual
+material and whose vault holds the 4096 walls, so the renderer first meets
+tiles at the level change. It plays the sealed build in Chromium and, with
+--desktop, in the desktop player, and writes levels.json.
+
 --desktop exports the same build natively and plays it in the desktop player
 (built by scripts/native.sh), then writes what its renderer reports about
 tiles to desktop.json beside a screenshot.
@@ -32,6 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from author import Client, root  # noqa: E402
 
 EDGE = 4096
+# The tick the hall hands over to the vault.
+TRAVEL = 60
 
 
 def chunk(key, raw):
@@ -280,6 +287,84 @@ def ground(c, out):
     return build(c, stage, revision)
 
 
+def levels(c, out):
+    """An opening hall without tiles, then a vault whose walls stream 4096 tiles."""
+    stage = out / "levels"
+    c("project.create", path=str(stage), template="blank", requestKey="create")
+    opened = c("session.open", project=str(stage), requestKey="open")
+    c.session = opened["session"]
+    source = stage / "assets/walls.glb"
+    source.parent.mkdir(exist_ok=True)
+    walls(source)
+    imported = c("asset.import", base=opened["revision"], id="walls", path="assets/walls.glb",
+                 author="Engine test", license="Original generated fixture", distribute=True, requestKey="import",
+                 settings=dict(visual=True, textureEdge=EDGE))
+    step = """function step(f){
+      const result={state:{n:f.tick}}
+      if(!f.level.pending&&f.level.id==="hall"&&f.tick>=TRAVEL)result.level={to:"vault"}
+      return result
+    } return {step}""".replace("TRAVEL", str(TRAVEL))
+    ops = [
+        dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
+        dict(op="game.set", field="play", value=dict(state=dict(n=0))),
+        dict(op="script.set", id="game", source=step),
+        dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
+        dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 2, 0], fov=50)),
+        dict(op="create", id="marker", at=[0, 1, 0], components={"Visual": dict(kind="box", size=[2, 2, 2], color="#b0563a")}),
+        dict(op="create", id="walls", tags=["vault"], at=[0, 0, 0], components={"Visual": dict(kind="model", asset="walls")}),
+        dict(op="level.configure", value=dict(version=1, initial="hall", shared=["camera"],
+                                              scenes=dict(hall=dict(), vault=dict(tags=["vault"])))),
+    ]
+    revision = c("scene.patch", base=imported["revision"], ops=ops, requestKey="scene")["revision"]
+    state = build(c, stage, revision)
+    app = Path(state["app"])
+    opening = json.loads((app / "scenery.json").read_text())["materials"]
+    assert not any(m.get("virtualEdge") for m in opening), opening
+    vault = [json.loads(p.read_text()) for p in app.glob("levels/*/scenery.json")]
+    assert len(vault) == 1, list(app.glob("levels/*"))
+    streamed = [m for m in vault[0]["materials"] if m.get("virtualEdge") == EDGE]
+    assert len(streamed) == 2, vault[0]["materials"]
+    pages = list(app.glob("levels/*/materials/*-v*-*-*.mat"))
+    assert len(pages) == 2 * 84, len(pages)
+    state["vaultSlots"] = [m["slot"] for m in streamed]
+    return state
+
+
+def play_levels(c, state, out, native):
+    """The level change in Chromium and, with `native`, in the desktop player."""
+    result = dict(build=state["build"], vaultSlots=state["vaultSlots"])
+    web = c("export.web", build=state["build"], path="dist/web", requestKey="web")
+    subprocess.run(["node", "tests/virtual-levels.mjs", web["path"], str(out / "levels-browser.json")],
+                   cwd=root, check=True, timeout=600)
+    result["browser"] = json.loads((out / "levels-browser.json").read_text())
+    if native:
+        exported = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
+        work = out / "levels-desktop"
+        work.mkdir(exist_ok=True)
+        steps = [{"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}},
+                 {"wait": {"frames": 40}}, {"inspect": "hall.json"}, {"wait": {"frames": 700}},
+                 {"capture": "vault.png"}, {"inspect": "vault.json"}, {"exit": True}]
+        (work / "script.json").write_text(json.dumps(steps))
+        proc = subprocess.run([exported["executable"], "--size", "960x540", "--audio", "null", "--data", str(work / "data"),
+                               "--script", str(work / "script.json")], capture_output=True, text=True, timeout=600, cwd=work)
+        assert not proc.returncode, proc.stderr[-4000:]
+        read = lambda name: json.loads((work / name).read_text())
+        hall, vault = read("hall.json"), read("vault.json")
+        assert not vault["errors"], vault["errors"]
+        before, after = hall["metrics"]["graphics"], vault["metrics"]["graphics"]
+        assert hall["hud"]["play"]["level"]["id"] == "hall" and vault["hud"]["play"]["level"]["id"] == "vault"
+        assert not (before.get("virtualTexture") or {}).get("enabled"), before.get("virtualTexture")
+        vt = after["virtualTexture"]
+        assert vt["enabled"] and vt["feedback"] and vt["residentTiles"] > 0, vt
+        assert vt["missingTiles"] <= vt["requestedTiles"] // 10, vt
+        result["desktop"] = dict(hall=before.get("virtualTexture"), vault={k: vt.get(k) for k in (
+            "format", "slots", "feedback", "requestedTiles", "residentTiles", "missingTiles", "cacheBytes", "pagesReceived", "uploads")},
+            level=vault["hud"]["play"]["level"]["id"], memory=after["memory"], device=after["device"]["name"])
+        print("desktop levels", json.dumps(result["desktop"]["vault"]), flush=True)
+    (out / "levels.json").write_text(json.dumps(result, indent=2))
+    return result
+
+
 def desktop(c, state, out):
     """The scene in the desktop player: its tile report after streaming."""
     native = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
@@ -320,10 +405,21 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--desktop", action="store_true")
+    parser.add_argument("--levels", action="store_true")
     args = parser.parse_args()
     out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="virtual-check-"))
     out.mkdir(parents=True, exist_ok=True)
     c = Client(args.engine.resolve(), out / "state")
+    if args.levels:
+        trip = out / "levels-state.json"
+        client = Client(args.engine.resolve(), out / "state-levels")
+        if trip.exists():
+            state = json.loads(trip.read_text())
+            client.session = state["session"]
+        else:
+            state = levels(client, out)
+            trip.write_text(json.dumps(state, indent=2))
+        return play_levels(client, state, out, args.desktop)
     state_path = out / "state.json"
     if state_path.exists():
         state = json.loads(state_path.read_text())

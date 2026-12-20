@@ -172,9 +172,15 @@ impl Relief {
     pub fn encode_virtual(&self, edge: u32) -> Result<Vec<u8>> {
         surfaces::tile_pages(edge, art::material::MODEL, true, |n| Ok(self.planes(n)))
     }
-    /// The widest source map.
+    /// The widest source map. A second layer's mask counts: where the layer
+    /// ends is close-up detail as much as the height is.
     pub fn edge(&self) -> u32 {
-        let maps = [self.occlusion.as_ref(), self.height.as_ref(), self.anisotropy.as_ref().and_then(|a| a.map.as_ref())];
+        let maps = [
+            self.occlusion.as_ref(),
+            self.height.as_ref(),
+            self.anisotropy.as_ref().and_then(|a| a.map.as_ref()),
+            self.mask.as_ref(),
+        ];
         maps.into_iter().flatten().map(|m| m.width().max(m.height())).max().unwrap_or(0)
     }
     /// Colour, response and extra bytes at `n` square. See relief::texel.

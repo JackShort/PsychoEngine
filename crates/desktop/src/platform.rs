@@ -126,6 +126,24 @@ pub struct Options {
     pub data: Option<PathBuf>,
     pub audio: audio::Mode,
     pub profile: Option<String>,
+    /// `--output`: auto, sdr or hdr.
+    pub output: Option<String>,
+    /// A `--script` run, whose captures must not depend on the display.
+    pub scripted: bool,
+}
+impl Options {
+    /// The display output to request: the flag, else SDR for a scripted
+    /// run, else the stored preference, else HDR wherever the display has it.
+    pub fn output_mode(&self, store: &Store) -> String {
+        let valid = |m: &String| matches!(m.as_str(), "auto" | "sdr" | "hdr");
+        if let Some(mode) = self.output.clone().filter(valid) {
+            return mode;
+        }
+        if self.scripted {
+            return "sdr".into();
+        }
+        store.get("game.renderer.output").filter(valid).unwrap_or_else(|| "auto".into())
+    }
 }
 
 pub struct Platform {
@@ -238,6 +256,7 @@ impl Platform {
         let data = crate::storage::data_dir(&id, options.data.as_deref());
         let store = Store::new(&data);
         let haptics = store.get("game.input.haptics").as_deref() != Some("off");
+        let output = options.output_mode(&store);
         let preferred = options.profile.or_else(|| store.get("game.renderer.profile"));
         let logical_width = window.inner_size().width as f64 / window.scale_factor();
         let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
@@ -252,7 +271,7 @@ impl Platform {
         let view = measure(&window, compact, resolution.scale);
         let library = Library::new(&bundle);
         let size = Size { ..view.size };
-        let (mut runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &mut progress)?;
+        let (mut runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, &mut progress)?;
         let game = world.game;
         let presentation = if world.presentation.is_object() { world.presentation } else { json!({}) };
         let mut binding_state = Map::new();
@@ -588,6 +607,17 @@ impl Platform {
                     let _ = self.store.set("game.renderer.cadence", &text(&d["hz"]));
                 } else {
                     self.note("Expected frame limit auto, 30, 40, 60, 90 or 120");
+                }
+            }
+            "output" => {
+                let mode = d["mode"].as_str().unwrap_or_default();
+                if !matches!(mode, "auto" | "sdr" | "hdr") {
+                    self.note("Expected output auto, sdr or hdr");
+                } else if let Err(e) = self.runtime.set_output(mode) {
+                    self.note(&e);
+                } else {
+                    let _ = self.store.set("game.renderer.output", mode);
+                    self.cut = true;
                 }
             }
             "resolution" => {
@@ -1183,7 +1213,7 @@ impl Platform {
                     self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
                         "internal":report["internal"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
                         "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
-                        "meshTracing":report["shading"]["meshTracing"],"gpu":gpu});
+                        "meshTracing":report["shading"]["meshTracing"],"gpu":gpu,"output":report["output"]});
                 }
             }
         }
@@ -1241,7 +1271,8 @@ impl Platform {
         let menu = self.phase == "menu";
         let model = json!({"phase":self.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
             "selected":self.selection,"teams":self.game["armies"],"cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
-            "display":{"profile":self.profile,"resolution":self.resolution.mode(),"scale":self.view.size.scale,"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected},
+            "display":{"profile":self.profile,"resolution":self.resolution.mode(),"scale":self.view.size.scale,"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
+                "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
             "persistence":self.persistence,"touch":false});
         let args = FrameArgs {
