@@ -1078,7 +1078,10 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct Params { clip: [f32; 16], top: [f32; 4], base: [f32; 4], quad: [f32; 4], sep: [f32; 4] }
-    let (w_px, h_px) = (64u32, 64u32);
+    // At 64 px the oblique plane is only 14 rows tall in the first case.
+    // Use enough resolution for the full 24 x 24 patch even on the far edge
+    // of the most foreshortened case (14 px from center before jitter).
+    let (w_px, h_px) = (192u32, 192u32);
     let color = Image::new(&d, "rz color", w_px, h_px, HDR);
     let depth = Image::new(&d, "rz depth", w_px, h_px, DEPTH);
     let u = empty(&d, "rz params", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Params>());
@@ -1137,8 +1140,8 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
                 let mut green = 0usize;
                 let mut red = 0usize;
                 // Sample inner region well away from silhouette edges.
-                for y in 20..44 {
-                    for x in 20..44 {
+                for y in (h_px / 2 - 12)..(h_px / 2 + 12) {
+                    for x in (w_px / 2 - 12)..(w_px / 2 + 12) {
                         let p = px[(y * w_px + x) as usize];
                         if p[1] > 0.5 && p[0] < 0.1 { green += 1; }
                         if p[0] > 0.5 && p[1] < 0.1 { red += 1; }
