@@ -594,7 +594,7 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     var m1=c_y;var m2=c_y*c_y;
     var lo_y=c_y;var hi_y=c_y;
     var min_d=current.w;var max_d=current.w;
-    var best_uv=uv;
+    var best_uv=uv;var far_uv=uv;
     var cross_x=vec3f(0.);var cross_y=vec3f(0.);
     var cross_lo=current.rgb;var cross_hi=current.rgb;
     for(var oy=-1;oy<=1;oy++){
@@ -606,7 +606,7 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
             m1+=sy;m2+=sy*sy;
             lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
             if s.w<min_d{min_d=s.w;best_uv=su;}
-            max_d=max(max_d,s.w);
+            if s.w>max_d{max_d=s.w;far_uv=su;}
             if oy==0||ox==0{
                 if oy==0{cross_x+=s.rgb;}
                 if ox==0{cross_y+=s.rgb;}
@@ -650,12 +650,22 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let margin=tolerance+(max_d-min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
     let support=center_h.w>=min_d-margin&&center_h.w<=max_d+margin;
     let jittered=any(f.lens.yz!=vec2f(0.));
+    // A pan can move both sides of a depth edge together. Distinguish it
+    // from disocclusion by measuring relative motion in input pixels.
+    var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
+    if edge&&support&&jittered&&any(far_uv!=uv){
+        let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
+        mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
+    }
     let adjacent=select(0.,1.-smoothstep(.25,1.45,screen_motion),edge&&support&&jittered);
     let base=(.89-reactive*.55)*(.42+.58*exp(-.078*screen_motion));
     let stable=select(0.,(1.-smoothstep(.012,.3,screen_motion))*
         (1.-smoothstep(.62,.91,reactive)),jittered);
     let still=stable*(1.-saturate(reactive));
-    let k=mix(select(mix(base,.885,stable),0.,stale),mix(.915-.14*reactive,.86,stable),adjacent);
+    let pan=select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
+        (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale));
+    let normal_weight=mix(select(mix(base,.885,stable),0.,stale),mix(.915-.14*reactive,.86,stable),adjacent);
+    let k=mix(normal_weight,.925,pan);
     if k<=0.{return current;}
 
     var r=center_h.rgb*(w12.x*w12.y);
@@ -670,10 +680,15 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let mean=m1*(1./9.);
     let sigma=sqrt(max(vec3f(0.),m2*(1./9.)-mean*mean));
     let moving=smoothstep(.05,1.7,screen_motion);
-    let gamma=mix(mix(1.25,2.35,still),.90,max(moving,reactive*.75));
-    let relax=vec3f(.003+still*.007,.0015+still*.0035,.0015+still*.0035)+still*.04*(hi_y-lo_y);
-    let box_lo=max(lo_y-relax,mean-gamma*sigma);
-    let box_hi=min(hi_y+relax,mean+gamma*sigma);
+    let confidence=max(still,pan);
+    let gamma=mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-pan),reactive*.75));
+    let relax=vec3f(.003+confidence*.007,.0015+confidence*.0035,.0015+confidence*.0035)+confidence*.04*(hi_y-lo_y);
+    // Bilinear reconstruction changes the apparent contrast of a subpixel
+    // line with each phase. Give matched motion a small amount of latitude
+    // when that line almost vanishes, including on the variance bound.
+    let footprint=pan*(vec3f(.004,.002,.002)+.082*(hi_y-lo_y));
+    let box_lo=max(lo_y-relax,mean-gamma*sigma)-footprint;
+    let box_hi=min(hi_y+relax,mean+gamma*sigma)+footprint;
     let hist_y=rgb_to_ycocg(taa_tonemap(hist_rgb));
     let clipped_y=clip_aabb(box_lo,box_hi,hist_y);
 

@@ -1156,3 +1156,76 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
     }
     assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
 }
+
+// Match the composed HDR image, motion and distance inputs to the shipped
+// temporal pass. A tower covers half a pixel against bright distant clouds.
+// Both jitter phases end at the same pixel after a three-pixel camera pan.
+#[test]
+fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
+    let Some((d, q)) = gpu() else { return };
+    const W: u32 = 64;
+    const H: u32 = 8;
+    const X: u32 = W / 2;
+    let module = shader_f16(&d, "temporal coverage", &shader_source::image_formation(), false);
+    let pipe = screen(&d, &module, "temporal", HDR);
+    let sampler = d.create_sampler(&w::SamplerDescriptor {
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+    let source = Image::with_usage(&d, "current", W, H, HDR, w::TextureUsages::COPY_DST);
+    let vectors = Image::with_usage(&d, "motion", W, H, HDR, w::TextureUsages::COPY_DST);
+    let history = Image::with_usage(&d, "previous", W, H, HDR, w::TextureUsages::COPY_DST);
+    let result = Image::new(&d, "resolved", W, H, HDR);
+    let fill = |image: &Image, pixel: &dyn Fn(u32) -> [f32; 4]| {
+        let pixels: Vec<_> = (0..W * H)
+            .map(|i| pixel(i % W).map(|v| half::f16::from_f32(v).to_bits()))
+            .collect();
+        q.write_texture(
+            image.texture.as_image_copy(), bytemuck::cast_slice(&pixels),
+            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: None },
+            w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        );
+    };
+    let sky = [0.95, 0.95, 0.95, 100.0];
+    let wall = [0.05, 0.05, 0.05, 10.0];
+    let resolve = |phase: f32, sky_motion: f32, depth: f32, cut: bool, reactive: f32| {
+        let near = |x| x > X || (x == X && phase < 0.);
+        fill(&source, &|x| if near(x) { wall } else { sky });
+        fill(&vectors, &|x| {
+            let speed = if near(x) { 3. } else { sky_motion };
+            [(speed + phase) / W as f32, 0., reactive, 0.]
+        });
+        fill(&history, &|x| match (x + 3).cmp(&X) {
+            std::cmp::Ordering::Less => sky,
+            std::cmp::Ordering::Equal => [0.5, 0.5, 0.5, depth],
+            std::cmp::Ordering::Greater => wall,
+        });
+        let mut f = Frame::default();
+        f.screen = vec4(W as f32, H as f32, W as f32, H as f32);
+        f.lens = vec4(1., 2. * phase / W as f32, 0., 1.);
+        f.settings[1] = u32::from(cut);
+        let params = upload(&d, "temporal frame", w::BufferUsages::UNIFORM, &[f]);
+        let bind = group(&d, &pipe, &[
+            buf(0, &params), tex(1, &source.view), tex(2, &vectors.view),
+            sample(4, &sampler), tex(5, &history.view),
+        ]);
+        let mut cmd = d.create_command_encoder(&Default::default());
+        quad(&mut cmd, "silhouette", &pipe, &bind, &result.view, None);
+        q.submit([cmd.finish()]);
+        let pixels = read_tex_2d_hdr(&d, &q, &result.texture, W, H);
+        pixels[(W * (H / 2) + X) as usize][0]
+    };
+    for phase in [-0.0625, 0.0625] {
+        let pan = resolve(phase, 3., 55., false, 0.);
+        let cut = resolve(phase, 3., 55., true, 0.);
+        let separated = resolve(phase, 0., 55., false, 0.);
+        let stale = resolve(phase, 3., 900., false, 0.);
+        let reactive = resolve(phase, 3., 55., false, 1.);
+        assert!((reactive - cut).abs() < 0.01, "reactive trail {reactive} vs {cut}");
+        assert!((pan - 0.5).abs() < 0.08, "unstable coverage {phase} {pan}");
+        assert!((cut - 0.5).abs() > 0.35, "cut kept old coverage {cut}");
+        assert!((separated - cut).abs() < 0.01, "motion trail {separated} vs {cut}");
+        assert!((stale - cut).abs() < 0.01, "stale depth {stale} vs {cut}");
+    }
+}
