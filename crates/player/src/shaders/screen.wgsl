@@ -528,6 +528,12 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
          }
       }
    }
+   // The flash behind the clouds belongs to the sky. Lit surfaces and
+   // participating media already receive the storm in their own passes.
+   // Compose it before extinction so walls, water and clouds can occlude it.
+   if f.storm.y>0. && !solid && !water_hit && air_limit>0. {
+      c+=vec3f(.41,.69,1.31)*f.storm.y;
+   }
    if f.cloud_ctrl.x!=0u&&(!water_hit||planet_altitude(f.eye.xyz)>=f.cloud_shell.y-f.aerial.z){
       let cl=sample_clouds_bilateral(uv,solid||water_hit,air_limit);
       c=c*cl.a+cl.rgb;
@@ -538,10 +544,6 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
       c=resolve_medium(c,uv,air_limit);
    }else if f.air_counts.x>0u{
       c=integrate_air(c,ray,air_limit,v.pos.xy);
-   }
-   if f.storm.y>0. {
-      let apparent=.23+.77*sat(1.-exp(-.018*air_limit));
-      c+=vec3f(.41,.69,1.31)*(f.storm.y*apparent);
    }
    return vec4f(max(vec3f(0.),c),select(d,air_limit,air_limit>.0&&hydro_enabled()));
 }

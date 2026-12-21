@@ -1228,3 +1228,207 @@ fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
         assert!((stale - cut).abs() < 0.01, "stale depth {stale} vs {cut}");
     }
 }
+
+// ER-16: Verify compose only adds the behind-cloud sky lightning flash to open
+// sky pixels before cloud/medium extinction — never washing out sheltered walls
+// or close-ups, and letting clouds attenuate the flash cleanly.
+#[test]
+fn compose_lightning_stays_behind_walls_water_and_clouds() {
+    let Some((d, q)) = gpu() else { return };
+    const W: u32 = 8;
+    const H: u32 = 8;
+    let module = shader_f16(&d, "compose lightning", &shader_source::image_formation(), false);
+    let pipe = screen(&d, &module, "compose", HDR);
+
+    let clamp_sampler = d.create_sampler(&w::SamplerDescriptor {
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+    let shadow_sampler = d.create_sampler(&w::SamplerDescriptor {
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        compare: Some(w::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+
+    let color = Image::with_usage(&d, "compose color", W, H, HDR, w::TextureUsages::COPY_DST);
+    let motion = Image::with_usage(&d, "compose motion", W, H, HDR, w::TextureUsages::COPY_DST);
+    let depth = Image::new(&d, "compose depth", W, H, DEPTH);
+    let contact = Image::new(&d, "compose contact", W, H, w::TextureFormat::R32Uint);
+    let result = Image::new(&d, "compose out", W, H, HDR);
+    let cloud_hist = Image::with_usage(&d, "cloud hist", W, H, HDR, w::TextureUsages::COPY_DST);
+    let cloud_meta = Image::with_usage(&d, "cloud meta", W, H, w::TextureFormat::Rg16Float, w::TextureUsages::COPY_DST);
+
+    let make_view = |fmt: w::TextureFormat, dim: w::TextureDimension, depth_or_layers: u32, view_dim: w::TextureViewDimension| {
+        let t = d.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: depth_or_layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: dim,
+            format: fmt,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        t.create_view(&w::TextureViewDescriptor { dimension: Some(view_dim), ..Default::default() })
+    };
+    let sun_shadows = make_view(w::TextureFormat::Depth32Float, w::TextureDimension::D2, 4, w::TextureViewDimension::D2Array);
+    let local_depth = make_view(w::TextureFormat::Depth32Float, w::TextureDimension::D2, 2, w::TextureViewDimension::D2Array);
+    let sky_view = make_view(w::TextureFormat::Rgba8Unorm, w::TextureDimension::D2, 1, w::TextureViewDimension::D2);
+    let medium_view = make_view(w::TextureFormat::Rgba16Float, w::TextureDimension::D3, 1, w::TextureViewDimension::D3);
+    let light_profiles = make_view(w::TextureFormat::Rgba8Unorm, w::TextureDimension::D2, 2, w::TextureViewDimension::D2Array);
+    let cloud_shadow = make_view(w::TextureFormat::Rgba8Unorm, w::TextureDimension::D2, 1, w::TextureViewDimension::D2);
+
+    let zero_storage = |n: usize| empty(&d, "zero storage", w::BufferUsages::STORAGE, n);
+    let zero_uniform = |n: usize| empty(&d, "zero uniform", w::BufferUsages::UNIFORM, n);
+    let probes = zero_storage(256);
+    let hydrology = zero_storage(world::water::GPU_BYTES as usize);
+    let lights = zero_storage(256);
+    let clusters = zero_storage(256);
+    let nodes = zero_storage(256);
+    let lamp_book = zero_uniform(192 * 16 + 512 * 80);
+    let lamp_tables = zero_uniform(576 * 16 + 8 * 16);
+
+    let write_hdr = |image: &Image, px: [f32; 4]| {
+        let data: Vec<[u16; 4]> = vec![px.map(|v| half::f16::from_f32(v).to_bits()); (W * H) as usize];
+        q.write_texture(
+            image.texture.as_image_copy(),
+            bytemuck::cast_slice(&data),
+            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: None },
+            w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        );
+    };
+    let write_rg16 = |image: &Image, px: [f32; 2]| {
+        let data: Vec<[u16; 2]> = vec![px.map(|v| half::f16::from_f32(v).to_bits()); (W * H) as usize];
+        q.write_texture(
+            image.texture.as_image_copy(),
+            bytemuck::cast_slice(&data),
+            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None },
+            w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        );
+    };
+
+    write_hdr(&motion, [0., 0., 0., 0.]);
+    let run = |base_rgb: [f32; 3], depth_z: f32, lightning: f32, cloud: Option<([f32; 3], f32)>| -> [f32; 4] {
+        write_hdr(&color, [base_rgb[0], base_rgb[1], base_rgb[2], 0.0]);
+        if let Some((c_rgb, trans)) = cloud {
+            write_hdr(&cloud_hist, [c_rgb[0], c_rgb[1], c_rgb[2], trans]);
+            write_rg16(&cloud_meta, [20.0, 1.0]);
+        } else {
+            write_hdr(&cloud_hist, [0., 0., 0., 1.]);
+            write_rg16(&cloud_meta, [20.0, 0.0]);
+        }
+        let mut f = Frame::default();
+        f.screen = vec4(W as f32, H as f32, W as f32, H as f32);
+        f.eye = vec4(0., 2., 0., 0.);
+        f.camera_dir = vec4(0., 0., -1., 0.);
+        f.inv_clip = Mat4::from_cols(
+            vec4(0.5, 0., 0., 0.),
+            vec4(0., 0.5, 0., 0.),
+            vec4(0., 0., 1., 0.),
+            vec4(0., 0., 0., 1.),
+        );
+        // Sun behind camera so shafts stay inactive and isolate the compose lightning path.
+        f.sun = vec4(0., 0., 1., 0.);
+        f.storm = vec4(0., lightning, 0., 0.);
+        f.cloud_ctrl = [u32::from(cloud.is_some()), 0, 0, 0];
+        let params = upload(&d, "compose frame", w::BufferUsages::UNIFORM, &[f]);
+        let bind = group(
+            &d,
+            &pipe,
+            &[
+                buf(0, &params),
+                tex(1, &color.view),
+                tex(2, &motion.view),
+                tex(3, &depth.view),
+                sample(4, &clamp_sampler),
+                tex(7, &contact.view),
+                tex(8, &sun_shadows),
+                buf(26, &probes),
+                tex(22, &sky_view),
+                sample(23, &clamp_sampler),
+                buf(27, &hydrology),
+                buf(28, &lights),
+                buf(29, &clusters),
+                buf(13, &nodes),
+                tex(31, &medium_view),
+                tex(33, &local_depth),
+                buf(44, &lamp_book),
+                tex(45, &light_profiles),
+                buf(46, &lamp_tables),
+                tex(47, &cloud_shadow),
+                tex(48, &cloud_hist.view),
+                tex(49, &cloud_meta.view),
+                sample(34, &shadow_sampler),
+            ],
+        );
+        let mut cmd = d.create_command_encoder(&Default::default());
+        {
+            let _clear_depth = cmd.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("seed compose depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                    view: &depth.view,
+                    depth_ops: Some(w::Operations { load: w::LoadOp::Clear(depth_z), store: w::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+        }
+        quad(&mut cmd, "compose lightning", &pipe, &bind, &result.view, None);
+        q.submit([cmd.finish()]);
+        let pixels = read_tex_2d_hdr(&d, &q, &result.texture, W, H);
+        pixels[(W * (H / 2) + W / 2) as usize]
+    };
+
+    let wall_base = [0.012, 0.010, 0.008];
+    let sky_base = [0.005, 0.006, 0.010];
+    let flash = 0.19;
+    let flash_rgb = [0.41 * flash, 0.69 * flash, 1.31 * flash];
+
+    // 1. Sheltered close-up (~2 m, z = 0.035) and distant solid (~22 m, z = 0.003) receive zero additive blue wash.
+    for z in [0.035_f32, 0.003_f32] {
+        let dark = run(wall_base, z, 0.0, None);
+        let lit = run(wall_base, z, flash, None);
+        for c in 0..3 {
+            assert!(
+                (lit[c] - dark[c]).abs() < 1e-4,
+                "solid pixel (z={z}) washed out by lightning: dark={dark:?} lit={lit:?}"
+            );
+        }
+    }
+
+    // 2. Open sky (z = 0.0) without clouds receives the full storm sky flash.
+    let open_sky = run(sky_base, 0.0, flash, None);
+    for c in 0..3 {
+        let expected = sky_base[c] + flash_rgb[c];
+        assert!(
+            (open_sky[c] - expected).abs() < 2e-3,
+            "open sky channel {c} mismatch: got {} expected {}",
+            open_sky[c],
+            expected
+        );
+    }
+
+    // 3. Cloud-occluded sky (transmittance 0.25) attenuates the sky flash before adding cloud radiance.
+    let cloud_rgb = [0.04, 0.05, 0.08];
+    let cloud_trans = 0.25;
+    let occluded = run(sky_base, 0.0, flash, Some((cloud_rgb, cloud_trans)));
+    for c in 0..3 {
+        let expected = (sky_base[c] + flash_rgb[c]) * cloud_trans + cloud_rgb[c];
+        assert!(
+            (occluded[c] - expected).abs() < 3e-3,
+            "cloud-occluded sky channel {c} mismatch: got {} expected {}",
+            occluded[c],
+            expected
+        );
+    }
+    assert!(
+        occluded[2] < open_sky[2] * 0.65,
+        "dense cloud must attenuate sky flash: occluded={} open={}",
+        occluded[2],
+        open_sky[2]
+    );
+}
