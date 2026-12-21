@@ -8,7 +8,7 @@ let g, renderer, output, wasm, source, manifest, scenery, base, width, height, r
 let rendererOptions
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
-let controlKey=null, cutTick=-1, viewCutTick=-1, interfacePack=null,layout=null,remap={}
+let controlKey=null, cutTick=-1, viewCutTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
 let CameraController
@@ -355,6 +355,7 @@ async function connect() {
     // the empty snapshot would run the UI scripts against a null game.
     if(restoreUI&&JSON.parse(restoreUI).model!=null)next.interface_restore(restoreUI)
   }
+  lastUiStatic=null
   if(skyMap)next.sky(skyMap)
   if(coarseMaterials)next.materials(coarseMaterials)
   // The coarse packet can already contain full Compact layers.
@@ -595,22 +596,17 @@ function state(all=false,listener) {
   send('state',{hud,positions,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})},[positions.buffer])
 }
 async function stepLevels(data,steps){
-  for(let i=0;i<steps&&!g.ended();i++){
-    const pulse=i===0&&data.pulse
-    const input=pulse?{...data.input,...pulse}:data.input
-    const result=await levels.tick(g,renderer,input,()=>{
-      if(input!==undefined){
-        const key=JSON.stringify(input)
-        if(pulse||key!==controlKey)g.controls(key)
-        controlKey=pulse?null:key
-      }
-      g.advance_profiled(1)
-    })
-    levelHeld=result==='held'
-    // A real-time wait is measured separately and never accumulates tick debt.
-    if(result!=='advanced'){carry=0;break}
-    carry-=1
+  const baseKey=data.input!==undefined?JSON.stringify(data.input):null
+  const applyControls=pulse=>{
+    if(data.input===undefined)return
+    const key=pulse?JSON.stringify({...data.input,...pulse}):baseKey
+    if(pulse||key!==controlKey)g.controls(key)
+    controlKey=pulse?null:key
   }
+  const {advanced,held,resetCarry}=await levels.step(g,renderer,steps,data.input,data.pulse,applyControls)
+  levelHeld=held
+  // A real-time wait is measured separately and never accumulates tick debt.
+  carry=resetCarry?0:carry-advanced
 }
 // Wasm evaluates time, input replay, track values, and crossed events. Keep
 // one status for paused redraws. Reading status must never repeat a cue.
@@ -681,7 +677,16 @@ async function render(data) {
   if(views.length)opts.views=views
   if(stereo)opts.stereo=stereo
   const cameraArm=views.length?undefined:resolveArm(lens,opts,data.menu)
-  if(data.interface&&interfacePack)renderer.interface_frame(JSON.stringify(data.interface))
+  if(data.interface&&interfacePack){
+    const ui=data.interface
+    const staticKey=JSON.stringify([ui.model,ui.viewport,ui.diegetic??null])
+    if(staticKey===lastUiStatic&&(!ui.events||!ui.events.length)&&typeof renderer.interface_tick==='function'){
+      renderer.interface_tick(ui.timeMs)
+    }else{
+      renderer.interface_frame(JSON.stringify(ui))
+      lastUiStatic=staticKey
+    }
+  }
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip'); return }
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
@@ -796,8 +801,8 @@ async function handle(data) {
         },()=>{
           if(data.interface&&interfacePack){
             const prior=renderer.interface_snapshot()
-            try{renderer.interface_restore(data.interface)}
-            catch(e){renderer.interface_restore(prior);throw e}
+            try{renderer.interface_restore(data.interface);lastUiStatic=null}
+            catch(e){renderer.interface_restore(prior);lastUiStatic=null;throw e}
           }
         })
         const nextId=data.restoredView?.external?JSON.parse(data.record).inputs.reduce((n,i)=>{

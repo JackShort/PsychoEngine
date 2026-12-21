@@ -101,13 +101,13 @@ impl<'a> Turn<'a>{
             row["markers"]=self.markers.get(id).cloned().unwrap_or_else(||json!([]));
             row["streams"]=json!(inst.streams);
         }else{
-            row["state"]=self.frozen["state"].clone();
+            row["state"]=Value::Null;
             row["streams"]=json!(store.streams);
             row["fromVersion"]=json!(store.version);row["version"]=json!(self.plan.config.version);
         }
         Ok(row)
     }
-    fn scope(&self,module:&str)->(world_view::WorldScope,Option<Vec<String>>){
+    fn scope(&self,module:&str)->world_view::WorldScope{
         let sg=self.plan.config.uses_scene_graph();
         if module=="world"{
             let view=self.plan.config.actor_view.as_ref();
@@ -127,36 +127,40 @@ impl<'a> Turn<'a>{
                 Some(v)=>world_view::ActorMode::Projected(v.clone()),
                 None=>world_view::ActorMode::Full,
             };
-            let ids=visible.clone();
-            let scope=world_view::WorldScope{
+            world_view::WorldScope{
                 active:true,is_world:true,scene_graph:sg,mode,readable,
                 visible,visible_set,visits:0,matched:0,read_bytes:0,byte_budget:self.bytes,busy:false,fault:None,
-            };
-            (scope,Some(ids))
+            }
         }else{
             let spec=&self.plan.config.behaviors[module];
             let visible=self.all_visible.clone();
             let visible_set:Set<String>=visible.iter().cloned().collect();
-            let scope=world_view::WorldScope{
+            world_view::WorldScope{
                 active:true,is_world:false,scene_graph:sg,mode:world_view::ActorMode::Behavior,
                 readable:spec.read.clone(),visible,visible_set,visits:0,matched:0,read_bytes:0,
                 byte_budget:self.bytes,busy:false,fault:None,
-            };
-            (scope,None)
+            }
         }
     }
-    fn frame(&mut self,store:&Storage,module:&str,owners:&[String],mode:&str,actor_ids:Option<&[String]>)->Result<Value>{
-        let rows=owners.iter().map(|k|self.row(store,k)).collect::<Result<Vec<_>>>()?;
-        let mut frame=if module=="world"{
+    fn frame(&mut self,store:&Storage,module:&str,owners:&[String],mode:&str)->Result<Value>{
+        let (mut frame,rows)=if module=="world"{
             let mut f=if self.plan.config.behaviors.is_empty(){
                 // Only the root runs, so the prepared view can be moved intact.
                 self.frozen.take()
             }else{self.frozen.clone()};
-            if let Some(ids)=actor_ids && !ids.is_empty(){
-                f["__actorIds"]=json!(ids);
+            let world_state=f.as_object_mut().and_then(|o|o.remove("state")).unwrap_or(Value::Null);
+            let mut rows=Vec::with_capacity(owners.len());
+            let mut state_slot=Some(world_state);
+            for k in owners{
+                let mut r=self.row(store,k)?;
+                if !k.contains('/'){
+                    r["state"]=state_slot.take().unwrap_or_else(||self.frozen["state"].clone());
+                }
+                rows.push(r);
             }
-            f
+            (f,rows)
         }else{
+            let rows=owners.iter().map(|k|self.row(store,k)).collect::<Result<Vec<_>>>()?;
             let spec=&self.plan.config.behaviors[module];
             let sg=self.plan.config.uses_scene_graph();
             let mut frame=json!({"module":module,"batch":spec.batch,"hooks":spec.hooks,"free":{}});
@@ -166,13 +170,7 @@ impl<'a> Turn<'a>{
             if let Some(values)=self.frozen.get("soundParameters"){frame["soundParameters"]=values.clone()}
             if let Some(rows)=self.frozen.get("soundCursors"){frame["soundCursors"]=rows.clone()}
             if let Some(rows)=self.frozen.get("joints"){frame["joints"]=rows.clone()}
-            frame
-        };
-        frame["readable"]=if module=="world"{
-            self.plan.config.actor_view.as_ref().map(ActorView::readable).unwrap_or_else(||
-                json!(BUILTINS.iter().copied().chain(self.plan.config.components.keys().map(String::as_str)).collect::<Vec<_>>()))
-        }else{
-            json!(self.plan.config.behaviors[module].read)
+            (frame,rows)
         };
         frame["mode"]=json!(mode);
         if module=="world"&&self.plan.config.actor_view.as_ref().is_some_and(ActorView::filters_actors)
@@ -193,8 +191,8 @@ impl<'a> Turn<'a>{
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());
         let before=time();
-        let (mut world_scope,actor_ids)=self.scope(module);
-        let view=self.frame(store,module,owners,mode,actor_ids.as_deref())?;
+        let mut world_scope=self.scope(module);
+        let view=self.frame(store,module,owners,mode)?;
         let bytes=crate::json_byte_len(&view);
         self.bytes=self.bytes.checked_sub(bytes).ok_or("SDK per-tick data budget exceeded")?;
         world_scope.byte_budget=self.bytes;

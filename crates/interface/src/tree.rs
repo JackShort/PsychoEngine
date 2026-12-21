@@ -198,7 +198,7 @@ struct Kept {
     children: Vec<NodeId>,
     motion: Motion,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Contact {
     pub target: String,
     pub drag: bool,
@@ -304,6 +304,7 @@ pub struct Tree {
     pub viewport: Viewport,
     pub dirty: bool,
     pub time: f32,
+    pub version: u64,
 }
 impl Default for Tree {
     fn default() -> Self {
@@ -325,6 +326,7 @@ impl Default for Tree {
             updated: 0,
             dirty: true,
             time: 0.,
+            version: 0,
         }
     }
 }
@@ -534,6 +536,26 @@ impl Tree {
     /// Whether this tree contains any world-space (`world` / `surface`) or diegetic nodes.
     pub fn has_spatial(&self) -> bool {
         !self.panels.is_empty() || self.nodes.iter().any(|n| n.world_anchor.is_some())
+    }
+    /// Returns true if advancing presentation time to `next_time` can change
+    /// any currently active CSS animation or transition on any node.
+    pub fn has_active_motion(&self, next_time: f32) -> bool {
+        let reduced = self.viewport.reduced_motion;
+        if reduced {
+            return false;
+        }
+        for n in &self.nodes {
+            if !n.style.contains_key("animation") && !n.style.contains_key("transition") {
+                continue;
+            }
+            let Some(kept) = self.retained.get(&n.id) else {
+                return true;
+            };
+            if kept.motion.is_active(&n.style, self.time, next_time, reduced) {
+                return true;
+            }
+        }
+        false
     }
     /// Reproject panels (including curved diegetic strips) and `world={[x,y,z]}`
     /// subtrees for a specific stereo eye or multi-view camera without mutating
@@ -1441,6 +1463,7 @@ impl Tree {
             )
         });
         self.dirty = false;
+        self.version = self.version.wrapping_add(1);
         Ok(())
     }
     pub fn semantics(&self) -> Vec<Value> {

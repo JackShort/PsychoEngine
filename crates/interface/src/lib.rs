@@ -94,6 +94,62 @@ pub mod tree;
 mod widgets;
 mod window;
 use world::OrderPolicy;
+#[derive(Clone, PartialEq)]
+struct VmInputKey {
+    scroll: Map<String, f32>,
+    focus: String,
+    hover: String,
+    drag: String,
+    over: String,
+    pointer: [f32; 2],
+}
+impl VmInputKey {
+    fn of(input: &tree::Interaction) -> Self {
+        Self {
+            scroll: input.scroll.clone(),
+            focus: input.focus.clone(),
+            hover: input.hover.clone(),
+            drag: input.drag.clone(),
+            over: input.over.clone(),
+            pointer: input.pointer,
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
+struct ResolveInputKey {
+    focus: String,
+    hover: String,
+    active: String,
+    contacts: Map<String, tree::Contact>,
+    text: Fields,
+    selections: Map<String, editing::Selection>,
+    scroll: Map<String, f32>,
+    composing: String,
+    pinned: bool,
+    popup: String,
+    highlight: usize,
+    carry: String,
+    over: String,
+}
+impl ResolveInputKey {
+    fn of(input: &tree::Interaction) -> Self {
+        Self {
+            focus: input.focus.clone(),
+            hover: input.hover.clone(),
+            active: input.active.clone(),
+            contacts: input.contacts.clone(),
+            text: input.text.clone(),
+            selections: input.selections.clone(),
+            scroll: input.scroll.clone(),
+            composing: input.composing.clone(),
+            pinned: input.pinned,
+            popup: input.popup.clone(),
+            highlight: input.highlight,
+            carry: input.carry.clone(),
+            over: input.over.clone(),
+        }
+    }
+}
 /// One isolated interface per view. No render callback holds a game reference.
 pub struct Surface {
     pub package: package::Package,
@@ -107,13 +163,20 @@ pub struct Surface {
     model: Value,
     view: Viewport,
     requested_view: Viewport,
-    revision: u32,
+    pub(crate) revision: u32,
+    state_version: u64,
     // Populated only by a live edit, with a hard maximum of one rollback.
     backup: Option<Box<Surface>>,
     rejection: Option<Value>,
     commands: Vec<Value>,
     overlays: Vec<Value>,
     needs_view: bool,
+    view_cache_valid: bool,
+    last_model_keys: Set<String>,
+    last_read_keys: Set<String>,
+    last_read_values: Map<String, Value>,
+    last_vm_input: Option<VmInputKey>,
+    last_resolve_input: Option<ResolveInputKey>,
     last_matrix: Option<[f32; 16]>,
     diegetic: Option<Diegetic>,
     last_diegetic: Option<Diegetic>,
@@ -138,17 +201,39 @@ impl Surface {
             view: Viewport::default(),
             requested_view: Viewport::default(),
             revision: 1,
+            state_version: 1,
             backup: None,
             rejection: None,
             commands: vec![],
             overlays: vec![],
             needs_view: true,
+            view_cache_valid: false,
+            last_model_keys: Set::new(),
+            last_read_keys: Set::new(),
+            last_read_values: Map::new(),
+            last_vm_input: None,
+            last_resolve_input: None,
             last_matrix: None,
             diegetic: None,
             last_diegetic: None,
             last_ms: 0.,
             strings: Fields::new(),
         })
+    }
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+    pub fn state_version(&self) -> u64 {
+        self.state_version
+    }
+    pub fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+    fn invalidate_cache(&mut self) {
+        self.needs_view = true;
+        self.view_cache_valid = false;
+        self.last_resolve_input = None;
+        self.state_version = self.state_version.wrapping_add(1);
     }
     /// Configure an optional diegetic 3D curved/planar headset panel onto which
     /// screen-space UI is projected in WebXR stereo sessions.
@@ -216,7 +301,7 @@ impl Surface {
             serde_json::from_value(save["view"].clone()).map_err(|e| e.to_string())?;
         let matrix =
             serde_json::from_value(save["projection"].clone()).map_err(|e| e.to_string())?;
-        self.needs_view = true;
+        self.invalidate_cache();
         self.commands.clear();
         self.router.events.clear();
         self.update(
@@ -289,7 +374,7 @@ impl Surface {
         previous.router.events.clear();
         previous.commands.clear();
         previous.rejection = Some(report.clone());
-        previous.needs_view = true;
+        previous.invalidate_cache();
         *self = previous;
         Some(report)
     }
@@ -305,6 +390,7 @@ impl Surface {
         point: Option<input::RoutePoint>,
     ) -> Result<bool> {
         self.needs_view = true;
+        self.state_version = self.state_version.wrapping_add(1);
         match e["type"].as_str() {
             Some("reveal") => self.reveal(e),
             Some("key" | "keydown" | "gamepad" | "tab") if self.traverse_window(e)? => Ok(true),
@@ -372,18 +458,8 @@ impl Surface {
         report["views"] = json!(self.vm.invocations);
         report
     }
-    pub fn update(
-        &mut self,
-        model: &Value,
-        mut view: Viewport,
-        time: f32,
-        matrix: Option<[f32; 16]>,
-    ) -> Result<()> {
-        if !time.is_finite() || time < 0. {
-            return Err("invalid presentation time".into());
-        }
+    fn resolve_viewport(&self, mut view: Viewport) -> Result<Viewport> {
         view.validate()?;
-        self.requested_view = view.clone();
         let config = &self.package.config;
         if view.theme.is_empty() {
             view.theme = config.theme.clone()
@@ -403,70 +479,246 @@ impl Surface {
         if view.variables.len() > 128 || view.variables.keys().any(|k| !k.starts_with("--")) {
             return Err("viewport overrides must be CSS variables".into());
         }
-        if view != self.view
+        Ok(view)
+    }
+    fn can_skip_vm_model(&self, model: &Value, view: &Viewport, vm_input: &VmInputKey) -> bool {
+        if !self.view_cache_valid
             || self.needs_view
-            || model != &self.model
             || !self.router.events.is_empty()
+            || view != &self.view
+            || view != &self.tree.viewport
+            || self.last_vm_input.as_ref() != Some(vm_input)
         {
-            let mut strings = config.strings.get("en").cloned().unwrap_or_default();
-            if let Some(regional) = config
-                .strings
-                .get(view.locale.split('-').next().unwrap_or(""))
-            {
-                strings.extend(regional.clone())
-            }
-            if let Some(local) = config.strings.get(&view.locale) {
-                strings.extend(local.clone())
-            }
-            let frame = json!({"game":model,"state":self.state,"local":self.local,"events":self.router.events,
-          "scroll":self.router.input.scroll,"focus":self.router.input.focus,"hover":self.router.input.hover,
-          "drag":self.router.input.drag,"over":self.router.input.over,"pointer":self.router.input.pointer,"strings":strings,"viewport":view,
-          "rtl":view.rtl(),"reducedMotion":view.reduced_motion});
-            let mut result = self.vm.bounded(&frame, 500000)?;
-            window::validate(&result["windows"])?;
-            if !result["state"].is_object() || !result["local"].is_object() {
-                return Err("UI state must be a record".into());
-            }
-            let commands = result["commands"]
-                .as_array()
-                .ok_or("expected a command array")?;
-            if commands.len() + self.commands.len() > 128 {
-                return Err("too many UI actions".into());
-            }
-            for cmd in commands {
-                match cmd["kind"].as_str() {
-                    Some("input") => {
-                        if !cmd["name"].as_str().is_some_and(world::valid_id)
-                            || !cmd["value"].as_f64().is_some_and(|v| v.abs() <= 1.)
-                        {
-                            return Err("emit requires an action ID with value from -1 to 1".into());
-                        }
-                    }
-                    Some("platform") => {
-                        if !cmd["name"].as_str().is_some_and(world::valid_id) {
-                            return Err("command expects a platform action ID".into());
-                        }
-                        if cmd["name"] == "camera" {
-                            let lens = &cmd["data"]["lens"];
-                            if !lens["grade"].is_null() || !lens["optics"].is_null() || !lens["arm"].is_null() {
-                                let checked: world::Lens = serde_json::from_value(lens.clone())
-                                    .map_err(|e| format!("invalid camera lens: {e}"))?;
-                                checked.validate()?;
-                            }
-                        }
-                    }
-                    Some("event") => {
-                        if !cmd["event"].is_object() {
-                            return Err("send expects an event record".into());
-                        }
-                    }
-                    _ => return Err("invalid interface command".into()),
+            return false;
+        }
+        let Some(obj) = model.as_object() else {
+            return false;
+        };
+        if obj.len() != self.last_model_keys.len()
+            || !obj.keys().all(|k| self.last_model_keys.contains(k))
+        {
+            return false;
+        }
+        self.last_read_keys
+            .iter()
+            .all(|k| obj.get(k) == self.last_read_values.get(k))
+    }
+    fn can_skip_vm_world(
+        &self,
+        platform: &Value,
+        run: &world::Run,
+        view: &Viewport,
+        vm_input: &VmInputKey,
+    ) -> bool {
+        if !self.view_cache_valid
+            || self.needs_view
+            || !self.router.events.is_empty()
+            || view != &self.view
+            || view != &self.tree.viewport
+            || self.last_vm_input.as_ref() != Some(vm_input)
+        {
+            return false;
+        }
+        let Some(plat) = platform.as_object() else {
+            return false;
+        };
+        let Some(game) = &run.state.play else {
+            return false;
+        };
+        let world_keys: &[&str] = if game.level.is_some() {
+            &["tick", "outcome", "state", "hud", "camera", "level"]
+        } else {
+            &["tick", "outcome", "state", "hud", "camera"]
+        };
+        // Exact key-set match ensures no previously missing key (e.g. `g.network`)
+        // appeared and no previously present key disappeared.
+        if !plat.keys().all(|k| self.last_model_keys.contains(k))
+            || !world_keys.iter().all(|k| self.last_model_keys.contains(*k))
+            || !self
+                .last_model_keys
+                .iter()
+                .all(|k| plat.contains_key(k) || world_keys.contains(&k.as_str()))
+        {
+            return false;
+        }
+        for k in &self.last_read_keys {
+            let same = match k.as_str() {
+                "tick" => {
+                    self.last_read_values.get("tick").and_then(Value::as_u64)
+                        == Some(u64::from(run.state.tick))
                 }
+                "outcome" => {
+                    self.last_read_values.get("outcome") == Some(&json!(run.state.result))
+                }
+                "state" => self.last_read_values.get("state") == Some(&game.state),
+                "hud" => self.last_read_values.get("hud") == Some(&game.ui),
+                "camera" => {
+                    self.last_read_values.get("camera") == Some(&json!(game.camera))
+                }
+                "level" if game.level.is_some() => {
+                    game.level.as_ref().map(|l| l.summary()).as_ref()
+                        == self.last_read_values.get("level")
+                }
+                _ => plat.get(k) == self.last_read_values.get(k),
+            };
+            if !same {
+                return false;
             }
-            let mut root = result["tree"].clone();
-            root.as_array_mut()
-                .ok_or("expected JSX tree")?
-                .extend(self.overlays.clone());
+        }
+        true
+    }
+    fn finish_update(
+        &mut self,
+        time: f32,
+        matrix: Option<[f32; 16]>,
+        ran_resolve: bool,
+    ) -> Result<()> {
+        if !ran_resolve {
+            let resolve_input = ResolveInputKey::of(&self.router.input);
+            let need_resolve = self.tree.version == 0
+                || self.view != self.tree.viewport
+                || self.last_resolve_input.as_ref() != Some(&resolve_input)
+                || self.diegetic != self.last_diegetic
+                || (self.last_ms != time && self.tree.has_active_motion(time))
+                || (matrix != self.last_matrix
+                    && (self.diegetic.is_some() || self.tree.has_spatial()));
+            if need_resolve {
+                self.tree.resolve_with_diegetic(
+                    &mut self.package,
+                    &self.root,
+                    &self.router.input,
+                    &self.strings,
+                    self.view.clone(),
+                    time,
+                    matrix,
+                    self.diegetic.as_ref(),
+                )?;
+                self.last_resolve_input = Some(resolve_input);
+            }
+        }
+        let prior = self.router.input.focus.clone();
+        self.router.reconcile(&self.tree);
+        if prior != self.router.input.focus {
+            self.state_version = self.state_version.wrapping_add(1);
+            let resolve_input = ResolveInputKey::of(&self.router.input);
+            self.tree.resolve_with_diegetic(
+                &mut self.package,
+                &self.root,
+                &self.router.input,
+                &self.strings,
+                self.view.clone(),
+                time,
+                matrix,
+                self.diegetic.as_ref(),
+            )?;
+            self.last_resolve_input = Some(resolve_input);
+        }
+        self.tree.time = time;
+        self.last_ms = time;
+        self.last_matrix = matrix;
+        self.last_diegetic = self.diegetic.clone();
+        Ok(())
+    }
+    fn eval_and_commit(
+        &mut self,
+        model_val: Value,
+        view: Viewport,
+        time: f32,
+        matrix: Option<[f32; 16]>,
+    ) -> Result<()> {
+        let vm_input = VmInputKey::of(&self.router.input);
+        let config = &self.package.config;
+        let mut strings = config.strings.get("en").cloned().unwrap_or_default();
+        if let Some(regional) = config
+            .strings
+            .get(view.locale.split('-').next().unwrap_or(""))
+        {
+            strings.extend(regional.clone())
+        }
+        if let Some(local) = config.strings.get(&view.locale) {
+            strings.extend(local.clone())
+        }
+        let had_events = !self.router.events.is_empty();
+        let rest = json!({"state":self.state,"local":self.local,"events":self.router.events,
+            "scroll":self.router.input.scroll,"focus":self.router.input.focus,"hover":self.router.input.hover,
+            "drag":self.router.input.drag,"over":self.router.input.over,"pointer":self.router.input.pointer,
+            "strings":strings,"viewport":view,"rtl":view.rtl(),"reducedMotion":view.reduced_motion});
+        let (mut result, model_out, read_keys) = match model_val {
+            Value::Object(map) => {
+                let (res, map, keys) = self.vm.eval_tracked_ui_frame(map, &rest, 500000)?;
+                (res, Value::Object(map), Some(keys))
+            }
+            other => {
+                let mut frame = rest;
+                frame["game"] = other.clone();
+                let res = self.vm.bounded(&frame, 500000)?;
+                (res, other, None)
+            }
+        };
+        window::validate(&result["windows"])?;
+        if !result["state"].is_object() || !result["local"].is_object() {
+            return Err("UI state must be a record".into());
+        }
+        let commands = match result["commands"].take() {
+            Value::Array(v) => v,
+            _ => return Err("expected a command array".into()),
+        };
+        if commands.len() + self.commands.len() > 128 {
+            return Err("too many UI actions".into());
+        }
+        for cmd in &commands {
+            match cmd["kind"].as_str() {
+                Some("input") => {
+                    if !cmd["name"].as_str().is_some_and(world::valid_id)
+                        || !cmd["value"].as_f64().is_some_and(|v| v.abs() <= 1.)
+                    {
+                        return Err("emit requires an action ID with value from -1 to 1".into());
+                    }
+                }
+                Some("platform") => {
+                    if !cmd["name"].as_str().is_some_and(world::valid_id) {
+                        return Err("command expects a platform action ID".into());
+                    }
+                    if cmd["name"] == "camera" {
+                        let lens = &cmd["data"]["lens"];
+                        if !lens["grade"].is_null()
+                            || !lens["optics"].is_null()
+                            || !lens["arm"].is_null()
+                        {
+                            let checked: world::Lens = serde_json::from_value(lens.clone())
+                                .map_err(|e| format!("invalid camera lens: {e}"))?;
+                            checked.validate()?;
+                        }
+                    }
+                }
+                Some("event") => {
+                    if !cmd["event"].is_object() {
+                        return Err("send expects an event record".into());
+                    }
+                }
+                _ => return Err("invalid interface command".into()),
+            }
+        }
+        let mut root = result["tree"].take();
+        root.as_array_mut()
+            .ok_or("expected JSX tree")?
+            .extend(self.overlays.clone());
+        let new_state = result["state"].take();
+        let new_local = result["local"].take();
+        let new_windows = result["windows"].take();
+        let state_mutated = new_state != self.state || new_local != self.local;
+        let resolve_input = ResolveInputKey::of(&self.router.input);
+        let need_resolve = self.tree.version == 0
+            || root != self.root
+            || view != self.view
+            || view != self.tree.viewport
+            || strings != self.strings
+            || self.diegetic != self.last_diegetic
+            || self.last_resolve_input.as_ref() != Some(&resolve_input)
+            || (self.last_ms != time && self.tree.has_active_motion(time))
+            || (matrix != self.last_matrix
+                && (self.diegetic.is_some() || self.tree.has_spatial()));
+        if need_resolve {
             self.tree.resolve_with_diegetic(
                 &mut self.package,
                 &root,
@@ -477,61 +729,100 @@ impl Surface {
                 matrix,
                 self.diegetic.as_ref(),
             )?;
-            self.commands.extend(commands.iter().cloned());
-            self.state = result["state"].take();
-            self.local = result["local"].take();
-            self.windows = result["windows"].take();
-            self.strings = strings;
-            self.view = view;
-            self.model = model.clone();
-            self.needs_view = false;
-            self.root = root;
-            self.router.events.clear();
-        } else if self.diegetic != self.last_diegetic
-            || (self.last_ms != time
-                && self
-                    .tree
-                    .nodes
-                    .iter()
-                    .any(|n| n.style.contains_key("animation") || n.style.contains_key("transition")))
-            || matrix != self.last_matrix
-                && (self.diegetic.is_some()
-                    || self
-                        .tree
-                        .nodes
-                        .iter()
-                        .any(|n| n.props.get("world").is_some() || n.props.get("surface").is_some()))
+            self.last_resolve_input = Some(resolve_input);
+        }
+        let emitted = !commands.is_empty();
+        self.commands.extend(commands);
+        if state_mutated || had_events {
+            self.state_version = self.state_version.wrapping_add(1);
+        }
+        self.state = new_state;
+        self.local = new_local;
+        self.windows = new_windows;
+        self.strings = strings;
+        self.view = view;
+        self.root = root;
+        self.router.events.clear();
+        self.needs_view = false;
+        if let Some(read_keys) = read_keys
+            && !had_events
+            && !emitted
+            && !state_mutated
+            && let Some(obj) = model_out.as_object()
         {
-            self.tree.resolve_with_diegetic(
-                &mut self.package,
-                &self.root,
-                &self.router.input,
-                &self.strings,
-                self.view.clone(),
-                time,
-                matrix,
-                self.diegetic.as_ref(),
-            )?;
+            self.last_model_keys = obj.keys().cloned().collect();
+            self.last_read_values.clear();
+            for k in &read_keys {
+                if let Some(v) = obj.get(k) {
+                    self.last_read_values.insert(k.clone(), v.clone());
+                }
+            }
+            self.last_read_keys = read_keys;
+            self.last_vm_input = Some(vm_input);
+            self.view_cache_valid = true;
+        } else {
+            self.view_cache_valid = false;
+            self.last_read_keys.clear();
+            self.last_read_values.clear();
+            self.last_vm_input = None;
         }
-        let prior = self.router.input.focus.clone();
-        self.router.reconcile(&self.tree);
-        if prior != self.router.input.focus {
-            self.tree.resolve_with_diegetic(
-                &mut self.package,
-                &self.root,
-                &self.router.input,
-                &self.strings,
-                self.view.clone(),
-                time,
-                matrix,
-                self.diegetic.as_ref(),
-            )?;
+        self.model = model_out;
+        self.finish_update(time, matrix, need_resolve)
+    }
+    pub fn update(
+        &mut self,
+        model: &Value,
+        view: Viewport,
+        time: f32,
+        matrix: Option<[f32; 16]>,
+    ) -> Result<()> {
+        if !time.is_finite() || time < 0. {
+            return Err("invalid presentation time".into());
         }
-        self.tree.time = time;
-        self.last_ms = time;
-        self.last_matrix = matrix;
-        self.last_diegetic = self.diegetic.clone();
-        Ok(())
+        let view = if self.view_cache_valid && view == self.requested_view {
+            self.view.clone()
+        } else {
+            let resolved = self.resolve_viewport(view.clone())?;
+            self.requested_view = view;
+            resolved
+        };
+        let vm_input = VmInputKey::of(&self.router.input);
+        if self.can_skip_vm_model(model, &view, &vm_input) {
+            return self.finish_update(time, matrix, false);
+        }
+        self.eval_and_commit(model.clone(), view, time, matrix)
+    }
+    /// Update the interface directly against the live simulation without cloning
+    /// unread world fields (such as `game.state`) when all read dependencies are
+    /// unchanged.
+    pub fn update_with_world(
+        &mut self,
+        platform_model: &Value,
+        run: &world::Run,
+        view: Viewport,
+        time: f32,
+        matrix: Option<[f32; 16]>,
+    ) -> Result<()> {
+        if !time.is_finite() || time < 0. {
+            return Err("invalid presentation time".into());
+        }
+        let view = if self.view_cache_valid && view == self.requested_view {
+            self.view.clone()
+        } else {
+            let resolved = self.resolve_viewport(view.clone())?;
+            self.requested_view = view;
+            resolved
+        };
+        let vm_input = VmInputKey::of(&self.router.input);
+        if self.can_skip_vm_world(platform_model, run, &view, &vm_input) {
+            if let Some(obj) = self.model.as_object_mut() {
+                obj.insert("tick".into(), json!(run.state.tick));
+            }
+            return self.finish_update(time, matrix, false);
+        }
+        let mut bound = platform_model.clone();
+        bind_world(&mut bound, run);
+        self.eval_and_commit(bound, view, time, matrix)
     }
 }
 pub mod draw;

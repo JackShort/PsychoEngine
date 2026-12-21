@@ -240,3 +240,122 @@ function view(u){return <><screen id="play"/><Overlay label={u.game.caption}/></
         assert!((box2.y + box2.height - h * 0.86).abs() <= 1.);
     }
 }
+
+#[test]
+fn idle_ui_skips_vm_layout_and_draw_list_while_preserving_hover_and_animations() {
+    let source = json!({
+        "jsx": r#"
+function view(u) {
+    const h = u.game.hud || {}
+    return <screen id="hud">
+        <button id="go" class={u.game.phase === "playing" ? "live" : "idle"}>{h.label || "Ready"}</button>
+        {u.game.banner && <text id="banner">{u.game.banner}</text>}
+    </screen>
+}
+"#,
+        "css": r#"
+@keyframes intro { from { opacity: 0; } to { opacity: 1; } }
+#hud { animation: intro 200ms linear forwards; }
+button { color: #ffffff; background: #111111; padding: 8px 12px; }
+button:hover { background: #444444; }
+"#
+    });
+    let mut s = Surface::load(&build(&source)).unwrap();
+    let mut atlas = draw::Atlas::default();
+    let view = Viewport::default();
+
+    // Frame 0: initial mount (t=0, animation active)
+    s.update(
+        &json!({"phase":"playing","tick":1,"state":{"huge":1},"hud":{"label":"Go"}}),
+        view.clone(),
+        0.,
+        None,
+    )
+    .unwrap();
+    atlas.prepare(&s).unwrap();
+    let vm0 = s.vm.invocations;
+    let tv0 = s.tree.version;
+    let dv0 = atlas.draw_version;
+    assert!(s.tree.get("hud").unwrap().alpha < 0.05);
+
+    // Frame 1 (t=100ms): unread `tick` and `state` change; VM skips, animation still resolves!
+    s.update(
+        &json!({"phase":"playing","tick":2,"state":{"huge":2},"hud":{"label":"Go"}}),
+        view.clone(),
+        100.,
+        None,
+    )
+    .unwrap();
+    atlas.prepare(&s).unwrap();
+    assert_eq!(s.vm.invocations, vm0, "unread tick/state must not re-run UI VM");
+    assert!(s.tree.version > tv0, "active animation must still re-resolve layout");
+    assert!(atlas.draw_version > dv0, "animated tree must rebuild draw list");
+    assert!((s.tree.get("hud").unwrap().alpha - 0.5).abs() < 0.05);
+
+    // Frame 2 (t=250ms): animation crosses completion -> resolves one final time to alpha=1.0.
+    // Note: when #go became visible at t=100ms, reconcile() focused it, so Frame 2 observes the focus change once.
+    s.update(
+        &json!({"phase":"playing","tick":3,"state":{"huge":3},"hud":{"label":"Go"}}),
+        view.clone(),
+        250.,
+        None,
+    )
+    .unwrap();
+    atlas.prepare(&s).unwrap();
+    assert!((s.tree.get("hud").unwrap().alpha - 1.0).abs() < 1e-4);
+    let vm_settled = s.vm.invocations;
+    let tv_settled = s.tree.version;
+    let dv_settled = atlas.draw_version;
+
+    // Frame 3 (t=300ms): completely idle (animation settled, only unread tick/state change)
+    s.update(
+        &json!({"phase":"playing","tick":4,"state":{"huge":4},"hud":{"label":"Go"}}),
+        view.clone(),
+        300.,
+        None,
+    )
+    .unwrap();
+    atlas.prepare(&s).unwrap();
+    assert_eq!(s.vm.invocations, vm_settled, "idle frame must skip VM");
+    assert_eq!(s.tree.version, tv_settled, "settled idle frame must skip layout");
+    assert_eq!(atlas.draw_version, dv_settled, "unchanged tree must reuse cached draw list");
+
+    // Frame 4: pointer hover over #go must invalidate layout & draw list even if JSX is identical
+    let c = s.tree.get("go").unwrap().bounds.center();
+    s.event(&json!({"type":"pointermove","x":c.x,"y":c.y})).unwrap();
+    s.update(
+        &json!({"phase":"playing","tick":5,"state":{"huge":5},"hud":{"label":"Go"}}),
+        view.clone(),
+        316.,
+        None,
+    )
+    .unwrap();
+    atlas.prepare(&s).unwrap();
+    assert!(s.tree.version > tv_settled, "hover change must re-resolve :hover CSS");
+    assert!(atlas.draw_version > dv_settled, "hover change must rebuild draw list");
+    assert!(s.tree.get("go").unwrap().paint.bg[0] > 0.2);
+
+    // Frame 5: a previously absent key (`banner`) appearing must invalidate the VM cache
+    let vm_before_banner = s.vm.invocations;
+    s.update(
+        &json!({"phase":"playing","tick":6,"state":{"huge":6},"hud":{"label":"Go"},"banner":"Alert"}),
+        view.clone(),
+        332.,
+        None,
+    )
+    .unwrap();
+    assert!(s.vm.invocations > vm_before_banner, "new key must re-run UI VM");
+    assert_eq!(s.tree.get("banner").unwrap().text, "Alert");
+
+    // Frame 6: a read key (`hud.label`) changing must invalidate the VM cache
+    let vm_before_label = s.vm.invocations;
+    s.update(
+        &json!({"phase":"playing","tick":7,"state":{"huge":7},"hud":{"label":"Next"},"banner":"Alert"}),
+        view,
+        348.,
+        None,
+    )
+    .unwrap();
+    assert!(s.vm.invocations > vm_before_label, "changed read key must re-run UI VM");
+    assert_eq!(s.tree.get("go").unwrap().text, "Next");
+}

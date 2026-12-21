@@ -1277,6 +1277,12 @@ fn invoke<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>> {
                 };
                 handle_val(cx, &member.handle)
             }
+            "actorIds" => {
+                if !s.world.is_world {
+                    return Ok(cx.array(&[]));
+                }
+                str_array_val(cx, &s.world.visible)
+            }
             "actor" => {
                 if !s.world.is_world {
                     return Ok(Val::undefined());

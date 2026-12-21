@@ -3,25 +3,29 @@
 function runFrame(frame) {
   const {free,rows,mode}=frame
   const batch=frame.module?loadBehavior(frame.module):loadGame()
-  const actors={}
-  if(!frame.module&&frame.__actorIds){
-    const ids=frame.__actorIds
-    delete frame.__actorIds
-    for(let i=0;i<ids.length;i++){
-      const id=ids[i]
-      Object.defineProperty(actors,id,{
-        enumerable:true,
-        configurable:true,
-        get(){
-          const v=__engineWorld("actor",id)
-          Object.defineProperty(actors,id,{value:v,enumerable:true,writable:true,configurable:true})
-          return v
-        },
-        set(v){
-          Object.defineProperty(actors,id,{value:v,enumerable:true,writable:true,configurable:true})
-        }
-      })
+  let actorsBuilt=null
+  function getActors(){
+    if(actorsBuilt)return actorsBuilt
+    const a={}
+    if(!frame.module){
+      const ids=__engineWorld("actorIds")
+      for(let i=0;i<ids.length;i++){
+        const id=ids[i]
+        Object.defineProperty(a,id,{
+          enumerable:true,
+          configurable:true,
+          get(){
+            const v=__engineWorld("actor",id)
+            Object.defineProperty(a,id,{value:v,enumerable:true,writable:true,configurable:true})
+            return v
+          },
+          set(v){
+            Object.defineProperty(a,id,{value:v,enumerable:true,writable:true,configurable:true})
+          }
+        })
+      }
     }
+    return (actorsBuilt=a)
   }
   const same=(h,ref)=>!!h&&typeof h.id==="string"&&h.id===ref.id&&
       h.world===ref.world&&h.generation===ref.generation
@@ -160,7 +164,10 @@ function runFrame(frame) {
     }
     const ctx={
       ...row,...instruments(row.owner),tick:frame.tick,seat:frame.seat,dt:frame.dt,seed:frame.seed,
-      input:{...frame.input},pressed:{...frame.pressed},released:{...frame.released},weather:structuredClone(frame.weather),
+      input:rows.length>1?{...frame.input}:frame.input,
+      pressed:rows.length>1?{...frame.pressed}:frame.pressed,
+      released:rows.length>1?{...frame.released}:frame.released,
+      weather:rows.length>1?structuredClone(frame.weather):frame.weather,
       draw,valid,ref:handle,read,query,scene,readMany:(ids,key)=>ids.map(id=>read(id,key)),
       parent,children,ancestors,descendants,findChild,
       sendUp:(key,data=null,options={})=>hierarchySend("sendUp",key,data,options),
@@ -214,8 +221,20 @@ function runFrame(frame) {
     }else{
       for(const timer of root.due)if(batch.onTimer){frame.__handler="onTimer";batch.onTimer(root,timer)}
       for(const event of root.messages)if(batch.onMessage){frame.__handler="onMessage";batch.onMessage(root,event)}
-      const view={...frame,...root,actors}
+      const view={...frame,...root}
       delete view.__handler
+      Object.defineProperty(view,"actors",{
+        enumerable:true,
+        configurable:true,
+        get(){
+          const a=getActors()
+          Object.defineProperty(view,"actors",{value:a,enumerable:true,writable:true,configurable:true})
+          return a
+        },
+        set(v){
+          Object.defineProperty(view,"actors",{value:v,enumerable:true,writable:true,configurable:true})
+        }
+      })
       frame.__handler="step"
       output=batch.step(view)||{}
       root.state=output.state??view.state

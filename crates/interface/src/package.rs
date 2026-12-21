@@ -58,7 +58,8 @@ impl Package {
         let mut bytes = data
             .strip_prefix(MAGIC)
             .ok_or("invalid UI package header")?;
-        let meta: Header = world::parse_json_slice(take(&mut bytes)?)?;
+        let mut meta: Header = world::parse_json_slice(take(&mut bytes)?)?;
+        meta.sheet.build_index();
         let code = take(&mut bytes)?.to_vec();
         let mut fonts = text::Fonts::default();
         for key in meta.fonts {

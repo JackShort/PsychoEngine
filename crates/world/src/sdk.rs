@@ -9,6 +9,7 @@ mod dispatch;
 mod commit;
 mod profile;
 pub(crate) mod extensions;
+pub(crate) mod library;
 mod instrumentation;
 pub(crate) use instrumentation::Cut;
 pub(crate) mod metrics;
@@ -312,7 +313,9 @@ impl Storage{
     }
 }
 /// Link library factories into the normal gameplay sandbox. No factory runs
-/// until requested. Each call creates a fresh scope, including within one tick.
+/// until requested. Stateful libraries receive a fresh scope on every call;
+/// pure data and verified stateless helper libraries are lazily evaluated once
+/// per VM, deep-frozen, and reused deterministically across calls and ticks.
 #[cfg(any(feature="compiler",test))]
 pub fn library_factories(project:&Project)->Result<String>{
     let mut text=String::new();
@@ -320,7 +323,8 @@ pub fn library_factories(project:&Project)->Result<String>{
         text.push_str("\nfunction useLibrary(name){\n");
         for (id,key) in &sdk.libraries{
             let script=project.scripts.get(key).ok_or_else(||format!("library {id}: missing script {key}"))?;
-            text.push_str(&format!("if(name==={id:?}){{return (function(){{\n{script}\n}})()}}\n"));
+            library::reject_internal_names(script,&format!("library {id}"))?;
+            text.push_str(&library::emit_arm(id,script));
         }
         text.push_str("throw new Error('unknown gameplay library '+name)\n}\n");
     }
@@ -329,6 +333,7 @@ pub fn library_factories(project:&Project)->Result<String>{
 /// The runtime wrapper compiles once and ships as portable bytecode.
 #[cfg(any(feature="compiler",test))]
 pub fn link(project:&Project,game:&str)->Result<String>{
+    library::reject_internal_names(game,"game")?;
     let Some(sdk)=project.game.play.as_ref().and_then(|p|p.sdk.as_ref())else{
         if game.len()>crate::MAX_USER_GAMEPLAY_BYTES{
             return Err(format!(
@@ -354,7 +359,9 @@ pub fn link(project:&Project,game:&str)->Result<String>{
     let mut behavior_parts=Vec::new();
     let mut behaviors_bytes=0usize;
     for (name,module) in &sdk.behaviors{
-        let len=project.scripts[&module.script].len();
+        let script=&project.scripts[&module.script];
+        library::reject_internal_names(script,&format!("behavior {name}"))?;
+        let len=script.len();
         behaviors_bytes+=len;
         behavior_parts.push((name.as_str(),len));
     }

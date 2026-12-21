@@ -60,10 +60,76 @@ pub struct Paragraph {
     /// Per-run paint for rich text. Empty for a single-style paragraph.
     pub styles: Vec<Style>,
 }
+#[derive(Clone)]
+struct ParaKey {
+    text: String,
+    size_bits: u32,
+    line_bits: u32,
+    letter_bits: u32,
+    family: String,
+    weight: u16,
+    wrap: bool,
+    editable: bool,
+    rtl: bool,
+    align: String,
+    lang: String,
+    w_centi: i64,
+}
+impl ParaKey {
+    fn hash_parts(text: &str, style: &Text, w_centi: i64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        style.size.to_bits().hash(&mut h);
+        style.line.to_bits().hash(&mut h);
+        style.letter.to_bits().hash(&mut h);
+        style.family.hash(&mut h);
+        style.weight.hash(&mut h);
+        style.wrap.hash(&mut h);
+        style.editable.hash(&mut h);
+        style.rtl.hash(&mut h);
+        style.align.hash(&mut h);
+        style.lang.hash(&mut h);
+        w_centi.hash(&mut h);
+        h.finish()
+    }
+    fn matches(&self, text: &str, style: &Text, w_centi: i64) -> bool {
+        self.w_centi == w_centi
+            && self.size_bits == style.size.to_bits()
+            && self.line_bits == style.line.to_bits()
+            && self.letter_bits == style.letter.to_bits()
+            && self.weight == style.weight
+            && self.wrap == style.wrap
+            && self.editable == style.editable
+            && self.rtl == style.rtl
+            && self.text == text
+            && self.family == style.family
+            && self.align == style.align
+            && self.lang == style.lang
+    }
+    fn from_parts(text: &str, style: &Text, w_centi: i64) -> Self {
+        Self {
+            text: text.to_owned(),
+            size_bits: style.size.to_bits(),
+            line_bits: style.line.to_bits(),
+            letter_bits: style.letter.to_bits(),
+            family: style.family.clone(),
+            weight: style.weight,
+            wrap: style.wrap,
+            editable: style.editable,
+            rtl: style.rtl,
+            align: style.align.clone(),
+            lang: style.lang.clone(),
+            w_centi,
+        }
+    }
+}
 #[derive(Default)]
 pub struct Fonts {
     pub faces: Vec<Font>,
-    cache: Map<String, Rc<Paragraph>>,
+    cache: std::collections::HashMap<u64, Vec<(ParaKey, Rc<Paragraph>)>>,
+    rich_cache: Map<String, Rc<Paragraph>>,
+    entries: usize,
     count: usize,
 }
 impl Fonts {
@@ -91,6 +157,9 @@ impl Fonts {
             raster,
         });
         self.cache.clear();
+        self.rich_cache.clear();
+        self.entries = 0;
+        self.count = 0;
         Ok(())
     }
     pub fn paragraph(&mut self, text: &str, style: &Text, width: f32) -> Rc<Paragraph> {
@@ -99,8 +168,15 @@ impl Fonts {
         } else {
             width.max(0.)
         };
-        let key = format!("{text:?}|{style:?}|{w:.2}");
-        if let Some(cached) = self.cache.get(&key) {
+        let w_centi = if w.is_finite() {
+            (w * 100.0).round() as i64
+        } else {
+            i64::MAX
+        };
+        let hash = ParaKey::hash_parts(text, style, w_centi);
+        if let Some(bucket) = self.cache.get(&hash)
+            && let Some((_, cached)) = bucket.iter().find(|(k, _)| k.matches(text, style, w_centi))
+        {
             return cached.clone();
         }
         let mut result = Paragraph::default();
@@ -300,13 +376,19 @@ impl Fonts {
                 .ceil(),
             (result.lines.len() as f32 * style.line).ceil(),
         ];
-        if self.cache.len() >= 1024 || self.count + text.len() > 1024 * 1024 {
+        if self.entries + self.rich_cache.len() >= 1024 || self.count + text.len() > 1024 * 1024 {
             self.cache.clear();
-            self.count = 0
+            self.rich_cache.clear();
+            self.entries = 0;
+            self.count = 0;
         }
+        self.entries += 1;
         self.count += text.len();
         let result = Rc::new(result);
-        self.cache.insert(key, result.clone());
+        self.cache
+            .entry(hash)
+            .or_default()
+            .push((ParaKey::from_parts(text, style, w_centi), result.clone()));
         result
     }
 }

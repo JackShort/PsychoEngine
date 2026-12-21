@@ -33,16 +33,27 @@ struct Tile {
     region: Box2,
     offset: [f32; 2],
 }
+#[derive(Clone, PartialEq)]
+struct AtlasCacheKey {
+    digest: String,
+    revision: u32,
+    tree_version: u64,
+    filter: DrawFilter,
+    pixel_ratio_bits: u32,
+    ray_hit: Option<crate::tree::RayHit>,
+}
 #[derive(Default)]
 pub struct Atlas {
     pub quads: Vec<Quad>,
     pub panels: Vec<Quad>,
     pub patches: Vec<Patch>,
     pub generation: u32,
+    pub draw_version: u64,
     pub dropped: usize,
     glyphs: Map<(usize, u16, u16), Tile>,
     images: Map<String, Tile>,
     source: String,
+    cached_key: Option<AtlasCacheKey>,
     x: u32,
     y: u32,
     strip: u32,
@@ -54,6 +65,7 @@ impl Atlas {
     fn reset(&mut self, pkg: &Package) -> Result<()> {
         self.generation += 1;
         self.source = pkg.digest.clone();
+        self.cached_key = None;
         self.occupied = 0;
         self.glyphs.clear();
         self.images.clear();
@@ -694,7 +706,23 @@ impl Atlas {
         self.prepare_filtered(s, DrawFilter::All)
     }
     pub fn prepare_filtered(&mut self, s: &Surface, filter: DrawFilter) -> Result<()> {
-        self.pixel_ratio = s.tree.viewport.pixel_ratio * s.tree.viewport.scale;
+        let pixel_ratio = s.tree.viewport.pixel_ratio * s.tree.viewport.scale;
+        let ray_hit = if filter == DrawFilter::ScreenOnly {
+            None
+        } else {
+            s.router.input.ray_hit.clone()
+        };
+        if let Some(prev) = &self.cached_key
+            && prev.digest == s.package.digest
+            && prev.revision == s.revision
+            && prev.tree_version == s.tree.version
+            && prev.filter == filter
+            && prev.pixel_ratio_bits == pixel_ratio.to_bits()
+            && prev.ray_hit == ray_hit
+        {
+            return Ok(());
+        }
+        self.pixel_ratio = pixel_ratio;
         self.panels.clear();
         if filter != DrawFilter::ScreenOnly {
             self.panels
@@ -707,6 +735,15 @@ impl Atlas {
             self.reset(&s.package)?;
             self.process(s, None, filter);
         }
+        self.cached_key = Some(AtlasCacheKey {
+            digest: s.package.digest.clone(),
+            revision: s.revision,
+            tree_version: s.tree.version,
+            filter,
+            pixel_ratio_bits: pixel_ratio.to_bits(),
+            ray_hit,
+        });
+        self.draw_version = self.draw_version.wrapping_add(1);
         Ok(())
     }
     /// Prepare quads and panel uniforms reprojected for a specific stereo eye or
@@ -718,6 +755,7 @@ impl Atlas {
         view_logical: [f32; 2],
         filter: DrawFilter,
     ) -> Result<()> {
+        self.cached_key = None;
         self.pixel_ratio = s.tree.viewport.pixel_ratio * s.tree.viewport.scale;
         let projected = s.tree.reproject_for_view(vp, view_logical);
         self.panels.clear();
@@ -732,6 +770,7 @@ impl Atlas {
             self.reset(&s.package)?;
             self.process(s, Some(&projected), filter);
         }
+        self.draw_version = self.draw_version.wrapping_add(1);
         Ok(())
     }
     pub fn report(&self) -> Value {
@@ -788,6 +827,8 @@ impl Atlas {
             ])
         }
         self.quads.rotate_right(extra);
+        self.cached_key = None;
+        self.draw_version = self.draw_version.wrapping_add(1);
         Ok(())
     }
 }

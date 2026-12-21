@@ -165,6 +165,44 @@ export class LevelStream {
   prepare(renderer,game,bundle){
     return renderer.prepareLevel(game,bundle.id,bundle.raw,bundle.base,bundle.materials||empty,bundle.sky||empty)
   }
+  canBatch(game){
+    return !this.job && !this.warm &&
+      typeof game.levelFlags==='function' &&
+      typeof game.advanceLevelsProfiled==='function' &&
+      game.levelFlags()===0
+  }
+  async step(game,renderer,steps,input,pulse,applyControls){
+    let remaining=steps,advanced=0,pendingPulse=pulse||null
+    while(remaining>0&&!game.ended()){
+      if(this.canBatch(game)){
+        const batch=pendingPulse?1:remaining
+        const stepPulse=pendingPulse
+        pendingPulse=null
+        applyControls(stepPulse)
+        const n=game.advanceLevelsProfiled(batch)
+        advanced+=n
+        remaining-=n
+        if(n<batch||game.levelFlags()!==0){
+          this.observe(game,JSON.parse(game.levelStatus()))
+        }
+        if(n===0)break
+        continue
+      }
+      const stepPulse=pendingPulse
+      pendingPulse=null
+      const stepInput=stepPulse?{...input,...stepPulse}:input
+      const result=await this.tick(game,renderer,stepInput,()=>{
+        applyControls(stepPulse)
+        game.advance_profiled(1)
+      })
+      if(result!=='advanced'){
+        return {advanced,held:result==='held',resetCarry:true}
+      }
+      advanced+=1
+      remaining-=1
+    }
+    return {advanced,held:false,resetCarry:false}
+  }
   async tick(game,renderer,input,advance){
     const before=JSON.parse(game.levelStatus())
     this.observe(game,before)

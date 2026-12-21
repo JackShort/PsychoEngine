@@ -34,6 +34,10 @@ pub struct Overlay {
     model: Value,
     time: f32,
     last: String,
+    last_feedback_key: Option<(u32, u64, u64, String)>,
+    cached_idle_feedback: String,
+    uploaded_draw_version: Option<(u64, usize, usize)>,
+    uploaded_screen: Option<[u32; 8]>,
     events: Vec<Value>,
     has_input: bool,
     result: String,
@@ -141,6 +145,10 @@ impl Overlay {
             model: json!({}),
             time: 0.,
             last: String::new(),
+            last_feedback_key: None,
+            cached_idle_feedback: String::new(),
+            uploaded_draw_version: None,
+            uploaded_screen: None,
             events: vec![],
             has_input: false,
             hidden: false,
@@ -167,6 +175,9 @@ impl Overlay {
             self.events.clear();
             self.plane = self.surface.package.config.plane.clone();
             self.last.clear();
+            self.last_feedback_key = None;
+            self.cached_idle_feedback.clear();
+            self.uploaded_draw_version = None;
             self.prepare_ui(game, projection, alpha, Some((rejection, inputs)))?;
         }
         Ok(())
@@ -195,7 +206,6 @@ impl Overlay {
             .map_err(err)?;
         let projection = batch.as_ref().map_or(projection, |b| b.clip);
         self.projection = projection;
-        interface::bind_world(&mut self.model, &game.run);
         // Device batches preserve order. A menu activated by one event may
         // replace its children before the next event is delivered.
         let events = std::mem::take(&mut self.events);
@@ -215,8 +225,9 @@ impl Overlay {
                 }
             }
             self.surface
-                .update(
+                .update_with_world(
                     &self.model,
+                    &game.run,
                     self.viewport.clone(),
                     self.time,
                     Some(projection),
@@ -224,8 +235,9 @@ impl Overlay {
                 .map_err(err)?;
         }
         self.surface
-            .update(
+            .update_with_world(
                 &self.model,
+                &game.run,
                 self.viewport.clone(),
                 self.time,
                 Some(projection),
@@ -239,8 +251,25 @@ impl Overlay {
             self.atlas.composite_plane(&batch).map_err(err)?;
             self.plane_report = batch.report();
         }
-        let tree = &self.surface.tree;
+        let revision = self.surface.revision();
+        let tree_version = self.surface.tree.version;
+        let state_version = self.surface.state_version();
         let focus = &self.surface.router.input.focus;
+        let idle_packet = rollback.is_none()
+            && results.is_empty()
+            && errors.is_empty()
+            && !self.surface.has_commands();
+        if idle_packet
+            && !self.last.is_empty()
+            && !self.cached_idle_feedback.is_empty()
+            && self.last_feedback_key.as_ref().is_some_and(|(r, tv, sv, f)| {
+                *r == revision && *tv == tree_version && *sv == state_version && f == focus
+            })
+        {
+            self.result = self.cached_idle_feedback.clone();
+            return Ok(());
+        }
+        let tree = &self.surface.tree;
         let sem = tree.semantics();
         // An entrance animation can lay out the initial button at zero
         // opacity. The first present is earlier than the first usable menu.
@@ -258,11 +287,19 @@ impl Overlay {
         let mut packet = json!({"focus":focus,"locale":tree.viewport.locale,"autofocusPending":autofocus_pending,"input":results,"errors":errors,"modal":tree.modal.is_some(),
         "stack":tree.stack.iter().filter(|i|tree.nodes[**i].visible).map(|i|&tree.nodes[*i].id).collect::<Vec<_>>(),
         "editing":tree.get(focus).is_some_and(|n|n.edit_value.is_some()),"digest":self.surface.digest()});
+        let focus_owned = focus.clone();
+        packet["commands"] = json!(self.surface.take_commands());
+        if idle_packet {
+            self.cached_idle_feedback = packet.to_string();
+            self.last_feedback_key =
+                Some((revision, tree_version, state_version, focus_owned));
+        } else {
+            self.last_feedback_key = None;
+        }
         if key != self.last {
             packet["semantics"] = json!(sem);
             self.last = key
         }
-        packet["commands"] = json!(self.surface.take_commands());
         if let Some((report, count)) = rollback {
             packet["input"] = json!(vec![true; count]);
             packet["errors"] = json!([report["reason"]]);
@@ -332,36 +369,53 @@ impl Overlay {
             let (qb, sb) = &self.view_buffers[slot - 1];
             (qb, sb)
         };
+        let draw_sig = (
+            self.atlas.draw_version,
+            self.atlas.quads.len(),
+            self.atlas.panels.len(),
+        );
+        let need_quad_upload = slot != 0 || self.uploaded_draw_version != Some(draw_sig);
         let pipeline = if self.atlas.panels.is_empty() {
             &self.pipeline
         } else {
-            let offset = (MAX_QUADS - self.atlas.panels.len()) * std::mem::size_of::<Quad>();
-            q.write_buffer(
-                quads_buf,
-                offset as u64,
-                bytemuck::cast_slice(&self.atlas.panels),
-            );
+            if need_quad_upload {
+                let offset =
+                    (MAX_QUADS - self.atlas.panels.len()) * std::mem::size_of::<Quad>();
+                q.write_buffer(
+                    quads_buf,
+                    offset as u64,
+                    bytemuck::cast_slice(&self.atlas.panels),
+                );
+            }
             let format = self.format;
             &*self
                 .surface_pipeline
                 .get_or_insert_with(|| Self::ui_pipeline(d, format, true))
         };
-        q.write_buffer(quads_buf, 0, bytemuck::cast_slice(&self.atlas.quads));
+        if need_quad_upload {
+            q.write_buffer(quads_buf, 0, bytemuck::cast_slice(&self.atlas.quads));
+            if slot == 0 {
+                self.uploaded_draw_version = Some(draw_sig);
+            }
+        }
         let [w, h] = view_logical;
-        q.write_buffer(
-            screen_buf,
-            0,
-            bytemuck::cast_slice(&[
-                1. / w,
-                1. / h,
-                self.srgb,
-                self.plane.is_some() as u32 as f32,
-                depth_offset[0],
-                depth_offset[1],
-                0.,
-                0.,
-            ]),
-        );
+        let screen_data = [
+            1. / w,
+            1. / h,
+            self.srgb,
+            self.plane.is_some() as u32 as f32,
+            depth_offset[0],
+            depth_offset[1],
+            0.,
+            0.,
+        ];
+        let screen_bits = screen_data.map(f32::to_bits);
+        if slot != 0 || self.uploaded_screen != Some(screen_bits) {
+            q.write_buffer(screen_buf, 0, bytemuck::cast_slice(&screen_data));
+            if slot == 0 {
+                self.uploaded_screen = Some(screen_bits);
+            }
+        }
         let set = group(
             d,
             pipeline,
@@ -580,6 +634,9 @@ macro_rules! interface_api {
                     let v = layer.surface.replace(packed).map_err(err)?;
                     layer.plane = layer.surface.package.config.plane.clone();
                     layer.last.clear();
+                    layer.last_feedback_key = None;
+                    layer.cached_idle_feedback.clear();
+                    layer.uploaded_draw_version = None;
                     return Ok(v.to_string());
                 }
                 let overlay = Overlay::create(&self.device, self.config.format, self.surface_white(), packed)?;
@@ -601,6 +658,14 @@ macro_rules! interface_api {
                 layer.viewport = f.viewport;
                 layer.model = f.model;
                 layer.diegetic = f.diegetic;
+                layer.has_input = true;
+                Ok(())
+            }
+            /// Fast-path frame update when platform `model`, `viewport`,
+            /// `diegetic` are unchanged and `events` is empty.
+            pub fn interface_tick(&mut self, time_ms: f32) -> JsResult<()> {
+                let layer = self.overlay.as_mut().ok_or_else(|| err("no UI loaded"))?;
+                layer.time = time_ms;
                 layer.has_input = true;
                 Ok(())
             }
@@ -637,6 +702,9 @@ macro_rules! interface_api {
                     .restore(&world::parse_json(data).map_err(err)?)
                     .map_err(err)?;
                 layer.last.clear();
+                layer.last_feedback_key = None;
+                layer.cached_idle_feedback.clear();
+                layer.uploaded_draw_version = None;
                 Ok(())
             }
         }

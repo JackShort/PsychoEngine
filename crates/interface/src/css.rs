@@ -9,6 +9,57 @@ pub fn property(name: &str) -> bool {
 pub struct Sheet {
     rules: Vec<Rule>,
     frames: Map<String, Vec<(f32, Fields)>>,
+    #[serde(skip)]
+    index: Option<RuleIndex>,
+}
+/// Rightmost-selector lookup buckets preserving exact cascade order.
+#[derive(Clone, Debug, Default)]
+struct RuleIndex {
+    by_id: std::collections::HashMap<String, Vec<usize>>,
+    by_class: std::collections::HashMap<String, Vec<usize>>,
+    by_tag: std::collections::HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+}
+fn selector_bucket(sel: &str) -> (u8, &str) {
+    let mut pos = 0;
+    let mut best_class: Option<&str> = None;
+    let mut best_tag: Option<&str> = None;
+    while pos < sel.len() {
+        let seg = &sel[pos..];
+        let symbol = seg.as_bytes()[0];
+        let start = usize::from(matches!(symbol, b'.' | b'#' | b':'));
+        let n = seg[start..]
+            .find(['.', '#', ':'])
+            .map(|i| i + start)
+            .unwrap_or(seg.len());
+        if n == 0 {
+            break;
+        }
+        let val = &seg[start..n];
+        match symbol {
+            b'#' => return (1, val),
+            b'.' => {
+                if best_class.is_none() {
+                    best_class = Some(val);
+                }
+            }
+            b':' => {}
+            _ if val != "*" => {
+                if best_tag.is_none() {
+                    best_tag = Some(val);
+                }
+            }
+            _ => {}
+        }
+        pos += n;
+    }
+    if let Some(c) = best_class {
+        (2, c)
+    } else if let Some(tag) = best_tag {
+        (3, tag)
+    } else {
+        (0, "")
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Rule {
@@ -84,8 +135,8 @@ fn simple(sel: &str, t: &Target, root: bool) -> bool {
     true
 }
 impl Rule {
-    fn matches(&self, t: &Target, ancestors: &[Target], view: &Viewport) -> bool {
-        let [width, height] = view.logical();
+    fn matches(&self, t: &Target, ancestors: &[Target], view: &Viewport, dims: [f32; 2]) -> bool {
+        let [width, height] = dims;
         if self.prefers[0].is_some_and(|more| more != view.contrast)
             || self.prefers[1].is_some_and(|reduce| reduce != view.reduced_motion)
             || self
@@ -205,7 +256,23 @@ impl Sheet {
             return Err("excessive rules or animations".into());
         }
         sheet.rules.sort_by_key(|r| r.priority);
+        sheet.build_index();
         Ok(sheet)
+    }
+    pub fn build_index(&mut self) {
+        let mut index = RuleIndex::default();
+        for (idx, rule) in self.rules.iter().enumerate() {
+            let Some(last) = rule.selector.last() else {
+                continue;
+            };
+            match selector_bucket(last) {
+                (1, id) => index.by_id.entry(id.to_owned()).or_default().push(idx),
+                (2, cls) => index.by_class.entry(cls.to_owned()).or_default().push(idx),
+                (3, tag) => index.by_tag.entry(tag.to_owned()).or_default().push(idx),
+                _ => index.universal.push(idx),
+            }
+        }
+        self.index = Some(index);
     }
     fn parse_at(
         &mut self,
@@ -369,13 +436,50 @@ impl Sheet {
                 out.insert(k.clone(), v.clone());
             }
         }
-        for rule in &self.rules {
-            if rule.matches(t, parents, view) {
-                out.extend(rule.props.clone());
+        let dims = view.logical();
+        if let Some(index) = &self.index {
+            let mut candidates = Vec::with_capacity(24);
+            candidates.extend_from_slice(&index.universal);
+            if let Some(list) = index.by_tag.get(&t.tag) {
+                candidates.extend_from_slice(list);
+            }
+            if !t.id.is_empty()
+                && let Some(list) = index.by_id.get(&t.id)
+            {
+                candidates.extend_from_slice(list);
+            }
+            if !t.class.is_empty() {
+                for word in t.class.split_whitespace() {
+                    if let Some(list) = index.by_class.get(word) {
+                        candidates.extend_from_slice(list);
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            for idx in candidates {
+                let rule = &self.rules[idx];
+                if rule.matches(t, parents, view, dims) {
+                    for (k, v) in &rule.props {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        } else {
+            for rule in &self.rules {
+                if rule.matches(t, parents, view, dims) {
+                    for (k, v) in &rule.props {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
             }
         }
-        out.extend(inline.clone());
-        out.extend(view.variables.clone());
+        for (k, v) in inline {
+            out.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &view.variables {
+            out.insert(k.clone(), v.clone());
+        }
         if out.values().any(|v| v.contains("var(")) {
             let original = out.clone();
             for (k, v) in &mut out {
@@ -617,6 +721,57 @@ impl Motion {
         self.last = paint.clone();
         sheet.animate(&mut paint, (now - self.born).max(0.), reduced)?;
         Ok(paint)
+    }
+    /// Returns true if advancing presentation time from `prev` to `next` can
+    /// change any animated or transitioning property on this node.
+    pub fn is_active(&self, style: &Fields, prev: f32, next: f32, reduced: bool) -> bool {
+        if reduced {
+            return false;
+        }
+        if let Some(val) = style.get("transition").filter(|v| *v != "none")
+            && !self.from.is_empty()
+        {
+            if next < prev {
+                return true;
+            }
+            for item in val.split(',') {
+                let mut args = item.split_whitespace();
+                let Some(_) = args.next() else { continue };
+                let Some(duration) = args.next().and_then(|s| time(s).ok()) else {
+                    return true;
+                };
+                let _ease = args.next();
+                let delay = args.next().and_then(|s| time(s).ok()).unwrap_or(0.);
+                let end = self.started + delay + duration.max(0.001);
+                if prev < end {
+                    return true;
+                }
+            }
+        }
+        if let Some(val) = style.get("animation").filter(|v| *v != "none") {
+            if next < prev {
+                return true;
+            }
+            let mut words = val.split_whitespace();
+            let Some(_) = words.next() else { return false };
+            let Some(duration) = words.next().and_then(|s| time(s).ok()) else {
+                return true;
+            };
+            let mut delay = 0.;
+            for w in words {
+                match w {
+                    "infinite" => return true,
+                    "alternate" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "linear"
+                    | "forwards" | "both" => {}
+                    _ => delay = time(w).unwrap_or(0.),
+                }
+            }
+            let end = self.born + delay + duration.max(0.001);
+            if prev <= end {
+                return true;
+            }
+        }
+        false
     }
 }
 #[test]
