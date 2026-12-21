@@ -143,8 +143,7 @@ impl Programs{
     let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
-    let tile=d.create_sampler(&w::SamplerDescriptor{label:Some("tile"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,
-        address_mode_u:w::AddressMode::Repeat,address_mode_v:w::AddressMode::Repeat,..Default::default()});
+    let tile=d.create_sampler(&tile_sampler());
     Self{
        surface:SurfacePrograms::new(d,models,spec,signals,forward,detail),
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),

@@ -261,6 +261,14 @@ fn read_tex_3d_hdr(d: &Device, q: &Queue, tex: &w::Texture, size: [u32; 3]) -> V
     out
 }
 
+#[test]
+fn cloud_noise_repeats_on_all_three_axes() {
+    let s = tile_sampler();
+    for mode in [s.address_mode_u, s.address_mode_v, s.address_mode_w] {
+        assert_eq!(mode, w::AddressMode::Repeat);
+    }
+}
+
 fn samplers(d: &Device) -> (w::Sampler, w::Sampler, w::Sampler) {
     let clamp = d.create_sampler(&w::SamplerDescriptor {
         label: Some("test clamp"),
@@ -268,16 +276,7 @@ fn samplers(d: &Device) -> (w::Sampler, w::Sampler, w::Sampler) {
         min_filter: w::FilterMode::Linear,
         ..Default::default()
     });
-    let repeat = d.create_sampler(&w::SamplerDescriptor {
-        label: Some("test repeat"),
-        mag_filter: w::FilterMode::Linear,
-        min_filter: w::FilterMode::Linear,
-        mipmap_filter: w::MipmapFilterMode::Linear,
-        address_mode_u: w::AddressMode::Repeat,
-        address_mode_v: w::AddressMode::Repeat,
-        address_mode_w: w::AddressMode::Repeat,
-        ..Default::default()
-    });
+    let repeat = d.create_sampler(&tile_sampler());
     let cmp = d.create_sampler(&w::SamplerDescriptor {
         label: Some("test cmp"),
         mag_filter: w::FilterMode::Linear,

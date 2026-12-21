@@ -7,6 +7,20 @@ use std::borrow::Cow;
 pub use forward_features::ForwardFeatures;
 pub const DEPTH:F=F::Depth32Float;
 pub const HDR:F=F::Rgba16Float;
+/// Cloud density and erosion use the same sampler as 2D tiles. Their third
+/// coordinate is world Z, which runs through negative and positive periods.
+pub(crate) fn tile_sampler() -> w::SamplerDescriptor<'static> {
+    w::SamplerDescriptor {
+        label: Some("tile"),
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        mipmap_filter: w::MipmapFilterMode::Linear,
+        address_mode_u: w::AddressMode::Repeat,
+        address_mode_v: w::AddressMode::Repeat,
+        address_mode_w: w::AddressMode::Repeat,
+        ..Default::default()
+    }
+}
 pub fn empty(d:&Device,name:&str,usage:B,n:usize)->Buffer{
  d.create_buffer(&w::BufferDescriptor{label:Some(name),size:n.max(4).next_multiple_of(4)as u64,usage,mapped_at_creation:false})
 }
