@@ -113,7 +113,7 @@ All engine inputs use `access:"read"`. The table describes `binding.resource`. C
 | Resource | WGSL type and meaning |
 |---|---|
 | `@scene` | `texture_2d<f32>`. Scene-linear HDR after atmospheric composition and any earlier plugin draws. RGB is light. Alpha stores radial distance in metres. Load an exact texel to avoid interpolating object edges. |
-| `@depth` | `texture_depth_2d`. Device Z, near 0 and far 1. Scene and depth snapshots are copied only when requested and refreshed following a writer. |
+| `@depth` | `texture_depth_2d`. Reverse-Z device depth, near 1 and far 0. Scene and depth snapshots are copied only when requested and refreshed following a writer. |
 | `@normals` | `texture_2d<f32>`. RGBA8-unorm world-space opaque shading normals. Decode an exact texel with `oe_scene_normal`. See [opaque scene inputs](gpu-signals.md). |
 | `@ids` | `texture_2d<u32>`. Read `.x` from the R32Uint opaque object-tag attachment. Zero is untagged or sky. |
 | `@materialIds` | `texture_2d<u32>`. Read the opaque material kind plus one in the first lane of R32Uint. Zero means no surface. Resolve the value in the [same scene build](gpu-signals.md). |
@@ -122,7 +122,7 @@ All engine inputs use `access:"read"`. The table describes `binding.resource`. C
 | `@response:grass` | `texture_2d<f32>`. Tangent normal XY, roughness and metallic. Decode XY as `max(vec2f(-1.),(texel.xy * 255. - 128.) / 127.)`. |
 | `@repeat`, `@clamp` | Filtering samplers. Repeat for tiling surfaces and sky longitude. Clamp latitude within the pole pixels. |
 
-For [film shots with variable clipping planes](cinema-clipping.md), reconstruct positions from `oe.inverseClip` each sample. Given a top-left pixel UV and its `@depth` value z, compute `let p=oe.inverseClip*vec4f((uv-.5)*vec2f(2.,-2.),z,1.);`. For this perspective projection, `1./p.w` is axial depth in metres and `p.xyz/p.w` gives a world point. Depth 1 can represent an empty pixel at the far plane. A water surface in `@scene` may be closer than the opaque depth. The directed lens test measures both in a public post pass.
+For [variable clipping planes](cinema-clipping.md), reconstruct positions from `oe.inverseClip` each sample. Given a top-left pixel UV and its `@depth` value z, compute `let p=oe.inverseClip*vec4f((uv-.5)*vec2f(2.,-2.),z,1.);`. For this Reverse-Z perspective projection, `1./p.w` is axial depth in metres and `p.xyz/p.w` gives a world point. Depth 0 represents an empty pixel at the far plane. A water surface in `@scene` may be closer than the opaque depth. The directed lens test measures both in a public post pass.
 
 Use the exact surface asset ID or cooked model layer such as `stone/0` in place of `grass`. Material views cover a single layer, with mip 0 at its highest resident resolution. The renderer refreshes the binding as fine mips arrive. Missing layers fail the level cook. Plugin readback exposes only the plugin's own resources.
 
@@ -144,7 +144,7 @@ All compute commands precede rendering within a package. Specify `groups:[x,y,z]
 For raster passes, provide `@vertex fn vs_main` and `@fragment fn fs_main`. Generate vertex attributes from `@builtin(vertex_index)`, `@builtin(instance_index)` and storage. The renderer uses a triangle list without culling. `vertices` is a positive multiple of three. `instances` defaults to one. No fragment depth or mask writes. No raster storage writes.
 
 - Draw returns `OESurface`. `@location(0) color:vec4f` contains HDR color plus radial distance. `@location(1) motion:vec4f` stores current minus previous UV, reactivity and a reserved fourth lane. Call `oe_surface(rgb,pos,priorPos,reactivity)` to compute these from world-space positions and reactivity from 0 to 1.
-- Depth can be `none`, `test` or `write`. The latter two compare less or equal. Only `write` changes depth. `blend` can be `replace`, `alpha` or `add`. With alpha or additive blending, return source opacity in the color alpha lane. The render pass preserves existing distance and motion.
+- Depth can be `none`, `test` or `write`. The latter two compare greater or equal (Reverse-Z). Only `write` changes depth. `blend` can be `replace`, `alpha` or `add`. With alpha or additive blending, return source opacity in the color alpha lane. The render pass preserves existing distance and motion.
 - Post requires `vertices:3`, one instance, no depth and replace blending. Return `@location(0) vec4f`. Preserve the sampled scene alpha when only modifying light.
 
 ### Drawing a variable number of records

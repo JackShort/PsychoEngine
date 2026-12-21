@@ -825,11 +825,26 @@ pub struct Light {
     #[serde(default,rename="whenComplete",skip_serializing_if="Option::is_none")] pub when_complete:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub emissive:Option<String>,
 }
+pub const DEFAULT_NEAR_METERS:f32=0.07;
+pub const DEFAULT_FAR_METERS:f32=490.;
+/// Validate camera near/far clip planes in metres. Matches offline cinema rules:
+/// 0.01 <= near < far <= 10000, far >= near * 1.0001, and far / near <= 100000.
+pub fn validate_clip_planes(near:Option<f32>,far:Option<f32>)->Result<(f32,f32)>{
+    let n=near.unwrap_or(DEFAULT_NEAR_METERS);
+    let f=far.unwrap_or(DEFAULT_FAR_METERS);
+    if !n.is_finite()||!f.is_finite()||!(0.01..=10000.).contains(&n)||!(0.01..=10000.).contains(&f)
+        ||f<n*1.0001||f>n*100000.{
+        return Err("nearMeters and farMeters require 0.01 <= near < far <= 10000, far >= near * 1.0001 and far / near <= 100000".into())
+    }
+    Ok((n,f))
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Camera {pub target:[f32;3],pub fov:f32,
     #[serde(default,skip_serializing_if="Option::is_none")] pub grade:Option<crate::grading::Grade>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub optics:Option<crate::grading::Optics>,
+    #[serde(default,rename="nearMeters",skip_serializing_if="Option::is_none")] pub near_meters:Option<f32>,
+    #[serde(default,rename="farMeters",skip_serializing_if="Option::is_none")] pub far_meters:Option<f32>,
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1003,6 +1018,7 @@ impl Project {
             if let Some(d)=&c.camera{
                 if let Some(g)=d.grade{if let Err(msg)=g.validate(){check(false,"camera.grade",id,&msg)}}
                 if let Some(o)=d.optics{if let Err(msg)=o.compile(d.fov,1.){check(false,"camera.optics",id,&msg)}}
+                if let Err(msg)=validate_clip_planes(d.near_meters,d.far_meters){check(false,"camera.clip",id,&msg)}
                 check(d.fov>=10.&&d.fov<=100.&&d.target.iter().all(|v|v.abs()<500.),"camera.bounds",id,"Invalid camera target or field of view")}
             if let Some(v)=&c.visual{if let Err(message)=v.validate(self){check(false,"visual.invalid",id,&message)}}
             if let Some(driver)=&c.driver{

@@ -80,4 +80,21 @@ mod live_shader_tests {
         let source = [include_str!("shaders/probes.wgsl"), include_str!("shaders/reference.wgsl")].join("\n");
         validate_wgsl("reference.wgsl", &link(&source, true));
     }
+
+    #[test]
+    fn all_reverse_z_scene_shaders_parse_and_validate() {
+        validate_wgsl("main.wgsl", &link(include_str!("shaders/main.wgsl"), true));
+        validate_wgsl("image_formation", &link(&image_formation(), false));
+        validate_wgsl("particles.wgsl", &link(include_str!("shaders/particles.wgsl"), false));
+        validate_wgsl("clouds.wgsl", &link(include_str!("shaders/clouds.wgsl"), false));
+        validate_wgsl("visibility.wgsl", &link(include_str!("shaders/visibility.wgsl"), false));
+        validate_wgsl("refinement.wgsl", &link(include_str!("shaders/refinement.wgsl"), false));
+        validate_wgsl("diagnostic_overlay.wgsl", &link(include_str!("shaders/diagnostic_overlay.wgsl"), false));
+        validate_wgsl("far_field.wgsl", include_str!("shaders/far_field.wgsl"));
+        validate_wgsl("debug_draw.wgsl", include_str!("shaders/debug_draw.wgsl"));
+        let ui = [include_str!("shaders/ui.wgsl"), include_str!("shaders/ui-surface.wgsl")].join("\n");
+        validate_wgsl("ui + ui-surface.wgsl", &ui);
+        let diag = [include_str!("shaders/main.wgsl"), include_str!("shaders/diagnostics.wgsl")].join("\n");
+        validate_wgsl("diagnostics.wgsl", &link(&diag, true));
+    }
 }

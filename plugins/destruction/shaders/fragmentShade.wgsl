@@ -49,7 +49,7 @@ struct Shade {
     let depth=textureLoad(sceneZ,vec2i(s.clip.xy),0);
     let uv=s.clip.xy*oe.screen.zw;
     let h=oe.inverseClip*vec4f(2.*uv.x-1.,1.-2.*uv.y,depth,1.);
-    if(depth>=1. || abs(h.w)<1.e-7){ discard; }
+    if(depth<=0. || abs(h.w)<1.e-7){ discard; }
     let delta=abs(h.y/h.w-s.values.x);
     let ground=1.-smoothstep(.004,s.values.z,delta);
     // Opaque surfaces can already shadow the receiver. Limit the decal to

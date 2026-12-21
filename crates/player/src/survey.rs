@@ -52,7 +52,7 @@ impl Renderer{
         let mut e=d.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("per-frame visibility diagnostic")});
         {
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("opaque and masked subject coverage"),
-                color_attachments:&[attach(&v.ids.view,false),attach(&v.unused.view,false)],depth_stencil_attachment:z_attach(&v.z.view),..Default::default()});
+                color_attachments:&[attach(&v.ids.view,false),attach(&v.unused.view,false)],depth_stencil_attachment:z_attach_scene(&v.z.view),..Default::default()});
             self.record_coverage(&mut pass,true);
         }
         dispatch(&mut e,"subject coverage reduction",&v.reduce,&bindings,width.div_ceil(8),height.div_ceil(8),None);

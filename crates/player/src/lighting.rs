@@ -46,8 +46,8 @@ pub struct Frame {
     /// Planet-scale volumetric cloud parameters and sun-aligned shadow projection.
     pub cloud_shell:Vec4,pub cloud_shape:Vec4,pub cloud_detail:Vec4,pub cloud_light:Vec4,
     pub cloud_motion:Vec4,pub cloud_ctrl:[u32;4],pub cloud_shadow_u:Vec4,pub cloud_shadow_v:Vec4,
-    /// Authored axial near, far, product and span. Zero selects the legacy projection.
-    pub depth_planes:Vec4,
+    /// Reverse-Z camera clip planes (near, far, 1/near, 1/far) and center ray (dir.xyz, directed).
+    pub clip_planes:Vec4,pub camera_dir:Vec4,
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){

@@ -7,7 +7,7 @@
 //! 5. Procedural sky dome & 9-band SH coupling + temporal convergence + cut reset parity.
 use super::*;
 use crate::dome::Dome;
-use glam::{Mat4, Vec3, vec3};
+use glam::{Mat4, Vec2, Vec3, vec3};
 use std::{
     future::Future,
     sync::{Arc, Mutex},
@@ -340,7 +340,7 @@ struct Out {{ @builtin(position) pos: vec4f }}
         let mut pass = cmd.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("write split depth"),
             color_attachments: &[],
-            depth_stencil_attachment: z_attach(&depth.view),
+            depth_stencil_attachment: z_attach_scene(&depth.view),
             ..Default::default()
         });
         pass.set_pipeline(&pipe);
@@ -402,13 +402,15 @@ fn build_frame(
     let dir = (target - eye).normalize_or(Vec3::NEG_Z);
     let up = if dir.y.abs() > 0.999 { Vec3::NEG_Z } else { Vec3::Y };
     let view = Mat4::look_to_rh(eye, dir, up);
-    let proj = Mat4::perspective_rh(55.0f32.to_radians(), width as f32 / height as f32, 0.1, 2000.0);
+    let (near, far) = (0.1f32, 2000.0f32);
+    let proj = crate::lens::perspective_reverse_z(55.0f32.to_radians(), width as f32 / height as f32, near, far);
     let clip = proj * view;
+    let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(view, proj, Vec2::ZERO, eye, near, far);
     let sky = dome.illuminate(q, env, weather, None, eye, frame_idx as f32 * 0.05, false);
     let mut f = Frame {
         clip,
         previous: prev_clip.unwrap_or(clip),
-        inv_clip: clip.inverse(),
+        inv_clip,
         eye: eye.extend(frame_idx as f32 * 0.05),
         view: target.extend(0.0),
         sun: sky.sun,
@@ -421,6 +423,8 @@ fn build_frame(
         settings: [compact as u32, reset as u32, 0, 0],
         aux: vec4(0.0, 0.0, 0.0, 0.0),
         land: vec4(0.22, 0.28, 0.16, 0.0),
+        clip_planes: vec4(near, far, near.recip(), far.recip()),
+        camera_dir: camera_dir.extend(0.0),
         ..Default::default()
     };
     sky.bind(&mut f);
@@ -490,7 +494,7 @@ fn clear_sky_zero_cost_and_compact_budget() {
     assert_eq!(clouds.bytes(), 0);
     assert_eq!([f.cloud_ctrl[0], f.cloud_ctrl[1], f.cloud_ctrl[3]], [0, 0, 0]);
     let depth = Image::new(&d, "clear depth", 64, 64, DEPTH);
-    write_depth_split(&d, &q, &depth, 0.0, 1.0, 1.0);
+    write_depth_split(&d, &q, &depth, 0.0, 0.0, 0.0);
     let targets = CloudTargets::new(&d, &programs, &clouds, &dome, &u, &clamp, &repeat, 64, 64, &depth);
     assert!(!targets.active);
     assert_eq!(targets.bytes, 0);
@@ -610,7 +614,7 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     let u = empty(&d, "alt frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
     let (w_px, h_px) = (96u32, 64u32);
     let depth = Image::new(&d, "alt depth", w_px, h_px, DEPTH);
-    write_depth_split(&d, &q, &depth, 0.0, 1.0, 1.0);
+    write_depth_split(&d, &q, &depth, 0.0, 0.0, 0.0);
 
     let mut weather: Weather = (&game.environment).into();
     let (_, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 60.0, -100.0), None, w_px, h_px, 0, true, true, clouds.shadow_size);
@@ -647,12 +651,12 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
         );
     }
 
-    // 3D depth occlusion check (below cloud): solid wall at d = 250 m on left half, sky on right half.
-    // Perspective RH with near=0.1, far=2000.0 -> z_ndc = far*(d - near)/(d*(far - near)).
+    // 3D depth occlusion check (below cloud): solid wall at d = 250 m on left half, sky (0.0) on right half.
+    // Reverse-Z perspective RH with near=0.1, far=2000.0 -> z_ndc = near*(far - d)/(d*(far - near)).
     let near = 0.1f32;
     let far = 2000.0f32;
-    let z_250m = (far * (250.0 - near)) / (250.0 * (far - near));
-    write_depth_split(&d, &q, &depth, (w_px / 2) as f32, z_250m, 1.0);
+    let z_250m = (near * (far - 250.0)) / (250.0 * (far - near));
+    write_depth_split(&d, &q, &depth, (w_px / 2) as f32, z_250m, 0.0);
     let mut w_occ = weather.clone();
     let (f_occ, _) = build_frame(&q, &mut dome, &game.environment, &mut w_occ, vec3(0.0, 10.0, 0.0), vec3(0.0, 55.0, -100.0), None, w_px, h_px, 10, true, true, clouds.shadow_size);
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f_occ));
@@ -797,7 +801,7 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
         let _pass = clear_cmd.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("clear sun"),
             color_attachments: &[],
-            depth_stencil_attachment: z_attach(&v),
+            depth_stencil_attachment: z_attach_shadow(&v),
             ..Default::default()
         });
     }
@@ -811,7 +815,7 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
         let _pass = clear_cmd.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("clear local"),
             color_attachments: &[],
-            depth_stencil_attachment: z_attach(&v),
+            depth_stencil_attachment: z_attach_shadow(&v),
             ..Default::default()
         });
     }
@@ -889,10 +893,14 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let dark_eye = p_perp + l * t_ground;
     let dark_target = dark_eye + vec3(0.0, 0.0, -80.0);
     let view = Mat4::look_to_rh(dark_eye, vec3(0.0, 0.0, -1.0), Vec3::Y);
-    let proj = Mat4::perspective_rh(55.0f32.to_radians(), 1.0, 0.1, 2000.0);
+    let (near, far) = (0.1f32, 2000.0f32);
+    let proj = crate::lens::perspective_reverse_z(55.0f32.to_radians(), 1.0, near, far);
     f.clip = proj * view;
     f.previous = f.clip;
-    f.inv_clip = f.clip.inverse();
+    let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(view, proj, Vec2::ZERO, dark_eye, near, far);
+    f.inv_clip = inv_clip;
+    f.clip_planes = vec4(near, far, near.recip(), far.recip());
+    f.camera_dir = camera_dir.extend(0.0);
     f.eye = dark_eye.extend(0.0);
     f.view = dark_target.extend(0.0);
     f.cloud_ctrl[1] = 1;
@@ -936,7 +944,7 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
 
     let (w_px, h_px) = (64u32, 64u32);
     let depth = Image::new(&d, "sky depth", w_px, h_px, DEPTH);
-    write_depth_split(&d, &q, &depth, 0.0, 1.0, 1.0);
+    write_depth_split(&d, &q, &depth, 0.0, 0.0, 0.0);
     let mut weather: Weather = (&game.environment).into();
     let (f0, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 55.0, -100.0), None, w_px, h_px, 0, true, true, clouds.shadow_size);
     assert!(dome.diffuse[0].truncate().length() > 0.05, "overcast cloud SH L0 must be positive: {:?}", dome.diffuse[0]);
@@ -1009,5 +1017,139 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     q.submit([cmd.finish()]);
     let after_cut = read_tex_2d_hdr(&d, &q, &targets.hist[0].texture, targets.width, targets.height);
     assert_eq!(ref_cut, after_cut, "camera-cut reset must discard poisoned temporal history bit-for-bit");
+    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+}
+
+#[test]
+fn reverse_z_resolves_thin_markings_across_halton_jitter_and_extended_far_plane() {
+    let Some((d, q)) = gpu() else { return };
+    let scope = d.push_error_scope(w::ErrorFilter::Validation);
+    let wgsl = r#"
+struct Params {
+    clip: mat4x4f,
+    top_color: vec4f,
+    base_color: vec4f,
+    // xyz = base quad center, w = half-size; sep = normal separation along +Y
+    quad: vec4f,
+    sep: vec4f,
+}
+@group(0) @binding(0) var<uniform> u: Params;
+struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) inst: u32) -> Out {
+    let corners = array<vec2f, 6>(
+        vec2f(-1., -1.), vec2f(1., -1.), vec2f(1., 1.),
+        vec2f(-1., -1.), vec2f(1., 1.), vec2f(-1., 1.),
+    );
+    let c = corners[v] * u.quad.w;
+    // Slight 18° tilt along Z so subpixel jitter shifts depth across pixels (like ER-02's bridge).
+    let tilt = c.y * 0.32;
+    let lift = select(0.0, u.sep.x, inst == 1u);
+    let p = u.quad.xyz + vec3f(c.x, tilt + lift, c.y);
+    return Out(u.clip * vec4f(p, 1.0), select(u.base_color, u.top_color, inst == 1u));
+}
+@fragment fn fs(v: Out) -> @location(0) vec4f { return v.color; }
+"#;
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("reverse-z precision test"),
+        source: w::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("reverse-z precision pipe"),
+        layout: None,
+        vertex: w::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState { format: HDR, blend: None, write_mask: w::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Params { clip: [f32; 16], top: [f32; 4], base: [f32; 4], quad: [f32; 4], sep: [f32; 4] }
+    let (w_px, h_px) = (64u32, 64u32);
+    let color = Image::new(&d, "rz color", w_px, h_px, HDR);
+    let depth = Image::new(&d, "rz depth", w_px, h_px, DEPTH);
+    let u = empty(&d, "rz params", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Params>());
+    let bg = group(&d, &pipe, &[buf(0, &u)]);
+    let halton = |mut i: u32, base: u32| -> f32 {
+        let (mut f, mut r) = (1.0f32, 0.0f32);
+        while i > 0 { f /= base as f32; r += f * (i % base) as f32; i /= base; }
+        r - 0.5
+    };
+    // Test ER-01 (19 mm at 230 & 300 m), ER-02 (46.5 mm at 300 m across 8 Halton jitter phases),
+    // and ER-04 (20 mm at 1000 m with extended live far=2000 m).
+    let cases = [
+        ("ER-01 19mm @ 230m", 0.07f32, 490.0f32, 230.0f32, 0.019f32, 40.0f32),
+        ("ER-01 19mm @ 300m", 0.07, 490.0, 300.0, 0.019, 50.0),
+        ("ER-02 46.5mm @ 300m", 0.07, 490.0, 300.0, 0.0465, 50.0),
+        ("ER-04 20mm @ 1000m (far=2000m)", 0.07, 2000.0, 1000.0, 0.020, 140.0),
+    ];
+    for (label, near, far, dist, sep, half) in cases {
+        let eye = vec3(0.0, dist * 0.6, dist * 0.8);
+        let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        let proj = crate::lens::perspective_reverse_z(32.0f32.to_radians(), 1.0, near, far);
+        for phase in 1..=8u32 {
+            let jx = halton(phase, 2) * 2.0 / w_px as f32;
+            let jy = halton(phase, 3) * 2.0 / h_px as f32;
+            let clip = Mat4::from_translation(vec3(jx, jy, 0.0)) * proj * view;
+            let params = Params {
+                clip: clip.to_cols_array(),
+                top: [0.0, 1.0, 0.0, 1.0],
+                base: [1.0, 0.0, 0.0, 1.0],
+                quad: [0.0, 0.0, 0.0, half],
+                sep: [sep, 0.0, 0.0, 0.0],
+            };
+            q.write_buffer(&u, 0, bytemuck::bytes_of(&params));
+            // Draw base first then top (instance 0 then 1), AND reverse draw order (1 then 0)
+            // to guarantee depth separation does not depend on draw order.
+            for order in [0..2u32, 1..2u32] {
+                let mut cmd = d.create_command_encoder(&Default::default());
+                {
+                    let mut pass = cmd.begin_render_pass(&w::RenderPassDescriptor {
+                        label: Some("rz pass"),
+                        color_attachments: &[attach(&color.view, false)],
+                        depth_stencil_attachment: z_attach_scene(&depth.view),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    if order.start == 0 {
+                        pass.draw(0..6, 0..2);
+                    } else {
+                        pass.draw(0..6, 1..2);
+                        pass.draw(0..6, 0..1);
+                    }
+                }
+                q.submit([cmd.finish()]);
+                let px = read_tex_2d_hdr(&d, &q, &color.texture, w_px, h_px);
+                let mut green = 0usize;
+                let mut red = 0usize;
+                // Sample inner region well away from silhouette edges.
+                for y in 20..44 {
+                    for x in 20..44 {
+                        let p = px[(y * w_px + x) as usize];
+                        if p[1] > 0.5 && p[0] < 0.1 { green += 1; }
+                        if p[0] > 0.5 && p[1] < 0.1 { red += 1; }
+                    }
+                }
+                assert!(
+                    green == 24 * 24 && red == 0,
+                    "{label} phase={phase} order={order:?}: Z-fighting detected! green={green} red={red}"
+                );
+            }
+        }
+    }
     assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
 }

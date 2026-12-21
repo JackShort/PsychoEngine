@@ -46,7 +46,7 @@ struct DiagnosticWork{
     coverage_test(v);
     atomicAdd(&diagnostic_work[i].covered,1u);
     let front=textureLoad(observation_depth,pixel,0);
-    if bitcast<u32>(v.pos.z)<=bitcast<u32>(front)+2u{atomicAdd(&diagnostic_work[i].front,1u);}
+    if bitcast<u32>(v.pos.z)+2u>=bitcast<u32>(front){atomicAdd(&diagnostic_work[i].front,1u);}
     if v.props.z>=32u&&v.props.z<192u{atomicAdd(&diagnostic_work[i].mapped,1u);}
     return vec4f(0.);
 }
@@ -56,6 +56,6 @@ struct DiagnosticWork{
     coverage_test(v);
     if !live_selected(v){discard;}
     let front=textureLoad(observation_depth,vec2u(v.pos.xy),0);
-    if live_filter.params.z==0u&&v.pos.z>front+max(0.000001,0.003*(1.-front)){discard;}
+    if live_filter.params.z==0u&&v.pos.z<front-max(0.000001,0.003*front){discard;}
     return vec4f(.33,.93,1.,1.);
 }

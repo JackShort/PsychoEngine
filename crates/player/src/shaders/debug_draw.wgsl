@@ -51,12 +51,14 @@ fn culled(m: Mark) -> Vary {
     if kind == LINE {
         var a = scene.clip * vec4f(m.a.xyz, 1.);
         var b = scene.clip * vec4f(m.b.xyz, 1.);
-        if a.z <= 0. && b.z <= 0. {
+        let na = a.w - a.z;
+        let nb = b.w - b.z;
+        if na <= 0. && nb <= 0. {
             return culled(m);
         }
-        // Clip to the near plane so an end behind the camera cannot flip.
-        if a.z < 0. { a = mix(a, b, clamp(-a.z / max(.000001, b.z - a.z), 0., 1.)); }
-        if b.z < 0. { b = mix(b, a, clamp(-b.z / max(.000001, a.z - b.z), 0., 1.)); }
+        // Clip to the Reverse-Z near plane (z == w) so an end behind the camera cannot flip.
+        if na < 0. { a = mix(a, b, clamp(-na / max(.000001, nb - na), 0., 1.)); }
+        if nb < 0. { b = mix(b, a, clamp(-nb / max(.000001, na - nb), 0., 1.)); }
         let delta = (b.xy / b.w - a.xy / a.w) * scene.viewport * .5;
         let extent = length(delta);
         let tangent = select(vec2f(1., 0.), delta / max(.00001, extent), extent > .00001);
@@ -70,7 +72,7 @@ fn culled(m: Mark) -> Vary {
         return Vary(p, (offset + vec2f(select(0., extent, end), 0.)) * p.w, vec2f(extent, radius), m.color, m.data);
     }
     let anchor = scene.clip * vec4f(m.a.xyz, 1.);
-    if anchor.z < 0. || anchor.w <= 0. {
+    if anchor.w - anchor.z < 0. || anchor.w <= 0. {
         return culled(m);
     }
     var pixels: vec2f;
@@ -120,7 +122,7 @@ fn culled(m: Mark) -> Vary {
         let dims = vec2i(textureDimensions(sceneDepth));
         let at = clamp(vec2i((v.p.xy / scene.viewport + scene.depthOffset) * vec2f(dims)), vec2i(0), dims - 1);
         let z = textureLoad(sceneDepth, at, 0);
-        if v.p.z > z + max(.000002, .003 * (1. - z)) {
+        if v.p.z < z - max(.000001, .003 * z) {
             discard;
         }
     }

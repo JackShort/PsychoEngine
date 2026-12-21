@@ -57,6 +57,7 @@ const RULES:&[(&str,&str,&str)]=&[
  ("driver.data","Driver.data is a static JSON payload up to 4 KiB. Put changing values in typed state or components.","component.Driver"),
  ("sdk.required","Enable game.play.sdk with version 1 before declaring behavior bindings, custom components or pools.","component.Driver"),
  ("camera.bounds","Set a camera field of view of 10–100 degrees. Each authored target coordinate must have magnitude below 500 metres.","component.Camera"),
+ ("camera.clip","Set optional nearMeters and farMeters within 0.01–10000 metres with far >= near * 1.0001 and far / near <= 100000.","component.Camera"),
  ("light.scattering","Use 0–4 to set a local lamp’s volumetric gain in authored mist or cloud volumes.","component.Light"),
  ("light.spot","Choose a nonzero local direction and half angles 0 ≤ inner < outer ≤ 89 degrees with a gap of at least 0.1°. Omit spot for a point light.","component.Light"),
  ("light.range","Set radius to 0.1–100 metres, lumens to 0–200,000 and use an sRGB hex triplet.","component.Light"),

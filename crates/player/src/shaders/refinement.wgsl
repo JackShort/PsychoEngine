@@ -119,21 +119,22 @@ fn assess(@builtin(global_invocation_id) id:vec3u){
   choices[i]=Selection(flags,bitcast<u32>(error),0u,0u);
 }
 
-// Test against the maximum depth of ALL 8x8 tiles touched by the current
-// frame's prepass, including the candidate itself. Strict comparison and
-// an expanded footprint prevent culling an object by its own depth.
+// Test against the minimum (farthest) Reverse-Z depth of ALL 8x8 tiles touched
+// by the current frame's prepass, including the candidate itself. Strict
+// comparison and an expanded footprint prevent culling an object by itself.
 fn obscured(box:Box)->bool{
   var low=vec2f(1.);
   var high=vec2f(0.);
-  var front=1.;
+  var front=0.;
   for(var corner=0u;corner<8u;corner++){
     let dir=select(vec3f(-1.),vec3f(1.),(vec3u(corner)&vec3u(1u,2u,4u))!=vec3u(0u));
     let p=f.clip*vec4f(box.mid+dir*box.extent,1.);
     if p.w<=camera_near(){return false;}
     let uv=uv_for(p);
     low=min(low,uv);high=max(high,uv);
-    front=min(front,p.z/p.w);
+    front=max(front,p.z/p.w);
   }
+  let limit=front+max(1e-7,front*1e-4);
   let last=vec2i(textureDimensions(depth_tiles))-1;
   let a=clamp(vec2i(floor((low*f.screen.xy-1.)*.125)),vec2i(0),last);
   let b=clamp(vec2i(floor((high*f.screen.xy+1.)*.125)),vec2i(0),last);
@@ -143,14 +144,14 @@ fn obscured(box:Box)->bool{
     if any(h-l>vec2i(24)){return false;}
     for(var y=l.y;y<=h.y;y++){
       for(var x=l.x;x<=h.x;x++){
-        if textureLoad(wide_tiles,vec2i(x,y),0).x>=front-.000003{return false;}
+        if textureLoad(wide_tiles,vec2i(x,y),0).x<=limit{return false;}
       }
     }
     return true;
   }
   for(var y=a.y;y<=b.y;y++){
     for(var x=a.x;x<=b.x;x++){
-      if textureLoad(depth_tiles,vec2i(x,y),0).x>=front-.000003{return false;}
+      if textureLoad(depth_tiles,vec2i(x,y),0).x<=limit{return false;}
     }
   }
   return true;

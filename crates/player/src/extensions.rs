@@ -196,7 +196,7 @@ impl Program {
             depth_stencil: (p.depth != Depth::None).then_some(w::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(p.depth == Depth::Write),
-                depth_compare: Some(w::CompareFunction::LessEqual),
+                depth_compare: Some(w::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),

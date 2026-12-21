@@ -54,7 +54,7 @@ Each mount creates an independent module worker, transfers one canvas and allows
 
 ## Camera depth
 
-A single live 3D view defaults to a near plane of 0.07 m and a far plane of 490 m. For an aerial camera, move the near plane outward as far as the closest visible object allows. This gives the depth buffer more precision to separate distant surfaces such as road markings and pavement. Set the far plane just beyond the most distant geometry you want to see.
+A single live 3D view uses a Reverse-Z depth buffer and defaults to a near plane of 0.07 m and a far plane of 490 m. Set `clip` to extend the far plane beyond 490 m for aerial or overview cameras, or to tighten the clip range. Moving the near plane outward as far as the closest visible object allows provides even more depth precision at extreme distances.
 
 ```js
 const player = mount(container, {

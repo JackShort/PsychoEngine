@@ -248,7 +248,7 @@ fn reference_gloss(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,alpha:f32)->vec3f{
     if any(gid.xy>=size){return;}
     let px=vec2i(gid.xy);
     let depth=textureLoad(reference_depth,px,0);
-    if depth>=1.{return;}
+    if depth<=0.{return;}
     let uv=(vec2f(gid.xy)+.5)/vec2f(size);
     let p=point(uv,depth);
     let n=normalize(textureLoad(reference_normal,px,0).xyz+vec3f(0.,1e-6,0.));

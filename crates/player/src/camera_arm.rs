@@ -39,13 +39,14 @@ impl<'a> Cast<'a> {
         let eye = Vec3::from_array(lens.eye);
         let target = Vec3::from_array(lens.target);
         let length = eye.distance(target);
+        let (near, far) = world::validate_clip_planes(lens.near_meters, lens.far_meters)?;
         Ok(Self {
             eye,
             target,
             axis: (eye - target) / length,
             length,
             arm,
-            planes: crate::lens::DEFAULT_PLANES,
+            planes: [near, far],
         })
     }
 

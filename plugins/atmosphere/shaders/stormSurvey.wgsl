@@ -7,7 +7,7 @@ fn cs_main(@builtin(global_invocation_id) gid:vec3u) {
     let px=vec2u(uv*oe.screen.xy);
     let depth=textureLoad(zbuffer,px,0);
     let distance=textureLoad(background,px,0).w;
-    let solid=depth<1. && distance>0.;
+    let solid=depth>0. && distance>0.;
     let far=min(60000.,select(60000.,distance,solid));
     let direction=oe_ray(uv);
     var entry=far;

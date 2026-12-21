@@ -150,6 +150,8 @@ impl Renderer{
             let optic=lens.optic(width,height);
             let jitter=if camera.jitter&&camera.debug==0{halton(sub.generation%8+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
             let clip=tr(jitter.x,jitter.y,0.)*optic.proj*optic.view;
+            let (inv_clip,camera_dir)=crate::lens::inverse_clip_reverse_z(optic.view,optic.proj,jitter,eye,optic.near,optic.far);
+            let clip_changed=(last.clip_planes.x-optic.near).abs()>1e-6||(last.clip_planes.y-optic.far).abs()>1e-4;
             let mut f=shared.base;
             f.optics=match self.optics.map(|o|o.compile(lens.vertical().clamp(5.,155.),size[3]as f32)){
                 Some(Ok(v))=>v,
@@ -157,13 +159,15 @@ impl Renderer{
                 None=>Vec4::ZERO,
             };
             f.prev_eye=if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)};
-            f.clip=clip;f.previous=if reset{clip}else{last.clip};f.inv_clip=clip.inverse();
+            f.clip=clip;f.previous=if reset{clip}else{last.clip};f.inv_clip=inv_clip;
             f.eye=eye.extend(camera.seconds);
             f.view=focus.extend(if reset{camera.seconds}else{last.eye.w});
             f.screen=vec4(width,height,size[2]as f32,size[3]as f32);
             f.lens=vec4(optic.px,jitter.x,jitter.y,camera.scale);
             f.settings[1]=reset as u32;
-            f.aux=vec4(camera.focus,(delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z);
+            f.aux=vec4(camera.focus,(clip_changed||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z);
+            f.clip_planes=vec4(optic.near,optic.far,optic.near.recip(),optic.far.recip());
+            f.camera_dir=camera_dir.extend(optic.directed as u32 as f32);
             f.air_counts[2]=0;f.air_counts[3]=0;
             sub.medium.setup(&mut f);
             let r=&mut self.steady;

@@ -362,7 +362,7 @@ impl Distant {
                         label: Some(label),
                         timestamp_writes: ts(),
                         color_attachments: &[],
-                        depth_stencil_attachment: z_attach(&self.layers[layer]),
+                        depth_stencil_attachment: z_attach_shadow(&self.layers[layer]),
                         ..Default::default()
                     });
                     b[layer].draw_cascade_full(&mut pass, geo, p, cast, cascade, cast_actors);
@@ -373,7 +373,7 @@ impl Distant {
                             label: Some(label),
                             timestamp_writes: ts(),
                             color_attachments: &[],
-                            depth_stencil_attachment: z_attach(self.static_view(cascade)),
+                            depth_stencil_attachment: z_attach_shadow(self.static_view(cascade)),
                             ..Default::default()
                         });
                         b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind);

@@ -61,10 +61,9 @@ struct Billboard{
             a*=(1.-smoothstep(.107,.34,ring))*smoothstep(-.645,-.344,t.y);
         }
     }else{
-        if depth<=v.pos.z{discard;}
-        // Convert depth at a fixed screen point to distance along the view axis.
-        var z=.07*490./max(.07,490.-depth*(490.-.07));
-        if custom_depth(){z=clip_axial(depth);}
+        if depth>=v.pos.z{discard;}
+        // Convert Reverse-Z depth at a fixed screen point to distance along the view axis.
+        let z=camera_axial(depth);
         let space=z-1./v.pos.w;
         a*=sat(space/(.035+.55*v.origin.w));
         if kind==0u{

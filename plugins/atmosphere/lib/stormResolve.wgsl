@@ -184,7 +184,7 @@ fn materialResponse(rgb:vec3f,xy:vec2i,p:vec3f,ray:vec3f,film:FilmLayer,shade:f3
     if (!effect(1u|4u|8u)){return scene;}
     let uv=q.clip.xy*oe.screen.zw;
     let ray=oe_ray(uv);
-    let solid=textureLoad(zbuffer,xy,0)<1. && scene.w>0.;
+    let solid=textureLoad(zbuffer,xy,0)>0. && scene.w>0.;
     let meters=min(60000.,select(60000.,scene.w,solid));
     let bank=integralAt(uv,meters);
     let shade=bank.shade;

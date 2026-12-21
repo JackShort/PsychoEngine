@@ -52,6 +52,7 @@ struct Camera{
     #[serde(rename="gpuBudgetMiB")] gpu_budget_mib:Option<u32>,
     cluster_error:Option<f32>,cluster_depth:bool,
     eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
+    near_meters:Option<f32>,far_meters:Option<f32>,
     mask:[u32;4],selected:Vec<usize>,cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
     lights:Option<Vec<Radiance>>,boxes:Vec<BoxProxy>,film_lights:Vec<crate::lamps::Cue>,
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,clouds:Option<f32>,
@@ -65,7 +66,7 @@ struct Camera{
     stereo:Vec<crate::stereo::Eye>,
 }
 impl Default for Camera{
-    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
+    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],
@@ -874,12 +875,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // interface runs without being drawn.
       let stereo=!camera.stereo.is_empty();
       if stereo&&(!camera.views.is_empty()||self.film.is_some()){return Err(err("stereo replaces views and needs a live presentation"))}
-      let (xr_rig,lenses)=if stereo{
+      let (xr_rig,mut lenses)=if stereo{
           camera.optics=None;
           let rig=crate::stereo::Rig::from_camera(camera.eye,camera.target,camera.stereo[0].floor_offset).map_err(err)?;
           let lenses=rig.place(&camera.stereo,camera.eye,camera.target).map_err(err)?;
           (Some(rig),lenses)
       }else{(None,std::mem::take(&mut camera.views))};
+      for lens in &mut lenses{
+          if lens.near_meters.is_none(){lens.near_meters=camera.near_meters;}
+          if lens.far_meters.is_none(){lens.far_meters=camera.far_meters;}
+      }
       if let Some(first)=lenses.first(){
           camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
       }
@@ -912,10 +917,14 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           None=>Vec4::ZERO,
       };
       let planes=crate::lens::planes(camera.clip,camera.film_clip,offline,!lenses.is_empty()).map_err(err)?;
-      let [near,far]=planes.unwrap_or(crate::lens::DEFAULT_PLANES);
-      // Do not borrow the lens uniform. A live camera may use both custom
-      // depth and a physical aperture, independently of the quality tier.
-      let depth_planes=if planes.is_some(){vec4(near,far,near*far,far-near)}else{Vec4::ZERO};
+      let (near,far,directed_clip)=if let Some([n,z])=planes {
+          (n,z,true)
+      } else {
+          let near_opt=lenses.first().and_then(|l|l.near_meters).or(camera.near_meters);
+          let far_opt=lenses.first().and_then(|l|l.far_meters).or(camera.far_meters);
+          let (n,z)=world::validate_clip_planes(near_opt,far_opt).map_err(err)?;
+          (n,z,near_opt.is_some()||far_opt.is_some())
+      };
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
       let tex=if offline{None}else{Some(match acquire(&self.output,&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
       let display=tex.as_ref().map(|tex|tex.texture.create_view(&Default::default()));
@@ -936,7 +945,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           Mat4::from_rotation_z(-camera.roll)*Mat4::look_to_rh(eye,dir,up)
       };
       let fov=camera.fov.clamp(5.,155.).to_radians();
-      let proj=Mat4::perspective_rh(fov,width/height,near,far);
+      let proj=crate::lens::perspective_reverse_z(fov,width/height,near,far);
       let px=height/(2.*(fov*0.5).tan());
       // A headset pose or an off-axis frustum replaces the look-at camera.
       let (view,proj,px)=match lenses.first().filter(|l|l.orientation.is_some()||l.tangents.is_some()){
@@ -984,6 +993,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if !offline{self.output_mode.refresh(&self.output);}
       let mut display_params=grade.compile().with_headroom(if offline{0.}else{self.output_mode.headroom(stereo)}).params;
       if offline{display_params[4].z=0.;}
+      let (inv_clip,camera_dir)=crate::lens::inverse_clip_reverse_z(view,proj,jitter,eye,near,far);
+      let clip_changed=(last.clip_planes.x-near).abs()>1e-6||(last.clip_planes.y-far).abs()>1e-4;
       let mut f=Frame{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
@@ -991,8 +1002,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           motion_ctrl:if offline||stereo||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)},
           shading:[quality.features,0,quality.mesh_lamp_visits,quality.proxy_lamp_visits],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
-          depth_planes,
-          inv_clip:if planes.is_some(){crate::lens::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
+          inv_clip,
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
           sun_far:shadow_matrix(center,sun_position,148.,shadows),
           eye:eye.extend(camera.seconds),view:focus.extend(if reset{camera.seconds}else{last.eye.w}),sun,weather,
@@ -1008,7 +1018,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           zenith:env.sky.as_ref().map_or(Vec4::ONE,|s|(linear(to_rgb(&s.tint))*s.brightness).extend(1.)),
           mask:camera.mask,settings:[self.compact as u32,reset as u32,camera.debug,camera.gi],
           // The previous depth pyramid cannot occlude after a clip change.
-          aux:vec4(if offline{-1.}else{camera.focus},(offline||depth_planes!=last.depth_planes||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z),
+          aux:vec4(if offline{-1.}else{camera.focus},(offline||clip_changed||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z),
+          clip_planes:vec4(near,far,near.recip(),far.recip()),
+          camera_dir:camera_dir.extend(directed_clip as u32 as f32),
           ..Default::default()
       };
       sky.bind(&mut f);
@@ -1434,7 +1446,7 @@ impl Renderer{
                 journal.add(Pass::Shadow(level));
                 encoded|=1<<(1+level);
                 let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade"),timestamp_writes:render(1+level as u32),color_attachments:&[],
-                  depth_stencil_attachment:z_attach(&r.shadow[level].view),..Default::default()});
+                  depth_stencil_attachment:z_attach_shadow(&r.shadow[level].view),..Default::default()});
                 if geo.shadow_count>0||geo.instances.count>0{
                     pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
                     pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
@@ -1457,7 +1469,7 @@ impl Renderer{
                 {
                     let static_view=r.distant.static_view(level);
                     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade static"),timestamp_writes:render(1+level as u32),color_attachments:&[],
-                      depth_stencil_attachment:z_attach(static_view),..Default::default()});
+                      depth_stencil_attachment:z_attach_shadow(static_view),..Default::default()});
                     draw_pair_static(&mut pass,level);
                 }
                 r.distant.copy_static_to_live(e,level,&r.shadow[level].texture,level);
@@ -1501,12 +1513,12 @@ impl Renderer{
     }
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
-    let mut depth=z_attach(&v.depth.view);
+    let mut depth=z_attach_scene(&v.depth.view);
     if depth_cut{
         journal.add(Pass::Depth);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("cluster visibility prepass"),
             timestamp_writes:render(17),
-            color_attachments:&v.forward_attachments(false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach(&v.depth.view),..Default::default()});
+            color_attachments:&v.forward_attachments(false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false);
         drop(pass);
         for (cut,_) in geo.cuts(){e.clear_buffer(&cut.feedback,0,None)}

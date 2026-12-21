@@ -24,7 +24,8 @@
     if(record.sprite.x>.5){
         let dims=vec2i(textureDimensions(depthBuffer));
         let coord=clamp(vec2i((uv+screen.sceneDepthOffset)*vec2f(dims)),vec2i(0),dims-1);
-        if(p.pos.z>textureLoad(depthBuffer,coord,0)+.00002){discard;}
+        let z=textureLoad(depthBuffer,coord,0);
+        if(p.pos.z<z-max(.000001,.002*z)){discard;}
     }
     return paintElement(p,d);
 }

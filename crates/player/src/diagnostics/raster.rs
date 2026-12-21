@@ -277,7 +277,7 @@ impl Stages {
             label: Some("diagnostic replay of submitted geometry"),
             color_attachments: &[clear(&output.view)],
             depth_stencil_attachment: if matches!(self.step, Step::Sight | Step::Shade) {
-                z_attach(&depth.view)
+                z_attach_scene(&depth.view)
             } else {
                 None
             },

@@ -148,7 +148,7 @@ fn impact(slot:u32,t:f32) {
     let px=vec2u(uv*oe.screen.xy);
     let depth=textureLoad(zbuffer,px,0);
     let range=textureLoad(background,px,0).w;
-    if (depth>=1. || range<=0.) {return;}
+    if (depth<=0. || range<=0.) {return;}
     // Fit only visible terrain to an authored receiver, rejecting occluders
     // outside its bounds and never projecting through an occupied shelter.
     let hit=oe.eye.xyz+oe_ray((vec2f(px)+.5)*oe.screen.zw)*range;

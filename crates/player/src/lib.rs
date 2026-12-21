@@ -214,7 +214,12 @@ impl Game{
         let Some(g)=self.run.state.play.as_ref().filter(|_|self.sequence.is_none())else{return "[]".into()};
         let views=g.seat_views(alpha.clamp(0.,1.));
         let rects=crate::lens::split(views.len(),[width,height]);
-        json!(views.iter().zip(rects).map(|(v,rect)|json!({"eye":v.eye,"target":v.target,"fov":v.fov,"roll":v.roll,"cut":v.cut,"rect":rect})).collect::<Vec<_>>()).to_string()
+        json!(views.iter().zip(rects).map(|(v,rect)|{
+            let mut row=json!({"eye":v.eye,"target":v.target,"fov":v.fov,"roll":v.roll,"cut":v.cut,"rect":rect});
+            if let Some(n)=v.near_meters{row["nearMeters"]=json!(n)}
+            if let Some(f)=v.far_meters{row["farMeters"]=json!(f)}
+            row
+        }).collect::<Vec<_>>()).to_string()
     }
     /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
     pub fn load_sequence(&mut self,text:&str)->JsResult<String>{

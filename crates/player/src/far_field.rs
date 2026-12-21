@@ -213,7 +213,7 @@ impl Field {
                 layout: Some(&pipeline_layout),
                 vertex: w::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
                 primitive: w::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: Some(w::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(w::CompareFunction::LessEqual), stencil: Default::default(), bias: Default::default() }),
+                depth_stencil: Some(w::DepthStencilState { format: DEPTH, depth_write_enabled: Some(true), depth_compare: Some(w::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
                 multisample: Default::default(),
                 fragment: Some(w::FragmentState { module: &module, entry_point: Some("shade"), compilation_options: Default::default(), targets: &targets }),
                 multiview_mask: None,
@@ -247,14 +247,14 @@ impl Field {
             ambient: sky.extend(1.).to_array(),
             aerial: f.aerial.to_array(),
             horizon: (sky * 1.15 + f.direct.truncate() * 0.04).extend(1.).to_array(),
-            screen: Vec4::new(f.screen.x, f.screen.y, self.reach, 0.).to_array(),
+            screen: Vec4::new(f.screen.x, f.screen.y, self.reach, f.clip_planes.y).to_array(),
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
         // Only the default projection uses the compressed horizon band.
         // Replaying the whole mesh at the back would resurrect geometry
         // outside an explicitly authored clip range, including the near cut.
         let layers = [(&g.near, &g.proxy), (&g.horizon, &g.proxy_horizon)];
-        let passes = if f.depth_planes.x > 0. { 1 } else { 2 };
+        let passes = if f.camera_dir.w > 0.5 { 1 } else { 2 };
         for (ground, boxes) in layers.into_iter().take(passes) {
             if let Some((v, i, n)) = &g.terrain {
                 pass.set_pipeline(ground);

@@ -21,11 +21,15 @@ fn hidden(c:vec3f,r:f32)->bool{
   let dims=vec2f(textureDimensions(prev_depth));
   let a=vec2i(lo*dims);let b=vec2i(hi*dims);
   if any(b-a>vec2i(6)){return false;}
-  // The far plane would increase this value. Omitting it is conservative.
-  let nearest=1.-camera_near()/max(camera_near(),p.w-r);
+  let n=camera_near();
+  let far=camera_far();
+  let front_d=max(n,p.w-r);
+  if front_d>=far{return false;}
+  let nearest=(n*(far-front_d))/(front_d*(far-n));
+  let margin=max(1e-6,nearest*.005);
   for(var y=a.y;y<=b.y;y++){
     for(var x=a.x;x<=b.x;x++){
-      if textureLoad(prev_depth,vec2i(x,y),0).x>=nearest-.00022{return false;}
+      if textureLoad(prev_depth,vec2i(x,y),0).x<=nearest+margin{return false;}
     }
   }
   return true;
@@ -95,23 +99,23 @@ var<workgroup> sizes:array<u32,64>;
 @compute @workgroup_size(8,8) fn depth_mip(@builtin(global_invocation_id) loc:vec3u){
     let coord=vec2i(loc.xy);
     if any(coord>=vec2i(textureDimensions(mip))){return;}
-    var z=0.;
+    var z=1.;
     // Duplicate the final valid depth on partially covered tiles.
     let last=vec2i(textureDimensions(src_depth))-1;
     for(var j=0;j<8;j++){for(var i=0;i<8;i++){
-        z=max(z,textureLoad(src_depth,min(last,coord*8+vec2i(i,j)),0));
+        z=min(z,textureLoad(src_depth,min(last,coord*8+vec2i(i,j)),0));
     }}
     textureStore(mip,coord,vec4f(z));
 }
-// A second level covers 64x64 physical pixels. A max reduction preserves
-// every depth discontinuity, including cleared background samples.
+// A second level covers 64x64 physical pixels. A min reduction in Reverse-Z
+// preserves every depth discontinuity, including cleared sky (0.0) samples.
 @compute @workgroup_size(8,8) fn depth_wide(@builtin(global_invocation_id) loc:vec3u){
     let coord=vec2i(loc.xy);
     if any(coord>=vec2i(textureDimensions(mip))){return;}
-    var z=0.;
+    var z=1.;
     let last=vec2i(textureDimensions(prev_depth))-1;
     for(var j=0;j<8;j++){for(var i=0;i<8;i++){
-        z=max(z,textureLoad(prev_depth,min(last,coord*8+vec2i(i,j)),0).x);
+        z=min(z,textureLoad(prev_depth,min(last,coord*8+vec2i(i,j)),0).x);
     }}
     textureStore(mip,coord,vec4f(z));
 }

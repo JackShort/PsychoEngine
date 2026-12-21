@@ -404,7 +404,7 @@ impl LiveInspector {
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("live inspector geometry"),
             color_attachments: &[raster::clear(&output.view)],
-            depth_stencil_attachment: with_depth.then(|| z_attach(&self.depth.view)).flatten(),
+            depth_stencil_attachment: with_depth.then(|| z_attach_scene(&self.depth.view)).flatten(),
             ..Default::default()
         });
         if let Some(bg) = &actors_bg {

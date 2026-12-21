@@ -723,19 +723,28 @@ impl Platform {
                 };
                 if let Some(lens) = lens {
                     let point = |v: &Value| audio::mixer::vector(v);
-                    let valid = match (point(&lens["eye"]), point(&lens["target"]), lens["fov"].as_f64()) {
-                        (Some(eye), Some(target), Some(fov)) => {
-                            (0..3).map(|i| (target[i] - eye[i]).powi(2)).sum::<f64>().sqrt() >= 1e-4 && (5. ..=155.).contains(&fov)
-                        }
+                    let clip_opt = |key: &str| match lens.get(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => v.as_f64().map(|n| Some(n as f32)).ok_or(()),
+                    };
+                    let clip_ok = match (clip_opt("nearMeters"), clip_opt("farMeters")) {
+                        (Ok(n), Ok(f)) => world::validate_clip_planes(n, f).is_ok(),
                         _ => false,
                     };
+                    let valid = clip_ok
+                        && match (point(&lens["eye"]), point(&lens["target"]), lens["fov"].as_f64()) {
+                            (Some(eye), Some(target), Some(fov)) => {
+                                (0..3).map(|i| (target[i] - eye[i]).powi(2)).sum::<f64>().sqrt() >= 1e-4 && (5. ..=155.).contains(&fov)
+                            }
+                            _ => false,
+                        };
                     if !valid {
                         self.note("Invalid camera lens");
                         return;
                     }
                     let mut camera = json!({"eye":lens["eye"],"target":lens["target"],"fov":lens["fov"],
                         "focus":lens.get("focus").cloned().unwrap_or(json!(0)),"roll":lens.get("roll").cloned().unwrap_or(json!(0))});
-                    for key in ["grade", "optics", "arm"] {
+                    for key in ["grade", "optics", "arm", "nearMeters", "farMeters"] {
                         if let Some(v) = lens.get(key).filter(|v| key != "arm" || truthy(v)) {
                             camera[key] = v.clone();
                         }

@@ -39,7 +39,7 @@ struct DiagnosticWork{
     let front=textureLoad(observation_depth,pixel,0);
     // The fixed depth interpolator and a fragment's reported device Z can
     // differ by one last bit even for the very same triangle on Metal.
-    if bitcast<u32>(v.pos.z)<=bitcast<u32>(front)+2u{atomicAdd(&diagnostic_work[i].front,1u);}
+    if bitcast<u32>(v.pos.z)+2u>=bitcast<u32>(front){atomicAdd(&diagnostic_work[i].front,1u);}
     if v.props.z>=32u&&v.props.z<192u{atomicAdd(&diagnostic_work[i].mapped,1u);}
     return vec4f(0.);
 }
@@ -50,6 +50,6 @@ struct DiagnosticWork{
     let front=textureLoad(observation_depth,vec2u(v.pos.xy),0);
     // Lines and filled triangles can cover slightly different sample centres.
     // Use a small tolerance on the overlay only, leaving the depth pass exact.
-    if f.mask.w==0u&&v.pos.z>front+max(0.000001,0.003*(1.-front)){discard;}
+    if f.mask.w==0u&&v.pos.z<front-max(0.000001,0.003*front){discard;}
     return vec4f(.33,.93,1.,1.);
 }

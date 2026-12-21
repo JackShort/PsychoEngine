@@ -598,6 +598,8 @@ impl SequencePlayer {
         let mut target = DVec3::ZERO;
         let mut fov = 49.0_f64;
         let mut roll = 0.0_f64;
+        let mut near_meters: Option<f32> = None;
+        let mut far_meters: Option<f32> = None;
         if let Some(cam_id) = shot.camera.as_deref() {
             if cam_id == "game"
                 && let Some(play) = &run.state.play
@@ -607,12 +609,16 @@ impl SequencePlayer {
                 target = glam::Vec3::from_array(lens.target).as_dvec3();
                 fov = f64::from(lens.fov);
                 roll = f64::from(lens.roll);
+                near_meters = lens.near_meters;
+                far_meters = lens.far_meters;
             } else if let Some(ent) = project.by_id(cam_id)
                 && let Some(cam) = &ent.components.camera
             {
                 eye = glam::Vec3::from_array(project.position(ent)).as_dvec3();
                 target = glam::Vec3::from_array(cam.target).as_dvec3();
                 fov = f64::from(cam.fov);
+                near_meters = cam.near_meters;
+                far_meters = cam.far_meters;
             }
         }
         if shot.tracks.contains_key("eye") {
@@ -633,6 +639,12 @@ impl SequencePlayer {
         }
         roll = shot.number("roll", t, roll);
         let focus = shot.number("focusMeters", t, 0.0).max(0.0);
+        if shot.tracks.contains_key("nearMeters") {
+            near_meters = Some(shot.number("nearMeters", t, f64::from(near_meters.unwrap_or(crate::DEFAULT_NEAR_METERS))) as f32);
+        }
+        if shot.tracks.contains_key("farMeters") {
+            far_meters = Some(shot.number("farMeters", t, f64::from(far_meters.unwrap_or(crate::DEFAULT_FAR_METERS))) as f32);
+        }
         let camera = crate::Lens {
             eye: eye.as_vec3().to_array(),
             target: target.as_vec3().to_array(),
@@ -640,6 +652,8 @@ impl SequencePlayer {
             roll: roll as f32,
             cut: false,
             focus: focus as f32,
+            near_meters,
+            far_meters,
             grade: None,
             optics: None,
             arm: None,

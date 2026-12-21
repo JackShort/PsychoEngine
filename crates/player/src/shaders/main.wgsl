@@ -1965,7 +1965,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
        let split=.024*layer.weight*(1.-layer.rough);
        let red=bent_uv(v,refract(-eye,n,1./max(1.01,ior-split)),eye,thickness,here);
        let blue=bent_uv(v,refract(-eye,n,1./max(1.01,ior+split)),eye,thickness,here);
-       let near=vec3f(scene_z(red),scene_z(uv),scene_z(blue))<vec3f(v.pos.z);
+       let near=vec3f(scene_z(red),scene_z(uv),scene_z(blue))>vec3f(v.pos.z);
        let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,level).r,
            textureSampleLevel(scene_color,scene_filter,uv,level).g,
            textureSampleLevel(scene_color,scene_filter,blue,level).b);
@@ -1981,7 +1981,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
        // A surface in front of the glass is not behind it. Keep the
        // straight view where the bent ray would pull one in.
        let found=textureSampleLevel(scene_color,scene_filter,tap,level).rgb;
-       sum+=select(found,straight,scene_z(tap)<v.pos.z);
+       sum+=select(found,straight,scene_z(tap)>v.pos.z);
    }
    return sum/f32(taps)*kept-straight;
 }
@@ -1994,19 +1994,15 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
     let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
     var prev_off=0.;
     var offset=select(.10,.05,film)*(.45+.55*jitter);
-    let sky_z=sky_depth();
+    let near_z=camera_near();let far_z=camera_far();
     for(var i=0;i<steps;i++){
         let pos=origin+dir*offset;
         let u=f.clip*vec4f(pos,1.);
         let v=uv_for(u);
-        if u.w<=.12||any(abs(v-.5)>vec2f(.498)){break;}
+        if u.w<=max(.12,near_z)||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
         let z=scene_z(v);
-        if z<sky_z{
-            var gap=(u.z/u.w-z)*u.w*u.w/.07;
-            if custom_depth(){
-                if u.w<camera_near()||u.w>camera_far(){break;}
-                gap=u.w-clip_axial(z);
-            }
+        if z>0.{
+            let gap=u.w-camera_axial(z);
             let thick=.14+offset*.22;
             if gap>=.0&&gap<thick{
                 // 3-step binary search refines the exact screen-space hit.
@@ -2014,12 +2010,11 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
                 for(var b=0;b<3;b++){
                     let mid=.5*(lo+hi);
                     let mu=f.clip*vec4f(origin+dir*mid,1.);
-                    if mu.w<=.12{lo=mid;continue;}
+                    if mu.w<=max(.12,near_z){lo=mid;continue;}
                     let mv=uv_for(mu);
                     let mz=scene_z(mv);
-                    var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
-                    if custom_depth(){mg=mu.w-clip_axial(mz);}
-                    if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
+                    let mg=mu.w-camera_axial(mz);
+                    if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
                 }
                 let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.)*(1.-smoothstep(thick*.55,thick,best_gap));
                 return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*.92);
@@ -2110,10 +2105,11 @@ fn painted_sky(d:vec3f)->vec3f{
    return sky;
 }
 @fragment fn sky(v:Quad)->Pixel{
-   let d=normalize(point(v.uv,.9995)-f.eye.xyz);
+   let d=normalize(camera_ray(v.uv));
    let c=painted_sky(d);
+   let sky_dist=select(480.,camera_far(),camera_far()>490.);
    var o:Pixel;
    o.color=vec4f(select(c,vec3f(0.),f.settings.z>0u&&f.settings.z!=13u),1.);
-   o.motion=vec4f(v.uv-uv_for(f.previous*vec4f(f.eye.xyz+d*480.,1.)),.236,0.);
+   o.motion=vec4f(v.uv-uv_for(f.previous*vec4f(f.eye.xyz+d*sky_dist,1.)),.236,0.);
    return o;
 }

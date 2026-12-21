@@ -14,11 +14,13 @@ struct StrokePoint{
     let line=strokes[index];
     var a=f.clip*vec4f(line.a.xyz,1.);
     var b=f.clip*vec4f(line.b.xyz,1.);
-    if a.z<=0.&&b.z<=0.{
+    let na=a.w-a.z;
+    let nb=b.w-b.z;
+    if na<=0.&&nb<=0.{
         return StrokePoint(vec4f(0.,0.,-1.,1.),vec2f(0.),vec2f(0.),vec4f(0.));
     }
-    if a.z<0.{a=mix(a,b,clamp(-a.z/max(.000001,b.z-a.z),0.,1.));}
-    if b.z<0.{b=mix(b,a,clamp(-b.z/max(.000001,a.z-b.z),0.,1.));}
+    if na<0.{a=mix(a,b,clamp(-na/max(.000001,nb-na),0.,1.));}
+    if nb<0.{b=mix(b,a,clamp(-nb/max(.000001,na-nb),0.,1.));}
     let delta=(b.xy/b.w-a.xy/a.w)*f.screen.xy*.5;
     let extent=length(delta);
     let tangent=select(vec2f(1.,0.),delta/max(.00001,extent),extent>.00001);
@@ -39,7 +41,7 @@ struct StrokePoint{
     let weight=1.-smoothstep(-.58,.58,distance_to_edge);
     if weight<.01{discard;}
     let z=textureLoad(observed,vec2u(v.p.xy),0);
-    let hidden=f.mask.w==0u&&v.p.z>z+max(.000002,.003*(1.-z));
+    let hidden=f.mask.w==0u&&v.p.z<z-max(.000001,.003*z);
     if hidden&&v.size.x>9.&&fract(local.x/9.)>.63{discard;}
     return vec4f(v.color.rgb,v.color.a*weight*select(1.,.72,hidden));
 }

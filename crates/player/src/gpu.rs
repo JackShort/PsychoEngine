@@ -126,7 +126,8 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
    vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs.starts_with("visual"){&model}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
    primitive:w::PrimitiveState{topology:if fs==Some("diagnostic_wire"){w::PrimitiveTopology::LineList}else{w::PrimitiveTopology::TriangleList},cull_mode:None,..Default::default()},
-   depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(!sky&&!shaded&&!transparent),depth_compare:Some(if shaded{w::CompareFunction::Equal}else{w::CompareFunction::LessEqual}),stencil:Default::default(),
+   depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(!sky&&!shaded&&!transparent),
+     depth_compare:Some(if shadow{w::CompareFunction::LessEqual}else if shaded{w::CompareFunction::Equal}else{w::CompareFunction::GreaterEqual}),stencil:Default::default(),
      bias:if shadow{w::DepthBiasState{constant:2,slope_scale:1.1,clamp:0.}}else{Default::default()}}),
    multisample:Default::default(),fragment:fs.map(|name|w::FragmentState{module,entry_point:Some(name),compilation_options:w::PipelineCompilationOptions{constants,..Default::default()},targets:&targets}),
    multiview_mask:None,cache:None
@@ -147,8 +148,13 @@ pub fn sample(binding:u32,v:&w::Sampler)->w::BindGroupEntry<'_>{w::BindGroupEntr
 pub fn attach(view:&TextureView,load:bool)->Option<w::RenderPassColorAttachment<'_>>{
  Some(w::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,ops:w::Operations{load:if load{w::LoadOp::Load}else{w::LoadOp::Clear(w::Color::BLACK)},store:w::StoreOp::Store}})
 }
-pub fn z_attach(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'_>>{
+/// Clear forward-Z shadow depth to 1.0 (far).
+pub fn z_attach_shadow(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'_>>{
  Some(w::RenderPassDepthStencilAttachment{view,depth_ops:Some(w::Operations{load:w::LoadOp::Clear(1.),store:w::StoreOp::Store}),stencil_ops:None})
+}
+/// Clear Reverse-Z scene depth to 0.0 (far).
+pub fn z_attach_scene(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'_>>{
+ Some(w::RenderPassDepthStencilAttachment{view,depth_ops:Some(w::Operations{load:w::LoadOp::Clear(0.),store:w::StoreOp::Store}),stencil_ops:None})
 }
 pub fn z_load(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'_>>{
  Some(w::RenderPassDepthStencilAttachment{view,depth_ops:Some(w::Operations{load:w::LoadOp::Load,store:w::StoreOp::Store}),stencil_ops:None})

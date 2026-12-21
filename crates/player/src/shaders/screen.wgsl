@@ -92,19 +92,15 @@ fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
    var prev_off=0.;
    var offset=select(.12,.06,film)*(.45+.55*jitter);
    let steps=select(limit,limit*2,film);
-   let sky_z=sky_depth();
+   let near_z=camera_near();let far_z=camera_far();
    for(var i=0;i<steps;i++){
        let pos=p+dir*offset;
        let u=f.clip*vec4f(pos,1.);
        let v=uv_for(u);
-       if u.w<=.12||any(abs(v-.5)>vec2f(.499)){break;}
+       if u.w<=max(.12,near_z)||u.w>far_z||any(abs(v-.5)>vec2f(.499)){break;}
        let z=z_at(v);
-       if z<sky_z{
-           var gap=(u.z/u.w-z)*u.w*u.w/.07;
-           if custom_depth(){
-              if u.w<camera_near()||u.w>camera_far(){break;}
-              gap=u.w-clip_axial(z);
-           }
+       if z>0.{
+           let gap=u.w-camera_axial(z);
            let thick=.145+offset*.21;
            if gap>=.0&&gap<thick{
               // 4-step binary refinement pins the exact depth crossing without banding.
@@ -112,12 +108,11 @@ fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
               for(var b=0;b<4;b++){
                   let mid=.5*(lo+hi);
                   let mu=f.clip*vec4f(p+dir*mid,1.);
-                  if mu.w<=.12{lo=mid;continue;}
+                  if mu.w<=max(.12,near_z){lo=mid;continue;}
                   let mv=uv_for(mu);
                   let mz=z_at(mv);
-                  var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
-                  if custom_depth(){mg=mu.w-clip_axial(mz);}
-                  if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
+                  let mg=mu.w-camera_axial(mz);
+                  if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
               }
               let edge_fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*9.);
               let thick_fade=1.-smoothstep(thick*.60,thick,best_gap);
@@ -177,22 +172,10 @@ fn depth_normal(uv:vec2f,p:vec3f)->vec3f{
    let z_l=z_at(uv-vec2f(px.x,0.));
    let z_u=z_at(uv+vec2f(0.,px.y));
    let z_d=z_at(uv-vec2f(0.,px.y));
-   var p_r:vec3f;var p_l:vec3f;var p_u:vec3f;var p_d:vec3f;
-   if custom_depth(){
-      p_r=point(uv+vec2f(px.x,0.),z_r);
-      p_l=point(uv-vec2f(px.x,0.),z_l);
-      p_u=point(uv+vec2f(0.,px.y),z_u);
-      p_d=point(uv-vec2f(0.,px.y),z_d);
-   }else{
-      let base_h=f.inv_clip*vec4f((uv-.5)*vec2f(2.,-2.),0.,1.);
-      let dx_h=f.inv_clip[0]*(2.*px.x);
-      let dy_h=f.inv_clip[1]*(-2.*px.y);
-      let dz_h=f.inv_clip[2];
-      let hr=base_h+dx_h+dz_h*z_r;p_r=hr.xyz/max(hr.w,1e-7);
-      let hl=base_h-dx_h+dz_h*z_l;p_l=hl.xyz/max(hl.w,1e-7);
-      let hu=base_h+dy_h+dz_h*z_u;p_u=hu.xyz/max(hu.w,1e-7);
-      let hd=base_h-dy_h+dz_h*z_d;p_d=hd.xyz/max(hd.w,1e-7);
-   }
+   let p_r=point(uv+vec2f(px.x,0.),z_r);
+   let p_l=point(uv-vec2f(px.x,0.),z_l);
+   let p_u=point(uv+vec2f(0.,px.y),z_u);
+   let p_d=point(uv-vec2f(0.,px.y),z_d);
    let dx=select(p-p_l,p_r-p,dot(p_r-p,p_r-p)<dot(p-p_l,p-p_l));
    let dy=select(p-p_d,p_u-p,dot(p_u-p,p_u-p)<dot(p-p_d,p-p_d));
    let raw_n=cross(dy,dx);
@@ -226,7 +209,6 @@ fn ambient_occlusion(uv:vec2f,p:vec3f,gn:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
    let frame=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
    let phase=fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+frame);
    let stagger=.35+.65*fract(52.9829189*fract(dot(px_pos+vec2f(47.,17.),vec2f(.00583715,.06711056)))+frame*1.7);
-   let sky_z=sky_depth();
    let limit=1./(radius*radius);
    var seen=0.;var open=0.;
    for(var i=0u;i<slices;i++){
@@ -252,7 +234,7 @@ fn ambient_occlusion(uv:vec2f,p:vec3f,gn:vec3f,d:f32,z:f32,px_pos:vec2f)->f32{
             let suv=uv+select(offset,-offset,k==1u);
             if any(abs(suv-.5)>=vec2f(.5)){continue;}
             let sz=z_at(suv);
-            if sz>=sky_z{continue;}
+            if sz<=0.{continue;}
             let h=point(suv,sz)-p;
             let hh=dot(h,h);
             let rise=dot(h,view)*inverseSqrt(max(hh,1e-10))-.03;
@@ -288,20 +270,16 @@ fn sun_contact_shadow(uv:vec2f,p:vec3f,gn:vec3f,d:f32,px_pos:vec2f)->f32{
    let bias=clamp(.008+d*.0015,.008,.055);
    let clip_p=f.clip*vec4f(p,1.);
    let clip_dir=f.clip*vec4f(f.sun.xyz,0.);
-   let sky_z=sky_depth();
+   let near_z=camera_near();let far_z=camera_far();
    var occ=.0;
    for(var i=0;i<steps;i++){
       let dist=(f32(i)+.35+jitter*.65)*dt;
       let u=clip_p+clip_dir*dist;
       let v=uv_for(u);
-      if u.w<=.0||any(abs(v-.5)>vec2f(.498)){break;}
+      if u.w<near_z||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
       let sz=z_at(v);
-      if sz>=sky_z{continue;}
-      var gap=(u.z/u.w-sz)*u.w*u.w/.07;
-      if custom_depth(){
-         if u.w<camera_near()||u.w>camera_far(){break;}
-         gap=u.w-clip_axial(sz);
-      }
+      if sz<=0.{continue;}
+      let gap=u.w-camera_axial(sz);
       let thick=clamp(.045+dist*.32,.045,.28);
       if gap>bias&&gap<thick{
          let edge_fade=sat((.5-max(abs(v.x-.5),abs(v.y-.5)))*16.);
@@ -336,7 +314,7 @@ fn contact_half(@builtin(global_invocation_id) gid:vec3u){
    let px_i=min(vec2i(gid.xy*2u),fdim-vec2i(1));
    let uv=(vec2f(px_i)+.5)/f.screen.xy;
    let z=textureLoad(depth_map,px_i,0);
-   if z>=sky_depth(){
+   if z<=0.{
       textureStore(contact_out,vec2i(gid.xy),pack_contact(1.,1.,camera_far()));
       return;
    }
@@ -423,13 +401,11 @@ fn shafts(uv:vec2f)->vec3f{
    var at=uv+step_dir*hash2(uv*f.screen.xy);
    var ray=.0;
    // Preserve the same sky visibility distance when clip planes animate.
-   var skyDepth=.99984;
-   if custom_depth(){
-      let reference=.07*490./(.07+(1.-.99984)*(490.-.07));
-      skyDepth=sat((1.-camera_near()/reference)/(1.-camera_near()/camera_far()));
-   }
+   let reference=.07*490./(.07+(1.-.99984)*(490.-.07));
+   let n=camera_near();let far=camera_far();
+   let skyDepth=select(0.,max(0.,(n*(far-reference))/(reference*(far-n))),far>reference);
    for(var i=0;i<samples;i++){
-      ray+=step(skyDepth,z_at(at));at+=step_dir;
+      ray+=select(0.,1.,z_at(at)<=skyDepth);at+=step_dir;
    }
    let haze=sat((f.aerial.w+.5*f.aerial.x)*510.);
    return sunlight()*cloud_shadow(f.eye.xyz)*(.032/f32(samples))*ray*exp(-distance(q,uv)*1.63)*haze;
@@ -482,9 +458,9 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
 @fragment fn compose(v:Quad)->@location(0) vec4f{
    let uv=v.uv;
    let ipx=vec2i(v.pos.xy);
-   let z=textureLoad(depth_map,ipx,0);let p=point(uv,z);
-   var direction=p-f.eye.xyz;
-   if custom_depth(){direction=clip_ray(uv)*clip_axial(z);}
+   let z=textureLoad(depth_map,ipx,0);
+   let direction=camera_ray(uv)*camera_axial(z);
+   let p=f.eye.xyz+direction;
    let d=max(.001,length(direction));
    let ray=direction/d;
    let opaque=textureLoad(image,ipx,0);
@@ -494,8 +470,8 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
    if f.settings.z!=0u{return vec4f(c,d);}
    var air_limit=d;
    var water_hit=false;
-   let first=clip_near_along(ray);
-   let solid=z<sky_depth();
+   let first=near_along(ray);
+   let solid=z>0.;
    let under=f.lake.w>.5&&p.y<f.weather.w&&ray.y<-.001;
    if hydro_enabled(){
       let hit=hydro_trace_window(f.eye.xyz,ray,d,1./max(1.,f.lens.x),first);

@@ -213,7 +213,7 @@ interface XrFrame {
 interface RumbleRequest {
   seat?:number, hand?:"left"|"right"|"both", strong?:number, weak?:number, ticks:number
 }
-interface SeatView { eye:Vec3, target:Vec3, fov:number, roll?:number, cut?:boolean }
+interface SeatView { eye:Vec3, target:Vec3, fov:number, roll?:number, cut?:boolean, nearMeters?:number, farMeters?:number }
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
   joints?:Record<string,JointReading>,
@@ -280,7 +280,7 @@ interface DebugDraw {
 }
 interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
-  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
+  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   views?:SeatView[], rumble?:RumbleRequest[],
   sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,

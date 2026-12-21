@@ -7,19 +7,20 @@ use crate::{
     panel::{DIEGETIC_ID, RaySurfaceHit},
     tree::{RayHit, Tree},
 };
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 
-/// Unproject CSS viewport coordinates into a WebGPU ray. Depth is [0,1].
+/// Unproject CSS viewport coordinates into a WebGPU ray. Supports both
+/// forward-Z (near=0, far=1) and Reverse-Z (near=1, far=0) projections.
 pub fn ray(matrix: [f32; 16], size: [f32; 2], point: [f32; 2]) -> Option<(Vec3, Vec3)> {
-    let p = Vec3::new(
-        2. * point[0] / size[0] - 1.,
-        1. - 2. * point[1] / size[1],
-        0.,
-    );
+    let x = 2. * point[0] / size[0] - 1.;
+    let y = 1. - 2. * point[1] / size[1];
     let inv = Mat4::from_cols_array(&matrix).inverse();
-    let start = inv.project_point3(p);
+    let h0 = inv * Vec4::new(x, y, 0., 1.);
+    let h1 = inv * Vec4::new(x, y, 1., 1.);
+    let near_z = if h1.w.abs() > h0.w.abs() { 1. } else { 0. };
+    let start = inv.project_point3(Vec3::new(x, y, near_z));
     // A midpoint also works with infinite projection far planes.
-    let direction = (inv.project_point3(p + Vec3::Z * 0.5) - start).try_normalize()?;
+    let direction = (inv.project_point3(Vec3::new(x, y, 0.5)) - start).try_normalize()?;
     (start.is_finite() && direction.is_finite()).then_some((start, direction))
 }
 
@@ -452,8 +453,20 @@ impl Surface {
 #[test]
 fn viewport_center_picks_terrain_with_and_without_perspective() {
     let view = Mat4::look_at_rh(Vec3::new(0., 20., 20.), Vec3::ZERO, Vec3::Y);
+    let reverse_z = |fov: f32, aspect: f32, near: f32, far: f32| {
+        let f = (0.5 * fov).tan().recip();
+        let inv = (far - near).recip();
+        Mat4::from_cols(
+            Vec4::new(f / aspect, 0., 0., 0.),
+            Vec4::new(0., f, 0., 0.),
+            Vec4::new(0., 0., near * inv, -1.),
+            Vec4::new(0., 0., near * far * inv, 0.),
+        )
+    };
     for proj in [
         Mat4::perspective_rh(0.9, 1.5, 0.1, 200.),
+        reverse_z(0.9, 1.5, 0.07, 490.),
+        reverse_z(0.56, 1.5, 0.07, 2000.),
         Mat4::orthographic_rh(-10., 10., -10., 10., 0.1, 200.),
     ] {
         let (a, d) = ray((proj * view).to_cols_array(), [900., 600.], [450., 300.]).unwrap();

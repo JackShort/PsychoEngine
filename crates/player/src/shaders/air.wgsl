@@ -71,7 +71,7 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
 fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
     // Sort entry and exit planes to integrate overlaps once. Each interval
     // has a fixed set of active media, including when the eye is inside.
-    let first=clip_near_along(ray);
+    let first=near_along(ray);
     var knots:array<f32,16>;
     var masks:array<u32,16>;
     var count=0u;
@@ -165,7 +165,7 @@ fn inject_medium(@builtin(global_invocation_id) id:vec3u){
         return;
     }
     let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
-    let ray=normalize(point(uv,.9999)-f.eye.xyz);
+    let ray=normalize(camera_ray(uv));
     let step=log2(1.+air_extent())/f32(size.z-1u);
     let lo=exp2(f32(id.z-1u)*step)-1.;
     let hi=exp2(f32(id.z)*step)-1.;
@@ -241,9 +241,9 @@ fn integrate_medium(@builtin(global_invocation_id) id:vec3u){
     // Integrate only the part of each interval behind the camera's near
     // plane. The cached volume itself stays in uncut world coordinates.
     var first=0.;
-    if custom_depth(){
+    if clip_directed(){
         let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
-        first=clip_near_along(normalize(clip_ray(uv)));
+        first=near_along(normalize(camera_ray(uv)));
     }
     textureStore(medium_grid,vec3u(id.xy,0u),vec4f(0.,0.,0.,1.));
     for(var z=1u;z<size.z;z++){

@@ -7,7 +7,7 @@ const oe_reflection_boxes:u32=4u;
 const oe_local_depth:u32=8u;
 const oe_sky_image:u32=16u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
-// Linear light in metres, world Y up. Textures are top left, clip Z in [0,1].
+// Linear light in metres, world Y up. Textures are top left, Reverse-Z clip Z in [0,1] (near=1, far=0).
 struct AirCell {
     center:vec4f,     // moving centre and noise scale
     radius:vec4f,     // ellipsoid half axes and peak optical depth/m
@@ -62,7 +62,7 @@ struct Frame {
     shadow_clip:array<mat4x4f,12>,
     shadow_pitch:vec4f, // one over resolution, normal bias, depth bias, reserved
     display:array<vec4f,5>, // world::grading::Transform
-    optics:vec4f, // realtime lens
+    optics:vec4f, // realtime lens DoF parameters
     solar:vec4f, lunar:vec4f, direct:vec4f, aerial:vec4f,
     domain:vec4f, // light tile xz origin, terrain heightmap xz origin
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
@@ -92,7 +92,8 @@ struct Frame {
     cloud_ctrl:vec4u,    // active, shadow active, seed, flags (bit0=temporal, bit1=sky coupled, bit2=cirrus)
     cloud_shadow_u:vec4f,// orthographic sun-aligned shadow projection U row
     cloud_shadow_v:vec4f,// orthographic sun-aligned shadow projection V row
-    depth_planes:vec4f, // custom near, far, product and span (zero for the default projection)
+    clip_planes:vec4f,   // near, far, 1/near, 1/far (metres, Reverse-Z)
+    camera_dir:vec4f,    // unit-axial view center ray xyz, directed clip flag w
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
@@ -111,32 +112,29 @@ fn sq(x:f32) -> f32 {return x*x;}
 fn rgb(x:vec3f) -> vec3f { return x*x; }
 fn luma(c:vec3f) -> f32 {return dot(c,vec3f(.2126,.7152,.0722));}
 fn uv_for(clip:vec4f) -> vec2f {return clip.xy/max(clip.w,.000001)*vec2f(.5,-.5)+.5;}
-// Live and offline cameras can author their own depth range. Use the
-// depth clear value, rather than a fixed NDC tolerance, for those cameras.
-fn custom_depth()->bool{return f.depth_planes.x>0.;}
-fn camera_near()->f32{return select(.07,f.depth_planes.x,custom_depth());}
-fn camera_far()->f32{return select(490.,f.depth_planes.y,custom_depth());}
-fn sky_depth()->f32{return select(.99999,1.,custom_depth());}
-fn clip_axial(z:f32)->f32{
-    return f.depth_planes.z/(f.depth_planes.x+(1.-z)*f.depth_planes.w);
+// Unified Reverse-Z depth helpers (near=1, far=0) shared across live and film views.
+fn camera_near()->f32{return select(.07,f.clip_planes.x,f.clip_planes.x>0.);}
+fn camera_far()->f32{return select(490.,f.clip_planes.y,f.clip_planes.y>0.);}
+fn clip_directed()->bool{return f.camera_dir.w>.5;}
+fn camera_axial(z:f32)->f32{
+    let n=camera_near();let far=camera_far();
+    return n*far/max(1e-7,n+z*(far-n));
 }
-// Row three holds the exact forward direction, including the fallback
-// when the camera and target coincide. Jitter leaves this row unchanged.
-fn clip_forward()->vec3f{return transpose(f.clip)[3].xyz;}
-fn clip_near_along(ray:vec3f)->f32{
-    if !custom_depth(){return 0.;}
-    return f.depth_planes.x/max(1e-7,dot(ray,clip_forward()));
+fn camera_ray(uv:vec2f)->vec3f{
+    let xy=(uv-.5)*vec2f(2.,-2.);
+    return f.camera_dir.xyz+f.inv_clip[0].xyz*xy.x+f.inv_clip[1].xyz*xy.y;
 }
-fn clip_ray(uv:vec2f)->vec3f{
-    let xy=(uv-.5)*vec2f(2.,-2.)-f.lens.yz;
-    return clip_forward()+f.inv_clip[0].xyz*xy.x+f.inv_clip[1].xyz*xy.y;
+fn camera_forward()->vec3f{
+    return normalize(cross(f.inv_clip[1].xyz,f.inv_clip[0].xyz));
+}
+fn near_along(ray:vec3f)->f32{
+    if !clip_directed(){return 0.;}
+    return camera_near()/max(1e-7,dot(ray,camera_forward()));
 }
 fn point(uv:vec2f,depth:f32) -> vec3f {
     // Computing the axial distance before adding translation avoids cancellation
-    // at a large far/near ratio and keeps the no-geometry depth exactly at far.
-    if custom_depth(){return f.eye.xyz+clip_ray(uv)*clip_axial(depth);}
-    let pos=f.inv_clip*vec4f((uv-.5)*vec2f(2.,-2.),depth,1.);
-    return pos.xyz/max(pos.w,.0000001);
+    // at large far/near ratios and large world camera coordinates.
+    return f.eye.xyz+camera_ray(uv)*camera_axial(depth);
 }
 fn hash2(v:vec2f) -> f32 {
     var a=fract(vec3f(v.xyx)*vec3f(.1031,.1030,.0973));
@@ -322,5 +320,5 @@ struct Quad {
 }
 @vertex fn fullscreen(@builtin(vertex_index) i:u32)->Quad{
   let uv=vec2f(f32((i<<1u)&2u),f32(i&2u));
-  var o:Quad;o.pos=vec4f(uv*vec2f(2.,-2.)+vec2f(-1.,1.),1.,1.);o.uv=uv;return o;
+  var o:Quad;o.pos=vec4f(uv*vec2f(2.,-2.)+vec2f(-1.,1.),0.,1.);o.uv=uv;return o;
 }

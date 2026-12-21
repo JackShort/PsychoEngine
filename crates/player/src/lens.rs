@@ -4,9 +4,8 @@ use art::*;
 use serde::Deserialize;
 
 pub(crate) const MAX_VIEWS:usize=4;
-const NEAR:f32=0.07;
-const FAR:f32=490.;
-pub(crate) const DEFAULT_PLANES: [f32; 2] = [NEAR, FAR];
+pub(crate) const DEFAULT_NEAR:f32=world::DEFAULT_NEAR_METERS;
+pub(crate) const DEFAULT_FAR:f32=world::DEFAULT_FAR_METERS;
 
 /// Live and offline draws share one projection and depth reconstruction.
 /// Split and headset views retain their own (possibly off-axis) projections.
@@ -34,20 +33,45 @@ pub(crate) fn planes(
     Ok(Some([near as f32, far as f32]))
 }
 
-/// Exact camera-space form of the inverse, with a homogeneous inverse
-/// distance of (1-z)/near + z/far. Keep the first two columns independent
-/// of camera translation so depth reconstruction can use them as a ray basis.
-pub(crate) fn inverse_clip(view: Mat4, proj: Mat4, jitter: Vec2, eye: Vec3, near: f32, far: f32) -> Mat4 {
-    let right = view.row(0).truncate() / proj.x_axis.x;
-    let up = view.row(1).truncate() / proj.y_axis.y;
-    let direction = -view.row(2).truncate() - right * jitter.x - up * jitter.y;
-    let origin = eye.extend(1.);
+/// Right-handed WebGPU Reverse-Z perspective matrix mapping [near, far] to [1, 0].
+pub(crate) fn perspective_reverse_z(fov:f32,aspect:f32,near:f32,far:f32)->Mat4{
+    let f=(0.5*fov).tan().recip();
+    let inv=(far-near).recip();
     Mat4::from_cols(
+        vec4(f/aspect,0.,0.,0.),
+        vec4(0.,f,0.,0.),
+        vec4(0.,0.,near*inv,-1.),
+        vec4(0.,0.,near*far*inv,0.),
+    )
+}
+
+/// Right-handed WebGPU Reverse-Z off-axis frustum from unit-distance tangents
+/// `[left, right, bottom, top]`, mapping [near, far] to [1, 0].
+pub(crate) fn off_axis_reverse_z([l,r,b,t]:[f32;4],near:f32,far:f32)->Mat4{
+    let inv=(far-near).recip();
+    Mat4::from_cols(
+        vec4(2./(r-l),0.,0.,0.),
+        vec4(0.,2./(t-b),0.,0.),
+        vec4((r+l)/(r-l),(t+b)/(t-b),near*inv,-1.),
+        vec4(0.,0.,near*far*inv,0.),
+    )
+}
+
+/// Exact analytic inverse of `T(jitter) * proj * view` for Reverse-Z, plus the
+/// unit-axial view-center ray direction. Avoids catastrophic cancellation at
+/// large far/near ratios and large world camera coordinates.
+pub(crate) fn inverse_clip_reverse_z(view:Mat4,proj:Mat4,jitter:Vec2,eye:Vec3,near:f32,far:f32)->(Mat4,Vec3){
+    let right=view.row(0).truncate()/proj.x_axis.x;
+    let up=view.row(1).truncate()/proj.y_axis.y;
+    let direction=-view.row(2).truncate()+right*(proj.z_axis.x-jitter.x)+up*(proj.z_axis.y-jitter.y);
+    let origin=eye.extend(1.);
+    let inv_clip=Mat4::from_cols(
         right.extend(0.),
         up.extend(0.),
-        origin * (far.recip() - near.recip()),
-        direction.extend(0.) + origin * near.recip(),
-    )
+        origin*(near.recip()-far.recip()),
+        direction.extend(0.)+origin*far.recip(),
+    );
+    (inv_clip,direction)
 }
 
 /// One camera of a multi-view frame.
@@ -57,6 +81,9 @@ pub(crate) struct Lens{
     pub eye:[f32;3],pub target:[f32;3],pub fov:f32,pub roll:f32,
     /// Left, top, width and height as fractions of the display.
     pub rect:[f32;4],
+    /// Optional near and far clip distances along the view axis in metres.
+    pub near_meters:Option<f32>,
+    pub far_meters:Option<f32>,
     /// Camera rotation as a unit quaternion (x, y, z, w). Replaces the
     /// direction to `target` and `roll`. `target` still anchors focus.
     pub orientation:Option<[f32;4]>,
@@ -67,9 +94,9 @@ pub(crate) struct Lens{
     pub cut:bool,
 }
 impl Default for Lens{
-    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.;3],fov:49.,roll:0.,rect:[0.,0.,1.,1.],orientation:None,tangents:None,cut:false}}
+    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.;3],fov:49.,roll:0.,rect:[0.,0.,1.,1.],near_meters:None,far_meters:None,orientation:None,tangents:None,cut:false}}
 }
-pub(crate) struct Optic{pub view:Mat4,pub proj:Mat4,pub px:f32}
+pub(crate) struct Optic{pub view:Mat4,pub proj:Mat4,pub px:f32,pub near:f32,pub far:f32,pub directed:bool}
 impl Lens{
     pub fn check(&self)->Result<(),String>{
         let finite=|v:&[f32]|v.iter().all(|x|x.is_finite());
@@ -80,6 +107,7 @@ impl Lens{
         if !finite(&self.eye)||!finite(&self.target)||!self.fov.is_finite()||!self.roll.is_finite(){
             return Err("a view needs a finite eye, target, fov and roll".into())
         }
+        world::validate_clip_planes(self.near_meters,self.far_meters)?;
         if let Some(q)=self.orientation&&!(finite(&q)&&(Quat::from_array(q).length_squared()-1.).abs()<1e-3){
             return Err("a view orientation is a unit quaternion".into())
         }
@@ -93,9 +121,11 @@ impl Lens{
     pub fn vertical(&self)->f32{
         match self.tangents{Some([_,_,b,t])=>(t.atan()-b.atan()).to_degrees(),None=>self.fov}
     }
-    /// View and projection for a target of `width` by `height` pixels, using
-    /// the fixed live clip planes that the shaders assume.
+    /// View and Reverse-Z projection for a target of `width` by `height` pixels.
     pub fn optic(&self,width:f32,height:f32)->Optic{
+        let (near,far)=world::validate_clip_planes(self.near_meters,self.far_meters)
+            .unwrap_or((DEFAULT_NEAR,DEFAULT_FAR));
+        let directed=self.near_meters.is_some()||self.far_meters.is_some();
         let eye=Vec3::from_array(self.eye);
         let view=match self.orientation{
             Some(q)=>Mat4::from_quat(Quat::from_array(q).normalize().conjugate())*Mat4::from_translation(-eye),
@@ -107,15 +137,12 @@ impl Lens{
         };
         match self.tangents{
             Some([l,r,b,t])=>{
-                let mut proj=Mat4::perspective_rh(2.*((t-b)*0.5).atan(),(r-l)/(t-b),NEAR,FAR);
-                // Shear the frustum off axis. Depth rows are unchanged.
-                proj.z_axis.x=(r+l)/(r-l);
-                proj.z_axis.y=(t+b)/(t-b);
-                Optic{view,proj,px:height/(t-b)}
+                let proj=off_axis_reverse_z([l,r,b,t],near,far);
+                Optic{view,proj,px:height/(t-b),near,far,directed}
             }
             None=>{
                 let fov=self.fov.clamp(5.,155.).to_radians();
-                Optic{view,proj:Mat4::perspective_rh(fov,width/height,NEAR,FAR),px:height/(2.*(fov*0.5).tan())}
+                Optic{view,proj:perspective_reverse_z(fov,width/height,near,far),px:height/(2.*(fov*0.5).tan()),near,far,directed}
             }
         }
     }
@@ -169,7 +196,7 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
     #[test]
     fn distant_layers_keep_their_order_through_jitter_and_reconstruction() {
         let [n, z] = planes(Some([12., 1600.]), None, false, false).unwrap().unwrap();
-        let proj = Mat4::perspective_rh(32f32.to_radians(), 16./9., n, z);
+        let proj = perspective_reverse_z(32f32.to_radians(), 16./9., n, z);
         let forward = vec3(-0.4, -0.7, -0.6).normalize();
         for distance in [300., 800., 1100.] {
             let surface = vec3(50., 20., -30.);
@@ -177,14 +204,13 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
             let view = Mat4::look_to_rh(eye, forward, Vec3::Y);
             for jitter in [vec2(0., -0.00037), vec2(-0.00055, 0.00096)] {
                 let clip = tr(jitter.x, jitter.y, 0.) * proj * view;
-                let inv = inverse_clip(view, proj, jitter, eye, n, z);
+                let (inv, dir) = inverse_clip_reverse_z(view, proj, jitter, eye, n, z);
                 let front = clip.project_point3(surface);
                 let behind = clip.project_point3(surface - Vec3::Y * 0.0465);
-                assert!(front.z > 0. && behind.z < 1. && front.z < behind.z);
+                assert!(front.z > 0. && front.z < 1. && behind.z > 0. && front.z > behind.z);
                 // Same axial distance and ray reconstruction as the shared shader.
-                let d = n * z / (n + (1. - front.z) * (z - n));
-                let shift = front.truncate() - jitter;
-                let ray = clip.row(3).truncate() + inv.x_axis.truncate() * shift.x + inv.y_axis.truncate() * shift.y;
+                let d = n * z / (n + front.z * (z - n));
+                let ray = dir + inv.x_axis.truncate() * front.x + inv.y_axis.truncate() * front.y;
                 assert!((eye + d * ray).distance(surface) < 0.02);
             }
         }
@@ -248,9 +274,71 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
     #[test]fn bad_views_are_rejected(){
         for lens in [Lens{rect:[0.5,0.,0.6,1.],..Default::default()},Lens{rect:[0.,0.,0.,1.],..Default::default()},
                      Lens{orientation:Some([0.,0.,0.,2.]),..Default::default()},Lens{tangents:Some([0.2,0.1,-1.,1.]),..Default::default()},
-                     Lens{fov:f32::NAN,..Default::default()}]{
+                     Lens{fov:f32::NAN,..Default::default()},
+                     Lens{near_meters:Some(0.005),..Default::default()},
+                     Lens{far_meters:Some(10001.),..Default::default()},
+                     Lens{near_meters:Some(10.),far_meters:Some(10.),..Default::default()},
+                     Lens{near_meters:Some(0.01),far_meters:Some(2000.),..Default::default()}]{
             assert!(lens.check().is_err(),"{lens:?}")
         }
         assert!(Lens::default().check().is_ok());
+        assert!(Lens{near_meters:Some(0.01),far_meters:Some(1000.),..Default::default()}.check().is_ok());
+        assert!(Lens{near_meters:Some(0.01),far_meters:Some(1000.1),..Default::default()}.check().is_err());
+        assert!(Lens{near_meters:Some(0.07),far_meters:Some(2000.),..Default::default()}.check().is_ok());
+        assert!(Lens{near_meters:Some(0.5),far_meters:Some(10000.),..Default::default()}.check().is_ok());
+    }
+    #[test]fn reverse_z_endpoints_and_analytic_inverse_round_trip(){
+        let cases=[
+            (DEFAULT_NEAR,DEFAULT_FAR,None,Vec2::ZERO,[12.,40.,80.]),
+            (0.01,18.,None,vec2(0.001,-0.002),[0.5,1.2,3.4]),
+            (0.07,2000.,None,vec2(-0.0005,0.0008),[420.,510.,680.]),
+            (0.5,10000.,Some([-0.9,0.7,-0.6,0.8]),vec2(0.0003,-0.0004),[-900.,320.,1100.]),
+        ];
+        for (near,far,tangents,jitter,eye) in cases{
+            let lens=Lens{eye,target:[eye[0]-10.,eye[1]-30.,eye[2]-50.],fov:32.,roll:0.15,near_meters:Some(near),far_meters:Some(far),tangents,..Default::default()};
+            let o=lens.optic(1600.,900.);
+            assert_eq!((o.near,o.far,o.directed),(near,far,true));
+            let clip=Mat4::from_translation(jitter.extend(0.))*o.proj*o.view;
+            let (inv_clip,dir)=inverse_clip_reverse_z(o.view,o.proj,jitter,Vec3::from_array(eye),near,far);
+            // Reverse-Z maps near -> 1.0 and far -> 0.0 along camera -Z.
+            let near_ndc=o.proj.project_point3(vec3(0.,0.,-near));
+            let far_ndc=o.proj.project_point3(vec3(0.,0.,-far));
+            assert!((near_ndc.z-1.).abs()<1e-5,"near={near} far={far} z={}",near_ndc.z);
+            assert!(far_ndc.z.abs()<1e-5,"near={near} far={far} z={}",far_ndc.z);
+            // Round-trip world points via inv_clip and via eye + ray * axial(z).
+            for frac in [0.002f32,0.1,0.5,0.95]{
+                let axial=near+(far-near)*frac;
+                let world=Vec3::from_array(eye)+dir*axial+inv_clip.x_axis.truncate()*0.3*axial-inv_clip.y_axis.truncate()*0.2*axial;
+                let c=clip*world.extend(1.);
+                let ndc=c.truncate()/c.w;
+                assert!(ndc.z>0.&&ndc.z<1.,"axial={axial} ndc={ndc:?}");
+                let h=inv_clip*ndc.extend(1.);
+                let back=h.truncate()/h.w;
+                let axial_back=near*far/(near+ndc.z*(far-near));
+                let ray_back=Vec3::from_array(eye)+(dir+inv_clip.x_axis.truncate()*ndc.x+inv_clip.y_axis.truncate()*ndc.y)*axial_back;
+                let tol=(axial*1e-4).max(1e-3);
+                assert!((axial_back-axial).abs()<tol,"axial mismatch: {axial_back} vs {axial}");
+                assert!(back.distance(world)<tol,"inv_clip mismatch: {back:?} vs {world:?}");
+                assert!(ray_back.distance(world)<tol,"ray_back mismatch: {ray_back:?} vs {world:?}");
+            }
+        }
+    }
+    #[test]fn reverse_z_resolves_thin_markings_at_tactical_and_overview_distances(){
+        // ER-01 (19 mm at 300 m), ER-02 (46.5 mm at 300 m), and ER-04 (20 mm at 1000 m with far=2000 m).
+        let checks=[
+            (DEFAULT_NEAR,DEFAULT_FAR,230.0f32,0.019f32),
+            (DEFAULT_NEAR,DEFAULT_FAR,300.0f32,0.019f32),
+            (DEFAULT_NEAR,DEFAULT_FAR,300.0f32,0.0465f32),
+            (DEFAULT_NEAR,2000.0f32,1000.0f32,0.020f32),
+        ];
+        for (near,far,dist,gap) in checks{
+            let proj=perspective_reverse_z(32f32.to_radians(),16./9.,near,far);
+            let z_at=|d:f32|{let c=proj*vec4(0.,0.,-d,1.);c.z/c.w};
+            let z_top=z_at(dist-gap);
+            let z_base=z_at(dist);
+            assert!(z_top>z_base,"Reverse-Z must place top surface in front of base: top={z_top:?} base={z_base:?}");
+            let ulps=z_top.to_bits()-z_base.to_bits();
+            assert!(ulps>=50,"expected generous Reverse-Z ULP separation for gap={gap}m at {dist}m (far={far}m), got {ulps} ULPs");
+        }
     }
 }

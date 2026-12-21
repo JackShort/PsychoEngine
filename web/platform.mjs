@@ -411,12 +411,16 @@ function command(c){
     case 'camera':{
        const lens=d.id?cameras[d.id]:d.lens
        if(lens){
+          const near=lens.nearMeters??0.07,far=lens.farMeters??490
           if(![lens.eye,lens.target].every(a=>Array.isArray(a)&&a.length===3&&a.every(Number.isFinite))||
-             Math.hypot(...lens.target.map((x,i)=>x-lens.eye[i]))<1e-4||!(lens.fov>=5&&lens.fov<=155)){
+             Math.hypot(...lens.target.map((x,i)=>x-lens.eye[i]))<1e-4||!(lens.fov>=5&&lens.fov<=155)||
+             !(typeof near==='number'&&typeof far==='number'&&Number.isFinite(near)&&Number.isFinite(far)&&near>=0.01&&far<=10000&&far>=near*1.0001&&far<=100000*near)){
              sample(errors,'Invalid camera lens',24);break
           }
-          const {eye,target,fov,focus=0,roll=0,grade,optics}=lens
+          const {eye,target,fov,focus=0,roll=0,grade,optics,nearMeters,farMeters}=lens
           camera={eye,target,fov,focus,roll,grade,optics}
+          if(nearMeters!==undefined)camera.nearMeters=nearMeters
+          if(farMeters!==undefined)camera.farMeters=farMeters
           if(lens.arm)camera.arm=lens.arm
        }else camera=baseCamera
        cut=!!d.cut;break

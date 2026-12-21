@@ -81,7 +81,7 @@ pub(super) fn description(key: &str) -> &'static str {
             "Stable cyclic palette. See coverage or materials table for exact tags and RGB."
         }
         "depth" => "Inverse logarithmic axial metres in the shared depthRange. Near is white.",
-        "deviceDepth" => "(1 − device depth) to the quarter power",
+        "deviceDepth" => "device depth to the quarter power",
         "cost" => "Fixed heat ramp on log2(1 + raster fragments) / 5",
         "albedo" => "Linear base color with sRGB transfer",
         "shadow" => "Linear direct light visibility",
@@ -120,7 +120,7 @@ pub(super) fn render(
                     "ids" => palette(tag),
                     "materialIds" => palette(kind - 1),
                     "depth" => [byte(1. - (f32::from_bits(z) / near).ln() / (far / near).ln()); 3],
-                    _ => [byte((1. - f32::from_bits(device)).max(0.).sqrt().sqrt()); 3],
+                    _ => [byte(f32::from_bits(device).max(0.).sqrt().sqrt()); 3],
                 }
             }
             "cost" => heat((1. + counts(src)[0] as f32).log2() / 5.),

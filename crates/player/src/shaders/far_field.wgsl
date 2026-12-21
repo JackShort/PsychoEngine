@@ -40,13 +40,14 @@ fn place(p: vec3f, n: vec3f, c: vec3f) -> V {
     return place(p, n.xyz, c.rgb);
 }
 // Geometry past the far plane keeps its screen position. Its depth moves to
-// a thin band at the back of the range, behind everything the main
-// projection drew (within 490 m it stays below 0.99986), ordered by distance
-// so hills still hide stand-ins. screen.z is the farthest drawn distance.
+// a thin positive band just above 0 (sky) in Reverse-Z, behind everything
+// inside the far plane, ordered by distance so hills still hide stand-ins.
+// screen.z is the farthest drawn distance; screen.w is the camera far plane.
 fn behind(v: V) -> V {
     var o = v;
-    let t = clamp((distance(u.eye.xyz, v.p) - 400.) / max(1., u.screen.z - 400.), 0., 1.);
-    o.pos.z = o.pos.w * (0.99987 + 0.00012 * t);
+    let start = max(1., select(400., u.screen.w * 0.82, u.screen.w > 0.));
+    let t = clamp((distance(u.eye.xyz, v.p) - start) / max(1., u.screen.z - start), 0., 1.);
+    o.pos.z = o.pos.w * exp2(-24. - 12. * t);
     return o;
 }
 @vertex fn horizon(@location(0) p: vec3f, @location(1) c: vec4f, @location(2) n: vec4f) -> V {

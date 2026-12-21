@@ -185,3 +185,16 @@ fn physical_filter_excludes_sensors_and_only_the_named_actor_and_never_changes_t
     assert!((floor.distance - 1.55).abs() < 0.001);
     assert_eq!(before, physics);
 }
+
+#[test]
+fn custom_clip_planes_govern_subject_clipping() {
+    let mut lens = request();
+    lens.arm.as_mut().unwrap().subjects.push([0., 2., -600., 2.]);
+    let mut history = None;
+    let default_far = solve(&mut history, &lens, None, 0., false);
+    assert_eq!(default_far.framing.clipped, [0]);
+    lens.far_meters = Some(2000.);
+    let extended_far = solve(&mut history, &lens, None, 0.1, true);
+    assert!(extended_far.framing.clipped.is_empty());
+    assert!(extended_far.framing.fit);
+}
