@@ -655,7 +655,7 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     // A pan can move both sides of a depth edge together. Distinguish it
     // from disocclusion by measuring relative motion in input pixels.
     var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
-    if edge&&support&&jittered&&any(far_uv!=uv){
+    if edge&&(support||screen_motion<.20)&&jittered&&any(far_uv!=uv){
         let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
         mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
     }
@@ -667,14 +667,19 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let pan=select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale));
     let normal_weight=mix(select(mix(base,.885,stable),0.,stale),mix(.915-.14*reactive,.86,stable),adjacent);
-    let k=mix(normal_weight,.925,pan);
-    if k<=0.{return current;}
+    let weight=mix(normal_weight,.925,pan);
+    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64;
+    if weight<=0.&&!(parked&&(support||edge)){return current;}
 
+    let north=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.);
+    let west=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.);
+    let east=textureSampleLevel(history,interpolate_color,vec2f(tc3.x,tc12.y),0.);
+    let south=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc3.y),0.);
     var r=center_h.rgb*(w12.x*w12.y);
-    r+=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.).rgb*(w12.x*w0.y);
-    r+=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.).rgb*(w0.x*w12.y);
-    r+=textureSampleLevel(history,interpolate_color,vec2f(tc3.x,tc12.y),0.).rgb*(w3.x*w12.y);
-    r+=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc3.y),0.).rgb*(w12.x*w3.y);
+    r+=north.rgb*(w12.x*w0.y);
+    r+=west.rgb*(w0.x*w12.y);
+    r+=east.rgb*(w3.x*w12.y);
+    r+=south.rgb*(w12.x*w3.y);
     let norm=w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y;
     let hist_rgb=max(vec3f(0.),r/max(1e-5,norm));
 
@@ -692,7 +697,36 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let box_lo=max(lo_y-relax,mean-gamma*sigma)-footprint;
     let box_hi=min(hi_y+relax,mean+gamma*sigma)+footprint;
     let hist_y=rgb_to_ycocg(taa_tonemap(hist_rgb));
-    let clipped_y=clip_aabb(box_lo,box_hi,hist_y);
+    // At rest a subpixel strip can fall between samples across the entire
+    // 3x3 footprint. A hard clamp would erase its coverage for that phase.
+    // At a depth edge the old centre can be outside today's depth interval.
+    // In that case its surrounding taps must support BOTH the previous
+    // centre and the current surface. Never bridge a whole depth change.
+    let old_near=min(min(north.w,south.w),min(east.w,west.w));
+    let old_far=max(max(north.w,south.w),max(east.w,west.w));
+    let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
+        &&old_far>=center_h.w-margin&&old_near<=center_h.w+margin;
+    var hold=0.;
+    if (parked&&(support||shared_edge))||pan>0.{
+        // Keep ordinary rejection for a change in lighting or colour. Give
+        // a high-contrast feature a little room for changing sample coverage.
+        let n=rgb_to_ycocg(taa_tonemap(north.rgb));
+        let s=rgb_to_ycocg(taa_tonemap(south.rgb));
+        let e=rgb_to_ycocg(taa_tonemap(east.rgb));
+        let w=rgb_to_ycocg(taa_tonemap(west.rgb));
+        let prev_lo=min(min(n,s),min(e,w));
+        let prev_hi=max(max(n,s),max(e,w));
+        let disjoint=max(prev_lo-hi_y,lo_y-prev_hi)-min(vec3f(.08),.55*(prev_hi-prev_lo));
+        let gap=max(disjoint.x,max(disjoint.y,disjoint.z));
+        // Carry less of the detail into a coherent pan, and only if the
+        // current footprint still has contrast. Flat reveals stay clipped.
+        let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
+        hold=(1.-smoothstep(.025,.10,gap))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
+            (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive));
+    }
+    let k=mix(weight,.936,hold);
+    if k<=0.{return current;}
+    let clipped_y=mix(clip_aabb(box_lo,box_hi,hist_y),hist_y,hold);
 
     // Mild fractional-phase reconstruction compensation for sub-native upscaling.
     let phase=fract(uv*f.screen.xy-.5);

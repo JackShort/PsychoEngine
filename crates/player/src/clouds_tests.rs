@@ -1156,12 +1156,11 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
     assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
 }
 
-// Match the composed HDR image, motion and distance inputs to the shipped
-// temporal pass. A tower covers half a pixel against bright distant clouds.
-// Both jitter phases end at the same pixel after a three-pixel camera pan.
-#[test]
-fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
-    let Some((d, q)) = gpu() else { return };
+// Probe the shipped temporal pass at x = 0. Each column describes the HDR
+// colour + depth, motion in pixels + reactive mask, and prior colour + depth.
+type TemporalColumn = [[f32; 4]; 3];
+fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32) -> TemporalColumn) -> f32> {
+    let (d, q) = gpu()?;
     const W: u32 = 64;
     const H: u32 = 8;
     const X: u32 = W / 2;
@@ -1176,30 +1175,19 @@ fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
     let vectors = Image::with_usage(&d, "motion", W, H, HDR, w::TextureUsages::COPY_DST);
     let history = Image::with_usage(&d, "previous", W, H, HDR, w::TextureUsages::COPY_DST);
     let result = Image::new(&d, "resolved", W, H, HDR);
-    let fill = |image: &Image, pixel: &dyn Fn(u32) -> [f32; 4]| {
-        let pixels: Vec<_> = (0..W * H)
-            .map(|i| pixel(i % W).map(|v| half::f16::from_f32(v).to_bits()))
-            .collect();
-        q.write_texture(
-            image.texture.as_image_copy(), bytemuck::cast_slice(&pixels),
-            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: None },
-            w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-        );
-    };
-    let sky = [0.95, 0.95, 0.95, 100.0];
-    let wall = [0.05, 0.05, 0.05, 10.0];
-    let resolve = |phase: f32, sky_motion: f32, depth: f32, cut: bool, reactive: f32| {
-        let near = |x| x > X || (x == X && phase < 0.);
-        fill(&source, &|x| if near(x) { wall } else { sky });
-        fill(&vectors, &|x| {
-            let speed = if near(x) { 3. } else { sky_motion };
-            [(speed + phase) / W as f32, 0., reactive, 0.]
-        });
-        fill(&history, &|x| match (x + 3).cmp(&X) {
-            std::cmp::Ordering::Less => sky,
-            std::cmp::Ordering::Equal => [0.5, 0.5, 0.5, depth],
-            std::cmp::Ordering::Greater => wall,
-        });
+    Some(move |phase: f32, cut: bool, column: &dyn Fn(i32) -> TemporalColumn| {
+        for (slot, image) in [&source, &vectors, &history].into_iter().enumerate() {
+            let pixels: Vec<_> = (0..W * H).map(|i| {
+                let mut p = column((i % W) as i32 - X as i32)[slot];
+                if slot == 1 { p[0] = (p[0] + phase) / W as f32; }
+                p.map(|v| half::f16::from_f32(v).to_bits())
+            }).collect();
+            q.write_texture(
+                image.texture.as_image_copy(), bytemuck::cast_slice(&pixels),
+                w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: None },
+                w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            );
+        }
         let mut f = Frame::default();
         f.screen = vec4(W as f32, H as f32, W as f32, H as f32);
         f.lens = vec4(1., 2. * phase / W as f32, 0., 1.);
@@ -1214,6 +1202,26 @@ fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
         q.submit([cmd.finish()]);
         let pixels = read_tex_2d_hdr(&d, &q, &result.texture, W, H);
         pixels[(W * (H / 2) + X) as usize][0]
+    })
+}
+
+// A tower covers half a pixel against bright distant clouds. Both jitter
+// phases end at the same pixel after a three-pixel camera pan.
+#[test]
+fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
+    let Some(probe) = temporal_probe() else { return };
+    let sky = [0.95, 0.95, 0.95, 100.0];
+    let wall = [0.05, 0.05, 0.05, 10.0];
+    let resolve = |phase: f32, sky_motion: f32, depth: f32, cut: bool, reactive: f32| {
+        probe(phase, cut, &|x| {
+            let near = x > 0 || (x == 0 && phase < 0.);
+            let history = match (x + 3).cmp(&0) {
+                std::cmp::Ordering::Less => sky,
+                std::cmp::Ordering::Equal => [0.5, 0.5, 0.5, depth],
+                std::cmp::Ordering::Greater => wall,
+            };
+            [if near { wall } else { sky }, [if near { 3. } else { sky_motion }, 0., reactive, 0.], history]
+        })
     };
     for phase in [-0.0625, 0.0625] {
         let pan = resolve(phase, 3., 55., false, 0.);
@@ -1227,6 +1235,64 @@ fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
         assert!((separated - cut).abs() < 0.01, "motion trail {separated} vs {cut}");
         assert!((stale - cut).abs() < 0.01, "stale depth {stale} vs {cut}");
     }
+}
+
+#[test]
+fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change() {
+    let Some(probe) = temporal_probe() else { return };
+    // A lit strip on a dark tower can fall between *all* samples in the
+    // current 3x3 footprint. Only the preceding frame saw the strip.
+    let wall = [0.05, 0.05, 0.05, 10.];
+    for phase in [-0.375, 0.125] {
+        let missed = |depth, cut, reactive, broad, speed| {
+            probe(phase, cut, &|x| {
+                let prev = if x == -(speed as i32) || broad { [0.35, 0.35, 0.35, depth] } else { wall };
+                [wall, [speed, 0., reactive, 0.], prev]
+            })
+        };
+        let strip = missed(10., false, 0., false, 0.);
+        assert!((0.30..0.35).contains(&strip), "lost strip coverage {strip}");
+        for stale in [
+            missed(10., true, 0., false, 0.),  // camera cut
+            missed(75., false, 0., false, 0.), // no depth support
+            missed(10., false, 1., false, 0.), // reactive surface
+            missed(10., false, 0., true, 0.),  // whole patch changed
+            missed(10., false, 0., false, 1.), // moving surface
+        ] {
+            assert!((stale - wall[0]).abs() < 0.015, "unexpected trail {stale}");
+        }
+        // A change of colour alone can leave the luminance exactly the same.
+        let red = probe(phase, false, &|_| {
+            [[0., 0., 0.95, 10.], [0.; 4], [0.95, 0., 0., 10.]]
+        });
+        assert!(red < 0.015, "kept previous colour {red}");
+    }
+    // Only the old footprint resolves the lit foreground sliver, but
+    // both footprints contain the dark background. No carry across
+    // independent motion or when a different surface covers the patch.
+    let sliver = |far_speed, prior_background: bool| {
+        probe(-0.375, false, &|x| {
+            let now = if x > 0 { [0.05, 0.05, 0.05, 11.] } else { wall };
+            let prev = if x == 0 || !prior_background { [0.35, 0.35, 0.35, 8.] } else { wall };
+            [now, [if x > 0 { far_speed } else { 0. }, 0., 0., 0.], prev]
+        })
+    };
+    assert!(sliver(0., true) > 0.30);
+    assert!(sliver(3., true) < 0.065);
+    assert!(sliver(0., false) < 0.065);
+
+    // A coherent pan can keep some coverage where contrast remains, but
+    // the same pan over a flat reveal must still erase the previous line.
+    let panning = |level| {
+        probe(0.125, false, &|x| {
+            let now = if x > 0 { [level, level, level, 10.] } else { wall };
+            let prev = if x == -3 { [0.35, 0.35, 0.35, 10.] } else { wall };
+            [now, [3., 0., 0., 0.], prev]
+        })
+    };
+    let line = panning(0.12);
+    assert!((0.17..0.30).contains(&line), "pan coverage {line}");
+    assert!(panning(0.05) < 0.065);
 }
 
 // ER-16: Verify compose only adds the behind-cloud sky lightning flash to open
