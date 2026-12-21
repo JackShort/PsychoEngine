@@ -1,24 +1,23 @@
 // Portable WebGPU Visibility Buffer compute rasterizer + GPU skinned cluster
 // bound updater.
 //
-// Zero 64-bit atomics, zero spinlocks: uses portable `atomic<u32>` only.
-//   1. `vis_prepare_indirect`: computes 2D indirect workgroup dimensions from
-//      `sw_queue.count` (1 storage buffer).
-//   2. `vis_raster_depth`: 1 workgroup (64 lanes) per small cluster; transforms
-//      vertices with the same rigid/skinned algebra as `main.wgsl::visual`,
-//      normalizes double-sided winding, applies the exact top-left fill rule,
-//      and executes `atomicMax` on `bitcast<u32>(z)` for Reverse-Z depth
-//      (6 storage buffers, 1 uniform).
-//   3. `vis_raster_payload`: separate compute pass after `vis_raster_depth` for
+// Zero 64-bit atomics, zero spinlocks, zero indirect compute dispatch: uses
+// portable `atomic<u32>` and bounded strided workgroups only.
+//   1. `vis_raster_depth`: 64-lane workgroups striding over `sw_queue.items`;
+//      transforms vertices with the same rigid/skinned algebra as
+//      `main.wgsl::visual`, normalizes double-sided winding, applies the exact
+//      top-left fill rule, and executes `atomicMax` on `bitcast<u32>(z)` for
+//      Reverse-Z depth (6 storage buffers, 1 uniform).
+//   2. `vis_raster_payload`: separate compute pass after `vis_raster_depth` for
 //      guaranteed cross-pass storage visibility; re-evaluates identical depth
 //      and writes `atomicMax(&vis_payload[p], ((cluster+1)<<10) | tri)` only on
 //      exact depth match (7 storage buffers, 1 uniform).
-//   4. `vis_unpack`: screen-space compute pass (`8x8`) decoding the winning
+//   3. `vis_unpack`: screen-space compute pass (`8x8`) decoding the winning
 //      `(cluster, tri)` per pixel, computing perspective-correct barycentrics,
 //      analytic UV footprint and triangle tangent frame, octahedral world normal,
 //      and exact previous-frame motion vectors into `vis_gbuf0` + `vis_gbuf1`
 //      (7 storage buffers, 2 storage textures, 1 uniform).
-//   5. `pose_skinned_nodes` / `pose_skinned_floors`: updates skinned cluster
+//   4. `pose_skinned_nodes` / `pose_skinned_floors`: updates skinned cluster
 //      AABB bounds and conservative error stretch directly on the GPU from
 //      `model_joints` (6 / 3 storage buffers).
 
@@ -32,7 +31,7 @@ struct SwQueue {
     dispatch_x: u32,
     dispatch_y: u32,
     dispatch_z: u32,
-    count: atomic<u32>,
+    count: u32,
     items: array<SwCluster>,
 }
 struct ModelInstance {
@@ -48,8 +47,8 @@ struct ModelJoint {
     old: mat4x4f,
 }
 
-// Visibility buffer rasterization & unpack bindings.
-@group(0) @binding(1) var<storage, read_write> sw_queue: SwQueue;
+// Visibility buffer rasterization & unpack bindings (sw_queue is read-only after pack_cut).
+@group(0) @binding(1) var<storage, read> sw_queue: SwQueue;
 @group(0) @binding(2) var<storage, read> vertices: array<u32>;
 @group(0) @binding(3) var<storage, read> indices: array<u32>;
 @group(0) @binding(4) var<storage, read> model_instances: array<ModelInstance>;
@@ -233,49 +232,43 @@ fn setup_tri(cluster: SwCluster, tri: u32, dim: vec2f, dim_i: vec2i) -> TriScree
     return out;
 }
 
-@compute @workgroup_size(1)
-fn vis_prepare_indirect() {
-    let raw = atomicLoad(&sw_queue.count);
-    let n = min(raw, arrayLength(&sw_queue.items));
-    sw_queue.dispatch_x = min(n, 65535u);
-    sw_queue.dispatch_y = select(0u, (n + 65534u) / 65535u, n > 0u);
-    sw_queue.dispatch_z = select(0u, 1u, n > 0u);
-}
+const VIS_RASTER_WORKGROUPS: u32 = 512u;
 
 @compute @workgroup_size(64)
 fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let cluster_idx = wg.x + wg.y * 65535u;
-    let total = min(atomicLoad(&sw_queue.count), arrayLength(&sw_queue.items));
-    if cluster_idx >= total { return; }
-    let cluster = sw_queue.items[cluster_idx];
+    let total = min(sw_queue.count, arrayLength(&sw_queue.items));
+    if wg.x >= total { return; }
     let dim = f.screen.xy;
     let dim_i = vec2i(dim);
     let stride = u32(dim_i.x);
-    for (var tri = lane; tri < cluster.tri_count; tri += 64u) {
-        let t = setup_tri(cluster, tri, dim, dim_i);
-        if !t.valid { continue; }
-        let tl0 = is_top_left(t.p1, t.p2);
-        let tl1 = is_top_left(t.p2, t.p0);
-        let tl2 = is_top_left(t.p0, t.p1);
-        for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-            for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                let p = vec2f(f32(px) + 0.5, f32(py) + 0.5);
-                let w0 = edge_fn(t.p1, t.p2, p);
-                let w1 = edge_fn(t.p2, t.p0, p);
-                let w2 = edge_fn(t.p0, t.p1, p);
-                let in0 = w0 > 0. || (w0 == 0. && tl0);
-                let in1 = w1 > 0. || (w1 == 0. && tl1);
-                let in2 = w2 > 0. || (w2 == 0. && tl2);
-                if !(in0 && in1 && in2) { continue; }
-                let l0 = w0 * t.inv_area;
-                let l1 = w1 * t.inv_area;
-                let l2 = 1. - l0 - l1;
-                let z = l0 * t.z0 + l1 * t.z1 + l2 * t.z2;
-                if z <= 0. || z > 1. { continue; }
-                let z_bits = bitcast<u32>(z);
-                let idx = u32(py) * stride + u32(px);
-                if atomicLoad(&vis_depth[idx]) < z_bits {
-                    atomicMax(&vis_depth[idx], z_bits);
+    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += VIS_RASTER_WORKGROUPS) {
+        let cluster = sw_queue.items[cluster_idx];
+        for (var tri = lane; tri < cluster.tri_count; tri += 64u) {
+            let t = setup_tri(cluster, tri, dim, dim_i);
+            if !t.valid { continue; }
+            let tl0 = is_top_left(t.p1, t.p2);
+            let tl1 = is_top_left(t.p2, t.p0);
+            let tl2 = is_top_left(t.p0, t.p1);
+            for (var py = t.min_px.y; py <= t.max_px.y; py++) {
+                for (var px = t.min_px.x; px <= t.max_px.x; px++) {
+                    let p = vec2f(f32(px) + 0.5, f32(py) + 0.5);
+                    let w0 = edge_fn(t.p1, t.p2, p);
+                    let w1 = edge_fn(t.p2, t.p0, p);
+                    let w2 = edge_fn(t.p0, t.p1, p);
+                    let in0 = w0 > 0. || (w0 == 0. && tl0);
+                    let in1 = w1 > 0. || (w1 == 0. && tl1);
+                    let in2 = w2 > 0. || (w2 == 0. && tl2);
+                    if !(in0 && in1 && in2) { continue; }
+                    let l0 = w0 * t.inv_area;
+                    let l1 = w1 * t.inv_area;
+                    let l2 = 1. - l0 - l1;
+                    let z = l0 * t.z0 + l1 * t.z1 + l2 * t.z2;
+                    if z <= 0. || z > 1. { continue; }
+                    let z_bits = bitcast<u32>(z);
+                    let idx = u32(py) * stride + u32(px);
+                    if atomicLoad(&vis_depth[idx]) < z_bits {
+                        atomicMax(&vis_depth[idx], z_bits);
+                    }
                 }
             }
         }
@@ -284,39 +277,40 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
 
 @compute @workgroup_size(64)
 fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let cluster_idx = wg.x + wg.y * 65535u;
-    let total = min(atomicLoad(&sw_queue.count), arrayLength(&sw_queue.items));
-    if cluster_idx >= total { return; }
-    let cluster = sw_queue.items[cluster_idx];
+    let total = min(sw_queue.count, arrayLength(&sw_queue.items));
+    if wg.x >= total { return; }
     let dim = f.screen.xy;
     let dim_i = vec2i(dim);
     let stride = u32(dim_i.x);
-    for (var tri = lane; tri < cluster.tri_count; tri += 64u) {
-        let t = setup_tri(cluster, tri, dim, dim_i);
-        if !t.valid { continue; }
-        let tl0 = is_top_left(t.p1, t.p2);
-        let tl1 = is_top_left(t.p2, t.p0);
-        let tl2 = is_top_left(t.p0, t.p1);
-        let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
-        for (var py = t.min_px.y; py <= t.max_px.y; py++) {
-            for (var px = t.min_px.x; px <= t.max_px.x; px++) {
-                let p = vec2f(f32(px) + 0.5, f32(py) + 0.5);
-                let w0 = edge_fn(t.p1, t.p2, p);
-                let w1 = edge_fn(t.p2, t.p0, p);
-                let w2 = edge_fn(t.p0, t.p1, p);
-                let in0 = w0 > 0. || (w0 == 0. && tl0);
-                let in1 = w1 > 0. || (w1 == 0. && tl1);
-                let in2 = w2 > 0. || (w2 == 0. && tl2);
-                if !(in0 && in1 && in2) { continue; }
-                let l0 = w0 * t.inv_area;
-                let l1 = w1 * t.inv_area;
-                let l2 = 1. - l0 - l1;
-                let z = l0 * t.z0 + l1 * t.z1 + l2 * t.z2;
-                if z <= 0. || z > 1. { continue; }
-                let z_bits = bitcast<u32>(z);
-                let idx = u32(py) * stride + u32(px);
-                if z_bits != 0u && z_bits == atomicLoad(&vis_depth[idx]) {
-                    atomicMax(&vis_payload[idx], payload);
+    for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += VIS_RASTER_WORKGROUPS) {
+        let cluster = sw_queue.items[cluster_idx];
+        for (var tri = lane; tri < cluster.tri_count; tri += 64u) {
+            let t = setup_tri(cluster, tri, dim, dim_i);
+            if !t.valid { continue; }
+            let tl0 = is_top_left(t.p1, t.p2);
+            let tl1 = is_top_left(t.p2, t.p0);
+            let tl2 = is_top_left(t.p0, t.p1);
+            let payload = ((cluster_idx + 1u) << 10u) | (tri & 1023u);
+            for (var py = t.min_px.y; py <= t.max_px.y; py++) {
+                for (var px = t.min_px.x; px <= t.max_px.x; px++) {
+                    let p = vec2f(f32(px) + 0.5, f32(py) + 0.5);
+                    let w0 = edge_fn(t.p1, t.p2, p);
+                    let w1 = edge_fn(t.p2, t.p0, p);
+                    let w2 = edge_fn(t.p0, t.p1, p);
+                    let in0 = w0 > 0. || (w0 == 0. && tl0);
+                    let in1 = w1 > 0. || (w1 == 0. && tl1);
+                    let in2 = w2 > 0. || (w2 == 0. && tl2);
+                    if !(in0 && in1 && in2) { continue; }
+                    let l0 = w0 * t.inv_area;
+                    let l1 = w1 * t.inv_area;
+                    let l2 = 1. - l0 - l1;
+                    let z = l0 * t.z0 + l1 * t.z1 + l2 * t.z2;
+                    if z <= 0. || z > 1. { continue; }
+                    let z_bits = bitcast<u32>(z);
+                    let idx = u32(py) * stride + u32(px);
+                    if z_bits != 0u && z_bits == atomicLoad(&vis_depth[idx]) {
+                        atomicMax(&vis_payload[idx], payload);
+                    }
                 }
             }
         }
@@ -328,7 +322,7 @@ fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
     let dim_u = textureDimensions(vis_gbuf0);
     if id.x >= dim_u.x || id.y >= dim_u.y { return; }
     let pixel = vec2i(id.xy);
-    let total = min(atomicLoad(&sw_queue.count), arrayLength(&sw_queue.items));
+    let total = min(sw_queue.count, arrayLength(&sw_queue.items));
     if total == 0u {
         textureStore(vis_gbuf0, pixel, vec4u(0u));
         return;

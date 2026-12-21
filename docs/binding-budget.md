@@ -34,7 +34,6 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Clouds `cloud_diagnostic` | 3 | 0 | 0 | 1 | 1 | 4,480 B |
 | Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 4,480 B |
 | Cluster refinement `pack_cut` (HW compaction + SW queue) | 0 | 0 | 8 | 0 | 0 | 0 B |
-| VisBuffer `vis_prepare_indirect` | 0 | 0 | 1 | 0 | 0 | 0 B |
 | VisBuffer `vis_raster_depth` | 0 | 0 | 6 | 0 | 1 | 4,480 B |
 | VisBuffer `vis_raster_payload` | 0 | 0 | 7 | 0 | 1 | 4,480 B |
 | VisBuffer `vis_unpack` | 0 | 0 | 7 | 2 | 1 | 4,480 B |

@@ -38,8 +38,8 @@ impl Snapshot {
         let mut spans=vec![0u32;cuts.elements.len()];
         let mut sw_spans=vec![0u32;cuts.elements.len()];
         let (mut sw_clusters,mut sw_indices,mut hw_clusters)=(0u32,0u32,0u32);
-        // [wanted, least, first, mode] per element, as allocate left them.
-        let grants=self.grants.chunks_exact(crate::refinement::GRANT/4).map(|g|[g[0],g[1],g[2],g[3]]).collect::<Vec<_>>();
+        // [wanted, least, first, mode, sw_size] per element, as allocate left them.
+        let grants=self.grants.chunks_exact(crate::refinement::GRANT/4).map(|g|[g[0],g[1],g[2],g[3],g[7]]).collect::<Vec<_>>();
         if grants.len()!=cuts.elements.len(){return Err("Missing output grants".into())}
         let whole=|j:usize|grants[j][3]&(APEX|SHED)==0;
         let mut counts=[0u32;9];
@@ -108,18 +108,18 @@ impl Snapshot {
         let edge=v[19];
         let (mut next,mut drawn,mut apexes,mut shed)=(0u32,0u32,0u32,0u32);
         for (j,(draw,args)) in cuts.elements.iter().zip(self.commands.chunks_exact(5)).enumerate(){
-            let [wanted,least,first,mode]=grants[j];
+            let [wanted,least,first,mode,sw_grant]=grants[j];
             let total_span=spans[j]+sw_spans[j];
             let apex=mode&APEX!=0&&total_span>0;
             // An apex draw names its level; a shed draw takes the floor.
             let level=(mode&APEX!=0).then(||draw.apex.get((mode>>13&7) as usize).copied()).flatten();
             let source=level.unwrap_or(draw.floor);
             let floor=draw.floor[1];
-            let expect=if apex{[source[1],source[1]]}else if spans[j]==0{[0,0]}else{[spans[j],spans[j].min(floor)]};
+            let expect=if apex{[source[1],source[1],0]}else if total_span==0{[0,0,0]}else{[total_span,total_span.min(floor),sw_spans[j]]};
             let bucket=mode>>8&31;
             let shedding=mode&SHED!=0;
-            let count=if shedding||apex{least}else{wanted};
-            if total_span>draw.capacity||[wanted,least]!=expect||mode&APEX!=0&&(level.is_none()||total_span==0)||
+            let count=if shedding||apex{least}else{wanted.saturating_sub(sw_grant)};
+            if total_span>draw.capacity||[wanted,least,sw_grant]!=expect||mode&APEX!=0&&(level.is_none()||total_span==0)||
                 shedding&&(least>=wanted||bucket<edge)||edge<32&&bucket>edge&&least<wanted&&!shedding||
                 first!=next||args!=[count,1,first,0,0]{
                 return Err(format!("Invalid indirect arguments at command {j}"))
@@ -141,7 +141,7 @@ impl Snapshot {
             ends[*j]+=indices.len() as u32;
         }
         let demand=grants.iter().map(|g|g[0]).sum::<u32>();
-        if next as usize>cuts.output||shed>0&&demand as usize<=cuts.output||v[18]!=demand{
+        if (next+sw_indices) as usize>cuts.output||shed>0&&demand as usize<=cuts.output||v[18]!=demand{
             return Err("Cluster output grants exceed or misuse the shared output".into())
         }
         if v[7]!=0||v[10]!=next||v[0]!=counts[1]+counts[2]+counts[3]||v[13]!=drawn||[v[16],v[17]]!=[apexes,shed]||
@@ -377,23 +377,30 @@ mod tests{
     fn the_audit_verifies_hybrid_hardware_and_software_visbuffer_cuts(){
         let (records,elements,committed,extent,mut s)=plan();
         // Route leaf 2 (6 indices) to SW visbuffer while leaf 1 (6 indices) stays on HW.
+        // Total demand is 12 (HW 6 + SW 6); HW compacted command draws 6 indices.
         s.decisions=vec![0,0,4,0, 0,0,3,0, SW_RASTER,0,3,0];
-        s.grants=vec![6,3,0,5<<8,0,0,0,6];
+        s.grants=vec![12,3,0,5<<8,0,0,0,6];
         s.commands=vec![6,1,0,0,0];
-        s.feedback[10]=6;s.feedback[18]=6;
+        s.feedback[10]=6;s.feedback[18]=12;
         s.feedback[20]=1;s.feedback[21]=6;s.feedback[22]=1;
         let spans=audit(&records,&elements,&committed,&extent,&s).unwrap();
         assert_eq!(spans,[(100..106,0..1),(106..112,0..1)]);
-        // Route both leaves to SW visbuffer: HW command draws 0 indices, SW draws 12.
+        // Route both leaves to SW visbuffer: total demand is 12, HW draws 0, SW draws 12.
         s.decisions=vec![0,0,4,0, SW_RASTER,0,3,0, SW_RASTER,0,3,0];
-        s.grants=vec![0,0,0,5<<8,0,0,0,12];
+        s.grants=vec![12,3,0,5<<8,0,0,0,12];
         s.commands=vec![0,1,0,0,0];
-        s.feedback[10]=0;s.feedback[13]=0;s.feedback[18]=0;
+        s.feedback[10]=0;s.feedback[13]=0;s.feedback[18]=12;
         s.feedback[20]=2;s.feedback[21]=12;s.feedback[22]=0;
         let spans=audit(&records,&elements,&committed,&extent,&s).unwrap();
         assert_eq!(spans,[(100..106,0..1),(106..112,0..1)]);
+        // When total demand (12) exceeds budget (8), SW clusters shed cleanly to the 3-index HW floor.
+        s.grants=vec![12,3,0,5<<8|SHED,0,0,0,12];
+        s.commands=vec![3,1,0,0,0];
+        s.feedback[10]=3;s.feedback[13]=1;s.feedback[17]=1;s.feedback[18]=12;s.feedback[19]=0;
+        s.feedback[20]=0;s.feedback[21]=0;s.feedback[22]=1;
+        assert_eq!(audit_within(8,&records,&elements,&committed,&extent,&s).unwrap(),[(0..3,0..1)]);
         // Mismatched SW cluster counter must be rejected.
         s.feedback[20]=1;
-        assert!(audit(&records,&elements,&committed,&extent,&s).is_err());
+        assert!(audit_within(8,&records,&elements,&committed,&extent,&s).is_err());
     }
 }

@@ -1634,7 +1634,7 @@ impl Renderer{
         && let (Some(vis),Some(cut))=(&v.vis,geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()))
     {
         journal.add(Pass::VisRaster);
-        vis.encode(e,&p.vis,&cut.sw_queue,timer);
+        vis.encode(e,&p.vis,cut.records.len(),timer);
     }
     {
         journal.add(Pass::Forward);

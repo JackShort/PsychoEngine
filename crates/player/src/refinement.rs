@@ -400,7 +400,7 @@ impl Cuts{
         let status=empty(device,"cluster cut decisions",B::STORAGE|B::COPY_SRC,records.len()*16);
         let commands=empty(device,"cluster indexed indirect",B::STORAGE|B::INDIRECT|B::COPY_SRC,elements.len()*COMMAND);
         let compacted=empty(device,"selected cluster indices",B::STORAGE|B::INDEX|B::COPY_SRC,output*4);
-        let sw_queue=empty(device,"sw visbuffer cluster queue",B::STORAGE|B::INDIRECT|B::COPY_DST,SW_QUEUE_HEADER+records.len().max(1)*SW_CLUSTER_BYTES);
+        let sw_queue=empty(device,"sw visbuffer cluster queue",B::STORAGE|B::COPY_DST,SW_QUEUE_HEADER+records.len().max(1)*SW_CLUSTER_BYTES);
         // Request keys per page, then one mark per page the cut needed.
         let feedback=empty(device,"cluster demand",B::STORAGE|B::COPY_SRC|B::COPY_DST,(FIELDS+2*offsets.len())*4);
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
@@ -636,7 +636,7 @@ impl Cuts{
         }
         json!({"selected":v[0],"refined":v[1],"substitutions":v[2],
             "frustum":v[3],"occluded":v[4],"descendants":v[5],"inactive":v[6],"invalidRanges":v[7],
-            "projectedError":f32::from_bits(v[8]),"missingError":f32::from_bits(v[9]),"indices":v[10],
+            "projectedError":f32::from_bits(v[8]),"missingError":f32::from_bits(v[9]),"indices":v[10]+v[21],"hwIndices":v[10],
             "pageMisses":wanted,"requested":pages,"neededPages":needed,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
             "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>(),
             "apexDraws":v[16],"shedDraws":v[17],"demand":v[18],"servedBuckets":v[19],

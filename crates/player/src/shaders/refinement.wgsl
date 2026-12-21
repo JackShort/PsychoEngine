@@ -284,8 +284,8 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     let reach=max(distance(box.mid,f.eye.xyz)-length(box.extent),.25);
     let bucket=min(31u,u32(max(0.,3.*log2(reach/.25))));
     var mode=bucket<<8u;
-    var wanted=size;
-    var least=min(size,low.range.y);
+    var wanted=total;
+    var least=min(total,low.range.y);
     var source=low.range.x;
     // Below the roots: the coarsest apex level whose error is under the
     // limit replaces the whole cut. A level as coarse as last frame's
@@ -305,7 +305,7 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
         }
       }
     }
-    if (mode&APEX)==0u&&size==0u{least=0u;}
+    if (mode&APEX)==0u&&total==0u{least=0u;}
     grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));
   }
   workgroupBarrier();
@@ -388,9 +388,12 @@ fn allocate(@builtin(local_invocation_index) lane:u32){
       whole=before+extra<=edge.y;
       before+=extra;
     }
-    g.mode=(g.mode&~SHED)|select(0u,SHED,!whole&&g.least<g.wanted);
-    g.first=select(g.least,g.wanted,whole);
-    total+=g.first;
+    let shedding=!whole&&g.least<g.wanted;
+    g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
+    let draw_whole=(g.mode&(APEX|SHED))==0u;
+    let hw_count=select(g.least,g.wanted-g.pad.y,draw_whole);
+    g.first=hw_count;
+    total+=hw_count;
     grants[e]=g;
   }
   workgroupBarrier();
@@ -433,7 +436,7 @@ fn settle(i:u32,lane:u32){
   let offset=grant.first+choices[i].destination;
   // A placement drawing its floor copies that range once, from the lane of
   // its first node, in place of every node it selected.
-  let granted=select(grant.wanted,grant.least,(grant.mode&SHED)!=0u);
+  let granted=select(grant.wanted-grant.pad.y,grant.least,!whole);
   if !whole&&i==grant.node&&granted>0u{
     if grant.floor+granted>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
       count(7u,1u);

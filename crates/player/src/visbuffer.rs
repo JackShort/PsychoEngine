@@ -33,9 +33,12 @@ pub(crate) const SW_MAX_TRIS: u32 = 512;
 pub(crate) const FOLIAGE_DENSE_TRI_PX: f32 = 6.0;
 /// Lighting timer pair index for the VisBuffer compute rasterizer + unpack passes.
 pub(crate) const VIS_TIMING_PAIR: usize = 11;
+/// Bounded workgroup stride for portable direct compute dispatch (matches
+/// `VIS_RASTER_WORKGROUPS` in `vis_raster.wgsl`, avoiding `dispatchWorkgroupsIndirect`
+/// which hits Dawn's `ImmediateAddressSpace` validation error on Chrome 147).
+pub(crate) const VIS_RASTER_WORKGROUPS: u32 = 512;
 
 pub(crate) struct VisPrograms {
-    pub prepare_indirect: ComputePipeline,
     pub raster_depth: ComputePipeline,
     pub raster_payload: ComputePipeline,
     pub unpack: ComputePipeline,
@@ -45,7 +48,6 @@ impl VisPrograms {
     pub(crate) fn new(d: &Device) -> Self {
         let module = shader(d, "visibility buffer rasterizer", include_str!("shaders/vis_raster.wgsl"), false);
         Self {
-            prepare_indirect: cs(d, &module, "vis_prepare_indirect"),
             raster_depth: cs(d, &module, "vis_raster_depth"),
             raster_payload: cs(d, &module, "vis_raster_payload"),
             unpack: cs(d, &module, "vis_unpack"),
@@ -61,7 +63,6 @@ pub(crate) struct VisTargets {
     pub gbuf0: Image,
     pub gbuf1: Image,
     pub bytes: usize,
-    prepare_bg: BindGroup,
     depth_bg: BindGroup,
     payload_bg: BindGroup,
     unpack_bg: BindGroup,
@@ -87,7 +88,7 @@ impl VisTargets {
         let gbuf1 = Self::rgba32uint_image(d, "visbuffer gbuf1", width, height);
         let resolve_bg = make_resolve(&gbuf0, &gbuf1);
         let bytes = depth.size() as usize + payload.size() as usize + gbuf0.bytes + gbuf1.bytes;
-        let (prepare_bg, depth_bg, payload_bg, unpack_bg) =
+        let (depth_bg, payload_bg, unpack_bg) =
             Self::compute_groups(d, vis, uniform, sw_queue, models, &depth, &payload, &gbuf0, &gbuf1);
         Self {
             width,
@@ -97,7 +98,6 @@ impl VisTargets {
             gbuf0,
             gbuf1,
             bytes,
-            prepare_bg,
             depth_bg,
             payload_bg,
             unpack_bg,
@@ -123,8 +123,7 @@ impl VisTargets {
         payload: &Buffer,
         gbuf0: &Image,
         gbuf1: &Image,
-    ) -> (BindGroup, BindGroup, BindGroup, BindGroup) {
-        let prepare_bg = group(d, &vis.prepare_indirect, &[buf(1, sw_queue)]);
+    ) -> (BindGroup, BindGroup, BindGroup) {
         let depth_bg = group(
             d,
             &vis.raster_depth,
@@ -168,7 +167,7 @@ impl VisTargets {
                 tex(9, &gbuf1.view),
             ],
         );
-        (prepare_bg, depth_bg, payload_bg, unpack_bg)
+        (depth_bg, payload_bg, unpack_bg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -181,7 +180,7 @@ impl VisTargets {
         models: &crate::visual::Visuals,
         resolve_bg: [BindGroup; 2],
     ) {
-        let (prepare_bg, depth_bg, payload_bg, unpack_bg) = Self::compute_groups(
+        let (depth_bg, payload_bg, unpack_bg) = Self::compute_groups(
             d,
             vis,
             uniform,
@@ -192,7 +191,6 @@ impl VisTargets {
             &self.gbuf0,
             &self.gbuf1,
         );
-        self.prepare_bg = prepare_bg;
         self.depth_bg = depth_bg;
         self.payload_bg = payload_bg;
         self.unpack_bg = unpack_bg;
@@ -206,20 +204,12 @@ impl VisTargets {
         &self,
         e: &mut w::CommandEncoder,
         vis: &VisPrograms,
-        sw_queue: &Buffer,
+        max_clusters: usize,
         timer: Option<&crate::timing::Timer>,
     ) {
+        let workgroups = (max_clusters as u32).clamp(1, VIS_RASTER_WORKGROUPS);
         e.clear_buffer(&self.depth, 0, None);
         e.clear_buffer(&self.payload, 0, None);
-        {
-            let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
-                label: Some("visbuffer prepare indirect"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&vis.prepare_indirect);
-            pass.set_bind_group(0, &self.prepare_bg, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
         {
             let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
                 label: Some("visbuffer raster depth"),
@@ -227,7 +217,7 @@ impl VisTargets {
             });
             pass.set_pipeline(&vis.raster_depth);
             pass.set_bind_group(0, &self.depth_bg, &[]);
-            pass.dispatch_workgroups_indirect(sw_queue, 0);
+            pass.dispatch_workgroups(workgroups, 1, 1);
         }
         {
             let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
@@ -236,7 +226,7 @@ impl VisTargets {
             });
             pass.set_pipeline(&vis.raster_payload);
             pass.set_bind_group(0, &self.payload_bg, &[]);
-            pass.dispatch_workgroups_indirect(sw_queue, 0);
+            pass.dispatch_workgroups(workgroups, 1, 1);
         }
         {
             let ts = timer.map(|t| t.compute(crate::timing::Timer::lighting_pair(VIS_TIMING_PAIR)));
