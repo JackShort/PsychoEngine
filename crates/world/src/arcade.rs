@@ -230,6 +230,83 @@ pub(crate) fn scene_graph_actor_ids(p:&Project)->std::collections::BTreeSet<Stri
 }
 
 #[derive(Clone,Debug)]
+pub struct WorldEmitterSpec{
+    pub id:String,
+    pub mount_actor:Option<String>,
+    pub direct:bool,
+    pub local:glam::Mat4,
+    pub static_pos:[f32;3],
+    pub static_rot:[f32;4],
+    pub base_rate:f32,
+    pub base_linear_color:[f32;3],
+    pub config:crate::particles::Config,
+}
+fn hex_to_linear(s:&str)->[f32;3]{
+    let hex=u32::from_str_radix(s.trim_start_matches('#'),16).unwrap_or(0xffffff);
+    let c=|shift:u32|{let v=((hex>>shift)&0xff) as f32/255.;v*v};
+    [c(16),c(8),c(0)]
+}
+fn entity_world_matrix(p:&Project,e:&Entity)->glam::Mat4{
+    let t=&e.components.transform;
+    let mut pos=Vec3::from_array(t.translation);
+    if e.parent.is_none(){pos.y+=p.game.terrain().height(pos.x,pos.z);}
+    let q=Quat::from_array(t.rotation);
+    let q=if q.is_finite()&&q.length_squared()>1e-8{q.normalize()}else{Quat::IDENTITY};
+    let m=glam::Mat4::from_scale_rotation_translation(Vec3::from_array(t.scale),q,pos);
+    if let Some(parent)=e.parent.as_ref().and_then(|id|p.by_id(id)){
+        entity_world_matrix(p,parent)*m
+    }else{m}
+}
+fn decompose_pos_rot(m:glam::Mat4)->([f32;3],[f32;4]){
+    let pos=m.w_axis.truncate();
+    let x=m.x_axis.truncate().normalize_or(Vec3::X);
+    let y=m.y_axis.truncate().normalize_or(Vec3::Y);
+    let z=m.z_axis.truncate().normalize_or(Vec3::Z);
+    let rot=Quat::from_mat3(&glam::Mat3::from_cols(x,y,z));
+    let rot=if rot.is_finite()&&rot.length_squared()>1e-8{rot.normalize()}else{Quat::IDENTITY};
+    (pos.to_array(),rot.to_array())
+}
+impl WorldEmitterSpec{
+    fn from_project(p:&Project,actor_ids:&std::collections::BTreeSet<String>)->Vec<Self>{
+        p.scene.entities.iter().filter_map(|e|{
+            let emitter=e.components.emitter.as_ref()?;
+            let config=emitter.simulation.as_ref()?;
+            if config.space!=crate::particles::Space::World{return None}
+            let world_m=entity_world_matrix(p,e);
+            let (static_pos,static_rot)=decompose_pos_rot(world_m);
+            let (mount_actor,direct,local)=if actor_ids.contains(&e.id){
+                (Some(e.id.clone()),true,glam::Mat4::IDENTITY)
+            }else{
+                let mut cur=e.parent.as_deref();
+                let mut found=None;
+                for _ in 0..32{
+                    let Some(pid)=cur else{break};
+                    let Some(anc)=p.by_id(pid)else{break};
+                    if actor_ids.contains(&anc.id){
+                        let local=entity_world_matrix(p,anc).inverse()*world_m;
+                        found=Some((Some(anc.id.clone()),false,local));
+                        break;
+                    }
+                    cur=anc.parent.as_deref();
+                }
+                found.unwrap_or((None,false,glam::Mat4::IDENTITY))
+            };
+            Some(Self{
+                id:e.id.clone(),
+                mount_actor,
+                direct,
+                local,
+                static_pos,
+                static_rot,
+                base_rate:emitter.rate,
+                base_linear_color:hex_to_linear(&emitter.color),
+                config:config.clone(),
+            })
+        }).collect()
+    }
+}
+
+#[derive(Clone,Debug)]
 pub struct Stage{
     pub subjects:Vec<crate::visual::ensemble::Placement>,
     pub walk:Result<Option<std::sync::Arc<crate::navigation::walk::Mesh>>>,
@@ -250,6 +327,7 @@ pub struct Stage{
     pub world_id:String,
     pub actor_tags:BTreeMap<String,Vec<String>>,
     pub budgets:crate::ResolvedBudgets,
+    pub world_emitters:Vec<WorldEmitterSpec>,
     /// Evaluable models of the actors linked to physics ragdolls.
     pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
 }
@@ -264,6 +342,7 @@ impl Stage{
             actor_tags.insert(e.id.clone(),e.tags.clone());
             Some((e.id.clone(),driver))
         }).collect();
+        let world_emitters=WorldEmitterSpec::from_project(p,&actor_ids);
         let hierarchy=SceneHierarchy::from_project(p,&actor_ids);
         let plugins=crate::plugins::Plan::from_project(p);
         let subjects=if p.game.passive.is_some() && plugins.is_ok(){
@@ -271,7 +350,7 @@ impl Stage{
         }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),ragdoll_models:crate::physics::animated::prepare(p)}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),world_emitters,ragdoll_models:crate::physics::animated::prepare(p)}
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -356,6 +435,8 @@ pub struct Arcade{
     pub hits:Value,
     #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
+    /// Bounded world-space particle emission history (only populated for `space: "world"` emitters).
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub emitter_trails:BTreeMap<String,crate::particles::EmitterTrail>,
     /// Presentation-only debug primitives from the last step. Never serialized, hashed or compared.
     #[serde(skip)]pub debug:crate::debug_draw::Layer,
     /// Non-authoritative live simulation budget watermarks for F1 telemetry.
@@ -612,11 +693,63 @@ impl Arcade{
         let (total,active,sleeping,static_b)=physics.body_counts();
         telemetry.record_physics(total,active,sleeping,static_b);
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,debug:Default::default(),telemetry};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
+        game.record_emitter_trails(stage,0);
         Ok(game)
+    }
+    pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
+        if stage.world_emitters.is_empty(){return}
+        for spec in &stage.world_emitters{
+            let (pos,rot,prev_pos,prev_rot,rate,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
+                let active_member=self.sdk.as_ref().is_none_or(|s|s.members.contains_key(actor_id));
+                if active_member && let Some(pose)=self.poses.get(actor_id){
+                    let visible=pose.visible&&self.physics.pose(actor_id).is_none_or(|b|b.enabled);
+                    let prev=self.previous.get(actor_id).unwrap_or(pose);
+                    let (pos,rot,prev_pos,prev_rot)=if spec.direct{
+                        (pose.translation,pose.rotation,prev.translation,prev.rotation)
+                    }else{
+                        let cur_m=glam::Mat4::from_scale_rotation_translation(
+                            Vec3::from_array(pose.scale),
+                            Quat::from_array(pose.rotation).normalize(),
+                            Vec3::from_array(pose.translation),
+                        )*spec.local;
+                        let prev_m=glam::Mat4::from_scale_rotation_translation(
+                            Vec3::from_array(prev.scale),
+                            Quat::from_array(prev.rotation).normalize(),
+                            Vec3::from_array(prev.translation),
+                        )*spec.local;
+                        let (cp,cr)=decompose_pos_rot(cur_m);
+                        let (pp,pr)=decompose_pos_rot(prev_m);
+                        (cp,cr,pp,pr)
+                    };
+                    let (rate,base_lin)=if spec.direct && let Some(em)=&pose.emitter{
+                        (em.rate,hex_to_linear(&em.color))
+                    }else{
+                        (spec.base_rate,spec.base_linear_color)
+                    };
+                    let color=[
+                        base_lin[0]*pose.tint[0]*pose.emission,
+                        base_lin[1]*pose.tint[1]*pose.emission,
+                        base_lin[2]*pose.tint[2]*pose.emission,
+                    ];
+                    let opacity=(spec.config.opacity*pose.opacity).clamp(0.,1.);
+                    (pos,rot,prev_pos,prev_rot,rate,color,opacity,visible)
+                }else{
+                    let (last_pos,last_rot)=self.emitter_trails.get(&spec.id)
+                        .and_then(|t|t.samples.last())
+                        .map_or((spec.static_pos,spec.static_rot),|s|(s.position,s.rotation));
+                    (last_pos,last_rot,last_pos,last_rot,0.,spec.base_linear_color,spec.config.opacity,false)
+                }
+            }else{
+                (spec.static_pos,spec.static_rot,spec.static_pos,spec.static_rot,spec.base_rate,spec.base_linear_color,spec.config.opacity,true)
+            };
+            self.emitter_trails.entry(spec.id.clone()).or_default().record(
+                tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,visible,&spec.config,
+            );
+        }
     }
     pub fn hud(&self)->Value{
         let mut view=self.ui.clone();
@@ -1291,6 +1424,7 @@ impl State{
         if posed{
             game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
         }
+        game.record_emitter_trails(stage,tick);
         let (total,active,sleeping,static_b)=game.physics.body_counts();
         game.telemetry.record_physics(total,active,sleeping,static_b);
         temp.measure(4);

@@ -86,6 +86,8 @@ mod live_shader_tests {
         validate_wgsl("main.wgsl", &link(include_str!("shaders/main.wgsl"), true));
         validate_wgsl("image_formation", &link(&image_formation(), false));
         validate_wgsl("particles.wgsl", &link(include_str!("shaders/particles.wgsl"), false));
+        let emission = [world::water::WGSL, include_str!("shaders/emission.wgsl")].join("\n");
+        validate_wgsl("emission.wgsl", &link(&emission, false));
         validate_wgsl("clouds.wgsl", &link(include_str!("shaders/clouds.wgsl"), false));
         validate_wgsl("visibility.wgsl", &link(include_str!("shaders/visibility.wgsl"), false));
         validate_wgsl("refinement.wgsl", &link(include_str!("shaders/refinement.wgsl"), false));

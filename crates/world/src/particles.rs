@@ -7,9 +7,29 @@ use serde_json::{Value, json};
 pub const MAX_EMITTERS: usize = 128;
 pub const MAX_CAPACITY: u32 = 32768;
 pub const MAX_SOURCE: u32 = 8192;
+pub const MAX_TRAIL_SAMPLES: usize = 256;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Space {
+    #[default]
+    Local,
+    World,
+}
+
+fn is_local(space: &Space) -> bool {
+    *space == Space::Local
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "is_local")]
+    pub space: Space,
     pub capacity: u32,
     pub lifetime: f32,
     pub start: f32,
@@ -37,6 +57,7 @@ pub struct Collision {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            space: Space::Local,
             capacity: 256,
             lifetime: 3.,
             start: 0.,
@@ -154,11 +175,432 @@ pub struct Window {
 }
 impl Window {
     pub fn report(&self, id: &str, source: &Emitter, c: &Config) -> Value {
-        json!({"id":id,"kind":source.kind,"rate":source.rate,"capacity":c.capacity,"lifetime":c.lifetime,
-   "originHalfExtents":c.volume,"velocitySpread":c.spread,"peakDemand":if source.rate==0.{0}else{self.period},
+        let peak = match c.space {
+            Space::Local => {
+                if source.rate == 0. {
+                    0
+                } else {
+                    self.period
+                }
+            }
+            Space::World => self.requested.max(if self.period > 1 { self.period } else { 0 }),
+        };
+        json!({"id":id,"kind":source.kind,"space":c.space,"rate":source.rate,"capacity":c.capacity,"lifetime":c.lifetime,
+   "originHalfExtents":c.volume,"velocitySpread":c.spread,"peakDemand":peak,
    "active":self.active,"liveDemand":self.requested,"liveDeficit":self.requested-self.active,
    "births":self.births,"admitted":self.admitted,"drops":self.dropped,
    "firstOrdinal":self.first,"collision":c.collision,"wind":c.wind,"rain":c.rain,"seed":c.seed})
+    }
+}
+
+/// Evaluation time in seconds aligned with `State::presentation(id, alpha)`:
+/// interpolates `[tick - 1, tick]` while advancing and freezes at `tick / HZ`
+/// when paused (`alpha = 1`) or during replay/seek.
+pub fn trail_seconds(tick: u32, alpha: f32) -> f64 {
+    let a = f64::from(alpha.clamp(0., 1.));
+    if tick == 0 {
+        0.
+    } else {
+        (f64::from(tick - 1) + a) / f64::from(crate::HZ)
+    }
+}
+
+/// One deterministic fixed-tick sample of a world-space emitter's transform,
+/// cumulative birth count and appearance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailSample {
+    pub tick: u32,
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub births: u32,
+    pub color: [f32; 3],
+    pub opacity: f32,
+}
+
+/// Bounded deterministic emission history stored per `space: "world"` emitter
+/// inside `Arcade` so moving trails, rate cuts, pauses and replays match.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EmitterTrail {
+    pub samples: Vec<TrailSample>,
+    pub total_births: u32,
+    pub carry: f32,
+    pub last_tick: u32,
+    pub last_rate: f32,
+    pub last_visible: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub admit_period: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub peak_tick: u32,
+}
+
+/// Evaluated world-space emission state for a single birth ordinal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BirthSample {
+    pub age: f32,
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub color: [f32; 3],
+    pub opacity: f32,
+}
+
+impl EmitterTrail {
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        tick: u32,
+        position: [f32; 3],
+        rotation: [f32; 4],
+        prev_position: [f32; 3],
+        prev_rotation: [f32; 4],
+        rate: f32,
+        color: [f32; 3],
+        opacity: f32,
+        visible: bool,
+        config: &Config,
+    ) {
+        let effective_rate = if visible && rate.is_finite() {
+            rate.clamp(0., 500.)
+        } else {
+            0.
+        };
+        let norm_rot = |r: [f32; 4]| {
+            let q = glam::Quat::from_array(r);
+            if q.is_finite() && q.length_squared() > 1e-8 {
+                q.normalize().to_array()
+            } else {
+                [0., 0., 0., 1.]
+            }
+        };
+        let rot = norm_rot(rotation);
+        let prev_rot = norm_rot(prev_rotation);
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0., 1.)
+        } else {
+            0.
+        };
+
+        // Initialize on tick 0 or re-anchor across non-contiguous jumps (e.g. level entry).
+        if self.samples.is_empty()
+            || tick <= self.last_tick
+            || tick > self.last_tick.saturating_add(1)
+        {
+            self.samples.clear();
+            self.carry = 0.;
+            self.admit_period = 0;
+            self.peak_tick = 0;
+            if tick == 0 {
+                self.total_births = 0;
+                self.last_tick = 0;
+                self.last_rate = effective_rate;
+                self.last_visible = visible;
+                self.samples.push(TrailSample {
+                    tick: 0,
+                    position,
+                    rotation: rot,
+                    births: 0,
+                    color,
+                    opacity,
+                });
+                return;
+            }
+            self.last_tick = tick - 1;
+            self.last_rate = effective_rate;
+            self.last_visible = visible;
+            self.samples.push(TrailSample {
+                tick: tick - 1,
+                position: prev_position,
+                rotation: prev_rot,
+                births: self.total_births,
+                color,
+                opacity,
+            });
+        }
+
+        let t_prev = f64::from(self.last_tick) / f64::from(crate::HZ);
+        let t_cur = f64::from(tick) / f64::from(crate::HZ);
+        let prev_births = self.total_births;
+
+        // Break the trail cleanly across teleports (`snap: true`) so births never streak.
+        if let Some(last) = self.samples.last() {
+            let jumped = (glam::Vec3::from_array(prev_position)
+                - glam::Vec3::from_array(last.position))
+            .length_squared()
+                > 1e-6;
+            if jumped {
+                self.samples.push(TrailSample {
+                    tick: self.last_tick,
+                    position: prev_position,
+                    rotation: prev_rot,
+                    births: prev_births,
+                    color,
+                    opacity,
+                });
+            }
+        }
+
+        if effective_rate > 0. {
+            let start = f64::from(config.start);
+            let added = if t_prev >= start {
+                f64::from(effective_rate) * f64::from(tick.saturating_sub(self.last_tick))
+                    / f64::from(crate::HZ)
+            } else if t_cur > start {
+                f64::from(effective_rate) * (t_cur - start)
+            } else {
+                0.
+            };
+            if added > 0. {
+                let acc = f64::from(self.carry) + added;
+                let mut whole = acc.floor() as u32;
+                let mut rem = (acc - f64::from(whole)) as f32;
+                if rem >= 1. {
+                    whole = whole.saturating_add(1);
+                    rem = 0.;
+                }
+                self.carry = rem;
+                self.total_births = self.total_births.saturating_add(whole);
+            }
+        } else {
+            self.carry = 0.;
+        }
+
+        let sample = TrailSample {
+            tick,
+            position,
+            rotation: rot,
+            births: self.total_births,
+            color,
+            opacity,
+        };
+
+        let lifetime_ticks = (f64::from(config.lifetime) * f64::from(crate::HZ)).ceil() as u32;
+        let stride = (lifetime_ticks + 4)
+            .div_ceil((MAX_TRAIL_SAMPLES - 4) as u32)
+            .max(1);
+        let rate_changed =
+            (effective_rate - self.last_rate).abs() > 1e-3 || visible != self.last_visible;
+
+        let len = self.samples.len();
+        let zero_birth_tail = len >= 2
+            && self.samples[len - 2].births == self.total_births
+            && self.samples[len - 1].births == self.total_births;
+        let collinear = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| -> bool {
+            let va = glam::Vec3::from_array(a);
+            let vb = glam::Vec3::from_array(b);
+            let vc = glam::Vec3::from_array(c);
+            let ac = vc - va;
+            let len_sq = ac.length_squared();
+            if len_sq <= 1e-8 {
+                return (vb - va).length_squared() <= 1e-6;
+            }
+            let t = ((vb - va).dot(ac) / len_sq).clamp(0., 1.);
+            let proj = va + ac * t;
+            (vb - proj).length_squared() <= 1e-4
+        };
+        let can_coalesce_stride = stride > 1
+            && !rate_changed
+            && len >= 2
+            && self.samples[len - 1].births > self.samples[len - 2].births
+            && self.total_births > self.samples[len - 1].births
+            && tick.saturating_sub(self.samples[len - 2].tick) <= stride
+            && collinear(
+                self.samples[len - 2].position,
+                self.samples[len - 1].position,
+                position,
+            );
+
+        if zero_birth_tail || can_coalesce_stride {
+            self.samples[len - 1] = sample;
+        } else {
+            self.samples.push(sample);
+        }
+
+        // Losslessly prune samples whose successor is strictly older than `lifetime + 2 ticks`.
+        let cutoff_tick = tick.saturating_sub(lifetime_ticks.saturating_add(2));
+        let mut drop_prefix = 0usize;
+        while drop_prefix + 1 < self.samples.len()
+            && self.samples[drop_prefix + 1].tick <= cutoff_tick
+        {
+            drop_prefix += 1;
+        }
+        if drop_prefix > 0 {
+            self.samples.drain(..drop_prefix);
+        }
+
+        // Hard memory bound: never exceed MAX_TRAIL_SAMPLES even under rapid rate toggling.
+        while self.samples.len() > MAX_TRAIL_SAMPLES {
+            let mut best = 1usize;
+            let mut best_span = u32::MAX;
+            for i in 1..self.samples.len().saturating_sub(2) {
+                let span = self.samples[i + 1]
+                    .tick
+                    .saturating_sub(self.samples[i - 1].tick);
+                if span < best_span {
+                    best_span = span;
+                    best = i;
+                }
+            }
+            self.samples.remove(best);
+        }
+
+        // Maintain a stable thinning period while over capacity so fade-outs never flicker.
+        let now = f64::from(tick) / f64::from(crate::HZ);
+        let (first_live, end_live) = self.live_birth_range(now, config);
+        let requested = end_live.saturating_sub(first_live);
+        if requested == 0 {
+            self.admit_period = 0;
+            self.peak_tick = 0;
+        } else if requested > config.capacity {
+            let steady = (f64::from(effective_rate) * f64::from(config.lifetime)).ceil() as u32;
+            self.admit_period = self.admit_period.max(requested.max(steady));
+            self.peak_tick = tick;
+        } else if self.admit_period > 0 && tick.saturating_sub(self.peak_tick) > lifetime_ticks {
+            self.admit_period = 0;
+            self.peak_tick = 0;
+        }
+
+        self.last_tick = tick;
+        self.last_rate = effective_rate;
+        self.last_visible = visible;
+    }
+
+    /// Cumulative births whose birth timestamp `t_birth <= query_seconds`.
+    pub fn births_at_or_before(&self, query_seconds: f64) -> u32 {
+        if self.samples.is_empty() {
+            return 0;
+        }
+        let t_of = |s: &TrailSample| f64::from(s.tick) / f64::from(crate::HZ);
+        if query_seconds < t_of(&self.samples[0]) {
+            return self.samples[0].births;
+        }
+        let last = self.samples.last().unwrap();
+        if query_seconds >= t_of(last) {
+            return last.births;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.samples.len() - 1;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if t_of(&self.samples[mid]) <= query_seconds {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let s0 = &self.samples[lo];
+        let s1 = &self.samples[hi];
+        let db = s1.births.saturating_sub(s0.births);
+        if db == 0 {
+            return s0.births;
+        }
+        let dt = t_of(s1) - t_of(s0);
+        if dt <= 0. {
+            return s1.births;
+        }
+        let u = ((query_seconds - t_of(s0)) / dt).clamp(0., 1.);
+        let partial = (u * f64::from(db) + 0.5).floor().clamp(0., f64::from(db)) as u32;
+        s0.births + partial
+    }
+
+    /// Half-open birth ordinal range `[first_live, end_live)` currently alive at `now_seconds`.
+    pub fn live_birth_range(&self, now_seconds: f64, config: &Config) -> (u32, u32) {
+        if self.samples.len() < 2 {
+            return (0, 0);
+        }
+        let end = self.births_at_or_before(now_seconds);
+        let expired = self.births_at_or_before(now_seconds - f64::from(config.lifetime));
+        let min_b = self.samples[0].births;
+        let first = expired.max(min_b).min(end);
+        (first, end)
+    }
+
+    /// Compute the admission window for `now_seconds`, matching `emission.wgsl`.
+    pub fn window(&self, now_seconds: f64, config: &Config) -> Window {
+        let (first_live, end_live) = self.live_birth_range(now_seconds, config);
+        let requested = end_live.saturating_sub(first_live);
+        let period = if requested <= config.capacity && self.admit_period <= config.capacity {
+            1
+        } else {
+            self.admit_period.max(requested).max(1)
+        };
+        let slots = config.capacity.min(period).max(1);
+        let admitted = |n: u32| n / period * slots + ((n % period) * slots).div_ceil(period);
+        let first = admitted(first_live);
+        let end = admitted(end_live);
+        Window {
+            period,
+            slots,
+            first,
+            active: end.saturating_sub(first),
+            requested,
+            births: end_live,
+            admitted: end,
+            dropped: end_live.saturating_sub(end),
+            phase: 0.,
+        }
+    }
+
+    /// Evaluate the world-space birth transform and age of one `birth` ordinal,
+    /// mirroring the binary search in `crates/player/src/shaders/emission.wgsl`.
+    pub fn evaluate_birth(
+        &self,
+        birth: u32,
+        now_seconds: f64,
+        config: &Config,
+    ) -> Option<BirthSample> {
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.samples.len() - 1;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if self.samples[mid].births <= birth {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let s0 = &self.samples[lo];
+        let s1 = &self.samples[hi];
+        if birth < s0.births || birth >= s1.births {
+            return None;
+        }
+        let span = s1.births - s0.births;
+        let frac = ((f64::from(birth - s0.births) + 0.5) / f64::from(span)) as f32;
+        let t0 = f64::from(s0.tick) / f64::from(crate::HZ);
+        let t1 = f64::from(s1.tick) / f64::from(crate::HZ);
+        let t_birth = t0 + (t1 - t0) * f64::from(frac);
+        let age = (now_seconds - t_birth) as f32;
+        if age < 0. || age >= config.lifetime {
+            return None;
+        }
+        let p0 = glam::Vec3::from_array(s0.position);
+        let p1 = glam::Vec3::from_array(s1.position);
+        let position = p0.lerp(p1, frac).to_array();
+        let q0 = glam::Quat::from_array(s0.rotation);
+        let mut q1 = glam::Quat::from_array(s1.rotation);
+        if q0.dot(q1) < 0. {
+            q1 = -q1;
+        }
+        let q = q0.lerp(q1, frac);
+        let rotation = if q.is_finite() && q.length_squared() > 1e-8 {
+            q.normalize().to_array()
+        } else {
+            [0., 0., 0., 1.]
+        };
+        let c0 = glam::Vec3::from_array(s0.color);
+        let c1 = glam::Vec3::from_array(s1.color);
+        let color = c0.lerp(c1, frac).to_array();
+        let opacity = s0.opacity + (s1.opacity - s0.opacity) * frac;
+        Some(BirthSample {
+            age,
+            position,
+            rotation,
+            color,
+            opacity,
+        })
     }
 }
 pub fn inspect(p: &Project, seconds: f64) -> Result<Value> {
@@ -260,5 +702,278 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    fn world_trail_run(src: &str, emitter_json: Value, extra_entities: Vec<Value>) -> crate::Run {
+        let mut p = crate::fixtures::example();
+        p.game.armies.clear();
+        p.game.play = Some(crate::Play::default());
+        p.game.terrain = Some(crate::Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        let mut entities = vec![
+            json!({"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,12,25]},"Camera":{"target":[0,0,0],"fov":45}}}),
+            json!({"id":"mover","name":"Mover","components":{"Transform":{"translation":[0,0,0]},"Driver":{},"Emitter":emitter_json}}),
+        ];
+        entities.extend(extra_entities);
+        p.scene = serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":entities})).unwrap();
+        p.scripts.insert(p.game.rules.clone(), src.into());
+        crate::Run::new(&p, &crate::cook_rules(src).unwrap(), 119, 0).unwrap()
+    }
+
+    fn collect_live(trail: &EmitterTrail, now: f64, c: &Config) -> Vec<(u32, BirthSample)> {
+        let w = trail.window(now, c);
+        let mut out = Vec::with_capacity(w.active as usize);
+        for n in w.first..w.admitted {
+            let birth = (n / w.slots) * w.period + ((n % w.slots) * w.period) / w.slots;
+            if let Some(sample) = trail.evaluate_birth(birth, now, c) {
+                out.push((birth, sample));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn world_space_trail_preserves_90_degree_turn_and_rate_cut() {
+        let config = Config {
+            space: Space::World,
+            capacity: 256,
+            lifetime: 2.0,
+            velocity: [0., 0., 0.],
+            spread: [0., 0., 0.],
+            volume: [0., 0., 0.],
+            wind: 0.,
+            ..Default::default()
+        };
+        let emitter = json!({"kind":"smoke","rate":60.0,"color":"#ff8844","simulation":config});
+        let src = r#"
+          return {step(f) {
+            const t = f.tick;
+            if (t <= 30) {
+              return {actors:{mover:{translation:[t, 0, 0], emitter:{rate:60}}}};
+            }
+            if (t <= 60) {
+              return {actors:{mover:{translation:[30, 0, -(t - 30)], emitter:{rate:60}}}};
+            }
+            return {actors:{mover:{translation:[30 + (t - 60) * 5, 0, -30], emitter:{rate:0}}}};
+          }}
+        "#;
+        let mut run = world_trail_run(src, emitter, vec![]);
+
+        // After 60 ticks (30 east + 30 north), both legs of the 90-degree turn exist in world space.
+        run.advance(60).unwrap();
+        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let now60 = trail_seconds(run.state.tick, 1.0);
+        let live60 = collect_live(trail, now60, &config);
+        assert_eq!(live60.len(), 60);
+        for &(birth, sample) in &live60 {
+            if birth < 30 {
+                // Born on the eastbound leg: stays on z == 0, x in (0, 30).
+                assert!(sample.position[0] > 0. && sample.position[0] < 30., "birth {birth}: {:?}", sample.position);
+                assert!(sample.position[2].abs() < 1e-5, "birth {birth} drifted off east leg: {:?}", sample.position);
+            } else {
+                // Born on the northbound leg: stays on x == 30, z in (-30, 0).
+                assert!((sample.position[0] - 30.).abs() < 1e-5, "birth {birth} drifted off north leg: {:?}", sample.position);
+                assert!(sample.position[2] < 0. && sample.position[2] > -30., "birth {birth}: {:?}", sample.position);
+            }
+        }
+
+        // Cut rate to 0 for 30 ticks (0.5 s) while emitter runs far away (+150 m in X).
+        run.advance(30).unwrap();
+        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let now90 = trail_seconds(run.state.tick, 1.0);
+        let live90 = collect_live(trail, now90, &config);
+        assert_eq!(live90.len(), 60, "cutting rate to 0 must not wipe already-born particles");
+        for ((b60, s60), (b90, s90)) in live60.iter().zip(live90.iter()) {
+            assert_eq!(b60, b90);
+            assert_eq!(s60.position, s90.position, "birth {b60} moved after emitter cut rate and moved away");
+            assert!(((s90.age - s60.age) - 0.5).abs() < 1e-4, "age did not advance by 0.5 s");
+        }
+
+        // At tick 150 (t = 2.5 s, lifetime = 2.0 s), leg 1 [0..0.5s] expired, leg 2 [0.5..1.0s] still alive.
+        run.advance(60).unwrap();
+        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let live150 = collect_live(trail, trail_seconds(run.state.tick, 1.0), &config);
+        assert_eq!(live150.len(), 30);
+        assert!(live150.iter().all(|&(b, s)| b >= 30 && (s.position[0] - 30.).abs() < 1e-5));
+
+        // At tick 185 (t > 3.0 s), every particle has aged out cleanly.
+        run.advance(35).unwrap();
+        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let live185 = collect_live(trail, trail_seconds(run.state.tick, 1.0), &config);
+        assert!(live185.is_empty(), "all particles should expire once age >= lifetime");
+    }
+
+    #[test]
+    fn world_space_trail_matches_replay_seek_restore_and_pause() {
+        let config = Config {
+            space: Space::World,
+            capacity: 256,
+            lifetime: 2.0,
+            velocity: [0., 0., 0.],
+            spread: [0., 0., 0.],
+            volume: [0., 0., 0.],
+            wind: 0.,
+            ..Default::default()
+        };
+        let emitter = json!({"kind":"smoke","rate":60.0,"color":"#44ccff","simulation":config});
+        let src = r#"
+          return {step(f) {
+            const t = f.tick;
+            const rate = t <= 30 ? 60 : (t <= 55 ? 0 : 120);
+            const x = t <= 30 ? t : 30;
+            const z = t <= 30 ? 0 : -(t - 30);
+            return {actors:{mover:{translation:[x, 0, z], emitter:{rate}}}};
+          }}
+        "#;
+        let mut run = world_trail_run(src, emitter, vec![]);
+        run.advance(45).unwrap();
+        let saved = run.recording();
+        run.advance(45).unwrap();
+
+        let end_digest = run.state.digest();
+        let end_trail = run.state.host().unwrap().emitter_trails["mover"].clone();
+        let paused_now = trail_seconds(run.state.tick, 1.0);
+        let live_paused = collect_live(&end_trail, paused_now, &config);
+        let live_half = collect_live(&end_trail, trail_seconds(run.state.tick, 0.5), &config);
+        assert!(!live_paused.is_empty());
+
+        // Seek backward and re-simulate to tick 90.
+        run.seek(20).unwrap();
+        run.advance(70).unwrap();
+        assert_eq!(run.state.digest(), end_digest);
+        assert_eq!(run.state.host().unwrap().emitter_trails["mover"], end_trail);
+        assert_eq!(collect_live(&run.state.host().unwrap().emitter_trails["mover"], paused_now, &config), live_paused);
+
+        // Restore recording checkpoint and advance to tick 90.
+        run.restore(&saved).unwrap();
+        run.advance(45).unwrap();
+        assert_eq!(run.state.digest(), end_digest);
+        assert_eq!(run.state.host().unwrap().emitter_trails["mover"], end_trail);
+        assert_eq!(collect_live(&run.state.host().unwrap().emitter_trails["mover"], trail_seconds(run.state.tick, 0.5), &config), live_half);
+
+        // Paused presentation (speed = 0 -> tick fixed at 90, alpha = 1.0) is invariant across repeated frames.
+        let paused_again = collect_live(&run.state.host().unwrap().emitter_trails["mover"], trail_seconds(run.state.tick, 1.0), &config);
+        assert_eq!(paused_again, live_paused);
+    }
+
+    #[test]
+    fn world_space_trail_is_bounded_and_handles_snap_and_overcapacity() {
+        // 1. Bounded sample history even with 30 s lifetime and rapid rate toggling over 3,000 ticks.
+        let long_cfg = Config {
+            space: Space::World,
+            capacity: 64,
+            lifetime: 30.0,
+            ..Default::default()
+        };
+        let mut trail = EmitterTrail::default();
+        trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 100., [1., 1., 1.], 1., true, &long_cfg);
+        for t in 1..=3000u32 {
+            let rate = match t % 3 {
+                0 => 0.0,
+                1 => 500.0,
+                _ => 120.0,
+            };
+            let prev_x = (t - 1) as f32 * 0.1;
+            let x = t as f32 * 0.1;
+            trail.record(t, [x, 0., 0.], [0., 0., 0., 1.], [prev_x, 0., 0.], [0., 0., 0., 1.], rate, [1., 1., 1.], 1., true, &long_cfg);
+            assert!(trail.samples.len() <= MAX_TRAIL_SAMPLES, "tick {t} exceeded MAX_TRAIL_SAMPLES: {}", trail.samples.len());
+            let w = trail.window(trail_seconds(t, 1.0), &long_cfg);
+            assert!(w.active <= long_cfg.capacity, "tick {t} exceeded capacity: {} > {}", w.active, long_cfg.capacity);
+        }
+
+        // 2. Teleport (`snap: true`) never streaks particles across the jump.
+        let snap_cfg = Config {
+            space: Space::World,
+            capacity: 256,
+            lifetime: 2.0,
+            ..Default::default()
+        };
+        let mut snap_trail = EmitterTrail::default();
+        snap_trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 60., [1., 1., 1.], 1., true, &snap_cfg);
+        for t in 1..=5u32 {
+            snap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 60., [1., 1., 1.], 1., true, &snap_cfg);
+        }
+        // Tick 6 snaps directly to x = 500 (prev_position is also 500 because Arcade updates `previous` on snap).
+        snap_trail.record(6, [500., 0., 0.], [0., 0., 0., 1.], [500., 0., 0.], [0., 0., 0., 1.], 60., [1., 1., 1.], 1., true, &snap_cfg);
+        let live_snap = collect_live(&snap_trail, trail_seconds(6, 1.0), &snap_cfg);
+        assert_eq!(live_snap.len(), 6);
+        for &(b, s) in &live_snap {
+            assert!(s.position[0] <= 5.0 || s.position[0] >= 499.9, "birth {b} streaked into teleport gap: {:?}", s.position);
+        }
+
+        // 3. Over-capacity fade-out preserves admitted birth indices without popping/flickering.
+        let cap_cfg = Config {
+            space: Space::World,
+            capacity: 64,
+            lifetime: 2.0,
+            ..Default::default()
+        };
+        let mut cap_trail = EmitterTrail::default();
+        cap_trail.record(0, [0., 0., 0.], [0., 0., 0., 1.], [0., 0., 0.], [0., 0., 0., 1.], 100., [1., 1., 1.], 1., true, &cap_cfg);
+        for t in 1..=120u32 {
+            cap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 100., [1., 1., 1.], 1., true, &cap_cfg);
+        }
+        let pre_cut: std::collections::BTreeSet<u32> = collect_live(&cap_trail, trail_seconds(120, 1.0), &cap_cfg)
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
+        assert_eq!(pre_cut.len(), 64);
+        for t in 121..=200u32 {
+            cap_trail.record(t, [t as f32, 0., 0.], [0., 0., 0., 1.], [(t - 1) as f32, 0., 0.], [0., 0., 0., 1.], 0., [1., 1., 1.], 1., true, &cap_cfg);
+            let cur: std::collections::BTreeSet<u32> = collect_live(&cap_trail, trail_seconds(t, 1.0), &cap_cfg)
+                .into_iter()
+                .map(|(b, _)| b)
+                .collect();
+            assert!(cur.is_subset(&pre_cut), "tick {t} introduced unexpected births during fade-out");
+        }
+    }
+
+    #[test]
+    fn world_space_child_mount_records_parent_motion() {
+        let config = Config {
+            space: Space::World,
+            capacity: 128,
+            lifetime: 2.0,
+            velocity: [0., 0., 0.],
+            spread: [0., 0., 0.],
+            volume: [0., 0., 0.],
+            wind: 0.,
+            ..Default::default()
+        };
+        let mut p = crate::fixtures::example();
+        p.game.armies.clear();
+        p.game.play = Some(crate::Play::default());
+        p.game.terrain = Some(crate::Terrain::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": p.game.scene,
+            "entities": [
+                {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,12,25]},"Camera":{"target":[0,0,0],"fov":45}}},
+                {"id":"ship","name":"Ship","components":{"Transform":{"translation":[0,0,0]},"Driver":{}}},
+                {"id":"exhaust","name":"Exhaust","parent":"ship","components":{
+                    "Transform":{"translation":[0,0,2]},
+                    "Emitter":{"kind":"smoke","rate":60.0,"color":"#ffffff","simulation":config}
+                }}
+            ]
+        })).unwrap();
+        let src = r#"
+          return {step(f) {
+            return {actors:{ship:{translation:[f.tick, 0, 0]}}};
+          }}
+        "#;
+        p.scripts.insert(p.game.rules.clone(), src.into());
+        let mut run = crate::Run::new(&p, &crate::cook_rules(src).unwrap(), 119, 0).unwrap();
+        run.advance(20).unwrap();
+        let trail = &run.state.host().unwrap().emitter_trails["exhaust"];
+        let live = collect_live(trail, trail_seconds(run.state.tick, 1.0), &config);
+        assert_eq!(live.len(), 20);
+        // Child offset +2 in Z follows parent's X translation while leaving older particles behind.
+        assert!((live[0].1.position[0] - 0.5).abs() < 1e-4);
+        assert!((live[0].1.position[2] - 2.0).abs() < 1e-4);
+        assert!((live[19].1.position[0] - 19.5).abs() < 1e-4);
+        assert!((live[19].1.position[2] - 2.0).abs() < 1e-4);
     }
 }

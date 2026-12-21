@@ -1133,6 +1133,11 @@ impl Project {
         let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()||e.components.spot.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy,&e.components.spot)).collect();
         let base=if !npc_entities.is_empty(){fingerprint(&(base,"npc-components.v1",npc_entities))}else{base};
         let base=if self.game.budgets.is_some(){fingerprint(&(base,"budgets.v1",self.budgets()))}else{base};
+        let world_emitters:Vec<_>=self.scene.entities.iter()
+            .filter(|e|e.components.emitter.as_ref().and_then(|em|em.simulation.as_ref()).is_some_and(|c|c.space==crate::particles::Space::World))
+            .map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.emitter))
+            .collect();
+        let base=if !world_emitters.is_empty(){fingerprint(&(base,"world-emitters.v1",world_emitters))}else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }
 }

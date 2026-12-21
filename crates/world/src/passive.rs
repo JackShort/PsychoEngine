@@ -57,6 +57,7 @@ impl State {
         if !locks.has("physics") {
             game.systems(stage, tick, self.seed, Phase::PostPhysics)?;
         }
+        game.record_emitter_trails(stage, tick);
         pending.passive = Some(game);
         *self = pending;
         Ok(step)
