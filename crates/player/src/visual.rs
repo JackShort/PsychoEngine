@@ -157,6 +157,9 @@ struct Volume {
     bones: Vec<(usize, Bounds)>,
     occluders: Vec<(usize, Bounds, f32)>,
     coverage: f32,
+    /// True if any vertex in this piece (coarse or detail) has alpha < 2/255,
+    /// which could discard in `coverage_test` (`v.albedo.a < 0.005`).
+    has_low_alpha: bool,
 }
 impl Volume {
     fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
@@ -170,9 +173,19 @@ impl Volume {
             bones: vec![],
             occluders: vec![],
             coverage: 1.,
+            has_low_alpha: false,
         };
         volume.include_skin(p, stream, m, [p.first, p.count]);
+        volume.include_alpha(stream, [p.first, p.count]);
         volume
+    }
+    fn include_alpha(&mut self, stream: &Stream, [first, count]: [u32; 2]) {
+        if self.has_low_alpha {
+            return;
+        }
+        self.has_low_alpha = stream.indices[first as usize..][..count as usize]
+            .iter()
+            .any(|&index| stream.vertices[index as usize].color[3] < 2);
     }
     fn include_skin(&mut self, p: &Piece, stream: &Stream, m: &Model, [first, count]: [u32; 2]) {
         let Some(skin) = p.skin else { return };
@@ -438,6 +451,7 @@ impl Root {
 struct Draw {
     indices: Range<u32>,
     instances: Range<u32>,
+    masked: bool,
 }
 /// The forward programs that draw opaque model pieces, in drawing order.
 /// Each holds only the shading its pieces need: one that held all of it
@@ -470,6 +484,9 @@ struct Pending {
     object: Object,
     /// The forward program that shades the piece when it is opaque.
     program: Program,
+    /// Whether the piece can discard fragments in the coverage prepass
+    /// (alpha cutoff, hair strands, or low-alpha vertex colours).
+    masked: bool,
 }
 #[derive(Default)]
 struct Batch {
@@ -498,41 +515,44 @@ impl Batch {
                 self.draws.push(Draw {
                     indices: item.start..item.start + item.count,
                     instances: start..start + 1,
+                    masked: item.masked,
                 });
             }
             self.starts = [0, self.draws.len(), self.draws.len()];
             return;
         }
-        // Group identical (program, index-range) items to preserve GPU instancing,
-        // then order draw groups front-to-back within each forward program so
-        // nearby static chunks populate depth before distant ones.
+        // Partition solid pieces before masked ones within each forward program,
+        // grouping identical (program, masked, index-range) items to preserve
+        // GPU instancing, then ordering draw groups front-to-back so nearby
+        // static chunks populate depth before distant ones.
         self.pending.sort_unstable_by(|a, b| {
-            a.program
-                .cmp(&b.program)
-                .then_with(|| a.start.cmp(&b.start))
+            (a.program, a.masked, a.start)
+                .cmp(&(b.program, b.masked, b.start))
                 .then_with(|| a.distance.total_cmp(&b.distance))
         });
-        let mut groups: Vec<(Program, f32, u32, u32, usize, usize)> = Vec::new();
+        let mut groups: Vec<(Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
         let mut i = 0;
         while i < self.pending.len() {
             let p = &self.pending[i];
             let mut end = i + 1;
             while end < self.pending.len()
                 && self.pending[end].program == p.program
+                && self.pending[end].masked == p.masked
                 && self.pending[end].start == p.start
             {
                 end += 1;
             }
-            groups.push((p.program, p.distance, p.start, p.count, i, end));
+            groups.push((p.program, p.masked, p.distance, p.start, p.count, i, end));
             i = end;
         }
         groups.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.total_cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
         });
         let mut program = Program::Plain;
-        for (prog, _, first_index, count, begin, end) in groups {
+        for (prog, masked, _, first_index, count, begin, end) in groups {
             if prog != program {
                 for p in program as usize + 1..=prog as usize {
                     self.starts[p] = self.draws.len();
@@ -546,6 +566,7 @@ impl Batch {
             self.draws.push(Draw {
                 indices: first_index..first_index + count,
                 instances: inst_start..instances.len() as u32,
+                masked,
             });
         }
         for p in program as usize + 1..3 {
@@ -558,6 +579,12 @@ impl Batch {
         let i = program as usize;
         let end = if i + 1 < 3 { self.starts[i + 1] } else { self.draws.len() };
         &self.draws[self.starts[i]..end]
+    }
+    /// Either the solid (`!masked`) or masked (`masked`) opaque draws of one program.
+    fn slice(&self, program: Program, masked: bool) -> &[Draw] {
+        let draws = self.of(program);
+        let split = draws.partition_point(|d| !d.masked);
+        if masked { &draws[split..] } else { &draws[..split] }
     }
 }
 #[derive(Default)]
@@ -1268,6 +1295,7 @@ impl Planner {
                             distance: bc.distance_squared(view.eye),
                             object,
                             program,
+                            masked: cutoff != 0. || gpu.volume[i].has_low_alpha,
                         };
                         self.stats.families[shading.family as usize] += 1;
                         if strand {
@@ -1357,6 +1385,7 @@ impl Planner {
                             distance: bc.distance_squared(view.eye),
                             object,
                             program: Program::Plain,
+                            masked: false,
                         });
                         if sun_frustums.is_none() {
                             self.stats.shadow += 1;
@@ -1387,6 +1416,7 @@ impl Planner {
                                 distance: piece_dist,
                                 object,
                                 program: Program::Plain,
+                                masked: false,
                             };
                             if piece_dynamic {
                                 self.sun_dynamic[k].pending.push(item);
@@ -1809,6 +1839,7 @@ impl Visuals {
             .zip(ranges)
         {
             volume.include_skin(part, &stream, m, range);
+            volume.include_alpha(&stream, range);
             if let (Some(shapes), Some(span)) = (&mut volume.shapes, &part.detail_morph) {
                 shapes.install(
                     span,
@@ -2001,15 +2032,39 @@ impl Visuals {
         let p = &self.planner;
         program == Program::Plain || p.stats.cut_programs[program as usize] > 0 || !p.opaque.of(program).is_empty()
     }
-    /// The opaque pieces of one forward program, clustered placements
-    /// included. The cut is shared; each program draws its own commands.
-    pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
-        let planner = &self.planner;
-        if let Some(c) = self.cuts.as_ref().filter(|_| planner.stats.cut_programs[program as usize] > 0) {
+    /// Whether a forward program has clustered placements in view.
+    pub fn has_cuts(&self, program: Program) -> bool {
+        self.cuts.is_some() && self.planner.stats.cut_programs[program as usize] > 0
+    }
+    /// The clustered placements of one forward program.
+    pub fn draw_cuts(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
+        if let Some(c) = self.cuts.as_ref().filter(|_| self.planner.stats.cut_programs[program as usize] > 0) {
             p.set_vertex_buffer(0, self.vertices.slice(..));
             c.draw(p, &self.instances, std::mem::size_of::<Object>() as u64, Some(program as u32));
         }
-        let draws = planner.opaque.of(program);
+    }
+    /// Whether a forward program has non-clustered opaque draws in the solid or masked slice.
+    pub fn has_opaque(&self, program: Program, masked: bool) -> bool {
+        !self.planner.opaque.slice(program, masked).is_empty()
+    }
+    /// The non-clustered solid or masked opaque draws of one forward program.
+    pub fn draw_direct(&self, p: &mut wgpu::RenderPass<'_>, program: Program, masked: bool) {
+        let draws = self.planner.opaque.slice(program, masked);
+        if draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
+    /// The opaque pieces of one forward program, clustered placements
+    /// included. The cut is shared; each program draws its own commands.
+    pub fn draw_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
+        self.draw_cuts(p, program);
+        let draws = self.planner.opaque.of(program);
         if draws.is_empty() {
             return;
         }
@@ -2129,6 +2184,7 @@ mod strand_tests {
             distance: 0.,
             object: Object::zeroed(),
             program: if living { Program::Living } else { Program::Plain },
+            masked: false,
         };
         let mut batch = Batch::default();
         // Two copies of one piece wear different materials: one plain, one skin.
@@ -2151,7 +2207,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

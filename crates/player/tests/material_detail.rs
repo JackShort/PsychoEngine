@@ -58,8 +58,12 @@ fn virtual_tiles_add_only_their_own_bindings_to_material_readers() {
                 expected.extend([40, 41, 42, 43]);
             }
             // Requests also read textured decals from the cluster words.
+            // `solid_coverage` skips material sampling, so tile feedback adds
+            // only the frame uniform, cluster words and virtual layer table.
             if name == "coverage" {
                 expected.insert(29);
+            } else if name == "solid_coverage" {
+                expected.extend([0, 29, 42]);
             }
             assert_eq!(after, &expected, "{name} detail={detail_on}");
         }

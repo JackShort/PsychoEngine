@@ -66,7 +66,7 @@ impl Default for Camera{
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
-    shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid:RenderPipeline,blend:RenderPipeline,
+    shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid_coverage:RenderPipeline,solid:RenderPipeline,blend:RenderPipeline,
     /// Opaque skin and hair. Their lighting is a large share of the surface
     /// shader, and a program that holds it runs slower on every surface, so
     /// `solid` is compiled without it and these take the rest.
@@ -88,12 +88,14 @@ impl SurfacePrograms{
  fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
     let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail,signals.feedback)),true);
     let attachments=signals.formats();
+    let coverage_writes=signals.ids||signals.material_ids||signals.feedback;
     let shadow=|vs:&str|raster(d,&lighting,vs,None,&[],true);
     Self{
        detail,
        visuals:models.then(||VisualPrograms{
            shadow:std::array::from_fn(|i|raster(d,&lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
            coverage:std::array::from_fn(|i|raster(d,&lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
+           solid_coverage:if coverage_writes{raster(d,&lighting,"visual",Some("solid_coverage"),attachments,true)}else{raster(d,&lighting,"visual_depth",Some("solid_depth"),attachments,true)},
            solid:forward_surface(d,&lighting,"visual","model_surface",attachments,forward),
            living:forward_surface(d,&lighting,"visual","living_surface",attachments,forward),
            deep:forward_surface(d,&lighting,"visual","deep_surface",attachments,forward),
@@ -161,7 +163,7 @@ struct Persistent{
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid_coverage:BindGroup,solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
 }
 struct SteadyBindings{
     medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
@@ -227,9 +229,15 @@ impl SteadyBindings{
             if feedback{list.extend(decals.clone())}
             material_group(d,p,maps,pass,&list)
         };
+        let solid_coverage={
+            let mut list=vec![buf(0,u),buf(14,&models.joints),buf(26,&models.deltas)];
+            if p.signals.feedback{list.extend([buf(29,&t.cluster_words),buf(42,&maps.tiles.table)]);}
+            group(d,&programs.solid_coverage,&list)
+        };
         VisualBindings{
             shadow:std::array::from_fn(|i|visibility(&programs.shadow[i],false)),
             coverage:std::array::from_fn(|i|visibility(&programs.coverage[i],i==0)),
+            solid_coverage,
             solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
             living:std::array::from_fn(|i|forward(i,&programs.living,Some((14,&models.joints)))),
             deep:std::array::from_fn(|i|forward(i,&programs.deep,Some((14,&models.joints)))),
@@ -1232,10 +1240,37 @@ impl Renderer{
         geo.instances.draw(pass,&geo.source,false);
         pass.set_pipeline(&p.coverage[k+1]);pass.set_bind_group(0,&b.coverage[k+1],&[]);geo.draw_actors(pass,&r.cast);
         if let Some(((v,program),bind))=models{
-            let layer=ids as usize;
-            pass.set_pipeline(&program.coverage[layer]);pass.set_bind_group(0,&bind.coverage[layer],&[]);
-            v.draw(pass,false,false);
-            if ids{v.draw(pass,false,true);}
+            if ids{
+                pass.set_pipeline(&program.coverage[1]);pass.set_bind_group(0,&bind.coverage[1],&[]);
+                v.draw(pass,false,false);
+                v.draw(pass,false,true);
+            }else{
+                use crate::visual::Program;
+                let mut solid=None;
+                for kind in [Program::Plain,Program::Deep,Program::Living]{
+                    if v.has_cuts(kind){
+                        if solid!=Some(false){
+                            pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
+                            solid=Some(false);
+                        }
+                        v.draw_cuts(pass,kind);
+                    }
+                    if v.has_opaque(kind,false){
+                        if solid!=Some(true){
+                            pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
+                            solid=Some(true);
+                        }
+                        v.draw_direct(pass,kind,false);
+                    }
+                    if v.has_opaque(kind,true){
+                        if solid!=Some(false){
+                            pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
+                            solid=Some(false);
+                        }
+                        v.draw_direct(pass,kind,true);
+                    }
+                }
+            }
         }
   }
   /// `k` is the view being drawn. Only the first view records the passes every

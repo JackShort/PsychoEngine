@@ -103,9 +103,10 @@ pub fn forward_surface(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[
  raster_with_constants(d,module,vs,Some(fs),formats,true,&features.constants())
 }
 fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
- let shadow=fs.is_none()||fs==Some("cutout")||fs==Some("visual_cutout");let sky=fs==Some("sky");
+ let shadow=matches!(vs,"terrain_near"|"terrain_far"|"figure_near"|"figure_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
  let particles=fs==Some("dust");
- let prepass=fs==Some("coverage");let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
+ let depth_only=fs==Some("solid_depth");
+ let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
     Some(w::VertexBufferLayout{array_stride:160,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_OBJECT})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
@@ -113,7 +114,7 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
      let blend=slot<2&&(particles||transparent);
      // Optional tags follow exact coverage. Opaque surfaces write shading
      // normals. Transparency cannot blend over or replace either signal.
-     let writes=if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
+     let writes=if depth_only{false}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
      // The opaque colour's alpha holds the share that ambient occlusion may
      // darken. A blended surface scales it by what it lets through, so the
      // composite darkens only the opaque light seen behind it.

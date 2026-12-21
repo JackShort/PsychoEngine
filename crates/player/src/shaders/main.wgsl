@@ -315,6 +315,26 @@ fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
     if dot(result.normal,result.normal)<1e-12 {result.normal=vec3f(0.,1.,0.);}
     return result;
 }
+fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
+    var point=v.pos;
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u {return point;}
+    let head=(row-1u)*4u;
+    let vertex=(index-model_deltas[head])*3u;
+    let count=model_deltas[head+1u];
+    for(var i=0u;i<count;i++){
+        let base=head+(i+1u)*4u;
+        let first=model_deltas[base]+vertex;
+        let scale=bitcast<f32>(model_deltas[base+1u]);
+        let weight=bitcast<f32>(model_deltas[base+2u]);
+        let xy=unpack2x16snorm(model_deltas[first]);
+        let zx=unpack2x16snorm(model_deltas[first+1u]);
+        let delta=vec3f(xy,zx.x)*scale;
+        point+=delta*weight;
+    }
+    return point;
+}
 fn affine(x:vec4f,y:vec4f,z:vec4f)->mat4x4f{
     return transpose(mat4x4f(x,y,z,vec4f(0.,0.,0.,1.)));
 }
@@ -427,6 +447,19 @@ fn strand_dither(p:vec2f,own:f32)->f32{
         o.data.w=v.color.a;
     }
     return o;
+}
+struct DepthPoint{
+    @invariant @builtin(position) pos:vec4f,
+}
+// Depth-only vertex path for opaque model pieces that cannot discard.
+// Uses the same position algebra as `visual` so `Equal` depth tests match
+// without computing or exporting shading varyings.
+@vertex fn visual_depth(v:ModelVertex,instance:ModelInstance,@builtin(vertex_index) index:u32)->DepthPoint{
+    let m=deform(v,instance,false);
+    let point=morph_point(v,instance.refs.w,index);
+    var p=(m*vec4f(point,1.)).xyz;
+    /*OE_STREAM_DEPTH*/
+    return DepthPoint(f.clip*vec4f(p,1.));
 }
 struct ModelShadow {
     @builtin(position) pos:vec4f,
@@ -813,6 +846,15 @@ fn coverage_test(v:Varying){
    /*OE_COVERAGE_ID*/
    return o;
 }
+// Non-discarding coverage prepass entry points for opaque model pieces
+// without alpha cutoff, hair strands, or low-alpha vertex colours, keeping
+// hardware Early-Z and tile-based HSR active.
+@fragment fn solid_coverage(v:Varying)->Pixel{
+   var o:Pixel;
+   /*OE_COVERAGE_ID*/
+   return o;
+}
+@fragment fn solid_depth(){}
 fn mix_ground(a:SurfaceSample,b:SurfaceSample,t:f32)->SurfaceSample{
    return SurfaceSample(mix(a.base,b.base,t),1.,mix(a.detail,b.detail,t),mix(a.roughness,b.roughness,t),mix(a.metal,b.metal,t));
 }
@@ -1131,10 +1173,6 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    // skin and the axis of an eye.
    let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
    let bend_y=dpdy(normalize(v.n+vec3f(1e-15)));
-   // Reciprocal clip W must be positive for a visible projection. Keep the
-   // test after all four derivatives. On tile-based GPUs a kill-capable
-   // fragment path can avoid varying quad footprints at tiny silhouettes.
-   if v.pos.w<=0. { discard; }
    vertex_frame=vec4f(0.);
    if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
        let gn=normalize(v.n+vec3f(1e-15));

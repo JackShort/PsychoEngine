@@ -207,6 +207,10 @@ pub fn link(src:String)->String {
                 o.old=f.previous*vec4f(oe_stream_pos(h,index,(old*vec4f(shape.previous,1.)).xyz,true),1.);
                 o.n=oe_stream_normal(h,index,o.n);
             }"#)
+        .replace("/*OE_STREAM_DEPTH*/",r#"
+            if (instance.refs.w&0x80000000u)!=0u {
+                p=oe_stream_pos(oe_stream_head(instance.refs.w),index,p,false);
+            }"#)
         .replace("/*OE_STREAM_NORMAL*/",r#"
             if (instance.refs.w&0x80000000u)!=0u {
                 normal=oe_stream_normal(oe_stream_head(instance.refs.w),index,normal);

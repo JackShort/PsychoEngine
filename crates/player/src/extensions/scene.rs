@@ -345,4 +345,110 @@ mod tests {
         assert!(!Demand::new(&project, false).unwrap().scatter);
         assert!(Demand::new(&project, false).unwrap().with_skin(true).scatter);
     }
+
+    #[test]
+    fn opaque_forward_and_solid_prepass_entry_points_never_discard_and_match_bindings() {
+        use naga::{Block, Expression, Handle, Statement};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        use std::collections::BTreeSet;
+
+        fn inspect_block(
+            module: &naga::Module,
+            func: &naga::Function,
+            block: &Block,
+            visited: &mut BTreeSet<Handle<naga::Function>>,
+            kills: &mut bool,
+            bindings: &mut BTreeSet<(u32, u32)>,
+        ) {
+            for stmt in block.iter() {
+                match stmt {
+                    Statement::Kill => *kills = true,
+                    Statement::Block(inner) => inspect_block(module, func, inner, visited, kills, bindings),
+                    Statement::If { accept, reject, .. } => {
+                        inspect_block(module, func, accept, visited, kills, bindings);
+                        inspect_block(module, func, reject, visited, kills, bindings);
+                    }
+                    Statement::Switch { cases, .. } => {
+                        for case in cases {
+                            inspect_block(module, func, &case.body, visited, kills, bindings);
+                        }
+                    }
+                    Statement::Loop { body, continuing, .. } => {
+                        inspect_block(module, func, body, visited, kills, bindings);
+                        inspect_block(module, func, continuing, visited, kills, bindings);
+                    }
+                    Statement::Call { function, .. } => {
+                        if visited.insert(*function) {
+                            let callee = &module.functions[*function];
+                            inspect_function(module, callee, visited, kills, bindings);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn inspect_function(
+            module: &naga::Module,
+            func: &naga::Function,
+            visited: &mut BTreeSet<Handle<naga::Function>>,
+            kills: &mut bool,
+            bindings: &mut BTreeSet<(u32, u32)>,
+        ) {
+            for (_, expr) in func.expressions.iter() {
+                if let Expression::GlobalVariable(handle) = expr {
+                    if let Some(binding) = &module.global_variables[*handle].binding {
+                        bindings.insert((binding.group, binding.binding));
+                    }
+                }
+            }
+            inspect_block(module, func, &func.body, visited, kills, bindings);
+        }
+        let analyze = |module: &naga::Module, entry: &str| {
+            let ep = module.entry_points.iter().find(|e| e.name == entry).unwrap_or_else(|| panic!("missing entry {entry}"));
+            let mut visited = BTreeSet::new();
+            let mut kills = false;
+            let mut bindings = BTreeSet::new();
+            inspect_function(module, &ep.function, &mut visited, &mut kills, &mut bindings);
+            (kills, bindings)
+        };
+
+        let cases = [
+            Demand::default(),
+            Demand { deformation: true, scatter: true, ..Demand::default() },
+            Demand { ids: true, material_ids: true, deformation: true, ..Demand::default() },
+            Demand { feedback: true, scatter: true, deformation: true, ..Demand::default() },
+            Demand { normals: true, ids: true, material_ids: true, feedback: true, deformation: true, ..Demand::default() },
+        ];
+        for demand in cases {
+            let src = super::super::graphics::forward(None, true, demand.feedback);
+            let linked = crate::gpu::shader_source::link(&demand.link(src), true);
+            let module = naga::front::wgsl::parse_str(&linked).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
+            Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
+
+            for entry in ["surface", "model_surface", "deep_surface", "living_surface", "solid_depth", "solid_coverage", "sky"] {
+                let (kills, _) = analyze(&module, entry);
+                assert!(!kills, "entry {entry} must not contain discard");
+            }
+            for entry in ["transparent", "coverage", "id_coverage", "cutout", "visual_cutout"] {
+                let (kills, _) = analyze(&module, entry);
+                assert!(kills, "entry {entry} should retain discard");
+            }
+
+            let (_, vd_bindings) = analyze(&module, "visual_depth");
+            let (_, sd_bindings) = analyze(&module, "solid_depth");
+            let depth_bindings: BTreeSet<_> = vd_bindings.union(&sd_bindings).copied().collect();
+            assert_eq!(depth_bindings, BTreeSet::from([(0, 0), (0, 14), (0, 26)]));
+
+            let (_, vis_bindings) = analyze(&module, "visual");
+            let (_, sc_bindings) = analyze(&module, "solid_coverage");
+            let solid_cov_bindings: BTreeSet<_> = vis_bindings.union(&sc_bindings).copied().collect();
+            let mut expected = BTreeSet::from([(0, 0), (0, 14), (0, 26)]);
+            if demand.feedback {
+                expected.extend([(0, 29), (0, 42)]);
+            }
+            assert_eq!(solid_cov_bindings, expected);
+        }
+    }
 }

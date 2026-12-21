@@ -819,3 +819,90 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
     assert_eq!(plan.sun_static_hash, h_after_promote_static);
     assert_eq!(plan.sun_dynamic_count[0], 1);
 }
+
+#[test]
+fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
+    let make = |start, program, masked, distance, tag: u32| {
+        let mut object = Object::zeroed();
+        object.meta[0] = tag;
+        Pending { start, count: 3, distance, object, program, masked }
+    };
+    let mut batch = Batch::default();
+    batch.pending.extend([
+        // Same mesh (start=20) with both solid (at different distances) and masked copies.
+        make(20, Program::Plain, true, 1., 10),
+        make(20, Program::Plain, false, 9., 11),
+        make(20, Program::Plain, false, 4., 12),
+        // Farther solid mesh (start=10) orders after closer solid mesh (start=20).
+        make(10, Program::Plain, false, 25., 13),
+        make(10, Program::Plain, false, 16., 14),
+        // Deep program with one solid and one masked draw.
+        make(40, Program::Deep, true, 2., 15),
+        make(30, Program::Deep, false, 5., 16),
+    ]);
+    let mut instances = vec![];
+    batch.compile(&mut instances, false);
+    let summary = |draws: &[Draw]| {
+        draws.iter().map(|d| {
+            let tags: Vec<u32> = instances[d.instances.start as usize..d.instances.end as usize]
+                .iter()
+                .map(|o| o.meta[0])
+                .collect();
+            (d.indices.start, d.masked, tags)
+        }).collect::<Vec<_>>()
+    };
+    // Solid precedes masked within Plain; groups and instances sort front-to-back
+    // (start=20 at d=4 before start=10 at d=16; within each mesh: 12 before 11, 14 before 13).
+    assert_eq!(
+        summary(batch.slice(Program::Plain, false)),
+        vec![(20, false, vec![12, 11]), (10, false, vec![14, 13])]
+    );
+    assert_eq!(summary(batch.slice(Program::Plain, true)), vec![(20, true, vec![10])]);
+    assert_eq!(
+        summary(batch.of(Program::Plain)),
+        vec![(20, false, vec![12, 11]), (10, false, vec![14, 13]), (20, true, vec![10])]
+    );
+    assert_eq!(summary(batch.slice(Program::Deep, false)), vec![(30, false, vec![16])]);
+    assert_eq!(summary(batch.slice(Program::Deep, true)), vec![(40, true, vec![15])]);
+    assert!(batch.slice(Program::Living, false).is_empty());
+    assert!(batch.slice(Program::Living, true).is_empty());
+}
+
+#[test]
+fn solid_prepass_classification_respects_cutoff_and_low_vertex_alpha() {
+    let p = project(json!([
+        {"id":"solid","name":"Solid","components":{"Visual":{"kind":"model","asset":"solid"}}},
+        {"id":"cutout","name":"Cutout","components":{"Visual":{"kind":"model","asset":"cutout"}}},
+        {"id":"lowalpha","name":"LowAlpha","components":{"Visual":{"kind":"model","asset":"lowalpha"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "solid");
+    triangle(&mut m, &mut g, "cutout");
+    triangle(&mut m, &mut g, "lowalpha");
+    m.visuals.slots = vec![0, 1, 2];
+    m.visuals.models[1].pieces[0].material.cutoff = 0.5;
+    // Mark one vertex of `lowalpha` with alpha = 1 (< 2/255 < 0.005).
+    g.vertices[6].color[3] = 1;
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    assert!(!plan.models[0].volume[0].has_low_alpha);
+    assert!(!plan.models[1].volume[0].has_low_alpha);
+    assert!(plan.models[2].volume[0].has_low_alpha);
+    plan.extract(&m.visuals, &camera(), 0., true, false, 16, None, |_| None);
+    assert_eq!(plan.opaque.slice(Program::Plain, false).len(), 1);
+    assert_eq!(plan.opaque.slice(Program::Plain, true).len(), 2);
+
+    // Detail vertices with alpha < 2 also promote a solid piece to masked.
+    let mut detail = Stream::default();
+    for (k, pos) in [Vec3::NEG_X, Vec3::X, Vec3::Y].into_iter().enumerate() {
+        detail.indices.push(k as u32);
+        let mut v = ModelVertex::new(pos, Vec3::Z, Vec2::ZERO);
+        if k == 2 { v.color[3] = 0; }
+        detail.vertices.push(v);
+    }
+    plan.models[0].volume[0].include_alpha(&detail, [0, 3]);
+    assert!(plan.models[0].volume[0].has_low_alpha);
+    plan.extract(&m.visuals, &camera(), 0., false, false, 16, None, |_| None);
+    assert!(plan.opaque.slice(Program::Plain, false).is_empty());
+    assert_eq!(plan.opaque.slice(Program::Plain, true).len(), 3);
+}
