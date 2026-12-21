@@ -54,6 +54,29 @@ impl View{
     let ry=self.clip.row(1).truncate().length()*r*1.45;
     s.w> -r&&s.x.abs()<=s.w+rx&&s.y.abs()<=s.w+ry
  }
+ /// Exact six-plane frustum test for a world-space AABB expanded by `pad`.
+ /// Uses WebGPU near (`z >= 0`) for perspective matrices and symmetric depth
+ /// (`w + z >= 0`) for orthographic / scale test matrices where row 3 is constant.
+ pub fn visible_box(&self,lo:Vec3,hi:Vec3,pad:f32)->bool{
+    let mid=(lo+hi)*0.5;
+    let ext=(hi-lo)*0.5+Vec3::splat(pad);
+    let p=self.clip*mid.extend(1.);
+    let r0=self.clip.row(0).truncate();
+    let r1=self.clip.row(1).truncate();
+    let r2=self.clip.row(2).truncate();
+    let r3=self.clip.row(3).truncate();
+    let near=if r3!=Vec3::ZERO{
+        p.z>= -(r2.abs().dot(ext))
+    }else{
+        p.w+p.z>= -((r3+r2).abs().dot(ext))
+    };
+    p.w+p.x>= -((r3+r0).abs().dot(ext))
+        && p.w-p.x>= -((r3-r0).abs().dot(ext))
+        && p.w+p.y>= -((r3+r1).abs().dot(ext))
+        && p.w-p.y>= -((r3-r1).abs().dot(ext))
+        && near
+        && p.w-p.z>= -((r3-r2).abs().dot(ext))
+ }
  fn tier(&self,p:Vec3)->usize{
     let pixels=self.px/self.eye.distance(p).max(0.1)*if self.compact{0.79}else{1.};
     if pixels>79.{0}else if pixels>29.{1}else{2}
@@ -74,6 +97,7 @@ impl<'a> Sight<'a>{
  pub fn views(&self)->&'a [View]{self.0}
  pub fn first(&self)->&'a View{&self.0[0]}
  pub fn visible(&self,p:Vec3,r:f32)->bool{self.0.iter().any(|v|v.visible(p,r))}
+ pub fn visible_box(&self,lo:Vec3,hi:Vec3,pad:f32)->bool{self.0.iter().any(|v|v.visible_box(lo,hi,pad))}
  /// Distance to the closest eye, whether or not that view faces the point.
  pub fn distance(&self,p:Vec3)->f32{self.0.iter().map(|v|v.eye.distance(p)).fold(f32::MAX,f32::min)}
  pub fn distance_squared(&self,p:Vec3)->f32{self.0.iter().map(|v|v.eye.distance_squared(p)).fold(f32::MAX,f32::min)}
@@ -358,6 +382,23 @@ impl Cast{
     let two=[east,sharp];
     assert!(!Sight::new(&two).visible(hidden,1.));
     assert!(std::ptr::eq(Sight::new(&two).nearest(hidden,1.),&two[1]));
+ }
+ #[test]fn visible_box_culls_ground_beneath_upward_sky_camera(){
+    let eye=vec3(15.,2.,15.);
+    // Look straight up at empty sky (up vector along -Z).
+    let sky=View{
+        eye,
+        clip:Mat4::perspective_rh(0.85,1.78,0.1,350.)*Mat4::look_at_rh(eye,eye+Vec3::Y*100.,Vec3::NEG_Z),
+        px:760.,
+        compact:false,
+    };
+    // Flat ground chunk directly below the camera is behind the near plane,
+    // even though its bounding sphere would overlap the eye.
+    assert!(!sky.visible_box(vec3(-10.,-0.5,-10.),vec3(40.,0.25,40.),0.));
+    // A tall roof directly above the camera remains visible.
+    assert!(sky.visible_box(vec3(10.,12.,10.),vec3(20.,18.,20.),0.));
+    // A chunk off to the side at ground height is outside the upward frustum.
+    assert!(!sky.visible_box(vec3(60.,0.,60.),vec3(85.,10.,85.),0.));
  }
 }
 // The interactive player estimates stride at presentation time. A film instead

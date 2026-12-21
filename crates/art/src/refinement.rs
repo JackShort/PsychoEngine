@@ -88,6 +88,7 @@ impl Settings {
         let value = match settings.get("clustered") {
             Some(serde_json::Value::Bool(false)) => return Ok(None),
             None | Some(serde_json::Value::Bool(true)) => Self::default(),
+            Some(serde_json::Value::String(mode)) if mode == "auto" => Self::default(),
             Some(v) => serde_json::from_value::<Self>(v.clone())
                 .map_err(|e| format!("invalid clustered settings: {e}"))?,
         };
@@ -105,6 +106,22 @@ impl Settings {
         }
         Ok(Some(value))
     }
+}
+
+/// True when `settings.clustered` explicitly asks for `"auto"`, enabling cluster
+/// hierarchies at scene build time when the model and scene meet `clusterAdvice`
+/// thresholds (`ADVICE_MODEL_TRIANGLES` and `ADVICE_SCENE_TRIANGLES`).
+pub fn is_auto(settings: &serde_json::Value) -> bool {
+    settings.get("clustered").and_then(serde_json::Value::as_str) == Some("auto")
+}
+
+/// True when `settings.clustered` explicitly forces clustering (`true` or an
+/// options object), as opposed to omitted, `false`, or `"auto"`.
+pub fn is_explicitly_requested(settings: &serde_json::Value) -> bool {
+    matches!(
+        settings.get("clustered"),
+        Some(serde_json::Value::Bool(true) | serde_json::Value::Object(_))
+    )
 }
 
 /// Apply the same setting to masked prototypes that do not use a split.

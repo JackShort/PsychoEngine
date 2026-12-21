@@ -341,6 +341,55 @@ mod cooker{
  }
 
  #[test]
+ fn auto_clustering_activates_only_when_model_and_scene_meet_advice_thresholds(){
+    let dense=||{
+        let mut source=Imported::default();
+        let mesh=&mut source.stream;
+        let (w,h)=(256u32,160u32); // 81,920 tris >= ADVICE_MODEL_TRIANGLES (65,536)
+        for y in 0..=h{
+            for x in 0..=w{
+                let (u,v)=(x as f32/w as f32,y as f32/h as f32);
+                mesh.vertices.push(ModelVertex::new(Vec3::new(u,v,(u*14.).sin()*(v*12.).cos()*0.02),Vec3::Z,Vec2::new(u,v)));
+            }
+        }
+        for y in 0..h{
+            for x in 0..w{
+                let i=y*(w+1)+x;
+                mesh.indices.extend([i,i+1,i+w+2,i+w+2,i+w+1,i]);
+            }
+        }
+        source.model.source="panels".into();
+        source.model.pieces.push(Piece::measure(mesh,0).unwrap());
+        source
+    };
+    let compile=|p:&world::Project,model:Imported|{
+        let mut m=Manifest::default();
+        let mut base=Stream::default();
+        let _=crate::visual::compile(p,&BTreeMap::new(),BTreeMap::from([("panels".to_owned(),model)]),&mut m.visuals,&mut base).unwrap();
+        m
+    };
+    let with=|copies:usize,settings:serde_json::Value|{
+        let mut p=scene();
+        let copy=p.scene.entities[0].clone();
+        p.scene.entities=(0..copies).map(|k|world::Entity{id:format!("p{k}"),..copy.clone()}).collect();
+        p.assets.get_mut("panels").unwrap().settings=settings;
+        p
+    };
+    // Small model with clustered:"auto" stays conventional even with many copies.
+    let small=compile(&with(8,json!({"clustered":"auto"})),grid());
+    assert!(small.visuals.hierarchy.is_empty());
+    assert_eq!(small.visuals.conventional[&0],"below cluster threshold");
+    // Dense model placed once (81,920 < 262,144 scene dense tris) stays conventional.
+    let light=compile(&with(1,json!({"clustered":"auto"})),dense());
+    assert!(light.visuals.hierarchy.is_empty());
+    assert_eq!(light.visuals.conventional[&0],"below cluster threshold");
+    // Dense model placed four times (327,680 >= 262,144) automatically clusters.
+    let heavy=compile(&with(4,json!({"clustered":"auto"})),dense());
+    assert_eq!(heavy.visuals.hierarchy.len(),1);
+    assert!(heavy.visuals.conventional.is_empty(),"{:?}",heavy.visuals.conventional);
+ }
+
+ #[test]
  fn a_scenery_prototype_is_clustered_only_when_its_settings_ask(){
     let sheet=|w:u32,h:u32|{
         let mut mesh=crate::Mesh::default();

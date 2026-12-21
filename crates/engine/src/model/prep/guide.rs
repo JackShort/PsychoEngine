@@ -152,10 +152,10 @@ pub fn schema(name: &str, root: &mut Value) {
                 "targets":{"type":"array","minItems":1,"maxItems":8192,"items":{"type":"integer","minimum":1,"maximum":500000}},
                 "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824}
             }},
-        "clustered":{"description":"Off unless asked. True or sizes build a cluster hierarchy at cook time; omitted or false keeps conventional levels. Worth asking for models of about 65,536 source triangles or more in scenes that place a few hundred thousand of them near the camera; geometry.visuals.clusterAdvice in the renderer report says whether each conventional model would likely pay.",
-            "oneOf":[{"type":"boolean"},super::refinement::options()]},
+        "clustered":{"description":"Off unless asked. True or sizes build a cluster hierarchy at cook time; \"auto\" enables clustering at build time when the model (>= 65,536 triangles) and scene (>= 262,144 dense triangles) meet clusterAdvice thresholds; omitted or false keeps conventional levels. geometry.visuals.clusterAdvice in the renderer report says whether each conventional model would likely pay.",
+            "oneOf":[{"type":"boolean"},{"const":"auto"},super::refinement::options()]},
         "threshold":{"type":"integer","minimum":1,"maximum":8192,"default":112,"description":"Projected diameter in pixels for fine geometry."},
-        "mergeStatic":{"type":"boolean","default":true},
+        "mergeStatic":{"type":"boolean","default":true,"description":"Merge rigid static primitives by material and deduplicate exact-attribute vertices. Large conventional opaque pieces (> 32 m, >= 4,096 triangles) are automatically split into spatially tight chunks with shared vertices so frustum and shadow culling remain effective."},
         "morphs":{"type":"boolean","default":true,"description":"Keep blend shapes, rest weights and weight animation tracks on both levels. False uses the unmodified base mesh."},
         "metresPerUnit":{"type":"number"},
         "up":{"type":"string","enum":["X","Y","Z"]},

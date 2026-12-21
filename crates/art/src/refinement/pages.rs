@@ -111,8 +111,26 @@ impl Budget {
 pub(crate) struct Models {
     uses: BTreeMap<String, Use>,
     budget: Budget,
+    dense_triangles: usize,
 }
 impl Models {
+    fn source_triangles(data: &Imported) -> usize {
+        if data.model.detail.is_some() {
+            data.detail.indices.len() / 3
+        } else {
+            data.stream.indices.len() / 3
+        }
+    }
+    fn model_transparent(model: &crate::visual::Model) -> bool {
+        model.pieces.iter().any(|p| {
+            p.material.blend
+                || p.material.color[3] < 0.9999 && p.material.cutoff == 0.
+                || p.material.shading.is_some_and(|s| s.transmission() > 0.)
+        })
+    }
+    fn model_deformed(model: &crate::visual::Model) -> bool {
+        !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some())
+    }
     pub fn new(p: &Project, models: &BTreeMap<String, Imported>) -> Self {
         fn visit(p:&Project, v: &Visual, moving: bool, opaque: bool, out: &mut BTreeMap<String, Use>) {
             let opaque = opaque && v.opacity >= 0.9999;
@@ -147,11 +165,25 @@ impl Models {
             visit(p, v, moving, true, &mut uses);
         }
         let mut budget = Budget::default();
-        for model in uses.keys().filter_map(|key| models.get(key)) {
+        let mut dense_triangles = 0usize;
+        for (key, u) in &uses {
+            let Some(model) = models.get(key) else {
+                continue;
+            };
             budget.vertices += model.stream.vertices.len() + model.detail.vertices.len();
             budget.indices += model.stream.indices.len() + model.detail.indices.len();
+            if !u.deformed
+                && !u.blend
+                && !Self::model_transparent(&model.model)
+                && !Self::model_deformed(&model.model)
+            {
+                let tris = Self::source_triangles(model);
+                if tris >= ADVICE_MODEL_TRIANGLES {
+                    dense_triangles = dense_triangles.saturating_add(tris.saturating_mul(u.placements));
+                }
+            }
         }
-        Self { uses, budget }
+        Self { uses, budget, dense_triangles }
     }
 
     /// The placement verdict alone, before any mesh is examined.
@@ -189,19 +221,20 @@ impl Models {
             return Ok("animated");
         }
         let model = &data.model;
-        if u.blend
-            || model.pieces.iter().any(|p| {
-                p.material.blend || p.material.color[3] < 0.9999 && p.material.cutoff == 0.
-                || p.material.shading.is_some_and(|s|s.transmission()>0.)
-            })
-        {
+        if u.blend || Self::model_transparent(model) {
             return Ok("transparent");
         }
         // Skinning keeps clusters: nodes carry per-joint bounds and the
         // simplifier keeps weights where the dominant joint changes. Blend
         // shapes move vertices no bound can follow, so they stay conventional.
-        if !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some()) {
+        if Self::model_deformed(model) {
             return Ok("deformed");
+        }
+        if is_auto(settings)
+            && (Self::source_triangles(data) < ADVICE_MODEL_TRIANGLES
+                || self.dense_triangles < ADVICE_SCENE_TRIANGLES)
+        {
+            return Ok("below cluster threshold");
         }
         let source = if model.detail.is_some() {
             &data.detail
@@ -349,6 +382,12 @@ pub(crate) fn prototype(
     };
     if placements == 0 {
         return Ok(None);
+    }
+    if is_auto(settings) {
+        let tris = high.indices.len() / 3;
+        if tris < ADVICE_MODEL_TRIANGLES || tris.saturating_mul(placements) < ADVICE_SCENE_TRIANGLES {
+            return Ok(None);
+        }
     }
     let Some(Draft { mut group, indices, apex }) = builder::build(
         &high.verts,

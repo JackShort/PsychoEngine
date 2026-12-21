@@ -1348,3 +1348,150 @@ fn hair_vertices_carry_root_to_tip_and_other_materials_do_not() {
         plain.imported.stream.vertices.iter().map(|v| v.normal).collect::<Vec<_>>()
     );
 }
+
+/// Build an unindexed static GLB covering `span x span` metres with `nx x nz`
+/// quads (`2 * nx * nz` triangles). The right half (`x >= nx / 2`) uses a
+/// tilted hard normal and offset UV along the center ridge to verify seam
+/// preservation under lossless vertex welding.
+fn unindexed_terrain_glb(nx: usize, nz: usize, span: f32) -> Vec<u8> {
+    let mut f = Document::default();
+    let mut positions = Vec::with_capacity(nx * nz * 6);
+    let mut normals = Vec::with_capacity(nx * nz * 6);
+    let mut uvs = Vec::with_capacity(nx * nz * 6);
+    let mut indices = Vec::with_capacity(nx * nz * 6);
+    let mid = nx / 2;
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for z in 0..nz {
+        for x in 0..nx {
+            let right = x >= mid;
+            let n = if right { [0.6f32, 0.8, 0.] } else { [0f32, 1., 0.] };
+            let uv_shift = if right { 0.5f32 } else { 0. };
+            let vtx = |ix: usize, iz: usize| {
+                let fx = ix as f32 / nx as f32;
+                let fz = iz as f32 / nz as f32;
+                let p = [fx * span, if ix >= mid { (ix - mid) as f32 * 0.05 } else { 0. }, fz * span];
+                ([p[0], p[1], p[2]], [fx * 0.5 + uv_shift, fz])
+            };
+            let corners = [vtx(x, z), vtx(x + 1, z), vtx(x, z + 1), vtx(x + 1, z + 1)];
+            for tri in [[0, 2, 1], [1, 2, 3]] {
+                for k in tri {
+                    let (p, uv) = corners[k];
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(p[a]);
+                        hi[a] = hi[a].max(p[a]);
+                    }
+                    indices.push(positions.len() as u32);
+                    positions.push(p);
+                    normals.push(n);
+                    uvs.push(uv);
+                }
+            }
+        }
+    }
+    let pos = f.add("VEC3", 5126, &positions);
+    f.accessors[pos]["min"] = json!(lo);
+    f.accessors[pos]["max"] = json!(hi);
+    let norm = f.add("VEC3", 5126, &normals);
+    let uv = f.add("VEC2", 5126, &uvs);
+    let idx = f.add("SCALAR", 5125, &indices);
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"mesh":0,"name":"ground"}],
+        "materials":[{"name":"stone","pbrMetallicRoughness":{"baseColorFactor":[0.7,0.7,0.7,1.0]}}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":pos,"NORMAL":norm,"TEXCOORD_0":uv},"indices":idx,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    glb((doc, f.data))
+}
+
+#[test]
+fn large_static_glb_welds_losslessly_chunks_spatially_and_stays_deterministic() {
+    // 64 x 64 quads = 8,192 unindexed triangles (24,576 soup vertices) across 120 m x 120 m.
+    // Smooth welded vertices: left half 33 * 65 = 2,145 + right half 33 * 65 = 2,145 = 4,290.
+    // The centre ridge has a hard normal & UV seam so its 65 vertices must stay doubled!
+    let raw = unindexed_terrain_glb(64, 64, 120.);
+    let full = json!({"triangles": 16_000, "coarseTriangles": 16_000});
+    let first = convert("ground.glb", &raw, &full).unwrap();
+    let second = convert("ground.glb", &raw, &full).unwrap();
+    // Determinism: identical settings cook byte-identically.
+    assert_eq!(first.encode().unwrap(), second.encode().unwrap());
+    // Lossless vertex welding collapses soup vertices to exact welded count (preserving the hard seam)
+    // AND spatial chunking shares vertices across boundaries with zero duplication!
+    assert_eq!(first.imported.stream.vertices.len(), 4_290);
+    assert_eq!(first.report["weldedVertices"], 24_576 - 4_290);
+    assert_eq!(first.imported.stream.indices.len(), 8_192 * 3);
+    assert!(first.imported.model.detail.is_none());
+    // Spatial chunking splits the 120 m piece into tight <= 32 m chunks.
+    let pieces = &first.imported.model.pieces;
+    assert!(pieces.len() >= 16 && pieces.len() <= 32, "expected 16..=32 spatial chunks, got {}", pieces.len());
+    assert_eq!(first.report["spatialChunks"]["chunks"], pieces.len());
+    assert!(first.report["spatialChunks"]["maxSpanMetres"].as_f64().unwrap() <= 32.0);
+    for p in pieces {
+        let span = (Vec3::from_array(p.max) - Vec3::from_array(p.min)).max_element();
+        assert!(span <= 32.0, "piece AABB span {span} m exceeded 32 m");
+    }
+    // Deferred coarse LOD mode also splits cleanly and validates both streams.
+    let lod = convert("ground.glb", &raw, &json!({"triangles": 16_000, "coarseTriangles": 1_200})).unwrap();
+    assert!(lod.imported.model.detail.is_some());
+    assert_eq!(lod.imported.model.pieces.len(), pieces.len());
+    assert_eq!(lod.imported.detail.vertices.len(), 4_290);
+    assert!(lod.imported.stream.indices.len() / 3 <= 1_400);
+    // mergeStatic:false and explicit clustered:true skip spatial chunking.
+    let unmerged = convert("ground.glb", &raw, &json!({"mergeStatic": false, "triangles": 16_000, "coarseTriangles": 16_000})).unwrap();
+    assert_eq!(unmerged.imported.model.pieces.len(), 1);
+    assert!(unmerged.report.get("spatialChunks").is_none());
+    let clustered = convert("ground.glb", &raw, &json!({"clustered": true, "triangles": 16_000, "coarseTriangles": 16_000})).unwrap();
+    assert_eq!(clustered.imported.model.pieces.len(), 1);
+    assert!(clustered.report.get("spatialChunks").is_none());
+    // clustered:true still benefits from lossless vertex welding!
+    assert_eq!(clustered.imported.stream.vertices.len(), 4_290);
+}
+
+#[test]
+fn dense_non_clustered_static_import_emits_cluster_advisory_warning() {
+    // 182 x 182 quads = 66,248 triangles >= ADVICE_MODEL_TRIANGLES (65,536).
+    let mut f = Document::default();
+    let n = 182usize;
+    let mut positions = Vec::with_capacity((n + 1) * (n + 1));
+    let mut normals = Vec::with_capacity((n + 1) * (n + 1));
+    let mut uvs = Vec::with_capacity((n + 1) * (n + 1));
+    for z in 0..=n {
+        for x in 0..=n {
+            let fx = x as f32 / n as f32;
+            let fz = z as f32 / n as f32;
+            positions.push([fx * 10., 0., fz * 10.]);
+            normals.push([0f32, 1., 0.]);
+            uvs.push([fx, fz]);
+        }
+    }
+    let mut indices = Vec::with_capacity(n * n * 6);
+    let row = (n + 1) as u32;
+    for z in 0..n as u32 {
+        for x in 0..n as u32 {
+            let a = z * row + x;
+            indices.extend([a, a + row, a + 1, a + 1, a + row, a + row + 1]);
+        }
+    }
+    let pos = f.add("VEC3", 5126, &positions);
+    f.accessors[pos]["min"] = json!([0., 0., 0.]);
+    f.accessors[pos]["max"] = json!([10., 0., 10.]);
+    let norm = f.add("VEC3", 5126, &normals);
+    let uv = f.add("VEC2", 5126, &uvs);
+    let idx = f.add("SCALAR", 5125, &indices);
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"mesh":0,"name":"dense"}],
+        "materials":[{"name":"mat","pbrMetallicRoughness":{"baseColorFactor":[0.5,0.5,0.5,1.0]}}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":pos,"NORMAL":norm,"TEXCOORD_0":uv},"indices":idx,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    let raw = glb((doc, f.data));
+    let omitted = convert("dense.glb", &raw, &json!({"triangles": 80_000, "coarseTriangles": 80_000})).unwrap();
+    let warnings = omitted.report["warnings"].to_string();
+    assert!(warnings.contains("65536") && warnings.contains("settings.clustered"), "{warnings}");
+    for mode in [json!(false), json!(true), json!("auto")] {
+        let explicit = convert("dense.glb", &raw, &json!({"triangles": 80_000, "coarseTriangles": 80_000, "clustered": mode})).unwrap();
+        assert!(!explicit.report["warnings"].to_string().contains("settings.clustered"), "{mode}: {}", explicit.report["warnings"]);
+    }
+}

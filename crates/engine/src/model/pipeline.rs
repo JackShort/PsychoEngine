@@ -17,6 +17,8 @@ mod strands;
 pub(super) const CARRIED: u64 = 1;
 #[path = "coarse_uv.rs"]
 mod coarse_uv;
+#[path = "optimize.rs"]
+mod optimize;
 #[path = "morph.rs"]
 mod morph;
 use morph::RawDelta;
@@ -327,11 +329,19 @@ impl Source {
             && self.rig.clips.is_empty()
             && self.rig.morphs.is_empty()
             && self.rig.skins.is_empty();
+        let clustered_explicit = art::refinement::is_explicitly_requested(settings);
         let mut pose = Pose::default();
         if merge {
             self.rig.sample(&self.keys, None, 0., false, &mut pose);
         }
-        let mut batches = Vec::<(RawPiece, RawPiece)>::new();
+        struct MergedBatch {
+            lite: RawPiece,
+            fine: RawPiece,
+            mergeable: bool,
+            combined: bool,
+            coarse_budget: usize,
+        }
+        let mut batches = Vec::<MergedBatch>::new();
         let mut seen = BTreeMap::new();
         let atlas = !self.atlas_coarse.is_empty();
         ensure!(
@@ -351,6 +361,7 @@ impl Source {
         };
         let mut depths = None::<skin::Summary>;
         let mut tresses = None::<strands::Summary>;
+        let mut welded_vertices = 0usize;
         // Hair that asks for strands without a number shares one budget.
         let wanted = self
             .pieces
@@ -397,10 +408,14 @@ impl Source {
                     grown = Some((stub, hair));
                 }
             }
+            if merge && !atlas && p.tress.is_none() {
+                welded_vertices += optimize::weld(&mut p);
+            }
             let count = p.indices.len() / 3;
             let budget = |n: usize| {
                 ((n as f64 * count as f64 / self.triangles as f64).round() as usize).max(1)
             };
+            let piece_coarse = budget(coarse.min(requested));
             let fine = if atlas {
                 p
             } else {
@@ -409,19 +424,40 @@ impl Source {
             let lite = if atlas {
                 coarse_uv.unwrap_or_else(|| fine.clone())
             } else {
-                reduce(&fine, budget(coarse.min(requested)), true)?
+                reduce(&fine, piece_coarse, true)?
             };
-            if merge && fine.tress.is_none() && !fine.material.blend && fine.material.color[3] >= 1. {
+            let mergeable = merge
+                && fine.tress.is_none()
+                && !fine.material.blend
+                && fine.material.color[3] >= 1.;
+            if mergeable {
                 let key = serde_json::to_vec(&fine.material)?;
                 let slot = *seen.entry(key).or_insert(batches.len());
-                if let Some((base, high)) = batches.get_mut(slot) {
-                    base.combine(lite);
-                    high.combine(fine);
+                if let Some(batch) = batches.get_mut(slot) {
+                    batch.lite.combine(lite);
+                    batch.fine.combine(fine);
+                    batch.combined = true;
+                    batch.coarse_budget += piece_coarse;
                     continue;
                 }
             }
-            batches.push((lite, fine));
-            batches.extend(grown);
+            batches.push(MergedBatch {
+                lite,
+                fine,
+                mergeable,
+                combined: false,
+                coarse_budget: piece_coarse,
+            });
+            if let Some((stub, hair)) = grown {
+                let stub_tris = stub.indices.len() / 3;
+                batches.push(MergedBatch {
+                    lite: stub,
+                    fine: hair,
+                    mergeable: false,
+                    combined: false,
+                    coarse_budget: stub_tris,
+                });
+            }
         }
         let mut pack = Imported::default();
         pack.model.correction = Some(matrix.to_cols_array());
@@ -440,11 +476,49 @@ impl Source {
             pack.model.rig = self.rig;
             pack.stream.keys = self.keys;
         }
+        // Plan per-batch spatial chunk budgets for large conventional static
+        // pieces so frustum and shadow culling stay effective without clusters.
+        let mut chunk_caps = vec![1usize; batches.len()];
+        if merge && !clustered_explicit && !atlas {
+            let mut eligible = Vec::new();
+            let mut weights = Vec::new();
+            for (i, b) in batches.iter().enumerate() {
+                let tris = b.fine.indices.len() / 3;
+                if b.mergeable
+                    && tris >= optimize::CHUNK_MIN_TRIANGLES
+                    && optimize::fitted_span(&b.fine, matrix) > optimize::CHUNK_MIN_EXTENT
+                {
+                    eligible.push(i);
+                    weights.push(tris);
+                }
+            }
+            if !eligible.is_empty() {
+                let max_total = optimize::MAX_MODEL_CHUNKS
+                    .min(MAX_PARTS.saturating_sub(batches.len()) + eligible.len());
+                let caps = optimize::distribute_chunk_caps(
+                    &weights,
+                    max_total,
+                    optimize::MAX_CHUNKS_PER_BATCH,
+                );
+                for (slot, cap) in eligible.into_iter().zip(caps) {
+                    let b = &batches[slot];
+                    let cap = if b.lite.indices.len() < b.fine.indices.len() {
+                        cap.min(b.coarse_budget.max(1))
+                    } else {
+                        cap
+                    };
+                    chunk_caps[slot] = cap;
+                }
+            }
+        }
         let mut high = Vec::new();
         let mut deferred = false;
         let mut fibres = None::<flow::Summary>;
-        for (lite, mut fine) in batches {
-            if let Some(part) = fine.comb() {
+        let mut chunked_batches = 0usize;
+        let mut total_chunks = 0usize;
+        let mut max_chunk_span = 0.0f32;
+        for (slot, mut batch) in batches.into_iter().enumerate() {
+            if let Some(part) = batch.fine.comb() {
                 let all = fibres.get_or_insert_with(Default::default);
                 all.kept += part.kept;
                 all.assigned += part.assigned;
@@ -452,9 +526,110 @@ impl Source {
                 all.collapsed += part.collapsed;
                 all.mirrored += part.mirrored;
             }
-            deferred |= lite.indices.len() != fine.indices.len();
-            let mut piece = append(&mut pack.stream, lite)?;
-            let info = append(&mut pack.detail, fine)?;
+            if batch.mergeable && !atlas {
+                welded_vertices += optimize::weld(&mut batch.fine);
+            }
+            let cap = chunk_caps[slot];
+            let planned = if cap > 1 {
+                optimize::plan_chunks(&batch.fine, matrix, cap)
+            } else {
+                None
+            };
+            if let Some(chunks) = planned {
+                let (packed_verts, fine_chunks) =
+                    optimize::pack_shared_chunks(&batch.fine.vertices, chunks)?;
+                chunked_batches += 1;
+                total_chunks += fine_chunks.len();
+                for ids in &fine_chunks {
+                    let mut c_lo = Vec3::splat(f32::MAX);
+                    let mut c_hi = Vec3::splat(-f32::MAX);
+                    for &idx in ids {
+                        let p = matrix.transform_point3(Vec3::from_array(
+                            packed_verts[idx as usize].pos,
+                        ));
+                        c_lo = c_lo.min(p);
+                        c_hi = c_hi.max(p);
+                    }
+                    if c_lo.x <= c_hi.x {
+                        max_chunk_span = max_chunk_span.max((c_hi - c_lo).max_element());
+                    }
+                }
+                let same_lod = batch.lite.indices.len() == batch.fine.indices.len();
+                if same_lod {
+                    let pieces = append_shared(
+                        &mut pack.stream,
+                        packed_verts.clone(),
+                        &fine_chunks,
+                        &batch.fine,
+                    )?;
+                    let infos = append_shared(
+                        &mut pack.detail,
+                        packed_verts,
+                        &fine_chunks,
+                        &batch.fine,
+                    )?;
+                    for (piece, info) in pieces.into_iter().zip(infos) {
+                        high.push([info.first, info.count]);
+                        pack.model.pieces.push(piece);
+                    }
+                } else {
+                    deferred = true;
+                    let chunk_tris: Vec<usize> =
+                        fine_chunks.iter().map(|ids| ids.len() / 3).collect();
+                    let fine_tris: usize = chunk_tris.iter().sum();
+                    let budgets = optimize::allocate_coarse_budgets(
+                        &chunk_tris,
+                        batch.coarse_budget.min(fine_tris),
+                    );
+                    let mut scratch = vec![u32::MAX; packed_verts.len()];
+                    let mut coarse_pieces = Vec::with_capacity(fine_chunks.len());
+                    for (chunk_ids, &chunk_budget) in fine_chunks.iter().zip(&budgets) {
+                        let chunk_fine = optimize::extract_chunk_piece(
+                            &packed_verts,
+                            chunk_ids,
+                            &batch.fine,
+                            &mut scratch,
+                        );
+                        let mut chunk_lite = reduce(&chunk_fine, chunk_budget, true)?;
+                        optimize::weld(&mut chunk_lite);
+                        optimize::reorder(&mut chunk_lite)?;
+                        coarse_pieces.push(append(&mut pack.stream, chunk_lite)?);
+                    }
+                    let infos = append_shared(
+                        &mut pack.detail,
+                        packed_verts,
+                        &fine_chunks,
+                        &batch.fine,
+                    )?;
+                    for (mut piece, info) in coarse_pieces.into_iter().zip(infos) {
+                        piece.detail_morph = info.morph;
+                        for k in 0..3 {
+                            piece.min[k] = piece.min[k].min(info.min[k]);
+                            piece.max[k] = piece.max[k].max(info.max[k]);
+                        }
+                        high.push([info.first, info.count]);
+                        pack.model.pieces.push(piece);
+                    }
+                }
+                continue;
+            }
+            let same_lod = batch.lite.indices.len() == batch.fine.indices.len();
+            if batch.mergeable
+                && !atlas
+                && (batch.combined || batch.fine.indices.len() / 3 >= 1_024)
+            {
+                optimize::reorder(&mut batch.fine)?;
+                if same_lod {
+                    batch.lite = batch.fine.clone();
+                } else {
+                    batch.lite.comb();
+                    optimize::weld(&mut batch.lite);
+                    optimize::reorder(&mut batch.lite)?;
+                }
+            }
+            deferred |= !same_lod;
+            let mut piece = append(&mut pack.stream, batch.lite)?;
+            let info = append(&mut pack.detail, batch.fine)?;
             piece.detail_morph = info.morph;
             for k in 0..3 {
                 piece.min[k] = piece.min[k].min(info.min[k]);
@@ -490,6 +665,23 @@ impl Source {
         if pack.stream.indices.len() / 3 > coarse + coarse / 10 {
             self.warnings.insert("Surface islands constrained coarse simplification. See coarseTriangles for the delivered count.".into());
         }
+        let delivered_triangles = pack.detail.indices.len().max(pack.stream.indices.len()) / 3;
+        let cluster_eligible = pack.model.rig.morphs.is_empty()
+            && pack.model.pieces.iter().all(|p| {
+                p.morph.is_none()
+                    && !p.material.blend
+                    && !(p.material.color[3] < 0.9999 && p.material.cutoff == 0.)
+                    && !p.material.shading.is_some_and(|s| s.transmission() > 0.)
+            });
+        if settings.get("clustered").is_none()
+            && cluster_eligible
+            && delivered_triangles >= art::refinement::ADVICE_MODEL_TRIANGLES
+        {
+            self.warnings.insert(format!(
+                "Dense non-clustered model delivers {delivered_triangles} triangles (>= {}). Set settings.clustered to true or \"auto\" (or run models.refinement mode:\"on\") if placed in dense near-camera scenes.",
+                art::refinement::ADVICE_MODEL_TRIANGLES
+            ));
+        }
         let rig = &pack.model.rig;
         let clips = rig
             .clips
@@ -500,10 +692,20 @@ impl Source {
             })
             .collect::<Vec<_>>();
         let mut report = json!({"file":file,"importer":2,"materials":self.material_names,"textureLayers":self.maps.len(),
-            "inputTriangles":self.triangles,"triangles":pack.detail.indices.len().max(pack.stream.indices.len())/3,"coarseTriangles":pack.stream.indices.len()/3,
+            "inputTriangles":self.triangles,"triangles":delivered_triangles,"coarseTriangles":pack.stream.indices.len()/3,
             "vertices":pack.detail.vertices.len().max(pack.stream.vertices.len()),"parts":pack.model.pieces.len(),
             "inputParts":source_pieces,"nodes":source_nodes,"runtimeNodes":rig.nodes.len(),"skins":rig.skins.len(),"joints":rig.joint_count(),"clips":clips,
             "min":lo.to_array(),"max":hi.to_array(),"size":(hi-lo).to_array(),"meters":true,"warnings":self.warnings});
+        if welded_vertices > 0 {
+            report["weldedVertices"] = json!(welded_vertices);
+        }
+        if chunked_batches > 0 {
+            report["spatialChunks"] = json!({
+                "batches": chunked_batches,
+                "chunks": total_chunks,
+                "maxSpanMetres": (max_chunk_span * 100.0).round() / 100.0
+            });
+        }
         if !self.lightmaps.is_empty() {
             report["lightmaps"] = json!(self.lightmaps);
         }
@@ -646,6 +848,28 @@ fn append(stream: &mut Stream, mut p: RawPiece) -> Result<Piece> {
     piece.tress = p.tress;
     piece.morph = morph;
     Ok(piece)
+}
+fn append_shared(
+    stream: &mut Stream,
+    vertices: Vec<ModelVertex>,
+    chunks: &[Vec<u32>],
+    template: &RawPiece,
+) -> Result<Vec<Piece>> {
+    debug_assert!(template.targets.is_empty());
+    let base = stream.vertices.len() as u32;
+    stream.vertices.extend(vertices);
+    let mut out = Vec::with_capacity(chunks.len());
+    for ids in chunks {
+        let first = stream.indices.len();
+        stream.indices.extend(ids.iter().map(|&i| base + i));
+        let mut piece = Piece::measure(stream, first).map_err(anyhow::Error::msg)?;
+        piece.node = template.node;
+        piece.skin = template.skin;
+        piece.material = template.material;
+        piece.tress = template.tress;
+        out.push(piece);
+    }
+    Ok(out)
 }
 fn reduce(piece: &RawPiece, limit: usize, coarse: bool) -> Result<RawPiece> {
     simplify_piece(piece, limit, coarse, false)

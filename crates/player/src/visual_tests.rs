@@ -616,3 +616,76 @@ fn static_opaque_parts_are_traced_and_flag_their_proxies() {
     let glows: Vec<_> = plan.proxies.iter().map(|b| (b.min[3] == still, b.max[3] < 0.)).collect();
     assert!(!glows.is_empty() && glows.iter().all(|&(mine, flagged)| mine == flagged));
 }
+
+#[test]
+fn chunked_static_model_culls_sky_view_shadows_and_material_demand_and_sorts_front_to_back() {
+    let p = project(json!([
+        {"id":"village","name":"Village","components":{"Visual":{"kind":"model","asset":"village"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    let mut pieces = Vec::new();
+    // Place 4 textured opaque ground chunks in far-to-near order to prove
+    // front-to-back sorting actively reorders draws:
+    //  0: far-front   (z = -180, beyond close shadow range 75 m)
+    //  1: mid-front   (z = -50)
+    //  2: near-front  (z = -15)
+    //  3: behind-cam  (z = +40)
+    for (idx, z) in [-180.0f32, -50.0, -15.0, 40.0].into_iter().enumerate() {
+        let first = g.indices.len();
+        let x0 = idx as f32 * 0.1;
+        for pos in [
+            vec3(-5. + x0, 0., z - 5.),
+            vec3(5. + x0, 0., z - 5.),
+            vec3(0. + x0, 0.2, z + 5.),
+        ] {
+            g.indices.push(g.vertices.len() as u32);
+            g.vertices.push(ModelVertex::new(pos, Vec3::Y, Vec2::ZERO));
+        }
+        let mut piece = Piece::measure(&g, first).unwrap();
+        piece.material.texture = Some(0);
+        pieces.push(piece);
+    }
+    m.materials.push(material::Layer {
+        id: "stone".into(),
+        slot: 0,
+        flags: material::MODEL,
+        ..Default::default()
+    });
+    m.visuals.models.push(Model {
+        source: "village".into(),
+        pieces,
+        ..Default::default()
+    });
+    m.visuals.slots = vec![0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    // 1. Looking straight up at empty sky from y = 2: 0 forward draws, 0 material demand,
+    //    and the 180 m chunk is excluded from close shadows.
+    let eye = vec3(0., 2., 0.);
+    let sky = View {
+        eye,
+        clip: Mat4::perspective_rh(0.85, 1.78, 0.1, 350.) * Mat4::look_at_rh(eye, eye + Vec3::Y * 100., Vec3::NEG_Z),
+        px: 760.,
+        compact: false,
+    };
+    plan.extract(&m.visuals, &sky, 0., true, false, 128, None, |_| None);
+    assert_eq!(plan.opaque.draws.len(), 0);
+    assert_eq!(plan.stats.submitted, 0);
+    assert_eq!(plan.demand.scores[0], 0.);
+    // Only the 3 chunks within 75 m shadow range (z = -15, -50, +40) cast near shadows; z = -180 is culled.
+    assert_eq!(plan.stats.shadow, 3);
+    // 2. Looking along -Z: behind-camera chunk (+40) is culled; the 3 visible chunks
+    //    (-15, -50, -180) draw in front-to-back order!
+    let forward = View {
+        eye,
+        clip: Mat4::perspective_rh(0.85, 1.78, 0.1, 350.) * Mat4::look_at_rh(eye, vec3(0., 2., -100.), Vec3::Y),
+        px: 760.,
+        compact: false,
+    };
+    plan.extract(&m.visuals, &forward, 0., false, false, 128, None, |_| None);
+    assert_eq!(plan.stats.submitted, 3);
+    assert!(plan.demand.scores[0] > 0.);
+    let starts: Vec<u32> = plan.opaque.draws.iter().map(|d| d.indices.start).collect();
+    // Sorted front-to-back: Piece 2 (first=6, z=-15), Piece 1 (first=3, z=-50), Piece 0 (first=0, z=-180)
+    assert_eq!(starts, [6, 3, 0]);
+}

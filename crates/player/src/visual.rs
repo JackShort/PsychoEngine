@@ -476,40 +476,76 @@ struct Batch {
 impl Batch {
     fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
         self.draws.clear();
+        self.starts = [0; 3];
         if transparent {
             self.pending
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
-        } else {
-            self.pending.sort_unstable_by_key(|p| (p.program, p.start));
+            for item in self.pending.drain(..) {
+                let start = instances.len() as u32;
+                instances.push(item.object);
+                if let Some(last) = self.draws.last_mut() {
+                    if last.indices.start == item.start {
+                        last.instances.end += 1;
+                        continue;
+                    }
+                }
+                self.draws.push(Draw {
+                    indices: item.start..item.start + item.count,
+                    instances: start..start + 1,
+                });
+            }
+            self.starts = [0, self.draws.len(), self.draws.len()];
+            return;
         }
+        // Group identical (program, index-range) items to preserve GPU instancing,
+        // then order draw groups front-to-back within each forward program so
+        // nearby static chunks populate depth before distant ones.
+        self.pending.sort_unstable_by(|a, b| {
+            a.program
+                .cmp(&b.program)
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| a.distance.total_cmp(&b.distance))
+        });
+        let mut groups: Vec<(Program, f32, u32, u32, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            let p = &self.pending[i];
+            let mut end = i + 1;
+            while end < self.pending.len()
+                && self.pending[end].program == p.program
+                && self.pending[end].start == p.start
+            {
+                end += 1;
+            }
+            groups.push((p.program, p.distance, p.start, p.count, i, end));
+            i = end;
+        }
+        groups.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         let mut program = Program::Plain;
-        self.starts = [0; 3];
-        for item in self.pending.drain(..) {
-            let start = instances.len() as u32;
-            instances.push(item.object);
-            // The first piece of each program starts a draw of its own, so
-            // no draw holds pieces of two programs.
-            let first = !transparent && item.program != program;
-            if first {
-                for p in program as usize + 1..=item.program as usize {
+        for (prog, _, first_index, count, begin, end) in groups {
+            if prog != program {
+                for p in program as usize + 1..=prog as usize {
                     self.starts[p] = self.draws.len();
                 }
-                program = item.program;
+                program = prog;
             }
-            if let Some(last) = self.draws.last_mut() {
-                if last.indices.start == item.start && !first {
-                    last.instances.end += 1;
-                    continue;
-                }
+            let inst_start = instances.len() as u32;
+            for item in &self.pending[begin..end] {
+                instances.push(item.object);
             }
             self.draws.push(Draw {
-                indices: item.start..item.start + item.count,
-                instances: start..start + 1,
+                indices: first_index..first_index + count,
+                instances: inst_start..instances.len() as u32,
             });
         }
         for p in program as usize + 1..3 {
             self.starts[p] = self.draws.len();
         }
+        self.pending.clear();
     }
     /// The opaque draws of one program.
     fn of(&self, program: Program) -> &[Draw] {
@@ -894,7 +930,7 @@ impl Planner {
                 let view = sight.nearest(center, r + travel + 0.05);
                 if sight.views().len() > 1 { self.demand.aim(view.clip); }
                 let distance = center.distance(view.eye);
-                let visible = sight.visible(center, r + travel + 0.05);
+                let visible = sight.visible_box(bounds.lo, bounds.hi, travel + 0.05);
                 let last_high=part.high;
                 let px = 2. * r * view.px / (distance - 0.3 * r).max(0.05);
                 let away = center.distance(self.focus);
@@ -1060,12 +1096,25 @@ impl Planner {
                             push(b, volume.coverage,Some(volume.rest))
                         }
                     }
-                    if !visible && !shadow && distant == [false; 2] {
+                    let bc = b.center();
+                    let br = b.radius();
+                    let piece_visible = show && visible && sight.visible_box(b.lo, b.hi, travel + 0.04);
+                    let piece_away = bc.distance(self.focus);
+                    let piece_shadow = shadow
+                        && casts
+                        && (sight.distance(bc) <= 140. + br + travel
+                            || self.pair > 0. && piece_away <= self.pair + br + travel);
+                    let piece_distant = [0, 1].map(|layer| {
+                        distant[layer]
+                            && casts
+                            && piece_away <= self.reach[layer] + br + travel
+                    });
+                    if !piece_visible && !piece_shadow && piece_distant == [false; 2] {
                         self.stats.culled += 1;
                         continue;
                     }
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
-                    if visible {
+                    if piece_visible {
                         self.demand.include(b, travel, opacity, response.texture,
                             response.emissive_map.filter(|_| glow.max_element() > 0.));
                         // A relief map is read where its colour map is.
@@ -1125,12 +1174,12 @@ impl Planner {
                     } else {
                         (piece.first, piece.count)
                     };
-                    if show && visible && sight.visible(b.center(), b.radius() + travel + 0.04) {
+                    if piece_visible {
                         let program = Program::of(shading.family as usize, relief.is_some());
                         let item = Pending {
                             start,
                             count,
-                            distance: b.center().distance_squared(view.eye),
+                            distance: bc.distance_squared(view.eye),
                             object,
                             program,
                         };
@@ -1178,7 +1227,7 @@ impl Planner {
                     } else {
                         self.stats.culled += 1;
                     }
-                    if shadow && casts {
+                    if piece_shadow {
                         if let Some(keys)=&mut self.shadow_keys {
                             // Track draw data that can affect depth, including
                             // alpha testing and LOD. A previous matrix never
@@ -1201,13 +1250,13 @@ impl Planner {
                                 hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
                             }
                             for v in [opacity,cutoff,repeat,object.response.w]{hash.write_u32(v.to_bits())}
-                            keys.push(crate::shadows::Caster{center:b.center(),radius:b.radius()+travel,
+                            keys.push(crate::shadows::Caster{center:bc,radius:br+travel,
                                 stamp:hash.finish()});
                         }
                         self.shadow.pending.push(Pending {
                             start,
                             count,
-                            distance,
+                            distance: bc.distance_squared(view.eye),
                             object,
                             program: Program::Plain,
                         });
@@ -1215,8 +1264,8 @@ impl Planner {
                         self.stats.shadow_triangles += count as usize / 3;
                     }
                     for layer in 0..2 {
-                        if distant[layer] && casts {
-                            self.distant[layer].pending.push(Pending { start, count, distance, object, program: Program::Plain });
+                        if piece_distant[layer] {
+                            self.distant[layer].pending.push(Pending { start, count, distance: piece_away, object, program: Program::Plain });
                         }
                     }
                 }
