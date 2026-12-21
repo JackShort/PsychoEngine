@@ -221,7 +221,7 @@ pub(crate) struct Timer {
     set: QuerySet,
     range: Buffer,
     count: u32,
-    frames: Vec<u32>,
+    frames: Vec<(u32, u32)>,
     period: f32,
     overlay: Shared<Option<(u32, f32)>>,
     extensions: Shared<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>,
@@ -229,6 +229,7 @@ pub(crate) struct Timer {
     ready: Shared<Vec<f32>>,
     summary: Shared<Option<FrameTimingSummary>>,
     detail: Option<Shared<Vec<f64>>>,
+    prev_begin: Shared<Vec<u64>>,
 }
 impl Timer {
     pub fn new(d: &Device, q: &w::Queue) -> Option<Self> {
@@ -258,6 +259,7 @@ impl Timer {
             overlay: Shared::default(),
             extensions: Shared::default(),
             lighting: Shared::default(),
+            prev_begin: Shared::default(),
         })
     }
     pub fn compute(&self, i: u32) -> w::ComputePassTimestampWrites<'_> {
@@ -279,8 +281,9 @@ impl Timer {
         cmd: &mut w::CommandEncoder,
         d: &Device,
         frame: u32,
+        encoded: u32,
     ) -> Option<Buffer> {
-        self.frames.push(frame);
+        self.frames.push((frame, encoded));
         cmd.resolve_query_set(
             &self.set,
             0..QUERIES,
@@ -308,6 +311,7 @@ impl Timer {
         let result = self.ready.clone();
         let summary = self.summary.clone();
         let detail = self.detail.clone();
+        let prev_begin = self.prev_begin.clone();
         let self_period = f64::from(self.period);
         let scale = self.period / 1_000_000.;
         let frames = std::mem::take(&mut self.frames);
@@ -320,86 +324,142 @@ impl Timer {
                 return;
             };
             let mut list = result.borrow_mut();
-            for (row, n) in view.chunks_exact(STRIDE as usize).zip(frames) {
+            let mut prev = prev_begin.borrow_mut();
+            if prev.len() < QUERIES as usize / 2 {
+                prev.resize(QUERIES as usize / 2, 0);
+            }
+            for (row, (n, encoded)) in view.chunks_exact(STRIDE as usize).zip(frames) {
                 let t = |i: usize| u64::from_le_bytes(row[8 * i..8 * i + 8].try_into().unwrap());
                 // A backend may omit the timestamps of an empty compute pass
-                // (for example a scene with no occlusion clusters). Keep valid
-                // later samples while labelling the absent pass explicitly.
-                let Some(start) = (0..=PAIRS as usize).map(|i| t(i * 2)).find(|v| *v != 0) else {
-                    continue;
+                // (for example a scene with no occlusion clusters) or execute
+                // independent render/compute passes concurrently (e.g. Metal
+                // starting shadow or GI passes ahead of an empty cull pass).
+                // Track each pair's prior begin timestamp so stale QuerySet
+                // slots cannot masquerade as current-frame samples, and take
+                // `start` as the earliest fresh begin across the frame.
+                let ran = |i: usize| i >= PAIRS as usize || (encoded & (1u32 << i)) != 0;
+                let fresh = |pair: usize, prev: &[u64]| -> Option<(u64, u64)> {
+                    let (a, b) = (t(2 * pair), t(2 * pair + 1));
+                    (a != 0 && b >= a && a != prev[pair]).then_some((a, b))
                 };
-                let mut end = t(2 * PAIRS as usize - 1);
-                let (ui0, ui1) = (t(2 * PAIRS as usize), t(2 * PAIRS as usize + 1));
+                let mut end = if ran(PAIRS as usize - 1) {
+                    t(2 * PAIRS as usize - 1)
+                } else {
+                    0
+                };
+                let ui = fresh(PAIRS as usize, &prev).filter(|&(a, b)| b > a);
+                if let Some((_, ui1)) = ui {
+                    end = end.max(ui1);
+                }
+                let mut start = u64::MAX;
+                for i in 0..PAIRS as usize {
+                    if ran(i)
+                        && let Some((a, b)) = fresh(i, &prev)
+                        && (end == 0 || b <= end)
+                    {
+                        start = start.min(a);
+                    }
+                }
+                for i in 0..LIGHTING_PAIRS {
+                    let pair = LOCAL_QUERIES as usize / 2 + i;
+                    if let Some((a, b)) = fresh(pair, &prev)
+                        && b > a
+                        && (end == 0 || b <= end)
+                    {
+                        start = start.min(a);
+                    }
+                }
+                if let Some((ui0, _)) = ui {
+                    start = start.min(ui0);
+                }
+                if start == u64::MAX {
+                    for pair in 0..QUERIES as usize / 2 {
+                        let a = t(2 * pair);
+                        if a != 0 {
+                            prev[pair] = a;
+                        }
+                    }
+                    continue;
+                }
                 let mut ui_ms = None;
-                if ui0 >= start && ui1 > ui0 {
+                if let Some((ui0, ui1)) = ui
+                    && ui0 >= start
+                {
                     let ms = (ui1 - ui0) as f32 * scale;
                     *overlay.borrow_mut() = Some((n, ms));
                     ui_ms = Some(ms);
-                    end = end.max(ui1);
                 }
                 for (i, slot) in extensions.borrow_mut().iter_mut().enumerate() {
-                    let pair=11+i+usize::from(i>=6);
-                    let a=t(2*pair);
-                    let b=t(2*pair+1);
-                    *slot = if a != 0 && a >= start && b > a && b <= end {
-                        Some((n, (b - a) as f32 * scale))
-                    } else {
-                        None
-                    };
+                    let pair = 11 + i + usize::from(i >= 6);
+                    *slot = fresh(pair, &prev)
+                        .filter(|&(a, b)| a >= start && b > a && b <= end)
+                        .map(|(a, b)| (n, (b - a) as f32 * scale));
                 }
                 for (i, slot) in lighting.borrow_mut().iter_mut().enumerate() {
                     let pair = LOCAL_QUERIES as usize / 2 + i;
-                    let (a, b) = (t(2 * pair), t(2 * pair + 1));
-                    *slot = (a != 0 && a >= start && b > a).then(|| (n, (b - a) as f32 * scale));
+                    *slot = fresh(pair, &prev)
+                        .filter(|&(a, b)| a >= start && b > a && b <= end)
+                        .map(|(a, b)| (n, (b - a) as f32 * scale));
                 }
-                if end <= start {
-                    continue;
-                }
-                let interval = |i: usize| {
-                    let (a, b) = (t(2 * i), t(2 * i + 1));
-                    let z = t(TIMELINE_QUERIES as usize);
-                    let last = t(TIMELINE_QUERIES as usize+1);
-                    if i == 5 && z >= start && z <= last && last <= a {(z,b)} else {(a,b)}
-                };
-                if let Some(spans) = &detail {
-                    // Preserve relative offsets for the GPU lane. Never convert
-                    // device ticks into a CPU time domain without calibration.
-                    let mut spans = spans.borrow_mut();
-                    let width = TIMELINE_QUERIES as usize + 2;
-                    if spans.len() >= width * 512 {
-                        spans.drain(..width * 32);
-                    }
-                    spans.push(n as f64);
-                    spans.push(start as f64 * (self_period / 1_000_000.));
-                    for i in 0..TIMELINE_QUERIES as usize/2 {
-                        let (a, b) = interval(i);
-                        if a >= start && b >= a {
-                            spans.push((a - start) as f64 * scale as f64);
-                            spans.push((b - a) as f64 * scale as f64);
+                if end > start {
+                    let interval = |i: usize| {
+                        let (a, b) = (t(2 * i), t(2 * i + 1));
+                        let z = t(TIMELINE_QUERIES as usize);
+                        let last = t(TIMELINE_QUERIES as usize + 1);
+                        if i == 5 && z >= start && z <= last && last <= a {
+                            (z, b)
                         } else {
-                            spans.extend_from_slice(&[f64::NAN, f64::NAN]);
+                            (a, b)
+                        }
+                    };
+                    if let Some(spans) = &detail {
+                        // Preserve relative offsets for the GPU lane. Never convert
+                        // device ticks into a CPU time domain without calibration.
+                        let mut spans = spans.borrow_mut();
+                        let width = TIMELINE_QUERIES as usize + 2;
+                        if spans.len() >= width * 512 {
+                            spans.drain(..width * 32);
+                        }
+                        spans.push(n as f64);
+                        spans.push(start as f64 * (self_period / 1_000_000.));
+                        for i in 0..TIMELINE_QUERIES as usize / 2 {
+                            let (a, b) = interval(i);
+                            if ran(i) && a != 0 && a != prev[i] && a >= start && b >= a {
+                                spans.push((a - start) as f64 * scale as f64);
+                                spans.push((b - a) as f64 * scale as f64);
+                            } else {
+                                spans.extend_from_slice(&[f64::NAN, f64::NAN]);
+                            }
                         }
                     }
-                }
-                if list.len() >= 12 * 512 {
-                    list.drain(..12 * 32);
-                }
-                let total_ms = (end - start) as f32 * scale;
-                list.push(n as f32);
-                list.push(total_ms);
-                let mut intervals = [None; PAIRS as usize];
-                for i in 0..PAIRS as usize {
-                    let (a, b) = interval(i);
-                    if a != 0 && a >= start && b >= a {
-                        intervals[i] = Some(((a - start) as f32 * scale, (b - start) as f32 * scale));
+                    if list.len() >= 12 * 512 {
+                        list.drain(..12 * 32);
                     }
-                    list.push(if a != 0 && b >= a {
-                        (b - a) as f32 * scale
-                    } else {
-                        f32::NAN
-                    });
+                    let total_ms = (end - start) as f32 * scale;
+                    list.push(n as f32);
+                    list.push(total_ms);
+                    let mut intervals = [None; PAIRS as usize];
+                    for i in 0..PAIRS as usize {
+                        if !ran(i) {
+                            list.push(if i == 1 || i == 2 { 0.0 } else { f32::NAN });
+                            continue;
+                        }
+                        let (a, b) = interval(i);
+                        if a != 0 && a != prev[i] && a >= start && b >= a {
+                            intervals[i] = Some(((a - start) as f32 * scale, (b - start) as f32 * scale));
+                            list.push((b - a) as f32 * scale);
+                        } else {
+                            list.push(f32::NAN);
+                        }
+                    }
+                    *summary.borrow_mut() = Some(analyze_frame_passes(n, total_ms, intervals, ui_ms));
                 }
-                *summary.borrow_mut() = Some(analyze_frame_passes(n, total_ms, intervals, ui_ms));
+                for pair in 0..QUERIES as usize / 2 {
+                    let a = t(2 * pair);
+                    if a != 0 {
+                        prev[pair] = a;
+                    }
+                }
             }
             drop(view);
             reader.unmap();

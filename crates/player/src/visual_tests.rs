@@ -689,3 +689,133 @@ fn chunked_static_model_culls_sky_view_shadows_and_material_demand_and_sorts_fro
     // Sorted front-to-back: Piece 2 (first=6, z=-15), Piece 1 (first=3, z=-50), Piece 0 (first=0, z=-180)
     assert_eq!(starts, [6, 3, 0]);
 }
+
+#[test]
+fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_casters() {
+    use crate::cascades::{Action, CASCADES, DETAIL_CASCADE, DETAIL_WIDTH, Frustum, matrix, reach};
+    let sun = vec3(0.54, 0.91, 0.34).normalize();
+    let side = sun.cross(Vec3::Y).normalize();
+    // Place casters at: center (detail+near+far+dist), 7m sideways (near+far+dist),
+    // 40m sideways (far+dist), 200m sideways (dist1 only), plus a driven fading tree
+    // at 6m sideways and a skinned character at 5m sideways.
+    let p_mid = side * 7.;
+    let p_far = side * 40.;
+    let p_wide = side * 200.;
+    let p_tree = side * 6.;
+    let p_actor = side * 5.;
+    let proj = project(json!([
+        {"id":"center","name":"Center","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"box"}}},
+        {"id":"mid","name":"Mid","components":{"Transform":{"translation":[p_mid.x,0,p_mid.z]},"Visual":{"kind":"model","asset":"box"}}},
+        {"id":"far","name":"Far","components":{"Transform":{"translation":[p_far.x,0,p_far.z]},"Visual":{"kind":"model","asset":"box"}}},
+        {"id":"wide","name":"Wide","components":{"Transform":{"translation":[p_wide.x,0,p_wide.z]},"Visual":{"kind":"model","asset":"box"}}},
+        {"id":"tree","name":"Tree","components":{"Driver":{},"Transform":{"translation":[p_tree.x,0,p_tree.z]},"Visual":{"kind":"model","asset":"box"}}},
+        {"id":"actor","name":"Actor","components":{"Driver":{},"Transform":{"translation":[p_actor.x,0,p_actor.z]},"Visual":{"kind":"model","asset":"rig","clip":"move"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "box");
+    triangle(&mut m, &mut g, "rig");
+    let rig = &mut m.visuals.models[1];
+    rig.pieces[0].skin = Some(0);
+    rig.rig.nodes.push(Node::default());
+    rig.rig.skins.push(Skin { joints: vec![0], inverse: vec![Mat4::IDENTITY.to_cols_array()] });
+    rig.rig.clips.push(Clip {
+        name: "move".into(),
+        length: 1.,
+        channels: vec![Channel { node: 0, path: Path::Translation, curve: Curve::Linear, first: 0, count: 2 }],
+    });
+    g.keys = vec![Key { time: 0., value: [0.; 4] }, Key { time: 1., value: [0., 0.5, 0., 0.] }];
+    m.visuals.slots = vec![0, 0, 0, 0, 0, 1];
+    let mut plan = Planner::new(&proj, &m, &mut g).unwrap();
+    let frustums = [
+        Frustum::from_clip(matrix(Vec3::ZERO, sun, 18., 2048, 118.)),
+        Frustum::from_clip(matrix(Vec3::ZERO, sun, 148., 2048, 118.)),
+        Frustum::from_clip(matrix(Vec3::ZERO, sun, 384., 2048, reach(384.))),
+        Frustum::from_clip(matrix(Vec3::ZERO, sun, 1024., 2048, reach(1024.))),
+        Frustum::from_clip(matrix(Vec3::ZERO, sun, DETAIL_WIDTH, 2048, 118.)),
+    ];
+    plan.sun_frustums = Some(frustums);
+    let mut tree_pose = Presentation { translation: [p_tree.x, 0., p_tree.z], opacity: 1., ..Default::default() };
+    let mut actor_pose = Presentation { translation: [p_actor.x, 0., p_actor.z], clip: Some("move".into()), seconds: 0.1, ..Default::default() };
+
+    // Frame 0 (reset): verify strict per-cascade frustum culling.
+    plan.extract(&m.visuals, &camera(), 0., true, false, 64, None, |id| match id {
+        "tree" => Some(tree_pose.clone()),
+        "actor" => Some(actor_pose.clone()),
+        _ => None,
+    });
+    // Detail (8 m, half=4 m): only `center` hits; mid(7m), far(40m), wide(200m), tree(6m), actor(5m) are culled!
+    assert_eq!((plan.sun_static_count[DETAIL_CASCADE], plan.sun_dynamic_count[DETAIL_CASCADE]), (1, 0));
+    // Near (18 m, half=9 m): center + mid + tree static (3), actor dynamic (1); far(40m) and wide(200m) culled!
+    assert_eq!((plan.sun_static_count[0], plan.sun_dynamic_count[0]), (3, 1));
+    // Far (148 m, half=74 m): center + mid + far + tree static (4), actor dynamic (1); wide(200m) culled!
+    assert_eq!((plan.sun_static_count[1], plan.sun_dynamic_count[1]), (4, 1));
+    // Distant 0 (384 m, half=192 m): wide(200m) still culled!
+    assert_eq!((plan.sun_static_count[2], plan.sun_dynamic_count[2]), (4, 1));
+    // Distant 1 (1024 m, half=512 m): all 5 static + 1 dynamic hit!
+    assert_eq!((plan.sun_static_count[3], plan.sun_dynamic_count[3]), (5, 1));
+    let h0_static = plan.sun_static_hash;
+    let h0_dynamic = plan.sun_dynamic_hash;
+    plan.commit_shadow_batches([Action::Full; CASCADES]);
+    assert_eq!(plan.sun_unique_drawn, 6);
+
+    // Frame 1: actor animates (`seconds: 0.2`) while static scene & tree stay unchanged.
+    actor_pose.seconds = 0.2;
+    plan.extract(&m.visuals, &camera(), 0.1, false, false, 64, None, |id| match id {
+        "tree" => Some(tree_pose.clone()),
+        "actor" => Some(actor_pose.clone()),
+        _ => None,
+    });
+    assert_eq!(plan.sun_static_hash, h0_static, "animating actor must not dirty static hash");
+    assert_eq!(plan.sun_dynamic_hash[DETAIL_CASCADE], h0_dynamic[DETAIL_CASCADE], "culled actor must not dirty detail");
+    for k in 0..4 {
+        assert_ne!(plan.sun_dynamic_hash[k], h0_dynamic[k], "animating actor must dirty dynamic hash of cascade {k}");
+    }
+    // Skip detail, compose near..dist1: zero static shadow instances committed!
+    let base_instances = plan.instances.len();
+    plan.commit_shadow_batches([
+        Action::ComposeOverStatic,
+        Action::ComposeOverStatic,
+        Action::ComposeOverStatic,
+        Action::ComposeOverStatic,
+        Action::Skip,
+    ]);
+    assert_eq!(plan.instances.len() - base_instances, 4, "only 4 dynamic actor instances should be committed");
+    assert_eq!(plan.sun_unique_drawn, 1);
+    assert_eq!(plan.sun_drawn_parts[DETAIL_CASCADE], 0);
+
+    // Frame 2: driven tree begins fading (`opacity: 0.7`) -> immediately invalidates static hash
+    // and promotes tree to dynamic so subsequent fade frames reuse static cache!
+    tree_pose.opacity = 0.7;
+    plan.extract(&m.visuals, &camera(), 0.2, false, false, 64, None, |id| match id {
+        "tree" => Some(tree_pose.clone()),
+        "actor" => Some(actor_pose.clone()),
+        _ => None,
+    });
+    for k in 0..4 {
+        assert_ne!(plan.sun_static_hash[k], h0_static[k], "fading tree must immediately invalidate static hash of cascade {k}");
+        assert_eq!(plan.sun_dynamic_count[k], 2, "fading tree must promote to dynamic in cascade {k}");
+    }
+    let h_after_promote_static = plan.sun_static_hash;
+    let h_fade_70_dynamic = plan.sun_dynamic_hash;
+
+    // Frame 3: tree keeps fading (`opacity: 0.4`) -> static hash holds steady, dynamic hash updates!
+    tree_pose.opacity = 0.4;
+    plan.extract(&m.visuals, &camera(), 0.3, false, false, 64, None, |id| match id {
+        "tree" => Some(tree_pose.clone()),
+        "actor" => Some(actor_pose.clone()),
+        _ => None,
+    });
+    assert_eq!(plan.sun_static_hash, h_after_promote_static);
+    assert_ne!(plan.sun_dynamic_hash[0], h_fade_70_dynamic[0]);
+
+    // Frame 4: tree fades completely away (`opacity: 0.0`) -> dynamic count drops back to 1 (no stale shadow!).
+    tree_pose.opacity = 0.0;
+    plan.extract(&m.visuals, &camera(), 0.4, false, false, 64, None, |id| match id {
+        "tree" => Some(tree_pose.clone()),
+        "actor" => Some(actor_pose.clone()),
+        _ => None,
+    });
+    assert_eq!(plan.sun_static_hash, h_after_promote_static);
+    assert_eq!(plan.sun_dynamic_count[0], 1);
+}

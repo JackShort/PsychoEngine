@@ -146,6 +146,80 @@ impl Resources{
  pub fn rewind(&self,q:&w::Queue){
     q.write_buffer(&self.commands,0,bytemuck::cast_slice(&[0u32,1,0,0,0,0,0,0,0,0,0,0]));
  }
+ pub fn set_sun_cascades(
+    &mut self,
+    frustums:[crate::cascades::Frustum;crate::cascades::CASCADES],
+    focus:Vec3,
+    pair:f32,
+    local_shadows:bool,
+ ) {
+    self.instances.focus=focus;
+    self.instances.pair=pair;
+    self.instances.set_sun_cascades(frustums,local_shadows);
+    if let Some(v)=&mut self.visuals{
+        v.set_sun_cascades(frustums,focus,pair);
+    }
+ }
+ pub(crate) fn shadow_state(
+    &self,
+    cast:&Cast,
+    frustums:&[crate::cascades::Frustum;crate::cascades::CASCADES],
+    wind_strength:f32,
+    seconds:f32,
+ ) -> crate::render::ShadowState {
+    let mut state=crate::render::ShadowState::default();
+    let wind=wind_strength!=0.&&(self.shadow_count>0||self.instances.count>0);
+    state.wind=wind;
+    if let Some(v)=&self.visuals{
+        let (sh,sc,dh,dc)=v.sun_shadow_hashes();
+        state.static_hashes=sh;
+        state.static_counts=sc;
+        state.dynamic_hashes=dh;
+        state.dynamic_counts=dc;
+    }
+    let wind_mix=if wind{
+        ((wind_strength.to_bits() as u64)<<32)|(seconds.to_bits() as u64)
+    }else{0};
+    for k in 0..crate::cascades::CASCADES{
+        if !frustums[k].active{continue}
+        if self.shadow_count>0{
+            if wind{
+                let h=(self.shadow_count as u64).wrapping_mul(0x9e3779b97f4a7c15)^wind_mix;
+                state.dynamic_hashes[k]=state.dynamic_hashes[k].wrapping_mul(0x100000001b3)^h;
+                state.dynamic_counts[k]+=1;
+            }else{
+                let h=(self.shadow_count as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^h;
+                state.static_counts[k]+=1;
+            }
+        }
+        if self.instances.cascade_counts[k]>0{
+            let h=self.instances.cascade_hashes[k];
+            if wind{
+                state.dynamic_hashes[k]=state.dynamic_hashes[k].wrapping_mul(0x100000001b3)^(h^wind_mix);
+                state.dynamic_counts[k]+=self.instances.cascade_counts[k];
+            }else{
+                state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^h;
+                state.static_counts[k]+=self.instances.cascade_counts[k];
+            }
+        }
+    }
+    let (ch,cc,ca)=cast.cascade_state(frustums,wind_strength,seconds);
+    for k in 0..crate::cascades::CASCADES{
+        if cc[k]>0{
+            state.dynamic_hashes[k]=state.dynamic_hashes[k].wrapping_mul(0x100000001b3)^ch[k];
+            state.dynamic_counts[k]+=cc[k];
+            state.has_cast_actors[k]=ca[k];
+        }
+    }
+    state
+ }
+ pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:bool){
+    self.instances.commit_shadows(q,actions,wind);
+    if let Some(v)=&mut self.visuals{
+        v.commit_shadows(q,actions);
+    }
+ }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&w::Queue,cast:&Cast,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){
     self.rewind(q);

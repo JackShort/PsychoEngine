@@ -104,7 +104,7 @@ for(const compact of [false,true]){
       row[name]={pixelM:m.pixel,widthsM:widths,widthsPx:Object.fromEntries(Object.entries(widths).map(([k,v])=>[k,v/m.pixel])),ends}
       const shadows=m.reports.detail.shading.sunShadows
       row.cascades={nearTexelM:shadows.texelM[0],detailTexelM:shadows.detail.texelM,drawn:shadows.detail.drawn,
-        detailBytes:shadows.detail.bytes,off:m.reports.near.shading.sunShadows.detail}
+        cached:shadows.detail.cached,detailBytes:shadows.detail.bytes,off:m.reports.near.shading.sunShadows.detail}
       row.switch=m.reports.detail.shading.sunDetail
       if(name==='foot')row.lines=m.light
     }
@@ -113,7 +113,8 @@ for(const compact of [false,true]){
     row.timing=await timing(page,{detail:{},near:{shading:coarse}})
     console.log(profile,'sun detail',tidy({...row,lines:undefined}))
     check.equal(row.switch.enabled,true)
-    check.equal(row.cascades.drawn,true)
+    check.equal(row.cascades.drawn||row.cascades.cached,true)
+    check.equal(row.cascades.cached,true)
     check.equal(row.cascades.off.enabled,false)
     check.equal(row.cascades.detailTexelM,8/(compact?1024:2048))
     check(row.texelPx.detail<.5*row.texelPx.near,'The detail texel must be under half the near one on screen')

@@ -14,9 +14,201 @@ const WIDTHS: [f32; DISTANT] = [384., 1024.];
 pub const DETAIL: usize = DISTANT;
 /// Layers of the depth array.
 pub const LAYERS: usize = DISTANT + 1;
+/// All sun shadow cascades: near (0), far (1), distant 0 (2), distant 1 (3), detail (4).
+pub const CASCADES: usize = 2 + LAYERS;
+pub const DETAIL_CASCADE: usize = 2 + DETAIL;
 /// Metres across the detail cascade in every profile, so its texel is
 /// this over the profile's sun map side: 3.9 mm at 2048 texels.
 pub const DETAIL_WIDTH: f32 = 8.;
+
+/// Orthographic light-space frustum of one sun shadow cascade.
+/// Constructed from an affine `cascades::matrix` mapping world space into
+/// WebGPU clip space `[-1, 1] x [-1, 1] x [0, 1]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Frustum {
+    pub clip: Mat4,
+    abs_x: Vec3,
+    abs_y: Vec3,
+    abs_z: Vec3,
+    row_len: Vec3,
+    pub active: bool,
+}
+impl Frustum {
+    pub fn from_clip(clip: Mat4) -> Self {
+        Self {
+            clip,
+            abs_x: clip.x_axis.truncate().abs(),
+            abs_y: clip.y_axis.truncate().abs(),
+            abs_z: clip.z_axis.truncate().abs(),
+            row_len: vec3(
+                clip.row(0).truncate().length(),
+                clip.row(1).truncate().length(),
+                clip.row(2).truncate().length(),
+            ),
+            active: true,
+        }
+    }
+    /// Conservative world-space AABB test against `[-1, 1] x [-1, 1] x [0, 1]`.
+    /// `pad` expands each half-extent in world metres (e.g. deformation travel).
+    #[inline]
+    pub fn intersects_aabb(&self, lo: Vec3, hi: Vec3, pad: f32) -> bool {
+        if !self.active || lo.x > hi.x {
+            return false;
+        }
+        let c = (lo + hi) * 0.5;
+        let e = (hi - lo) * 0.5 + Vec3::splat(pad);
+        let p = self.clip.transform_point3(c);
+        let d = self.abs_x * e.x + self.abs_y * e.y + self.abs_z * e.z;
+        p.x.abs() <= 1.0 + d.x && p.y.abs() <= 1.0 + d.y && p.z + d.z >= 0.0 && p.z - d.z <= 1.0
+    }
+    /// Conservative world-space sphere test against `[-1, 1] x [-1, 1] x [0, 1]`.
+    #[inline]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        let p = self.clip.transform_point3(center);
+        let d = self.row_len * radius.max(0.0);
+        p.x.abs() <= 1.0 + d.x && p.y.abs() <= 1.0 + d.y && p.z + d.z >= 0.0 && p.z - d.z <= 1.0
+    }
+}
+
+/// Exact bit-level signature of the static depth in one sun cascade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaticKey {
+    pub clip_bits: [u32; 16],
+    pub sun_bits: [u32; 3],
+    pub scene_gen: u64,
+    pub hash: u64,
+    pub count: u32,
+}
+impl StaticKey {
+    pub fn new(clip: Mat4, sun: Vec3, scene_gen: u64, hash: u64, count: u32) -> Self {
+        Self {
+            clip_bits: clip.to_cols_array().map(f32::to_bits),
+            sun_bits: sun.to_array().map(f32::to_bits),
+            scene_gen,
+            hash,
+            count,
+        }
+    }
+}
+
+/// Exact signature of dynamic casters intersecting one sun cascade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DynamicKey {
+    pub hash: u64,
+    pub count: u32,
+}
+
+/// Work required for one sun cascade on this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Action {
+    /// Stored depth matches the current frame bit-for-bit; skip GPU pass.
+    #[default]
+    Skip,
+    /// Clear live depth and render static + dynamic casters in one pass.
+    Full,
+    /// Render static casters into the cached static layer, copy to live depth,
+    /// and overlay dynamic casters (if any).
+    BuildStaticAndCompose,
+    /// Copy cached static depth into live depth and overlay dynamic casters (if any).
+    ComposeOverStatic,
+}
+impl Action {
+    pub fn draws_static(self) -> bool {
+        matches!(self, Self::Full | Self::BuildStaticAndCompose)
+    }
+    pub fn draws_dynamic(self) -> bool {
+        matches!(self, Self::Full | Self::BuildStaticAndCompose | Self::ComposeOverStatic)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Full => "full",
+            Self::BuildStaticAndCompose => "buildStatic",
+            Self::ComposeOverStatic => "compose",
+        }
+    }
+}
+
+/// Per-cascade dirty-state and static/dynamic split controller.
+/// Pure state machine with two-frame stability hysteresis so a smoothly moving
+/// camera never wastes bandwidth populating a static cache that will immediately
+/// miss on the next frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CascadeCache {
+    live_static: Option<StaticKey>,
+    live_dynamic: Option<DynamicKey>,
+    cached_static: Option<StaticKey>,
+    pub has_static_texture: bool,
+}
+impl CascadeCache {
+    pub fn invalidate(&mut self) {
+        self.live_static = None;
+        self.live_dynamic = None;
+        self.cached_static = None;
+    }
+    /// Whether `scene_gen` or `sun` changed since the live layer was last drawn.
+    /// Used to force immediate recentering of distant cascades on sun movement,
+    /// page arrival, or level/material replacement.
+    pub fn needs_immediate_recenter(&self, scene_gen: u64, sun: Vec3) -> bool {
+        let Some(live) = self.live_static else {
+            return true;
+        };
+        live.scene_gen != scene_gen || live.sun_bits != sun.to_array().map(f32::to_bits)
+    }
+    pub fn decide(
+        &mut self,
+        static_key: StaticKey,
+        dynamic_key: DynamicKey,
+        force_full: bool,
+        allow_static_cache: bool,
+    ) -> Action {
+        if force_full || self.live_static.is_none() {
+            self.live_static = Some(static_key);
+            self.live_dynamic = Some(dynamic_key);
+            if force_full || self.cached_static != Some(static_key) {
+                self.cached_static = None;
+            }
+            return Action::Full;
+        }
+        if self.live_static == Some(static_key) && self.live_dynamic == Some(dynamic_key) {
+            return Action::Skip;
+        }
+        // Static scene matches the live layer (2+ consecutive frames with identical
+        // clip, sun, scene_gen, and static casters), while dynamic casters changed.
+        if self.live_static == Some(static_key) {
+            if allow_static_cache && static_key.count > 0 {
+                self.live_dynamic = Some(dynamic_key);
+                if self.cached_static == Some(static_key) && self.has_static_texture {
+                    return Action::ComposeOverStatic;
+                }
+                self.has_static_texture = true;
+                self.cached_static = Some(static_key);
+                return Action::BuildStaticAndCompose;
+            }
+            self.live_dynamic = Some(dynamic_key);
+            return Action::Full;
+        }
+        // Static key changed, but check if it returned to the already-cached static depth.
+        if allow_static_cache
+            && static_key.count > 0
+            && self.cached_static == Some(static_key)
+            && self.has_static_texture
+        {
+            self.live_static = Some(static_key);
+            self.live_dynamic = Some(dynamic_key);
+            return Action::ComposeOverStatic;
+        }
+        // Static key genuinely changed (e.g. camera moved, tree faded, page arrived).
+        // Draw directly into live depth without thrashing the static backup.
+        self.live_static = Some(static_key);
+        self.live_dynamic = Some(dynamic_key);
+        self.cached_static = None;
+        Action::Full
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plan {
@@ -58,6 +250,7 @@ impl Plan {
     }
     /// World radius around the focus inside which a caster can reach a
     /// distant layer's square at any sun azimuth, or zero for an unused layer.
+    #[cfg(test)]
     pub fn casters(&self, layer: usize) -> f32 {
         if layer < self.distant { WIDTHS[layer] * 0.5 * std::f32::consts::SQRT_2 } else { 0. }
     }
@@ -105,7 +298,7 @@ pub fn report(plan: &Plan, near: f32, side: u32, distant_side: u32) -> Value {
     let refresh = &[1, 1, plan.interval[0], plan.interval[1]][..plan.count() as usize];
     let detail = if plan.detail {
         json!({"enabled":true,"widthM":DETAIL_WIDTH,"texelM":DETAIL_WIDTH/distant_side as f32,"refreshFrames":1,
-            "centre":"half its width along the view, or the focus when nearer","casters":"the near pair's"})
+            "centre":"half its width along the view, or the focus when nearer","casters":"frustum-culled to the detail cascade"})
     } else {
         json!({"enabled":false})
     };
@@ -170,5 +363,76 @@ mod tests {
         assert_eq!(DETAIL_WIDTH / 2048., 0.00390625);
         // The near pair keeps its original matrix.
         assert_eq!(crate::lighting::shadow_matrix(vec3(3., 1., 2.), sun, 148., 2048), matrix(vec3(3., 1., 2.), sun, 148., 2048, 118.));
+    }
+    #[test]
+    fn ortho_frustum_culls_aabbs_and_spheres_conservatively() {
+        let sun = vec3(0.54, 0.91, 0.34).normalize();
+        let detail = Frustum::from_clip(matrix(vec3(0., 20., 0.), sun, DETAIL_WIDTH, 2048, 118.));
+        let near = Frustum::from_clip(matrix(vec3(0., 20., 0.), sun, 18., 2048, 118.));
+        // Object at cascade center hits both detail and near.
+        assert!(detail.intersects_aabb(vec3(-0.5, 20., -0.5), vec3(0.5, 22., 0.5), 0.02));
+        assert!(near.intersects_aabb(vec3(-0.5, 20., -0.5), vec3(0.5, 22., 0.5), 0.02));
+        // Object 12 m sideways (perpendicular to sun) misses 8 m detail and 18 m near.
+        let side = sun.cross(Vec3::Y).normalize();
+        let far_side = vec3(0., 20., 0.) + side * 12.;
+        assert!(!detail.intersects_aabb(far_side - Vec3::ONE, far_side + Vec3::ONE, 0.02));
+        assert!(!near.intersects_aabb(far_side - Vec3::ONE, far_side + Vec3::ONE, 0.02));
+        assert!(!detail.intersects_sphere(far_side, 1.5));
+        // Object 7 m sideways misses 8 m detail (half=4m) but hits 18 m near (half=9m).
+        let mid_side = vec3(0., 20., 0.) + side * 7.;
+        assert!(!detail.intersects_aabb(mid_side - Vec3::ONE, mid_side + Vec3::ONE, 0.02));
+        assert!(near.intersects_aabb(mid_side - Vec3::ONE, mid_side + Vec3::ONE, 0.02));
+        // Tall caster 60 m toward the sun along the sun ray still casts into the 8 m detail square!
+        let sunward = vec3(0., 20., 0.) + sun * 60.;
+        assert!(detail.intersects_aabb(sunward - Vec3::ONE, sunward + Vec3::ONE, 0.02));
+        assert!(detail.intersects_sphere(sunward, 1.0));
+        // Caster 150 m toward the sun (beyond 118 m reach) is clipped by the light near plane.
+        let past_near = vec3(0., 20., 0.) + sun * 150.;
+        assert!(!detail.intersects_aabb(past_near - Vec3::ONE, past_near + Vec3::ONE, 0.02));
+        // Inactive frustum rejects everything.
+        assert!(!Frustum::default().intersects_aabb(vec3(-1., 19., -1.), vec3(1., 21., 1.), 0.02));
+        assert!(!Frustum::default().intersects_sphere(vec3(0., 20., 0.), 100.));
+    }
+    #[test]
+    fn cascade_cache_skips_unchanged_and_splits_static_from_dynamic() {
+        let sun = vec3(0.54, 0.91, 0.34).normalize();
+        let clip_a = matrix(Vec3::ZERO, sun, 384., 2048, reach(384.));
+        let clip_b = matrix(vec3(10., 0., 0.), sun, 384., 2048, reach(384.));
+        let sk_a = StaticKey::new(clip_a, sun, 0, 111, 50);
+        let sk_b = StaticKey::new(clip_b, sun, 0, 222, 50);
+        let dk_0 = DynamicKey { hash: 0, count: 0 };
+        let dk_1 = DynamicKey { hash: 901, count: 1 };
+        let dk_2 = DynamicKey { hash: 902, count: 1 };
+
+        let mut c = CascadeCache::default();
+        // Frame 0: cold -> Full.
+        assert_eq!(c.decide(sk_a, dk_1, false, true), Action::Full);
+        assert!(!c.has_static_texture);
+        // Frame 1: nothing changed -> Skip (no static texture allocated!).
+        assert_eq!(c.decide(sk_a, dk_1, false, true), Action::Skip);
+        assert!(!c.has_static_texture);
+        // Frame 2: static unchanged, dynamic actor animated -> BuildStaticAndCompose.
+        assert_eq!(c.decide(sk_a, dk_2, false, true), Action::BuildStaticAndCompose);
+        assert!(c.has_static_texture);
+        // Frame 3: dynamic animates again -> ComposeOverStatic (reuses static cache!).
+        assert_eq!(c.decide(sk_a, dk_1, false, true), Action::ComposeOverStatic);
+        // Frame 4: dynamic actor leaves cascade -> ComposeOverStatic once to erase shadow!
+        assert_eq!(c.decide(sk_a, dk_0, false, true), Action::ComposeOverStatic);
+        // Frame 5: still empty -> Skip!
+        assert_eq!(c.decide(sk_a, dk_0, false, true), Action::Skip);
+        // Frame 6: camera moves / static changes -> Full (hysteresis avoids thrashing static cache).
+        assert_eq!(c.decide(sk_b, dk_1, false, true), Action::Full);
+        // Frame 7: page arrival bumps scene_gen -> needs_immediate_recenter & Full.
+        assert!(c.needs_immediate_recenter(1, sun));
+        let sk_page = StaticKey::new(clip_b, sun, 1, 222, 50);
+        assert_eq!(c.decide(sk_page, dk_1, false, true), Action::Full);
+        // Frame 8: sun moves -> needs_immediate_recenter & Full.
+        let sun2 = vec3(0.4, 0.9, 0.2).normalize();
+        assert!(c.needs_immediate_recenter(1, sun2));
+        // Offline / cut always forces Full and never allocates static texture.
+        let mut offline = CascadeCache::default();
+        assert_eq!(offline.decide(sk_a, dk_1, true, false), Action::Full);
+        assert_eq!(offline.decide(sk_a, dk_1, true, false), Action::Full);
+        assert!(!offline.has_static_texture);
     }
 }

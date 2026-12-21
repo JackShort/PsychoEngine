@@ -38,7 +38,9 @@ pub struct Cast {
     history:contacts::History, pub realtime:bool, pub wind:f32,
     human:Option<ensemble::Animation>, horse:Option<ensemble::Animation>,
     motions:Vec<Motion>, previous:Vec<Pose>, pub batches:[Vec<Skin>;BATCHES],
+    batch_bounds:[Vec<(Vec3,f32)>;BATCHES],
     pub skins:Vec<Skin>,pub ranges:[Range<u32>;BATCHES],
+    skin_bounds:Vec<(Vec3,f32)>,
     pub proxies:Vec<BoxProxy>,pub colors:Vec<Vec4>,
     pub marks:Vec<Value>,pub seat_drift:f32,pub foot_error:f32,pub lod:[u32;3],pub units:[u32;RIG_TYPES],
     pub submitted:u32,
@@ -141,16 +143,17 @@ impl Cast{
        colors.push(linear(to_rgb(&a.color)).extend(0.))
     }
     Self{history:contacts::History::new(total),realtime:true,wind:project.game.environment.wind,human:None,horse:None,motions:vec![Motion::default();counts.soldiers+counts.players],previous:vec![REST;total],
-        batches:std::array::from_fn(|_|Vec::new()),skins:Vec::with_capacity(total),ranges:std::array::from_fn(|_|0..0),
+        batches:std::array::from_fn(|_|Vec::new()),batch_bounds:std::array::from_fn(|_|Vec::new()),skins:Vec::with_capacity(total),ranges:std::array::from_fn(|_|0..0),skin_bounds:Vec::with_capacity(total),
         proxies:Vec::with_capacity(total),colors,marks:vec![],seat_drift:0.,foot_error:0.,lod:[0;3],units:[0;RIG_TYPES],submitted:0}
  }
  #[allow(clippy::too_many_arguments)]
- fn add(&mut self,slot:usize,kind:usize,tag:u32,owner:usize,pose:&Pose,data:Vec4,tier:usize,reset:bool){
+ fn add(&mut self,slot:usize,kind:usize,tag:u32,owner:usize,pose:&Pose,data:Vec4,tier:usize,reset:bool,bounds:(Vec3,f32)){
     let recent=self.history.publish(slot);
     let reset=reset||self.realtime&&!recent;
     let previous=&mut self.previous[slot];
     let batch=kind*LEVELS+tier;
     self.batches[batch].push(Skin{current:*pose,previous:if reset{*pose}else{*previous},dye:self.colors[owner],data:vec4(tag as f32,data.y,data.z,data.w)});
+    self.batch_bounds[batch].push(bounds);
     *previous=*pose;
     self.lod[tier]+=1;self.submitted+=1;
  }
@@ -159,6 +162,7 @@ impl Cast{
     self.history.begin(s.tick,alpha,time,reset,self.realtime);
     self.proxies.clear();self.marks.clear();self.lod=[0;3];self.units=[0;RIG_TYPES];self.submitted=0;
     for batch in &mut self.batches{batch.clear()}
+    for bounds in &mut self.batch_bounds{bounds.clear()}
     self.seat_drift=0.;self.foot_error=0.;
     let n=s.units.len();
     let actor=s.passive.as_ref().filter(|p|!p.ensemble.is_empty());
@@ -191,7 +195,7 @@ impl Cast{
        self.proxies.push(BoxProxy::bounds(p-vec3(0.24,0.,0.19),p+vec3(0.24,1.93,0.19),self.colors[0].truncate()*0.64,1,0.));
        if audit{self.marks.push(json!({"id":0,"tag":1,"entity":w.id,"tier":level,"pose":CLIPS[m.clip].name,"cycle":m.cycle,"speed":m.speed,"world":p.to_array(),"status":"submitted"}))}
        self.units[BODY]+=1;
-       self.add(0,BODY,1,0,&body,vec4(0.,0.37,0.,0.),level,reset);
+       self.add(0,BODY,1,0,&body,vec4(0.,0.37,0.,0.),level,reset,(p+Vec3::Y*1.0,1.6));
     }
     for (i,u) in s.units.iter().enumerate(){
        let g=&s.groups[u.group];
@@ -280,7 +284,7 @@ impl Cast{
           let hip=self.human.as_ref().map_or(body[0].w_axis.truncate(),|rig|body[16].transform_point3(rig.rest(0)));
           self.seat_drift=self.seat_drift.max(seat.distance(hip));
           if !alive{for x in &mut mount{*x=retirement* *x}}
-          self.add(n+i,HORSE,10000+j,owner,&mount,data,level,reset)
+          self.add(n+i,HORSE,10000+j,owner,&mount,data,level,reset,(p+Vec3::Y*1.3,2.5))
        }
        if audit&&alive{
           if let Some(foot)=steed.as_ref(){
@@ -290,14 +294,14 @@ impl Cast{
           }
        }
        if !alive{for x in &mut body{*x=retirement* *x}}
-       self.add(i,kind,j,owner,&body,data,level,reset)
+       self.add(i,kind,j,owner,&body,data,level,reset,(p+Vec3::Y*1.2,if horse{2.5}else{1.8}))
     }
     for (i,g) in s.groups.iter().enumerate(){
        if g.role==Role::Siege{self.units[ENGINE]+=1}
        if let Some((at,dir,tick))=g.abandoned{
           let origin=position(terrain,at);
           let model=wagon(origin,facing(dir),0.,tick as f32/60.);
-          self.add(n*2+i,ENGINE,30000+i as u32,g.owner as usize,&model,vec4(0.,i as f32*0.052,0.,0.),view.tier(origin),reset);
+          self.add(n*2+i,ENGINE,30000+i as u32,g.owner as usize,&model,vec4(0.,i as f32*0.052,0.,0.),view.tier(origin),reset,(origin+Vec3::Y*1.2,2.8));
           self.proxies.push(BoxProxy::bounds(origin-vec3(0.88,0.,0.98),origin+vec3(0.88,1.98,0.98),linear(0x794631),30000+i as u32,0.));
        }
        self.units[GUIDON]+=1;
@@ -310,20 +314,59 @@ impl Cast{
        let carrier=g.indices().filter(|&i|s.units[i].alive()).min_by_key(|&i|(s.units[i].p-g.center).len2()).unwrap_or(g.first);
        if g.role==Role::Siege&&g.abandoned.is_none(){
           let vehicle=wagon(a,facing(g.dir),s.units[carrier].walked as f32*0.01,time);
-          self.add(n*2+i,ENGINE,30000+i as u32,side,&vehicle,data,tier,reset);
+          self.add(n*2+i,ENGINE,30000+i as u32,side,&vehicle,data,tier,reset,(a+Vec3::Y*1.2,2.8));
           self.proxies.push(BoxProxy::bounds(a-vec3(0.88,0.,0.98),a+vec3(0.88,1.98,0.98),linear(0x794631),30000+i as u32,0.))
        }
        let mut pos=a;
        if g.role==Role::Cavalry{pos.y+=0.914}
        if g.role==Role::Siege{pos.y+=0.45}
        let flag=standard(pos,facing(g.dir),time,self.motions[carrier].speed);
-       self.add(n*2+s.groups.len()+i,GUIDON,40000+i as u32,side,&flag,data,tier,reset);
+       self.add(n*2+s.groups.len()+i,GUIDON,40000+i as u32,side,&flag,data,tier,reset,(pos+Vec3::Y*1.8,3.2));
     }
     self.skins.clear();
+    self.skin_bounds.clear();
     for (k,batch) in self.batches.iter().enumerate(){
        let from=self.skins.len()as u32;self.skins.extend_from_slice(batch);
+       self.skin_bounds.extend_from_slice(&self.batch_bounds[k]);
        self.ranges[k]=from..self.skins.len()as u32;
     }
+ }
+ /// Per-cascade dynamic actor fingerprint for sun shadow caching.
+ /// Returns `(hashes, counts, has_actors)` across all sun cascades.
+ pub fn cascade_state(
+    &self,
+    frustums:&[crate::cascades::Frustum;crate::cascades::CASCADES],
+    wind:f32,
+    seconds:f32,
+ ) -> ([u64;crate::cascades::CASCADES],[u32;crate::cascades::CASCADES],[bool;crate::cascades::CASCADES]) {
+    let mut hashes=[0u64;crate::cascades::CASCADES];
+    let mut counts=[0u32;crate::cascades::CASCADES];
+    let mut active=[false;crate::cascades::CASCADES];
+    if self.skins.is_empty(){return (hashes,counts,active)}
+    use std::hash::Hasher;
+    for (batch_idx,range) in self.ranges.iter().enumerate(){
+       for idx in range.start as usize..range.end as usize{
+          let (center,radius)=self.skin_bounds[idx];
+          let mut pose_hash=0u64;
+          for (k,frustum) in frustums.iter().enumerate(){
+             if !frustum.intersects_sphere(center,radius){continue}
+             if pose_hash==0{
+                let mut h=std::collections::hash_map::DefaultHasher::new();
+                h.write_usize(batch_idx);
+                h.write(bytemuck::cast_slice(&self.skins[idx].current));
+                if wind!=0.{
+                   h.write_u32(wind.to_bits());
+                   h.write_u32(seconds.to_bits());
+                }
+                pose_hash=h.finish().max(1);
+             }
+             hashes[k]=hashes[k].wrapping_mul(0x100000001b3)^pose_hash;
+             counts[k]+=1;
+             active[k]=true;
+          }
+       }
+    }
+    (hashes,counts,active)
  }
  pub fn report(&self)->Value{
     json!({"soldiers":self.units[BODY]+self.units[RIDER],"mounts":self.units[HORSE],"vehicles":self.units[ENGINE],

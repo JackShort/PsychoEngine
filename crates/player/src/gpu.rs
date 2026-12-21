@@ -149,6 +149,9 @@ pub fn attach(view:&TextureView,load:bool)->Option<w::RenderPassColorAttachment<
 pub fn z_attach(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'_>>{
  Some(w::RenderPassDepthStencilAttachment{view,depth_ops:Some(w::Operations{load:w::LoadOp::Clear(1.),store:w::StoreOp::Store}),stencil_ops:None})
 }
+pub fn z_load(view:&TextureView)->Option<w::RenderPassDepthStencilAttachment<'_>>{
+ Some(w::RenderPassDepthStencilAttachment{view,depth_ops:Some(w::Operations{load:w::LoadOp::Load,store:w::StoreOp::Store}),stencil_ops:None})
+}
 pub fn dispatch(e:&mut w::CommandEncoder,name:&str,p:&w::ComputePipeline,bindings:&w::BindGroup,x:u32,y:u32,timestamp_writes:Option<w::ComputePassTimestampWrites<'_>>){
  dispatch_3d(e,name,p,bindings,x,y,1,timestamp_writes)
 }

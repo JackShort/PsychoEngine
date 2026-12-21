@@ -15,6 +15,7 @@ use frame_graph::{Journal,Pass};
 #[path="medium.rs"]mod medium;
 #[path="local_shadow.rs"]mod local_shadow;
 #[path="distant_shadow.rs"]mod distant_shadow;
+pub(crate) use distant_shadow::ShadowState;
 #[cfg(target_arch="wasm32")]
 #[path="diagnostics.rs"]mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
@@ -721,9 +722,9 @@ impl Renderer{
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       }
-      self.extensions.material_change();self.steady.local.plan.clear();self.invalidate_live_inspector();
+      self.extensions.material_change();self.steady.local.plan.clear();self.steady.distant.invalidate();self.invalidate_live_inspector();
    }
-   pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{self.steady.world.install(&self.queue,id,data).map_err(err)?;self.steady.local.plan.clear();Ok(())}
+   pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{self.steady.world.install(&self.queue,id,data).map_err(err)?;self.steady.local.plan.clear();self.steady.distant.invalidate();Ok(())}
    pub fn resize(&mut self,w:u32,h:u32,scale:f32,resolve_w:Option<u32>,resolve_h:Option<u32>){
        if self.film.is_some(){return}
        let display=display_dims(w,h);
@@ -754,7 +755,7 @@ impl Renderer{
    pub fn report(&self)->String{
        let r=&self.steady;let f=self.frame;
        let cloud_bytes=r.clouds.bytes()+self.targets.clouds.bytes+r.dome.cloud_sky_bytes();
-       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()+r.dome.bytes+r.materials.bytes+r.world.bytes+r.transport.bytes+r.fx.bytes()+r.hydrology.size()as usize+349524+std::mem::size_of::<Frame>();
+       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()+r.shadow.static_bytes()+r.distant.static_bytes()+r.dome.bytes+r.materials.bytes+r.world.bytes+r.transport.bytes+r.fx.bytes()+r.hydrology.size()as usize+349524+std::mem::size_of::<Frame>();
        let mut allocations=vec![json!({"id":"localShadows","bytes":r.local.bytes()}),json!({"id":"volumeGrid","bytes":r.medium.bytes}),json!({"id":"volumetricClouds","bytes":cloud_bytes}),json!({"id":"particles","bytes":r.fx.bytes()})];
        bytes+=self.extensions.accounting(&mut allocations);
        if self.overlay.is_some(){bytes+=crate::ui::MEMORY;allocations.push(json!({"id":"interface","bytes":crate::ui::MEMORY}));}
@@ -1006,9 +1007,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }else{None};
       r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,camera.alpha.clamp(0.,1.),weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,camera.alpha.clamp(0.,1.),camera.debug==0&&camera.effects,r.fx.count);
-      let casters=[quality.cascades.casters(0),quality.cascades.casters(1)];
-      r.world.instances.focus=center;r.world.instances.reach=casters;r.world.instances.pair=quality.cascades.pair();
-      if let Some(v)=&mut r.world.visuals{v.shadow_range(center,quality.cascades.pair(),casters);v.allow_strands(quality.has(quality::STRANDS))}
+      let skip_maps=offline&&matches!(f.settings[2],4|12);
+      let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
+      r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS))}
       r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
@@ -1052,9 +1054,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let actors=r.cast.proxies.iter().map(|b|{let (lo,hi)=(Vec4::from_array(b.min).truncate(),Vec4::from_array(b.max).truncate());
           crate::shadows::Caster{center:(lo+hi)*0.5,radius:(hi-lo).length()*0.5,stamp:0}}).collect::<Vec<_>>();
       let wind=r.world.shadow_count>0&&f.weather.x!=0.;
-      let skip_maps=offline&&matches!(f.settings[2],4|12);
       r.local.prepare(&self.device,&self.queue,&mut f,lights,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights());
-      r.distant.prepare(&self.queue,&mut f,quality.cascades,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
+      let shadow_state=r.world.shadow_state(&r.cast,&frustums,f.weather.x,camera.seconds);
+      r.distant.prepare(&self.device,&self.queue,&mut f,&mut r.shadow,quality.cascades,&frustums,sun_position,&shadow_state,reset||offline,offline,skip_maps);
+      r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
       if offline && !camera.film_lights.is_empty()
         && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
          return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
@@ -1082,7 +1085,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
-      self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
+      let encoded=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       if lenses.len()>1&&let Some(display)=&display{
           let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
@@ -1118,7 +1121,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          self.overlay=Some(layer);
          outcome?;
       }
-      let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1))}else{None};
+      let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
       self.queue.submit([commands.finish()]);
       #[cfg(not(target_arch="wasm32"))]
       if let Some(tex)=&tex{self.record_capture(&tex.texture)}
@@ -1195,7 +1198,7 @@ impl Renderer{
               "includes":"indirectMs: every probe and local reflection update; forwardMs: all shading in the forward pass, traced reflections included"}),
           _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
       };
-      report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
+      report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.steady.shadow.static_bytes(),self.clock.as_ref());
       report
   }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
@@ -1219,11 +1222,13 @@ impl Renderer{
   }
   /// `k` is the view being drawn. Only the first view records the passes every
   /// view shares (sun cascades, local shadows, probes) and carries pass timers.
-  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize){
+  /// Returns a bitmask of main timer passes (`0..10`) encoded for this view.
+  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
     let timer=self.clock.as_ref().filter(|_|k==0&&self.frame.settings[2]==0);
+    let mut encoded=0u32;
     // One view a frame reports cluster demand, in turn, so the three-deep
     // readback ring serves every view's streaming requests.
     let observe=self.ports.len()<2||self.frames as usize%self.ports.len()==k;
@@ -1237,6 +1242,7 @@ impl Renderer{
     for (cut,_) in geo.cuts(){e.clear_buffer(&cut.feedback,0,None)}
     {
         journal.add(Pass::Visibility);
+        encoded|=1<<0;
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("cull and refine"),timestamp_writes:compute(0)});
         p.select.encode(&mut pass,&v.select,geo.ranges.len() as u32);
         for (cut,source) in geo.cuts(){
@@ -1247,19 +1253,84 @@ impl Renderer{
     // ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
     if k==0&&!(self.film.is_some()&&matches!(self.frame.settings[2],4|12)){
-    for level in 0..2{
-        journal.add(Pass::Shadow(level));
-        let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade"),timestamp_writes:render(1+level as u32),color_attachments:&[],
-          depth_stencil_attachment:z_attach(&r.shadow[level].view),..Default::default()});
-        pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
-        pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);
-        if geo.shadow_count>0{pass.draw_indexed(0..geo.shadow_count,0,0..1);}
-        geo.instances.draw(&mut pass,&geo.source,true);
-        pass.set_pipeline(&p.animated[level]);pass.set_bind_group(0,&b.animated[level],&[]);
-        geo.draw_actors(&mut pass,&r.cast);
+    let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
+        if !r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
+            pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
+            pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
+            if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
+            geo.instances.draw_cascade(pass,&geo.source,level);
+        }
         if let Some(((v,program),bind))=models{
             pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
-            v.draw(&mut pass,true,false);
+            v.draw_cascade(pass,level,false);
+        }
+    };
+    let draw_pair_dynamic=|pass:&mut w::RenderPass<'_>,level:usize|{
+        if r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
+            pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
+            pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
+            if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
+            geo.instances.draw_cascade(pass,&geo.source,level);
+        }
+        if r.distant.has_cast_actors[level]{
+            pass.set_pipeline(&p.animated[level]);pass.set_bind_group(0,&b.animated[level],&[]);
+            geo.draw_actors(pass,&r.cast);
+        }
+        if let Some(((v,program),bind))=models{
+            pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
+            v.draw_cascade(pass,level,true);
+        }
+    };
+    for level in 0..2{
+        use crate::cascades::Action;
+        match r.distant.actions[level]{
+            Action::Skip=>{}
+            Action::Full=>{
+                journal.add(Pass::Shadow(level));
+                encoded|=1<<(1+level);
+                let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade"),timestamp_writes:render(1+level as u32),color_attachments:&[],
+                  depth_stencil_attachment:z_attach(&r.shadow[level].view),..Default::default()});
+                if geo.shadow_count>0||geo.instances.count>0{
+                    pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
+                    pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
+                    if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
+                    geo.instances.draw_cascade(&mut pass,&geo.source,level);
+                }
+                if r.distant.has_cast_actors[level]{
+                    pass.set_pipeline(&p.animated[level]);pass.set_bind_group(0,&b.animated[level],&[]);
+                    geo.draw_actors(&mut pass,&r.cast);
+                }
+                if let Some(((v,program),bind))=models{
+                    pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
+                    v.draw_cascade(&mut pass,level,false);
+                    v.draw_cascade(&mut pass,level,true);
+                }
+            }
+            Action::BuildStaticAndCompose=>{
+                journal.add(Pass::Shadow(level));
+                encoded|=1<<(1+level);
+                if let Some(static_view)=r.shadow.static_view(level){
+                    let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade static"),timestamp_writes:render(1+level as u32),color_attachments:&[],
+                      depth_stencil_attachment:z_attach(static_view),..Default::default()});
+                    draw_pair_static(&mut pass,level);
+                }
+                r.shadow.copy_static_to_live(e,level);
+                if r.distant.has_dynamic[level]{
+                    let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade dynamic"),timestamp_writes:None,color_attachments:&[],
+                      depth_stencil_attachment:z_load(&r.shadow[level].view),..Default::default()});
+                    draw_pair_dynamic(&mut pass,level);
+                }
+            }
+            Action::ComposeOverStatic=>{
+                r.shadow.copy_static_to_live(e,level);
+                if r.distant.has_dynamic[level]{
+                    journal.add(Pass::Shadow(level));
+                    encoded|=1<<(1+level);
+                    let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade dynamic"),timestamp_writes:render(1+level as u32),color_attachments:&[],
+                      depth_stencil_attachment:z_load(&r.shadow[level].view),..Default::default()});
+                    draw_pair_dynamic(&mut pass,level);
+                }
+            }
         }
     }
     if r.distant.due.contains(&true){
@@ -1280,7 +1351,7 @@ impl Renderer{
     let ready=r.transport.hardware.as_ref().is_none_or(|h|h.build(&self.queue));
     #[cfg(target_arch="wasm32")]
     let ready=true;
-    if ready{dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));}
+    if ready{encoded|=1<<3;dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));}
     }
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
@@ -1299,6 +1370,7 @@ impl Renderer{
         dispatch(e,"depth pyramid",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),None);
         dispatch(e,"coarse depth pyramid",&p.reduce,&v.reduce,v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),None);
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("current conservative depth"),timestamp_writes:compute(5)});
+        encoded|=1<<5;
         for (cut,source) in geo.cuts(){
             cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,true,k);
         }
@@ -1309,6 +1381,7 @@ impl Renderer{
     let ids=matches!(self.frame.settings[2],4|12);
     {
         journal.add(Pass::Forward);
+        encoded|=1<<4;
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
             color_attachments:&v.forward_attachments(depth_cut,self.frame.shading[1]&1!=0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
         if !depth_cut{self.record_coverage(&mut pass,ids);}
@@ -1378,7 +1451,7 @@ impl Renderer{
         dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
         dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
     }
-    if !depth_cut{journal.add(Pass::Pyramid);dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
+    if !depth_cut{journal.add(Pass::Pyramid);encoded|=1<<5;dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
         if r.fx.simulation.count>0{journal.add(Pass::Particles)}
         r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
@@ -1396,6 +1469,7 @@ impl Renderer{
         }
         {
             journal.add(Pass::Compose);
+            encoded|=1<<6;
             // Draw into the same HDR attachment to preserve tile memory and
             // retain the scene distance channel for temporal reconstruction.
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("contact, atmosphere, water and particles"),timestamp_writes:render(6),
@@ -1407,13 +1481,14 @@ impl Renderer{
             }
         }
         self.extensions.record(e,v,journal);
-        if self.extensions.advancing_history(){return}
+        if self.extensions.advancing_history(){return encoded}
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
         v.custom.record(&p.graph,e,&v.water,timer);
         // Offline samples stay in scene-linear HDR. Never apply the player
         // reconstruction filter, auto-upscaling or approximate lens blur.
-        let Some(display)=display else{return};
+        let Some(display)=display else{return encoded};
         journal.add(Pass::Temporal);
+        encoded|=1<<7;
         quad(e,"motion reprojection and upscale",&p.temporal,&v.taa[i],&v.history[i].view,render(7));
         let src_idx=if self.frame.motion_ctrl.x>0.001&&self.frame.motion_ctrl.y>=0.5{
             dispatch(e,"velocity tile max",&p.vel_tile,&v.vel_tile_bg[i],v.vel_tile.width,v.vel_tile.height,None);
@@ -1430,6 +1505,7 @@ impl Renderer{
         }
         if self.frame.display[3].z>0.{
             journal.add(Pass::Bloom);
+            encoded|=1<<8;
             let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("bloom pyramid"),timestamp_writes:compute(8)});
             pass.set_pipeline(&p.bloom_prefilter);pass.set_bind_group(0,&v.filter[src_idx],&[]);
             pass.dispatch_workgroups(v.bloom.width.div_ceil(16),v.bloom.height.div_ceil(16),1);
@@ -1443,8 +1519,10 @@ impl Renderer{
             dispatch(e,"exposure adaptation",&p.hist_adapt,&v.adapt,1,1,None);
         }
         journal.add(Pass::Present);
+        encoded|=1<<9;
         self.present(e,"color grade and transfer",&p.present,&v.out[src_idx],display,k,render(9));
     }else if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.debug,display,k,None);}
+    encoded
   }
 }
 fn halton(n:u32)->Vec2{

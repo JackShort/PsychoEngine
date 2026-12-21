@@ -291,6 +291,10 @@ struct Part {
     tress: f32,
     /// Pieces whose triangles the traced scene holds.
     traced: Vec<bool>,
+    /// Rigid shadow fingerprint from the previous frame for driven parts, and
+    /// frames remaining in the dynamic shadow bucket after a change.
+    last_shadow_stamp: u64,
+    dynamic_ttl: u8,
 }
 struct Root {
     id: String,
@@ -421,6 +425,8 @@ impl Root {
                 high: false,
                 tress: 0.,
                 traced: vec![],
+                last_shadow_stamp: 0,
+                dynamic_ttl: 0,
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
@@ -607,13 +613,24 @@ struct Planner {
     models: Vec<SourceModel>,
     keys: Vec<Key>,
     opaque: Batch,
+    /// Local shadow map casters (or fallback shadow list in unit tests).
     shadow: Batch,
-    /// Casters of the two distant sun cascades: parts within `reach`
-    /// metres of `focus`. A zero reach leaves the layer empty.
-    distant: [Batch; 2],
+    /// Frustum-culled per-cascade sun shadow batches, split into static and
+    /// dynamic casters across all 5 sun cascades (near, far, dist0, dist1, detail).
+    sun_frustums: Option<[crate::cascades::Frustum; crate::cascades::CASCADES]>,
+    sun_static: [Batch; crate::cascades::CASCADES],
+    sun_dynamic: [Batch; crate::cascades::CASCADES],
+    sun_static_hash: [u64; crate::cascades::CASCADES],
+    sun_static_count: [u32; crate::cascades::CASCADES],
+    sun_dynamic_hash: [u64; crate::cascades::CASCADES],
+    sun_dynamic_count: [u32; crate::cascades::CASCADES],
+    sun_actions: [crate::cascades::Action; crate::cascades::CASCADES],
+    sun_drawn_parts: [usize; crate::cascades::CASCADES],
+    sun_drawn_draws: [usize; crate::cascades::CASCADES],
+    sun_piece_masks: Vec<(u8, u8)>,
+    sun_unique_drawn: usize,
     focus: Vec3,
-    reach: [f32; 2],
-    /// The near and far pair also takes casters this close to the focus.
+    /// The near and far pair also takes casters this close to the focus (for local maps).
     pair: f32,
     transparent: Batch,
     instances: Vec<Object>,
@@ -738,9 +755,19 @@ impl Planner {
             keys: std::mem::take(&mut stream.keys),
             opaque: Batch::default(),
             shadow: Batch::default(),
-            distant: Default::default(),
+            sun_frustums: None,
+            sun_static: Default::default(),
+            sun_dynamic: Default::default(),
+            sun_static_hash: [0; crate::cascades::CASCADES],
+            sun_static_count: [0; crate::cascades::CASCADES],
+            sun_dynamic_hash: [0; crate::cascades::CASCADES],
+            sun_dynamic_count: [0; crate::cascades::CASCADES],
+            sun_actions: [crate::cascades::Action::Skip; crate::cascades::CASCADES],
+            sun_drawn_parts: [0; crate::cascades::CASCADES],
+            sun_drawn_draws: [0; crate::cascades::CASCADES],
+            sun_piece_masks: vec![],
+            sun_unique_drawn: 0,
             focus: Vec3::ZERO,
-            reach: [0.; 2],
             pair: 0.,
             strands: true,
             transparent: Batch::default(),
@@ -786,6 +813,19 @@ impl Planner {
         self.requests.clear();
         self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
+        self.sun_static_hash = [0; crate::cascades::CASCADES];
+        self.sun_static_count = [0; crate::cascades::CASCADES];
+        self.sun_dynamic_hash = [0; crate::cascades::CASCADES];
+        self.sun_dynamic_count = [0; crate::cascades::CASCADES];
+        self.sun_piece_masks.clear();
+        self.sun_unique_drawn = 0;
+        for k in 0..crate::cascades::CASCADES {
+            self.sun_static[k].pending.clear();
+            self.sun_static[k].draws.clear();
+            self.sun_dynamic[k].pending.clear();
+            self.sun_dynamic[k].draws.clear();
+        }
+        let sun_frustums = self.sun_frustums;
         let mut current = vec![];
         for root in &mut self.roots {
             let mut driven = false;
@@ -806,6 +846,8 @@ impl Planner {
                 self.stats.hidden += 1;
                 for part in &mut root.parts {
                     part.drawn = false;
+                    part.last_shadow_stamp = 0;
+                    part.dynamic_ttl = 0;
                 }
                 if audit {
                     self.marks
@@ -934,18 +976,55 @@ impl Planner {
                 let last_high=part.high;
                 let px = 2. * r * view.px / (distance - 0.3 * r).max(0.05);
                 let away = center.distance(self.focus);
-                let shadow = part.casts && (sight.distance(center) <= 140. + r + travel || self.pair > 0. && away <= self.pair + r + travel);
-                let distant = self.reach.map(|reach| part.casts && reach > 0. && away <= reach + r + travel);
+                let pad = travel + 0.02;
+                let mut part_cascades = [false; crate::cascades::CASCADES];
+                if let Some(frustums) = sun_frustums
+                    && part.casts
+                {
+                    for (k, frustum) in frustums.iter().enumerate() {
+                        part_cascades[k] = frustum.intersects_aabb(bounds.lo, bounds.hi, pad);
+                    }
+                }
+                let any_sun = part_cascades.iter().any(|&v| v);
+                let shadow = (sun_frustums.is_none() || self.shadow_keys.is_some())
+                    && part.casts
+                    && (sight.distance(center) <= 140. + r + travel || self.pair > 0. && away <= self.pair + r + travel);
                 if let Some(detail) = &model.detail {
                     let limit = detail.threshold * if view.compact { 1.23 } else { 1. };
                     let force=binding.is_some_and(|s|s.force_fine());
-                    if (visible || force&&shadow) && (px>=limit*0.65||force)
+                    if (visible || force && (shadow || any_sun)) && (px>=limit*0.65||force)
                         && binding.is_none_or(|s|s.has_fine()) && gpu.loaded.is_none() {
                         self.requests.insert(detail.page);
                     }
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     part.high=binding.map_or(gpu.loaded.is_some()&&wanted,|s|s.high(gpu.loaded.is_some(),wanted));
                 }
+                // Classify rigid driven parts dynamically while they move, fade or
+                // switch LOD so they do not thrash cached static village depth.
+                let part_rigged = !model.rig.is_empty() || part.deformation.is_some();
+                let part_dynamic = if part_rigged {
+                    true
+                } else if root.controller.is_some() && any_sun {
+                    use std::hash::Hasher;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    h.write(bytemuck::bytes_of(&world));
+                    h.write_u32(state.opacity.to_bits());
+                    h.write_u8(part.high as u8);
+                    let stamp = h.finish().max(1);
+                    if reset {
+                        part.last_shadow_stamp = stamp;
+                        part.dynamic_ttl = 0;
+                    } else if part.last_shadow_stamp != 0 && part.last_shadow_stamp != stamp {
+                        part.last_shadow_stamp = stamp;
+                        part.dynamic_ttl = 16;
+                    } else {
+                        part.last_shadow_stamp = stamp;
+                        part.dynamic_ttl = part.dynamic_ttl.saturating_sub(1);
+                    }
+                    part.dynamic_ttl > 0
+                } else {
+                    false
+                };
                 // Hair with both forms shows strands once it is wide enough
                 // on screen and cards below that. The limit to leave is
                 // lower than the one to enter, and the change takes a few
@@ -1104,12 +1183,19 @@ impl Planner {
                         && casts
                         && (sight.distance(bc) <= 140. + br + travel
                             || self.pair > 0. && piece_away <= self.pair + br + travel);
-                    let piece_distant = [0, 1].map(|layer| {
-                        distant[layer]
-                            && casts
-                            && piece_away <= self.reach[layer] + br + travel
-                    });
-                    if !piece_visible && !piece_shadow && piece_distant == [false; 2] {
+                    let mut piece_cascades = [false; crate::cascades::CASCADES];
+                    if let Some(frustums) = sun_frustums
+                        && any_sun
+                        && casts
+                    {
+                        for (k, frustum) in frustums.iter().enumerate() {
+                            if part_cascades[k] && frustum.intersects_aabb(b.lo, b.hi, pad) {
+                                piece_cascades[k] = true;
+                            }
+                        }
+                    }
+                    let piece_any_sun = piece_cascades.iter().any(|&v| v);
+                    if !piece_visible && !piece_shadow && !piece_any_sun {
                         self.stats.culled += 1;
                         continue;
                     }
@@ -1227,31 +1313,43 @@ impl Planner {
                     } else {
                         self.stats.culled += 1;
                     }
+                    let mut piece_stamp = 0u64;
+                    let compute_stamp = |stamps: &mut samples::Stamps| {
+                        // Track draw data that can affect depth, including
+                        // alpha testing and LOD. A previous matrix never
+                        // influences the current shadow.
+                        use std::hash::Hasher;
+                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        hash.write_u32(start);
+                        hash.write_u32(count);
+                        hash.write(bytemuck::bytes_of(&object.current));
+                        // Storage offsets can change when an unrelated object
+                        // is hidden. Only hash the data the shadow shader reads.
+                        hash.write_u32(object.meta[2]);
+                        if binding.is_some() {
+                            hash.write_u32(self.streams.epoch);
+                        }
+                        if let Some(skin) = piece.skin {
+                            let a = part.pose.starts[skin];
+                            let n = model.rig.skins[skin].joints.len();
+                            hash.write_u64(stamps.skin(joint_base + a, &part.pose.joints[a..a + n]));
+                        }
+                        if morph != 0 {
+                            hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
+                        }
+                        for v in [opacity, cutoff, repeat, object.response.w] {
+                            hash.write_u32(v.to_bits());
+                        }
+                        hash.finish()
+                    };
                     if piece_shadow {
-                        if let Some(keys)=&mut self.shadow_keys {
-                            // Track draw data that can affect depth, including
-                            // alpha testing and LOD. A previous matrix never
-                            // influences the current shadow.
-                            use std::hash::Hasher;
-                            let mut hash=std::collections::hash_map::DefaultHasher::new();
-                            hash.write_u32(start);
-                            hash.write_u32(count);
-                            hash.write(bytemuck::bytes_of(&object.current));
-                            // Storage offsets can change when an unrelated object
-                            // is hidden. Only hash the data the shadow shader reads.
-                            hash.write_u32(object.meta[2]);
-                            if binding.is_some(){hash.write_u32(self.streams.epoch)}
-                            if let Some(skin)=piece.skin {
-                                let a=part.pose.starts[skin];
-                                let n=model.rig.skins[skin].joints.len();
-                                hash.write_u64(self.stamps.skin(joint_base+a,&part.pose.joints[a..a+n]));
-                            }
-                            if morph!=0 {
-                                hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
-                            }
-                            for v in [opacity,cutoff,repeat,object.response.w]{hash.write_u32(v.to_bits())}
-                            keys.push(crate::shadows::Caster{center:bc,radius:br+travel,
-                                stamp:hash.finish()});
+                        if let Some(keys) = &mut self.shadow_keys {
+                            piece_stamp = compute_stamp(&mut self.stamps);
+                            keys.push(crate::shadows::Caster {
+                                center: bc,
+                                radius: br + travel,
+                                stamp: piece_stamp,
+                            });
                         }
                         self.shadow.pending.push(Pending {
                             start,
@@ -1260,12 +1358,50 @@ impl Planner {
                             object,
                             program: Program::Plain,
                         });
-                        self.stats.shadow += 1;
-                        self.stats.shadow_triangles += count as usize / 3;
+                        if sun_frustums.is_none() {
+                            self.stats.shadow += 1;
+                            self.stats.shadow_triangles += count as usize / 3;
+                        }
                     }
-                    for layer in 0..2 {
-                        if piece_distant[layer] {
-                            self.distant[layer].pending.push(Pending { start, count, distance: piece_away, object, program: Program::Plain });
+                    if sun_frustums.is_some() && piece_any_sun {
+                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0;
+                        let mut sun_stamp = 0u64;
+                        let mut static_mask = 0u8;
+                        let mut dynamic_mask = 0u8;
+                        let piece_dist = bc.distance_squared(view.eye);
+                        for (k, &hit) in piece_cascades.iter().enumerate() {
+                            if !hit {
+                                continue;
+                            }
+                            if sun_stamp == 0 {
+                                if piece_stamp == 0 {
+                                    piece_stamp = compute_stamp(&mut self.stamps);
+                                }
+                                // Mix entity tag and piece index so identical instances cannot cancel.
+                                let id_mix = ((u64::from(root.tag) << 32) | (i as u64)).wrapping_mul(0x9e3779b97f4a7c15);
+                                sun_stamp = (piece_stamp ^ id_mix).max(1);
+                            }
+                            let item = Pending {
+                                start,
+                                count,
+                                distance: piece_dist,
+                                object,
+                                program: Program::Plain,
+                            };
+                            if piece_dynamic {
+                                self.sun_dynamic[k].pending.push(item);
+                                self.sun_dynamic_hash[k] = self.sun_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
+                                self.sun_dynamic_count[k] += 1;
+                                dynamic_mask |= 1u8 << k;
+                            } else {
+                                self.sun_static[k].pending.push(item);
+                                self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
+                                self.sun_static_count[k] += 1;
+                                static_mask |= 1u8 << k;
+                            }
+                        }
+                        if static_mask != 0 || dynamic_mask != 0 {
+                            self.sun_piece_masks.push((static_mask, dynamic_mask));
                         }
                     }
                 }
@@ -1321,10 +1457,61 @@ impl Planner {
         }
         self.opaque.compile(&mut self.instances, false);
         self.transparent.compile(&mut self.instances, true);
-        self.shadow.compile(&mut self.instances, false);
-        for layer in &mut self.distant {
-            layer.compile(&mut self.instances, false);
+        if sun_frustums.is_none() || self.shadow_keys.is_some() {
+            self.shadow.compile(&mut self.instances, false);
+        } else {
+            self.shadow.pending.clear();
+            self.shadow.draws.clear();
         }
+    }
+    /// Compile only the per-cascade sun shadow batches that will actually draw
+    /// this frame, leaving skipped or cached static batches out of `instances`.
+    fn commit_shadow_batches(&mut self, actions: [crate::cascades::Action; crate::cascades::CASCADES]) {
+        self.sun_actions = actions;
+        self.sun_drawn_parts = [0; crate::cascades::CASCADES];
+        self.sun_drawn_draws = [0; crate::cascades::CASCADES];
+        let mut static_drawn_mask = 0u8;
+        let mut dynamic_drawn_mask = 0u8;
+        let mut drawn_triangles = 0usize;
+        for (k, action) in actions.into_iter().enumerate() {
+            if action.draws_static() {
+                let n = self.sun_static[k].pending.len();
+                self.sun_static[k].compile(&mut self.instances, false);
+                self.sun_drawn_parts[k] += n;
+                self.sun_drawn_draws[k] += self.sun_static[k].draws.len();
+                drawn_triangles += self.sun_static[k]
+                    .draws
+                    .iter()
+                    .map(|d| (d.indices.len() / 3) * d.instances.len())
+                    .sum::<usize>();
+                static_drawn_mask |= 1u8 << k;
+            } else {
+                self.sun_static[k].pending.clear();
+                self.sun_static[k].draws.clear();
+            }
+            if action.draws_dynamic() {
+                let n = self.sun_dynamic[k].pending.len();
+                self.sun_dynamic[k].compile(&mut self.instances, false);
+                self.sun_drawn_parts[k] += n;
+                self.sun_drawn_draws[k] += self.sun_dynamic[k].draws.len();
+                drawn_triangles += self.sun_dynamic[k]
+                    .draws
+                    .iter()
+                    .map(|d| (d.indices.len() / 3) * d.instances.len())
+                    .sum::<usize>();
+                dynamic_drawn_mask |= 1u8 << k;
+            } else {
+                self.sun_dynamic[k].pending.clear();
+                self.sun_dynamic[k].draws.clear();
+            }
+        }
+        self.sun_unique_drawn = self
+            .sun_piece_masks
+            .iter()
+            .filter(|&&(sm, dm)| (sm & static_drawn_mask) != 0 || (dm & dynamic_drawn_mask) != 0)
+            .count();
+        self.stats.shadow = self.sun_unique_drawn;
+        self.stats.shadow_triangles = drawn_triangles;
     }
 }
 /// Scratch space and a rebase pass to slide resident cluster pages together.
@@ -1488,13 +1675,14 @@ impl Visuals {
             B::INDEX | B::COPY_DST | B::COPY_SRC | B::STORAGE,
             max_i * 4,
         );
+        let shadow_copies = 6 + usize::from(planner.shadow_keys.is_some());
         let instances = empty(
             d,
             "visual instances",
             B::VERTEX | B::COPY_DST,
-            // A piece can be drawn once to the view and once to each of the
-            // sun's caster lists: the near pair and two distant cascades.
-            pieces * 4 * std::mem::size_of::<Object>(),
+            // A piece can be drawn once to the view, once per sun cascade
+            // (either static or dynamic), and once to local shadow maps.
+            pieces * shadow_copies * std::mem::size_of::<Object>(),
         );
         let joints = empty(
             d,
@@ -1678,7 +1866,7 @@ impl Visuals {
         frame.extract(catalog, sight, seconds, reset, audit, limit, joints, |id| {
             state.presentation(id, alpha)
         });
-        if !frame.instances.is_empty() {
+        if frame.sun_frustums.is_none() && !frame.instances.is_empty() {
             q.write_buffer(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
         }
         if !frame.joints.is_empty() {
@@ -1687,6 +1875,33 @@ impl Visuals {
         if !frame.morphs.rows.is_empty() {
             q.write_buffer(&self.deltas, 0, bytemuck::cast_slice(&frame.morphs.rows));
         }
+    }
+    /// Compile only active sun shadow batches and upload `instances` once.
+    pub fn commit_shadows(&mut self, q: &Queue, actions: [crate::cascades::Action; crate::cascades::CASCADES]) {
+        self.planner.commit_shadow_batches(actions);
+        let instances = &self.planner.instances;
+        if !instances.is_empty() {
+            let bytes = std::mem::size_of_val(instances.as_slice());
+            if bytes as u64 > self.instances.size() {
+                self.bytes -= self.instances.size() as usize;
+                self.instances = empty(&self.device, "visual instances", B::VERTEX | B::COPY_DST, bytes.next_power_of_two());
+                self.bytes += self.instances.size() as usize;
+            }
+            q.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
+        }
+    }
+    pub fn set_sun_cascades(&mut self, frustums: [crate::cascades::Frustum; crate::cascades::CASCADES], focus: Vec3, pair: f32) {
+        self.planner.sun_frustums = Some(frustums);
+        self.planner.focus = focus;
+        self.planner.pair = pair;
+    }
+    pub fn sun_shadow_hashes(&self) -> ([u64; crate::cascades::CASCADES], [u32; crate::cascades::CASCADES], [u64; crate::cascades::CASCADES], [u32; crate::cascades::CASCADES]) {
+        (
+            self.planner.sun_static_hash,
+            self.planner.sun_static_count,
+            self.planner.sun_dynamic_hash,
+            self.planner.sun_dynamic_count,
+        )
     }
     pub(crate) fn material_demand(&self) -> &[f32] {
         &self.planner.demand.scores
@@ -1763,16 +1978,13 @@ impl Visuals {
     pub fn allow_strands(&mut self, allowed: bool) {
         self.planner.strands = allowed;
     }
-    /// Where the distant sun cascades are centred and how far from there
-    /// each one collects casters. Applies from the next `update`.
-    pub fn shadow_range(&mut self, focus: Vec3, pair: f32, reach: [f32; 2]) {
-        self.planner.focus = focus;
-        self.planner.pair = pair;
-        self.planner.reach = reach;
-    }
-    /// Casters of one distant sun cascade.
-    pub fn draw_distant(&self, p: &mut wgpu::RenderPass<'_>, layer: usize) {
-        let batch = &self.planner.distant[layer];
+    /// Frustum-culled static or dynamic casters of one sun cascade (0..5).
+    pub fn draw_cascade(&self, p: &mut wgpu::RenderPass<'_>, cascade: usize, dynamic: bool) {
+        let batch = if dynamic {
+            &self.planner.sun_dynamic[cascade]
+        } else {
+            &self.planner.sun_static[cascade]
+        };
         if batch.draws.is_empty() {
             return;
         }
@@ -1861,7 +2073,8 @@ impl Visuals {
             "morphBytes":self.deltas.size(),"morphUpload":p.morphs.rows.len()*16,
             "fades":s.fades,"layers":s.layers,"lookTargets":s.look,"ikChains":s.ik,"unresolvedTargets":s.unresolved,
             "footPlants":s.plants,"maxPlantError":s.plant_error,
-            "draws":opaque_draws+transparent_draws,"shadowDraws":p.shadow.draws.len(),
+            "draws":opaque_draws+transparent_draws,
+            "shadowDraws":if p.sun_frustums.is_some(){p.sun_drawn_draws.iter().sum::<usize>()}else{p.shadow.draws.len()},
             "refinement":self.cuts.as_ref().map(Cuts::report),
             "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
@@ -1882,6 +2095,20 @@ impl Visuals {
         report["sharedPalettes"]=json!(s.shared_palettes);
         report["paletteJoints"]=json!(p.joints.len());
         report["paletteUpload"]=json!(std::mem::size_of_val(p.joints.as_slice()));
+        if p.sun_frustums.is_some() {
+            let names = ["near", "far", "distant0", "distant1", "detail"];
+            report["shadowCascades"] = json!((0..crate::cascades::CASCADES).map(|k| {
+                json!({
+                    "name": names[k],
+                    "action": p.sun_actions[k].name(),
+                    "parts": p.sun_static_count[k] + p.sun_dynamic_count[k],
+                    "staticParts": p.sun_static_count[k],
+                    "dynamicParts": p.sun_dynamic_count[k],
+                    "drawnParts": p.sun_drawn_parts[k],
+                    "draws": p.sun_drawn_draws[k],
+                })
+            }).collect::<Vec<_>>());
+        }
         report
     }
 }

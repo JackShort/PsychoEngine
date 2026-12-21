@@ -128,6 +128,7 @@ impl Renderer {
         self.steady.materials = materials;
         self.extensions.material_change();
         self.steady.local.plan.clear();
+        self.steady.distant.invalidate();
         self.bind = bindings;
         if !(self.admit_skin(&game.project) | self.admit_tiles()) {
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);
@@ -208,6 +209,7 @@ impl Renderer {
         let mat_count = self.steady.world.manifest.materials.len();
         self.extensions.material_change();
         self.steady.local.plan.clear();
+        self.steady.distant.invalidate();
         self.bind = bindings;
         // A surface that brings in the first virtual layer needs the tile
         // feedback attachment, as a model or scene replacement does.

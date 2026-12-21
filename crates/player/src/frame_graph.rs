@@ -193,7 +193,7 @@ impl Renderer {
             out.image("localRadiance", &self.steady.transport.reflection_map, true)
         }
         for (id, img) in shadows.iter().zip(self.steady.shadow.iter()) {
-            out.image(id, img, false)
+            out.image(id, img, true)
         }
         for (id, img) in [
             ("opaque", &t.color),

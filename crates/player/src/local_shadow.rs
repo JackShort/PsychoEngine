@@ -144,14 +144,13 @@ impl Binding {
             }),
         }
     }
-    /// Every shadow caster of the world into the bound depth view. A
-    /// distant sun cascade names its layer to draw its own wider caster list.
-    pub fn draw(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cast: &Cast, distant: Option<usize>) {
-        self.draw_static(pass, geo, p, distant);
+    /// Every shadow caster of the world into a local light depth view.
+    pub fn draw(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cast: &Cast, _distant: Option<usize>) {
+        self.draw_static(pass, geo, p, None);
         self.draw_actors(pass, geo, p, cast);
     }
-    /// Terrain, instances and models: what the local static cache holds.
-    pub fn draw_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, distant: Option<usize>) {
+    /// Terrain, instances and models for local light shadows.
+    pub fn draw_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, _distant: Option<usize>) {
         pass.set_pipeline(&p.fixed[0]);
         pass.set_bind_group(0, &self.fixed, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));
@@ -160,17 +159,93 @@ impl Binding {
         if geo.shadow_count > 0 {
             pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
         }
-        match distant {
-            Some(layer) => geo.instances.draw_distant(pass, &geo.source, layer),
-            None => geo.instances.draw(pass, &geo.source, true),
+        geo.instances.draw(pass, &geo.source, true);
+        if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
+            pass.set_pipeline(&program.shadow[0]);
+            pass.set_bind_group(0, binding, &[]);
+            v.draw(pass, true, false);
+        }
+    }
+    /// Static casters of one frustum-culled sun cascade (distant or detail).
+    pub fn draw_cascade_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cascade: usize, wind: bool) {
+        if !wind && (geo.shadow_count > 0 || geo.instances.count > 0) {
+            pass.set_pipeline(&p.fixed[0]);
+            pass.set_bind_group(0, &self.fixed, &[]);
+            pass.set_vertex_buffer(0, geo.fixed.slice(..));
+            pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
+            if geo.shadow_count > 0 {
+                pass.set_index_buffer(geo.shadow.slice(..), w::IndexFormat::Uint32);
+                pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
+            }
+            geo.instances.draw_cascade(pass, &geo.source, cascade);
         }
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
             pass.set_pipeline(&program.shadow[0]);
             pass.set_bind_group(0, binding, &[]);
-            match distant {
-                Some(layer) => v.draw_distant(pass, layer),
-                None => v.draw(pass, true, false),
+            v.draw_cascade(pass, cascade, false);
+        }
+    }
+    /// Dynamic casters of one frustum-culled sun cascade (distant or detail).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cascade_dynamic(
+        &self,
+        pass: &mut w::RenderPass<'_>,
+        geo: &Resources,
+        p: &Programs,
+        cast: &Cast,
+        cascade: usize,
+        wind: bool,
+        cast_actors: bool,
+    ) {
+        if wind && (geo.shadow_count > 0 || geo.instances.count > 0) {
+            pass.set_pipeline(&p.fixed[0]);
+            pass.set_bind_group(0, &self.fixed, &[]);
+            pass.set_vertex_buffer(0, geo.fixed.slice(..));
+            pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
+            if geo.shadow_count > 0 {
+                pass.set_index_buffer(geo.shadow.slice(..), w::IndexFormat::Uint32);
+                pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
             }
+            geo.instances.draw_cascade(pass, &geo.source, cascade);
+        }
+        if cast_actors {
+            self.draw_actors(pass, geo, p, cast);
+        }
+        if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
+            pass.set_pipeline(&program.shadow[0]);
+            pass.set_bind_group(0, binding, &[]);
+            v.draw_cascade(pass, cascade, true);
+        }
+    }
+    /// Both static and dynamic casters of one frustum-culled sun cascade in one pass.
+    pub fn draw_cascade_full(
+        &self,
+        pass: &mut w::RenderPass<'_>,
+        geo: &Resources,
+        p: &Programs,
+        cast: &Cast,
+        cascade: usize,
+        cast_actors: bool,
+    ) {
+        if geo.shadow_count > 0 || geo.instances.count > 0 {
+            pass.set_pipeline(&p.fixed[0]);
+            pass.set_bind_group(0, &self.fixed, &[]);
+            pass.set_vertex_buffer(0, geo.fixed.slice(..));
+            pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
+            if geo.shadow_count > 0 {
+                pass.set_index_buffer(geo.shadow.slice(..), w::IndexFormat::Uint32);
+                pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
+            }
+            geo.instances.draw_cascade(pass, &geo.source, cascade);
+        }
+        if cast_actors {
+            self.draw_actors(pass, geo, p, cast);
+        }
+        if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
+            pass.set_pipeline(&program.shadow[0]);
+            pass.set_bind_group(0, binding, &[]);
+            v.draw_cascade(pass, cascade, false);
+            v.draw_cascade(pass, cascade, true);
         }
     }
     /// Rigged actors of the cast, drawn over restored static depth.
