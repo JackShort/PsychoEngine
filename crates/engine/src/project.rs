@@ -142,7 +142,10 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
         let binding=crate::plugins::animation::retain(root,asset,poses)?;
         asset.source.clear();asset.settings=if asset.format=="wav"{
             let mut meta=serde_json::json!({"cue":asset.settings["cue"],"caption":asset.settings["caption"]});
-            if let Some(pcm)=asset.settings.get("pcm"){meta["pcm"]=pcm.clone()}
+            // Tracked voices reconstruct source frames and rate in the player.
+            for kind in ["pcm","stream"]{
+                if let Some(info)=asset.settings.get(kind){meta[kind]=info.clone()}
+            }
             meta
         }else if poses && asset.format=="actor"{serde_json::json!({"actor":asset.settings["actor"]})}
         // The player builds its light profile texture from the raster.

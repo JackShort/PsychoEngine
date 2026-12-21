@@ -699,4 +699,20 @@ fn streamed_assets_drive_graph_samples_and_sound_cursors() {
         debug.contains("\"voice\"") && debug.contains("frames: 5000") && debug.contains("rate: 48000"),
         "streamed source missing from cursor catalog: {debug}"
     );
+
+    // The exported player reconstructs its own catalog from the stripped
+    // world. Exercise an actual tracked playback command on that world.
+    p.scripts.insert(
+        p.game.rules.clone(),
+        r#"function step(f){return {sounds:[{instance:'call',cue:'voice',sourceSample:256}]}} return {step}"#.into(),
+    );
+    let output = folder.0.join("cooked");
+    project::cook_for(&p, &folder.0, &output).unwrap();
+    let exported: world::Project = project::json_file(output.join("world.json")).unwrap();
+    let metadata = &exported.assets["loop_flac"].settings;
+    assert_eq!(metadata["stream"], p.assets["loop_flac"].settings["stream"]);
+    assert!(metadata.get("sourceDigest").is_none());
+    let code = fs::read(output.join("orders.psbc")).unwrap();
+    let mut run = project::run(&exported, &code, p.game.seed, 0).unwrap();
+    run.advance(1).unwrap();
 }
