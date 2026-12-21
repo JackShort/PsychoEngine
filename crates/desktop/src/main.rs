@@ -13,7 +13,7 @@ mod route;
 mod runtime;
 mod storage;
 use bundle::{Bundle, Res};
-use input::{Pad, Pulse};
+use input::{Pad, RumbleBatch};
 use journey::Journey;
 use platform::{Mods, Options, Platform};
 use serde_json::{Value, json};
@@ -171,12 +171,12 @@ impl Shell {
             Self::Journey(j) => j.pad = list.into_iter().next(),
         }
     }
-    /// Rumble the shell asked for since the last frame, and whether to stop
-    /// what is playing first.
-    fn rumble(&mut self) -> (Vec<Pulse>, bool) {
+    /// Rumble the shell asked for since the last frame: global stop,
+    /// per-pad disconnect cancellations, and newly scheduled pulses.
+    fn rumble(&mut self) -> RumbleBatch {
         match self {
-            Self::Platform(p) => (std::mem::take(&mut p.hub.pulses), std::mem::take(&mut p.hub.stopped)),
-            Self::Journey(_) => (vec![], false),
+            Self::Platform(p) => p.hub.take_rumble(),
+            Self::Journey(_) => RumbleBatch::default(),
         }
     }
     fn frame(&mut self, time: f64) -> Res<bool> {
@@ -247,9 +247,9 @@ struct Live {
     window: Arc<Window>,
     shell: Shell,
     pads: Option<gilrs::Gilrs>,
-    /// Rumble effects still playing, each with when it ends. gilrs stops an
-    /// effect when its handle is dropped.
-    effects: Vec<(gilrs::ff::Effect, Instant)>,
+    /// Rumble effects still playing, keyed by controller index with end time.
+    /// gilrs stops an effect when its handle is dropped.
+    effects: Vec<(usize, gilrs::ff::Effect, Instant)>,
     mods: Mods,
     at: [f64; 2],
     held: Vec<i64>,
@@ -297,18 +297,47 @@ fn pad(index: usize, g: &gilrs::Gamepad) -> Pad {
 }
 /// Play rumble on the real controllers. Both motors run for the duration;
 /// a controller without force feedback was already counted as unsupported.
-fn rumble(pads: &mut gilrs::Gilrs, effects: &mut Vec<(gilrs::ff::Effect, Instant)>, pulses: Vec<Pulse>, stop: bool) {
+/// Per-pad cancellations (on disconnect or zero-level stop) drop only that
+/// controller's active effect, and a new pulse replaces any prior effect on
+/// the same controller.
+fn rumble(
+    pads: &mut gilrs::Gilrs,
+    effects: &mut Vec<(usize, gilrs::ff::Effect, Instant)>,
+    batch: RumbleBatch,
+) {
     use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
     let now = Instant::now();
-    if stop {
+    if batch.stop {
         effects.clear();
     }
-    effects.retain(|(_, end)| *end > now);
-    for pulse in pulses {
-        let Some(id) = pads.gamepads().map(|(id, _)| id).find(|id| usize::from(*id) == pulse.index) else { continue };
+    effects.retain(|(_, _, end)| *end > now);
+    if !batch.cancelled.is_empty() {
+        effects.retain(|(index, _, _)| !batch.cancelled.contains(index));
+    }
+    for pulse in batch.pulses {
+        effects.retain(|(index, _, _)| *index != pulse.index);
+        if pulse.strong <= 0. && pulse.weak <= 0. {
+            continue;
+        }
+        let Some(id) = pads
+            .gamepads()
+            .filter(|(_, g)| g.is_connected() && g.is_ff_supported())
+            .map(|(id, _)| id)
+            .find(|id| usize::from(*id) == pulse.index)
+        else {
+            continue;
+        };
         let duration = Ticks::from_ms(pulse.ms);
-        let motor = |kind| BaseEffect { kind, scheduling: Replay { after: Ticks::from_ms(0), play_for: duration, with_delay: Ticks::from_ms(0) }, envelope: Default::default() };
-        let magnitude = |level: f64| (level * u16::MAX as f64).round() as u16;
+        let motor = |kind| BaseEffect {
+            kind,
+            scheduling: Replay {
+                after: Ticks::from_ms(0),
+                play_for: duration,
+                with_delay: Ticks::from_ms(0),
+            },
+            envelope: Default::default(),
+        };
+        let magnitude = |level: f64| (level.clamp(0., 1.) * u16::MAX as f64).round() as u16;
         let built = EffectBuilder::new()
             .add_effect(motor(BaseEffectType::Strong { magnitude: magnitude(pulse.strong) }))
             .add_effect(motor(BaseEffectType::Weak { magnitude: magnitude(pulse.weak) }))
@@ -316,7 +345,11 @@ fn rumble(pads: &mut gilrs::Gilrs, effects: &mut Vec<(gilrs::ff::Effect, Instant
             .repeat(Repeat::For(duration))
             .finish(pads);
         match built.and_then(|effect| effect.play().map(|_| effect)) {
-            Ok(effect) => effects.push((effect, now + std::time::Duration::from_millis(pulse.ms as u64 + 50))),
+            Ok(effect) => effects.push((
+                pulse.index,
+                effect,
+                now + std::time::Duration::from_millis(pulse.ms as u64 + 50),
+            )),
             Err(e) => eprintln!("rumble: {e}"),
         }
     }
@@ -331,6 +364,7 @@ fn png(path: &Path, image: &player::Image8) -> Res<()> {
 impl Host {
     fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
         if let Some(live) = &mut self.live {
+            live.effects.clear();
             live.shell.failed(&reason);
             live.shell.finish();
         }
@@ -480,6 +514,27 @@ impl Host {
             if let (Some(command), Shell::Platform(p)) = (step.get("command"), &mut live.shell) {
                 p.command(command);
             }
+            if let (Some(path), Shell::Platform(p)) = (file(&step["swap"]), &mut live.shell) {
+                let options = runtime::LiveSwapOptions {
+                    pose_mode: step["poseMode"].as_str().unwrap_or("preserve").into(),
+                    keep_collider: step["keepCollider"] == true,
+                    expected_tick: step["expectedTick"].as_u64().map(|t| t as u32),
+                    params: step["params"].as_object().cloned(),
+                    preview_params: step["preview"] == true,
+                    clear_preview: step["clearPreview"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect(),
+                };
+                p.live_swap(&path, options)?;
+            }
+            if step["rollback"] == true
+                && let Shell::Platform(p) = &mut live.shell
+            {
+                p.rollback_live_swap()?;
+            }
             if let (Some(path), Shell::Platform(p)) = (file(&step["import"]), &mut live.shell) {
                 p.import(&path);
             }
@@ -551,6 +606,7 @@ impl ApplicationHandler for Host {
             | WindowEvent::Occluded(_)
                 if scripted => {}
             WindowEvent::CloseRequested => {
+                live.effects.clear();
                 live.shell.finish();
                 event_loop.exit();
             }
@@ -636,14 +692,15 @@ impl ApplicationHandler for Host {
                     Ok(presented) => presented,
                     Err(reason) => return self.fail(event_loop, reason),
                 };
-                let (pulses, stop) = live.shell.rumble();
+                let batch = live.shell.rumble();
                 if let Some(gilrs) = &mut live.pads {
-                    rumble(gilrs, &mut live.effects, pulses, stop);
+                    rumble(gilrs, &mut live.effects, batch);
                 }
                 match self.script(presented) {
                     Ok(true) => {}
                     Ok(false) => {
                         if let Some(live) = &mut self.live {
+                            live.effects.clear();
                             live.shell.finish();
                         }
                         event_loop.exit();

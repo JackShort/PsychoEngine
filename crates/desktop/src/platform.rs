@@ -8,7 +8,7 @@ use crate::audio::{
 use crate::bundle::{Bundle, Res};
 use crate::input::{ActionQueue, Binding, Haptics, Pad, PadHub, round3};
 use crate::pacing::{Cadence, Resolution};
-use crate::runtime::{Event, FrameArgs, FrameOut, Runtime, Size};
+use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
 use crate::storage::{Saves, Store};
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
@@ -227,6 +227,7 @@ pub struct Platform {
     press: (f64, [f64; 2], i64, u8),
     import: Option<bool>,
     frame_metrics: Value,
+    last_swap: Value,
 }
 
 fn measure(window: &Window, compact: bool, scale: f64) -> View {
@@ -391,6 +392,7 @@ impl Platform {
             press: (-1e9, [0.; 2], -1, 0),
             import: None,
             frame_metrics: Value::Null,
+            last_swap: Value::Null,
             game,
             window,
         })
@@ -473,7 +475,7 @@ impl Platform {
         }
         if next != "playing" {
             self.cursor.release();
-            self.hub.stop();
+            self.haptics.stop(&mut self.hub);
         }
         self.reset_presentation(None);
         self.binding_state.remove("listening");
@@ -1090,6 +1092,7 @@ impl Platform {
             self.mixer.resume();
         } else {
             self.cursor.release();
+            self.hub.stop();
             if self.phase == "playing" || self.phase == "replay" {
                 self.change("paused");
             }
@@ -1104,6 +1107,9 @@ impl Platform {
     /// The controllers the window host reads. One that is gone releases
     /// only what it held.
     pub fn set_pads(&mut self, list: Vec<Pad>) {
+        for added in list.iter().map(|p| p.index).filter(|i| !self.pads.iter().any(|p| p.index == *i)).collect::<Vec<_>>() {
+            self.device(json!({"kind":"connect","source":"pad","owner":"platform","index":added}));
+        }
         for gone in self.pads.iter().map(|p| p.index).filter(|i| !list.iter().any(|p| p.index == *i)).collect::<Vec<_>>() {
             self.device(json!({"kind":"disconnect","source":"pad","owner":"platform","index":gone}));
             self.hub.drop_pad(gone, &mut self.input);
@@ -1111,11 +1117,43 @@ impl Platform {
         self.pads = list;
     }
 
+    /// Apply a live swap from a replacement build folder on disk (native
+    /// `content/` or web export `app-<build>/`), preserving the running tick
+    /// and rolling back atomically if any step fails.
+    pub fn live_swap(&mut self, folder: &std::path::Path, options: LiveSwapOptions) -> Res<Value> {
+        let located = crate::bundle::locate(Some(folder))?;
+        let target = Bundle::open(&located)?;
+        let receipt = self.runtime.live_swap(target, options)?;
+        self.sync_after_swap(&receipt);
+        Ok(receipt)
+    }
+
+    /// Roll back the most recent desktop live swap to its prior build.
+    pub fn rollback_live_swap(&mut self) -> Res<Value> {
+        let receipt = self.runtime.rollback_live_swap()?;
+        self.sync_after_swap(&receipt);
+        Ok(receipt)
+    }
+
+    fn sync_after_swap(&mut self, receipt: &Value) {
+        self.build = self.runtime.bundle.build().to_string();
+        self.game = self.runtime.source["game"].clone();
+        if self.runtime.bundle.manifest["presentation"].is_object() {
+            self.presentation = self.runtime.bundle.manifest["presentation"].clone();
+        }
+        self.last_swap = receipt.clone();
+        self.cut = true;
+        self.drain();
+    }
+
     fn feedback_received(&mut self, packet: Option<Value>, list: &[Value]) {
         let Some(packet) = packet.filter(|p| p.is_object()) else {
             return;
         };
         let prior = self.feedback["focus"].clone();
+        if truthy(&packet["modal"]) && !truthy(&self.feedback["modal"]) {
+            self.hub.stop();
+        }
         if (truthy(&packet["modal"]) && !truthy(&self.feedback["modal"])) || (truthy(&packet["editing"]) && !truthy(&self.feedback["editing"])) {
             self.reset_input();
         }
@@ -1182,7 +1220,7 @@ impl Platform {
                     }
                     self.mixer.update(tick, &state);
                     self.mixer.events(&events, tick);
-                    let live = self.phase == "playing" && self.focused && !self.hidden;
+                    let live = self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]);
                     self.haptics.events(&mut self.hub, &events, tick as u64, live, all);
                     if let Some(rows) = acoustics {
                         self.mixer.acoustics(&rows);
@@ -1254,6 +1292,7 @@ impl Platform {
             sample(&mut self.intervals, ms, 180);
         }
         self.previous = time;
+        self.hub.advance_rumble(ms);
         let values = self.poll_devices();
         let ui = std::mem::take(&mut self.events);
         self.last_input = values.clone();
@@ -1383,6 +1422,7 @@ impl Platform {
     /// Keep what can be kept before the process ends on a fault.
     pub fn failed(&mut self, reason: &str) {
         self.cursor.release();
+        self.hub.stop();
         self.ready = false;
         self.phase = "failure".into();
         let s = self.runtime.checkpoint();
@@ -1415,7 +1455,7 @@ impl Platform {
                 "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
             "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":self.semantics},
-            "audio":self.mixer.inspect(&output),"input":input,"digest":self.runtime.game.digest()})
+            "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()})
     }
 }
 fn text(v: &Value) -> String {
