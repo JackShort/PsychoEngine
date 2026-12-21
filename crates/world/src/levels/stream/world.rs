@@ -30,6 +30,10 @@ pub struct World {
     /// Shared derived data for every region of this world.
     pub(super) memo: Mutex<content::Memo>,
     pub(super) queue: Mutex<warm::Queue>,
+    /// Cached region ground patch by `(origin, span)`. Pure function of catalog.
+    pub(super) ground_cache: Mutex<Option<(Cell, u32, Terrain)>>,
+    /// Cached last built region for incremental live-set updates. Pure function of `(world, live)`.
+    pub(super) region_cache: Mutex<Option<region::CachedRegion>>,
     /// Milliseconds the warm worker waits before each cell. Tests and tools.
     pub delay: std::sync::atomic::AtomicU32,
 }
@@ -42,7 +46,7 @@ impl std::fmt::Debug for World {
             .finish()
     }
 }
-fn actor(e: &Entity) -> bool {
+pub(super) fn actor(e: &Entity) -> bool {
     let c = &e.components;
     c.driver.is_some() || c.body.is_some() || !c.extensions.is_empty()
 }
@@ -57,6 +61,7 @@ impl World {
         let grid = c.cells.clone().ok_or("streaming needs a cell grid")?;
         let stream = grid.stream.clone().ok_or("missing cells.stream")?;
         let layout = Layout::new(&p, &c)?;
+        let sg = p.uses_scene_graph();
         let entities = &p.scene.entities;
         let mut children = Map::<&str, Vec<usize>>::new();
         for (i, e) in entities.iter().enumerate() {
@@ -86,6 +91,8 @@ impl World {
             cache: Mutex::new(Map::new()),
             memo: Mutex::new(content::Memo::default()),
             queue: Mutex::new(warm::Queue::default()),
+            ground_cache: Mutex::new(None),
+            region_cache: Mutex::new(None),
             delay: Default::default(),
             owners: layout.owners.clone(),
             project: p.clone(),
@@ -111,10 +118,18 @@ impl World {
             if !world.exists(cell) {
                 return Err(format!("{} lies in cell {cell:?}, outside the streamed world", e.id));
             }
-            if actor(e) {
+            let members = tree(i);
+            let root_is_actor = actor(e) || (sg && members.len() > 1);
+            if root_is_actor {
                 world.homes.insert(e.id.clone(), cell);
             }
-            world.roots.entry(cell).or_default().push(Root { tree: tree(i), local });
+            for &child_idx in &members[1..] {
+                let child = &entities[child_idx];
+                if sg || actor(child) {
+                    world.homes.insert(child.id.clone(), cell);
+                }
+            }
+            world.roots.entry(cell).or_default().push(Root { tree: members, local });
         }
         Ok(world)
     }
@@ -190,6 +205,14 @@ impl World {
     }
     /// A ground patch of `span` x `span` cells around `origin`.
     pub fn ground(&self, origin: Cell, span: u32) -> Result<Terrain> {
+        if span > 1 {
+            if let Some((co, cs, ref t)) = *self.ground_cache.lock().unwrap()
+                && co == origin
+                && cs == span
+            {
+                return Ok(t.clone());
+            }
+        }
         let base = self.project.game.terrain();
         let mut result = self.source(origin).map_or_else(|| base.clone(), |(_, t)| t.clone());
         result.paths.clear();
@@ -197,7 +220,18 @@ impl World {
         result.hydrology = None;
         result.water = crate::Water::Dry;
         let label = self.name(origin);
-        self.tiles.patch(base, self.grid.size, origin, span, &label, |c| self.source(c).map(|(n, t)| (if n.is_empty() { "base" } else { n }, t)), &mut result)?;
+        self.tiles.patch(
+            base,
+            self.grid.size,
+            origin,
+            span,
+            &label,
+            |c| self.source(c).map(|(n, t)| (if n.is_empty() { "base" } else { n }, t)),
+            &mut result,
+        )?;
+        if span > 1 {
+            *self.ground_cache.lock().unwrap() = Some((origin, span, result.clone()));
+        }
         Ok(result)
     }
     /// Cached content of one cell. The first caller derives it.
@@ -216,6 +250,10 @@ impl World {
     pub fn trim(&self, around: Cell, keep: u32) {
         self.cache.lock().unwrap().retain(|&c, _| cells::distance(c, around) <= keep);
         self.memo.lock().unwrap().trim(around, keep);
+        if keep == 0 {
+            *self.ground_cache.lock().unwrap() = None;
+            *self.region_cache.lock().unwrap() = None;
+        }
     }
     pub(super) fn authored(&self, c: Cell) -> impl Iterator<Item = (&[usize], [f32; 3])> {
         self.roots.get(&c).into_iter().flatten().map(|r| (r.tree.as_slice(), r.local))
@@ -231,7 +269,7 @@ pub struct Content {
     pub entities: Vec<Entity>,
     /// Index of each root in `entities`, with the end of its tree.
     pub trees: Vec<(usize, usize)>,
-    /// Root IDs with a Driver, Body or extensions.
+    /// Root IDs with a Driver, Body, extensions, or Scene Graph children.
     pub actors: Vec<String>,
     /// A one-cell ground patch with a border, the same lattice as a region.
     pub ground: Terrain,
@@ -239,6 +277,7 @@ pub struct Content {
 impl Content {
     fn new(w: &World, c: Cell) -> Result<Self> {
         let p = &w.project;
+        let sg = p.uses_scene_graph();
         let mut entities = vec![];
         let mut trees = vec![];
         for (tree, local) in w.authored(c) {
@@ -270,7 +309,13 @@ impl Content {
             }
             trees.push((start, entities.len()));
         }
-        let actors = trees.iter().map(|&(i, _)| &entities[i]).filter(|e| actor(e)).map(|e| e.id.clone()).collect();
+        let actors = trees
+            .iter()
+            .filter_map(|&(start, end)| {
+                let root = &entities[start];
+                (actor(root) || (sg && end > start + 1)).then(|| root.id.clone())
+            })
+            .collect();
         let ground = w.ground(c, 1)?;
         let out = Self { cell: c, name: w.name(c), entities, trees, actors, ground };
         Ok(out)

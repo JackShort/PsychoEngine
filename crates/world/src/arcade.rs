@@ -112,13 +112,15 @@ pub struct SceneHierarchy{
 }
 impl SceneHierarchy{
     pub fn from_project(p:&Project,actor_ids:&std::collections::BTreeSet<String>)->Self{
-        let enabled=p.uses_scene_graph();
+        Self::from_entities(p.uses_scene_graph(), &p.scene.entities, actor_ids)
+    }
+    pub(crate) fn from_entities(enabled:bool,entities:&[Entity],actor_ids:&std::collections::BTreeSet<String>)->Self{
         let mut parents=BTreeMap::new();
         let mut children=BTreeMap::<String,Vec<String>>::new();
         let mut names=BTreeMap::new();
         let mut tags=BTreeMap::new();
         let mut initial_locals=BTreeMap::new();
-        for e in &p.scene.entities{
+        for e in entities{
             if !actor_ids.contains(&e.id){continue}
             names.insert(e.id.clone(),e.name.clone());
             tags.insert(e.id.clone(),e.tags.clone());
@@ -141,7 +143,7 @@ impl SceneHierarchy{
                 for kid in kids{visit(kid,children,visited,order);}
             }
         }
-        for e in &p.scene.entities{
+        for e in entities{
             if actor_ids.contains(&e.id)&&!parents.contains_key(&e.id){
                 visit(&e.id,&children,&mut visited,&mut order);
             }
@@ -214,14 +216,16 @@ fn world_to_local_transform(parent:&Presentation,wt:[f32;3],wq:[f32;4],ws:[f32;3
     Transform{translation:lt.to_array(),rotation:lq.to_array(),scale:ls.to_array()}
 }
 pub(crate) fn scene_graph_actor_ids(p:&Project)->std::collections::BTreeSet<String>{
-    let sg=p.uses_scene_graph();
+    scene_graph_actor_ids_for(p.uses_scene_graph(), &p.scene.entities)
+}
+pub(crate) fn scene_graph_actor_ids_for(sg:bool,entities:&[Entity])->std::collections::BTreeSet<String>{
     let mut parents_with_children=std::collections::BTreeSet::new();
     if sg{
-        for e in &p.scene.entities{
+        for e in entities{
             if let Some(pid)=&e.parent{parents_with_children.insert(pid.as_str());}
         }
     }
-    p.scene.entities.iter().filter_map(|e|{
+    entities.iter().filter_map(|e|{
         let c=&e.components;
         let include=c.driver.is_some()||c.body.is_some()||!c.extensions.is_empty()
             ||(sg&&(e.parent.is_some()||parents_with_children.contains(e.id.as_str())));
@@ -246,17 +250,6 @@ fn hex_to_linear(s:&str)->[f32;3]{
     let c=|shift:u32|{let v=((hex>>shift)&0xff) as f32/255.;v*v};
     [c(16),c(8),c(0)]
 }
-fn entity_world_matrix(p:&Project,e:&Entity)->glam::Mat4{
-    let t=&e.components.transform;
-    let mut pos=Vec3::from_array(t.translation);
-    if e.parent.is_none(){pos.y+=p.game.terrain().height(pos.x,pos.z);}
-    let q=Quat::from_array(t.rotation);
-    let q=if q.is_finite()&&q.length_squared()>1e-8{q.normalize()}else{Quat::IDENTITY};
-    let m=glam::Mat4::from_scale_rotation_translation(Vec3::from_array(t.scale),q,pos);
-    if let Some(parent)=e.parent.as_ref().and_then(|id|p.by_id(id)){
-        entity_world_matrix(p,parent)*m
-    }else{m}
-}
 fn decompose_pos_rot(m:glam::Mat4)->([f32;3],[f32;4]){
     let pos=m.w_axis.truncate();
     let x=m.x_axis.truncate().normalize_or(Vec3::X);
@@ -268,11 +261,40 @@ fn decompose_pos_rot(m:glam::Mat4)->([f32;3],[f32;4]){
 }
 impl WorldEmitterSpec{
     fn from_project(p:&Project,actor_ids:&std::collections::BTreeSet<String>)->Vec<Self>{
-        p.scene.entities.iter().filter_map(|e|{
+        Self::from_entities(p.game.terrain(), &p.scene.entities, actor_ids)
+    }
+    pub(crate) fn from_entities(terrain:&Terrain,entities:&[Entity],actor_ids:&std::collections::BTreeSet<String>)->Vec<Self>{
+        let has_world = entities.iter().any(|e| {
+            e.components
+                .emitter
+                .as_ref()
+                .and_then(|em| em.simulation.as_ref())
+                .is_some_and(|cfg| cfg.space == crate::particles::Space::World)
+        });
+        if !has_world {
+            return vec![];
+        }
+        let by_id: BTreeMap<&str, &Entity> = entities.iter().map(|e| (e.id.as_str(), e)).collect();
+        fn world_mat(terrain: &Terrain, by_id: &BTreeMap<&str, &Entity>, e: &Entity) -> glam::Mat4 {
+            let t = &e.components.transform;
+            let mut pos = Vec3::from_array(t.translation);
+            if e.parent.is_none() {
+                pos.y += terrain.height(pos.x, pos.z);
+            }
+            let q = Quat::from_array(t.rotation);
+            let q = if q.is_finite() && q.length_squared() > 1e-8 { q.normalize() } else { Quat::IDENTITY };
+            let m = glam::Mat4::from_scale_rotation_translation(Vec3::from_array(t.scale), q, pos);
+            if let Some(parent) = e.parent.as_deref().and_then(|id| by_id.get(id).copied()) {
+                world_mat(terrain, by_id, parent) * m
+            } else {
+                m
+            }
+        }
+        entities.iter().filter_map(|e|{
             let emitter=e.components.emitter.as_ref()?;
             let config=emitter.simulation.as_ref()?;
             if config.space!=crate::particles::Space::World{return None}
-            let world_m=entity_world_matrix(p,e);
+            let world_m=world_mat(terrain, &by_id, e);
             let (static_pos,static_rot)=decompose_pos_rot(world_m);
             let (mount_actor,direct,local)=if actor_ids.contains(&e.id){
                 (Some(e.id.clone()),true,glam::Mat4::IDENTITY)
@@ -281,9 +303,9 @@ impl WorldEmitterSpec{
                 let mut found=None;
                 for _ in 0..32{
                     let Some(pid)=cur else{break};
-                    let Some(anc)=p.by_id(pid)else{break};
+                    let Some(anc)=by_id.get(pid).copied() else{break};
                     if actor_ids.contains(&anc.id){
-                        let local=entity_world_matrix(p,anc).inverse()*world_m;
+                        let local=world_mat(terrain, &by_id, anc).inverse()*world_m;
                         found=Some((Some(anc.id.clone()),false,local));
                         break;
                     }
@@ -351,6 +373,48 @@ impl Stage{
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
         Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),world_emitters,ragdoll_models:crate::physics::animated::prepare(p)}
+    }
+    /// Incrementally update a streamed region's stage from the prior cached stage,
+    /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
+    /// budgets, ragdolls) while refreshing actor/hierarchy/SDK/emitter/terrain/walk state.
+    pub(crate) fn update_stream(
+        &mut self,
+        source: &Project,
+        entities: &[Entity],
+        terrain: Terrain,
+        walk: Result<Option<std::sync::Arc<crate::navigation::walk::Mesh>>>,
+    ) {
+        let sg = source.uses_scene_graph();
+        let actor_ids = scene_graph_actor_ids_for(sg, entities);
+        let mut actor_tags = BTreeMap::new();
+        let mut actors = BTreeMap::new();
+        for e in entities {
+            if !actor_ids.contains(&e.id) {
+                continue;
+            }
+            let driver = e.components.driver.clone().unwrap_or_default();
+            actor_tags.insert(e.id.clone(), e.tags.clone());
+            actors.insert(e.id.clone(), driver);
+        }
+        let hierarchy = SceneHierarchy::from_entities(sg, entities, &actor_ids);
+        let world_emitters = WorldEmitterSpec::from_entities(&terrain, entities, &actor_ids);
+        let plan = source.game.play.as_ref().and_then(|p| p.sdk.as_ref()).map(|cfg| {
+            crate::sdk::Plan::from_stream_entities(
+                &self.world_id,
+                &source.game.rules,
+                cfg.clone(),
+                entities,
+                &terrain,
+                &hierarchy,
+            )
+        });
+        self.actors = actors;
+        self.actor_tags = actor_tags;
+        self.hierarchy = hierarchy;
+        self.world_emitters = world_emitters;
+        self.plan = plan;
+        self.terrain = terrain;
+        self.walk = walk;
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]

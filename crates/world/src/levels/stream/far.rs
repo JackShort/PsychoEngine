@@ -4,7 +4,7 @@
 //! pure functions of the catalog and never enter simulation state, so the
 //! player can draw whatever has arrived and skip the rest.
 use super::*;
-use glam::{Quat, Vec3};
+use glam::{Mat3, Quat, Vec3};
 use window::{noise, rgb};
 
 /// Cells per catalogue page edge.
@@ -15,6 +15,349 @@ pub const PROXIES: usize = 6;
 pub const FAR_SAMPLES: u32 = 4;
 /// Floats per proxy: kind, centre, half extents, rotation, rgb.
 pub const STRIDE: usize = 12;
+
+fn is_all_sections(mask: &u32) -> bool {
+    *mask == u32::MAX
+}
+
+/// Structured visual entry in a cell package for model, material, and HLOD rendering.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualRef {
+    pub entity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material_digest: Option<String>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub bounds_half: [f32; 3],
+    pub color: String,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub emission: f32,
+    pub opacity: f32,
+    pub casts_shadow: bool,
+    #[serde(skip_serializing_if = "is_all_sections")]
+    pub section_mask: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<String>,
+    pub static_placement: bool,
+    pub lod_radius: f32,
+}
+
+/// Asset summary referenced by visuals in a cell package.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRef {
+    pub role: &'static str,
+    pub format: String,
+    pub digest: String,
+    pub instances: u32,
+}
+
+/// Spatial HLOD cluster of static visuals inside a cell (cell-local metres).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HlodCluster {
+    pub id: String,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub visual_count: u32,
+    pub model_count: u32,
+    pub assets: Vec<String>,
+    pub dominant_color: String,
+}
+
+/// Cell-level HLOD metadata for far-field and GPU model/HLOD streaming.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HlodSummary {
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub radius: f32,
+    pub static_visuals: u32,
+    pub dynamic_visuals: u32,
+    pub model_visuals: u32,
+    pub clusters: Vec<HlodCluster>,
+}
+
+fn safe_quat(r: [f32; 4]) -> Quat {
+    let q = Quat::from_array(r);
+    if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+fn round3(v: [f32; 3]) -> [f32; 3] {
+    [round(v[0]), round(v[1]), round(v[2])]
+}
+
+fn round4(v: [f32; 4]) -> [f32; 4] {
+    [round(v[0]), round(v[1]), round(v[2]), round(v[3])]
+}
+
+fn rotated_half_extents(rot: Quat, half: Vec3) -> Vec3 {
+    let m = Mat3::from_quat(rot);
+    let ax = m.x_axis.abs();
+    let ay = m.y_axis.abs();
+    let az = m.z_axis.abs();
+    Vec3::new(
+        ax.x * half.x + ay.x * half.y + az.x * half.z,
+        ax.y * half.x + ay.y * half.y + az.y * half.z,
+        ax.z * half.x + ay.z * half.y + az.z * half.z,
+    )
+}
+
+fn record_asset(
+    w: &World,
+    assets: &mut Map<String, AssetRef>,
+    id: &str,
+    role: &'static str,
+) -> Option<String> {
+    let info = w.project.assets.get(id);
+    let digest = info.map(|a| a.digest.clone()).unwrap_or_default();
+    let format = info.map(|a| a.format.clone()).unwrap_or_default();
+    let entry = assets.entry(id.to_string()).or_insert_with(|| AssetRef {
+        role,
+        format,
+        digest: digest.clone(),
+        instances: 0,
+    });
+    entry.instances = entry.instances.saturating_add(1);
+    (!digest.is_empty()).then_some(digest)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_visual_tree(
+    w: &World,
+    entity_id: &str,
+    actor: Option<&str>,
+    parent_at: Vec3,
+    parent_rot: Quat,
+    parent_scale: Vec3,
+    v: &crate::Visual,
+    out: &mut Vec<VisualRef>,
+    assets: &mut Map<String, AssetRef>,
+) {
+    if !v.visible {
+        return;
+    }
+    let v_rot = safe_quat(v.rotation);
+    let v_scale = Vec3::from_array(v.scale);
+    let at = parent_at + parent_rot * (parent_scale * Vec3::from_array(v.translation));
+    let rot = (parent_rot * v_rot).normalize();
+    let scale = parent_scale * v_scale;
+
+    if v.kind != "group" || v.asset.is_some() {
+        let half = (Vec3::from_array(v.size) * scale * 0.5).abs();
+        let asset_digest = v
+            .asset
+            .as_deref()
+            .and_then(|id| record_asset(w, assets, id, "model"));
+        let material_digest = v
+            .material
+            .as_deref()
+            .and_then(|id| record_asset(w, assets, id, "material"));
+        out.push(VisualRef {
+            entity: entity_id.to_string(),
+            actor: actor.map(str::to_string),
+            kind: v.kind.clone(),
+            asset: v.asset.clone(),
+            asset_digest,
+            material: v.material.clone(),
+            material_digest,
+            translation: round3(at.to_array()),
+            rotation: round4(rot.to_array()),
+            scale: round3(scale.to_array()),
+            bounds_half: round3(half.to_array()),
+            color: v.color.clone(),
+            roughness: round(v.roughness),
+            metallic: round(v.metallic),
+            emission: round(v.emission),
+            opacity: round(v.opacity),
+            casts_shadow: v.casts_shadow,
+            section_mask: v.section_mask,
+            clip: v.clip.clone(),
+            static_placement: actor.is_none(),
+            lod_radius: round(half.length()),
+        });
+    }
+    for part in &v.parts {
+        collect_visual_tree(w, entity_id, actor, at, rot, scale, part, out, assets);
+    }
+}
+
+/// Structured visuals, resolved asset references, and spatial HLOD clusters for a cell.
+pub fn visuals(w: &World, content: &Content) -> (Vec<VisualRef>, Map<String, AssetRef>, HlodSummary) {
+    let mut out = Vec::new();
+    let mut assets = Map::new();
+    for &(i, end) in &content.trees {
+        let tree = &content.entities[i..end];
+        let actor = super::world::mobile(&tree[0].components).then_some(tree[0].id.as_str());
+        let mut frames: Vec<(Vec3, Quat, Vec3)> = Vec::with_capacity(tree.len());
+        for e in tree {
+            let t = &e.components.transform;
+            let local_t = Vec3::from_array(t.translation);
+            let local_r = safe_quat(t.rotation);
+            let local_s = Vec3::from_array(t.scale);
+            let parent = e
+                .parent
+                .as_ref()
+                .and_then(|p| tree.iter().position(|x| &x.id == p))
+                .map(|k| frames[k]);
+            let (at, rot, scale) = match parent {
+                Some((pa, pr, ps)) => (pa + pr * (ps * local_t), (pr * local_r).normalize(), ps * local_s),
+                None => {
+                    let mut a = local_t;
+                    a.y += content.ground.height(a.x, a.z);
+                    (a, local_r, local_s)
+                }
+            };
+            frames.push((at, rot, scale));
+            if let Some(v) = &e.components.visual {
+                collect_visual_tree(w, &e.id, actor, at, rot, scale, v, &mut out, &mut assets);
+            }
+            if let Some(prop) = &e.components.prop {
+                let half = (Vec3::from_array(prop.size) * scale * 0.5).abs();
+                let asset_digest = prop
+                    .asset
+                    .as_deref()
+                    .and_then(|id| record_asset(w, &mut assets, id, "model"));
+                out.push(VisualRef {
+                    entity: e.id.clone(),
+                    actor: actor.map(str::to_string),
+                    kind: prop.kind.clone(),
+                    asset: prop.asset.clone(),
+                    asset_digest,
+                    material: None,
+                    material_digest: None,
+                    translation: round3(at.to_array()),
+                    rotation: round4(rot.to_array()),
+                    scale: round3(scale.to_array()),
+                    bounds_half: round3(half.to_array()),
+                    color: prop.tint.clone(),
+                    roughness: round(prop.roughness),
+                    metallic: round(prop.metallic),
+                    emission: 0.,
+                    opacity: 1.,
+                    casts_shadow: prop.casts_shadow,
+                    section_mask: u32::MAX,
+                    clip: None,
+                    static_placement: actor.is_none(),
+                    lod_radius: round(half.length()),
+                });
+            }
+        }
+    }
+
+    let mut static_visuals = 0u32;
+    let mut dynamic_visuals = 0u32;
+    let mut model_visuals = 0u32;
+    let mut all_min = Vec3::splat(f32::INFINITY);
+    let mut all_max = Vec3::splat(f32::NEG_INFINITY);
+
+    #[derive(Default)]
+    struct Bucket {
+        min: Vec3,
+        max: Vec3,
+        count: u32,
+        models: u32,
+        assets: Set<String>,
+        best_vol: f32,
+        color: String,
+    }
+    let mut buckets: [Option<Bucket>; 4] = [None, None, None, None];
+
+    for v in &out {
+        let is_model = v.asset.is_some() || v.kind == "model";
+        if is_model {
+            model_visuals += 1;
+        }
+        if !v.static_placement {
+            dynamic_visuals += 1;
+            continue;
+        }
+        static_visuals += 1;
+        let center = Vec3::from_array(v.translation);
+        let ext = rotated_half_extents(safe_quat(v.rotation), Vec3::from_array(v.bounds_half));
+        let vmin = center - ext;
+        let vmax = center + ext;
+        all_min = all_min.min(vmin);
+        all_max = all_max.max(vmax);
+        let q = usize::from(center.x >= 0.) | (usize::from(center.z >= 0.) << 1);
+        let vol = (v.bounds_half[0] * v.bounds_half[1] * v.bounds_half[2]).max(0.);
+        let bucket = buckets[q].get_or_insert_with(|| Bucket {
+            min: Vec3::splat(f32::INFINITY),
+            max: Vec3::splat(f32::NEG_INFINITY),
+            count: 0,
+            models: 0,
+            assets: Set::new(),
+            best_vol: -1.,
+            color: v.color.clone(),
+        });
+        bucket.min = bucket.min.min(vmin);
+        bucket.max = bucket.max.max(vmax);
+        bucket.count += 1;
+        if is_model {
+            bucket.models += 1;
+        }
+        if let Some(id) = &v.asset {
+            bucket.assets.insert(id.clone());
+        }
+        if vol > bucket.best_vol {
+            bucket.best_vol = vol;
+            bucket.color = v.color.clone();
+        }
+    }
+
+    let mut clusters = Vec::new();
+    for (q, slot) in buckets.into_iter().enumerate() {
+        let Some(b) = slot else { continue };
+        let center = (b.min + b.max) * 0.5;
+        let radius = ((b.max - b.min) * 0.5).length();
+        clusters.push(HlodCluster {
+            id: format!("q{q}"),
+            bounds_min: round3(b.min.to_array()),
+            bounds_max: round3(b.max.to_array()),
+            center: round3(center.to_array()),
+            radius: round(radius),
+            visual_count: b.count,
+            model_count: b.models,
+            assets: b.assets.into_iter().collect(),
+            dominant_color: b.color,
+        });
+    }
+
+    let (bounds_min, bounds_max, radius) = if static_visuals > 0 {
+        let r = ((all_max - all_min) * 0.5).length();
+        (round3(all_min.to_array()), round3(all_max.to_array()), round(r))
+    } else {
+        ([0.; 3], [0.; 3], 0.)
+    };
+    let hlod = HlodSummary {
+        bounds_min,
+        bounds_max,
+        radius,
+        static_visuals,
+        dynamic_visuals,
+        model_visuals,
+        clusters,
+    };
+    (out, assets, hlod)
+}
 
 /// The page holding a cell, and the cell's index inside it.
 pub fn page_of(c: Cell) -> ([i32; 2], usize) {
@@ -105,16 +448,31 @@ pub fn page(w: &World, p: [i32; 2], y: i32) -> Result<Value> {
                 continue;
             }
             let content = w.content(c)?;
-            cells.push(json!({"cell":c,"name":content.name,"entities":content.entities.len(),"proxies":standins(&content)}));
+            let (_, _, hlod) = visuals(w, &content);
+            cells.push(json!({
+                "cell": c,
+                "name": content.name,
+                "entities": content.entities.len(),
+                "proxies": standins(&content),
+                "hlod": {
+                    "boundsMin": hlod.bounds_min,
+                    "boundsMax": hlod.bounds_max,
+                    "radius": hlod.radius,
+                    "staticVisuals": hlod.static_visuals,
+                    "modelVisuals": hlod.model_visuals
+                }
+            }));
         }
     }
     Ok(json!({"page":p,"y":y,"size":w.size(),"segments":n,"stride":stride,"side":side,
         "origin":[base[0],base[1]],"heights":heights,"colors":colors,"cells":cells}))
 }
-/// One cell package: every visual as a proxy, in cell-local metres.
+/// One cell package: primitive proxies plus structured model, asset and HLOD references,
+/// in cell-local metres.
 pub fn package(w: &World, c: Cell) -> Result<Value> {
     let content = w.content(c)?;
     let (proxies, ids) = proxies(&content);
+    let (visual_refs, asset_refs, hlod) = visuals(w, &content);
     let n = w.tiles.segments as i64;
     let side = n + 1;
     let mut heights = Vec::with_capacity((side * side) as usize);
@@ -136,6 +494,19 @@ pub fn package(w: &World, c: Cell) -> Result<Value> {
         })
         .collect::<Map<_, _>>();
     let tile = w.tile(c)?.map(|t| json!({"digest":t.digest,"spans":t.spans(),"seams":t.seams()}));
-    Ok(json!({"cell":c,"name":content.name,"size":w.size(),"segments":n,"heights":heights,
-        "proxies":proxies,"actors":ids,"roots":roots,"entities":content.entities.len(),"navigation":tile}))
+    Ok(json!({
+        "cell": c,
+        "name": content.name,
+        "size": w.size(),
+        "segments": n,
+        "heights": heights,
+        "proxies": proxies,
+        "actors": ids,
+        "roots": roots,
+        "entities": content.entities.len(),
+        "navigation": tile,
+        "visuals": visual_refs,
+        "assets": asset_refs,
+        "hlod": hlod
+    }))
 }

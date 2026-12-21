@@ -130,7 +130,7 @@ impl Page<'_, '_> {
             cell_count: self.layer.spans.len() as u32,
             edge_count: edge_count(self.layer),
             link_count: self.mesh.config.links.len() as u32,
-            polygon_count: self.layer.polygons.len() as u32,
+            polygon_count: self.layer.polygons().len() as u32,
             width: grid.width as u32,
             height: grid.height as u32,
             bounds: grid.bounds,
@@ -162,7 +162,7 @@ impl Page<'_, '_> {
         for i in range {
             let s = &self.layer.spans[i];
             let mut flags = self.flags();
-            if s.support == GROUND_ID {
+            if s.support.as_ref() == GROUND_ID {
                 flags |= w::NAV_TERRAIN;
             }
             let mut blocked_by = 0;
@@ -176,7 +176,7 @@ impl Page<'_, '_> {
             rows.push(w::NavCell {
                 cell: i as u32,
                 column: s.column as u32,
-                polygon: s.poly,
+                polygon: self.layer.poly_of(i as u32),
                 support: w::key(&s.support),
                 first_edge: s.first_edge,
                 edge_count: s.edges.len() as u32,

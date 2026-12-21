@@ -80,6 +80,28 @@ pub(super) struct Stats {
 fn none(n: &usize) -> bool {
     *n == 0
 }
+#[derive(Clone, Debug)]
+pub(super) struct Merged {
+    pub polygons: Vec<Polygon>,
+    pub portals: Vec<Portal>,
+    pub polys: Vec<u32>,
+}
+#[derive(Debug, Default)]
+pub(super) struct LazyMerge(pub(super) std::sync::OnceLock<Merged>);
+impl Clone for LazyMerge {
+    fn clone(&self) -> Self {
+        let out = std::sync::OnceLock::new();
+        if let Some(m) = self.0.get() {
+            let _ = out.set(m.clone());
+        }
+        Self(out)
+    }
+}
+impl LazyMerge {
+    pub fn clear(&mut self) {
+        self.0 = std::sync::OnceLock::new();
+    }
+}
 /// A column of `usize::MAX` marks a span removed by a runtime rebake. Its
 /// ID stays allocated so that live routes never alias another floor.
 #[derive(Clone, Debug)]
@@ -87,7 +109,7 @@ pub(super) struct Span {
     pub column: usize,
     pub at: Point,
     pub normal: Point,
-    pub support: String,
+    pub support: Arc<str>,
     pub poly: u32,
     pub first_edge: u32,
     pub edges: Vec<Edge>,
@@ -97,14 +119,72 @@ impl Span {
         self.column == usize::MAX
     }
 }
+/// Zero-allocation column span list for the common 0- or 1-span floor column.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum ColSpans {
+    #[default]
+    Empty,
+    One([Cell; 1]),
+    Many(Vec<Cell>),
+}
+impl ColSpans {
+    #[inline]
+    pub fn push(&mut self, cell: Cell) {
+        match self {
+            Self::Empty => *self = Self::One([cell]),
+            Self::One([a]) => *self = Self::Many(vec![*a, cell]),
+            Self::Many(v) => v.push(cell),
+        }
+    }
+    #[inline]
+    pub fn from_slice(s: &[Cell]) -> Self {
+        match s {
+            [] => Self::Empty,
+            [a] => Self::One([*a]),
+            many => Self::Many(many.to_vec()),
+        }
+    }
+}
+impl std::ops::Deref for ColSpans {
+    type Target = [Cell];
+    #[inline]
+    fn deref(&self) -> &[Cell] {
+        match self {
+            Self::Empty => &[],
+            Self::One(a) => a,
+            Self::Many(v) => v,
+        }
+    }
+}
+impl std::ops::DerefMut for ColSpans {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Cell] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(a) => a,
+            Self::Many(v) => v,
+        }
+    }
+}
+impl<'a> IntoIterator for &'a ColSpans {
+    type Item = &'a Cell;
+    type IntoIter = std::slice::Iter<'a, Cell>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Layer {
     pub grid: Grid,
     pub profile: Profile,
     pub spans: Vec<Span>,
-    pub columns: Vec<Vec<Cell>>,
+    pub columns: Vec<ColSpans>,
     pub polygons: Vec<Polygon>,
     pub portals: Vec<Portal>,
+    /// Deferred polygon/portal merge for streamed regions (exact same result as `merge()`).
+    pub lazy: LazyMerge,
     /// Landing cells per link: the authored ones, then the generated ones.
     pub links: Vec<std::result::Result<[Cell; 2], String>>,
     pub hops: Vec<Link>,
@@ -197,6 +277,25 @@ impl Mesh {
         water_y: f32,
         physics: &Physics,
     ) -> Result<Self> {
+        Self::bake_inner(config, terrain, water_y, physics, true)
+    }
+    /// Bake span surfaces and connections for a streamed tile without wasting
+    /// work on per-tile polygon merging or revision hashing.
+    pub(super) fn bake_for_tile(
+        config: &Config,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+    ) -> Result<Self> {
+        Self::bake_inner(config, terrain, water_y, physics, false)
+    }
+    fn bake_inner(
+        config: &Config,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        finalize: bool,
+    ) -> Result<Self> {
         config.validate()?;
         if physics.config().plane.is_some() {
             return Err(
@@ -239,19 +338,23 @@ impl Mesh {
                 fixed.insert(id.to_string(), (pose.translation, pose.rotation));
             }
         }
-        let shapes = fixed
-            .keys()
-            .map(|id| physics.body(id).unwrap())
-            .collect::<Vec<_>>();
-        let revision = crate::fingerprint(&(
-            if shapes.iter().any(|b| matches!(b.shape,Shape::Compound{..})) { "walk-2-compound" } else { "walk-1" },
-            config,
-            terrain,
-            water_y,
-            physics.config().terrain_layer,
-            &fixed,
-            shapes,
-        ));
+        let revision = if finalize {
+            let shapes = fixed
+                .keys()
+                .map(|id| physics.body(id).unwrap())
+                .collect::<Vec<_>>();
+            crate::fingerprint(&(
+                if shapes.iter().any(|b| matches!(b.shape,Shape::Compound{..})) { "walk-2-compound" } else { "walk-1" },
+                config,
+                terrain,
+                water_y,
+                physics.config().terrain_layer,
+                &fixed,
+                shapes,
+            ))
+        } else {
+            String::new()
+        };
         let index = physics.query_index_where(|id, _, _| fixed.contains_key(id));
         let simple = fixed
             .keys()
@@ -270,9 +373,10 @@ impl Mesh {
                 grid,
                 profile: profile.clone(),
                 spans: vec![],
-                columns: vec![vec![]; grid.count()],
+                columns: vec![ColSpans::Empty; grid.count()],
                 polygons: vec![],
                 portals: vec![],
+                lazy: LazyMerge::default(),
                 links: vec![],
                 hops: vec![],
                 stats: Stats::default(),
@@ -291,7 +395,9 @@ impl Mesh {
             count += layer.spans.len();
             if profile.medium.is_walk() {
                 layer.connect(&context, config)?;
-                layer.merge();
+                if finalize {
+                    layer.merge();
+                }
             } else {
                 let mut seen = BTreeSet::new();
                 for cell in 0..layer.spans.len() as Cell {
@@ -516,7 +622,7 @@ impl Context<'_> {
                     column,
                     at,
                     normal,
-                    support,
+                    support: Arc::from(support),
                     poly: u32::MAX,
                     first_edge: 0,
                     edges: vec![],

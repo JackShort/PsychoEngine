@@ -136,7 +136,7 @@ impl Mesh {
             rows.push(text);
         }
         let mut polygons = 0;
-        for polygon in &layer.polygons {
+        for polygon in layer.polygons() {
             let mut drawn = false;
             for i in 0..4 {
                 let a = polygon.corners[i];
@@ -151,7 +151,7 @@ impl Mesh {
             }
         }
         let mut portals = 0;
-        for portal in &layer.portals {
+        for portal in layer.portals() {
             let [a, b] = portal.points;
             if visible(a) && visible(b) {
                 line(Mark::Portal, a, b);

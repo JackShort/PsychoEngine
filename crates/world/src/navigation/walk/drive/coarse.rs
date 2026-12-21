@@ -30,10 +30,14 @@ fn pair(a: C3, b: C3) -> (C3, C3) {
     (a.min(b), a.max(b))
 }
 fn route(t: &Tiled, from: C3, to: C3, blocked: &[(C3, C3)]) -> Option<Vec<C3>> {
-    if from[1] != to[1] || !(t.exists)(to) {
+    if !(t.exists)(to) {
         return None;
     }
-    let h = |c: C3| u64::from(c[0].abs_diff(to[0])) + u64::from(c[2].abs_diff(to[2]));
+    let h = |c: C3| {
+        u64::from(c[0].abs_diff(to[0]))
+            + u64::from(c[1].abs_diff(to[1]))
+            + u64::from(c[2].abs_diff(to[2]))
+    };
     let mut open = BinaryHeap::from([Reverse((h(from), 0u64, from))]);
     let mut came = BTreeMap::<C3, C3>::new();
     let mut best = BTreeMap::from([(from, 0u64)]);
@@ -54,8 +58,23 @@ fn route(t: &Tiled, from: C3, to: C3, blocked: &[(C3, C3)]) -> Option<Vec<C3>> {
         if spent > MAX_COARSE {
             return None;
         }
-        for [dx, dz] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
-            let Some(n) = (|| Some([c[0].checked_add(dx)?, c[1], c[2].checked_add(dz)?]))() else { continue };
+        for [dx, dy, dz] in [
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+            [0, 1, 0],
+            [0, -1, 0],
+        ] {
+            let Some(n) = (|| {
+                Some([
+                    c[0].checked_add(dx)?,
+                    c[1].checked_add(dy)?,
+                    c[2].checked_add(dz)?,
+                ])
+            })() else {
+                continue;
+            };
             let p = pair(c, n);
             if !(t.exists)(n) || blocked.binary_search(&p).is_ok() || (t.live(c) && t.live(n) && !t.joined.contains(&p)) {
                 continue;
@@ -142,11 +161,20 @@ impl Plan {
         self.status = if live == 0 { "outside".into() } else { "seam".into() };
         let centre = t.offset(l);
         let half = t.size as f32 * 0.5;
-        let mark = [centre[0] + (n[0] - l[0]) as f32 * half, at[1], centre[2] + (n[2] - l[2]) as f32 * half];
+        let vertical = n[1] != l[1];
+        let mark = [
+            centre[0] + (n[0] - l[0]) as f32 * half,
+            if vertical { centre[1] + (n[1] - l[1]) as f32 * half } else { at[1] },
+            centre[2] + (n[2] - l[2]) as f32 * half,
+        ];
         let range = t.ranges.get(&goal.profile).and_then(|r| r.iter().find(|r| r.0 == l));
         let best = range.and_then(|&(_, a, b)| {
             (a..b).min_by(|&x, &y| {
-                let d = |k: u32| Vec2::new(v.at(k)[0] - mark[0], v.at(k)[2] - mark[2]).length_squared();
+                let d = |k: u32| {
+                    let p = v.at(k);
+                    let h = Vec2::new(p[0] - mark[0], p[2] - mark[2]).length_squared();
+                    if vertical { h + (p[1] - mark[1]).powi(2) } else { h }
+                };
                 d(x).total_cmp(&d(y)).then(x.cmp(&y))
             })
         });

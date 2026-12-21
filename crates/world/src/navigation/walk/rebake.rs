@@ -79,7 +79,7 @@ fn blank() -> Span {
         column: usize::MAX,
         at: [0.; 3],
         normal: [0.; 3],
-        support: String::new(),
+        support: Arc::from(""),
         poly: u32::MAX,
         first_edge: 0,
         edges: vec![],
@@ -134,7 +134,7 @@ impl Layer {
     fn clear(&mut self, columns: &BTreeSet<usize>, authored: usize, touched: &mut BTreeSet<Cell>) {
         let mut dead = BTreeSet::new();
         for &c in columns {
-            dead.extend(std::mem::take(&mut self.columns[c]));
+            dead.extend(std::mem::take(&mut self.columns[c]).iter().copied());
         }
         if dead.is_empty() {
             return;
@@ -234,7 +234,7 @@ impl Layer {
                     self.spans.len() as Cell - 1
                 }
             };
-            self.spans[id as usize] = Span { column, at, normal, support, ..blank() };
+            self.spans[id as usize] = Span { column, at, normal, support: Arc::from(support), ..blank() };
             self.columns[column].push(id);
             fresh.push(id);
             touched.insert(id);
@@ -343,6 +343,7 @@ impl Layer {
         self.merge()
     }
     fn unmerge(&mut self) {
+        self.lazy.clear();
         if !self.polygons.is_empty() {
             self.polygons.clear();
             self.portals.clear();
@@ -360,13 +361,13 @@ impl Layer {
                 column: s.column,
                 at: s.at,
                 normal: s.normal,
-                support: s.support.clone(),
+                support: s.support.to_string(),
                 edges: s.edges.iter().map(|e| (e.to, e.cost, e.link, e.sides)).collect(),
             });
             strip.spans.insert(id, record);
         }
         for &c in columns {
-            strip.columns.insert(c, self.columns[c].clone());
+            strip.columns.insert(c, self.columns[c].to_vec());
         }
         strip.links = self.links[..authored].to_vec();
         strip.hops = (0..self.hops.len())
@@ -401,7 +402,7 @@ impl Patch {
                         column: r.column,
                         at: r.at,
                         normal: r.normal,
-                        support: r.support.clone(),
+                        support: Arc::from(r.support.as_str()),
                         edges: r.edges.iter().map(|&(to, cost, link, sides)| Edge { to, cost, link, sides }).collect(),
                         ..blank()
                     },
@@ -410,7 +411,7 @@ impl Patch {
             }
             for (&c, list) in &strip.columns {
                 if c < layer.columns.len() {
-                    layer.columns[c].clone_from(list)
+                    layer.columns[c] = bake::ColSpans::from_slice(list)
                 }
             }
             layer.free = (0..layer.spans.len() as Cell).filter(|&k| layer.spans[k as usize].dead()).collect();
