@@ -19,6 +19,9 @@ pub(super) const FLAG_CLOCK: u8 = 1 << 3;
 pub(super) const FLAG_COMMITS: u8 = 1 << 4;
 pub(super) const FLAG_REWOUND: u8 = 1 << 5;
 pub(super) const FLAG_PROJECTED: u8 = 1 << 6;
+/// Optional client-side prediction acknowledgment tail (`ack_seq`, `ack_tick`).
+/// Omitted when unset so older decoders see bit-identical frames.
+pub(super) const FLAG_ACK_SEQ: u8 = 1 << 7;
 
 const MAX_DECODE_ITEMS: usize = 8192;
 const MAX_DECODE_STRING: usize = 256 * 1024;
@@ -290,6 +293,11 @@ pub(super) struct BinaryDeltaFrame {
     pub clock_json: Option<Vec<u8>>,
     /// Optional lockstep commits (empty in projected mode!).
     pub commits: Vec<Commit>,
+    /// Optional explicit per-seat input acknowledgment sequence for client-side prediction
+    /// reconciliation under `mode: "projected"` (encoded only when `FLAG_ACK_SEQ` is set).
+    pub ack_seq: Option<u32>,
+    /// Optional authoritative simulation tick at which `ack_seq` was processed.
+    pub ack_tick: Option<u32>,
 }
 
 fn encode_entity(out: &mut Vec<u8>, e: &BinaryEntityDelta) {
@@ -412,6 +420,11 @@ pub(super) fn encode_delta(frame: &BinaryDeltaFrame) -> Result<Vec<u8>> {
     } else {
         flags &= !FLAG_COMMITS;
     }
+    if frame.ack_seq.is_some() {
+        flags |= FLAG_ACK_SEQ;
+    } else {
+        flags &= !FLAG_ACK_SEQ;
+    }
 
     let mut out = Vec::with_capacity(64 + frame.entities.len() * 16);
     out.push(BINARY_MAGIC);
@@ -472,6 +485,10 @@ pub(super) fn encode_delta(frame: &BinaryDeltaFrame) -> Result<Vec<u8>> {
                 write_bytes(&mut out, eid.as_bytes());
             }
         }
+    }
+    if let Some(ack_seq) = frame.ack_seq {
+        write_uvarint(&mut out, u64::from(ack_seq));
+        write_uvarint(&mut out, u64::from(frame.ack_tick.unwrap_or(frame.to_tick)));
     }
     Ok(out)
 }
@@ -574,6 +591,14 @@ pub(super) fn decode_delta(input: &[u8]) -> Result<BinaryDeltaFrame> {
         }
     }
 
+    let (ack_seq, ack_tick) = if flags & FLAG_ACK_SEQ != 0 {
+        let seq = read_uvarint(input, &mut pos)? as u32;
+        let tick = read_uvarint(input, &mut pos)? as u32;
+        (Some(seq), Some(tick))
+    } else {
+        (None, None)
+    };
+
     Ok(BinaryDeltaFrame {
         flags,
         from_tick,
@@ -591,6 +616,8 @@ pub(super) fn decode_delta(input: &[u8]) -> Result<BinaryDeltaFrame> {
         events,
         clock_json,
         commits,
+        ack_seq,
+        ack_tick,
     })
 }
 
@@ -706,6 +733,8 @@ mod tests {
             events: vec![],
             clock_json: None,
             commits: vec![],
+            ack_seq: None,
+            ack_tick: None,
         };
         let bin = encode_delta(&frame).unwrap();
         let json_payload = serde_json::to_vec(&json!({
@@ -829,5 +858,65 @@ mod tests {
             "overflowing i32 position diff must not use BIT_POS_DELTA"
         );
         assert_eq!(delta.pos, moved.pos);
+    }
+
+    #[test]
+    fn binary_delta_flag_ack_seq_roundtrips_and_preserves_backward_compatibility() {
+        let base_frame = BinaryDeltaFrame {
+            flags: FLAG_PROJECTED,
+            from_tick: 10,
+            to_tick: 11,
+            server_tick: 11,
+            ack: 4,
+            next_seq: 6,
+            seat: 1,
+            generation: 2,
+            digest: world::digest(b"proj-11"),
+            names: vec![(1, "hero".into())],
+            entities: vec![BinaryEntityDelta {
+                net_id: 1,
+                field_mask: BIT_POS,
+                pos: [1250, 0, -500],
+                rot: 0,
+                scale: [1000, 1000, 1000],
+                visible: true,
+                clip: String::new(),
+                seconds_ms: 0,
+                tint: [255, 255, 255],
+                emission: 256,
+                opacity: 255,
+                parent_net_id: 0,
+                components_json: None,
+            }],
+            removed: vec![],
+            state_json: None,
+            events: vec![],
+            clock_json: None,
+            commits: vec![],
+            ack_seq: None,
+            ack_tick: None,
+        };
+
+        // Without ack_seq: FLAG_ACK_SEQ bit must be clear and decoded ack_seq must be None.
+        let legacy_bytes = encode_delta(&base_frame).unwrap();
+        assert_eq!(legacy_bytes[2] & FLAG_ACK_SEQ, 0);
+        let decoded_legacy = decode_delta(&legacy_bytes).unwrap();
+        assert_eq!(decoded_legacy.ack_seq, None);
+        assert_eq!(decoded_legacy.ack_tick, None);
+        assert_eq!(decoded_legacy.entities, base_frame.entities);
+
+        // With ack_seq: FLAG_ACK_SEQ bit is set, appended after the legacy payload cleanly!
+        let mut pred_frame = base_frame.clone();
+        pred_frame.ack_seq = Some(5);
+        pred_frame.ack_tick = Some(11);
+        let pred_bytes = encode_delta(&pred_frame).unwrap();
+        assert_ne!(pred_bytes[2] & FLAG_ACK_SEQ, 0);
+        // Every byte from offset 3..legacy_bytes.len() matches the legacy prefix identically!
+        assert_eq!(&pred_bytes[3..legacy_bytes.len()], &legacy_bytes[3..]);
+        let decoded_pred = decode_delta(&pred_bytes).unwrap();
+        assert_eq!(decoded_pred.ack_seq, Some(5));
+        assert_eq!(decoded_pred.ack_tick, Some(11));
+        assert_eq!(decoded_pred.ack, 4);
+        assert_eq!(decoded_pred.entities, pred_frame.entities);
     }
 }

@@ -1,0 +1,558 @@
+import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
+import {
+  NetworkPeer,
+  ProjectedPredictor,
+  canonicalJson,
+  computeHotPatchDigest,
+  decodeBinaryDelta,
+  handoffTargetOf,
+  sha256Hex,
+  verifyHotPatchDigest,
+} from '../../web/network.mjs'
+
+// Helper: encode a 0xB1 binary delta frame matching Rust `network/codec.rs` byte-for-byte.
+function writeUvarint(out, v) {
+  let n = v >>> 0
+  while (n >= 0x80) {
+    out.push((n & 0x7f) | 0x80)
+    n >>>= 7
+  }
+  out.push(n)
+}
+function writeIvarint(out, v) {
+  const s = v | 0
+  const zz = ((s << 1) ^ (s >> 31)) >>> 0
+  writeUvarint(out, zz)
+}
+function writeStr(out, str) {
+  const bytes = new TextEncoder().encode(str)
+  writeUvarint(out, bytes.length)
+  for (const b of bytes) out.push(b)
+}
+function encodeTestB1Frame({
+  flags = 1 << 6, // FLAG_PROJECTED
+  from = 0,
+  to = 1,
+  serverTick = 1,
+  ack = 0,
+  next = 1,
+  seat = 0,
+  generation = 1,
+  digest = '',
+  names = [],
+  entities = [],
+  removed = [],
+  ackSeq = undefined,
+  ackTick = undefined,
+}) {
+  const out = []
+  let effFlags = flags
+  if (ackSeq !== undefined) effFlags |= 1 << 7 // FLAG_ACK_SEQ
+  out.push(0xb1, 1, effFlags)
+  writeUvarint(out, from)
+  writeUvarint(out, to)
+  writeUvarint(out, serverTick)
+  writeUvarint(out, ack)
+  writeUvarint(out, next)
+  out.push(seat === null ? 255 : seat)
+  writeUvarint(out, generation)
+  // Digest as ASCII bytes (non-64 hex path or 0 length).
+  const digBytes = new TextEncoder().encode(digest)
+  out.push(digBytes.length)
+  for (const b of digBytes) out.push(b)
+  // Names
+  writeUvarint(out, names.length)
+  for (const [netId, name] of names) {
+    writeUvarint(out, netId)
+    writeStr(out, name)
+  }
+  // Entities (position-only BIT_POS = 1)
+  writeUvarint(out, entities.length)
+  for (const ent of entities) {
+    writeUvarint(out, ent.netId)
+    writeUvarint(out, 1) // BIT_POS
+    writeIvarint(out, Math.round(ent.at[0] * 1000))
+    writeIvarint(out, Math.round(ent.at[1] * 1000))
+    writeIvarint(out, Math.round(ent.at[2] * 1000))
+  }
+  // Removed
+  writeUvarint(out, removed.length)
+  for (const nid of removed) writeUvarint(out, nid)
+  // Optional FLAG_ACK_SEQ tail
+  if (ackSeq !== undefined) {
+    writeUvarint(out, ackSeq)
+    writeUvarint(out, ackTick ?? to)
+  }
+  return new Uint8Array(out)
+}
+
+function makeStubPlayer() {
+  class StubGame {
+    tick() { return 0 }
+    digest() { return 'stub-digest' }
+    ended() { return false }
+    hud() { return '{}' }
+    save() { return '{}' }
+    status() { return '{"events":0}' }
+    free() {}
+  }
+  return {default: async () => {}, Game: StubGame}
+}
+
+const STUB_WORLD = JSON.stringify({
+  game: {id: 'test-world', name: 'Test World', description: '', armies: [], play: {state: {}, controls: {}}},
+  scene: {entities: [{id: 'hero', components: {Transform: {translation: [0, 0, 0]}}}]},
+})
+const STUB_HANDSHAKE = {
+  protocol: 'engine-local-v1',
+  version: 6,
+  simulation: 'sim-1',
+  build: 'build-1',
+  manifestSha256: 'abc',
+  tickRate: 60,
+  mode: 'projected',
+}
+
+// ---------------------------------------------------------------------------
+// 1. SHA-256 & Canonical JSON digest parity with Node crypto
+// ---------------------------------------------------------------------------
+{
+  for (const sample of ['', 'abc', 'a'.repeat(1000), JSON.stringify({z: 1, a: [true, null, 'hello 🌍']})]) {
+    const expected = createHash('sha256').update(sample).digest('hex')
+    assert.equal(sha256Hex(sample), expected, `sha256Hex mismatch for length ${sample.length}`)
+  }
+  assert.equal(canonicalJson({b: 2, a: {d: 4, c: 3}}), '{"a":{"c":3,"d":4},"b":2}')
+
+  const patch = {
+    patchId: 'balance-1',
+    version: 1,
+    applyTick: 20,
+    scriptSha256: sha256Hex('return {step(){return {}}}'),
+    tuning: {moveSpeed: 7.5, scoreMult: 2},
+    tables: {rewards: {bonus: 10}},
+  }
+  patch.digest = computeHotPatchDigest(patch)
+  assert.equal(verifyHotPatchDigest(patch).ok, true)
+  const tampered = {...patch, tuning: {moveSpeed: 99, scoreMult: 2}}
+  assert.equal(verifyHotPatchDigest(tampered).ok, false)
+  assert.equal(verifyHotPatchDigest(tampered).reason, 'digest_mismatch')
+}
+
+// ---------------------------------------------------------------------------
+// 2. 0xB1 binary delta FLAG_ACK_SEQ round-trip + backward compatibility
+// ---------------------------------------------------------------------------
+{
+  const state = {names: new Map(), baselines: new Map()}
+  const legacyBytes = encodeTestB1Frame({
+    flags: (1 << 0) | (1 << 6), // FLAG_BASELINE | FLAG_PROJECTED (NO FLAG_ACK_SEQ)
+    from: 0,
+    to: 1,
+    serverTick: 1,
+    ack: 0,
+    next: 1,
+    names: [[1, 'hero']],
+    entities: [{netId: 1, at: [1.5, 0, -2.0]}],
+  })
+  const decodedLegacy = decodeBinaryDelta(legacyBytes, state)
+  assert.equal(decodedLegacy.projected, true)
+  assert.equal(decodedLegacy.ackSeq, undefined, 'legacy frame without FLAG_ACK_SEQ omits ackSeq')
+  assert.equal(decodedLegacy.entities[0].id, 'hero')
+  assert.ok(Math.abs(decodedLegacy.entities[0].at[0] - 1.5) < 1e-4)
+
+  const ackBytes = encodeTestB1Frame({
+    flags: 1 << 6, // FLAG_PROJECTED (+ FLAG_ACK_SEQ added automatically)
+    from: 1,
+    to: 8,
+    serverTick: 8,
+    ack: 4,
+    next: 7,
+    entities: [{netId: 1, at: [3.25, 0, -2.0]}],
+    ackSeq: 5,
+    ackTick: 8,
+  })
+  const decodedAck = decodeBinaryDelta(ackBytes, state)
+  assert.equal(decodedAck.ackSeq, 5)
+  assert.equal(decodedAck.lastAckSeq, 5)
+  assert.equal(decodedAck.ackTick, 8)
+  assert.ok(Math.abs(decodedAck.entities[0].at[0] - 3.25) < 1e-4)
+}
+
+// ---------------------------------------------------------------------------
+// 3. ProjectedPredictor: zero-latency input, misprediction replay & smooth damping under RTT
+// ---------------------------------------------------------------------------
+{
+  const predictor = new ProjectedPredictor({
+    entityId: 'hero',
+    moveSpeed: 6.0,
+    tickRate: 60,
+    epsilon: 0.01,
+    snapThreshold: 2.5,
+    smoothingHalfLifeMs: 50,
+    maxPending: 64,
+  })
+  predictor.reset({at: [0, 0, 0], rotation: [0, 0, 0, 1]}, 0)
+
+  // Simulate 100 ms RTT (6 ticks @ 60 Hz) of unacknowledged local movement (+0.1m/tick along +X).
+  for (let seq = 1; seq <= 6; seq++) {
+    predictor.recordInput(seq, seq, {moveX: 1.0})
+  }
+  // Visual pose immediately leads server by +0.6m at zero latency!
+  assert.ok(Math.abs(predictor.visualPose().at[0] - 0.6) < 1e-5)
+  assert.equal(predictor.telemetry.pendingInputs, 6)
+  assert.equal(predictor.telemetry.lastAckSeq, 0)
+
+  // Exact-match server delta arrives acknowledging seq 3 at x = 0.30m.
+  const exact = predictor.reconcile({at: [0.3, 0, 0], rotation: [0, 0, 0, 1]}, 3)
+  assert.equal(exact.reconciled, true)
+  assert.equal(exact.mispredicted, false)
+  assert.equal(predictor.telemetry.pendingInputs, 3)
+  assert.equal(predictor.telemetry.lastAckSeq, 3)
+  assert.equal(predictor.telemetry.reconciliations, 1)
+  assert.equal(predictor.telemetry.mispredictions, 0)
+  assert.equal(predictor.telemetry.smoothingOffsetM, 0)
+  assert.ok(Math.abs(predictor.visualPose().at[0] - 0.6) < 1e-5)
+
+  // Misprediction: server applies knockback / collision so at ackSeq = 4, auth x = 0.20m (predicted 0.40m).
+  const miss = predictor.reconcile({at: [0.2, 0, 0], rotation: [0, 0, 0, 1]}, 4)
+  assert.equal(miss.mispredicted, true)
+  assert.ok(Math.abs(miss.errorM - 0.2) < 1e-4)
+  assert.equal(predictor.telemetry.pendingInputs, 2, 'inputs 5 and 6 remain unacked and replayed')
+  assert.equal(predictor.telemetry.mispredictions, 1)
+  assert.ok(predictor.telemetry.maxErrorM >= 0.199)
+  // Replayed predictedPose = 0.20 + 2 * 0.10 = 0.40m.
+  assert.ok(Math.abs(predictor.predictedPose.at[0] - 0.4) < 1e-5)
+  // Visual pose does NOT hard-teleport: smoothing offset starts at +0.20m -> visual stays at 0.60m!
+  assert.ok(Math.abs(predictor.telemetry.smoothingOffsetM - 0.2) < 1e-4)
+  assert.ok(Math.abs(predictor.visualPose().at[0] - 0.6) < 1e-4)
+
+  // Step exponential smoothing decay across 12 frames (200ms) -> monotonically converges to 0.40m!
+  let prevOffset = predictor.telemetry.smoothingOffsetM
+  for (let i = 0; i < 12; i++) {
+    predictor.stepSmoothing(1 / 60)
+    const curOffset = predictor.telemetry.smoothingOffsetM
+    assert.ok(curOffset < prevOffset, `smoothing offset must decay monotonically (${curOffset} < ${prevOffset})`)
+    prevOffset = curOffset
+  }
+  assert.ok(prevOffset < 0.02, `expected offset to decay near 0, got ${prevOffset}`)
+  assert.ok(Math.abs(predictor.visualPose().at[0] - 0.4) < 0.02)
+
+  // Large teleport (> snapThreshold=2.5m) hard-snaps immediately without lagging offset.
+  predictor.reconcile({at: [50.0, 0, 0], rotation: [0, 0, 0, 1]}, 6)
+  assert.equal(predictor.telemetry.smoothingOffsetM, 0)
+  assert.ok(Math.abs(predictor.visualPose().at[0] - 50.0) < 1e-4)
+
+  // Ring buffer stays bounded at maxPending.
+  const tiny = new ProjectedPredictor({maxPending: 4})
+  tiny.reset({at: [0, 0, 0], rotation: [0, 0, 0, 1]}, 0)
+  for (let i = 1; i <= 10; i++) tiny.recordInput(i, i, {moveX: 0.5})
+  assert.equal(tiny.telemetry.pendingInputs, 4)
+
+  // Vertical jump + gravity kinematics work cleanly.
+  const jumper = new ProjectedPredictor({jumpSpeed: 6.0, gravity: -18.0, groundY: 0})
+  jumper.reset({at: [0, 0, 0], rotation: [0, 0, 0, 1]}, 0)
+  jumper.recordInput(1, 1, {jump: 1})
+  assert.ok(jumper.predictedPose.at[1] > 0.05, 'jump must lift actor above groundY')
+  for (let i = 2; i <= 60; i++) jumper.recordInput(i, i, {jump: 0})
+  assert.equal(jumper.predictedPose.at[1], 0, 'gravity must return actor cleanly to groundY')
+}
+
+// ---------------------------------------------------------------------------
+// 4. Full NetworkPeer integration: projected prediction, cross-shard handoff & live hot-patching
+// ---------------------------------------------------------------------------
+{
+  const log = {redirects: [], authorizations: [], sentInputs: [], hotpatchAcks: [], handoffAccepts: []}
+  let currentUrl = 'ws://127.0.0.1:7101/west/ws'
+  let currentShard = 'shard-west'
+  let currentNetwork = 'net_west'
+  let nextExpectedSeq = 1
+  let currentTick = 0
+
+  const appliedBaselinePatch = {
+    patchId: 'init-tune',
+    version: 1,
+    applyTick: 0,
+    status: 'applied',
+    scriptSha256: null,
+    tuning: {baseMoveSpeed: 6},
+    tables: {},
+  }
+  appliedBaselinePatch.digest = computeHotPatchDigest(appliedBaselinePatch)
+
+  const mockTransport = {
+    counters: {transport: 'ws', redirects: 0, datagramRebinds: 0},
+    onpush: null,
+    onbinarypush: null,
+    onroster: null,
+    ondown: null,
+    get url() { return currentUrl },
+    redirect(url, datagram) {
+      currentUrl = url
+      this.counters.redirects++
+      if (datagram) this.counters.datagramRebinds++
+      log.redirects.push({url, datagram})
+    },
+    authorize(key) {
+      log.authorizations.push(key)
+    },
+    async exchange(msg, opts = {}) {
+      if (msg.op === 'sync') {
+        return {
+          protocol: 'engine-local-v1',
+          mode: 'projected',
+          baseline: true,
+          role: 'player',
+          client: 'alice',
+          seat: 0,
+          generation: 1,
+          network: currentNetwork,
+          shard: currentShard,
+          handshake: STUB_HANDSHAKE,
+          slot: {axes: ['moveX'], entities: ['hero'], ui: false},
+          serverTick: currentTick,
+          from: 0,
+          to: currentTick,
+          ack: nextExpectedSeq - 1,
+          ackSeq: nextExpectedSeq - 1,
+          lastAckSeq: nextExpectedSeq - 1,
+          next: nextExpectedSeq,
+          maxPrediction: 12,
+          lastRequested: currentTick,
+          status: 'connected',
+          digest: 'proj-digest-' + currentShard,
+          entities: [{id: 'hero', netId: 1, at: [currentShard === 'shard-east' ? 86.0 : 50.0, 0, 0], rotation: [0, 0, 0, 1]}],
+          removed: [],
+          hotpatches: currentShard === 'shard-west' ? [appliedBaselinePatch] : [],
+        }
+      }
+      if (msg.op === 'input') {
+        // Simulate 100ms RTT delay before server receipt arrives!
+        await new Promise(r => setTimeout(r, 15))
+        log.sentInputs.push({shard: currentShard, seq: msg.sequence, input: msg.input})
+        currentTick++
+        nextExpectedSeq = Math.max(nextExpectedSeq, msg.sequence + 1)
+        return {sequence: msg.sequence, requestedTick: currentTick, tick: currentTick}
+      }
+      if (msg.op === 'handoff_accept') {
+        assert.equal(opts.invitation, 'handoff')
+        log.handoffAccepts.push(msg)
+        currentShard = 'shard-east'
+        currentNetwork = 'net_east'
+        currentTick = 6
+        nextExpectedSeq = 7
+        return {
+          accepted: true,
+          idempotent: false,
+          invitation: 'peer_11112222333344445555666677778888',
+          client: 'alice',
+          seat: 0,
+          generation: 1,
+          nextSeq: 7,
+          ackSeq: 6,
+          handoffTick: 6,
+          importedTick: 6,
+          shard: 'shard-east',
+          network: 'net_east',
+          handshake: STUB_HANDSHAKE,
+        }
+      }
+      if (msg.op === 'hotpatch_ack') {
+        log.hotpatchAcks.push(msg)
+        return {recorded: true}
+      }
+      throw Error('unexpected mock op ' + msg.op)
+    },
+    close() {},
+  }
+
+  const peer = await NetworkPeer.connect(mockTransport, STUB_HANDSHAKE, {
+    player: makeStubPlayer(),
+    world: STUB_WORLD,
+    code: new Uint8Array(),
+    prediction: {moveSpeed: 6.0, tickRate: 60, epsilon: 0.01, snapThreshold: 5.0},
+  })
+
+  // Late-joiner baseline hotpatch is active immediately on connect!
+  assert.equal(peer.mode, 'projected')
+  assert.equal(peer.shard, 'shard-west')
+  assert.equal(peer.hotpatches.applied.length, 1)
+  assert.equal(peer.hotpatches.activeTuning.baseMoveSpeed, 6)
+
+  // Local input advances predicted visual pose immediately BEFORE RTT receipt returns!
+  const p1 = peer.send({moveX: 1.0})
+  const p2 = peer.send({moveX: 1.0})
+  assert.ok(
+    Math.abs(peer.actor('hero').translation[0] - 50.2) < 1e-4,
+    'local projected prediction must respond at zero latency before server receipt'
+  )
+  assert.equal(peer.prediction.pendingInputs, 2)
+  await Promise.all([p1, p2])
+
+  // Deliver a 0xB1 binary projected delta with FLAG_ACK_SEQ = 1 (slight misprediction: server says 50.05m).
+  const binDelta = encodeTestB1Frame({
+    flags: 1 << 6,
+    from: 0,
+    to: 2,
+    serverTick: 2,
+    ack: 1,
+    next: 3,
+    names: [[1, 'hero']],
+    entities: [{netId: 1, at: [50.05, 0, 0]}],
+    ackSeq: 1,
+    ackTick: 2,
+  })
+  mockTransport.onbinarypush(binDelta)
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(peer.prediction.lastAckSeq, 1)
+  assert.equal(peer.prediction.pendingInputs, 1)
+  assert.equal(peer.prediction.mispredictions, 1)
+  assert.ok(peer.prediction.smoothingOffsetM > 0.04, 'small misprediction must engage smooth damping')
+  peer.stepPrediction(0.1)
+  assert.ok(peer.prediction.smoothingOffsetM < 0.03)
+
+  // Live Hot-Patch push: valid scheduled patch at applyTick = 5 + tampered patch rejection + rollback!
+  const hotpatchEvents = []
+  const hotpatchRejects = []
+  peer.onhotpatch = ev => hotpatchEvents.push(ev)
+  peer.onhotpatchreject = ev => hotpatchRejects.push(ev)
+
+  const livePatch = {
+    kind: 'hotpatch',
+    patchId: 'live-balance-2',
+    version: 2,
+    applyTick: 5,
+    status: 'scheduled',
+    hasScript: true,
+    scriptSha256: sha256Hex('return {step(){return {}}}'),
+    tuning: {scoreMult: 4},
+    tables: {rewards: {bonus: 25}},
+  }
+  livePatch.digest = computeHotPatchDigest(livePatch)
+  mockTransport.onpush(livePatch)
+  assert.equal(peer.hotpatches.pending.length, 1)
+  assert.equal(peer.hotpatches.activeTuning.scoreMult, undefined, 'patch must wait until applyTick')
+
+  // Tampered patch must be rejected cleanly with zero mutation and report ack ok=false!
+  const tamperedLive = {
+    ...livePatch,
+    patchId: 'tampered-3',
+    version: 3,
+    tuning: {scoreMult: 9999},
+    // intentionally stale digest!
+  }
+  mockTransport.onpush(tamperedLive)
+  assert.equal(peer.hotpatches.rejected, 1)
+  assert.equal(hotpatchRejects.length, 1)
+  assert.equal(hotpatchRejects[0].reason, 'digest_mismatch')
+  assert.equal(peer.hotpatches.activeTuning.scoreMult, undefined)
+
+  // Rollback a separate pending patch before its applyTick.
+  const cancelPatch = {
+    kind: 'hotpatch',
+    patchId: 'temp-event',
+    version: 4,
+    applyTick: 50,
+    status: 'scheduled',
+    scriptSha256: null,
+    tuning: {tempFlag: true},
+    tables: {},
+  }
+  cancelPatch.digest = computeHotPatchDigest(cancelPatch)
+  mockTransport.onpush(cancelPatch)
+  assert.equal(peer.hotpatches.pending.length, 2)
+  mockTransport.onpush({kind: 'hotpatch_rollback', patchId: 'temp-event', reason: 'operator_cancel'})
+  assert.equal(peer.hotpatches.pending.length, 1)
+  assert.equal(peer.hotpatches.rollbacks, 1)
+
+  // Advance server tick to 5 -> `live-balance-2` activates atomically!
+  mockTransport.onbinarypush(
+    encodeTestB1Frame({
+      flags: 1 << 6,
+      from: 2,
+      to: 5,
+      serverTick: 5,
+      ack: 2,
+      next: 3,
+      entities: [{netId: 1, at: [50.2, 0, 0]}],
+      ackSeq: 2,
+      ackTick: 5,
+    })
+  )
+  await new Promise(r => setTimeout(r, 15))
+  assert.equal(peer.hotpatches.pending.length, 0)
+  assert.equal(peer.hotpatches.activeTuning.scoreMult, 4)
+  assert.equal(peer.hotpatches.activeTables.rewards.bonus, 25)
+  assert.ok(log.hotpatchAcks.some(a => a.patchId === 'live-balance-2' && a.ok === true))
+  assert.ok(log.hotpatchAcks.some(a => a.patchId === 'tampered-3' && a.ok === false && a.reason === 'digest_mismatch'))
+
+  // Cross-shard handoff push: peer transitions seamlessly from shard-west -> shard-east,
+  // rebinds WebTransport datagrams, presents handoffToken, and replays unacked inputs >= nextSeq!
+  const handoffReports = []
+  peer.onhandoff = r => handoffReports.push(r)
+
+  // Queue two fresh unacked inputs (will get seq 7 and 8 after aligning sequence for handoff test).
+  // First advance sequence to 7 via normal inputs or verify handoff replay starting from nextSeq=3!
+  // Let's queue two inputs right before handoff so they are in-flight unacknowledged!
+  const inFlightA = peer.send({moveX: 1.0}) // seq 3
+  const inFlightB = peer.send({moveX: 0.5}) // seq 4
+  await Promise.all([inFlightA, inFlightB])
+
+  const validTarget = handoffTargetOf({
+    kind: 'handoff',
+    sourceShard: 'shard-west',
+    shard: 'shard-east',
+    url: 'http://127.0.0.1:7102/east/',
+    wsUrl: 'ws://127.0.0.1:7102/east/ws',
+    datagram: {
+      url: 'https://127.0.0.1:7102/east/wt',
+      certificateHashes: ['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='],
+      maxFrameBytes: 8800,
+    },
+    handoffToken: 'shd1_eyJidW5kbGUiOnt9fQ==',
+    handoffTick: 6,
+    nextSeq: 3,
+    ackSeq: 2,
+    entity: 'hero',
+  })
+  assert.ok(validTarget)
+
+  mockTransport.onpush({
+    kind: 'handoff',
+    sourceShard: 'shard-west',
+    shard: 'shard-east',
+    url: 'http://127.0.0.1:7102/east/',
+    wsUrl: 'ws://127.0.0.1:7102/east/ws',
+    datagram: {
+      url: 'https://127.0.0.1:7102/east/wt',
+      certificateHashes: ['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='],
+      maxFrameBytes: 8800,
+    },
+    handoffToken: 'shd1_eyJidW5kbGUiOnt9fQ==',
+    handoffTick: 6,
+    nextSeq: 3,
+    ackSeq: 2,
+    entity: 'hero',
+  })
+  await new Promise(r => setTimeout(r, 80))
+
+  assert.equal(peer.handoffs, 1, 'peer.handoffs telemetry must increment on shard handoff')
+  assert.equal(peer.shard, 'shard-east')
+  assert.equal(log.redirects.length, 1)
+  assert.equal(log.redirects[0].url, 'ws://127.0.0.1:7102/east/ws')
+  assert.ok(log.redirects[0].datagram?.url.includes('/east/wt'), 'WebTransport datagram must be rebound')
+  assert.equal(mockTransport.counters.datagramRebinds, 1)
+  assert.equal(log.handoffAccepts.length, 1)
+  assert.equal(log.handoffAccepts[0].handoffToken, 'shd1_eyJidW5kbGUiOnt9fQ==')
+  assert.equal(log.authorizations[0], 'peer_11112222333344445555666677778888')
+  assert.equal(handoffReports.length, 1)
+  assert.equal(handoffReports[0].shard, 'shard-east')
+  assert.equal(handoffReports[0].datagramRebound, true)
+  assert.equal(handoffReports[0].replayed, 2, 'unacknowledged inputs from nextSeq must replay on target shard')
+  const eastInputs = log.sentInputs.filter(x => x.shard === 'shard-east')
+  assert.equal(eastInputs.length, 2)
+  assert.deepEqual(eastInputs.map(x => x.input), [{moveX: 1.0}, {moveX: 0.5}])
+
+  peer.close()
+}
+
+console.log('network-prediction-sharding.test.mjs: all assertions passed')

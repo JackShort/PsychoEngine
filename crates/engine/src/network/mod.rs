@@ -19,6 +19,7 @@ mod authority;
 mod codec;
 mod config;
 mod host;
+mod hotpatch;
 mod http;
 mod journal;
 mod lobby;
@@ -33,6 +34,7 @@ mod relevancy;
 mod rfc6455;
 mod room;
 pub mod services;
+mod shard;
 mod slab;
 mod datagram;
 mod dedicated;
@@ -252,6 +254,8 @@ pub mod test_hooks {
             events: vec![],
             clock_json: None,
             commits: vec![],
+            ack_seq: None,
+            ack_tick: None,
         };
         let bytes = codec::encode_delta(&frame)?;
         let decoded = codec::decode_delta(&bytes)?;

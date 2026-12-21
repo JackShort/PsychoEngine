@@ -62,6 +62,9 @@ pub(super) fn scripted_config(source: &Source, seats: Vec<Seat>) -> Config {
         retain_recording: false,
         checkpoint_bytes: 0,
         checkpoint_ops: 0,
+        shard_id: None,
+        shard_topology: None,
+        shard_secret: None,
     }
 }
 

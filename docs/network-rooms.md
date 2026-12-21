@@ -35,6 +35,63 @@ On each authoritative tick the server runs `TickSlab::capture` **once** (`O(dirt
 
 The handshake still reports `engine-local-v1` (adding `"mode": "projected"` only when `mode: "projected"` is chosen). Lockstep rooms of 1–8 seats keep their exact earlier budgets, v1 flat input records, and build/recording digests. Old recordings replay unchanged.
 
+## Client-side prediction & reconciliation (`mode: "projected"`)
+
+Under `mode: "projected"`, the server emits per-seat input acknowledgment cursors on both JSON projected deltas (`ackSeq`, `lastAckSeq`, `ackTick`) and `0xB1` binary deltas (via optional tail flag `FLAG_ACK_SEQ = 1 << 7`, appended after `commits` only when present so legacy decoders see bit-identical frames).
+
+In `web/network.mjs`, `ProjectedPredictor` (wired automatically into `NetworkPeer` when `mode === "projected"`) keeps local movement responsive even at 80–150 ms RTT:
+
+1. **Bounded ring buffer:** Unacknowledged local inputs `(seq, tick, dt, input, predictedPose)` are stored in a bounded ring buffer (`maxPending = 128`).
+2. **Immediate local prediction:** `peer.send(...)` advances the local seat's visual pose immediately from local axes (`moveX`, `moveY`/`moveZ`, `jump`, `sprint`, or a custom `stepFn`) before the network receipt returns.
+3. **Authoritative reconciliation & smooth damping:** When a projected delta arrives with `ackSeq`, inputs `<= ackSeq` are dropped and the authoritative entity pose is compared against the predicted pose at `ackSeq`. On divergence beyond `epsilon`, remaining unacknowledged inputs (`> ackSeq`) are replayed on top of the authoritative pose. Small visual error offsets (`<= snapThreshold`) are absorbed into `errorOffset` and exponentially decayed over subsequent animation frames (`peer.stepPrediction(dt)`) instead of hard-teleporting; large teleports snap immediately.
+4. **Telemetry:** `peer.prediction` exposes `{pendingInputs, lastAckSeq, reconciliations, mispredictions, maxErrorM, smoothingOffsetM}` (also surfaced in `session.mjs` `inspect()`).
+
+## Spatial server sharding & cross-cell actor handoff
+
+Large persistent worlds using `cells.stream` cell boxes can partition authoritative simulation across multiple shard hosts under the optional `game.play.network.shards` schema (`ShardTopology` / `ShardRegion`, omitted on serialization when `None` so existing build digests never change):
+
+```json
+{
+  "cellSize": 64,
+  "hysteresisCells": 0.25,
+  "ghostBorderCells": 1,
+  "regions": [
+    {
+      "id": "shard-west",
+      "min": [-2, -1, -2], "max": [0, 1, 2],
+      "url": "https://west.example/room/",
+      "wsUrl": "wss://west.example/room/ws"
+    },
+    {
+      "id": "shard-east",
+      "min": [1, -1, -2], "max": [3, 1, 2],
+      "url": "https://east.example/room/",
+      "wsUrl": "wss://east.example/room/ws",
+      "datagram": { "url": "https://east.example:7777/room/wt", "certificateHashes": ["..."], "maxFrameBytes": 8800 }
+    }
+  ]
+}
+```
+
+- **Topology validation:** Rejects overlapping authoritative cell cores, inverted or out-of-range bounds, duplicate shard IDs, non-finite hysteresis, and invalid URLs.
+- **Hysteresis & authenticated handoff:** Each shard monitors seated actors against its core box expanded by `hysteresisCells` (preventing rapid boundary ping-pong). Crossing past the hysteresis margin into a neighboring shard's core exports an atomic `ActorHandoff` bundle (actor/entity ID, seat, cell-local and world pose, velocity, authoritative state/SDK component payload, `nextSeq`, `ackSeq`, handle generation, `handoffTick`, `expiresTick`, SHA-256 content digest) signed with RFC 2104 **HMAC-SHA256** (`shd1_...` token) and pushes `{kind: "handoff", shard, url, wsUrl, datagram, handoffToken, handoffTick, nextSeq}` to the migrating client.
+- **Destination import & replay protection:** Destination shards verify the HMAC-SHA256 tag in constant time, content digest, target shard ID, sealed build, and expiry tick, rejecting tampered, expired, wrong-shard, or duplicate-replayed tokens while allowing idempotent network retries carrying the matching `attempt` key.
+- **Read-only border ghosts:** Adjacent shards export and ingest read-only `GhostEntity` snapshots for entities inside neighboring `ghostBorderCells` rings. Ghosts merge into `TickSlab` (never overwriting locally authoritative entities) so players approaching a seam see neighboring-shard actors before crossing.
+- **Browser client handoff:** Receiving `{kind: "handoff", ...}` in `web/network.mjs` redirects the WebSocket (and rebinds WebTransport datagrams if advertised), authenticates via `handoff_accept`, fetches the destination baseline while preserving local visual smoothness, replays unacknowledged local inputs from `nextSeq`, and increments `peer.handoffs`.
+
+## Live room hot-patching
+
+Running rooms can apply deterministic, synchronized non-structural patches (`network.hotpatch`) without disconnecting peers or restarting the match:
+
+- **Upfront atomic validation:** A `HotPatch` carries `patchId`, monotonically increasing `version`, future `applyTick > currentTick`, SHA-256 `digest`, and any combination of updated Psychoscript `scriptSource` / `scriptBytecodeB64`, `tuning` parameter overrides, and non-structural `tables` patches. Scripts are compiled and preflight-checked in the Psychoscript VM *before* scheduling; invalid scripts, bad digests, or past ticks are rejected atomically with zero mutation to the running room.
+- **Journaled determinism & standby parity:** Accepted schedules are recorded in the room journal (and preserved across ring-journal checkpoints), so standby replicas and restarted hosts apply the exact same patch at `applyTick` and arrive at the identical world digest.
+- **Peer delivery & verification:** Scheduling broadcasts `{kind: "hotpatch", ...}` to all connected peers, and active applied/pending patches are included in `sync` / `sync_projected` baselines for late-joining and reconnecting peers. `web/network.mjs` verifies the canonical SHA-256 digest before activating tuning/table overrides at `applyTick`, reporting acceptance or mismatch rejection telemetry via `hotpatch_ack`. Scheduled patches can also be cancelled before `applyTick` (`network.hotpatch.rollback`).
+
+### Limitations
+
+- Live hot-patching supports non-structural updates (Psychoscript logic, runtime parameter/tuning overrides, and state/component table values). Adding or removing physics bodies, collision topology, or compiled plugin inputs still requires a new build and room restart.
+- Cross-shard handoff assumes every shard in a `ShardTopology` shares the same sealed build and pre-shared `shardSecret` (≥ 16 bytes).
+
 ## Host migration
 
 A room has one authority, the engine process that `network.listen` started. Host migration adds a second engine process, the standby, that follows the room and takes it over when the host stops answering. The room keeps its ID, its seats, its invitations, its join code and every committed tick.
@@ -265,7 +322,12 @@ Unix signal handling comes from the `signal` feature of `tokio`, which adds `sig
 ## Tests
 
 ```sh
+./scripts/with-env cargo test --locked -p world --lib network_view
 ./scripts/with-env cargo test --locked -p engine --lib network::room
+./scripts/with-env cargo test --locked -p engine --lib network::relevancy
+./scripts/with-env cargo test --locked -p engine --lib network::codec
+./scripts/with-env cargo test --locked -p engine --lib network::shard
+./scripts/with-env cargo test --locked -p engine --lib network::hotpatch
 ./scripts/with-env cargo test --locked -p engine --lib network::services
 ./scripts/with-env cargo test --locked -p engine --lib network::journal
 ./scripts/with-env cargo test --locked -p engine --lib network::standby
@@ -273,6 +335,7 @@ Unix signal handling comes from the `signal` feature of `tokio`, which adds `sig
 ./scripts/with-env cargo test --locked -p engine --lib network::ws
 ./scripts/with-env cargo test --locked -p engine --lib network::lobby
 ./scripts/with-env cargo test --locked -p engine --lib network::dedicated
+./scripts/with-env node tests/unit/network-prediction-sharding.test.mjs
 ```
 
 `network::ws` opens real WebTransport sessions against the listener from a Rust client. `network::lobby` checks the unattended clock and close rules, and `network::dedicated` the options of `pe host` and its room file.

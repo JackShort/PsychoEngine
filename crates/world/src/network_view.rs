@@ -108,12 +108,335 @@ impl RelevancyConfig {
     }
 }
 
+/// Maximum shard regions in a single spatial shard topology.
+pub const MAX_SHARD_REGIONS: usize = 256;
+/// Maximum absolute cell coordinate supported for shard region bounds.
+pub const MAX_SHARD_CELL_COORD: i32 = 1_000_000;
+/// Maximum hysteresis margin in cells beyond an authoritative shard core.
+pub const MAX_SHARD_HYSTERESIS_CELLS: f32 = 16.0;
+/// Maximum ghost border thickness in cells around a shard core.
+pub const MAX_SHARD_GHOST_BORDER_CELLS: u32 = 16;
+
+/// One authoritative spatial shard region bound to a disjoint cell box in `cells.stream` space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShardRegion {
+    /// Unique shard identifier (e.g. `"shard-west"`, `"shard-east"`).
+    pub id: String,
+    /// Inclusive minimum cell coordinates `[cx, cy, cz]`.
+    pub min: [i32; 3],
+    /// Inclusive maximum cell coordinates `[cx, cy, cz]`.
+    pub max: [i32; 3],
+    /// Public HTTP(S) room base URL for this shard.
+    pub url: String,
+    /// Public WS(S) endpoint URL for this shard.
+    pub ws_url: String,
+    /// Optional WebTransport datagram endpoint metadata (`url`, `certificateHashes`, `maxFrameBytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datagram: Option<Value>,
+    /// Optional per-region hysteresis margin in cells beyond `[min, max]` before triggering handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hysteresis_cells: Option<f32>,
+    /// Optional per-region border ghost thickness in cells replicated across adjacent shards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghost_border_cells: Option<u32>,
+}
+
+impl ShardRegion {
+    /// Returns true if integer cell `c` lies inside this region's inclusive authoritative core box.
+    pub fn contains_cell(&self, c: [i32; 3]) -> bool {
+        (0..3).all(|i| c[i] >= self.min[i] && c[i] <= self.max[i])
+    }
+
+    /// World-space AABB `[min_m, max_m]` of this region's authoritative core box (`[min * s, (max + 1) * s)`).
+    pub fn world_bounds(&self, cell_size: f32) -> ([f32; 3], [f32; 3]) {
+        let s = f64::from(cell_size);
+        let lo = [
+            (f64::from(self.min[0]) * s) as f32,
+            (f64::from(self.min[1]) * s) as f32,
+            (f64::from(self.min[2]) * s) as f32,
+        ];
+        let hi = [
+            ((f64::from(self.max[0]) + 1.0) * s) as f32,
+            ((f64::from(self.max[1]) + 1.0) * s) as f32,
+            ((f64::from(self.max[2]) + 1.0) * s) as f32,
+        ];
+        (lo, hi)
+    }
+
+    /// Returns true if `pos` is still inside this shard's core box expanded by `hysteresis_cells` on every axis.
+    pub fn within_hysteresis(&self, pos: [f32; 3], cell_size: f32, hysteresis_cells: f32) -> bool {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let s = f64::from(cell_size);
+        let margin = f64::from(hysteresis_cells.max(0.0)) * s;
+        for i in 0..3 {
+            let lo = f64::from(self.min[i]) * s - margin;
+            let hi = (f64::from(self.max[i]) + 1.0) * s + margin;
+            let p = f64::from(pos[i]);
+            if p < lo || p > hi {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns true if integer cell `c` lies in this shard's read-only border ghost ring
+    /// (outside its core box, within `ghost_border_cells` cells along every axis).
+    pub fn in_ghost_ring(&self, c: [i32; 3], ghost_border_cells: u32) -> bool {
+        if ghost_border_cells == 0 || self.contains_cell(c) {
+            return false;
+        }
+        let g = ghost_border_cells as i64;
+        (0..3).all(|i| {
+            let v = i64::from(c[i]);
+            v >= i64::from(self.min[i]) - g && v <= i64::from(self.max[i]) + g
+        })
+    }
+
+    /// Returns true if two regions' inclusive authoritative cell boxes intersect.
+    pub fn overlaps_core(&self, other: &Self) -> bool {
+        (0..3).all(|i| self.min[i] <= other.max[i] && other.min[i] <= self.max[i])
+    }
+
+    fn validate_url(url: &str, schemes: &[&str], label: &str) -> Result<()> {
+        if url.is_empty()
+            || url.len() > 512
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !schemes.iter().any(|s| url.starts_with(s))
+        {
+            return Err(format!("invalid shard {label}: {url:?}"));
+        }
+        Ok(())
+    }
+
+    fn validate_datagram(val: &Value) -> Result<()> {
+        let obj = val
+            .as_object()
+            .ok_or("shard datagram metadata must be a JSON object")?;
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("shard datagram metadata requires url")?;
+        Self::validate_url(url, &["https://"], "datagram.url")?;
+        let hashes = obj
+            .get("certificateHashes")
+            .and_then(Value::as_array)
+            .ok_or("shard datagram metadata requires certificateHashes")?;
+        if hashes.is_empty() || hashes.len() > 4 {
+            return Err("shard datagram certificateHashes must have 1 to 4 entries".into());
+        }
+        for h in hashes {
+            let s = h
+                .as_str()
+                .ok_or("shard datagram certificateHash must be a string")?;
+            if s.is_empty() || s.len() > 128 {
+                return Err("invalid shard datagram certificateHash".into());
+            }
+        }
+        if let Some(max_bytes) = obj.get("maxFrameBytes") {
+            let n = max_bytes
+                .as_u64()
+                .ok_or("shard datagram maxFrameBytes must be an integer")?;
+            if !(64..=65_536).contains(&n) {
+                return Err("shard datagram maxFrameBytes out of range".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !valid_id(&self.id) {
+            return Err(format!("invalid shard region ID {:?}", self.id));
+        }
+        for i in 0..3 {
+            if self.min[i] < -MAX_SHARD_CELL_COORD
+                || self.min[i] > MAX_SHARD_CELL_COORD
+                || self.max[i] < -MAX_SHARD_CELL_COORD
+                || self.max[i] > MAX_SHARD_CELL_COORD
+            {
+                return Err(format!(
+                    "shard {:?} cell bounds exceed +/-{MAX_SHARD_CELL_COORD}",
+                    self.id
+                ));
+            }
+            if self.min[i] > self.max[i] {
+                return Err(format!(
+                    "shard {:?} has inverted cell bounds on axis {i} ({} > {})",
+                    self.id, self.min[i], self.max[i]
+                ));
+            }
+        }
+        Self::validate_url(&self.url, &["http://", "https://"], "url")?;
+        Self::validate_url(&self.ws_url, &["ws://", "wss://"], "wsUrl")?;
+        if let Some(dg) = &self.datagram {
+            Self::validate_datagram(dg)?;
+        }
+        if let Some(h) = self.hysteresis_cells
+            && (!h.is_finite() || !(0.0..=MAX_SHARD_HYSTERESIS_CELLS).contains(&h))
+        {
+            return Err(format!(
+                "shard {:?} hysteresisCells must be finite and in 0..={MAX_SHARD_HYSTERESIS_CELLS}",
+                self.id
+            ));
+        }
+        if let Some(g) = self.ghost_border_cells
+            && g > MAX_SHARD_GHOST_BORDER_CELLS
+        {
+            return Err(format!(
+                "shard {:?} ghostBorderCells exceeds {MAX_SHARD_GHOST_BORDER_CELLS}",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Multi-host spatial cell sharding topology authored under `game.play.network.shards`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShardTopology {
+    /// Edge length of one streaming cell in metres (matches `cells.size`, default 64 m).
+    pub cell_size: f32,
+    /// Default hysteresis margin in cells beyond a shard core box before handoff triggers.
+    pub hysteresis_cells: f32,
+    /// Default read-only ghost border thickness in cells replicated across adjacent shards.
+    pub ghost_border_cells: u32,
+    /// Disjoint authoritative shard regions.
+    pub regions: Vec<ShardRegion>,
+}
+
+impl Default for ShardTopology {
+    fn default() -> Self {
+        Self {
+            cell_size: 64.0,
+            hysteresis_cells: 0.25,
+            ghost_border_cells: 1,
+            regions: Vec::new(),
+        }
+    }
+}
+
+impl ShardTopology {
+    pub fn validate(&self) -> Result<()> {
+        if !self.cell_size.is_finite() || !(1.0..=10_000.0).contains(&self.cell_size) {
+            return Err("shards.cellSize must be finite and 1 to 10000 metres".into());
+        }
+        if !self.hysteresis_cells.is_finite()
+            || !(0.0..=MAX_SHARD_HYSTERESIS_CELLS).contains(&self.hysteresis_cells)
+        {
+            return Err(format!(
+                "shards.hysteresisCells must be finite and 0 to {MAX_SHARD_HYSTERESIS_CELLS}"
+            ));
+        }
+        if self.ghost_border_cells > MAX_SHARD_GHOST_BORDER_CELLS {
+            return Err(format!(
+                "shards.ghostBorderCells must be 0 to {MAX_SHARD_GHOST_BORDER_CELLS}"
+            ));
+        }
+        if self.regions.is_empty() || self.regions.len() > MAX_SHARD_REGIONS {
+            return Err(format!(
+                "shards.regions must contain 1 to {MAX_SHARD_REGIONS} regions"
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for region in &self.regions {
+            region.validate()?;
+            if !seen.insert(region.id.as_str()) {
+                return Err(format!("duplicate shard region ID {:?}", region.id));
+            }
+        }
+        for i in 0..self.regions.len() {
+            for j in (i + 1)..self.regions.len() {
+                if self.regions[i].overlaps_core(&self.regions[j]) {
+                    return Err(format!(
+                        "overlapping authoritative shard cores: {:?} and {:?}",
+                        self.regions[i].id, self.regions[j].id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Map a world-space position in metres to its integer cell `[cx, cy, cz]` and cell-local offset.
+    pub fn cell_and_local(&self, pos: [f32; 3]) -> ([i32; 3], [f32; 3]) {
+        let s = f64::from(self.cell_size.max(1.0));
+        let mut cell = [0i32; 3];
+        let mut local = [0.0f32; 3];
+        for i in 0..3 {
+            let v = if pos[i].is_finite() {
+                f64::from(pos[i])
+            } else {
+                0.0
+            };
+            let c = (v / s).floor();
+            let ci = c.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            cell[i] = ci;
+            local[i] = (v - f64::from(ci) * s) as f32;
+        }
+        (cell, local)
+    }
+
+    pub fn cell_of(&self, pos: [f32; 3]) -> [i32; 3] {
+        self.cell_and_local(pos).0
+    }
+
+    pub fn effective_hysteresis(&self, region: &ShardRegion) -> f32 {
+        region.hysteresis_cells.unwrap_or(self.hysteresis_cells)
+    }
+
+    pub fn effective_ghost_border(&self, region: &ShardRegion) -> u32 {
+        region.ghost_border_cells.unwrap_or(self.ghost_border_cells)
+    }
+
+    pub fn region(&self, id: &str) -> Option<&ShardRegion> {
+        self.regions.iter().find(|r| r.id == id)
+    }
+
+    pub fn owner_for_cell(&self, cell: [i32; 3]) -> Option<&ShardRegion> {
+        self.regions.iter().find(|r| r.contains_cell(cell))
+    }
+
+    pub fn owner_for_pos(&self, pos: [f32; 3]) -> Option<&ShardRegion> {
+        self.owner_for_cell(self.cell_of(pos))
+    }
+
+    /// Returns `Some(target_region)` when an actor currently owned by `current_shard_id`
+    /// has moved strictly outside `current`'s hysteresis margin AND into another shard's core.
+    pub fn handoff_target(&self, current_shard_id: &str, pos: [f32; 3]) -> Option<&ShardRegion> {
+        let current = self.region(current_shard_id)?;
+        let hyst = self.effective_hysteresis(current);
+        if current.within_hysteresis(pos, self.cell_size, hyst) {
+            return None;
+        }
+        let target = self.owner_for_pos(pos)?;
+        (target.id != current_shard_id).then_some(target)
+    }
+
+    /// Returns every neighboring shard whose read-only ghost border ring contains `pos`
+    /// (excluding `owner_shard_id`).
+    pub fn ghost_targets_for_pos(&self, owner_shard_id: &str, pos: [f32; 3]) -> Vec<&ShardRegion> {
+        let cell = self.cell_of(pos);
+        self.regions
+            .iter()
+            .filter(|r| {
+                r.id != owner_shard_id && r.in_ghost_ring(cell, self.effective_ghost_border(r))
+            })
+            .collect()
+    }
+}
+
 /// Optional multiplayer replication configuration authored under `game.play.network`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relevancy: Option<RelevancyConfig>,
+    /// Optional multi-host spatial cell sharding topology (`cells.stream` cell boxes -> shards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<ShardTopology>,
     /// Entity-level visibility rules (`entityId -> Visibility`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub entity_visibility: BTreeMap<String, Visibility>,
@@ -141,6 +464,9 @@ impl NetworkConfig {
     pub fn validate(&self) -> Result<()> {
         if let Some(rel) = &self.relevancy {
             rel.validate()?;
+        }
+        if let Some(shards) = &self.shards {
+            shards.validate()?;
         }
         if self.entity_visibility.len() > 4096
             || self.component_visibility.len() > 4096
@@ -2133,5 +2459,94 @@ mod tests {
         assert_eq!(drained_in[255], json!({"idx": 255}));
         assert_eq!(drained_out[0], json!({"out": 0}));
         assert_eq!(drained_out[255], json!({"out": 255}));
+    }
+
+    #[test]
+    fn shard_topology_validation_hysteresis_and_ghost_borders() {
+        let valid: ShardTopology = serde_json::from_value(json!({
+            "cellSize": 64.0,
+            "hysteresisCells": 0.25,
+            "ghostBorderCells": 1,
+            "regions": [
+                {
+                    "id": "shard-west",
+                    "min": [-2, -1, -2],
+                    "max": [0, 1, 2],
+                    "url": "https://west.example/room/",
+                    "wsUrl": "wss://west.example/room/ws",
+                    "datagram": {
+                        "url": "https://west.example:7777/room/wt",
+                        "certificateHashes": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+                        "maxFrameBytes": 8800
+                    }
+                },
+                {
+                    "id": "shard-east",
+                    "min": [1, -1, -2],
+                    "max": [3, 1, 2],
+                    "url": "https://east.example/room/",
+                    "wsUrl": "wss://east.example/room/ws",
+                    "hysteresisCells": 0.5,
+                    "ghostBorderCells": 2
+                }
+            ]
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+
+        // Core boundary between west (max x=0 -> [.., 64)) and east (min x=1 -> [64, ..)).
+        assert_eq!(valid.owner_for_pos([63.9, 0.0, 0.0]).unwrap().id, "shard-west");
+        assert_eq!(valid.owner_for_pos([64.0, 0.0, 0.0]).unwrap().id, "shard-east");
+
+        // Hysteresis prevents ping-pong: west hysteresis is 0.25 * 64 = 16m -> stays on west until x > 80m.
+        assert!(valid.handoff_target("shard-west", [65.0, 0.0, 0.0]).is_none());
+        assert!(valid.handoff_target("shard-west", [79.9, 0.0, 0.0]).is_none());
+        assert_eq!(
+            valid.handoff_target("shard-west", [80.1, 0.0, 0.0]).unwrap().id,
+            "shard-east"
+        );
+
+        // Return hysteresis for east is overridden to 0.5 * 64 = 32m -> stays on east until x < 32m.
+        assert!(valid.handoff_target("shard-east", [63.0, 0.0, 0.0]).is_none());
+        assert!(valid.handoff_target("shard-east", [32.1, 0.0, 0.0]).is_none());
+        assert_eq!(
+            valid.handoff_target("shard-east", [31.9, 0.0, 0.0]).unwrap().id,
+            "shard-west"
+        );
+
+        // Border ghost detection: entity in cell [0,0,0] on west is within east's ghostBorderCells=2.
+        let targets = valid.ghost_targets_for_pos("shard-west", [10.0, 0.0, 0.0]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "shard-east");
+        // Entity deep in east at cell [2,0,0] is outside west's ghostBorderCells=1 (only cell [1,*,*] is).
+        assert!(valid.ghost_targets_for_pos("shard-east", [130.0, 0.0, 0.0]).is_empty());
+        assert_eq!(
+            valid.ghost_targets_for_pos("shard-east", [70.0, 0.0, 0.0])[0].id,
+            "shard-west"
+        );
+
+        // Overlapping authoritative cores MUST be rejected.
+        let overlap: ShardTopology = serde_json::from_value(json!({
+            "cellSize": 64.0,
+            "regions": [
+                {"id": "a", "min": [0, 0, 0], "max": [2, 0, 2], "url": "http://127.0.0.1:7001/a/", "wsUrl": "ws://127.0.0.1:7001/a/ws"},
+                {"id": "b", "min": [2, 0, 0], "max": [4, 0, 2], "url": "http://127.0.0.1:7002/b/", "wsUrl": "ws://127.0.0.1:7002/b/ws"}
+            ]
+        }))
+        .unwrap();
+        assert!(overlap.validate().unwrap_err().contains("overlapping"));
+
+        // Inverted bounds and bad IDs / URLs rejected.
+        let inverted: ShardTopology = serde_json::from_value(json!({
+            "regions": [
+                {"id": "bad", "min": [3, 0, 0], "max": [1, 0, 0], "url": "http://127.0.0.1:7001/a/", "wsUrl": "ws://127.0.0.1:7001/a/ws"}
+            ]
+        }))
+        .unwrap();
+        assert!(inverted.validate().is_err());
+
+        // Serialization skip check: default NetworkConfig omits `shards` so digests never change!
+        let default_net = NetworkConfig::default();
+        assert_eq!(serde_json::to_value(&default_net).unwrap(), json!({}));
     }
 }

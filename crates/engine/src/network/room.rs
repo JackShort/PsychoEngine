@@ -20,6 +20,10 @@ pub(super) struct Room {
     pub slab: slab::TickSlab,
     /// Cached spatial hash grid for `slab.tick` (used in `mode: "projected"`).
     pub grid: Option<relevancy::SpatialGrid>,
+    /// Multi-host spatial cell sharding runtime (inert when `config.shard_id == None`).
+    pub shard: shard::ShardRuntime,
+    /// Deterministic live room hot-patching coordinator (inert until a patch is scheduled).
+    pub hotpatches: hotpatch::HotPatchRuntime,
 }
 impl Room {
     pub fn new(config: Config, source: &Source) -> Result<Self> {
@@ -34,6 +38,7 @@ impl Room {
             let cell = Self::cell_size(&config, &source.project);
             relevancy::SpatialGrid::build(&slab, cell)
         });
+        let shard = shard::ShardRuntime::from_config(&config);
         Ok(Self {
             config,
             server: Authority::new(run),
@@ -44,7 +49,24 @@ impl Room {
             closed: false,
             slab,
             grid,
+            shard,
+            hotpatches: hotpatch::HotPatchRuntime::default(),
         })
+    }
+    pub fn effective_shard_topology(&self) -> Option<&world::network_view::ShardTopology> {
+        self.config.shard_topology.as_ref().or_else(|| {
+            self.server
+                .run
+                .template()
+                .game
+                .play
+                .as_ref()
+                .and_then(|p| p.network.as_ref())
+                .and_then(|n| n.shards.as_ref())
+        })
+    }
+    pub fn active_replica_count_pub(&self) -> usize {
+        self.active_replica_count()
     }
     fn cell_size(config: &Config, project: &Project) -> f32 {
         config
@@ -64,6 +86,10 @@ impl Room {
         let project = self.server.run.template();
         self.slab
             .capture(self.server.run.state.tick, &self.server.run.state, project);
+        let ghosts = self.shard.all_ghosts();
+        if !ghosts.is_empty() {
+            self.slab.capture_ghosts(&ghosts);
+        }
         if self.config.mode == ReplicationMode::Projected {
             let cell = Self::cell_size(&self.config, project);
             self.grid = Some(relevancy::SpatialGrid::build(&self.slab, cell));
@@ -152,6 +178,7 @@ impl Room {
             source,
             &self.config,
             &self.server,
+            &self.hotpatches,
             with_replicas,
             &mut self.trace,
         )?;
@@ -190,18 +217,29 @@ impl Room {
             self.trace.tick = tick;
             for p in self.peers.values_mut().filter(|p| p.status.is_none()) {
                 p.upstream(&self.config, self.clock, &mut self.server, &mut self.trace)?;
-                p.predict(&self.config, tick, &mut self.trace, false)?;
+                p.predict(&self.config, tick, &self.hotpatches, &mut self.trace, false)?;
             }
+            // Apply any live hot-patches scheduled for this exact tick BEFORE stepping the authority!
+            self.hotpatches
+                .apply_due(&mut self.server.run, tick, &mut self.trace)?;
             let active = self.owner_list();
             self.server
                 .advance(&self.config, &active, &mut self.trace)?;
             // Quantize dirty entities ONCE per tick into the shared tick slab.
             self.recapture_slab();
+            // Detect cross-shard hysteresis crossings and enqueue authenticated handoff pushes.
+            shard::detect_and_queue_handoffs(self)?;
             for p in self.peers.values_mut().filter(|p| p.status.is_none()) {
                 if tick % self.config.snapshot_ticks == 0 {
                     p.send_delta(&self.config, &self.server, self.clock, &mut self.trace)?;
                 }
-                p.receive(&self.config, &self.server, self.clock, &mut self.trace)?;
+                p.receive(
+                    &self.config,
+                    &self.server,
+                    &self.hotpatches,
+                    self.clock,
+                    &mut self.trace,
+                )?;
             }
         }
         let before = self.clock;
@@ -213,7 +251,13 @@ impl Room {
                 for p in self.peers.values_mut().filter(|p| p.status.is_none()) {
                     p.upstream(&self.config, self.clock, &mut self.server, &mut self.trace)?;
                     p.send_delta(&self.config, &self.server, self.clock, &mut self.trace)?;
-                    p.receive(&self.config, &self.server, self.clock, &mut self.trace)?;
+                    p.receive(
+                        &self.config,
+                        &self.server,
+                        &self.hotpatches,
+                        self.clock,
+                        &mut self.trace,
+                    )?;
                     outstanding |= p.upstream.pending() > 0
                         || p.downstream.pending() > 0
                         || p.sent_tick != self.server.run.state.tick;
@@ -237,6 +281,60 @@ impl Room {
             "network.close" => {
                 self.closed = true;
                 Ok(self.overview())
+            }
+            "network.hotpatch" => {
+                let raw = a.get("patch").unwrap_or(a).clone();
+                let mut patch: hotpatch::HotPatch = serde_json::from_value(raw)?;
+                if patch.digest.is_empty() {
+                    patch.digest = patch.compute_digest()?;
+                }
+                self.hotpatches
+                    .schedule(&self.server.run, patch, &mut self.trace)
+            }
+            "network.hotpatch.rollback" => {
+                let patch_id = a.text("patchId")?;
+                let reason = a.opt("reason").unwrap_or("operator_rollback");
+                self.hotpatches
+                    .rollback_scheduled(patch_id, reason, self.tick(), &mut self.trace)
+            }
+            "network.hotpatch.ack" => {
+                let client = a.text("client")?;
+                let patch_id = a.text("patchId")?;
+                let version = a.int("version", 1)?;
+                let digest = a.text("digest")?;
+                let ok = a.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let reason = a.opt("reason");
+                Ok(self.hotpatches.record_peer_ack(
+                    client,
+                    patch_id,
+                    version,
+                    digest,
+                    ok,
+                    reason,
+                    self.tick(),
+                    &mut self.trace,
+                ))
+            }
+            "network.shard.ghosts" => {
+                let from_shard = a.text("fromShard")?;
+                let ghosts: Vec<shard::GhostEntity> =
+                    serde_json::from_value(a["ghosts"].clone())?;
+                let topo = self
+                    .effective_shard_topology()
+                    .cloned()
+                    .context("room has no shard topology configured")?;
+                let ingested = self
+                    .shard
+                    .ingest_border_ghosts(from_shard, &topo, ghosts)?;
+                self.recapture_slab();
+                Ok(json!({"fromShard": from_shard, "ingested": ingested, "totalGhosts": self.shard.ghost_count()}))
+            }
+            "network.shard.import" => {
+                let token = a.text("handoffToken")?;
+                let retry_key = a.opt("attempt").or_else(|| a.opt("retryKey"));
+                let (receipt, idempotent) =
+                    shard::import_handoff(self, source, token, retry_key)?;
+                Ok(json!({"accepted": true, "idempotent": idempotent, "receipt": receipt}))
             }
             "network.disconnect" | "network.input" | "network.inject" | "network.link" => {
                 let id = a.text("client")?;
@@ -368,7 +466,7 @@ impl Room {
             .values()
             .map(|p| p.summary(&self.config, self.tick()))
             .collect::<Vec<_>>();
-        json!({"server":{"digest":digest,"tick":self.tick(),"inputs":self.server.run.inputs.values().map(Vec::len).sum::<usize>(),
+        let mut out = json!({"server":{"digest":digest,"tick":self.tick(),"inputs":self.server.run.inputs.values().map(Vec::len).sum::<usize>(),
             "events":self.server.run.events.len(),"pending":self.server.scheduled.values().map(Vec::len).sum::<usize>(),
             "ended":self.server.run.state.result.is_some()||self.tick()>=self.server.run.state.limit},
             "mode":self.config.mode.as_str(),"diagnostics":self.config.diagnostics.as_str(),
@@ -377,7 +475,14 @@ impl Room {
             "slab":self.slab.summary(),
             "clients":clients,"ownership":self.ownership(),"converged":synced,"confirmedTick":confirmed,
             "wireTick":self.clock,"snapshotTicks":self.config.snapshot_ticks,"maxPrediction":self.config.max_prediction,
-            "diagnostic":self.interventions>0,"closed":self.closed,"handshake":self.config.handshake()})
+            "diagnostic":self.interventions>0,"closed":self.closed,"handshake":self.config.handshake()});
+        if self.shard.is_enabled() {
+            out["shard"] = self.shard.summary();
+        }
+        if !self.hotpatches.is_empty() {
+            out["hotpatches"] = self.hotpatches.summary();
+        }
+        out
     }
     pub fn peer(&self, id: &str) -> Result<&Peer> {
         self.peers.get(id).context("unknown client")
@@ -394,6 +499,17 @@ impl Room {
                 info["converged"] = self.overview()["converged"].clone();
                 info["confirmedTick"] = self.overview()["confirmedTick"].clone();
                 return Ok(info);
+            }
+            "network.shard.exportGhosts" => {
+                let topo = self
+                    .effective_shard_topology()
+                    .context("room has no shard topology configured")?;
+                let ghosts = shard::export_border_ghosts(self, topo)?;
+                return Ok(json!({
+                    "shardId": self.shard.shard_id,
+                    "tick": self.tick(),
+                    "ghostsByShard": ghosts,
+                }));
             }
             "network.query" => {
                 let tick = a.int("tick", self.tick())?;
@@ -587,7 +703,7 @@ impl Room {
             self.config.mode == ReplicationMode::Projected,
             "sync_projected requires mode: projected"
         );
-        let (seat_idx, ack, next_seq, last_req, status_str, interest, end, team) = {
+        let (seat_idx, ack, ack_tick, next_seq, last_req, status_str, interest, end, team) = {
             let p = self.peer(id)?;
             ensure!(
                 !self.closed && p.status.is_none() && p.generation == generation,
@@ -598,9 +714,19 @@ impl Room {
                 .unwrap_or("connected")
                 .to_owned();
             let team = self.config.seats[p.seat].team.clone();
+            let eff_ack = p
+                .ack
+                .max(self.server.processed.get(id).copied().unwrap_or(0));
+            let ack_tick = self
+                .server
+                .processed_tick
+                .get(id)
+                .copied()
+                .unwrap_or(self.tick());
             (
                 p.seat,
-                p.ack,
+                eff_ack,
+                ack_tick,
                 p.next,
                 p.last_requested,
                 status_str,
@@ -627,6 +753,8 @@ impl Room {
             team: team.as_deref(),
             interest: &interest,
             ack,
+            ack_seq: Some(ack),
+            ack_tick: Some(ack_tick),
             next_seq,
             last_requested: last_req,
             status: &status_str,
@@ -651,6 +779,9 @@ impl Room {
         self.peers.get_mut(id).unwrap().projection = seat_state;
         let mut pkt = pkt?;
         pkt.json["ownership"] = self.ownership_for_viewer(Some(seat_idx), team.as_deref());
+        if is_baseline && !self.hotpatches.is_empty() {
+            pkt.json["hotpatches"] = json!(self.hotpatches.baseline_entries());
+        }
         Ok(pkt)
     }
 
@@ -683,6 +814,7 @@ impl Room {
             team: Option<String>,
             interest: Interest,
             ack: u32,
+            ack_tick: u32,
             next_seq: u32,
             last_req: u32,
             status_str: String,
@@ -715,7 +847,15 @@ impl Room {
             let seat_idx = p.seat;
             let team = self.config.seats[seat_idx].team.clone();
             let interest = p.interest.clone();
-            let ack = p.ack;
+            let ack = p
+                .ack
+                .max(self.server.processed.get(&req.client_id).copied().unwrap_or(0));
+            let ack_tick = self
+                .server
+                .processed_tick
+                .get(&req.client_id)
+                .copied()
+                .unwrap_or(end);
             let next_seq = p.next;
             let last_req = p.last_requested;
 
@@ -740,6 +880,7 @@ impl Room {
                 team,
                 interest,
                 ack,
+                ack_tick,
                 next_seq,
                 last_req,
                 status_str,
@@ -767,6 +908,8 @@ impl Room {
                     team: prep.team.as_deref(),
                     interest: &prep.interest,
                     ack: prep.ack,
+                    ack_seq: Some(prep.ack),
+                    ack_tick: Some(prep.ack_tick),
                     next_seq: prep.next_seq,
                     last_requested: prep.last_req,
                     status: &prep.status_str,
@@ -808,6 +951,9 @@ impl Room {
             let mut pkt = res?;
             pkt.json["ownership"] =
                 self.ownership_for_viewer(Some(prep.seat_idx), prep.team.as_deref());
+            if prep.is_baseline && !self.hotpatches.is_empty() {
+                pkt.json["hotpatches"] = json!(self.hotpatches.baseline_entries());
+            }
             out.push((prep.client_id, pkt));
         }
         Ok(out)
@@ -843,6 +989,8 @@ impl Room {
             team: None,
             interest: &interest,
             ack: 0,
+            ack_seq: None,
+            ack_tick: None,
             next_seq: 1,
             last_requested: 0,
             status: "spectating",
@@ -864,6 +1012,9 @@ impl Room {
             clock_json,
         )?;
         pkt.json["ownership"] = self.ownership_for_viewer(None, None);
+        if is_baseline && !self.hotpatches.is_empty() {
+            pkt.json["hotpatches"] = json!(self.hotpatches.baseline_entries());
+        }
         Ok(pkt)
     }
 
@@ -915,6 +1066,8 @@ impl Room {
             events: vec![],
             clock_json: clock.and_then(|c| serde_json::to_vec(c).ok()),
             commits: commits.to_vec(),
+            ack_seq: None,
+            ack_tick: None,
         };
         Ok(Some(codec::encode_delta(&frame)?))
     }
@@ -943,13 +1096,19 @@ impl Room {
                 .as_str()
                 .unwrap_or("connected")
                 .to_owned();
+            let eff_ack = p
+                .ack
+                .max(self.server.processed.get(id).copied().unwrap_or(0));
+            let ack_tick = self.server.processed_tick.get(id).copied().unwrap_or(end);
             let viewer = relevancy::ViewerContext {
                 client_id: id,
                 seat: Some(p.seat),
                 generation,
                 team: self.config.seats[p.seat].team.as_deref(),
                 interest: &p.interest,
-                ack: p.ack,
+                ack: eff_ack,
+                ack_seq: Some(eff_ack),
+                ack_tick: Some(ack_tick),
                 next_seq: p.next,
                 last_requested: p.last_requested,
                 status: &status_str,
@@ -986,6 +1145,9 @@ impl Room {
             )?;
             pkt.json["ownership"] =
                 self.ownership_for_viewer(Some(p.seat), self.config.seats[p.seat].team.as_deref());
+            if is_baseline && !self.hotpatches.is_empty() {
+                pkt.json["hotpatches"] = json!(self.hotpatches.baseline_entries());
+            }
             return Ok(pkt.json);
         }
         let end = p.confirmed_tick();
@@ -1035,6 +1197,9 @@ impl Room {
                 sim(self.server.run.branch(end))?.recording()
             };
             response["recording"] = json!(serde_json::to_string(&rec)?);
+            if !self.hotpatches.is_empty() {
+                response["hotpatches"] = json!(self.hotpatches.baseline_entries());
+            }
             if after.is_some()
                 && let Some(commits) = commits_slice
             {
@@ -1090,6 +1255,8 @@ impl Room {
                 team: None,
                 interest: &interest,
                 ack: 0,
+                ack_seq: None,
+                ack_tick: None,
                 next_seq: 1,
                 last_requested: 0,
                 status: "spectating",
@@ -1125,6 +1292,9 @@ impl Room {
                 None,
             )?;
             pkt.json["ownership"] = self.ownership_for_viewer(None, None);
+            if is_baseline && !self.hotpatches.is_empty() {
+                pkt.json["hotpatches"] = json!(self.hotpatches.baseline_entries());
+            }
             let actors: Actors = temp
                 .sent_baselines
                 .values()
@@ -1185,6 +1355,9 @@ impl Room {
         }
         if baseline {
             response["recording"] = json!(serde_json::to_string(&self.server.run.recording())?);
+            if !self.hotpatches.is_empty() {
+                response["hotpatches"] = json!(self.hotpatches.baseline_entries());
+            }
             if after.is_some()
                 && let Some(commits) = commits_slice
             {

@@ -1,6 +1,10 @@
 // The independent browser replica. This module is included only in network
 // games and local developer listeners. Peers submit intent, never state.
-import init,{Game} from './player.js'
+let playerBindings
+async function loadPlayerBindings(override=null){
+  if(override)return override
+  return playerBindings??=await import('./player.js')
+}
 
 const MEDIA_PATTERN=/^(interface\.pui|levels\.json|(levels\/[0-9a-f]{20}\/)?(world\.sky|background\.sky|scenery\.json|(scenery|materials|actors)\/[a-zA-Z0-9_.-]+\.(mesh|mat|act)))$/
 const ASSET_PATTERN=/^(world\.json|orders\.psbc|player_bg\.wasm)$/
@@ -68,12 +72,322 @@ function defaultWsUrl(){
 }
 function wsHref(raw){
   let parsed
-  try{parsed=new URL(raw,location.href)}catch{throw Error('Enter a valid ws:// or wss:// host URL.')}
+  const base=globalThis.location?.href??'http://127.0.0.1/'
+  try{parsed=new URL(raw,base)}catch{throw Error('Enter a valid ws:// or wss:// host URL.')}
   if(parsed.protocol==='http:')parsed.protocol='ws:'
   else if(parsed.protocol==='https:')parsed.protocol='wss:'
   if(!['ws:','wss:'].includes(parsed.protocol)||parsed.username||parsed.password)
     throw Error('Enter a valid ws:// or wss:// host URL.')
   return parsed.href
+}
+// Cross-shard handoff target validated from the authoritative shard's push.
+export function handoffTargetOf(value){
+  if(!value||typeof value.shard!=='string'||!value.shard||typeof value.wsUrl!=='string'||value.wsUrl.length>512)return null
+  if(typeof value.handoffToken!=='string'||!value.handoffToken.startsWith('shd1_'))return null
+  try{
+    return {
+      shard:value.shard,
+      sourceShard:typeof value.sourceShard==='string'?value.sourceShard:null,
+      url:typeof value.url==='string'?value.url:'',
+      wsUrl:wsHref(value.wsUrl),
+      datagram:datagramOf(value.datagram),
+      handoffToken:value.handoffToken,
+      handoffTick:Number.isSafeInteger(value.handoffTick)?value.handoffTick:0,
+      nextSeq:Number.isSafeInteger(value.nextSeq)&&value.nextSeq>=1?value.nextSeq:1,
+      ackSeq:Number.isSafeInteger(value.ackSeq)&&value.ackSeq>=0?value.ackSeq:0,
+      entity:typeof value.entity==='string'?value.entity:null,
+      digest:typeof value.digest==='string'?value.digest:''
+    }
+  }catch{return null}
+}
+// Canonical JSON + FIPS 180-4 SHA-256 (byte-identical to Rust hotpatch::HotPatch::compute_digest).
+const SHA256_K=new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+])
+export function sha256Hex(input){
+  const data=typeof input==='string'?new TextEncoder().encode(input):(input instanceof Uint8Array?input:new Uint8Array(input))
+  const bitLen=data.length*8
+  const paddedLen=Math.ceil((data.length+9)/64)*64
+  const buf=new Uint8Array(paddedLen)
+  buf.set(data)
+  buf[data.length]=0x80
+  const dv=new DataView(buf.buffer)
+  dv.setUint32(paddedLen-8,Math.floor(bitLen/0x100000000),false)
+  dv.setUint32(paddedLen-4,bitLen>>>0,false)
+  let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a
+  let h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19
+  const w=new Uint32Array(64)
+  for(let off=0;off<paddedLen;off+=64){
+    for(let i=0;i<16;i++)w[i]=dv.getUint32(off+i*4,false)
+    for(let i=16;i<64;i++){
+      const s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3)
+      const s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10)
+      w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0
+    }
+    let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7
+    for(let i=0;i<64;i++){
+      const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7))
+      const ch=(e&f)^((~e)&g)
+      const t1=(h+S1+ch+SHA256_K[i]+w[i])>>>0
+      const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10))
+      const maj=(a&b)^(a&c)^(b&c)
+      const t2=(S0+maj)>>>0
+      h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0
+    }
+    h0=(h0+a)>>>0;h1=(h1+b)>>>0;h2=(h2+c)>>>0;h3=(h3+d)>>>0
+    h4=(h4+e)>>>0;h5=(h5+f)>>>0;h6=(h6+g)>>>0;h7=(h7+h)>>>0
+  }
+  return [h0,h1,h2,h3,h4,h5,h6,h7].map(v=>v.toString(16).padStart(8,'0')).join('')
+}
+export function canonicalJson(value){
+  if(value===null||value===undefined)return 'null'
+  if(typeof value==='boolean')return value?'true':'false'
+  if(typeof value==='number'){
+    if(!Number.isFinite(value))return '0'
+    if(Object.is(value,-0))return '0'
+    return JSON.stringify(value)
+  }
+  if(typeof value==='string')return JSON.stringify(value)
+  if(Array.isArray(value))return '['+value.map(v=>canonicalJson(v)).join(',')+']'
+  if(typeof value==='object'){
+    const keys=Object.keys(value).sort()
+    return '{'+keys.map(k=>JSON.stringify(k)+':'+canonicalJson(value[k])).join(',')+'}'
+  }
+  return 'null'
+}
+export function computeHotPatchDigest(patch){
+  const payload={
+    patchId:patch.patchId,
+    version:patch.version,
+    applyTick:patch.applyTick,
+    scriptSha256:patch.scriptSha256??null,
+    tuning:patch.tuning&&typeof patch.tuning==='object'?patch.tuning:{},
+    tables:patch.tables&&typeof patch.tables==='object'?patch.tables:{}
+  }
+  return sha256Hex(canonicalJson(payload))
+}
+export function verifyHotPatchDigest(patch){
+  if(!patch||typeof patch.patchId!=='string'||!Number.isSafeInteger(patch.version)||!Number.isSafeInteger(patch.applyTick))
+    return {ok:false,reason:'malformed_patch',expected:'',actual:String(patch?.digest??'')}
+  if(typeof patch.digest!=='string'||patch.digest.length!==64)
+    return {ok:false,reason:'missing_digest',expected:'',actual:String(patch.digest??'')}
+  const expected=computeHotPatchDigest(patch)
+  if(expected!==patch.digest)
+    return {ok:false,reason:'digest_mismatch',expected,actual:patch.digest}
+  return {ok:true,expected,actual:patch.digest}
+}
+function clampAxis(v){
+  const n=Number(v)
+  return Number.isFinite(n)?Math.max(-1,Math.min(1,n)):0
+}
+function clonePose(pose){
+  return {
+    at:[Number(pose?.at?.[0])||0,Number(pose?.at?.[1])||0,Number(pose?.at?.[2])||0],
+    rotation:Array.isArray(pose?.rotation)&&pose.rotation.length===4?[...pose.rotation]:[0,0,0,1],
+    vel:Array.isArray(pose?.vel)&&pose.vel.length===3?[...pose.vel]:[0,0,0]
+  }
+}
+function defaultKinematicStep(pose,input,dt,cfg){
+  const p=[pose.at[0],pose.at[1],pose.at[2]]
+  const v=[pose.vel[0],pose.vel[1],pose.vel[2]]
+  const rot=[...pose.rotation]
+  const ix=clampAxis(input?.moveX??input?.x??0)
+  const iz=clampAxis(input?.moveZ??input?.z??input?.moveY??0)
+  const sprint=Math.max(0,clampAxis(input?.sprint??input?.boost??0))
+  const speedMult=1+0.5*sprint
+  v[0]=ix*cfg.moveSpeed*speedMult
+  v[2]=iz*cfg.strafeSpeed*speedMult
+  const jump=Number(input?.jump??0)
+  const onGround=p[1]<=cfg.groundY+1e-4
+  if(jump>0&&onGround&&v[1]<=0)v[1]=cfg.jumpSpeed
+  if(!onGround||v[1]>0)v[1]+=cfg.gravity*dt
+  p[0]+=v[0]*dt
+  p[1]+=v[1]*dt
+  p[2]+=v[2]*dt
+  if(p[1]<cfg.groundY){
+    p[1]=cfg.groundY
+    v[1]=0
+  }
+  return {at:p,rotation:rot,vel:v}
+}
+// Client-side prediction & server reconciliation engine for `mode: "projected"`.
+// Maintains a bounded ring buffer of unacknowledged inputs, advances local visual
+// motion immediately at zero latency, reconciles against authoritative projected
+// deltas carrying `ackSeq`, replays unacked inputs on misprediction, and smoothly
+// damps small visual error offsets instead of hard-teleporting.
+export class ProjectedPredictor{
+  #cfg
+  #ring=[]
+  #predicted=clonePose(null)
+  #errorOffset=[0,0,0]
+  #lastAckSeq=0
+  #reconciliations=0
+  #mispredictions=0
+  #maxErrorM=0
+  #initialized=false
+  constructor(options={}){
+    const tickRate=Number.isFinite(options.tickRate)&&options.tickRate>0?options.tickRate:60
+    const halfLifeMs=Number.isFinite(options.smoothingHalfLifeMs)&&options.smoothingHalfLifeMs>0?options.smoothingHalfLifeMs:60
+    this.#cfg={
+      maxPending:Number.isSafeInteger(options.maxPending)&&options.maxPending>0?Math.min(options.maxPending,1024):128,
+      tickRate,
+      dt:1/tickRate,
+      moveSpeed:Number.isFinite(options.moveSpeed)?options.moveSpeed:6.0,
+      strafeSpeed:Number.isFinite(options.strafeSpeed)?options.strafeSpeed:(Number.isFinite(options.moveSpeed)?options.moveSpeed:6.0),
+      jumpSpeed:Number.isFinite(options.jumpSpeed)?options.jumpSpeed:6.5,
+      gravity:Number.isFinite(options.gravity)?options.gravity:-18.0,
+      groundY:Number.isFinite(options.groundY)?options.groundY:0.0,
+      epsilon:Number.isFinite(options.epsilon)&&options.epsilon>=0?options.epsilon:0.01,
+      snapThreshold:Number.isFinite(options.snapThreshold)&&options.snapThreshold>0?options.snapThreshold:2.5,
+      smoothingRate:Number.isFinite(options.smoothingRate)&&options.smoothingRate>0?options.smoothingRate:(Math.LN2/(halfLifeMs/1000)),
+      entityId:typeof options.entityId==='string'?options.entityId:null,
+      stepFn:typeof options.stepFn==='function'?options.stepFn:null
+    }
+  }
+  get entityId(){return this.#cfg.entityId}
+  set entityId(id){this.#cfg.entityId=id||null}
+  get initialized(){return this.#initialized}
+  get predictedPose(){return clonePose(this.#predicted)}
+  get errorOffset(){return [...this.#errorOffset]}
+  get pendingBuffer(){return this.#ring.map(e=>({seq:e.seq,tick:e.tick,dt:e.dt,input:structuredClone(e.input),predictedPose:clonePose(e.predictedPose)}))}
+  pendingFrom(minSeq){
+    return this.#ring.filter(e=>e.seq>=minSeq).map(e=>({seq:e.seq,tick:e.tick,dt:e.dt,input:structuredClone(e.input)}))
+  }
+  #step(pose,input,dt){
+    return this.#cfg.stepFn
+      ?clonePose(this.#cfg.stepFn(clonePose(pose),input,dt,this.#cfg))
+      :defaultKinematicStep(pose,input,dt,this.#cfg)
+  }
+  reset(pose,ackSeq=0,{preserveVisualOffset=false}={}){
+    const prevVis=this.#initialized?this.visualPose():null
+    this.#predicted=clonePose(pose)
+    this.#lastAckSeq=Math.max(0,Number(ackSeq)||0)
+    this.#ring=this.#ring.filter(e=>e.seq>this.#lastAckSeq)
+    if(preserveVisualOffset&&prevVis){
+      const d=[prevVis.at[0]-this.#predicted.at[0],prevVis.at[1]-this.#predicted.at[1],prevVis.at[2]-this.#predicted.at[2]]
+      const mag=Math.hypot(d[0],d[1],d[2])
+      this.#errorOffset=mag<=this.#cfg.snapThreshold?d:[0,0,0]
+    }else{
+      this.#errorOffset=[0,0,0]
+    }
+    this.#initialized=true
+    return this.visualPose()
+  }
+  recordInput(seq,tick,input,dt=this.#cfg.dt){
+    const stepDt=Number.isFinite(dt)&&dt>0?dt:this.#cfg.dt
+    this.#initialized=true
+    this.#predicted=this.#step(this.#predicted,input??{},stepDt)
+    const entry={seq,tick,dt:stepDt,input:structuredClone(input??{}),predictedPose:clonePose(this.#predicted)}
+    const existingIdx=this.#ring.findIndex(e=>e.seq===seq)
+    if(existingIdx>=0)this.#ring[existingIdx]=entry
+    else this.#ring.push(entry)
+    if(this.#ring.length>this.#cfg.maxPending){
+      this.#ring.splice(0,this.#ring.length-this.#cfg.maxPending)
+    }
+    return this.visualPose()
+  }
+  reconcile(authoritativePose,ackSeq,{force=false}={}){
+    const ack=Math.max(0,Number(ackSeq)||0)
+    if(!force&&this.#initialized&&ack<this.#lastAckSeq){
+      return {reconciled:false,mispredicted:false,errorM:0,visual:this.visualPose()}
+    }
+    const auth=clonePose(authoritativePose)
+    if(!this.#initialized){
+      this.reset(auth,ack)
+      this.#reconciliations++
+      return {reconciled:true,mispredicted:false,errorM:0,visual:this.visualPose()}
+    }
+    const prevVisual=this.visualPose()
+    let predictedAtAck=null
+    let dropCount=0
+    for(let i=0;i<this.#ring.length;i++){
+      if(this.#ring[i].seq<=ack){
+        if(this.#ring[i].seq===ack)predictedAtAck=this.#ring[i].predictedPose
+        dropCount=i+1
+      }else break
+    }
+    if(dropCount>0)this.#ring.splice(0,dropCount)
+    this.#lastAckSeq=force?ack:Math.max(this.#lastAckSeq,ack)
+    this.#reconciliations++
+
+    const compareTarget=predictedAtAck??(this.#ring.length===0?this.#predicted:null)
+    let err=0
+    if(compareTarget){
+      err=Math.hypot(
+        auth.at[0]-compareTarget.at[0],
+        auth.at[1]-compareTarget.at[1],
+        auth.at[2]-compareTarget.at[2]
+      )
+    }else{
+      // Auth acked a sequence older than the ring buffer (or unknown): replay from auth to measure drift.
+      let probe=clonePose(auth)
+      for(const item of this.#ring)probe=this.#step(probe,item.input,item.dt)
+      err=Math.hypot(
+        probe.at[0]-this.#predicted.at[0],
+        probe.at[1]-this.#predicted.at[1],
+        probe.at[2]-this.#predicted.at[2]
+      )
+    }
+    if(err>this.#maxErrorM)this.#maxErrorM=err
+
+    let mispredicted=false
+    if(err>this.#cfg.epsilon){
+      mispredicted=true
+      this.#mispredictions++
+      let replayed=clonePose(auth)
+      for(const item of this.#ring){
+        replayed=this.#step(replayed,item.input,item.dt)
+        item.predictedPose=clonePose(replayed)
+      }
+      this.#predicted=replayed
+      const d=[prevVisual.at[0]-replayed.at[0],prevVisual.at[1]-replayed.at[1],prevVisual.at[2]-replayed.at[2]]
+      const dMag=Math.hypot(d[0],d[1],d[2])
+      this.#errorOffset=dMag>this.#cfg.snapThreshold?[0,0,0]:d
+    }else if(this.#ring.length===0){
+      this.#predicted=auth
+    }
+    return {reconciled:true,mispredicted,errorM:err,visual:this.visualPose()}
+  }
+  stepSmoothing(dt=this.#cfg.dt){
+    const stepDt=Number.isFinite(dt)&&dt>0?dt:0
+    if(stepDt>0){
+      const decay=Math.exp(-this.#cfg.smoothingRate*stepDt)
+      this.#errorOffset[0]*=decay
+      this.#errorOffset[1]*=decay
+      this.#errorOffset[2]*=decay
+      if(Math.hypot(this.#errorOffset[0],this.#errorOffset[1],this.#errorOffset[2])<1e-4){
+        this.#errorOffset=[0,0,0]
+      }
+    }
+    return this.visualPose()
+  }
+  visualPose(){
+    return {
+      at:[
+        this.#predicted.at[0]+this.#errorOffset[0],
+        this.#predicted.at[1]+this.#errorOffset[1],
+        this.#predicted.at[2]+this.#errorOffset[2]
+      ],
+      rotation:[...this.#predicted.rotation]
+    }
+  }
+  get telemetry(){
+    return {
+      pendingInputs:this.#ring.length,
+      lastAckSeq:this.#lastAckSeq,
+      reconciliations:this.#reconciliations,
+      mispredictions:this.#mispredictions,
+      maxErrorM:Math.round(this.#maxErrorM*10000)/10000,
+      smoothingOffsetM:Math.round(Math.hypot(this.#errorOffset[0],this.#errorOffset[1],this.#errorOffset[2])*10000)/10000
+    }
+  }
 }
 // Host migration. A room that has a standby names it in the roster. The
 // address comes from the host this client already trusts with the game.
@@ -168,6 +482,7 @@ const FLAG_CLOCK=1<<3
 const FLAG_COMMITS=1<<4
 const FLAG_REWOUND=1<<5
 const FLAG_PROJECTED=1<<6
+const FLAG_ACK_SEQ=1<<7
 const BIT_POS=1<<0
 const BIT_ROT=1<<1
 const BIT_SCALE=1<<2
@@ -367,6 +682,11 @@ export function decodeBinaryDelta(input,state){
       commits.push({tick,digest:cDigest,commands,events:evIds})
     }
   }
+  let ackSeq,ackTick
+  if(flags&FLAG_ACK_SEQ){
+    ackSeq=readUvarint()
+    ackTick=readUvarint()
+  }
   // Commit staged decoder state only after the entire frame parses cleanly, so
   // truncated or corrupt datagrams never wipe or half-mutate client baselines.
   if(names){
@@ -380,6 +700,7 @@ export function decodeBinaryDelta(input,state){
   return {
     binary:true,mode:projected?'projected':'lockstep',projected,baseline,rewound,
     from,to,serverTick,ack,next,seat,generation,digest,entities,removed,
+    ...(ackSeq!==undefined?{ackSeq,lastAckSeq:ackSeq,ackTick}:{}),
     ...(stateJson!==undefined?{state:stateJson}:{}),
     ...(events.length?{events}:{}),
     ...(clock!==undefined?{clock}:{}),
@@ -720,10 +1041,11 @@ export class WebSocketTransport{
       }
     }
   }
-  async exchange(message){
+  async exchange(message,opts={}){
     const ws=await this.#open()
     const id=this.#nextId++
-    const wire=JSON.stringify({type:'req',id,invitation:this.#key,message})
+    const inv=typeof opts?.invitation==='string'?opts.invitation:this.#key
+    const wire=JSON.stringify({type:'req',id,invitation:inv,message})
     this.counters.requests++
     this.counters.sent+=new TextEncoder().encode(wire).length
     return new Promise((resolve,reject)=>{
@@ -993,6 +1315,16 @@ export class NetworkPeer{
   #projectedEntities=new Map()
   #projectedState=null
   #projectedEnded=false
+  #predictor=null
+  #localSeq=1
+  #handoffInFlight=false
+  #appliedHotpatches=[]
+  #pendingHotpatches=[]
+  #hotpatchRejected=0
+  #hotpatchRejections=[]
+  #hotpatchRollbacks=0
+  #activeTuning={}
+  #activeTables={}
   mode='lockstep'
   // The room's standby host, if it has one, and how often this peer moved.
   successor=null
@@ -1000,6 +1332,13 @@ export class NetworkPeer{
   lostInputs=0
   onmigrate=null
   migrationTimeout=MIGRATION_TIMEOUT_MS
+  // Spatial shard handoff state & telemetry.
+  shard=null
+  handoffs=0
+  onhandoff=null
+  // Live room hot-patching callbacks.
+  onhotpatch=null
+  onhotpatchreject=null
   static async connect(invitation,handshake,options={}){
     const link=typeof invitation==='string'
       ?(options?.transport==='ws'||options?.wsUrl?new WebSocketTransport(invitation,{url:options.wsUrl,datagram:options.datagram}):new ReliableTransport(invitation))
@@ -1013,6 +1352,8 @@ export class NetworkPeer{
     const wantBinary=options?.binaryDelta===true||handshake?.mode==='projected'
     const initial=await peer.#exchange({op:'sync',handshake,...(wantBinary?{binaryDelta:true}:{})})
     const fetchAsset=async(name,text=false)=>{
+      if(name==='world.json'&&options?.world!==undefined)return typeof options.world==='string'?options.world:JSON.stringify(options.world)
+      if(name==='orders.psbc'&&options?.code!==undefined)return options.code
       if(options?.remoteAssets&&typeof link.asset==='function')return link.asset(name,text)
       try{return await load(name,text)}
       catch(e){
@@ -1021,11 +1362,18 @@ export class NetworkPeer{
       }
     }
     const [world,code]=await Promise.all([fetchAsset('world.json',true),fetchAsset('orders.psbc')])
+    const bindings=await loadPlayerBindings(options?.player??null)
+    const init=bindings.default
+    const Game=bindings.Game
     // Compile the player once. The sound bank's audio worklet runs the same
     // module, so graph sounds play in 3D as in single-player.
-    playerModule??=await compilePlayer(options?.remoteAssets&&typeof link.asset==='function'?link:null)
-    await init({module_or_path:playerModule})
-    peer.module=playerModule
+    if(!options?.player){
+      playerModule??=await compilePlayer(options?.remoteAssets&&typeof link.asset==='function'?link:null)
+      await init({module_or_path:playerModule})
+      peer.module=playerModule
+    }else if(typeof init==='function'){
+      await init()
+    }
     if(initial.protocol!=='engine-local-v1'||initial.handshake.tickRate!==60)throw Error('Unsupported peer protocol')
     const isProjected=initial.mode==='projected'||initial.handshake?.mode==='projected'
     peer.mode=isProjected?'projected':'lockstep'
@@ -1033,7 +1381,7 @@ export class NetworkPeer{
     peer.#verified=new Game(world,code)
     peer.game=new Game(world,code)
     peer.#scene=JSON.parse(world)
-    peer.#controllers=Boolean(peer.#scene.game.play)
+    peer.#controllers=Boolean(peer.#scene.game?.play)
     peer.handshake=initial.handshake
     peer.role=initial.role||(initial.seat==null?'spectator':'player')
     peer.spectator=peer.role==='spectator'
@@ -1044,7 +1392,15 @@ export class NetworkPeer{
     peer.generation=initial.generation
     peer.network=initial.network
     peer.sequence=initial.next
+    peer.#localSeq=initial.next??1
     peer.maxPrediction=initial.maxPrediction
+    peer.shard=initial.shard??null
+    if(isProjected&&!peer.spectator){
+      peer.#predictor=new ProjectedPredictor({
+        ...(options?.prediction||{}),
+        entityId:options?.prediction?.entityId??peer.slot?.entities?.[0]??null
+      })
+    }
     peer.roster=null
     peer.ready=false
     peer.onroster=null
@@ -1122,6 +1478,24 @@ export class NetworkPeer{
       this.#queue(()=>this.#recover(null,null,true)).then(()=>this.onupdate?.(snapshot)).catch(()=>{})
       return
     }
+    if(snapshot?.kind==='handoff'){
+      const target=handoffTargetOf(snapshot)
+      if(!target||this.#handoffInFlight||typeof this.#transport.redirect!=='function')return
+      this.#queue(()=>this.#performHandoff(target)).then(report=>{
+        if(report)this.onupdate?.({...snapshot,handoffReport:report})
+      }).catch(()=>{})
+      return
+    }
+    if(snapshot?.kind==='hotpatch'){
+      this.#handleHotPatch(snapshot,true)
+      this.onupdate?.(snapshot)
+      return
+    }
+    if(snapshot?.kind==='hotpatch_rollback'){
+      this.#handleHotPatchRollback(snapshot)
+      this.onupdate?.(snapshot)
+      return
+    }
     if(this.#disconnected)return
     this.#queue(async()=>{
       if(this.#closed||this.#disconnected)return
@@ -1172,6 +1546,159 @@ export class NetworkPeer{
   }
   get projectedState(){return this.#projectedState}
   get projectedEntities(){return Array.from(this.#projectedEntities.values())}
+  get prediction(){
+    return this.#predictor
+      ?this.#predictor.telemetry
+      :{pendingInputs:0,lastAckSeq:this.ack??0,reconciliations:0,mispredictions:0,maxErrorM:0,smoothingOffsetM:0}
+  }
+  get hotpatches(){
+    return {
+      applied:structuredClone(this.#appliedHotpatches),
+      pending:structuredClone(this.#pendingHotpatches),
+      rejected:this.#hotpatchRejected,
+      rejections:structuredClone(this.#hotpatchRejections),
+      rollbacks:this.#hotpatchRollbacks,
+      activeTuning:structuredClone(this.#activeTuning),
+      activeTables:structuredClone(this.#activeTables)
+    }
+  }
+  #mergeHotPatchState(patch){
+    if(patch.tuning&&typeof patch.tuning==='object'){
+      Object.assign(this.#activeTuning,structuredClone(patch.tuning))
+    }
+    if(patch.tables&&typeof patch.tables==='object'){
+      for(const [k,v] of Object.entries(patch.tables)){
+        if(v&&typeof v==='object'&&!Array.isArray(v)&&this.#activeTables[k]&&typeof this.#activeTables[k]==='object'){
+          this.#activeTables[k]={...this.#activeTables[k],...structuredClone(v)}
+        }else{
+          this.#activeTables[k]=structuredClone(v)
+        }
+      }
+    }
+  }
+  #handleHotPatch(patch,reportAck=false){
+    const check=verifyHotPatchDigest(patch)
+    if(!check.ok){
+      this.#hotpatchRejected++
+      const rejection={patchId:patch?.patchId??'',version:patch?.version??0,digest:check.actual,expected:check.expected,reason:check.reason,tick:this.tick}
+      this.#hotpatchRejections.push(rejection)
+      if(reportAck&&typeof this.#transport?.exchange==='function'){
+        this.#transport.exchange({op:'hotpatch_ack',patchId:rejection.patchId,version:rejection.version,digest:rejection.digest,ok:false,reason:rejection.reason}).catch(()=>{})
+      }
+      this.onhotpatchreject?.(rejection)
+      return false
+    }
+    const alreadyApplied=this.#appliedHotpatches.some(p=>p.patchId===patch.patchId&&p.version===patch.version)
+    if(alreadyApplied)return true
+    const clean={
+      patchId:patch.patchId,version:patch.version,applyTick:patch.applyTick,digest:patch.digest,
+      status:patch.status||'scheduled',hasScript:Boolean(patch.hasScript),scriptSha256:patch.scriptSha256??null,
+      tuning:structuredClone(patch.tuning||{}),tables:structuredClone(patch.tables||{}),
+      ...(patch.description?{description:patch.description}:{})
+    }
+    if(clean.status==='applied'||this.tick>=clean.applyTick){
+      clean.status='applied'
+      this.#pendingHotpatches=this.#pendingHotpatches.filter(p=>p.patchId!==clean.patchId)
+      this.#appliedHotpatches.push(clean)
+      this.#mergeHotPatchState(clean)
+    }else if(!this.#pendingHotpatches.some(p=>p.patchId===clean.patchId)){
+      this.#pendingHotpatches.push(clean)
+      this.#pendingHotpatches.sort((a,b)=>a.applyTick-b.applyTick||a.version-b.version)
+    }
+    if(reportAck&&typeof this.#transport?.exchange==='function'){
+      this.#transport.exchange({op:'hotpatch_ack',patchId:clean.patchId,version:clean.version,digest:clean.digest,ok:true}).catch(()=>{})
+    }
+    this.onhotpatch?.(clean)
+    return true
+  }
+  #handleHotPatchRollback(msg){
+    const id=msg?.patchId
+    if(!id)return
+    const before=this.#pendingHotpatches.length
+    this.#pendingHotpatches=this.#pendingHotpatches.filter(p=>p.patchId!==id)
+    if(this.#pendingHotpatches.length<before||msg.kind==='hotpatch_rollback'){
+      this.#hotpatchRollbacks++
+      this.onhotpatch?.({...msg,status:'rolled_back'})
+    }
+  }
+  #activateDueHotPatches(currentTick){
+    if(!this.#pendingHotpatches.length)return
+    const remain=[]
+    for(const p of this.#pendingHotpatches){
+      if(currentTick>=p.applyTick){
+        p.status='applied'
+        this.#appliedHotpatches.push(p)
+        this.#mergeHotPatchState(p)
+        this.onhotpatch?.(p)
+      }else{
+        remain.push(p)
+      }
+    }
+    this.#pendingHotpatches=remain
+  }
+  // Seamless cross-shard transition driven by an authoritative `{kind: "handoff", ...}` push.
+  async #performHandoff(target){
+    if(this.#closed||this.#handoffInFlight)return null
+    this.#handoffInFlight=true
+    const link=this.#transport
+    try{
+      // Snapshot unacknowledged local inputs from `target.nextSeq` BEFORE rebinding.
+      const unacked=this.#pending.filter(p=>p.sequence!=null&&p.sequence>=target.nextSeq)
+      const predictorUnacked=this.#predictor?this.#predictor.pendingFrom(target.nextSeq):[]
+      const attempt=typeof crypto?.randomUUID==='function'?crypto.randomUUID():`ho-${Date.now()}-${this.handoffs+1}`
+      // Rebind WebSocket + WebTransport datagrams (if advertised) to destination shard.
+      link.redirect(target.wsUrl,target.datagram??null)
+      const acceptReq={op:'handoff_accept',handoffToken:target.handoffToken,handshake:this.handshake,attempt}
+      const accepted=await link.exchange(acceptReq,{invitation:'handoff'})
+      if(this.#closed)throw Error('Network peer closed')
+      if(!accepted?.accepted||!accepted?.invitation)throw Error('Destination shard rejected handoff')
+      if(typeof link.authorize==='function')link.authorize(accepted.invitation)
+      if(accepted.network)this.network=accepted.network
+      if(accepted.seat!==undefined)this.seat=accepted.seat
+      if(accepted.generation!==undefined)this.generation=accepted.generation
+      this.shard=accepted.shard??target.shard
+      this.#binaryState={names:new Map(),baselines:new Map()}
+      this.#lastRequested=0
+      const baseSeq=Math.max(accepted.nextSeq??target.nextSeq,target.nextSeq)
+      this.sequence=baseSeq
+      this.#localSeq=Math.max(this.#localSeq,baseSeq)
+      if(Number.isSafeInteger(accepted.ackSeq))this.ack=Math.max(this.ack??0,accepted.ackSeq)
+      // Fetch baseline on destination shard while preserving local visual smoothness.
+      const baseline=await link.exchange({op:'sync',handshake:this.handshake,...(this.#binaryDelta?{binaryDelta:true}:{})})
+      if(this.#closed)throw Error('Network peer closed')
+      this.#apply(baseline,{preserveVisualSmoothness:true})
+      // Replay unacknowledged local inputs >= target.nextSeq onto destination shard!
+      let replayed=0
+      const toReplay=unacked.length
+        ?unacked.map(p=>({seq:p.sequence,input:p.input,command:p.command,condition:p.condition}))
+        :predictorUnacked.map(e=>({seq:e.seq,input:e.input}))
+      for(const item of toReplay){
+        const seq=this.sequence
+        const req={op:'input',sequence:seq,
+          ...(item.condition!==undefined?{condition:structuredClone(item.condition)}:{}),
+          ...(this.#controllers||this.mode==='projected'?{input:structuredClone(item.input??{})}:{command:structuredClone(item.command)})}
+        try{
+          const rec=await link.exchange(req)
+          this.sequence=Math.max(this.sequence,(rec?.sequence??seq)+1)
+          this.#localSeq=Math.max(this.#localSeq,this.sequence)
+          if(Number.isSafeInteger(rec?.requestedTick))this.#lastRequested=Math.max(this.#lastRequested,rec.requestedTick)
+          replayed++
+        }catch{
+          this.lostInputs++
+        }
+      }
+      this.handoffs++
+      const report={
+        shard:this.shard,sourceShard:target.sourceShard,wsUrl:target.wsUrl,
+        handoffTick:target.handoffTick,nextSeq:target.nextSeq,replayed,
+        datagramRebound:Boolean(target.datagram)
+      }
+      this.onhandoff?.(report)
+      return report
+    }finally{
+      this.#handoffInFlight=false
+    }
+  }
   get controller(){return this.#controllers}
   get description(){
     const cameras={}
@@ -1376,15 +1903,17 @@ export class NetworkPeer{
       this.events.push({id,event:emitted[i],recovered})
     }
   }
-  #applyProjected(snapshot){
+  #applyProjected(snapshot,opts={}){
     if((snapshot.client!=null&&snapshot.client!==this.client)||(snapshot.seat??null)!==this.seat||
        snapshot.generation!==this.generation||(snapshot.network!=null&&snapshot.network!==this.network))
       throw Error('The host returned a different seat or room.')
     if(!snapshot.baseline&&!snapshot.rewound&&snapshot.to<this.#projectedTick)return
     this.#projectedTick=snapshot.to
     this.#projectedDigest=snapshot.digest||''
-    this.ack=this.#rebase?(snapshot.ack??0):Math.max(this.ack??0,snapshot.ack??0)
+    const ackSeq=snapshot.ackSeq??snapshot.lastAckSeq??snapshot.ack??0
+    this.ack=this.#rebase?ackSeq:Math.max(this.ack??0,ackSeq)
     this.sequence=this.#rebase?(snapshot.next??1):Math.max(this.sequence??0,snapshot.next??0)
+    this.#localSeq=Math.max(this.#localSeq,this.sequence)
     this.#lastRequested=Math.max(this.#lastRequested,snapshot.lastRequested||0)
     this.serverTick=snapshot.serverTick??snapshot.to
     if(snapshot.status!==undefined)this.status=snapshot.status
@@ -1422,12 +1951,30 @@ export class NetworkPeer{
       this.#seen.add(id)
       this.events.push({id,event:{tick:ev.tick,kind:ev.kind,detail:ev.detail??''},recovered:false})
     }
+    if(Array.isArray(snapshot.hotpatches)){
+      for(const hp of snapshot.hotpatches)this.#handleHotPatch(hp,false)
+    }
+    this.#activateDueHotPatches(this.#projectedTick)
+    if(this.#predictor){
+      const ownedId=this.#predictor.entityId??this.slot?.entities?.[0]??null
+      if(ownedId&&!this.#predictor.entityId)this.#predictor.entityId=ownedId
+      const authEnt=ownedId?this.#projectedEntities.get(ownedId):null
+      if(authEnt&&Array.isArray(authEnt.at)){
+        if(snapshot.baseline&&!this.#predictor.initialized){
+          this.#predictor.reset(authEnt,ackSeq)
+        }else if(snapshot.baseline&&opts.preserveVisualSmoothness){
+          this.#predictor.reset(authEnt,ackSeq,{preserveVisualOffset:true})
+        }else{
+          this.#predictor.reconcile(authEnt,ackSeq,{force:Boolean(this.#rebase||snapshot.rewound)})
+        }
+      }
+    }
     this.#pending=this.#pending.filter(p=>p.sequence==null||p.sequence>this.ack)
     this.#revision++
   }
-  #apply(snapshot){
+  #apply(snapshot,opts={}){
     if(this.mode==='projected'||snapshot.mode==='projected'||snapshot.projected){
-      this.#applyProjected(snapshot)
+      this.#applyProjected(snapshot,opts)
       return
     }
     if(snapshot.client!==this.client||(snapshot.seat??null)!==this.seat||
@@ -1507,6 +2054,10 @@ export class NetworkPeer{
       for(const id of snapshot.removed||[])delete this.#actors[id]
     }
     this.#pending=this.#pending.filter(p=>p.sequence==null||p.sequence>this.ack)
+    if(Array.isArray(snapshot.hotpatches)){
+      for(const hp of snapshot.hotpatches)this.#handleHotPatch(hp,false)
+    }
+    this.#activateDueHotPatches(this.tick)
     if(snapshot.recording||mismatch!==undefined||this.game.tick()<this.tick){
       const repair=snapshot.recording?snapshot:{from:startTick,commits:appliedCommits}
       this.#restore(repair,baseline)
@@ -1637,11 +2188,18 @@ export class NetworkPeer{
     if(this.#disconnected)throw Error('Reconnect this seat first.')
     if(tick!==undefined&&(!Number.isSafeInteger(tick)||tick<1))throw Error('Invalid input tick')
     const proposal={op:'input',tick,condition:structuredClone(condition),
-      ...(this.#controllers?{input:structuredClone(action)}:{command:structuredClone(action)})}
+      ...(this.#controllers||this.mode==='projected'?{input:structuredClone(action)}:{command:structuredClone(action)})}
     if(tick!==undefined)this.#wanted.set(proposal,tick)
+    if(this.mode==='projected'&&this.#predictor){
+      // Zero-latency local prediction: assign provisional sequence and advance local pose immediately.
+      const predSeq=this.#localSeq++
+      proposal.sequence=predSeq
+      this.#predictor.recordInput(predSeq,tick??(this.serverTick??this.tick)+1,action)
+    }
     this.#pending.push(proposal)
     return this.#queue(async()=>{
-      proposal.sequence=this.sequence
+      if(proposal.sequence===undefined)proposal.sequence=this.sequence
+      else if(this.mode!=='projected')proposal.sequence=this.sequence
       try{
         if(this.#disconnected)throw Error('Reconnect this seat first.')
         const accepted=await this.#exchange(proposal)
@@ -1653,11 +2211,12 @@ export class NetworkPeer{
           throw Error('Invalid proposal receipt')
         proposal.tick=accepted.requestedTick
         this.sequence=Math.max(this.sequence,proposal.sequence+1)
+        this.#localSeq=Math.max(this.#localSeq,this.sequence)
         this.#lastRequested=Math.max(this.#lastRequested,proposal.tick)
         this.serverTick=Math.max(this.serverTick,accepted.tick)
         // A newly proposed action may fall inside an existing prediction.
         // Rewind only the speculative suffix and immediately replay it.
-        if(proposal.tick<=this.game.tick()){
+        if(this.mode!=='projected'&&proposal.tick<=this.game.tick()){
           const head=this.game.tick()
           this.#restore()
           this.predict(head)
@@ -1666,18 +2225,28 @@ export class NetworkPeer{
       }catch(error){
         if(!this.#closed){
           this.#pending=this.#pending.filter(p=>p!==proposal)
-          const head=this.game.tick()
-          this.#restore()
-          this.predict(head)
+          if(this.mode!=='projected'){
+            const head=this.game.tick()
+            this.#restore()
+            this.predict(head)
+          }
         }
         throw error
       }
     })
   }
+  stepPrediction(dt=1/60){
+    if(this.#closed||this.mode!=='projected'||!this.#predictor)return null
+    return this.#predictor.stepSmoothing(dt)
+  }
   predict(to){
     if(this.#closed)throw Error('Network peer closed')
     if(!Number.isSafeInteger(to)||to<0)throw Error('Invalid prediction tick')
     if(this.spectator||this.#disconnected)return this.game.tick()
+    if(this.mode==='projected'){
+      this.#predictor?.stepSmoothing(1/60)
+      return this.#projectedTick
+    }
     const until=Math.min(to,this.tick+this.maxPrediction)
     const scheduled=new Map()
     let last=this.tick
@@ -1721,6 +2290,10 @@ export class NetworkPeer{
     return this.game.tick()
   }
   actor(id,alpha=1){
+    if(this.mode==='projected'&&this.#predictor?.initialized&&id&&id===this.#predictor.entityId){
+      const vis=this.#predictor.visualPose()
+      return {translation:vis.at,rotation:vis.rotation}
+    }
     const b=this.#actors[id]
     if(!Object.hasOwn(this.#actors,id))return null
     const a=Object.hasOwn(this.#previous,id)?this.#previous[id]:b

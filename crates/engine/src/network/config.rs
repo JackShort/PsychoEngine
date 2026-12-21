@@ -132,6 +132,15 @@ pub(super) struct Config {
     /// Optional op-count threshold that triggers journal checkpoint compaction (0 = journal_operations()).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub checkpoint_ops: usize,
+    /// Optional spatial shard ID this room serves in a multi-host sharded world.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_id: Option<String>,
+    /// Optional explicit spatial shard topology override (falls back to `game.play.network.shards`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_topology: Option<world::network_view::ShardTopology>,
+    /// Optional HMAC-SHA256 shared secret authenticating cross-shard actor handoff tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_secret: Option<String>,
 }
 
 pub(super) struct Source {
@@ -290,6 +299,49 @@ impl Config {
             .transpose()?
             .unwrap_or_default();
         link.validate()?;
+        let shard_id = a
+            .opt("shardId")
+            .map(|id| {
+                ensure!(world::valid_id(id), "invalid shardId {id:?}");
+                Ok::<_, anyhow::Error>(id.to_owned())
+            })
+            .transpose()?;
+        let shard_topology: Option<world::network_view::ShardTopology> = a
+            .get("shards")
+            .or_else(|| a.get("shardTopology"))
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        if let Some(topo) = &shard_topology {
+            sim(topo.validate())?;
+        }
+        let shard_secret = a
+            .opt("shardSecret")
+            .map(|s| {
+                ensure!(
+                    (16..=256).contains(&s.len()),
+                    "shardSecret must be 16 to 256 bytes"
+                );
+                Ok::<_, anyhow::Error>(s.to_owned())
+            })
+            .transpose()?;
+        if let Some(sid) = &shard_id {
+            let eff_topo = shard_topology.as_ref().or_else(|| {
+                source
+                    .project
+                    .game
+                    .play
+                    .as_ref()
+                    .and_then(|p| p.network.as_ref())
+                    .and_then(|n| n.shards.as_ref())
+            });
+            if let Some(topo) = eff_topo {
+                ensure!(
+                    topo.region(sid).is_some(),
+                    "shardId {sid:?} is not defined in shard topology"
+                );
+            }
+        }
         Ok(Self {
             build: a.text("build")?.into(),
             revision: runner::resolve(db, s, a)?,
@@ -312,6 +364,9 @@ impl Config {
             retain_recording,
             checkpoint_bytes,
             checkpoint_ops,
+            shard_id,
+            shard_topology,
+            shard_secret,
         })
     }
     /// Client IDs a room remembers, connected or not: four per seat, and

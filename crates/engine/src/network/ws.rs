@@ -1139,7 +1139,10 @@ fn respond_shared(shared: &Shared, ticket: WsTicket, reply: HostReply) {
                                 .map(str::to_owned)
                         })
                         .unwrap_or(invitation);
-                    if !effective.is_empty() && effective != "lobby" {
+                    if !effective.is_empty()
+                        && effective != "lobby"
+                        && effective != "handoff"
+                    {
                         shared
                             .subscribers
                             .lock()

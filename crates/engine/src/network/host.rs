@@ -645,6 +645,23 @@ fn peer_message<T: HostTransport>(
             lobby.bump();
             Ok(result)
         }
+        "hotpatch_ack" => {
+            let patch_id = data.text("patchId")?;
+            let version = data.int("version", 1)?;
+            let digest = data.text("digest")?;
+            let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let reason = data.opt("reason");
+            Ok(n.room.hotpatches.record_peer_ack(
+                &seat.client,
+                patch_id,
+                version,
+                digest,
+                ok,
+                reason,
+                n.room.tick(),
+                &mut n.room.trace,
+            ))
+        }
         _ => bail!("unsupported peer message"),
     }
 }
@@ -892,6 +909,38 @@ fn push_updates<T: HostTransport>(
         }
         lobby.last_pushed_revision = lobby.revision;
     }
+    // Deliver queued cross-shard `{kind: "handoff", ...}` pushes reliably to migrating seats.
+    for handoff in network.room.shard.drain_pushes() {
+        if let Some(seat) = seats
+            .iter()
+            .find(|s| s.client == handoff.client && s.generation == handoff.generation)
+            && adapter.has_subscriber(&seat.key)
+        {
+            let mut payload = handoff.payload;
+            payload["network"] = json!(network.id);
+            let _ = adapter.push(&seat.key, HostReply::json(200, payload));
+        }
+    }
+    // Deliver scheduled live hot-patch broadcasts (`{kind: "hotpatch", ...}`) reliably to all peers.
+    for mut patch_msg in network.room.hotpatches.drain_broadcasts() {
+        patch_msg["network"] = json!(network.id);
+        let reply_bytes: Arc<[u8]> = patch_msg.to_string().into_bytes().into();
+        let make_reply = || HostReply {
+            status: 200,
+            content_type: "application/json",
+            body: Arc::clone(&reply_bytes),
+        };
+        for seat in seats.iter() {
+            if adapter.has_subscriber(&seat.key) {
+                let _ = adapter.push(&seat.key, make_reply());
+            }
+        }
+        for spec in lobby.spectators.iter() {
+            if adapter.has_subscriber(&spec.key) {
+                let _ = adapter.push(&spec.key, make_reply());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -932,7 +981,7 @@ fn dispatch<T: HostTransport>(
             (reply, None)
         }
         HostRequest::Message { invitation, body } => {
-            if body.len() > 32768 || invitation.len() > 128 {
+            if body.len() > 65536 || invitation.len() > 128 {
                 return (HostReply::invalid(), None);
             }
             let Ok(data) = serde_json::from_slice::<Value>(&body) else {
@@ -948,9 +997,112 @@ fn dispatch<T: HostTransport>(
             // the previous host issued.
             standby::claim(seats, lobby, &invitation);
 
-            // Unseated lobby operations authenticated by join code.
-            if invitation.is_empty() || invitation == "lobby" {
+            // Unseated lobby operations (authenticated by join code) and cross-shard handoff acceptance
+            // (authenticated by HMAC-SHA256 `handoffToken`).
+            if invitation.is_empty() || invitation == "lobby" || invitation == "handoff" {
                 return match op {
+                    "handoff_accept" => {
+                        if let Some(handshake) = data.get("handshake")
+                            && handshake != &n.room.config.handshake()
+                        {
+                            return (
+                                HostReply::json(
+                                    400,
+                                    json!({"message":"incompatible build handshake"}),
+                                ),
+                                None,
+                            );
+                        }
+                        let Some(token) = data.opt("handoffToken") else {
+                            return (
+                                HostReply::json(400, json!({"message":"missing handoffToken"})),
+                                None,
+                            );
+                        };
+                        let attempt = data
+                            .opt("attempt")
+                            .or_else(|| data.opt("retryKey"))
+                            .unwrap_or("default");
+                        let req_key = format!(
+                            "network/{}/handoff/{}",
+                            n.id,
+                            &shard::sha256_hex(format!("{token}:{attempt}").as_bytes())[..24]
+                        );
+                        let args = json!({
+                            "session": s.id,
+                            "network": n.id,
+                            "handoffToken": token,
+                            "attempt": attempt,
+                            "requestKey": req_key,
+                        });
+                        match n.submit(db, s, "network.shard.import", &args) {
+                            Ok(imported) => {
+                                let receipt = &imported["receipt"];
+                                let client = receipt["clientId"].as_str().unwrap_or("").to_owned();
+                                let generation = receipt["generation"].as_u64().unwrap_or(1) as u32;
+                                let seat_num = receipt["seat"].as_u64().unwrap_or(0) as usize;
+                                let next_seq = receipt["nextSeq"].as_u64().unwrap_or(1) as u32;
+                                let ack_seq = receipt["ackSeq"].as_u64().unwrap_or(0) as u32;
+                                let key = if let Some(existing) =
+                                    seats.iter_mut().find(|entry| entry.client == client)
+                                {
+                                    existing.generation = generation;
+                                    existing.synced_tick = None;
+                                    existing.synced_clock = None;
+                                    existing.synced_roster_rev = None;
+                                    existing.key.clone()
+                                } else {
+                                    let Ok(fresh_key) = store::token(&db.sql, "peer") else {
+                                        return (
+                                            HostReply::json(
+                                                500,
+                                                json!({"message":"could not mint handoff invitation"}),
+                                            ),
+                                            None,
+                                        );
+                                    };
+                                    seats.push(Invitation {
+                                        client: client.clone(),
+                                        generation,
+                                        key: fresh_key.clone(),
+                                        adopted: None,
+                                        retry: None,
+                                        synced_tick: None,
+                                        synced_clock: None,
+                                        synced_roster_rev: None,
+                                        binary_delta: false,
+                                    });
+                                    fresh_key
+                                };
+                                lobby.bump();
+                                (
+                                    HostReply::json(
+                                        200,
+                                        json!({
+                                            "accepted": true,
+                                            "idempotent": imported["idempotent"],
+                                            "invitation": key,
+                                            "client": client,
+                                            "seat": seat_num,
+                                            "generation": generation,
+                                            "nextSeq": next_seq,
+                                            "ackSeq": ack_seq,
+                                            "handoffTick": receipt["handoffTick"],
+                                            "importedTick": receipt["importedTick"],
+                                            "shard": receipt["targetShard"],
+                                            "network": n.id,
+                                            "handshake": n.room.config.handshake(),
+                                        }),
+                                    ),
+                                    None,
+                                )
+                            }
+                            Err(e) => (
+                                HostReply::json(400, json!({"message": e.to_string()})),
+                                None,
+                            ),
+                        }
+                    }
                     "lobby_info" | "roster" => {
                         if !lobby.config.enabled {
                             return (HostReply::invalid(), None);
@@ -1117,6 +1269,28 @@ fn dispatch<T: HostTransport>(
                             HostReply::json(200, json!({"left":true,"roster":roster})),
                             None,
                         )
+                    }
+                    "hotpatch_ack" => {
+                        let spec_id = lobby
+                            .find_spectator_mut(&invitation)
+                            .map(|sp| sp.id.clone())
+                            .unwrap_or_else(|| "spectator".into());
+                        let patch_id = data.opt("patchId").unwrap_or("");
+                        let version = data.int("version", 1).unwrap_or(1);
+                        let digest = data.opt("digest").unwrap_or("");
+                        let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                        let reason = data.opt("reason");
+                        let res = n.room.hotpatches.record_peer_ack(
+                            &spec_id,
+                            patch_id,
+                            version,
+                            digest,
+                            ok,
+                            reason,
+                            n.room.tick(),
+                            &mut n.room.trace,
+                        );
+                        (HostReply::json(200, res), None)
                     }
                     "input" | "disconnect" | "rejoin" | "ready" => (
                         HostReply::json(403, json!({"message":"Spectators are read-only."})),

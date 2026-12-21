@@ -7,8 +7,8 @@
 //! - Parent-before-child topological dependency ordering (Scene Graph ready)
 use super::*;
 use codec::{
-    BinaryDeltaFrame, BinaryEntityDelta, BinaryEvent, FLAG_BASELINE, FLAG_PROJECTED, FLAG_REWOUND,
-    encode_delta,
+    BinaryDeltaFrame, BinaryEntityDelta, BinaryEvent, FLAG_ACK_SEQ, FLAG_BASELINE, FLAG_PROJECTED,
+    FLAG_REWOUND, encode_delta,
 };
 use slab::{
     BIT_ANIM, BIT_COMPONENTS, BIT_POS, BIT_ROT, BIT_SCALE, BIT_STYLE, BIT_VIS,
@@ -137,6 +137,8 @@ pub(super) struct ViewerContext<'a> {
     pub team: Option<&'a str>,
     pub interest: &'a Interest,
     pub ack: u32,
+    pub ack_seq: Option<u32>,
+    pub ack_tick: Option<u32>,
     pub next_seq: u32,
     pub last_requested: u32,
     pub status: &'a str,
@@ -672,8 +674,10 @@ fn project_for_seat_inner(
         .as_ref()
         .and_then(|c| serde_json::to_vec(c).ok());
 
-    // Account for binary header + digest + removals + state + events + clock overhead.
+    // Account for binary header + digest + removals + state + events + clock + optional FLAG_ACK_SEQ overhead.
+    let ack_seq_overhead = if viewer.ack_seq.is_some() { 10 } else { 0 };
     let mut used_bytes = 56
+        + ack_seq_overhead
         + removed_net_ids.len() * 2
         + state_json_payload.as_ref().map_or(0, |b| b.len() + 3)
         + clock_bytes.as_ref().map_or(0, |b| b.len() + 3)
@@ -840,6 +844,9 @@ fn project_for_seat_inner(
     if rewound {
         flags |= FLAG_REWOUND;
     }
+    if viewer.ack_seq.is_some() {
+        flags |= FLAG_ACK_SEQ;
+    }
     let seat_byte = viewer.seat.map_or(world::PLAYER_NONE, |s| s as u8);
     let binary = BinaryDeltaFrame {
         flags,
@@ -858,6 +865,8 @@ fn project_for_seat_inner(
         events: visible_events.clone(),
         clock_json: clock_bytes,
         commits: vec![],
+        ack_seq: viewer.ack_seq,
+        ack_tick: viewer.ack_tick,
     };
     let wire_binary_bytes = encode_delta(&binary)?.len();
 
@@ -894,6 +903,11 @@ fn project_for_seat_inner(
     });
     if rewound {
         json["rewound"] = json!(true);
+    }
+    if let Some(ack_seq) = viewer.ack_seq {
+        json["ackSeq"] = json!(ack_seq);
+        json["lastAckSeq"] = json!(ack_seq);
+        json["ackTick"] = json!(viewer.ack_tick.unwrap_or(slab.tick));
     }
     if include_state
         && let Some(state_val) = projected_state
@@ -1014,6 +1028,8 @@ mod tests {
             team: Some("blue"),
             interest: &interest,
             ack: 0,
+            ack_seq: Some(0),
+            ack_tick: Some(0),
             next_seq: 1,
             last_requested: 0,
             status: "connected",
@@ -1050,6 +1066,8 @@ mod tests {
             team: Some("red"),
             interest: &interest,
             ack: 0,
+            ack_seq: Some(0),
+            ack_tick: Some(0),
             next_seq: 1,
             last_requested: 0,
             status: "connected",
@@ -1108,7 +1126,7 @@ mod tests {
         let interest = Interest::default();
         let viewer = ViewerContext {
             client_id: "p0", seat: Some(0), generation: 1, team: None,
-            interest: &interest, ack: 0, next_seq: 1, last_requested: 0, status: "connected",
+            interest: &interest, ack: 0, ack_seq: Some(0), ack_tick: Some(0), next_seq: 1, last_requested: 0, status: "connected",
         };
         // Initial baseline so all names are known.
         let grid0 = SpatialGrid::build(&slab, 16.0);
@@ -1172,7 +1190,7 @@ mod tests {
         let interest = Interest::default();
         let viewer = ViewerContext {
             client_id: "p0", seat: Some(0), generation: 1, team: None,
-            interest: &interest, ack: 0, next_seq: 1, last_requested: 0, status: "connected",
+            interest: &interest, ack: 0, ack_seq: Some(0), ack_tick: Some(0), next_seq: 1, last_requested: 0, status: "connected",
         };
         let pkt = project_for_seat(&cfg, &project, &run, &slab, &grid, &viewer, &mut seat_state, 0, true, false, vec![], None).unwrap();
         assert!(pkt.selected_ids.contains(&"visible".to_owned()), "unoccluded entity must be visible");
@@ -1277,6 +1295,8 @@ mod tests {
                     team: cfg.seats[i].team.as_deref(),
                     interest: &interests[i],
                     ack: step_idx,
+                    ack_seq: Some(step_idx),
+                    ack_tick: Some(step_idx),
                     next_seq: step_idx + 1,
                     last_requested: step_idx,
                     status: "connected",
@@ -1310,6 +1330,8 @@ mod tests {
                         team: cfg.seats[i].team.as_deref(),
                         interest: &interests[i],
                         ack: step_idx,
+                        ack_seq: Some(step_idx),
+                        ack_tick: Some(step_idx),
                         next_seq: step_idx + 1,
                         last_requested: step_idx,
                         status: "connected",
@@ -1381,6 +1403,8 @@ mod tests {
                     team: cfg.seats[i].team.as_deref(),
                     interest: &interests[i],
                     ack: 0,
+                    ack_seq: None,
+                    ack_tick: None,
                     next_seq: 1,
                     last_requested: 0,
                     status: "connected",
@@ -1410,6 +1434,8 @@ mod tests {
                 team: cfg.seats[i].team.as_deref(),
                 interest: &interests[i],
                 ack: 0,
+                ack_seq: None,
+                ack_tick: None,
                 next_seq: 1,
                 last_requested: 0,
                 status: "connected",
@@ -1434,5 +1460,55 @@ mod tests {
                 codec::encode_delta(&expected.binary).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn projected_room_emits_ack_seq_in_json_and_binary_for_players_and_omits_for_spectators() {
+        let script = r#"return {step(f){
+            const x = (f.state.x || 0) + (f.input.moveX || 0) * 0.5;
+            return {state: {x}, actors: {hero: {translation: [x, 0, 0]}}};
+        }}"#;
+        let entities = json!([
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,0,0]},"Driver":{}}}
+        ]);
+        let net_cfg = json!({"relevancy": {"cellSize": 16, "radius": 80, "dormancyTicks": 0, "byteBudget": 2048}});
+        let (project, code) = projected_scene(script, entities, net_cfg);
+        let source = Source { project, code, seal: "ack-seal".into() };
+        let seats = vec![Seat { axes: vec!["moveX".into()], entities: vec!["hero".into()], ui: false, team: None }];
+        let mut cfg = scripted_config(&source, seats);
+        cfg.mode = ReplicationMode::Projected;
+        cfg.diagnostics = DiagnosticsMode::Off;
+        let mut room = Room::new(cfg, &source).unwrap();
+        join(&mut room, &source, "alice", 0).unwrap();
+
+        for seq in 1..=3u32 {
+            room.apply(
+                &source,
+                "network.input",
+                &json!({"client": "alice", "sequence": seq, "input": {"moveX": 1.0}}),
+            )
+            .unwrap();
+            room.apply(&source, "network.advance", &json!({"ticks": 1}))
+                .unwrap();
+        }
+        let pkt = room.sync_projected("alice", 1, Some(1), None, None).unwrap();
+        assert_eq!(pkt.json["ackSeq"], json!(3));
+        assert_eq!(pkt.json["lastAckSeq"], json!(3));
+        assert_eq!(pkt.json["ackTick"], json!(3));
+        let wire = codec::encode_delta(&pkt.binary).unwrap();
+        assert_ne!(wire[2] & FLAG_ACK_SEQ, 0);
+        let decoded = codec::decode_delta(&wire).unwrap();
+        assert_eq!(decoded.ack_seq, Some(3));
+        assert_eq!(decoded.ack_tick, Some(3));
+
+        // Spectators do NOT carry per-seat ackSeq (`FLAG_ACK_SEQ` remains clear).
+        let mut spec_state = SeatProjectionState::default();
+        let spec_pkt = room
+            .sync_spectator_projected("spec-1", None, None, &mut spec_state, None)
+            .unwrap();
+        assert!(spec_pkt.json.get("ackSeq").is_none());
+        let spec_wire = codec::encode_delta(&spec_pkt.binary).unwrap();
+        assert_eq!(spec_wire[2] & FLAG_ACK_SEQ, 0);
+        assert_eq!(codec::decode_delta(&spec_wire).unwrap().ack_seq, None);
     }
 }

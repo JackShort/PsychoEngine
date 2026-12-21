@@ -506,6 +506,53 @@ impl TickSlab {
         }
     }
 
+    /// Merge read-only cross-shard border ghosts into `self.current` for entity IDs
+    /// that are NOT locally authoritative on this shard.
+    pub fn capture_ghosts(&mut self, ghosts: &[&shard::GhostEntity]) {
+        if ghosts.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<&shard::GhostEntity> = ghosts.to_vec();
+        sorted.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+        for g in sorted {
+            let net_id = self.table.intern(&g.entity_id);
+            // Never overwrite locally authoritative entities with a border ghost!
+            if self.current.contains_key(&net_id) {
+                continue;
+            }
+            // Also strip from `removed` if this entity transitioned from authoritative to ghost.
+            self.removed.retain(|&id| id != net_id);
+            let mut comps = g.components.clone();
+            comps.insert(
+                "_ghost".into(),
+                json!({"sourceShard": g.source_shard, "readOnly": true, "tick": g.tick}),
+            );
+            let mut q_ent = QuantizedEntity {
+                net_id,
+                id: g.entity_id.clone(),
+                pos: quantize_pos(g.world_pos),
+                rot: pack_quat_smallest_three(g.rotation),
+                scale: quantize_scale(g.scale),
+                visible: g.visible,
+                clip: String::new(),
+                seconds_ms: 0,
+                tint: [255, 255, 255],
+                emission: 256,
+                opacity: 255,
+                parent_net_id: 0,
+                parent_id: None,
+                components: comps,
+                state_hash: 0,
+                last_changed_tick: self.tick,
+                sleeping: false,
+                slab_offset: 0,
+                slab_len: 0,
+            };
+            q_ent.state_hash = q_ent.compute_hash();
+            self.current.insert(net_id, q_ent);
+        }
+    }
+
     /// True if `net_id` has been unchanged for at least `dormancy_ticks`.
     pub fn is_dormant(&self, net_id: u32, dormancy_ticks: u32) -> bool {
         if dormancy_ticks == 0 {

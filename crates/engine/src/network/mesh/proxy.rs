@@ -865,6 +865,8 @@ impl MeshProxy {
             events,
             clock_json: None,
             commits: Vec::new(),
+            ack_seq: None,
+            ack_tick: None,
         };
 
         encode_delta(&frame)

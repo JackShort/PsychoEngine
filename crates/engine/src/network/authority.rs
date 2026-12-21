@@ -205,6 +205,8 @@ pub(super) struct Authority {
     pub authority_steps: u64,
     pub scheduled: BTreeMap<u32, Vec<Due>>,
     pub processed: BTreeMap<String, u32>,
+    /// Authoritative simulation tick at which each client's latest `processed` sequence executed.
+    pub processed_tick: BTreeMap<String, u32>,
     pub controllers: Vec<u8>,
 }
 impl Authority {
@@ -217,6 +219,7 @@ impl Authority {
             authority_steps: 0,
             scheduled: BTreeMap::new(),
             processed: BTreeMap::new(),
+            processed_tick: BTreeMap::new(),
             controllers: vec![],
         }
     }
@@ -278,6 +281,7 @@ impl Authority {
             v.retain(|d| d.client != client);
         }
         self.processed.remove(client);
+        self.processed_tick.remove(client);
         if self.run.state.play.is_some() {
             let tick = self.run.state.tick + 1;
             let release = Proposal {
@@ -312,6 +316,7 @@ impl Authority {
                 continue;
             }
             self.processed.insert(entry.client.clone(), p.sequence);
+            self.processed_tick.insert(entry.client.clone(), tick);
             if let Some(check) = &p.condition {
                 let verdict = check
                     .check(cfg, p.seat, &self.run)
@@ -657,6 +662,9 @@ mod tests {
             retain_recording: false,
             checkpoint_bytes: 0,
             checkpoint_ops: 0,
+            shard_id: None,
+            shard_topology: None,
+            shard_secret: None,
         };
         let mut room = Room::new(cfg, &source).unwrap();
         let hs = room.config.handshake();

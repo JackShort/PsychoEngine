@@ -462,6 +462,8 @@ function frame(now){
   if(phase!=='playing')return
   if(now-lastFrame<30){animation=requestAnimationFrame(frame);return}
   try{
+    const frameDt=lastFrame>0?Math.min(0.1,(now-lastFrame)/1000):1/60
+    if(peer.mode==='projected')peer.stepPrediction(frameDt)
     predict()
     if(!view.ready()){
       updateStatus()
@@ -524,6 +526,16 @@ function start(){
     if(phase!=='playing')return
     effects.caption('The host changed. Play continues.')
     predict()
+    updateStatus()
+  }
+  peer.onhandoff=info=>{
+    if(phase!=='playing')return
+    effects.caption('Entered sector '+(info?.shard||'')+'.')
+    predict()
+    updateStatus()
+  }
+  peer.onhotpatch=()=>{
+    if(phase!=='playing')return
     updateStatus()
   }
   if(peer.pushEnabled){
@@ -842,6 +854,8 @@ export function inspect(){
     pushEnabled:peer?.pushEnabled??lobby?.pushEnabled??false,
     transport:peer?.traffic?.transport??lobby?.traffic?.transport??transportInfo?.transport??'http',
     reconciliation:peer?.reconciliation,corrections:peer?.corrections.length,eventGap:peer?.eventGap,
+    prediction:peer?.prediction??null,shard:peer?.shard??null,handoffs:peer?.handoffs??0,
+    hotpatches:peer?.hotpatches??null,
     eventOrigin:peer?.eventOrigin,frames,report,receipts,lastReceipt,orders,selected:selection,cameraId,
     ...controls?.report(),effects:effects?.report(),errors,failure:failed})
 }

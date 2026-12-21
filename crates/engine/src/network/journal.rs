@@ -47,6 +47,8 @@ struct JournalCheckpoint {
     interventions: u32,
     closed: bool,
     compactions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hotpatches: Option<hotpatch::HotPatchCheckpoint>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +107,7 @@ fn capture_checkpoint(room: &Room, base_ops: usize, prev_compactions: u32) -> Re
         interventions: room.interventions,
         closed: room.closed,
         compactions: prev_compactions + 1,
+        hotpatches: room.hotpatches.to_checkpoint(),
     })
 }
 
@@ -139,6 +142,10 @@ fn restore_checkpoint(
     room.clock = cp.wire_clock;
     room.interventions = cp.interventions;
     room.closed = cp.closed;
+    if let Some(hp_cp) = &cp.hotpatches {
+        room.hotpatches
+            .restore_checkpoint(&mut room.server.run, hp_cp)?;
+    }
     let mut active_replicas = 0usize;
     for pc in &cp.peers {
         let with_replicas = config.has_diagnostic_replica(pc.seat, active_replicas);
@@ -296,6 +303,7 @@ impl Network {
         // or queued for future ticks, so restoring the checkpoint reproduces every
         // subsequent tick bit-for-bit.
         let quiescent = self.room.server.scheduled.is_empty()
+            && !self.room.hotpatches.has_pending()
             && self
                 .room
                 .peers
@@ -562,7 +570,12 @@ impl Network {
         ensure!(
             matches!(
                 op,
-                "network.join" | "network.input" | "network.disconnect" | "network.reconnect"
+                "network.join"
+                    | "network.input"
+                    | "network.disconnect"
+                    | "network.reconnect"
+                    | "network.shard.import"
+                    | "network.hotpatch.ack"
             ),
             "unexpected remote operation"
         );
@@ -682,6 +695,7 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
             | "network.recording"
             | "network.query"
             | "network.verify"
+            | "network.shard.exportGhosts"
     );
     if !read && let Some(old) = store::receipt(&db.sql, &s.actor, op, store::request(a)?, a)? {
         return Ok(old);

@@ -79,11 +79,34 @@ pub(super) struct Peer {
 }
 
 fn copy_current(run: &Run) -> Result<Run> {
+    copy_current_with_patches(run, None)
+}
+
+fn copy_current_with_patches(
+    run: &Run,
+    hotpatches: Option<&hotpatch::HotPatchRuntime>,
+) -> Result<Run> {
     // Start a private VM and navigation scratch arena. Ordinary saves are
     // still verified by Run.restore. Only a verified in-memory state can
     // seed speculation, never an arbitrary state supplied by a peer.
-    let mut copy = sim(run.branch(0))?;
-    copy.state.clone_from(&run.state);
+    let mut copy = if let Some(code) = hotpatches.and_then(|h| h.latest_script_bytecode()) {
+        let mut r = sim(Run::new(
+            run.template(),
+            code,
+            run.initial.seed,
+            run.initial.player,
+        ))?;
+        sim(world::network_view::restore_verified_state(
+            &mut r,
+            run.state.clone(),
+            &run.state.digest(),
+        ))?;
+        r
+    } else {
+        let mut r = sim(run.branch(0))?;
+        r.state.clone_from(&run.state);
+        r
+    };
     // A new VM starts on the entry level. Prediction must use the current
     // level's navigation and behavior tables after a scene transition.
     if run.active_level().is_some() {
@@ -135,6 +158,7 @@ impl Peer {
         source: &Source,
         cfg: &Config,
         auth: &Authority,
+        hotpatches: &hotpatch::HotPatchRuntime,
         with_replicas: bool,
         trace: &mut Trace,
     ) -> Result<Self> {
@@ -157,9 +181,16 @@ impl Peer {
                 base.handshake == cfg.handshake(),
                 "incompatible simulation or assets"
             );
-            let mut confirmed = source.run(cfg.seed)?;
-            sim(confirmed.restore(&base.recording))?;
-            let predicted = copy_current(&confirmed)?;
+            let confirmed = if auth.run.epochs().is_empty() {
+                let mut c = source.run(cfg.seed)?;
+                sim(c.restore(&base.recording))?;
+                c
+            } else {
+                // After a live room hot-patch epoch, clone the verified current run directly
+                // while retaining the hot-patched template/bytecode.
+                copy_current_with_patches(&auth.run, Some(hotpatches))?
+            };
+            let predicted = copy_current_with_patches(&confirmed, Some(hotpatches))?;
             let tick = confirmed.state.tick;
             let digest = confirmed.state.digest();
             let seen: BTreeSet<String> = confirmed
@@ -432,6 +463,7 @@ impl Peer {
         &mut self,
         cfg: &Config,
         target: u32,
+        hotpatches: &hotpatch::HotPatchRuntime,
         trace: &mut Trace,
         replay: bool,
     ) -> Result<()> {
@@ -447,6 +479,7 @@ impl Peer {
         }
         while rep.predicted.state.tick < limit && rep.predicted.state.result.is_none() {
             let tick = rep.predicted.state.tick + 1;
+            hotpatches.apply_for_replica(&mut rep.predicted, tick)?;
             let local = schedule.get(&tick).copied().into_iter().collect::<Vec<_>>();
             let cmds = compose(cfg, &rep.predicted.state, &local)?;
             for c in cmds {
@@ -479,6 +512,7 @@ impl Peer {
         &mut self,
         cfg: &Config,
         auth: &Authority,
+        hotpatches: &hotpatch::HotPatchRuntime,
         now: u32,
         trace: &mut Trace,
     ) -> Result<()> {
@@ -502,6 +536,7 @@ impl Peer {
                         commit.tick == rep.confirmed.state.tick + 1,
                         "bad commit order"
                     );
+                    hotpatches.apply_for_replica(&mut rep.confirmed, commit.tick)?;
                     let start = rep.confirmed.events.len();
                     for cmd in &commit.commands {
                         sim(rep.confirmed.enqueue(cmd.clone()))?;
@@ -599,7 +634,7 @@ impl Peer {
             if let Some(rep) = &mut self.replicas {
                 let old = rep.predicted.state.tick;
                 if first_error.is_some() || old < delta.to {
-                    rep.predicted = copy_current(&rep.confirmed)?;
+                    rep.predicted = copy_current_with_patches(&rep.confirmed, Some(hotpatches))?;
                     rep.history.clear();
                     let replay = old.saturating_sub(delta.to);
                     if let Some(at) = first_error {
@@ -609,7 +644,7 @@ impl Peer {
                         trace.note("rollback",&self.id,json!({"tick":at,"previousHead":old,"restoreTick":delta.to,
                             "replayTicks":replay,"remainingInputs":self.proposals.len(),"ack":self.ack}));
                     }
-                    self.predict(cfg, old, trace, true)?;
+                    self.predict(cfg, old, hotpatches, trace, true)?;
                 }
             }
         }
