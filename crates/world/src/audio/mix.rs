@@ -289,7 +289,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             "render 1–{MAX_SAMPLES} sample frames including the optional offset"
         ));
     }
-    if request.loop_origin > crate::MAX_TICKS * TICK {
+    if request.loop_origin > crate::MAX_PLAY_TICKS * TICK {
         return Err("loopOrigin exceeds the simulation clock".into());
     }
     bank.require_zone_irs()?;

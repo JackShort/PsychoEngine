@@ -110,7 +110,11 @@ pub const ENGINE_API:u32=1;
 pub const HZ:u32=60;
 pub const MAX_SOLDIERS:usize=1024;
 pub const MAX_GROUPS:usize=96;
+/// Default match length and work bound for a single offline step request.
 pub const MAX_TICKS:u32=36_000;
+/// Explicit scripted sessions may span the representable 48 kHz sample clock.
+/// Keep this separate from batch, timer, and legacy battle budgets.
+pub const MAX_PLAY_TICKS:u32=u32::MAX / audio::TICK;
 
 #[cfg(any(test,feature="compiler"))]
 pub mod fixtures;

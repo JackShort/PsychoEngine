@@ -1,5 +1,9 @@
 # Gameplay isolation and replay checks
 
+## Scripted sessions
+
+Blank projects default to 36,000 ticks (ten minutes at 60 Hz). For games using `game.play`, set `game.tickLimit` explicitly when the design requires a longer session. For example, 216,000 ticks allow one hour. The upper bound is the last full tick representable by the unsigned 32-bit sample clock at 48 kHz, reported as `limits.scriptedTicks`. Each individual `run.step` call still advances at most 36,000 ticks. Use consecutive calls with the preceding committed tick as `expectedTick`. Legacy matches retain the original maximum.
+
 ## Run the developer proof
 
 The Psychoscript program creates two behavior bindings, timers, a message, world state and keyed random draws in a blank project. It drives the public APIs itself. It needs no changes to the engine or to a bundled game.

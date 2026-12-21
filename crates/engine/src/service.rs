@@ -142,7 +142,7 @@ impl Service{
             "gpu.validate"=>return serde_json::from_value::<world::graphics::Graph>(a["graph"].clone())?.report().map_err(anyhow::Error::msg),
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
                 "protocol":world::ENGINE_API,"commands":registry::COMMANDS.len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
-                "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"groups":world::MAX_GROUPS,"members":world::MAX_SOLDIERS,"ticks":world::MAX_TICKS,"networkSeats":crate::network::MAX_SEATS},
+                "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"groups":world::MAX_GROUPS,"members":world::MAX_SOLDIERS,"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":crate::network::MAX_SEATS},
                 "externalAcquisition":self.allowed.iter().any(|c|c=="acquire"),"publishing":false})),
             "sdk.types"=>return Ok(json!({"schema":&*registry::DIGEST,"declarations":registry::types()})),
             "schema.describe"=>return reference::component(a.text("name")?),

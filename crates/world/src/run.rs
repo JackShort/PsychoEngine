@@ -123,6 +123,11 @@ impl Run{
     let empty=crate::params::RuntimeParams::default();
     self.state.play.as_ref().map_or(&empty,|p|&p.params).pack_gpu(self.state.tick,preview)
  }
+ // One changing control sample per tick plus the historical burst allowance.
+ // Use the initial contract for both live input and recording restoration.
+ fn input_capacity(&self)->usize{
+    if self.initial.play.is_some(){self.initial.limit.max(MAX_TICKS) as usize+1024}else{10000}
+ }
  pub fn enqueue(&mut self,mut input:Command)->Result<u32>{
     if input.action==Action::Input{
         if self.state.play.is_none(){return Err("input_requires_play".into())}
@@ -137,7 +142,7 @@ impl Run{
     if self.state.result.is_some(){return Err("match_finished".into())}
     if input.tick==0{input.tick=self.state.tick+1}
     if input.tick<=self.state.tick||input.tick>self.state.limit{return Err("invalid_input_tick".into())}
-    if input.groups.len()>MAX_GROUPS||self.keys.len()>=if self.state.play.is_some(){MAX_TICKS as usize+1024}else{10000}{return Err("input_capacity".into())}
+    if input.groups.len()>MAX_GROUPS||self.keys.len()>=self.input_capacity(){return Err("input_capacity".into())}
     let tick=input.tick;
     if let Some(existing)=self.inputs.get(&tick){
         if existing.iter().map(|c|c.groups.len()+1).sum::<usize>()+input.groups.len()+1>128{return Err("too_many_orders".into())}
@@ -233,7 +238,7 @@ impl Run{
  /// Restore while a read-only observer sees every committed tick from 0 to the recorded
  /// tick, in order. It runs before the recording is verified. Trust it only on Ok.
  pub fn restore_observed(&mut self,r:&Recording,see:&mut dyn FnMut(&Run)->Result<()>)->Result<()>{
-    if r.inputs.len()>if self.state.play.is_some(){MAX_TICKS as usize+1024}else{10000}||r.version!=ENGINE_API||r.epochs!=self.epochs()||(r.epochs.is_empty()&&r.simulation!=self.simulation)||r.ticks>self.state.limit{return Err("incompatible_recording".into())}
+    if r.inputs.len()>self.input_capacity()||r.version!=ENGINE_API||r.epochs!=self.epochs()||(r.epochs.is_empty()&&r.simulation!=self.simulation)||r.ticks>self.state.limit{return Err("incompatible_recording".into())}
     let mut fresh=self.fork_empty()?;
     fresh.instrument(self.temp.profile.metrics.enabled);
     if self.temp.profile.capture{

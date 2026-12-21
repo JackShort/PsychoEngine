@@ -294,7 +294,7 @@ impl Storage {
         )
     }
     fn sense_chunks(&mut self, s: &Scope<'_>, tick: u32, chunk: usize) -> Result<()> {
-        if self.tick.checked_add(1) != Some(tick) || tick > MAX_TICKS {
+        if self.tick.checked_add(1) != Some(tick) || tick > crate::MAX_PLAY_TICKS {
             return Err("Out-of-order NPC tick".into());
         }
         self.tick = tick;

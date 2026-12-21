@@ -977,7 +977,8 @@ impl Project {
         check(self.scene.schema==ENGINE_API&&self.game.schema==ENGINE_API,"schema.version","schema","Expected schema 1");
         check(self.game.scene==self.scene.scene&&valid_id(&self.scene.scene),"scene.reference","game.scene","Missing startup scene");
         check(valid_id(&self.game.id)&&!self.game.name.is_empty()&&self.game.name.len()<=100,"game.identity","game","Invalid game ID or name");
-        check(self.game.tick_limit>0&&self.game.tick_limit<=MAX_TICKS,"time.range","game.tickLimit","Must be within 1..36000");
+        let max_ticks=if self.game.play.is_some(){crate::MAX_PLAY_TICKS}else{MAX_TICKS};
+        check((1..=max_ticks).contains(&self.game.tick_limit),"time.range","game.tickLimit",&format!("Must be within 1..{max_ticks}"));
         check(self.game.armies.is_empty()||(2..=4).contains(&self.game.armies.len()),"armies.size","game.armies","Expected two to four seats");
         check(self.scripts.contains_key(&self.game.rules),"script.missing","game.rules","Gameplay script is missing");
         let mut ids=BTreeSet::new();

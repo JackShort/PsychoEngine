@@ -1678,3 +1678,31 @@ fn spots_query_via_sdk_scene_request_and_world_queries_replay_identical() {
     r.restore(&saved).unwrap();
     assert_eq!(r.state.digest(), digest);
 }
+
+#[test]
+fn scripted_session_survives_the_default_horizon() {
+    let mut p = project("return {step(f){return {state:{t:f.tick}}}}", base());
+    let end = crate::MAX_TICKS + 1026;
+    p.game.tick_limit = end;
+    let mut r = run(&p);
+    for i in 0..end - 1 {
+        // A changed axis per tick must fit the recording as well as live play.
+        r.control(json!({"moveX": if i % 2 == 0 { 1 } else { -1 }})).unwrap();
+        r.advance(1).unwrap();
+    }
+    assert_eq!(state(&r).tick, end - 1);
+    assert!(r.state.result.is_none());
+    let recording = r.recording();
+    assert_eq!(recording.inputs.len(), (end - 1) as usize);
+    r.restore(&recording).unwrap();
+    assert_eq!(state(&r).tick, end - 1);
+    r.advance(1).unwrap();
+    assert_eq!(r.state.result.as_ref().unwrap().reason, "time_limit");
+    p.game.tick_limit = crate::MAX_PLAY_TICKS;
+    p.validate().unwrap();
+    p.game.tick_limit += 1;
+    assert!(p.validate().is_err());
+    let mut battle = fixtures::example();
+    battle.game.tick_limit = end;
+    assert!(battle.validate().is_err());
+}

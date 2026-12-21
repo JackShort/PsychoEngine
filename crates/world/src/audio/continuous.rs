@@ -407,7 +407,7 @@ impl Stream {
     pub(super) fn preroll(&mut self, history: &[StreamEvent], until: u64) -> Result<()> {
         if history.len() > 65_536
             || history.iter().any(|row| row.sample >= until)
-            || until > u64::from(crate::MAX_TICKS) * u64::from(TICK)
+            || until > u64::from(crate::MAX_PLAY_TICKS) * u64::from(TICK)
         {
             return Err(
                 "invalid continuous replay history or history exceeds 65536 commands".into(),
