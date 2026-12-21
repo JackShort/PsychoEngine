@@ -458,7 +458,8 @@ pub(super) fn allocate_coarse_budgets(chunk_tris: &[usize], total_budget: usize)
         return Vec::new();
     }
     let total_tris: usize = chunk_tris.iter().sum();
-    if total_tris == 0 || total_budget <= k {
+    let non_empty = chunk_tris.iter().filter(|&&t| t > 0).count();
+    if total_tris == 0 || total_budget <= non_empty {
         return chunk_tris.iter().map(|&t| t.min(1)).collect();
     }
     let target = total_budget.min(total_tris);
@@ -466,6 +467,10 @@ pub(super) fn allocate_coarse_budgets(chunk_tris: &[usize], total_budget: usize)
     let mut remainders = Vec::with_capacity(k);
     let mut used = 0usize;
     for (i, &t) in chunk_tris.iter().enumerate() {
+        if t == 0 {
+            alloc.push(0);
+            continue;
+        }
         let exact = target as f64 * t as f64 / total_tris as f64;
         let base = (exact.floor() as usize).clamp(1, t);
         alloc.push(base);
@@ -631,6 +636,9 @@ mod tests {
         assert_eq!(alloc, [1200, 720, 360, 120]);
         let tiny = allocate_coarse_budgets(&[100, 100, 100], 2);
         assert_eq!(tiny, [1, 1, 1]);
+        // Zero-triangle chunks must receive 0 without panicking on clamp(1, 0).
+        assert_eq!(allocate_coarse_budgets(&[0, 1], 3), [0, 1]);
+        assert_eq!(allocate_coarse_budgets(&[0, 10, 0, 10], 6), [0, 3, 0, 3]);
     }
 
     #[test]
