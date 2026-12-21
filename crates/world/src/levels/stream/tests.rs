@@ -568,3 +568,27 @@ fn measure_a_long_streamed_route() {
         "regionStats":region.stats,"state":sizes});
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
 }
+
+#[test]
+fn extent_volume_saturates_instead_of_overflowing_or_wrapping() {
+    // 2^22 * 2^22 * 2^20 = 2^64, which previously panicked in debug and wrapped to 0 in release.
+    let wrap_zero = Extent {
+        min: [0, 0, 0],
+        max: [4_194_303, 4_194_303, 1_048_575],
+    };
+    assert_eq!(wrap_zero.volume(), u64::MAX);
+    assert!(wrap_zero.volume() > MAX_CELLS);
+
+    let full = Extent {
+        min: [i32::MIN, i32::MIN, i32::MIN],
+        max: [i32::MAX, i32::MAX, i32::MAX],
+    };
+    assert_eq!(full.volume(), u64::MAX);
+
+    // Inverted axis still has zero volume even when other axes are huge.
+    let inverted = Extent {
+        min: [0, 1, 0],
+        max: [i32::MAX, 0, i32::MAX],
+    };
+    assert_eq!(inverted.volume(), 0);
+}

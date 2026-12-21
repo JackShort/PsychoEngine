@@ -42,7 +42,7 @@ impl Extent {
     pub fn volume(&self) -> u64 {
         (0..3)
             .map(|i| (i64::from(self.max[i]) - i64::from(self.min[i]) + 1).max(0) as u64)
-            .product()
+            .fold(1u64, u64::saturating_mul)
     }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
