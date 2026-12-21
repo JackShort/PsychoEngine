@@ -117,9 +117,11 @@ impl Demand {
         let mut fields = String::new();
         let mut normal = "";
         let mut id = String::new();
+        let mut vis = String::new();
         if self.normals {
             fields.push_str("@location(2) sceneNormal:vec4f,");
             normal = "o.sceneNormal=vec4f(.5+.5*n,1.);";
+            vis.push_str("out.sceneNormal=shaded.sceneNormal;");
         }
         if self.ids {
             fields.push_str(if self.normals {
@@ -128,22 +130,26 @@ impl Demand {
                 "@location(2) objectTag:u32,"
             });
             id.push_str("o.objectTag=u32(v.data.x);");
+            vis.push_str("out.objectTag=u32(v.data.x);");
         }
         if self.material_ids {
             let index = 2 + self.normals as usize + self.ids as usize;
             fields.push_str(&format!("@location({index}) materialId:u32,"));
             id.push_str("o.materialId=v.props.z+1u;");
+            vis.push_str("out.materialId=v.props.z+1u;");
         }
         if self.feedback {
             let index = 2 + self.normals as usize + self.ids as usize + self.material_ids as usize;
             fields.push_str(&format!("@location({index}) tileRequest:u32,"));
             id.push_str("o.tileRequest=virtual_request(v);");
+            vis.push_str("out.tileRequest=virtual_request_grad(v,dx,dy,ds,dt);");
         }
         let mut skin = "";
         if self.scatter {
             let index = self.formats().len() - 1;
             fields.push_str(&format!("@location({index}) scatter:vec4f,"));
             skin = "o.scatter=scatter;";
+            vis.push_str("out.scatter=shaded.scatter;");
         }
 
         source
@@ -151,6 +157,7 @@ impl Demand {
             .replace("/*OE_COVERAGE_ID*/", &id)
             .replace("/*OE_NORMAL_OUT*/", normal)
             .replace("/*OE_SCATTER_OUT*/", skin)
+            .replace("/*OE_VIS_SIGNALS*/", &vis)
     }
 
     pub fn allocate(&self, d: &Device, width: u32, height: u32) -> Maps {
@@ -439,12 +446,12 @@ mod tests {
             let (_, vd_bindings) = analyze(&module, "visual_depth");
             let (_, sd_bindings) = analyze(&module, "solid_depth");
             let depth_bindings: BTreeSet<_> = vd_bindings.union(&sd_bindings).copied().collect();
-            assert_eq!(depth_bindings, BTreeSet::from([(0, 0), (0, 14), (0, 26)]));
+            assert_eq!(depth_bindings, BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]));
 
             let (_, vis_bindings) = analyze(&module, "visual");
             let (_, sc_bindings) = analyze(&module, "solid_coverage");
             let solid_cov_bindings: BTreeSet<_> = vis_bindings.union(&sc_bindings).copied().collect();
-            let mut expected = BTreeSet::from([(0, 0), (0, 14), (0, 26)]);
+            let mut expected = BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]);
             if demand.feedback {
                 expected.extend([(0, 29), (0, 42)]);
             }

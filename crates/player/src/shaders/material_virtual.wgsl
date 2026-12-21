@@ -203,11 +203,7 @@ fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
 // the far end of its parallax shift, where the forward pass reads up to,
 // a textured decal's tile and its emissive map's tile, when they apply;
 // terrain asks for its layers, and a fixed surface for its own tile.
-fn virtual_request(v:Varying)->u32{
-    let ds=dpdx(v.uv);
-    let dt=dpdy(v.uv);
-    let dx=dpdx(v.p);
-    let dy=dpdy(v.p);
+fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
     let role=(u32(v.pos.x)&1u)|((u32(v.pos.y)&1u)<<1u);
     if role==2u{
         let decal=virtual_decal(v.p,normalize(v.n+vec3f(1e-15)),dx,dy);
@@ -226,4 +222,7 @@ fn virtual_request(v:Varying)->u32{
     let far=role==1u||role==2u;
     let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);
     return virtual_tile(slot,uv,ds,dt);
+}
+fn virtual_request(v:Varying)->u32{
+    return virtual_request_grad(v,dpdx(v.p),dpdy(v.p),dpdx(v.uv),dpdy(v.uv));
 }

@@ -30,6 +30,7 @@ pub fn encode_blocks(format:&str,rgba:&[u8],width:u32,height:u32)->JsResult<Vec<
 pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(data).map_err(err)}
 mod instances;
 mod refinement;
+mod visbuffer;
 mod residency;
 mod visual;
 mod stream;
@@ -428,7 +429,7 @@ pub mod verify_hooks {
     };
     pub use crate::quality::{
         AMBIENT_OCCLUSION, LIGHT_CLUSTERS, LOCAL_MAPS, MESH_TRACING, Overrides as QualityOverrides,
-        Quality, SOFT_SHADOWS,
+        Quality, SOFT_SHADOWS, VIS_BUFFER,
     };
     pub use crate::residency::{Admission, Demand, Entry as ResidencyEntry, HOLD, Move, Pool, Residency};
     pub use crate::shadow_cache::{Budget as ShadowCacheBudget, Policy as ShadowCachePolicy};

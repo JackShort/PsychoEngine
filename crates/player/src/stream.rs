@@ -214,11 +214,9 @@ impl Resources{
     }
     state
  }
- pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:bool){
+ pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:bool)->bool{
     self.instances.commit_shadows(q,actions,wind);
-    if let Some(v)=&mut self.visuals{
-        v.commit_shadows(q,actions);
-    }
+    self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions))
  }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&w::Queue,cast:&Cast,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){

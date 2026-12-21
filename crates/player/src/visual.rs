@@ -1322,14 +1322,16 @@ impl Planner {
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            // A skinned cluster poses its node bounds from the
-                            // same matrices the vertex shader skins with.
+                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none();
+                            let foliage = cutoff != 0. || shading.family == world::shading::Family::Foliage;
+                            // A skinned cluster poses its node bounds on the GPU from
+                            // the same `model_joints` slice the vertex shader reads.
                             if let Some(skin)=piece.skin {
                                 let a=part.pose.starts[skin];
                                 let n=model.rig.skins[skin].joints.len();
-                                self.jobs.submit_skinned(job,self.instances.len(),matrix,program as u32,&part.pose.joints[a..a+n]);
+                                self.jobs.submit_skinned(job,self.instances.len(),matrix,program as u32,joints,vis_eligible,foliage,&part.pose.joints[a..a+n]);
                             } else {
-                                self.jobs.submit_with(job,self.instances.len(),matrix,program as u32);
+                                self.jobs.submit_cluster(job,self.instances.len(),matrix,program as u32,0,vis_eligible,foliage);
                             }
                             self.instances.push(object);
                             self.stats.cut_programs[program as usize] += 1;
@@ -1635,6 +1637,12 @@ pub struct Visuals {
     pub(crate) vertices: Buffer,
     pub(crate) indices: Buffer,
     pub(crate) instances: Buffer,
+    /// Identity `[0, 1, 2, ...]` u32 stream bound at vertex slot 1 for `visual`
+    /// so indirect cluster draws stay portable without INDIRECT_FIRST_INSTANCE.
+    pub(crate) instance_ids: Buffer,
+    /// True when `vertices` is storage-readable and fits within the adapter's
+    /// `maxStorageBufferBindingSize`, enabling compute visibility rasterization.
+    pub(crate) vis_supported: bool,
     pub joints: Buffer,
     pub deltas: Buffer,
     delta_count: usize,
@@ -1722,27 +1730,34 @@ impl Visuals {
             pieces += model.pieces.len();
             bones += model.rig.joint_count();
         }
+        let vis_supported = cuts.is_some() && vertex_bytes <= max_storage;
+        let vertex_usage = B::VERTEX
+            | B::COPY_DST
+            | B::COPY_SRC
+            | if vis_supported { B::STORAGE } else { B::empty() };
         let vertices = empty(
             d,
             "model vertices",
-            B::VERTEX | B::COPY_DST | B::COPY_SRC,
-            max_v * std::mem::size_of::<ModelVertex>(),
+            vertex_usage,
+            (max_v * std::mem::size_of::<ModelVertex>()).max(std::mem::size_of::<ModelVertex>()),
         );
         let indices = empty(
             d,
             "model indices",
             B::INDEX | B::COPY_DST | B::COPY_SRC | B::STORAGE,
-            max_i * 4,
+            (max_i * 4).max(4),
         );
         let shadow_copies = 6 + usize::from(planner.shadow_keys.is_some());
+        let instance_cap = (pieces * shadow_copies).max(1);
         let instances = empty(
             d,
             "visual instances",
-            B::VERTEX | B::COPY_DST,
+            B::STORAGE | B::COPY_DST,
             // A piece can be drawn once to the view, once per sun cascade
             // (either static or dynamic), and once to local shadow maps.
-            pieces * shadow_copies * std::mem::size_of::<Object>(),
+            instance_cap * std::mem::size_of::<Object>(),
         );
+        let instance_ids = Self::build_instance_ids(d, instance_cap);
         let joints = empty(
             d,
             "visual poses",
@@ -1770,7 +1785,7 @@ impl Visuals {
                 bytemuck::cast_slice(&stream.deltas),
             );
         }
-        let bytes = [&vertices, &indices, &instances, &joints, &deltas]
+        let bytes = [&vertices, &indices, &instances, &instance_ids, &joints, &deltas]
             .into_iter()
             .map(|b| b.size() as usize)
             .sum::<usize>()+cuts.as_ref().map_or(0,|c|c.bytes);
@@ -1791,6 +1806,8 @@ impl Visuals {
             vertices,
             indices,
             instances,
+            instance_ids,
+            vis_supported,
             joints,
             deltas,
             delta_count,
@@ -1936,19 +1953,31 @@ impl Visuals {
             q.write_buffer(&self.deltas, 0, bytemuck::cast_slice(&frame.morphs.rows));
         }
     }
+    fn build_instance_ids(d: &Device, count: usize) -> Buffer {
+        let ids: Vec<u32> = (0..count.max(1) as u32).collect();
+        crate::gpu::upload(d, "visual instance ids", B::VERTEX, &ids)
+    }
     /// Compile only active sun shadow batches and upload `instances` once.
-    pub fn commit_shadows(&mut self, q: &Queue, actions: [crate::cascades::Action; crate::cascades::CASCADES]) {
+    /// Returns true if the storage instance buffer was reallocated and steady
+    /// bind groups must be refreshed.
+    pub fn commit_shadows(&mut self, q: &Queue, actions: [crate::cascades::Action; crate::cascades::CASCADES]) -> bool {
         self.planner.commit_shadow_batches(actions);
         let instances = &self.planner.instances;
+        let mut reallocated = false;
         if !instances.is_empty() {
             let bytes = std::mem::size_of_val(instances.as_slice());
             if bytes as u64 > self.instances.size() {
-                self.bytes -= self.instances.size() as usize;
-                self.instances = empty(&self.device, "visual instances", B::VERTEX | B::COPY_DST, bytes.next_power_of_two());
-                self.bytes += self.instances.size() as usize;
+                let next_bytes = bytes.next_power_of_two();
+                let next_cap = next_bytes / std::mem::size_of::<Object>();
+                self.bytes -= self.instances.size() as usize + self.instance_ids.size() as usize;
+                self.instances = empty(&self.device, "visual instances", B::STORAGE | B::COPY_DST, next_bytes);
+                self.instance_ids = Self::build_instance_ids(&self.device, next_cap.max(instances.len()));
+                self.bytes += self.instances.size() as usize + self.instance_ids.size() as usize;
+                reallocated = true;
             }
             q.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
         }
+        reallocated
     }
     pub fn set_sun_cascades(&mut self, frustums: [crate::cascades::Frustum; crate::cascades::CASCADES], focus: Vec3, pair: f32) {
         self.planner.sun_frustums = Some(frustums);
@@ -1969,13 +1998,13 @@ impl Visuals {
     pub fn requests(&self) -> impl Iterator<Item = u32> + '_ {
         self.planner.requests.iter().copied()
     }
-    pub fn prepare_cut(&mut self,q:&Queue,pixels:f32){
+    pub fn prepare_cut(&mut self,q:&Queue,pixels:f32,vis_enabled:bool){
         if let Some(c)=&mut self.cuts{
             // A lowered ceiling takes effect before the page table snapshot.
             if let Some(r)=&mut self.residency{
                 for page in r.trim(&c.need()){c.evict(q,page);self.released.push(page);}
             }
-            c.prepare(q,&self.planner.jobs,pixels)
+            c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported)
         }
     }
     /// Whether a missing hierarchy page has room to land now. Other pages
@@ -2049,7 +2078,6 @@ impl Visuals {
             return;
         }
         p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_vertex_buffer(1, self.instances.slice(..));
         p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         for item in &batch.draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
@@ -2069,7 +2097,7 @@ impl Visuals {
     pub fn draw_cuts(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
         if let Some(c) = self.cuts.as_ref().filter(|_| self.planner.stats.cut_programs[program as usize] > 0) {
             p.set_vertex_buffer(0, self.vertices.slice(..));
-            c.draw(p, &self.instances, std::mem::size_of::<Object>() as u64, Some(program as u32));
+            c.draw(p, &self.instance_ids, 4, Some(program as u32));
         }
     }
     /// Whether a forward program has non-clustered opaque draws in the solid or masked slice.
@@ -2083,7 +2111,7 @@ impl Visuals {
             return;
         }
         p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_vertex_buffer(1, self.instance_ids.slice(..));
         p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         for item in draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
@@ -2098,7 +2126,7 @@ impl Visuals {
             return;
         }
         p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_vertex_buffer(1, self.instances.slice(..));
+        p.set_vertex_buffer(1, self.instance_ids.slice(..));
         p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         for item in draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
@@ -2107,7 +2135,7 @@ impl Visuals {
     pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
         if !shadow&&!transparent&&let Some(c)=&self.cuts{
             p.set_vertex_buffer(0,self.vertices.slice(..));
-            c.draw(p,&self.instances,std::mem::size_of::<Object>()as u64,None);
+            c.draw(p,&self.instance_ids,4,None);
         }
         let batch = if shadow {
             &self.planner.shadow
@@ -2120,7 +2148,9 @@ impl Visuals {
             return;
         }
         p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_vertex_buffer(1, self.instances.slice(..));
+        if !shadow {
+            p.set_vertex_buffer(1, self.instance_ids.slice(..));
+        }
         p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         for item in &batch.draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())

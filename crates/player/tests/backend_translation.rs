@@ -28,7 +28,7 @@ fn modules() -> Vec<Module> {
     let both: &'static [M] = &[M::V5_1, M::V6_0];
     let module = |name: &str, code: String| Module { name: name.into(), code, capabilities: Capabilities::empty(), hlsl: both, spirv: (1, 0) };
     let mut list = vec![];
-    for file in ["visibility", "refinement", "probes", "main", "screen", "clouds", "particles", "emission", "survey"] {
+    for file in ["visibility", "refinement", "vis_raster", "probes", "main", "screen", "clouds", "particles", "emission", "survey"] {
         let src = match file {
             "screen" => shader_source::image_formation(),
             "emission" => [world::water::WGSL, &shader(file)].join("\n"),

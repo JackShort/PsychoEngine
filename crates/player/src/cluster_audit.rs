@@ -2,7 +2,7 @@
 //! The three buffers are copied together before mapping. Diagnostics replay
 //! source spans in the same order in which the GPU packed the index list.
 use super::*;
-use crate::refinement::{APEX, Cuts, Element, FIELDS, Record, SHED, words};
+use crate::refinement::{APEX, Cuts, Element, FIELDS, FOLIAGE_DENSE, Record, SHED, SW_RASTER, words};
 use std::{collections::BTreeMap,ops::Range};
 
 type Batch=(Range<u32>,Range<u32>);
@@ -34,7 +34,10 @@ impl Snapshot {
     }
     fn check(&self,cuts:Plan<'_>)->Result<Vec<Batch>, String>{
         let mut result=Vec::with_capacity((self.feedback[0] as usize).min(cuts.records.len()));
+        let mut sw_result=Vec::new();
         let mut spans=vec![0u32;cuts.elements.len()];
+        let mut sw_spans=vec![0u32;cuts.elements.len()];
+        let (mut sw_clusters,mut sw_indices,mut hw_clusters)=(0u32,0u32,0u32);
         // [wanted, least, first, mode] per element, as allocate left them.
         let grants=self.grants.chunks_exact(crate::refinement::GRANT/4).map(|g|[g[0],g[1],g[2],g[3]]).collect::<Vec<_>>();
         if grants.len()!=cuts.elements.len(){return Err("Missing output grants".into())}
@@ -74,15 +77,28 @@ impl Snapshot {
                 return Err(format!("Span at row {i} leaves page {page}'s allocation"))
             }
             let j=index as usize;
-            spans[j]+=n;
             let first=address[0]+first;
             let instance=draw.instance.unwrap();
             let base=grants[j][2];
-            if whole(j){result.push((base+choice[3],j,(first..first+n,instance..instance+1)));}
-            let count=packed>>8;
-            if reason==2&&count!=0 {
-                spans[j]+=count;
-                if whole(j){result.push((base+choice[3]+n,j,(extra..extra+count,instance..instance+1)));}
+            let sw=choice[0]&SW_RASTER!=0&&(reason==1||reason==3);
+            if sw{
+                sw_spans[j]+=n;
+                if whole(j){
+                    sw_clusters+=1;
+                    sw_indices+=n;
+                    sw_result.push((first..first+n,instance..instance+1));
+                }
+            }else{
+                spans[j]+=n;
+                if whole(j){
+                    hw_clusters+=1;
+                    result.push((base+choice[3],j,(first..first+n,instance..instance+1)));
+                }
+                let count=packed>>8;
+                if reason==2&&count!=0 {
+                    spans[j]+=count;
+                    if whole(j){result.push((base+choice[3]+n,j,(extra..extra+count,instance..instance+1)));}
+                }
             }
         }
         // Each element wants its cut, or its apex once far enough, and
@@ -93,7 +109,8 @@ impl Snapshot {
         let (mut next,mut drawn,mut apexes,mut shed)=(0u32,0u32,0u32,0u32);
         for (j,(draw,args)) in cuts.elements.iter().zip(self.commands.chunks_exact(5)).enumerate(){
             let [wanted,least,first,mode]=grants[j];
-            let apex=mode&APEX!=0&&spans[j]>0;
+            let total_span=spans[j]+sw_spans[j];
+            let apex=mode&APEX!=0&&total_span>0;
             // An apex draw names its level; a shed draw takes the floor.
             let level=(mode&APEX!=0).then(||draw.apex.get((mode>>13&7) as usize).copied()).flatten();
             let source=level.unwrap_or(draw.floor);
@@ -102,7 +119,7 @@ impl Snapshot {
             let bucket=mode>>8&31;
             let shedding=mode&SHED!=0;
             let count=if shedding||apex{least}else{wanted};
-            if spans[j]>draw.capacity||[wanted,least]!=expect||mode&APEX!=0&&(level.is_none()||spans[j]==0)||
+            if total_span>draw.capacity||[wanted,least]!=expect||mode&APEX!=0&&(level.is_none()||total_span==0)||
                 shedding&&(least>=wanted||bucket<edge)||edge<32&&bucket>edge&&least<wanted&&!shedding||
                 first!=next||args!=[count,1,first,0,0]{
                 return Err(format!("Invalid indirect arguments at command {j}"))
@@ -112,6 +129,7 @@ impl Snapshot {
                 result.push((first,j,(source[0]..source[0]+count,instance..instance+1)));
                 apexes+=u32::from(apex);
                 shed+=u32::from(shedding);
+                hw_clusters+=1;
             }
             next+=count;
             drawn+=u32::from(count>0);
@@ -127,10 +145,12 @@ impl Snapshot {
             return Err("Cluster output grants exceed or misuse the shared output".into())
         }
         if v[7]!=0||v[10]!=next||v[0]!=counts[1]+counts[2]+counts[3]||v[13]!=drawn||[v[16],v[17]]!=[apexes,shed]||
-            [v[2],v[12],v[1],v[3],v[4],v[5],v[6]]!=counts[2..]{
+            [v[2],v[12],v[1],v[3],v[4],v[5],v[6]]!=counts[2..]||[v[20],v[21],v[22]]!=[sw_clusters,sw_indices,hw_clusters]{
             return Err("Indirect command counts disagree with cluster decisions".into())
         }
-        Ok(result.into_iter().map(|(_,_,span)|span).collect())
+        let mut all:Vec<Batch>=result.into_iter().map(|(_,_,span)|span).collect();
+        all.extend(sw_result);
+        Ok(all)
     }
 }
 
@@ -208,6 +228,8 @@ impl Renderer {
                     "instance":item.instance,"page":page,"firstIndex":first,"indices":indices,
                     "supportFirst":(support>0).then_some(extra),"supportIndices":support,
                     "drawnIndices":drawn,"floor":floor,
+                    "raster":if floor.is_none()&&v[0]&SW_RASTER!=0&&matches!(v[2],1|3){"software"}else{"hardware"},
+                    "foliageDense":v[0]&FOLIAGE_DENSE!=0,
                     "detail":(detail!=0).then_some(detail),"resident":cut.committed[page as usize][1]!=0,
                     "selected":active,"destination":active.then_some(v[3]),"projectedError":f32::from_bits(v[1]),
                     "error":node.lower[3],"bounds":[&node.lower[..3],&node.upper[..3]],
@@ -292,7 +314,7 @@ mod tests{
         extent[0]=u32::MAX;
         extent[32]=12;
         let mut feedback=vec![0u32;FIELDS+2*34];
-        feedback[0]=2;feedback[1]=1;feedback[10]=12;feedback[12]=2;feedback[13]=1;feedback[18]=12;feedback[19]=32;
+        feedback[0]=2;feedback[1]=1;feedback[10]=12;feedback[12]=2;feedback[13]=1;feedback[18]=12;feedback[19]=32;feedback[22]=2;
         let snapshot=Snapshot{feedback,commands:vec![12,1,0,0,0],decisions:vec![0,0,4,0, 0,0,3,0, 0,0,3,6],grants:vec![12,3,0,5<<8,0,0,0,0]};
         (records,elements,committed,extent,snapshot)
     }
@@ -329,7 +351,7 @@ mod tests{
         // Over budget: the element sheds to its three-index floor.
         s.grants=vec![12,3,0,5<<8|SHED,0,0,0,0];
         s.commands=vec![3,1,0,0,0];
-        s.feedback[10]=3;s.feedback[17]=1;s.feedback[19]=0;
+        s.feedback[10]=3;s.feedback[17]=1;s.feedback[19]=0;s.feedback[22]=1;
         assert_eq!(audit_within(8,&records,&elements,&committed,&extent,&s).unwrap(),[(0..3,0..1)]);
         // Shedding inside the served buckets is a wrong allocation.
         s.feedback[19]=6;
@@ -349,5 +371,29 @@ mod tests{
         // A level whose count differs from the grant's is a wrong choice.
         s.grants=vec![3,3,0,5<<8|APEX,0,0,0,0];
         assert!(audit_within(8,&records,&elements,&committed,&extent,&s).is_err());
+    }
+
+    #[test]
+    fn the_audit_verifies_hybrid_hardware_and_software_visbuffer_cuts(){
+        let (records,elements,committed,extent,mut s)=plan();
+        // Route leaf 2 (6 indices) to SW visbuffer while leaf 1 (6 indices) stays on HW.
+        s.decisions=vec![0,0,4,0, 0,0,3,0, SW_RASTER,0,3,0];
+        s.grants=vec![6,3,0,5<<8,0,0,0,6];
+        s.commands=vec![6,1,0,0,0];
+        s.feedback[10]=6;s.feedback[18]=6;
+        s.feedback[20]=1;s.feedback[21]=6;s.feedback[22]=1;
+        let spans=audit(&records,&elements,&committed,&extent,&s).unwrap();
+        assert_eq!(spans,[(100..106,0..1),(106..112,0..1)]);
+        // Route both leaves to SW visbuffer: HW command draws 0 indices, SW draws 12.
+        s.decisions=vec![0,0,4,0, SW_RASTER,0,3,0, SW_RASTER,0,3,0];
+        s.grants=vec![0,0,0,5<<8,0,0,0,12];
+        s.commands=vec![0,1,0,0,0];
+        s.feedback[10]=0;s.feedback[13]=0;s.feedback[18]=0;
+        s.feedback[20]=2;s.feedback[21]=12;s.feedback[22]=0;
+        let spans=audit(&records,&elements,&committed,&extent,&s).unwrap();
+        assert_eq!(spans,[(100..106,0..1),(106..112,0..1)]);
+        // Mismatched SW cluster counter must be rejected.
+        s.feedback[20]=1;
+        assert!(audit(&records,&elements,&committed,&extent,&s).is_err());
     }
 }

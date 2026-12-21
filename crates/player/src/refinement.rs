@@ -10,15 +10,21 @@ use std::{cell::RefCell,collections::BTreeSet,sync::{Arc,Mutex}};
 
 /// Counters before the request keys, as `FIELDS` in refinement.wgsl.
 /// 16 apex draws, 17 floors drawn for lack of room, 18 indices wanted by
-/// every placement together, 19 distance buckets served whole.
-pub(crate) const FIELDS:usize=20;
+/// every placement together, 19 distance buckets served whole,
+/// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
+pub(crate) const FIELDS:usize=24;
 /// Bytes of one per-placement grant: wanted, least, first, mode, floor
-/// source index, first node and two spare words.
+/// source index, first node, instance index, and SW index count.
 pub(crate) const GRANT:usize=32;
 pub(crate) const APEX:u32=1;
 pub(crate) const SHED:u32=2;
+/// Selection flags written by `refinement.wgsl::assess`.
+pub(crate) const SW_RASTER:u32=64;
+pub(crate) const FOLIAGE_DENSE:u32=128;
 const PIPELINE_DEPTH:usize=3;
 pub(crate) const COMMAND:usize=20;
+const SW_QUEUE_HEADER:usize=16;
+const SW_CLUSTER_BYTES:usize=16;
 
 #[derive(Default,Debug)]
 pub(crate) struct Jobs{
@@ -32,33 +38,46 @@ pub(crate) struct Job{
     /// The forward program that shades this placement's clusters.
     pub program:u32,
     matrix:Mat4,
-    /// Model-space skinning matrices of a skinned placement's skin.
+    /// 1-based offset into `Visuals::joints` for GPU skinned cluster bounds (0 = rigid).
+    joint_base:u32,
+    /// Whether this placement is eligible for compute SW visbuffer rasterization.
+    vis_eligible:bool,
+    /// Whether this placement carries foliage/cutout micro-triangle density tracking.
+    foliage:bool,
+    /// Model-space skinning matrices (retained for CPU fallback when GPU joints are absent).
     joints:Vec<Mat4>,
 }
 impl Jobs{
     pub fn add(&mut self,index:usize,tag:u32)->usize{
         let entry=self.rows.len();
-        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY,joints:vec![]});
+        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY,joint_base:0,vis_eligible:false,foliage:false,joints:vec![]});
         entry
     }
     pub fn reset(&mut self){
         for row in &mut self.rows{row.instance=None;}
     }
     pub fn submit(&mut self,index:usize,instance:usize,matrix:Mat4){
-        self.submit_with(index,instance,matrix,0)
+        self.submit_cluster(index,instance,matrix,0,0,false,false)
     }
-    pub fn submit_with(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32){
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_cluster(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32,joint_base:u32,vis_eligible:bool,foliage:bool){
         let row=&mut self.rows[index];
         row.instance=Some(instance as u32);
         row.program=program;
         row.matrix=matrix;
+        row.joint_base=joint_base;
+        row.vis_eligible=vis_eligible;
+        row.foliage=foliage;
         row.joints.clear();
     }
-    /// A skinned placement also hands over its skin's current matrices,
-    /// from which its node bounds are posed.
-    pub fn submit_skinned(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32,joints:&[Mat4]){
-        self.submit_with(index,instance,matrix,program);
-        self.rows[index].joints.extend_from_slice(joints);
+    /// A skinned placement also hands over its skin's current matrices for CPU
+    /// fallback, plus its 1-based `joint_base` into `model_joints` for GPU posing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_skinned(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32,joint_base:u32,vis_eligible:bool,foliage:bool,joints:&[Mat4]){
+        self.submit_cluster(index,instance,matrix,program,joint_base,vis_eligible,foliage);
+        if joint_base==0{
+            self.rows[index].joints.extend_from_slice(joints);
+        }
     }
 }
 
@@ -137,6 +156,56 @@ impl Sizing{
         budget.max(self.floors+self.largest).min(self.whole)
     }
 }
+#[repr(C)]
+#[derive(Clone,Copy,Pod,Zeroable)]
+struct NodeBone{
+    min_joint:[f32;4],
+    max_pad:[f32;4],
+}
+struct SkinnedGpu{
+    rest_nodes:Buffer,
+    bone_ranges:Buffer,
+    node_bones:Buffer,
+    skin_meta:Buffer,
+    pose_nodes:w::ComputePipeline,
+    pose_floors:w::ComputePipeline,
+    upload_meta:Vec<[u32;4]>,
+    bytes:usize,
+}
+impl SkinnedGpu{
+    fn new(device:&Device,records:&[Record],elements:&[Element],bones:&[Posed])->Option<Self>{
+        if bones.is_empty(){return None}
+        let mut ranges=vec![[0u32;2];records.len()];
+        let mut packed=Vec::with_capacity(bones.len());
+        let mut idx=0usize;
+        while idx<bones.len(){
+            let rec=bones[idx].record as usize;
+            let start=packed.len() as u32;
+            while idx<bones.len()&&bones[idx].record as usize==rec{
+                let b=bones[idx];
+                packed.push(NodeBone{
+                    min_joint:[b.min.x,b.min.y,b.min.z,f32::from_bits(u32::from(b.joint))],
+                    max_pad:[b.max.x,b.max.y,b.max.z,0.],
+                });
+                idx+=1;
+            }
+            ranges[rec]=[start,packed.len() as u32-start];
+        }
+        let module=shader(device,"skinned cluster bounds",include_str!("shaders/vis_raster.wgsl"),false);
+        let rest_nodes=upload(device,"skinned rest cluster nodes",B::STORAGE,records);
+        let bone_ranges=upload(device,"skinned cluster bone ranges",B::STORAGE,&ranges);
+        let node_bones=upload(device,"skinned cluster node bones",B::STORAGE,&packed);
+        let skin_meta=empty(device,"skinned cluster meta",B::STORAGE|B::COPY_DST,elements.len()*16);
+        let bytes=[&rest_nodes,&bone_ranges,&node_bones,&skin_meta].into_iter().map(|b|b.size() as usize).sum();
+        Some(Self{
+            rest_nodes,bone_ranges,node_bones,skin_meta,
+            pose_nodes:cs(device,&module,"pose_skinned_nodes"),
+            pose_floors:cs(device,&module,"pose_skinned_floors"),
+            upload_meta:Vec::with_capacity(elements.len()),
+            bytes,
+        })
+    }
+}
 struct Pipelines{
     classify:w::ComputePipeline,
     rank:w::ComputePipeline,
@@ -151,6 +220,7 @@ struct Bindings{
     allocate:BindGroup,
     compact:BindGroup,
     reject:BindGroup,
+    skinned:Option<(BindGroup,BindGroup)>,
 }
 #[derive(Default)]
 struct Readback{
@@ -184,9 +254,13 @@ pub(crate) struct Cuts{
     pub commands:Buffer,
     pub feedback:Buffer,
     pub grants:Buffer,
+    /// Small-cluster compute SW rasterization queue (`SwQueue`: 16-byte indirect
+    /// dispatch + atomic count header followed by `SwCluster` items).
+    pub sw_queue:Buffer,
     pub sizing:Sizing,
     /// Bind-pose joint boxes of every skinned node, by element.
     pub bones:Vec<Posed>,
+    skinned_gpu:Option<SkinnedGpu>,
     floor_rows:Vec<Floor>,
     /// Scratch for one element's posed records.
     posed:Vec<Record>,
@@ -326,12 +400,14 @@ impl Cuts{
         let status=empty(device,"cluster cut decisions",B::STORAGE|B::COPY_SRC,records.len()*16);
         let commands=empty(device,"cluster indexed indirect",B::STORAGE|B::INDIRECT|B::COPY_SRC,elements.len()*COMMAND);
         let compacted=empty(device,"selected cluster indices",B::STORAGE|B::INDEX|B::COPY_SRC,output*4);
+        let sw_queue=empty(device,"sw visbuffer cluster queue",B::STORAGE|B::INDIRECT|B::COPY_DST,SW_QUEUE_HEADER+records.len().max(1)*SW_CLUSTER_BYTES);
         // Request keys per page, then one mark per page the cut needed.
         let feedback=empty(device,"cluster demand",B::STORAGE|B::COPY_SRC|B::COPY_DST,(FIELDS+2*offsets.len())*4);
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,feedback.size()as usize));
-        let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&feedback,&floors,&grants].into_iter().chain(&ring).map(|v|v.size()as usize).sum();
-        Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,
-            sizing,bones,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,cpu_ms:0.,status,commands,compacted,feedback,
+        let skinned_gpu=SkinnedGpu::new(device,&records,&elements,&bones);
+        let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&sw_queue,&feedback,&floors,&grants].into_iter().chain(&ring).map(|v|v.size()as usize).sum::<usize>()+skinned_gpu.as_ref().map_or(0,|s|s.bytes);
+        Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,sw_queue,
+            sizing,bones,skinned_gpu,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,cpu_ms:0.,status,commands,compacted,feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
     /// Publish a page after its vertex and index writes are queued.
@@ -374,7 +450,7 @@ impl Cuts{
         drop(s);
         if next!=self.scale{self.scale=next;self.adjusted=self.frame;}
     }
-    pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32){
+    pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32,vis_enabled:bool){
         let begin=crate::timestamp();
         self.frame+=1;
         self.adapt(pixels);
@@ -386,7 +462,14 @@ impl Cuts{
             entry.instance=job.instance;
             entry.program=job.program;
             let transform=job.matrix.transpose();
-            let flags=job.instance.is_some()as u32 | ((self.prototype as u32)<<1);
+            let inst=job.instance.unwrap_or(0)&0x00ff_ffff;
+            let vis_flag=(vis_enabled&&job.vis_eligible&&!self.prototype) as u32;
+            let foliage_flag=job.foliage as u32;
+            let flags=job.instance.is_some()as u32
+                | ((self.prototype as u32)<<1)
+                | (vis_flag<<2)
+                | (foliage_flag<<3)
+                | (inst<<8);
             self.upload.push(Placement{
                 row:[transform.x_axis,transform.y_axis,transform.z_axis].map(|v|v.to_array()),
                 control:[self.cap as u32,flags,stretch(job.matrix).to_bits(),pixels.to_bits()],
@@ -394,10 +477,20 @@ impl Cuts{
             });
         }
         q.write_buffer(&self.placements,0,bytemuck::cast_slice(&self.upload));
-        // Skinned elements carry this frame's pose in their node bounds.
+        // Skinned elements pose their node and floor bounds on the GPU from
+        // `model_joints` via `pose_skinned_nodes` + `pose_skinned_floors` when
+        // `joint_base` is supplied; otherwise fall back to CPU posing.
+        if let Some(sk)=&mut self.skinned_gpu{
+            sk.upload_meta.clear();
+            for (entry,job) in self.elements.iter().zip(&jobs.rows){
+                let jb=if entry.instance.is_some()&&entry.bones[1]>entry.bones[0]{job.joint_base}else{0};
+                sk.upload_meta.push([jb,entry.nodes[0],entry.roots,entry.nodes[1]]);
+            }
+            q.write_buffer(&sk.skin_meta,0,bytemuck::cast_slice(&sk.upload_meta));
+        }
         for (e,(entry,job)) in self.elements.iter().zip(&jobs.rows).enumerate(){
             let [a,b]=entry.bones;
-            if a==b||entry.instance.is_none(){continue}
+            if a==b||entry.instance.is_none()||job.joint_base!=0{continue}
             let [first,count]=entry.nodes;
             let rest=&self.records[first as usize..(first+count) as usize];
             let Some((lo,hi))=pose(rest,&self.bones[a as usize..b as usize],first,entry.roots,&job.joints,&mut self.posed)else{continue};
@@ -412,7 +505,7 @@ impl Cuts{
     /// `view` selects which cached bindings to use, so several views with
     /// their own depth pyramids do not rebuild them every frame.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode(&self,device:&Device,pass:&mut w::ComputePass<'_>,uniform:&Buffer,depth:(&w::TextureView,&w::TextureView),indices:&Buffer,occlusion:bool,view:usize){
+    pub fn encode(&self,device:&Device,pass:&mut w::ComputePass<'_>,uniform:&Buffer,depth:(&w::TextureView,&w::TextureView),indices:&Buffer,joints:Option<&Buffer>,occlusion:bool,view:usize){
         let (depth,wide)=depth;
         let mut cache=self.bindings.borrow_mut();
         if cache.len()<=view{cache.resize_with(view+1,||None)}
@@ -424,11 +517,25 @@ impl Cuts{
             let allocate=group(device,&p.allocate,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(12,&self.grants)]);
             let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
             let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
-                buf(6,indices),buf(7,&self.compacted),buf(9,&self.feedback),buf(12,&self.grants)]);
-            *cached=Some(Bindings{depth:depth.clone(),classify,rank,allocate,compact,reject});
+                buf(6,indices),buf(7,&self.compacted),buf(9,&self.feedback),buf(12,&self.grants),buf(13,&self.sw_queue)]);
+            let skinned=self.skinned_gpu.as_ref().zip(joints).map(|(sk,jbuf)|{(
+                group(device,&sk.pose_nodes,&[buf(5,jbuf),buf(10,&self.nodes),buf(11,&sk.rest_nodes),buf(12,&sk.bone_ranges),buf(13,&sk.node_bones),buf(14,&sk.skin_meta)]),
+                group(device,&sk.pose_floors,&[buf(10,&self.nodes),buf(14,&sk.skin_meta),buf(15,&self.floors)]),
+            )});
+            *cached=Some(Bindings{depth:depth.clone(),classify,rank,allocate,compact,reject,skinned});
         }
         let bindings=cached.as_ref().unwrap();
         let n=self.records.len()as u32;
+        if !occlusion
+            && let (Some(sk),Some((pose_nodes_bg,pose_floors_bg)))=(&self.skinned_gpu,&bindings.skinned)
+        {
+            pass.set_pipeline(&sk.pose_nodes);
+            pass.set_bind_group(0,pose_nodes_bg,&[]);
+            pass.dispatch_workgroups(n.div_ceil(64),1,1);
+            pass.set_pipeline(&sk.pose_floors);
+            pass.set_bind_group(0,pose_floors_bg,&[]);
+            pass.dispatch_workgroups((self.elements.len() as u32).div_ceil(64),1,1);
+        }
         if occlusion{
             pass.set_pipeline(&p.reject);
             pass.set_bind_group(0,&bindings.reject,&[]);
@@ -504,7 +611,16 @@ impl Cuts{
         }).collect()
     }
     pub fn triangles(&self)->usize{
-        self.readback.lock().unwrap().latest.get(10).copied().unwrap_or(0)as usize/3
+        let s=self.readback.lock().unwrap();
+        let hw=s.latest.get(10).copied().unwrap_or(0) as usize;
+        let sw=s.latest.get(21).copied().unwrap_or(0) as usize;
+        (hw+sw)/3
+    }
+    /// Latest readback `(sw_clusters, sw_indices, hw_clusters, foliage_dense_clusters)`.
+    pub fn sw_stats(&self)->(u32,u32,u32,u32){
+        let s=self.readback.lock().unwrap();
+        if s.latest.len()<FIELDS{return (0,0,0,0)}
+        (s.latest[20],s.latest[21],s.latest[22],s.latest[23])
     }
     pub fn stats(&self,v:&[u32])->Value{
         if v.len()<FIELDS{return Value::Null}
@@ -523,7 +639,8 @@ impl Cuts{
             "projectedError":f32::from_bits(v[8]),"missingError":f32::from_bits(v[9]),"indices":v[10],
             "pageMisses":wanted,"requested":pages,"neededPages":needed,"pageReferences":v[11],"leafDraws":v[12],"nonemptyCommands":v[13],
             "maxDepth":v[14],"levels":(0..=art::refinement::MAX_DEPTH).filter(|i|v[15]&(1<<i)!=0).collect::<Vec<_>>(),
-            "apexDraws":v[16],"shedDraws":v[17],"demand":v[18],"servedBuckets":v[19]})
+            "apexDraws":v[16],"shedDraws":v[17],"demand":v[18],"servedBuckets":v[19],
+            "swClusters":v[20],"swIndices":v[21],"hwClusters":v[22],"foliageDenseClusters":v[23]})
     }
     pub fn report(&self)->Value{
         let s=self.readback.lock().unwrap();
@@ -534,7 +651,7 @@ impl Cuts{
             "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
             "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.output,"outputLimit":self.cap,
             "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale,
-            "skinned":self.elements.iter().filter(|e|e.bones[1]>e.bones[0]).count(),"cpuMs":self.cpu_ms})
+            "skinned":self.elements.iter().filter(|e|e.bones[1]>e.bones[0]).count(),"skinnedGpu":self.skinned_gpu.is_some(),"cpuMs":self.cpu_ms})
     }
 }
 
@@ -737,9 +854,13 @@ impl crate::stream::Resources{
         self.instances.cuts.iter().map(|v|(v,&self.source)).chain(
             self.visuals.iter().flat_map(|model|model.cuts.iter().map(|v|(v,&model.indices))))
     }
-    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32){
+    pub(crate) fn cuts_with_joints(&self)->impl Iterator<Item=(&Cuts,&Buffer,Option<&Buffer>)>{
+        self.instances.cuts.iter().map(|v|(v,&self.source,None)).chain(
+            self.visuals.iter().flat_map(|model|model.cuts.iter().map(|v|(v,&model.indices,Some(&model.joints)))))
+    }
+    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32,vis_enabled:bool){
         self.instances.prepare_cut(q,pixels);
-        if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels);}
+        if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels,vis_enabled);}
         self.release();
     }
     pub(crate) fn pending_pages(&self)->Vec<u32>{

@@ -342,7 +342,9 @@ impl LiveInspector {
         if let Some((slot, buf_ref)) = extra {
             list.push(buf(slot, buf_ref));
             if slot == 14 {
-                list.push(buf(26, &s.world.visuals.as_ref().unwrap().deltas));
+                let vis = s.world.visuals.as_ref().unwrap();
+                list.push(buf(15, &vis.instances));
+                list.push(buf(26, &vis.deltas));
             }
         }
         match kind {
@@ -605,7 +607,7 @@ impl LiveInspector {
             pass.set_pipeline(prog);
             pass.set_bind_group(0, bg, &[]);
             pass.set_vertex_buffer(0, v.vertices.slice(..));
-            pass.set_vertex_buffer(1, v.instances.slice(..));
+            pass.set_vertex_buffer(1, v.instance_ids.slice(..));
             pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
             for (span, copies) in v.submitted() {
                 if !span.is_empty() && !copies.is_empty() {

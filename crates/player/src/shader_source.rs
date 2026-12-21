@@ -91,6 +91,7 @@ mod live_shader_tests {
         validate_wgsl("clouds.wgsl", &link(include_str!("shaders/clouds.wgsl"), false));
         validate_wgsl("visibility.wgsl", &link(include_str!("shaders/visibility.wgsl"), false));
         validate_wgsl("refinement.wgsl", &link(include_str!("shaders/refinement.wgsl"), false));
+        validate_wgsl("vis_raster.wgsl", &link(include_str!("shaders/vis_raster.wgsl"), false));
         validate_wgsl("diagnostic_overlay.wgsl", &link(include_str!("shaders/diagnostic_overlay.wgsl"), false));
         validate_wgsl("far_field.wgsl", include_str!("shaders/far_field.wgsl"));
         validate_wgsl("debug_draw.wgsl", include_str!("shaders/debug_draw.wgsl"));

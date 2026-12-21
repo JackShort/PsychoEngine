@@ -273,15 +273,16 @@ struct ModelVertex {
     @location(5) pair:vec2u,
 }
 struct ModelInstance {
-    @location(6) mx:vec4f, @location(7) my:vec4f, @location(8) mz:vec4f,
-    @location(9) lx:vec4f, @location(10) ly:vec4f, @location(11) lz:vec4f,
-    @location(12) tint:vec4f,
-    @location(13) glow:vec4f,
-    @location(14) response:vec4f,
-    @location(15) refs:vec4u,
+    mx:vec4f, my:vec4f, mz:vec4f,
+    lx:vec4f, ly:vec4f, lz:vec4f,
+    tint:vec4f,
+    glow:vec4f,
+    response:vec4f,
+    refs:vec4u,
 }
 struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
+@group(0) @binding(15) var<storage,read> model_instances:array<ModelInstance>;
 // The upper 24 bits hold a 1-based row offset in the dynamic prefix.
 // Displacements are signed normalized 16-bit pairs, shared across instances.
 @group(0) @binding(26) var<storage,read> model_deltas:array<u32>;
@@ -406,7 +407,8 @@ fn strand_dither(p:vec2f,own:f32)->f32{
     let phase=fract(dot(f.lens.yz*f.screen.xy,vec2f(.754877669,.569840296)));
     return fract(52.9829189*fract(dot(floor(p),vec2f(.06711056,.00583715)))+phase+own*97.618034);
 }
-@vertex fn visual(v:ModelVertex,instance:ModelInstance,@builtin(vertex_index) index:u32)->Varying{
+@vertex fn visual(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) index:u32)->Varying{
+    let instance=model_instances[inst];
     var o:Varying;
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
@@ -454,7 +456,8 @@ struct DepthPoint{
 // Depth-only vertex path for opaque model pieces that cannot discard.
 // Uses the same position algebra as `visual` so `Equal` depth tests match
 // without computing or exporting shading varyings.
-@vertex fn visual_depth(v:ModelVertex,instance:ModelInstance,@builtin(vertex_index) index:u32)->DepthPoint{
+@vertex fn visual_depth(v:ModelVertex,@builtin(vertex_index) index:u32,@builtin(instance_index) inst:u32)->DepthPoint{
+    let instance=model_instances[inst];
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
     var p=(m*vec4f(point,1.)).xyz;
@@ -484,8 +487,8 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
     return ModelShadow(projected,v.uv*instance.response.z,64u+(instance.refs.z&255u),
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)));
 }
-@vertex fn visual_near(v:ModelVertex,obj:ModelInstance,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,obj,f.sun_near,i);}
-@vertex fn visual_far(v:ModelVertex,obj:ModelInstance,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,obj,f.sun_far,i);}
+@vertex fn visual_near(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_near,i);}
+@vertex fn visual_far(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_far,i);}
 // A card seen edge on stretches one screen axis across many texels. One
 // sample at the mip that axis asks for blurs the mask across the whole card
 // and thin shapes fail the test together. Up to four samples along the long
@@ -1165,14 +1168,19 @@ fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
 // one that passes false. That program then shades every other surface as
 // fast as it did before skin and hair grew. `deep` likewise holds relief
 // maps, anisotropy and eyes: surface_detail() and what it changes.
-fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
+struct SurfaceState{
+   V:vec3f, dist:f32, kind:u32,
+   n:vec3f, gn:vec3f, macro_n:vec3f,
+   base:vec3f, ao:f32, rough:f32, metal:f32, wetness:f32,
+   allow_light:bool, layer:Coating,
+   canopy:bool, organic:bool, cloth:bool, body:bool, fibre_strand:bool, flesh:bool,
+   veil:f32, detail:Detail,
+   custom_emission:vec3f, repaint:vec3f, painted_glow:vec3f,
+   cavity:f32, relief:f32, skin_reach:f32,
+}
+fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->SurfaceState{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
    let kind=v.props.z;
-   let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
-   // How the surface's own normal turns across the pixel: the curvature of
-   // skin and the axis of an eye.
-   let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
-   let bend_y=dpdy(normalize(v.n+vec3f(1e-15)));
    vertex_frame=vec4f(0.);
    if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
        let gn=normalize(v.n+vec3f(1e-15));
@@ -1544,9 +1552,17 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
            cavity*=held.metal;
        }
    }
-   let dndu=dpdx(n);
-   let dndv=dpdy(n);
-   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+   return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach);
+}
+fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
+   let V=s.V;let dist=s.dist;let kind=s.kind;
+   let n=s.n;let gn=s.gn;let macro_n=s.macro_n;
+   let base=s.base;let ao=s.ao;let rough=s.rough;let metal=s.metal;let wetness=s.wetness;
+   let allow_light=s.allow_light;let layer=s.layer;
+   let canopy=s.canopy;let organic=s.organic;let cloth=s.cloth;let body=s.body;let fibre_strand=s.fibre_strand;let flesh=s.flesh;
+   let veil=s.veil;let detail=s.detail;
+   let custom_emission=s.custom_emission;let repaint=s.repaint;let painted_glow=s.painted_glow;
+   let cavity=s.cavity;let relief=s.relief;let skin_reach=s.skin_reach;
    let spread=min(2.*spec_var,.18)+relief;
    let spec_rough=sqrt(clamp(rough*rough+spread,.0016,1.));
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
@@ -1899,10 +1915,98 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    /*OE_SCATTER_OUT*/
    return o;
 }
+fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
+   let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
+   let bend_x=dpdx(normalize(v.n+vec3f(1e-15)));
+   let bend_y=dpdy(normalize(v.n+vec3f(1e-15)));
+   let state=eval_surface_material(v,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y);
+   let dndu=dpdx(state.n);
+   let dndv=dpdy(state.n);
+   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+   return finish_surface_lighting(v,state,model_slot,living,deep,dx,dy,ds,dt,bend_x,bend_y,spec_var);
+}
+fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
+   let zero=vec3f(0.);
+   let state=eval_surface_material(v,true,false,false,dx,dy,ds,dt,zero,zero);
+   return finish_surface_lighting(v,state,true,false,false,dx,dy,ds,dt,zero,zero,0.);
+}
 @fragment fn surface(v:Varying)->Pixel{return shade_surface(v,false,false,false);}
 @fragment fn model_surface(v:Varying)->Pixel{return shade_surface(v,true,false,false);}
 @fragment fn deep_surface(v:Varying)->Pixel{return shade_surface(v,true,false,true);}
 @fragment fn living_surface(v:Varying)->Pixel{return shade_surface(v,true,true,false);}
+
+// Visibility buffer G-buffer textures unpacked by `vis_raster.wgsl::vis_unpack`.
+// Resolved inside `Pass::Forward` with Reverse-Z `Greater` depth test and
+// `@builtin(frag_depth)` so sub-pixel SW-rasterized clusters composite cleanly
+// with hardware geometry, motion vectors, and every forward shading/signal path.
+@group(0) @binding(50) var vis_gbuf0:texture_2d<u32>;
+@group(0) @binding(51) var vis_gbuf1:texture_2d<u32>;
+fn vis_oct_decode(e:vec2f)->vec3f{
+   var v=vec3f(e.xy,1.-abs(e.x)-abs(e.y));
+   if v.z<0.{
+       let s=select(vec2f(-1.),vec2f(1.),v.xy>=vec2f(0.));
+       let folded=(1.-abs(v.yx))*s;
+       v=vec3f(folded.x,folded.y,v.z);
+   }
+   return normalize(v+vec3f(0.,1e-20,0.));
+}
+struct VisPixel{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+   /*OE_SIGNAL_FIELDS*/
+   @builtin(frag_depth) depth:f32,
+}
+@fragment fn vis_resolve(q:Quad)->VisPixel{
+   let px=vec2i(q.pos.xy);
+   let g0=textureLoad(vis_gbuf0,px,0);
+   if g0.x==0u{discard;}
+   let z=bitcast<f32>(g0.x);
+   let g1=textureLoad(vis_gbuf1,px,0);
+   let inst=g0.y&0x7fffffu;
+   let instance=model_instances[inst];
+   let span=exp2((f32((g0.y>>23u)&255u)-128.)/12.);
+   let uv=vec2f(bitcast<f32>(g0.z),bitcast<f32>(g0.w));
+   let n=vis_oct_decode(unpack2x16snorm(g1.x));
+   let vel=unpack2x16float(g1.y);
+   let vcol=unpack4x8unorm(g1.z);
+   let tangent=select(vec4f(0.),unpack4x8snorm(g1.w),(g0.y&0x80000000u)!=0u);
+
+   let axial=camera_axial(z);
+   let ray=camera_ray(q.uv);
+   let p=f.eye.xyz+ray*axial;
+   let inv_res=vec2f(1.)/max(f.screen.xy,vec2f(1.));
+   let rx=camera_ray(q.uv+vec2f(inv_res.x,0.));
+   let ry=camera_ray(q.uv+vec2f(0.,inv_res.y));
+   let dc=dot(ray,n);
+   let drx=dot(rx,n);
+   let dry=dot(ry,n);
+   let dx=select((rx-ray)*axial,rx*(axial*dc/drx)-ray*axial,abs(drx)>1e-4&&abs(dc)>1e-4);
+   let dy=select((ry-ray)*axial,ry*(axial*dc/dry)-ray*axial,abs(dry)>1e-4&&abs(dc)>1e-4);
+   let ds=vec2f(span,0.);
+   let dt=vec2f(0.,span);
+
+   var v:Varying;
+   v.pos=vec4f(q.pos.xy,z,1./max(axial,1e-5));
+   v.p=p;
+   v.n=n;
+   v.albedo=instance.tint*vec4f(rgb(vcol.rgb),vcol.a);
+   v.uv=uv;
+   v.props=vec4u(u32(round((1.-instance.response.x)*255.)),u32(round(instance.response.y*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+   v.dye=instance.glow;
+   v.data=vec4f(f32(instance.refs.x),instance.response.w,1.,0.);
+   v.old=vec4f(0.,0.,0.,1.);
+   v.vertex_mask=1.;
+   v.flow=vec3f(0.);
+   v.tangent=tangent;
+
+   let shaded=shade_vis_surface(v,dx,dy,ds,dt);
+   var out:VisPixel;
+   out.color=shaded.color;
+   out.motion=vec4f(vel,shaded.motion.z,shaded.motion.w);
+   out.depth=z;
+   /*OE_VIS_SIGNALS*/
+   return out;
+}
 // The opaque scene behind the transparent pass. Only the transparent
 // pipeline has this group. A frame without refraction binds a single
 // depth texel here and never reads it.

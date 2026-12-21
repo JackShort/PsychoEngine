@@ -106,10 +106,13 @@ pub fn cs(d:&Device,shader:&ShaderModule,entry:&str)->w::ComputePipeline{
 }
 const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint8x4,4=>Unorm16x2,5=>Uint32];
 const OBJECT:[w::VertexAttribute;5]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
-// Weights and tangent share location 5: the instance takes 6 to 15, and a
-// pipeline reads at most 16 attributes.
+// Weights and tangent share location 5. Per-instance model data (160 B) lives
+// in storage binding 15, freeing vertex attribute locations 6-15 on depth and
+// shadow passes (6/16) and 7-15 on `visual` (7/16, keeping one portable u32
+// instance index at location 6 for indirect cluster draws without requiring
+// INDIRECT_FIRST_INSTANCE).
 const MODEL_VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Uint32x2];
-const MODEL_OBJECT:[w::VertexAttribute;10]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4,11=>Float32x4,12=>Float32x4,13=>Float32x4,14=>Float32x4,15=>Uint32x4];
+const MODEL_INSTANCE_ID:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32];
 pub fn raster(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool)->w::RenderPipeline{
  raster_with_constants(d,module,vs,fs,formats,depth,&[])
 }
@@ -120,15 +123,19 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
  let shadow=matches!(vs,"terrain_near"|"terrain_far"|"figure_near"|"figure_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
  let particles=fs==Some("dust");
  let depth_only=fs==Some("solid_depth");
+ let vis_resolve=fs==Some("vis_resolve");
  let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
-    Some(w::VertexBufferLayout{array_stride:160,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_OBJECT})];
+    Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_INSTANCE_ID})];
+ let model_direct=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
  let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
      let blend=slot<2&&(particles||transparent);
      // Optional tags follow exact coverage. Opaque surfaces write shading
      // normals. Transparency cannot blend over or replace either signal.
-     let writes=if depth_only{false}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
+     // Visibility buffer resolve writes color, motion, and all active signals
+     // when a SW-rasterized pixel passes the Reverse-Z Greater depth test.
+     let writes=if depth_only{false}else if vis_resolve{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
      // The opaque colour's alpha holds the share that ambient occlusion may
      // darken. A blended surface scales it by what it lets through, so the
      // composite darkens only the opaque light seen behind it.
@@ -138,10 +145,10 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
         write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
  }).collect();
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
-   vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs.starts_with("visual"){&model}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
+   vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs=="visual"{&model}else if vs.starts_with("visual"){&model_direct}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
    primitive:w::PrimitiveState{topology:if fs==Some("diagnostic_wire"){w::PrimitiveTopology::LineList}else{w::PrimitiveTopology::TriangleList},cull_mode:None,..Default::default()},
-   depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(!sky&&!shaded&&!transparent),
-     depth_compare:Some(if shadow{w::CompareFunction::LessEqual}else if shaded{w::CompareFunction::Equal}else{w::CompareFunction::GreaterEqual}),stencil:Default::default(),
+   depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(vis_resolve||(!sky&&!shaded&&!transparent)),
+     depth_compare:Some(if shadow{w::CompareFunction::LessEqual}else if vis_resolve{w::CompareFunction::Greater}else if shaded{w::CompareFunction::Equal}else{w::CompareFunction::GreaterEqual}),stencil:Default::default(),
      bias:if shadow{w::DepthBiasState{constant:2,slope_scale:1.1,clamp:0.}}else{Default::default()}}),
    multisample:Default::default(),fragment:fs.map(|name|w::FragmentState{module,entry_point:Some(name),compilation_options:w::PipelineCompilationOptions{constants,..Default::default()},targets:&targets}),
    multiview_mask:None,cache:None
