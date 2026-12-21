@@ -1595,10 +1595,8 @@ fn geometry_budget_diagnostics_report_totals_and_honor_project_overrides() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
+fn terrain_tile(n: usize, extent: f32) -> Vec<u8> {
     let mut f = Document::default();
-    let n = 12usize;
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
@@ -1608,7 +1606,7 @@ fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
             let fz = z as f32 / n as f32;
             // Curved hills along the outer border + interior ridges.
             let y = (fx * std::f32::consts::PI).sin() * 1.5 + (fz * std::f32::consts::PI).sin() * 1.5;
-            positions.push([fx * 10., y, fz * 10.]);
+            positions.push([fx * extent, y, fz * extent]);
             normals.push([0f32, 1., 0.]);
             uvs.push([fx, fz]);
         }
@@ -1623,7 +1621,7 @@ fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
     }
     let pos = f.add("VEC3", 5126, &positions);
     f.accessors[pos]["min"] = json!([0., 0., 0.]);
-    f.accessors[pos]["max"] = json!([10., 3., 10.]);
+    f.accessors[pos]["max"] = json!([extent, 3., extent]);
     let norm = f.add("VEC3", 5126, &normals);
     let uv = f.add("VEC2", 5126, &uvs);
     let idx = f.add("SCALAR", 5125, &indices);
@@ -1634,7 +1632,12 @@ fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
         "meshes":[{"primitives":[{"attributes":{"POSITION":pos,"NORMAL":norm,"TEXCOORD_0":uv},"indices":idx,"material":0}]}],
         "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
     });
-    let raw = glb((doc, f.data));
+    glb((doc, f.data))
+}
+
+#[test]
+fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
+    let raw = terrain_tile(12, 10.);
     // Aggressive coarse cap (8 tris) with lockBorders + maxCoarseError must keep all 4*n border vertices intact.
     let locked = convert(
         "tile.glb",
@@ -1659,4 +1662,67 @@ fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
     assert!(convert("tile.glb", &raw, &json!({"lockBorders": "yes"})).is_err());
     assert!(convert("tile.glb", &raw, &json!({"maxCoarseError": 0.0})).is_err());
     assert!(convert("tile.glb", &raw, &json!({"maxCoarseError": 1.5})).is_err());
+}
+
+#[test]
+fn locked_terrain_preserves_boundaries_after_spatial_chunking() {
+    // An entire strip of a larger terrain tile can be visible at its coarse LOD.
+    // Check both sides of internal seams, even when the adjacent chunk is detailed.
+    fn boundary(
+        stream: &art::visual::Stream,
+        first: u32,
+        count: u32,
+    ) -> std::collections::BTreeSet<[[u32; 3]; 2]> {
+        let mut edges = std::collections::BTreeSet::new();
+        for tri in stream.indices[first as usize..(first + count) as usize].chunks_exact(3) {
+            for i in 0..3 {
+                let mut edge = [tri[i], tri[(i + 1) % 3]]
+                    .map(|j| stream.vertices[j as usize].pos.map(f32::to_bits));
+                edge.sort_unstable();
+                if !edges.insert(edge) {
+                    edges.remove(&edge);
+                }
+            }
+        }
+        edges
+    }
+
+    let raw = terrain_tile(80, 160.);
+    let locked = convert(
+        "tile.glb",
+        &raw,
+        &json!({
+            "triangles": 15000, "coarseTriangles": 400,
+            "mergeStatic": true, "clustered": false, "pivot": "source",
+            "lockBorders": true, "maxCoarseError": 0.2
+        }),
+    )
+    .unwrap();
+    let pack = &locked.imported;
+    let ranges = &pack.model.detail.as_ref().unwrap().ranges;
+    assert!(ranges.len() > 1);
+    assert_eq!(ranges.len(), pack.model.pieces.len());
+    assert!(pack.stream.indices.len() < pack.detail.indices.len());
+    for (i, (part, &[first, count])) in pack.model.pieces.iter().zip(ranges).enumerate() {
+        let fine = boundary(&pack.detail, first, count);
+        let lite = boundary(&pack.stream, part.first, part.count);
+        assert!(!fine.is_empty());
+        assert_eq!(fine.symmetric_difference(&lite).count(), 0, "chunk {i}");
+    }
+
+    // Relative to the span of a smaller chunk, a tight error cap can prevent
+    // any simplification. Such a tile should need just one geometry page.
+    let strict = convert(
+        "tile.glb",
+        &raw,
+        &json!({
+            "triangles": 15000, "coarseTriangles": 400,
+            "mergeStatic": true, "clustered": false, "pivot": "source",
+            "lockBorders": true, "maxCoarseError": 0.01
+        }),
+    )
+    .unwrap();
+    assert!(strict.imported.model.pieces.len() > 1);
+    assert!(strict.imported.model.detail.is_none());
+    assert_eq!(strict.imported.stream.indices.len(), 80 * 80 * 6);
 }

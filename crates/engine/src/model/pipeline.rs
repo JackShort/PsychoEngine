@@ -641,7 +641,6 @@ impl Source {
                         pack.model.pieces.push(piece);
                     }
                 } else {
-                    deferred = true;
                     let chunk_tris: Vec<usize> =
                         fine_chunks.iter().map(|ids| ids.len() / 3).collect();
                     let fine_tris: usize = chunk_tris.iter().sum();
@@ -658,7 +657,18 @@ impl Source {
                             &batch.fine,
                             &mut scratch,
                         );
-                        let mut chunk_lite = reduce(&chunk_fine, chunk_budget, true)?;
+                        // These reductions replace the original coarse mesh. Each
+                        // new internal border must obey the same policy as the tile.
+                        let mut chunk_lite = reduce_with(
+                            &chunk_fine,
+                            chunk_budget,
+                            true,
+                            coarse_policy,
+                            &mut coarse_achieved_error,
+                        )?;
+                        // A tighter bound on these smaller chunks can retain
+                        // every triangle. Don't stream a second identical LOD.
+                        deferred |= chunk_lite.indices.len() != chunk_ids.len();
                         optimize::weld(&mut chunk_lite);
                         optimize::reorder(&mut chunk_lite)?;
                         coarse_pieces.push(append(&mut pack.stream, chunk_lite)?);
