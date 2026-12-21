@@ -531,3 +531,70 @@ pub(super) fn build<V: Vertex>(
         apex,
     })
 }
+
+/// Geometric triangle-density statistics for a cooked cluster hierarchy,
+/// characterizing when leaf clusters enter the compute visibility buffer
+/// small-triangle regime (<= 4 px) and dense foliage micro-triangle regime.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ClusterDensity {
+    pub leaf_count: usize,
+    pub total_leaf_triangles: usize,
+    pub mean_triangle_area: f32,
+    pub mean_edge_length: f32,
+    /// Reference distance in metres (at focal length `px = 1080`) beyond which
+    /// average leaf triangles project to <= 4 px (SW visbuffer threshold).
+    pub sw_threshold_distance_m: f32,
+    /// Leaf clusters with dense micro-triangle geometry (`mean_edge / diag < 0.12`
+    /// or alpha-cutout foliage clusters).
+    pub foliage_dense_leaves: usize,
+}
+
+#[allow(dead_code)]
+impl ClusterDensity {
+    pub(super) fn measure<V: Vertex>(vertices: &[V], draft: &Draft, cutout: bool) -> Self {
+        let mut leaf_count = 0usize;
+        let mut total_tris = 0usize;
+        let mut total_area = 0f64;
+        let mut total_edge = 0f64;
+        let mut foliage_dense_leaves = 0usize;
+        for (node, ids) in draft.group.nodes.iter().zip(&draft.indices) {
+            if node.children[1] != 0 {
+                continue;
+            }
+            let tris = ids.len() / 3;
+            if tris == 0 {
+                continue;
+            }
+            leaf_count += 1;
+            total_tris += tris;
+            let mut leaf_edge = 0f64;
+            for face in ids.chunks_exact(3) {
+                let a = vertices[face[0] as usize].position().as_dvec3();
+                let b = vertices[face[1] as usize].position().as_dvec3();
+                let c = vertices[face[2] as usize].position().as_dvec3();
+                total_area += 0.5 * (b - a).cross(c - a).length();
+                let e = ((b - a).length() + (c - b).length() + (a - c).length()) / 3.0;
+                leaf_edge += e;
+                total_edge += e;
+            }
+            let mean_leaf_edge = (leaf_edge / tris as f64) as f32;
+            let diag = (Vec3::from_array(node.max) - Vec3::from_array(node.min)).length();
+            if cutout || (diag > 1e-6 && mean_leaf_edge / diag < 0.12) {
+                foliage_dense_leaves += 1;
+            }
+        }
+        let mean_triangle_area = if total_tris > 0 { (total_area / total_tris as f64) as f32 } else { 0.0 };
+        let mean_edge_length = if total_tris > 0 { (total_edge / total_tris as f64) as f32 } else { 0.0 };
+        // Projected edge length at 1080p reference (`focal = 1080`): `edge * 1080 / dist <= 4.0`.
+        let sw_threshold_distance_m = mean_edge_length * (1080.0 / 4.0);
+        Self {
+            leaf_count,
+            total_leaf_triangles: total_tris,
+            mean_triangle_area,
+            mean_edge_length,
+            sw_threshold_distance_m,
+            foliage_dense_leaves,
+        }
+    }
+}

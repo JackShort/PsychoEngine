@@ -46,6 +46,9 @@ fn clouds() -> String {
     ]
     .join("\n")
 }
+fn linked_global(src: &str) -> String {
+    [PRECISION, include_str!("../src/shaders/global.wgsl"), src].join("\n")
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub struct Counts {
@@ -124,6 +127,8 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     out.extend(survey("probes+rays", &traced));
     out.extend(survey("image", &image_formation()));
     out.extend(survey("clouds", &clouds()));
+    out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
+    out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));
     out.extend(survey(
         "live",
         &lit(&[include_str!("../src/shaders/main.wgsl"), include_str!("../src/shaders/diagnostic_live.wgsl")].join("\n")),
@@ -189,6 +194,68 @@ fn forward_keeps_three_textures_free() {
             assert!(c.sampled <= 8, "{name}: {c:?}");
             assert!(c.storage == 0, "{name}: {c:?}");
             assert!(c.storage_textures <= 2, "{name}: {c:?}");
+        }
+    }
+}
+
+/// Model vertex entry points fetch per-instance data from storage binding 15,
+/// freeing vertex attribute locations from 16/16 down to 6/16 (depth/shadow)
+/// and 7/16 (`visual`, keeping one portable u32 instance ID for indirect cuts).
+/// Visibility buffer compute and resolve entry points stay well inside WebGPU's
+/// portable limits.
+#[test]
+fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
+    fn count_locations(module: &naga::Module, ty: naga::Handle<naga::Type>, binding: Option<&naga::Binding>) -> usize {
+        if let Some(naga::Binding::Location { .. }) = binding {
+            return 1;
+        }
+        if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+            return members
+                .iter()
+                .filter(|m| matches!(m.binding, Some(naga::Binding::Location { .. })))
+                .count();
+        }
+        0
+    }
+
+    let src = forward(true);
+    let module = naga::front::wgsl::parse_str(&src).unwrap();
+    let mut locs = BTreeMap::new();
+    for entry in &module.entry_points {
+        if entry.stage != naga::ShaderStage::Vertex {
+            continue;
+        }
+        let n: usize = entry
+            .function
+            .arguments
+            .iter()
+            .map(|a| count_locations(&module, a.ty, a.binding.as_ref()))
+            .sum();
+        assert!(n <= 16, "vertex entry {} exceeds 16 locations ({n})", entry.name);
+        locs.insert(entry.name.clone(), n);
+    }
+    assert_eq!(locs["visual_depth"], 6, "visual_depth must use 6/16 vertex attribute locations");
+    assert_eq!(locs["visual_near"], 6, "visual_near must use 6/16 vertex attribute locations");
+    assert_eq!(locs["visual_far"], 6, "visual_far must use 6/16 vertex attribute locations");
+    assert_eq!(locs["visual"], 7, "visual must use 7/16 vertex attribute locations");
+
+    let all = all();
+    for v_entry in ["visual", "visual_depth", "visual_near", "visual_far"] {
+        let (c, list) = &all[&format!("forward+tiles/{v_entry}:Vertex")];
+        assert!(c.storage <= 8, "{v_entry}: {c:?}");
+        assert!(list.iter().any(|(b, _)| *b == 15), "{v_entry} must read model_instances at @binding(15)");
+    }
+    let (vr, _) = &all["forward+tiles/vis_resolve:Fragment"];
+    assert!(vr.sampled <= 15, "vis_resolve sampled: {vr:?}");
+    assert!(vr.storage <= 6, "vis_resolve storage: {vr:?}");
+    assert_eq!(vr.storage_textures, 0, "vis_resolve storage_textures: {vr:?}");
+    for (name, (c, _)) in &all {
+        if name.starts_with("vis_raster/") {
+            assert!(c.storage <= 7, "{name}: {c:?}");
+            assert!(c.storage_textures <= 2, "{name}: {c:?}");
+        }
+        if name.starts_with("refinement/") {
+            assert!(c.storage <= 8, "{name}: {c:?}");
         }
     }
 }

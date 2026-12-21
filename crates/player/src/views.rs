@@ -25,11 +25,14 @@ impl Sub{
     pub(super) fn ensure_lens(&mut self,d:&Device,p:&Programs,u:&Buffer){
         self.targets.ensure_lens(d,p,u,&self.exposure);
     }
+    pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
+        self.targets.ensure_visbuffer(d,p,r);
+    }
     pub(super) fn scalable_bytes(&self)->usize{self.targets.scalable_bytes()}
     /// Images, fog history and adaptation state this view adds.
     pub(super) fn bytes(&self)->usize{
         let t=&self.targets;
-        t.allocations().into_iter().chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+self.medium.bytes+self.exposure.size()as usize
+        t.allocations().into_iter().chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+self.medium.bytes+self.exposure.size()as usize
     }
 }
 pub(super) fn exposure_buffer(d:&Device)->Buffer{

@@ -1,7 +1,7 @@
 //! The authoritative projection of a live set: shared roots plus every live
 //! cell in one frame, one ground patch and one stage. The stage is a pure
-//! function of the stream record, so a background build and an on-demand
-//! build produce the same simulation.
+//! function of the stream record, so an incremental update, a background build
+//! and a fresh build produce the exact same simulation.
 use super::*;
 use crate::Navigation;
 
@@ -16,7 +16,15 @@ pub struct Region {
     pub stats: Value,
 }
 
-/// Cells per edge of a patch centred on `origin` that covers `cells`.
+/// Pure cached state of the last built region on a `World`, enabling
+/// incremental stage, terrain, and navigation updates without full rebuilds.
+pub(super) struct CachedRegion {
+    pub origin: Cell,
+    pub span: u32,
+    pub nav: Navigation,
+}
+
+/// Cells per edge of a patch centred on `origin` that covers `cells` on `origin`'s stratum.
 fn span(origin: Cell, cells: &[Cell]) -> u32 {
     let r = cells
         .iter()
@@ -27,93 +35,299 @@ fn span(origin: Cell, cells: &[Cell]) -> u32 {
     2 * r + 1
 }
 
+/// True when any cell-owned entity requires full `Stage::from_project` / `Navigation::cook`
+/// subsystem reconstruction (legacy colliders, NPCs, ragdolls, extensions, or animated clips).
+fn needs_full_stage(p: &Project, entities: &[crate::Entity], shared_count: usize) -> bool {
+    let play = p.game.play.as_ref();
+    if play.is_some_and(|v| v.npc.is_some() || !v.physics.ragdolls.is_empty()) {
+        return true;
+    }
+    let has_anim = play.is_some_and(|v| !v.animation.is_empty());
+    entities[shared_count..].iter().any(|e| {
+        let c = &e.components;
+        c.collider.is_some()
+            || !c.extensions.is_empty()
+            || c.ragdoll.is_some()
+            || c.policy.is_some()
+            || c.spot.is_some()
+            || (has_anim && c.visual.as_ref().is_some_and(|v| v.clip.is_some() || v.kind == "model"))
+    })
+}
+
+fn collect_entities(w: &World, live: &Live) -> Result<(Vec<crate::Entity>, usize)> {
+    let p = &w.project;
+    let size = w.size();
+    let cells = live.cells();
+    let skip = live.absent.iter().cloned().collect::<Set<_>>();
+    let mut entities = w.shared.iter().map(|&i| p.scene.entities[i].clone()).collect::<Vec<_>>();
+    if let Some(index) = entities.iter().position(|e| e.components.camera.is_some()) {
+        entities[..=index].rotate_right(1)
+    }
+    let shared_count = entities.len();
+    for &c in &cells {
+        let content = w.content(c)?;
+        entities.extend(content.placed(live.origin, size, &skip));
+    }
+    for id in &live.visitors {
+        let home = w.home(id).ok_or_else(|| format!("visitor {id} has no home cell"))?;
+        let content = w.content(home)?;
+        let &(i, end) = content
+            .trees
+            .iter()
+            .find(|&&(i, _)| content.entities[i].id == *id)
+            .ok_or("visitor missing from its cell")?;
+        for (k, e) in content.entities[i..end].iter().enumerate() {
+            let mut e = e.clone();
+            if k == 0 {
+                e.components.transform.translation = [0., e.components.transform.translation[1], 0.];
+            }
+            entities.push(e)
+        }
+    }
+    Ok((entities, shared_count))
+}
+
+fn make_project(
+    w: &World,
+    entities: Vec<crate::Entity>,
+    terrain: crate::Terrain,
+    initial: Option<&str>,
+) -> Result<(Project, Option<crate::navigation::walk::Config>)> {
+    let p = &w.project;
+    let mut game = p.game.clone();
+    let play = game.play.as_mut().ok_or("levels require game.play")?;
+    play.levels = None;
+    let navigation = play.navigation.take();
+    if let Some(name) = initial {
+        let d = w.levels.scenes.get(name).cloned().unwrap_or_default();
+        play.state = layout::opening_state(play, &d)?;
+    }
+    let shared_ids = entities.iter().map(|e| e.id.as_str()).collect::<Set<_>>();
+    play.physics
+        .joints
+        .retain(|j| shared_ids.contains(j.a.as_str()) && shared_ids.contains(j.b.as_str()));
+    game.terrain = Some(terrain);
+    game.scene = w.levels.initial.clone();
+    let project = Project {
+        game,
+        scene: crate::Scene {
+            schema: p.scene.schema,
+            scene: w.levels.initial.clone(),
+            entities,
+            instances: Map::new(),
+            prefabs: Map::new(),
+            prefab_trees: Map::new(),
+            recipes: Map::new(),
+        },
+        documents: p.documents.clone(),
+        assets: p.assets.clone(),
+        kits: p.kits.clone(),
+        scripts: p.scripts.clone(),
+        routes: Map::new(),
+        ui: Value::Null,
+    };
+    Ok((project, navigation))
+}
+
+fn clearance_only(p: &Project, terrain: &crate::Terrain) -> Option<Arc<crate::navigation::Clearance>> {
+    // Only bake 2D Clearance when legacy 2D path/sight queries can read it
+    // (armies, SDK legacy path queries, or projects without 3D walk nav).
+    let play = p.game.play.as_ref();
+    if p.game.armies.is_empty()
+        && play.is_some_and(|v| v.navigation.is_some() && v.sdk.is_none())
+    {
+        return None;
+    }
+    let mut game = p.game.clone();
+    game.play = None;
+    game.passive = None;
+    game.terrain = Some(terrain.clone());
+    let dummy = Project {
+        game,
+        scene: crate::Scene {
+            schema: p.scene.schema,
+            scene: p.game.scene.clone(),
+            entities: vec![],
+            instances: Map::new(),
+            prefabs: Map::new(),
+            prefab_trees: Map::new(),
+            recipes: Map::new(),
+        },
+        documents: Map::new(),
+        assets: Map::new(),
+        kits: Map::new(),
+        scripts: Map::new(),
+        routes: Map::new(),
+        ui: Value::Null,
+    };
+    Navigation::cook(&dummy).ground
+}
+
 impl Region {
     /// Projected project and stage for a stream record.
+    /// When `initial` is `None` and a prior region is cached on `w`, updates
+    /// stage, terrain, and joined navigation incrementally while producing
+    /// bit-identical simulation state to `build_fresh`.
     pub fn build(w: &Arc<World>, live: &Live, initial: Option<&str>) -> Result<(Project, Navigation)> {
+        if initial.is_none()
+            && let Some(built) = Self::build_incremental(w, live)?
+        {
+            return Ok(built);
+        }
+        Self::build_fresh(w, live, initial)
+    }
+
+    /// Full from-scratch build of the projected region, used on initial open,
+    /// cold cache misses, and parity tests.
+    pub fn build_fresh(w: &Arc<World>, live: &Live, initial: Option<&str>) -> Result<(Project, Navigation)> {
         let started = now_ms();
-        let p = &w.project;
-        let size = w.size();
         let cells = live.cells();
-        let skip = live.absent.iter().cloned().collect::<Set<_>>();
-        let mut entities = w.shared.iter().map(|&i| p.scene.entities[i].clone()).collect::<Vec<_>>();
-        if let Some(index) = entities.iter().position(|e| e.components.camera.is_some()) {
-            entities[..=index].rotate_right(1)
-        }
-        let mut members = entities.len();
-        let mut contents = vec![];
-        for &c in &cells {
-            let content = w.content(c)?;
-            entities.extend(content.placed(live.origin, size, &skip));
-            contents.push(content);
-        }
-        for id in &live.visitors {
-            let home = w.home(id).ok_or_else(|| format!("visitor {id} has no home cell"))?;
-            let content = w.content(home)?;
-            let &(i, end) = content.trees.iter().find(|&&(i, _)| content.entities[i].id == *id).ok_or("visitor missing from its cell")?;
-            for (k, e) in content.entities[i..end].iter().enumerate() {
-                let mut e = e.clone();
-                if k == 0 {
-                    e.components.transform.translation = [0., e.components.transform.translation[1], 0.];
-                }
-                entities.push(e)
-            }
-        }
-        members = entities.len().max(members);
+        let (entities, shared_count) = collect_entities(w, live)?;
+        let members = entities.len();
         let span = span(live.origin, &cells);
         let n = w.tiles.segments;
         if span * n + 3 > 513 {
-            return Err(format!("a live region of {span} cells per edge exceeds the 513-sample ground patch. Lower cells.stream release or cells.terrain.segments"));
+            return Err(format!(
+                "a live region of {span} cells per edge exceeds the 513-sample ground patch. Lower cells.stream release or cells.terrain.segments"
+            ));
         }
-        let mut game = p.game.clone();
-        let play = game.play.as_mut().ok_or("levels require game.play")?;
-        play.levels = None;
-        let navigation = play.navigation.take();
-        if let Some(name) = initial {
-            let d = w.levels.scenes.get(name).cloned().unwrap_or_default();
-            play.state = layout::opening_state(play, &d)?;
-        }
-        let shared_ids = entities.iter().map(|e| e.id.as_str()).collect::<Set<_>>();
-        play.physics.joints.retain(|j| shared_ids.contains(j.a.as_str()) && shared_ids.contains(j.b.as_str()));
-        game.terrain = Some(w.ground(live.origin, span)?);
-        game.scene = w.levels.initial.clone();
-        let project = Project {
-            game,
-            scene: crate::Scene {
-                schema: p.scene.schema,
-                scene: w.levels.initial.clone(),
-                entities,
-                instances: Map::new(),
-                prefabs: Map::new(),
-                prefab_trees: Map::new(),
-                recipes: Map::new(),
-            },
-            documents: p.documents.clone(),
-            assets: p.assets.clone(),
-            kits: p.kits.clone(),
-            scripts: p.scripts.clone(),
-            routes: Map::new(),
-            ui: Value::Null,
+        let terrain = w.ground(live.origin, span)?;
+        let cell_extras = needs_full_stage(&w.project, &entities, shared_count);
+        let (project, navigation) = make_project(w, entities, terrain, initial)?;
+        let mut nav = if !cell_extras && w.project.game.play.as_ref().is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) && w.project.game.armies.is_empty() {
+            // Skip unused 2D Clearance::bake in 3D play.navigation streamed worlds.
+            Navigation {
+                stage: Some(Arc::new(crate::Stage::from_project(&project))),
+                ground: None,
+                level: project.level().unwrap_or_default(),
+                solids: vec![],
+                sensors: vec![],
+            }
+        } else {
+            Navigation::cook(&project)
         };
-        let mut nav = Navigation::cook(&project);
         let walk = match &navigation {
-            Some(config) => content::assemble(w, live, config)?,
+            Some(config) => content::assemble_with_terrain(w, live, config, Some(project.game.terrain()))?,
             None => None,
         };
         let stage = nav.stage.as_mut().ok_or("streaming requires a gameplay stage")?;
         let stage = Arc::make_mut(stage);
         stage.walk = Ok(walk);
         let key = live.key();
-        let stats = json!({"cells":cells.len(),"entities":project.scene.entities.len(),"actors":stage.actors.len(),
-            "span":span,"groundSamples":(span*n+3).pow(2),"buildMs":now_ms()-started});
+        let stats = json!({
+            "cells": cells.len(),
+            "entities": project.scene.entities.len(),
+            "actors": stage.actors.len(),
+            "span": span,
+            "groundSamples": (span * n + 3).pow(2),
+            "incremental": false,
+            "buildMs": now_ms() - started
+        });
         let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
         stage.level = Some(region.context(members)?);
+        if !cell_extras {
+            *w.region_cache.lock().unwrap() = Some(CachedRegion {
+                origin: live.origin,
+                span,
+                nav: nav.clone(),
+            });
+        }
         Ok((project, nav))
     }
+
+    fn build_incremental(w: &Arc<World>, live: &Live) -> Result<Option<(Project, Navigation)>> {
+        let prev = {
+            let guard = w.region_cache.lock().unwrap();
+            let Some(cached) = guard.as_ref() else {
+                return Ok(None);
+            };
+            (cached.origin, cached.span, cached.nav.clone())
+        };
+        let started = now_ms();
+        let cells = live.cells();
+        let (entities, shared_count) = collect_entities(w, live)?;
+        if needs_full_stage(&w.project, &entities, shared_count) {
+            return Ok(None);
+        }
+        let members = entities.len();
+        let span = span(live.origin, &cells);
+        let n = w.tiles.segments;
+        if span * n + 3 > 513 {
+            return Err(format!(
+                "a live region of {span} cells per edge exceeds the 513-sample ground patch. Lower cells.stream release or cells.terrain.segments"
+            ));
+        }
+        let (prev_origin, prev_span, mut nav) = prev;
+        let same_patch = prev_origin == live.origin && prev_span == span;
+        let terrain = if same_patch {
+            nav.stage
+                .as_ref()
+                .ok_or("streaming requires a gameplay stage")?
+                .terrain
+                .clone()
+        } else {
+            w.ground(live.origin, span)?
+        };
+        let ground = if same_patch {
+            nav.ground.clone()
+        } else {
+            clearance_only(&w.project, &terrain)
+        };
+        let play_nav = w
+            .project
+            .game
+            .play
+            .as_ref()
+            .and_then(|p| p.navigation.as_ref());
+        let prev_walk = nav
+            .stage
+            .as_ref()
+            .and_then(|s| s.walk.as_ref().ok())
+            .and_then(|w| w.as_deref());
+        let walk = match (play_nav, prev_walk) {
+            (Some(config), Some(prev_mesh)) => {
+                content::update_with_terrain(prev_mesh, w, live, config, Some(&terrain))?
+            }
+            (Some(config), None) => {
+                content::assemble_with_terrain(w, live, config, Some(&terrain))?
+            }
+            (None, _) => None,
+        };
+        nav.ground = ground;
+        let stage = nav.stage.as_mut().ok_or("streaming requires a gameplay stage")?;
+        let stage = Arc::make_mut(stage);
+        stage.update_stream(&w.project, &entities, terrain.clone(), Ok(walk));
+        let key = live.key();
+        let stats = json!({
+            "cells": cells.len(),
+            "entities": entities.len(),
+            "actors": stage.actors.len(),
+            "span": span,
+            "groundSamples": (span * n + 3).pow(2),
+            "incremental": true,
+            "buildMs": now_ms() - started
+        });
+        let region = Arc::new(Region { world: w.clone(), origin: live.origin, cells, key, span, stats });
+        stage.level = Some(region.context(members)?);
+        *w.region_cache.lock().unwrap() = Some(CachedRegion {
+            origin: live.origin,
+            span,
+            nav: nav.clone(),
+        });
+        let (project, _) = make_project(w, entities, terrain, None)?;
+        Ok(Some((project, nav)))
+    }
+
     fn context(self: &Arc<Self>, members: usize) -> Result<Context> {
         let w = &self.world;
         let p = &w.project;
         let c = &w.levels;
-        let tracks = w.grid.tracks.iter().map(|(id, t)| (id.clone(), w.owners[&t.entity].clone().unwrap_or_default())).collect();
+        let tracks = w
+            .grid
+            .tracks
+            .iter()
+            .map(|(id, t)| (id.clone(), w.owners[&t.entity].clone().unwrap_or_default()))
+            .collect();
         Ok(Context {
             cells: Some(cells::Plan { grid: w.grid.clone(), origin: self.origin, neighbors: vec![], owners: tracks }),
             members,
@@ -121,7 +335,11 @@ impl Region {
             world: p.game.id.clone(),
             names: c.scenes.keys().cloned().collect(),
             shared: c.shared.iter().cloned().collect(),
-            references: c.references.iter().map(|id| (id.clone(), w.owners.get(id).cloned().flatten())).collect(),
+            references: c
+                .references
+                .iter()
+                .map(|id| (id.clone(), w.owners.get(id).cloned().flatten()))
+                .collect(),
             inactive_animation: Default::default(),
             lead_ticks: c.lead_ticks,
             cancel_input: c.cancel_input.clone(),
@@ -189,7 +407,15 @@ pub fn shell(w: &Arc<World>, id: &str) -> Result<Project> {
     }
     Ok(Project {
         game,
-        scene: crate::Scene { schema: p.scene.schema, scene: id.into(), entities, instances: Map::new(), prefabs: p.scene.prefabs.clone(), prefab_trees: p.scene.prefab_trees.clone(), recipes: Map::new() },
+        scene: crate::Scene {
+            schema: p.scene.schema,
+            scene: id.into(),
+            entities,
+            instances: Map::new(),
+            prefabs: p.scene.prefabs.clone(),
+            prefab_trees: p.scene.prefab_trees.clone(),
+            recipes: Map::new(),
+        },
         documents: p.documents.clone(),
         assets: p.assets.clone(),
         kits: p.kits.clone(),

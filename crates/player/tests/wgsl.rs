@@ -7,6 +7,7 @@ fn validate_shaders() {
     for file in [
         "visibility",
         "refinement",
+        "vis_raster",
         "probes",
         "main",
         "screen",

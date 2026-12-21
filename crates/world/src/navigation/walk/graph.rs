@@ -54,7 +54,7 @@ impl Link {
     // Reserve the portal for this link even if a narrow doorway also has
     // ordinary floor polygons below it. One-way links cannot be bypassed
     // through the same aperture by stepping to an adjacent cell.
-    fn crosses(&self, a: Point, b: Point, radius: f32) -> bool {
+    pub(super) fn crosses(&self, a: Point, b: Point, radius: f32) -> bool {
         let m = (horizontal(self.from) + horizontal(self.to)) * 0.5;
         let y = (self.from[1] + self.to[1]) * 0.5;
         if (a[1] - y).abs().min((b[1] - y).abs()) > 1. {
@@ -270,8 +270,8 @@ impl Layer {
         }
     }
 
-    fn compatible(&self, anchor: &Span, other: &Span) -> bool {
-        other.poly == u32::MAX
+    fn compatible_poly(&self, anchor: &Span, other: &Span, other_poly: u32) -> bool {
+        other_poly == u32::MAX
             && anchor.support == other.support
             && Vec3::from(anchor.normal).dot(Vec3::from(other.normal)) > 0.99999
             && (height(anchor, other.at[0], other.at[2]) - other.at[1]).abs() <= 0.002
@@ -282,17 +282,17 @@ impl Layer {
             .iter()
             .any(|e| e.to == to && e.sides.is_none() && e.link.is_none())
     }
-    fn extend(&self, anchor: &Span, from: Cell, dx: i32, dz: i32) -> Option<Cell> {
+    fn extend_poly(&self, anchor: &Span, from: Cell, dx: i32, dz: i32, polys: &[u32]) -> Option<Cell> {
         let source = &self.spans[from as usize];
         let column = self.grid.offset(source.column, dx, dz)?;
         source.edges.iter().find_map(|e| {
             let v = &self.spans[e.to as usize];
-            (v.column == column && e.link.is_none() && self.compatible(anchor, v)).then_some(e.to)
+            (v.column == column && e.link.is_none() && self.compatible_poly(anchor, v, polys[e.to as usize])).then_some(e.to)
         })
     }
-    pub fn merge(&mut self) {
+    pub(super) fn compute_merge(&self) -> bake::Merged {
         if !self.profile.medium.is_walk() {
-            return;
+            return bake::Merged { polygons: vec![], portals: vec![], polys: vec![u32::MAX; self.spans.len()] };
         }
         let [dx, dz] = self.grid.spacing;
         // Column by column, highest floor first: the order the bake numbers
@@ -302,14 +302,16 @@ impl Layer {
         for (at, &k) in order.iter().enumerate() {
             place[k as usize] = at as u32;
         }
+        let mut polys = vec![u32::MAX; self.spans.len()];
+        let mut polygons = vec![];
         for &i in &order {
             let i = i as usize;
             let anchor = &self.spans[i];
-            if anchor.poly != u32::MAX {
+            if polys[i] != u32::MAX {
                 continue;
             }
             let mut cells = vec![i as Cell];
-            while let Some(next) = self.extend(anchor, *cells.last().unwrap(), 1, 0) {
+            while let Some(next) = self.extend_poly(anchor, *cells.last().unwrap(), 1, 0, &polys) {
                 cells.push(next)
             }
             let w = cells.len();
@@ -317,7 +319,7 @@ impl Layer {
             'rows: loop {
                 tail.clear();
                 for &above in &cells[cells.len() - w..] {
-                    let Some(next) = self.extend(anchor, above, 0, 1) else {
+                    let Some(next) = self.extend_poly(anchor, above, 0, 1, &polys) else {
                         break 'rows;
                     };
                     if tail.last().is_some_and(|&prev| !self.joined(prev, next)) {
@@ -334,22 +336,24 @@ impl Layer {
             let b = last.at[2] + dz * 0.5;
             let corners =
                 [[l, n], [l, b], [r, b], [r, n]].map(|[x, z]| [x, height(anchor, x, z), z]);
-            let id = self.polygons.len() as u32;
-            self.polygons.push(Polygon {
+            let id = polygons.len() as u32;
+            polygons.push(Polygon {
                 id,
                 corners,
                 cells: cells.len(),
                 normal: anchor.normal,
-                support: anchor.support.clone(),
+                support: anchor.support.to_string(),
                 neighbors: vec![],
             });
             for cell in cells {
-                self.spans[cell as usize].poly = id
+                polys[cell as usize] = id
             }
         }
+        let mut portals = vec![];
         let mut pairs = BTreeSet::new();
         for &i in &order {
             let a = &self.spans[i as usize];
+            let a_poly = polys[i as usize];
             let mut plain = a.edges.iter().filter(|e| e.link.is_none() && e.sides.is_none()).collect::<Vec<_>>();
             plain.sort_by_key(|e| place[e.to as usize]);
             for edge in plain {
@@ -357,7 +361,8 @@ impl Layer {
                     continue;
                 }
                 let b = &self.spans[edge.to as usize];
-                if a.poly == b.poly {
+                let b_poly = polys[edge.to as usize];
+                if a_poly == b_poly {
                     continue;
                 }
                 let mid = (Vec3::from(a.at) + Vec3::from(b.at)) * 0.5;
@@ -366,18 +371,62 @@ impl Layer {
                 } else {
                     vec3(0., 0., dz * 0.5)
                 };
-                self.portals.push(Portal {
-                    polygons: [a.poly, b.poly],
+                portals.push(Portal {
+                    polygons: [a_poly, b_poly],
                     spans: [i, edge.to],
                     points: [(mid - side).to_array(), (mid + side).to_array()],
                 });
-                pairs.insert((a.poly, b.poly));
-                pairs.insert((b.poly, a.poly));
+                pairs.insert((a_poly, b_poly));
+                pairs.insert((b_poly, a_poly));
             }
         }
         for (from, to) in pairs {
-            self.polygons[from as usize].neighbors.push(to)
+            polygons[from as usize].neighbors.push(to)
+        }
+        bake::Merged { polygons, portals, polys }
+    }
+    pub fn merge(&mut self) {
+        self.lazy.clear();
+        if !self.profile.medium.is_walk() {
+            return;
+        }
+        let merged = self.compute_merge();
+        self.polygons = merged.polygons;
+        self.portals = merged.portals;
+        for (s, p) in self.spans.iter_mut().zip(merged.polys) {
+            s.poly = p;
         }
         self.stats.portals = self.portals.len();
+    }
+    fn lazy_merged(&self) -> Option<&bake::Merged> {
+        if !self.polygons.is_empty() || !self.profile.medium.is_walk() || self.spans.is_empty() {
+            return None;
+        }
+        Some(self.lazy.0.get_or_init(|| self.compute_merge()))
+    }
+    pub(super) fn polygons(&self) -> &[Polygon] {
+        match self.lazy_merged() {
+            Some(m) => &m.polygons,
+            None => &self.polygons,
+        }
+    }
+    pub(super) fn portals(&self) -> &[Portal] {
+        match self.lazy_merged() {
+            Some(m) => &m.portals,
+            None => &self.portals,
+        }
+    }
+    pub(super) fn poly_of(&self, id: Cell) -> u32 {
+        match self.lazy_merged() {
+            Some(m) => m.polys[id as usize],
+            None => self.spans[id as usize].poly,
+        }
+    }
+    pub(super) fn stats_view(&self) -> bake::Stats {
+        let mut s = self.stats.clone();
+        if s.portals == 0 && self.profile.medium.is_walk() && !self.spans.is_empty() {
+            s.portals = self.portals().len();
+        }
+        s
     }
 }

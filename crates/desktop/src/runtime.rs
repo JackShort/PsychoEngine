@@ -167,10 +167,694 @@ enum Loaded {
     Material { slot: u32, edge: u32, extra: bool },
     Background,
     /// A virtual page's masked tiles, prepared in the renderer's block format.
-    Virtual { slot: u32, name: String, mask: u32, format: u32 },
+    Virtual {
+        slot: u32,
+        name: String,
+        cache_key: String,
+        vgen: u64,
+        from_cache: bool,
+    },
 }
 /// Virtual page jobs at once, apart from the mesh and material stream.
 const VIRTUAL_JOBS: usize = 2;
+/// Bounded compressed virtual-page cache (16 MiB), cleared on every level
+/// change, reconnect, live swap or rollback.
+const VIRTUAL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Parse a manifest path for a virtual material page:
+/// `materials/<slot>-v<level>-<x>-<y>.mat` or
+/// `levels/<20-lower-hex>/materials/<slot>-v<level>-<x>-<y>.mat`.
+pub fn parse_virtual_page_name(name: &str) -> Option<(String, u32, u32, u32, u32)> {
+    let (prefix, rest) = if let Some(after) = name.strip_prefix("levels/") {
+        let (hex, tail) = after.split_once('/')?;
+        if hex.len() != 20
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        (format!("levels/{hex}/"), tail)
+    } else {
+        (String::new(), name)
+    };
+    let stem = rest.strip_prefix("materials/")?.strip_suffix(".mat")?;
+    let (slot_s, coords) = stem.split_once("-v")?;
+    let mut parts = coords.split('-');
+    let level_s = parts.next()?;
+    let x_s = parts.next()?;
+    let y_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_u32 = |s: &str| {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            None
+        } else {
+            s.parse::<u32>().ok()
+        }
+    };
+    Some((
+        prefix,
+        parse_u32(slot_s)?,
+        parse_u32(level_s)?,
+        parse_u32(x_s)?,
+        parse_u32(y_s)?,
+    ))
+}
+
+/// True for any manifest key that looks like a virtual page (used to catch
+/// malformed entries during swap preflight rather than ignoring them).
+fn looks_like_virtual_page(name: &str) -> bool {
+    let tail = name
+        .strip_prefix("levels/")
+        .and_then(|rest| rest.split_once('/').map(|(_, t)| t))
+        .unwrap_or(name);
+    tail.starts_with("materials/") && tail.ends_with(".mat") && tail.contains("-v")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VirtualTransferStats {
+    pub requested: u64,
+    pub fetched: u64,
+    pub fetched_bytes: u64,
+    pub decoded: u64,
+    pub hits: u64,
+    pub failed: u64,
+    pub applied: u64,
+    pub dropped_stale: u64,
+    pub cache_resets: u64,
+    pub peak_cached: usize,
+}
+
+/// Manages virtual material page requests, bounded compressed LRU caching,
+/// generation fencing across level changes / live swaps / rollbacks, and
+/// failure suppression to prevent retry storms.
+pub struct VirtualPageStream {
+    generation: u64,
+    pending: HashSet<String>,
+    failed: HashSet<String>,
+    ready: VecDeque<(u32, String, Vec<u8>)>,
+    active: usize,
+    cache: VecDeque<(String, Vec<u8>)>,
+    cached_bytes: usize,
+    cache_limit: usize,
+    pub stats: VirtualTransferStats,
+}
+
+impl Default for VirtualPageStream {
+    fn default() -> Self {
+        Self::new(VIRTUAL_CACHE_BYTES)
+    }
+}
+
+impl VirtualPageStream {
+    pub fn new(cache_limit: usize) -> Self {
+        Self {
+            generation: 0,
+            pending: HashSet::new(),
+            failed: HashSet::new(),
+            ready: VecDeque::new(),
+            active: 0,
+            cache: VecDeque::new(),
+            cached_bytes: 0,
+            cache_limit,
+            stats: VirtualTransferStats::default(),
+        }
+    }
+
+    pub fn page_file(slot: u32, level: u32, x: u32, y: u32) -> String {
+        format!("materials/{slot}-v{level}-{x}-{y}.mat")
+    }
+
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    #[cfg(test)]
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    #[cfg(test)]
+    pub fn cached_pages(&self) -> usize {
+        self.cache.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_failed(&self, file: &str) -> bool {
+        self.failed.contains(file)
+    }
+
+    /// Fence all in-flight work and drop cached/pending/failed pages. Called on
+    /// reconnect, level changes, live swaps, and rollbacks so reused slot IDs
+    /// can never receive stale tiles from a previous build.
+    pub fn reset(&mut self) -> u64 {
+        self.generation += 1;
+        self.pending.clear();
+        self.failed.clear();
+        self.ready.clear();
+        self.cache.clear();
+        self.cached_bytes = 0;
+        self.stats.cache_resets += 1;
+        self.generation
+    }
+
+    /// Resolve a renderer page request against the active bundle manifest.
+    /// Returns `(relative_file, full_manifest_key)` when eligible to dispatch.
+    /// A page absent from the active bundle is marked failed once so the loop
+    /// never spawns repeated loader threads for it.
+    pub fn resolve_request(
+        &mut self,
+        bundle: &Bundle,
+        level_prefix: &str,
+        slot: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+    ) -> Option<(String, String)> {
+        let file = Self::page_file(slot, level, x, y);
+        if self.pending.contains(&file) || self.failed.contains(&file) {
+            return None;
+        }
+        let full = format!("{level_prefix}{file}");
+        if !bundle.has(&full) {
+            self.failed.insert(file);
+            self.stats.failed += 1;
+            return None;
+        }
+        Some((file, full))
+    }
+
+    pub fn cache_get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let pos = self.cache.iter().position(|(k, _)| k == key)?;
+        let (k, bytes) = self.cache.remove(pos)?;
+        let copy = bytes.clone();
+        self.cache.push_back((k, bytes));
+        self.stats.hits += 1;
+        Some(copy)
+    }
+
+    pub fn cache_store(&mut self, key: String, bytes: Vec<u8>) {
+        if self.cache_limit == 0 || bytes.len() > self.cache_limit {
+            return;
+        }
+        if let Some(pos) = self.cache.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = self.cache.remove(pos) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(old.len());
+            }
+        }
+        while self.cached_bytes + bytes.len() > self.cache_limit {
+            let Some((_, evicted)) = self.cache.pop_front() else {
+                break;
+            };
+            self.cached_bytes = self.cached_bytes.saturating_sub(evicted.len());
+        }
+        self.cached_bytes += bytes.len();
+        self.stats.peak_cached = self.stats.peak_cached.max(self.cached_bytes);
+        self.cache.push_back((key, bytes));
+    }
+
+    pub fn begin_job(&mut self, file: String) -> u64 {
+        self.pending.insert(file);
+        self.active += 1;
+        self.stats.requested += 1;
+        self.generation
+    }
+
+    /// Record completion of a background virtual-page decode job. Returns an
+    /// error string only for current-generation failures; stale completions are
+    /// silently discarded and counted in `dropped_stale`.
+    pub fn finish_job(
+        &mut self,
+        vgen: u64,
+        slot: u32,
+        file: String,
+        cache_key: String,
+        raw_bytes: Option<Vec<u8>>,
+        result: Res<Vec<u8>>,
+    ) -> Option<String> {
+        self.active = self.active.saturating_sub(1);
+        if vgen != self.generation {
+            self.stats.dropped_stale += 1;
+            return None;
+        }
+        match result {
+            Ok(packet) => {
+                if let Some(raw) = raw_bytes {
+                    self.stats.fetched += 1;
+                    self.stats.fetched_bytes += raw.len() as u64;
+                    self.cache_store(cache_key, raw);
+                }
+                self.stats.decoded += 1;
+                self.ready.push_back((slot, file, packet));
+                None
+            }
+            Err(e) => {
+                self.pending.remove(&file);
+                self.failed.insert(file);
+                self.stats.failed += 1;
+                Some(e)
+            }
+        }
+    }
+
+    pub fn take_ready(&mut self) -> Option<(u32, String, Vec<u8>)> {
+        let (slot, file, packet) = self.ready.pop_front()?;
+        self.pending.remove(&file);
+        Some((slot, file, packet))
+    }
+
+    pub fn mark_applied(&mut self) {
+        self.stats.applied += 1;
+    }
+
+    /// Record a GPU upload failure so the renderer does not request the same
+    /// broken page on every subsequent frame.
+    pub fn mark_apply_failed(&mut self, file: String) {
+        self.pending.remove(&file);
+        self.failed.insert(file);
+        self.stats.failed += 1;
+    }
+
+    pub fn report(&self) -> Value {
+        json!({
+            "requested": self.stats.requested,
+            "fetched": self.stats.fetched,
+            "fetchedBytes": self.stats.fetched_bytes,
+            "decoded": self.stats.decoded,
+            "hits": self.stats.hits,
+            "failed": self.stats.failed,
+            "applied": self.stats.applied,
+            "droppedStale": self.stats.dropped_stale,
+            "cacheResets": self.stats.cache_resets,
+            "peakCached": self.stats.peak_cached,
+            "cachedBytes": self.cached_bytes,
+            "cachedPages": self.cache.len(),
+            "limit": self.cache_limit,
+            "active": self.active,
+            "ready": self.ready.len(),
+            "failedPages": self.failed.len(),
+        })
+    }
+}
+
+/// Options controlling a desktop live swap from one sealed build to another.
+#[derive(Clone, Debug)]
+pub struct LiveSwapOptions {
+    pub pose_mode: String,
+    pub keep_collider: bool,
+    pub expected_tick: Option<u32>,
+    pub params: Option<Map<String, Value>>,
+    pub preview_params: bool,
+    pub clear_preview: Vec<String>,
+}
+impl Default for LiveSwapOptions {
+    fn default() -> Self {
+        Self {
+            pose_mode: "preserve".into(),
+            keep_collider: false,
+            expected_tick: None,
+            params: None,
+            preview_params: false,
+            clear_preview: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DesktopSwapStep {
+    MaterialSwap,
+    ModelSwap { keep_collider: bool },
+    SceneSwap { pose_mode: String },
+    ProgramSwap,
+    UiSwap,
+    ParamSwap {
+        values: Map<String, Value>,
+        preview: bool,
+        clear_preview: Vec<String>,
+    },
+}
+impl DesktopSwapStep {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MaterialSwap => "materialSwap",
+            Self::ModelSwap { .. } => "modelSwap",
+            Self::SceneSwap { .. } => "sceneSwap",
+            Self::ProgramSwap => "programSwap",
+            Self::UiSwap => "uiSwap",
+            Self::ParamSwap { .. } => "paramSwap",
+        }
+    }
+}
+
+/// Classification and compatibility check between two sealed desktop bundles.
+#[derive(Clone, Debug)]
+pub struct DesktopSwapPlan {
+    pub from_build: String,
+    pub to_build: String,
+    pub compatible: bool,
+    pub restart_required: bool,
+    pub steps: Vec<DesktopSwapStep>,
+    pub issues: Vec<String>,
+    pub virtual_pages_changed: bool,
+    pub virtual_page_count: usize,
+}
+impl DesktopSwapPlan {
+    pub fn between(current: &Bundle, next: &Bundle, options: &LiveSwapOptions) -> Self {
+        let mut issues = Vec::new();
+        let mut steps = Vec::new();
+        let mut restart_required = false;
+
+        if let Err(why) = world::PoseMode::parse(&options.pose_mode) {
+            issues.push(format!("invalid poseMode: {why}"));
+        }
+
+        let cur_renderer = current.manifest["renderer"].as_str().unwrap_or("spatial");
+        let next_renderer = next.manifest["renderer"].as_str().unwrap_or("spatial");
+        if cur_renderer != next_renderer {
+            restart_required = true;
+            issues.push("Renderer mode changed (spatial vs planar); restart required".into());
+        }
+
+        // Validate virtual texture page entries in `next` and diff against `current`.
+        let mut virtual_page_count = 0usize;
+        let mut virtual_pages_changed = false;
+        let mut cur_virtual = HashSet::new();
+        for name in current.files().keys() {
+            if parse_virtual_page_name(name).is_some() {
+                cur_virtual.insert(name.as_str());
+            }
+        }
+        for (name, pin) in next.files() {
+            if looks_like_virtual_page(name) {
+                if parse_virtual_page_name(name).is_none() || pin.bytes == 0 {
+                    issues.push(format!("Malformed virtual texture page entry: {name}"));
+                    continue;
+                }
+                virtual_page_count += 1;
+                if current.sha256(name) != next.sha256(name) {
+                    virtual_pages_changed = true;
+                }
+            }
+        }
+        if cur_virtual.iter().any(|name| !next.has(name)) {
+            virtual_pages_changed = true;
+        }
+
+        let world_changed = current.sha256("world.json") != next.sha256("world.json");
+        if world_changed {
+            match (
+                current.text("world.json").map(|t| parse(&t)),
+                next.text("world.json").map(|t| parse(&t)),
+            ) {
+                (Ok(a), Ok(b)) if a.is_object() && b.is_object() => {
+                    let ga = &a["game"];
+                    let gb = &b["game"];
+                    let armies = |g: &Value| g["armies"].as_array().map_or(0, Vec::len);
+                    if ga["id"] != gb["id"]
+                        || ga["scene"] != gb["scene"]
+                        || ga["play"].is_object() != gb["play"].is_object()
+                        || armies(ga) != armies(gb)
+                    {
+                        restart_required = true;
+                        issues.push(
+                            "Game identity, scene ID or simulation mode changed; restart required"
+                                .into(),
+                        );
+                    }
+                    if ga["gpu"] != gb["gpu"] {
+                        restart_required = true;
+                        issues.push("Custom GPU pipeline graph changed; restart required".into());
+                    }
+                    if ga["packageLock"] != gb["packageLock"] {
+                        restart_required = true;
+                        issues.push(
+                            "Installed plugin package lock changed; restart required".into(),
+                        );
+                    }
+                }
+                _ => {
+                    restart_required = true;
+                    issues.push("Could not read world.json for live swap compatibility check".into());
+                }
+            }
+        }
+
+        let foundation_changed = current.sha256("scenery/foundation.mesh")
+            != next.sha256("scenery/foundation.mesh");
+        let scenery_changed = current.sha256("scenery.json") != next.sha256("scenery.json");
+        let sky_changed = current.sha256("world.sky") != next.sha256("world.sky");
+        let any_material_changed = virtual_pages_changed
+            || current
+                .files()
+                .keys()
+                .chain(next.files().keys())
+                .filter(|k| k.starts_with("materials/") || k.contains("/materials/"))
+                .any(|k| current.sha256(k) != next.sha256(k));
+
+        if world_changed {
+            steps.push(DesktopSwapStep::SceneSwap {
+                pose_mode: options.pose_mode.clone(),
+            });
+        } else if foundation_changed {
+            steps.push(DesktopSwapStep::ModelSwap {
+                keep_collider: options.keep_collider,
+            });
+        } else if scenery_changed || sky_changed || any_material_changed {
+            steps.push(DesktopSwapStep::MaterialSwap);
+        }
+
+        let code_changed = current.sha256("orders.psbc") != next.sha256("orders.psbc");
+        if code_changed {
+            if next.has("orders.psbc") && next.has("world.json") {
+                steps.push(DesktopSwapStep::ProgramSwap);
+            } else {
+                restart_required = true;
+                issues.push("Target build is missing orders.psbc or world.json; restart required".into());
+            }
+        }
+
+        let ui_changed = current.sha256("interface.pui") != next.sha256("interface.pui");
+        if ui_changed {
+            if next.has("interface.pui") {
+                steps.push(DesktopSwapStep::UiSwap);
+            } else {
+                restart_required = true;
+                issues.push("Target build omits portable interface.pui; restart required".into());
+            }
+        }
+
+        let has_params = options.params.as_ref().is_some_and(|m| !m.is_empty())
+            || !options.clear_preview.is_empty();
+        if has_params {
+            steps.push(DesktopSwapStep::ParamSwap {
+                values: options.params.clone().unwrap_or_default(),
+                preview: options.preview_params,
+                clear_preview: options.clear_preview.clone(),
+            });
+        }
+
+        Self {
+            from_build: current.build().to_string(),
+            to_build: next.build().to_string(),
+            compatible: issues.is_empty(),
+            restart_required,
+            steps,
+            issues,
+            virtual_pages_changed,
+            virtual_page_count,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "fromBuild": self.from_build,
+            "build": self.to_build,
+            "compatible": self.compatible,
+            "restartRequired": self.restart_required,
+            "steps": self.steps.iter().map(DesktopSwapStep::kind).collect::<Vec<_>>(),
+            "issues": self.issues,
+            "virtualTexture": {
+                "changed": self.virtual_pages_changed,
+                "pages": self.virtual_page_count,
+            }
+        })
+    }
+}
+
+trait ParamHost {
+    fn describe_params(&self) -> Value;
+    fn set_param(&mut self, name: &str, value_json: &str) -> Res<()>;
+    fn set_param_preview(&mut self, name: &str, value_json: &str) -> Res<()>;
+    fn clear_param_preview(&mut self, name: &str);
+    fn tick(&self) -> u32;
+}
+
+impl ParamHost for Game {
+    fn describe_params(&self) -> Value {
+        parse(&Game::describe_params(self))
+    }
+    fn set_param(&mut self, name: &str, value_json: &str) -> Res<()> {
+        Game::set_param(self, name, value_json).map(|_| ())
+    }
+    fn set_param_preview(&mut self, name: &str, value_json: &str) -> Res<()> {
+        Game::set_param_preview(self, name, value_json)
+    }
+    fn clear_param_preview(&mut self, name: &str) {
+        Game::clear_param_preview(self, name)
+    }
+    fn tick(&self) -> u32 {
+        Game::tick(self)
+    }
+}
+
+fn apply_params_with_host(
+    host: &mut dyn ParamHost,
+    values: &Map<String, Value>,
+    preview: bool,
+    clear_preview: &[String],
+) -> Res<Value> {
+    let before = host.describe_params()["params"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let cleared: HashSet<&str> = clear_preview.iter().map(String::as_str).collect();
+    let mut cleared_prior: Vec<(String, Value)> = Vec::new();
+    for name in clear_preview {
+        if let Some(prev) = before.get(name)
+            && prev["source"] == "preview"
+        {
+            cleared_prior.push((name.clone(), prev["value"].clone()));
+        }
+        host.clear_param_preview(name);
+    }
+    let mut applied: Vec<String> = Vec::new();
+    let mut rollback = Map::new();
+    let mut to_clear: Vec<String> = Vec::new();
+    let mut failure: Option<String> = None;
+    for (name, val) in values {
+        if cleared.contains(name.as_str()) {
+            continue;
+        }
+        if let Some(prev) = before.get(name) {
+            rollback.insert(name.clone(), prev["value"].clone());
+            if preview && prev["source"] != "preview" {
+                to_clear.push(name.clone());
+            }
+        }
+        let encoded = val.to_string();
+        let res = if preview {
+            host.set_param_preview(name, &encoded)
+        } else {
+            host.set_param(name, &encoded)
+        };
+        match res {
+            Ok(()) => applied.push(name.clone()),
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = failure {
+        for name in applied.iter().rev() {
+            if to_clear.contains(name) {
+                host.clear_param_preview(name);
+            } else if let Some(prev_val) = rollback.get(name) {
+                let encoded = prev_val.to_string();
+                let _ = if preview {
+                    host.set_param_preview(name, &encoded)
+                } else {
+                    host.set_param(name, &encoded)
+                };
+            }
+        }
+        for (name, prev_val) in cleared_prior.into_iter().rev() {
+            let _ = host.set_param_preview(&name, &prev_val.to_string());
+        }
+        return Err(err);
+    }
+    Ok(json!({
+        "applied": applied,
+        "preview": preview,
+        "tick": host.tick(),
+        "rollback": rollback,
+        "clearPreview": to_clear,
+    }))
+}
+
+/// Apply runtime parameters (persistent or preview) atomically to `game`.
+/// If any write fails mid-batch, all earlier writes and cleared previews are
+/// restored in reverse order before returning the error.
+pub fn apply_params_to_game(
+    game: &mut Game,
+    values: &Map<String, Value>,
+    preview: bool,
+    clear_preview: &[String],
+) -> Res<Value> {
+    apply_params_with_host(game, values, preview, clear_preview)
+}
+
+/// Execute planned desktop swap steps in order and roll back earlier steps in
+/// reverse order if any later step fails.
+fn execute_desktop_steps<C, A, R>(
+    ctx: &mut C,
+    steps: &[DesktopSwapStep],
+    mut apply: A,
+    mut rollback: R,
+) -> Res<Vec<(DesktopSwapStep, Value)>>
+where
+    A: FnMut(&mut C, &DesktopSwapStep) -> Res<Value>,
+    R: FnMut(&mut C, &DesktopSwapStep, &Value) -> Res<Value>,
+{
+    let mut applied: Vec<(DesktopSwapStep, Value)> = Vec::new();
+    for step in steps {
+        match apply(ctx, step) {
+            Ok(res) => applied.push((step.clone(), res)),
+            Err(err) => {
+                let mut rollback_errors = Vec::new();
+                for (prev_step, prev_res) in applied.iter().rev() {
+                    if let Err(rb_err) = rollback(ctx, prev_step, prev_res) {
+                        rollback_errors.push(format!("{}: {rb_err}", prev_step.kind()));
+                    }
+                }
+                if rollback_errors.is_empty() {
+                    return Err(format!(
+                        "Live swap failed on {} and rolled back cleanly: {err}",
+                        step.kind()
+                    ));
+                }
+                return Err(format!(
+                    "Live swap failed on {} with rollback errors ({}): {err}",
+                    step.kind(),
+                    rollback_errors.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(applied)
+}
+
+/// Run an already-ready native wgpu async replacement future to completion.
+fn poll_now<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        std::thread::yield_now();
+    }
+}
+
+struct SwapCheckpoint {
+    bundle: Bundle,
+    param_rollback: Option<Map<String, Value>>,
+    clear_preview: Vec<String>,
+    preview_params: bool,
+    keep_collider: bool,
+}
 struct Item {
     /// A page id, or `-1 - slot` for a material layer.
     id: i64,
@@ -230,19 +914,18 @@ pub struct Runtime {
     failed: HashSet<i64>,
     complete: VecDeque<Item>,
     requests: Vec<MaterialRequest>,
-    /// Virtual pages in flight or prepared, failed pages, prepared tiles.
-    virtual_pending: HashSet<String>,
-    virtual_failed: HashSet<String>,
-    virtual_ready: VecDeque<(u32, String, Vec<u8>)>,
-    virtual_active: usize,
+    /// Virtual material page streamer (LRU compressed cache + generation fencing).
+    virtual_pages: VirtualPageStream,
     background: bool,
     active: usize,
-    tx: Sender<(u64, Loaded, Res<Vec<u8>>)>,
-    rx: Receiver<(u64, Loaded, Res<Vec<u8>>)>,
+    tx: Sender<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
+    rx: Receiver<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     events: Vec<Event>,
     origin: Instant,
     /// Live occlusion under graphMix.spatial, opened once the mixer's graphs are ready.
     pub occlusion: Option<crate::audio::occlusion::Occlusion>,
+    /// Rollback stack for desktop live swaps.
+    swap_history: Vec<SwapCheckpoint>,
 }
 
 pub struct World {
@@ -354,10 +1037,7 @@ impl Runtime {
             failed: HashSet::new(),
             complete: VecDeque::new(),
             requests: vec![],
-            virtual_pending: HashSet::new(),
-            virtual_failed: HashSet::new(),
-            virtual_ready: VecDeque::new(),
-            virtual_active: 0,
+            virtual_pages: VirtualPageStream::default(),
             background: false,
             active: 0,
             tx,
@@ -365,6 +1045,7 @@ impl Runtime {
             events: vec![],
             origin: Instant::now(),
             occlusion: None,
+            swap_history: vec![],
             bundle,
         };
         if !this.source["game"]["play"]["levels"].is_null() {
@@ -431,9 +1112,7 @@ impl Runtime {
         // state belongs to the previous material set and is never inherited.
         self.complete.clear();
         self.background = false;
-        self.virtual_pending.clear();
-        self.virtual_failed.clear();
-        self.virtual_ready.clear();
+        self.virtual_pages.reset();
         self.generation += 1;
         self.generation
     }
@@ -652,7 +1331,7 @@ impl Runtime {
     }
     /// Reconsider outstanding layers at dispatch, after the actual camera
     /// and poses have been submitted.
-    fn next_material(&mut self) -> MaterialRequest {
+    fn next_material(&mut self, allow_extra: bool) -> Option<MaterialRequest> {
         let coverage = self
             .view
             .as_mut()
@@ -669,9 +1348,9 @@ impl Runtime {
             .filter(|l| !l.extra)
             .map(|l| l.slot)
             .collect();
-        let (mut best, mut tier, mut score, mut tie) = (0usize, -1i32, -1f64, -1i32);
+        let (mut best, mut tier, mut score, mut tie) = (None::<usize>, -1i32, -1f64, -1i32);
         for (i, layer) in self.requests.iter().enumerate() {
-            if layer.extra && pending.contains(&layer.slot) {
+            if layer.extra && (!allow_extra || pending.contains(&layer.slot)) {
                 continue;
             }
             let projected = coverage.get(layer.slot as usize).copied().unwrap_or(0.) as f64;
@@ -696,16 +1375,13 @@ impl Runtime {
             if layer_tier > tier
                 || (layer_tier == tier && (area > score || (area == score && category > tie)))
             {
-                (best, tier, score, tie) = (i, layer_tier, area, category);
+                (best, tier, score, tie) = (Some(i), layer_tier, area, category);
             }
         }
-        self.requests.remove(best)
+        best.map(|i| self.requests.remove(i))
     }
     fn load(&mut self, name: String, kind: Loaded) {
-        match kind {
-            Loaded::Virtual { .. } => self.virtual_active += 1,
-            _ => self.active += 1,
-        }
+        self.active += 1;
         let tx = self.tx.clone();
         let generation = self.generation;
         let job = self.bundle.job(&name);
@@ -717,28 +1393,80 @@ impl Runtime {
                     Loaded::Material { .. } => player::prepare_tile(&bytes),
                     Loaded::Background => player::prepare_background(&bytes),
                     Loaded::Page(_) => Ok(bytes),
-                    Loaded::Virtual { mask, format, .. } => player::prepare_virtual_page(&bytes, mask, format),
+                    Loaded::Virtual { .. } => unreachable!("virtual pages use load_virtual"),
                 }
             });
-            let _ = tx.send((generation, kind, result));
+            let _ = tx.send((generation, kind, None, result));
+        });
+    }
+    fn load_virtual(
+        &mut self,
+        slot: u32,
+        file: String,
+        full_name: String,
+        mask: u32,
+        format: u32,
+    ) {
+        let cached = self.virtual_pages.cache_get(&full_name);
+        let from_cache = cached.is_some();
+        let vgen = self.virtual_pages.begin_job(file.clone());
+        let tx = self.tx.clone();
+        let generation = self.generation;
+        let kind = Loaded::Virtual {
+            slot,
+            name: file,
+            cache_key: full_name.clone(),
+            vgen,
+            from_cache,
+        };
+        if let Some(bytes) = cached {
+            std::thread::spawn(move || {
+                let result = player::prepare_virtual_page(&bytes, mask, format);
+                let _ = tx.send((generation, kind, None, result));
+            });
+            return;
+        }
+        let job = self.bundle.job(&full_name);
+        std::thread::spawn(move || {
+            let (raw, result) = match job.and_then(|(reader, name, pin)| reader.read(&name, &pin)) {
+                Ok(bytes) => {
+                    let prepared = player::prepare_virtual_page(&bytes, mask, format);
+                    let raw = prepared.is_ok().then_some(bytes);
+                    (raw, prepared)
+                }
+                Err(e) => (None, Err(e)),
+            };
+            let _ = tx.send((generation, kind, raw, result));
         });
     }
     fn collect(&mut self) {
-        while let Ok((generation, kind, result)) = self.rx.try_recv() {
-            match kind {
-                Loaded::Virtual { .. } => self.virtual_active = self.virtual_active.saturating_sub(1),
-                _ => self.active = self.active.saturating_sub(1),
+        while let Ok((generation, kind, raw, result)) = self.rx.try_recv() {
+            if let Loaded::Virtual {
+                slot,
+                name,
+                cache_key,
+                vgen,
+                from_cache,
+            } = kind
+            {
+                let store_raw = (!from_cache).then_some(raw).flatten();
+                if let Some(err) = self
+                    .virtual_pages
+                    .finish_job(vgen, slot, name, cache_key, store_raw, result)
+                {
+                    self.notice(
+                        "Virtual material tiles unavailable. Keeping the resident maps.",
+                        err,
+                    );
+                }
+                continue;
             }
+            self.active = self.active.saturating_sub(1);
             if generation != self.generation {
                 continue;
             }
             match (kind, result) {
-                (Loaded::Virtual { slot, name, .. }, Ok(packet)) => self.virtual_ready.push_back((slot, name, packet)),
-                (Loaded::Virtual { name, .. }, Err(e)) => {
-                    self.virtual_pending.remove(&name);
-                    self.virtual_failed.insert(name);
-                    self.notice("Virtual material tiles unavailable. Keeping the resident maps.", e);
-                }
+                (Loaded::Virtual { .. }, _) => unreachable!(),
                 (Loaded::Page(id), Ok(bytes)) => self.complete.push_back(Item {
                     id: id as i64,
                     edge: 0,
@@ -819,12 +1547,13 @@ impl Runtime {
         }
         // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
         // stream first and keep at most one large decoded packet in flight.
-        let extra = self.requests.first().is_some_and(|r| r.extra);
-        let room = if extra { 1 } else { 2 };
-        if !self.requests.is_empty() && self.active < room && self.complete.len() < room {
-            let MaterialRequest { slot, edge, extra, .. } = self.next_material();
-            let name = format!("{}materials/{slot}-{edge}.mat", self.level_prefix);
-            self.load(name, Loaded::Material { slot, edge, extra });
+        if !self.requests.is_empty() && self.active < 2 && self.complete.len() < 2 {
+            let allow_extra = self.active == 0 && self.complete.is_empty();
+            if let Some(MaterialRequest { slot, edge, extra, .. }) = self.next_material(allow_extra)
+            {
+                let name = format!("{}materials/{slot}-{edge}.mat", self.level_prefix);
+                self.load(name, Loaded::Material { slot, edge, extra });
+            }
         }
         if self.background && self.requests.is_empty() && self.active == 0 && self.complete.is_empty() {
             self.background = false;
@@ -871,17 +1600,19 @@ impl Runtime {
         }
     }
     /// Hand one prepared virtual page to the renderer and start the pages
-    /// its tile feedback wants most, at most `VIRTUAL_JOBS` at once. Local
-    /// files need no compressed page cache.
+    /// its tile feedback wants most, at most `VIRTUAL_JOBS` at once.
     fn stream_virtual(&mut self) {
-        let Some(View::Spatial(r)) = &mut self.view else {
-            return;
-        };
-        if let Some((slot, name, packet)) = self.virtual_ready.pop_front() {
-            self.virtual_pending.remove(&name);
-            if let Err(e) = r.virtual_tiles(slot, &packet) {
-                self.notice("Virtual material tiles unavailable. Keeping the resident maps.", e);
+        if let Some((slot, name, packet)) = self.virtual_pages.take_ready() {
+            let Some(View::Spatial(r)) = &mut self.view else {
                 return;
+            };
+            match r.virtual_tiles(slot, &packet) {
+                Ok(_) => self.virtual_pages.mark_applied(),
+                Err(e) => {
+                    self.virtual_pages.mark_apply_failed(name);
+                    self.notice("Virtual material tiles unavailable. Keeping the resident maps.", e);
+                    return;
+                }
             }
         }
         let Some(View::Spatial(r)) = &self.view else {
@@ -889,17 +1620,17 @@ impl Runtime {
         };
         let (wanted, format) = (r.virtual_requests(), r.virtual_format());
         for page in wanted.chunks_exact(5) {
-            if self.virtual_active >= VIRTUAL_JOBS {
+            if self.virtual_pages.active() >= VIRTUAL_JOBS {
                 break;
             }
             let &[slot, level, x, y, mask] = page else { continue };
-            let file = format!("materials/{slot}-v{level}-{x}-{y}.mat");
-            if self.virtual_pending.contains(&file) || self.virtual_failed.contains(&file) {
+            let Some((file, full)) =
+                self.virtual_pages
+                    .resolve_request(&self.bundle, &self.level_prefix, slot, level, x, y)
+            else {
                 continue;
-            }
-            self.virtual_pending.insert(file.clone());
-            let name = format!("{}{file}", self.level_prefix);
-            self.load(name, Loaded::Virtual { slot, name: file, mask, format });
+            };
+            self.load_virtual(slot, file, full, mask, format);
         }
     }
     fn state(&mut self, all: bool, listener: Option<Value>) {
@@ -1190,7 +1921,12 @@ impl Runtime {
                 .then(|| self.source["game"]["scene"].as_str().unwrap_or_default().to_string());
             // The report reads the latest timestamp row without taking it,
             // so it goes before the rows are drained.
-            let report = view.report();
+            let mut report = view.report();
+            if report["virtualTexture"]["enabled"] == true
+                && let Some(vt) = report["virtualTexture"].as_object_mut()
+            {
+                vt.insert("transfer".into(), self.virtual_pages.report());
+            }
             self.events.push(Event::Statistics {
                 gpu: view.timings(),
                 report,
@@ -1322,5 +2058,880 @@ impl Runtime {
         let tick = self.game.command(&command.to_string())?;
         self.last_hud = -99;
         Ok(tick)
+    }
+
+    // Live-swap support: in-place material, model, scene, program, UI and
+    // runtime-parameter swaps with generation-fenced virtual-texture reset
+    // and automatic reverse rollback on failure.
+
+    pub fn swap_ui(&mut self, pack: Vec<u8>) -> Res<Value> {
+        if self.suspended {
+            return Err("Renderer is suspended".into());
+        }
+        let Some(view) = &mut self.view else {
+            return Err("Renderer is not ready".into());
+        };
+        let raw = view.interface_load(&pack)?;
+        self.interface = Some(pack);
+        self.must_refresh = true;
+        let mut out = parse(&raw);
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("tick".into(), json!(self.game.tick()));
+        }
+        Ok(out)
+    }
+
+    pub fn swap_params(
+        &mut self,
+        values: &Map<String, Value>,
+        preview: bool,
+        clear_preview: &[String],
+    ) -> Res<Value> {
+        let out = apply_params_to_game(&mut self.game, values, preview, clear_preview)?;
+        self.must_refresh = true;
+        Ok(out)
+    }
+
+    pub fn swap_program(
+        &mut self,
+        target: &Bundle,
+        from_rev: &str,
+        to_rev: &str,
+        expected_tick: Option<u32>,
+    ) -> Res<Value> {
+        let tick = self.game.tick();
+        if let Some(want) = expected_tick
+            && want != tick
+        {
+            return Err(format!("Program replacement tick mismatch. Current tick is {tick}"));
+        }
+        let world_text = target.text("world.json")?;
+        let code = target.read("orders.psbc")?;
+        let answer = parse(&self.game.reload_program(&world_text, &code, from_rev, to_rev)?);
+        self.source = parse(&world_text);
+        self.must_refresh = true;
+        Ok(json!({
+            "tick": self.game.tick(),
+            "previousBuild": self.bundle.build(),
+            "programBuild": target.build(),
+            "result": answer,
+        }))
+    }
+
+    pub fn swap_materials(
+        &mut self,
+        target: Bundle,
+        expected_tick: Option<u32>,
+    ) -> Res<Value> {
+        if self.suspended {
+            return Err("Renderer is suspended".into());
+        }
+        let tick = self.game.tick();
+        if let Some(want) = expected_tick
+            && want != tick
+        {
+            return Err(format!("Material replacement tick mismatch. Current tick is {tick}"));
+        }
+        let scenery_text = target.text("scenery.json")?;
+        let next_scenery = parse(&scenery_text);
+        let coarse = if target.has("materials/coarse.mat") {
+            Some(target.read("materials/coarse.mat")?)
+        } else {
+            None
+        };
+        let (answer, resident) = {
+            let Some(View::Spatial(r)) = &mut self.view else {
+                return Err("Material replacement requires the spatial renderer".into());
+            };
+            let raw = poll_now(r.replace_materials(
+                &self.game,
+                tick,
+                scenery_text.clone(),
+                coarse.clone().unwrap_or_default(),
+            ))?;
+            (parse(&raw), r.resident_materials())
+        };
+        let previous_build = self.bundle.build().to_string();
+        let next_build = target.build().to_string();
+        self.next_generation();
+        if let (Some(cur), Some(mats)) = (
+            self.scenery.as_object_mut(),
+            next_scenery.get("materials").cloned(),
+        ) {
+            cur.insert("materials".into(), mats);
+        } else {
+            self.scenery = next_scenery;
+        }
+        self.scenery_text = scenery_text;
+        self.coarse = coarse;
+        self.bundle = target;
+        self.queue_materials(Some(resident));
+        self.must_refresh = true;
+        Ok(json!({
+            "tick": tick,
+            "previousBuild": previous_build,
+            "materialBuild": next_build,
+            "result": answer,
+        }))
+    }
+
+    pub fn swap_models(
+        &mut self,
+        target: Bundle,
+        expected_tick: Option<u32>,
+        keep_collider: bool,
+    ) -> Res<Value> {
+        if self.suspended {
+            return Err("Renderer is suspended".into());
+        }
+        let tick = self.game.tick();
+        if let Some(want) = expected_tick
+            && want != tick
+        {
+            return Err(format!("Model replacement tick mismatch. Current tick is {tick}"));
+        }
+        let scenery_text = target.text("scenery.json")?;
+        let next_scenery = parse(&scenery_text);
+        let base = target.read("scenery/foundation.mesh")?;
+        let coarse = if target.has("materials/coarse.mat") {
+            Some(target.read("materials/coarse.mat")?)
+        } else {
+            None
+        };
+        let (answer, keep, resident) = {
+            let Some(View::Spatial(r)) = &mut self.view else {
+                return Err("Model replacement requires the spatial renderer".into());
+            };
+            let keep: Vec<u32> = parse(&r.report())["geometry"]["resident"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_u64().map(|n| n as u32))
+                .filter(|id| *id < 32)
+                .collect();
+            let raw = poll_now(r.replace_models(
+                &self.game,
+                tick,
+                scenery_text.clone(),
+                base.clone(),
+                coarse.clone().unwrap_or_default(),
+            ))?;
+            (parse(&raw), keep, r.resident_materials())
+        };
+        let previous_build = self.bundle.build().to_string();
+        let next_build = target.build().to_string();
+        self.next_generation();
+        self.arm = None;
+        self.arm_active = false;
+        self.scenery = next_scenery;
+        self.scenery_text = scenery_text;
+        self.base = base;
+        self.coarse = coarse;
+        self.bundle = target;
+        self.held.clear();
+        for id in keep {
+            self.held.insert(id);
+        }
+        self.failed.clear();
+        self.queue_materials(Some(resident));
+        self.must_refresh = true;
+        Ok(json!({
+            "tick": tick,
+            "previousBuild": previous_build,
+            "modelBuild": next_build,
+            "keepCollider": keep_collider,
+            "result": answer,
+        }))
+    }
+
+    pub fn swap_scene(
+        &mut self,
+        target: Bundle,
+        from_rev: &str,
+        to_rev: &str,
+        pose_mode: &str,
+        expected_tick: Option<u32>,
+    ) -> Res<Value> {
+        if self.suspended {
+            return Err("Renderer is suspended".into());
+        }
+        let tick = self.game.tick();
+        if let Some(want) = expected_tick
+            && want != tick
+        {
+            return Err(format!("Scene replacement tick mismatch. Current tick is {tick}"));
+        }
+        let world_text = target.text("world.json")?;
+        let scenery_text = target.text("scenery.json")?;
+        let next_scenery = parse(&scenery_text);
+        let base = target.read("scenery/foundation.mesh")?;
+        let coarse = if target.has("materials/coarse.mat") {
+            Some(target.read("materials/coarse.mat")?)
+        } else {
+            None
+        };
+        let sky = if target.has("world.sky") {
+            Some(target.read("world.sky")?)
+        } else {
+            None
+        };
+        let prev_world = self.source.to_string();
+        let game_answer = parse(&self.game.swap_scene(&world_text, from_rev, to_rev, pose_mode)?);
+        let gpu_result = {
+            let Some(View::Spatial(r)) = &mut self.view else {
+                let _ = self.game.swap_scene(&prev_world, to_rev, from_rev, "preserve");
+                return Err("Scene replacement requires the spatial renderer".into());
+            };
+            poll_now(r.replace_scene(
+                &self.game,
+                tick,
+                scenery_text.clone(),
+                base.clone(),
+                coarse.clone().unwrap_or_default(),
+                sky.clone().unwrap_or_default(),
+            ))
+            .map(|raw| (parse(&raw), r.resident_materials()))
+        };
+        let (gpu_answer, resident) = match gpu_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self.game.swap_scene(&prev_world, to_rev, from_rev, "preserve");
+                return Err(err);
+            }
+        };
+        let previous_build = self.bundle.build().to_string();
+        let next_build = target.build().to_string();
+        self.next_generation();
+        self.arm = None;
+        self.arm_active = false;
+        self.source = parse(&world_text);
+        self.scenery = next_scenery;
+        self.scenery_text = scenery_text;
+        self.base = base;
+        self.coarse = coarse;
+        if let Some(sky) = sky {
+            self.sky = Some(sky);
+        }
+        self.bundle = target;
+        self.held.clear();
+        self.held.insert(0);
+        self.failed.clear();
+        let cameras = lenses(&self.source["scene"]["entities"])
+            .into_iter()
+            .map(|(id, mut lens)| {
+                lens["id"] = json!(id);
+                lens
+            })
+            .collect();
+        self.events.push(Event::LevelCameras(cameras));
+        self.queue_materials(Some(resident));
+        self.must_refresh = true;
+        self.rebuild_level = true;
+        Ok(json!({
+            "tick": tick,
+            "previousBuild": previous_build,
+            "sceneBuild": next_build,
+            "poseMode": game_answer["poseMode"],
+            "epoch": game_answer["epoch"],
+            "result": gpu_answer,
+        }))
+    }
+
+    fn execute_live_swap(
+        &mut self,
+        target: Bundle,
+        options: LiveSwapOptions,
+        record_history: bool,
+    ) -> Res<Value> {
+        let plan = DesktopSwapPlan::between(&self.bundle, &target, &options);
+        if !plan.compatible {
+            return Err(format!("Incompatible live swap: {}", plan.to_json()));
+        }
+        if plan.steps.is_empty() {
+            return Ok(json!({
+                "fromBuild": plan.from_build,
+                "build": plan.to_build,
+                "tick": self.game.tick(),
+                "unchanged": true,
+                "applied": [],
+                "virtualTexture": {
+                    "changed": plan.virtual_pages_changed,
+                    "pages": plan.virtual_page_count,
+                },
+                "canRollback": !self.swap_history.is_empty(),
+            }));
+        }
+        let prev_bundle = self.bundle.clone();
+        let prev_interface = self.interface.clone();
+        let from_build = prev_bundle.build().to_string();
+        let to_build = target.build().to_string();
+        let applied = match execute_desktop_steps(
+            self,
+            &plan.steps,
+            |rt, step| match step {
+                DesktopSwapStep::MaterialSwap => {
+                    rt.swap_materials(target.clone(), options.expected_tick)
+                }
+                DesktopSwapStep::ModelSwap { keep_collider } => {
+                    rt.swap_models(target.clone(), options.expected_tick, *keep_collider)
+                }
+                DesktopSwapStep::SceneSwap { pose_mode } => rt.swap_scene(
+                    target.clone(),
+                    &from_build,
+                    &to_build,
+                    pose_mode,
+                    options.expected_tick,
+                ),
+                DesktopSwapStep::ProgramSwap => {
+                    rt.swap_program(&target, &from_build, &to_build, options.expected_tick)
+                }
+                DesktopSwapStep::UiSwap => target.read("interface.pui").and_then(|p| rt.swap_ui(p)),
+                DesktopSwapStep::ParamSwap {
+                    values,
+                    preview,
+                    clear_preview,
+                } => rt.swap_params(values, *preview, clear_preview),
+            },
+            |rt, prev_step, prev_res| match prev_step {
+                DesktopSwapStep::MaterialSwap => rt.swap_materials(prev_bundle.clone(), None),
+                DesktopSwapStep::ModelSwap { keep_collider } => {
+                    rt.swap_models(prev_bundle.clone(), None, *keep_collider)
+                }
+                DesktopSwapStep::SceneSwap { .. } => {
+                    rt.swap_scene(prev_bundle.clone(), &to_build, &from_build, "preserve", None)
+                }
+                DesktopSwapStep::ProgramSwap => {
+                    rt.swap_program(&prev_bundle, &to_build, &from_build, None)
+                }
+                DesktopSwapStep::UiSwap => match &prev_interface {
+                    Some(pack) => rt.swap_ui(pack.clone()),
+                    None => Ok(Value::Null),
+                },
+                DesktopSwapStep::ParamSwap { preview, .. } => {
+                    let prior = prev_res["rollback"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    let clear: Vec<String> = prev_res["clearPreview"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    rt.swap_params(&prior, *preview, &clear)
+                }
+            },
+        ) {
+            Ok(applied) => applied,
+            Err(err) => {
+                self.bundle = prev_bundle;
+                self.next_generation();
+                return Err(err);
+            }
+        };
+
+        self.bundle = target;
+        let param_res = applied
+            .iter()
+            .find(|(s, _)| matches!(s, DesktopSwapStep::ParamSwap { .. }))
+            .map(|(_, r)| r);
+        let param_rollback = param_res
+            .and_then(|r| r["rollback"].as_object().cloned())
+            .filter(|m| !m.is_empty());
+        let clear_preview: Vec<String> = param_res
+            .and_then(|r| r["clearPreview"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if record_history {
+            if self.swap_history.len() >= 16 {
+                self.swap_history.remove(0);
+            }
+            self.swap_history.push(SwapCheckpoint {
+                bundle: prev_bundle,
+                param_rollback,
+                clear_preview,
+                preview_params: options.preview_params,
+                keep_collider: options.keep_collider,
+            });
+        }
+        let applied_json: Vec<Value> = applied
+            .into_iter()
+            .enumerate()
+            .map(|(index, (step, result))| {
+                json!({
+                    "index": index,
+                    "kind": step.kind(),
+                    "result": result,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "fromBuild": from_build,
+            "build": to_build,
+            "tick": self.game.tick(),
+            "unchanged": false,
+            "applied": applied_json,
+            "virtualTexture": {
+                "changed": plan.virtual_pages_changed,
+                "pages": plan.virtual_page_count,
+                "transfer": self.virtual_pages.report(),
+            },
+            "canRollback": !self.swap_history.is_empty(),
+        }))
+    }
+
+    pub fn live_swap(&mut self, target: Bundle, options: LiveSwapOptions) -> Res<Value> {
+        self.execute_live_swap(target, options, true)
+    }
+
+    pub fn rollback_live_swap(&mut self) -> Res<Value> {
+        let Some(checkpoint) = self.swap_history.pop() else {
+            return Err("No previous live swap to roll back".into());
+        };
+        let options = LiveSwapOptions {
+            pose_mode: "preserve".into(),
+            keep_collider: checkpoint.keep_collider,
+            expected_tick: None,
+            params: checkpoint.param_rollback.clone(),
+            preview_params: checkpoint.preview_params,
+            clear_preview: checkpoint.clear_preview.clone(),
+        };
+        match self.execute_live_swap(checkpoint.bundle.clone(), options, false) {
+            Ok(mut out) => {
+                out["rolledBack"] = json!(true);
+                Ok(out)
+            }
+            Err(err) => {
+                self.swap_history.push(checkpoint);
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    fn sha(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn write_bundle(
+        name: &str,
+        build: &str,
+        renderer: Option<&str>,
+        entries: &[(&str, &[u8])],
+    ) -> (PathBuf, Bundle) {
+        let dir = std::env::temp_dir().join(format!(
+            "pe-desktop-live-{name}-{}-{}",
+            std::process::id(),
+            build
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Map::new();
+        for &(rel, data) in entries {
+            let full = dir.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&full, data).unwrap();
+            files.insert(rel.into(), json!({"bytes": data.len(), "sha256": sha(data)}));
+        }
+        let mut manifest = json!({
+            "schema": 1,
+            "kind": "local-native",
+            "build": build,
+            "files": files,
+        });
+        if let Some(r) = renderer {
+            manifest["renderer"] = json!(r);
+        }
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let bundle = Bundle::open(&dir).unwrap();
+        (dir, bundle)
+    }
+
+    #[test]
+    fn virtual_page_name_parser_validates_root_and_level_prefixes() {
+        assert_eq!(
+            parse_virtual_page_name("materials/3-v0-2-1.mat"),
+            Some((String::new(), 3, 0, 2, 1))
+        );
+        assert_eq!(
+            parse_virtual_page_name("levels/0123456789abcdef0123/materials/12-v2-7-4.mat"),
+            Some(("levels/0123456789abcdef0123/".into(), 12, 2, 7, 4))
+        );
+        for bad in [
+            "materials/coarse.mat",
+            "materials/3-512.mat",
+            "materials/3-v0-2.mat",
+            "materials/3-v0-2-1-9.mat",
+            "materials/bad-v0-1-1.mat",
+            "levels/short/materials/3-v0-0-0.mat",
+            "levels/0123456789ABCDEF0123/materials/3-v0-0-0.mat",
+            "../materials/3-v0-0-0.mat",
+        ] {
+            assert_eq!(parse_virtual_page_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn virtual_page_stream_lru_generation_fence_and_retry_storm_guard() {
+        let (dir_a, bundle_a) = write_bundle(
+            "vt-a",
+            "b1",
+            Some("spatial"),
+            &[
+                ("materials/3-v0-0-0.mat", &[1u8; 100]),
+                ("materials/3-v0-1-0.mat", &[2u8; 100]),
+                ("materials/3-v0-2-0.mat", &[3u8; 100]),
+            ],
+        );
+        let (dir_b, bundle_b) = write_bundle(
+            "vt-b",
+            "b2",
+            Some("spatial"),
+            &[("materials/3-v0-0-0.mat", &[9u8; 100])],
+        );
+
+        let mut vt = VirtualPageStream::new(250);
+        // Resolve valid page and reject unpinned page once (no retry storm).
+        let (f0, k0) = vt.resolve_request(&bundle_a, "", 3, 0, 0, 0).unwrap();
+        assert_eq!(f0, "materials/3-v0-0-0.mat");
+        assert!(vt.resolve_request(&bundle_a, "", 3, 0, 9, 9).is_none());
+        assert!(vt.is_failed("materials/3-v0-9-9.mat"));
+        assert_eq!(vt.stats.failed, 1);
+
+        // Fetch three 100-byte pages under a 250-byte LRU limit: oldest evicts.
+        for (x, raw) in [(0, [1u8; 100]), (1, [2u8; 100]), (2, [3u8; 100])] {
+            let (file, key) = vt.resolve_request(&bundle_a, "", 3, 0, x, 0).unwrap();
+            let g = vt.begin_job(file.clone());
+            assert!(
+                vt.finish_job(g, 3, file, key, Some(raw.to_vec()), Ok(vec![x as u8]))
+                    .is_none()
+            );
+            let (slot, _, pkt) = vt.take_ready().unwrap();
+            assert_eq!((slot, pkt), (3, vec![x as u8]));
+            vt.mark_applied();
+        }
+        assert_eq!(vt.cached_bytes(), 200);
+        assert_eq!(vt.cached_pages(), 2);
+        assert!(vt.cache_get(&k0).is_none(), "oldest page should have been evicted");
+        assert_eq!(vt.cache_get("materials/3-v0-1-0.mat").unwrap(), vec![2u8; 100]);
+        assert_eq!(vt.stats.hits, 1);
+
+        // GPU apply failure marks page failed so it is not re-requested endlessly.
+        let (f1, k1) = vt.resolve_request(&bundle_a, "", 3, 0, 1, 0).unwrap();
+        let g1 = vt.begin_job(f1.clone());
+        assert!(vt.finish_job(g1, 3, f1.clone(), k1, None, Ok(vec![42])).is_none());
+        let (_, name, _) = vt.take_ready().unwrap();
+        vt.mark_apply_failed(name);
+        assert!(vt.resolve_request(&bundle_a, "", 3, 0, 1, 0).is_none());
+
+        // Start a job under build A, then swap to build B (reset bumps generation).
+        let (f_old, k_old) = vt.resolve_request(&bundle_a, "", 3, 0, 2, 0).unwrap();
+        let stale_gen = vt.begin_job(f_old.clone());
+        let next_gen = vt.reset();
+        assert!(next_gen > stale_gen);
+        assert_eq!(vt.cached_bytes(), 0);
+        assert!(!vt.is_failed("materials/3-v0-1-0.mat"));
+
+        // Stale completion from pre-swap generation is dropped and never pollutes build B!
+        assert!(
+            vt.finish_job(
+                stale_gen,
+                3,
+                f_old,
+                k_old,
+                Some(vec![3u8; 100]),
+                Ok(vec![99]),
+            )
+            .is_none()
+        );
+        assert!(vt.take_ready().is_none());
+        assert_eq!(vt.cached_bytes(), 0);
+        assert_eq!(vt.stats.dropped_stale, 1);
+        assert_eq!(vt.stats.cache_resets, 1);
+
+        // Build B's page on the same slot 3 resolves against bundle_b's new pin!
+        let (_, k_new) = vt.resolve_request(&bundle_b, "", 3, 0, 0, 0).unwrap();
+        assert_eq!(bundle_b.read(&k_new).unwrap(), vec![9u8; 100]);
+        assert!(vt.resolve_request(&bundle_b, "", 3, 0, 2, 0).is_none());
+
+        // Rollback back to build A resets again and restores build A's pins cleanly.
+        vt.reset();
+        let (_, k_back) = vt.resolve_request(&bundle_a, "", 3, 0, 0, 0).unwrap();
+        assert_eq!(bundle_a.read(&k_back).unwrap(), vec![1u8; 100]);
+        assert_eq!(vt.stats.cache_resets, 2);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn desktop_swap_plan_classifies_swaps_virtual_pages_and_incompatibilities() {
+        let world_v1 = json!({
+            "game": {"id": "demo", "scene": "arena", "play": {"state": {"x": 0}}},
+            "scene": {"entities": []}
+        })
+        .to_string();
+        let world_v2 = json!({
+            "game": {"id": "demo", "scene": "arena", "play": {"state": {"x": 1}}},
+            "scene": {"entities": [{"id": "box"}]}
+        })
+        .to_string();
+        let world_other_game = json!({
+            "game": {"id": "other", "scene": "arena", "play": {"state": {"x": 0}}},
+            "scene": {"entities": []}
+        })
+        .to_string();
+
+        let (d1, b1) = write_bundle(
+            "plan-1",
+            "b1",
+            None, // omitted renderer defaults to spatial
+            &[
+                ("world.json", world_v1.as_bytes()),
+                ("orders.psbc", b"code-v1"),
+                ("scenery.json", b"{\"materials\":[]}"),
+                ("scenery/foundation.mesh", b"mesh-v1"),
+                ("interface.pui", b"ui-v1"),
+            ],
+        );
+
+        // 1. Virtual-texture 512 -> 4096 addition with identical foundation plans MaterialSwap.
+        let (d2, b2) = write_bundle(
+            "plan-2",
+            "b2",
+            Some("spatial"),
+            &[
+                ("world.json", world_v1.as_bytes()),
+                ("orders.psbc", b"code-v1"),
+                ("scenery.json", b"{\"materials\":[{\"slot\":3,\"virtualEdge\":4096}]}"),
+                ("scenery/foundation.mesh", b"mesh-v1"),
+                ("materials/3-v0-0-0.mat", b"page-4k"),
+                ("interface.pui", b"ui-v1"),
+            ],
+        );
+        let mat_plan = DesktopSwapPlan::between(&b1, &b2, &LiveSwapOptions::default());
+        assert!(mat_plan.compatible, "{:?}", mat_plan.issues);
+        assert!(!mat_plan.restart_required);
+        assert!(mat_plan.virtual_pages_changed);
+        assert_eq!(mat_plan.virtual_page_count, 1);
+        assert_eq!(mat_plan.steps, vec![DesktopSwapStep::MaterialSwap]);
+
+        // 2. Rollback 4096 -> 512 is also a clean live MaterialSwap (never restartRequired).
+        let rb_plan = DesktopSwapPlan::between(&b2, &b1, &LiveSwapOptions::default());
+        assert!(rb_plan.compatible, "{:?}", rb_plan.issues);
+        assert!(!rb_plan.restart_required);
+        assert!(rb_plan.virtual_pages_changed);
+        assert_eq!(rb_plan.virtual_page_count, 0);
+        assert_eq!(rb_plan.steps, vec![DesktopSwapStep::MaterialSwap]);
+
+        // 3. Combined scene + program + UI + param change plans all four without restart.
+        let (d3, b3) = write_bundle(
+            "plan-3",
+            "b3",
+            Some("spatial"),
+            &[
+                ("world.json", world_v2.as_bytes()),
+                ("orders.psbc", b"code-v2"),
+                ("scenery.json", b"{\"materials\":[]}"),
+                ("scenery/foundation.mesh", b"mesh-v2"),
+                ("interface.pui", b"ui-v2"),
+            ],
+        );
+        let opts = LiveSwapOptions {
+            pose_mode: "bakeSettled".into(),
+            params: Some(json!({"speed": 2.0}).as_object().unwrap().clone()),
+            preview_params: true,
+            ..LiveSwapOptions::default()
+        };
+        let multi = DesktopSwapPlan::between(&b1, &b3, &opts);
+        assert!(multi.compatible, "{:?}", multi.issues);
+        assert!(!multi.restart_required);
+        assert_eq!(
+            multi.steps.iter().map(DesktopSwapStep::kind).collect::<Vec<_>>(),
+            vec!["sceneSwap", "programSwap", "uiSwap", "paramSwap"]
+        );
+
+        // 4. Malformed virtual-page name fails preflight cleanly before mutating runtime.
+        let (d_bad_vt, b_bad_vt) = write_bundle(
+            "plan-bad-vt",
+            "b4",
+            Some("spatial"),
+            &[
+                ("world.json", world_v1.as_bytes()),
+                ("orders.psbc", b"code-v1"),
+                ("scenery.json", b"{}"),
+                ("scenery/foundation.mesh", b"mesh-v1"),
+                ("materials/bad-v0-0.mat", b"corrupt"),
+                ("interface.pui", b"ui-v1"),
+            ],
+        );
+        let bad_vt = DesktopSwapPlan::between(&b1, &b_bad_vt, &LiveSwapOptions::default());
+        assert!(!bad_vt.compatible);
+        assert!(!bad_vt.restart_required);
+
+        // 5. Renderer switch or game ID change requires restart.
+        let (d_planar, b_planar) = write_bundle(
+            "plan-planar",
+            "b5",
+            Some("planar"),
+            &[
+                ("world.json", world_v1.as_bytes()),
+                ("orders.psbc", b"code-v1"),
+                ("interface.pui", b"ui-v1"),
+            ],
+        );
+        let planar = DesktopSwapPlan::between(&b1, &b_planar, &LiveSwapOptions::default());
+        assert!(!planar.compatible && planar.restart_required);
+
+        let (d_other, b_other) = write_bundle(
+            "plan-other",
+            "b6",
+            Some("spatial"),
+            &[
+                ("world.json", world_other_game.as_bytes()),
+                ("orders.psbc", b"code-v1"),
+                ("scenery.json", b"{}"),
+                ("scenery/foundation.mesh", b"mesh-v1"),
+                ("interface.pui", b"ui-v1"),
+            ],
+        );
+        let other = DesktopSwapPlan::between(&b1, &b_other, &LiveSwapOptions::default());
+        assert!(!other.compatible && other.restart_required);
+
+        for d in [d1, d2, d3, d_bad_vt, d_planar, d_other] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn param_batch_and_multi_step_desktop_swap_roll_back_atomically() {
+        struct MockParamHost {
+            tick: u32,
+            base: std::collections::BTreeMap<String, f64>,
+            preview: std::collections::BTreeMap<String, f64>,
+            limits: std::collections::BTreeMap<String, (f64, f64)>,
+        }
+        impl ParamHost for MockParamHost {
+            fn describe_params(&self) -> Value {
+                let mut params = Map::new();
+                for (k, &v) in &self.base {
+                    let (val, src) = match self.preview.get(k) {
+                        Some(&pv) => (pv, "preview"),
+                        None => (v, "default"),
+                    };
+                    params.insert(k.clone(), json!({"value": val, "source": src}));
+                }
+                json!({"params": params})
+            }
+            fn set_param(&mut self, name: &str, value_json: &str) -> Res<()> {
+                let v = parse(value_json).as_f64().ok_or("expected number")?;
+                let &(lo, hi) = self.limits.get(name).ok_or("unknown param")?;
+                if !(lo..=hi).contains(&v) {
+                    return Err(format!("{name} out of range"));
+                }
+                self.base.insert(name.into(), v);
+                self.preview.remove(name);
+                Ok(())
+            }
+            fn set_param_preview(&mut self, name: &str, value_json: &str) -> Res<()> {
+                let v = parse(value_json).as_f64().ok_or("expected number")?;
+                let &(lo, hi) = self.limits.get(name).ok_or("unknown param")?;
+                if !(lo..=hi).contains(&v) {
+                    return Err(format!("{name} out of range"));
+                }
+                self.preview.insert(name.into(), v);
+                Ok(())
+            }
+            fn clear_param_preview(&mut self, name: &str) {
+                self.preview.remove(name);
+            }
+            fn tick(&self) -> u32 {
+                self.tick
+            }
+        }
+
+        let mut host = MockParamHost {
+            tick: 12,
+            base: [("boost".into(), 2.0), ("speed".into(), 1.0)].into_iter().collect(),
+            preview: [("boost".into(), 3.0)].into_iter().collect(),
+            limits: [("boost".into(), (0.0, 5.0)), ("speed".into(), (0.0, 10.0))]
+                .into_iter()
+                .collect(),
+        };
+
+        // Atomic failure rollback: clears "boost" preview, writes "speed" = 4.0,
+        // then fails on unknown "missing" -> restores "boost" preview (3.0) and clears "speed" preview!
+        let mut bad_batch = Map::new();
+        bad_batch.insert("speed".into(), json!(4.0));
+        bad_batch.insert("missing".into(), json!(1.0));
+        assert!(apply_params_with_host(&mut host, &bad_batch, true, &["boost".into()]).is_err());
+        assert_eq!(host.preview.get("boost"), Some(&3.0));
+        assert!(!host.preview.contains_key("speed"));
+
+        // Valid preview param apply + clean rollback using returned clearPreview.
+        let mut ok_batch = Map::new();
+        ok_batch.insert("speed".into(), json!(4.5));
+        let applied = apply_params_with_host(&mut host, &ok_batch, true, &[]).unwrap();
+        assert_eq!(host.preview.get("speed"), Some(&4.5));
+        assert_eq!(applied["clearPreview"], json!(["speed"]));
+        let prior = applied["rollback"].as_object().cloned().unwrap_or_default();
+        let clear: Vec<String> = applied["clearPreview"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        apply_params_with_host(&mut host, &prior, true, &clear).unwrap();
+        assert!(!host.preview.contains_key("speed"));
+
+        // Multi-step desktop swap rolls back MaterialSwap -> ProgramSwap -> UiSwap in reverse order.
+        let steps = vec![
+            DesktopSwapStep::MaterialSwap,
+            DesktopSwapStep::ProgramSwap,
+            DesktopSwapStep::UiSwap,
+        ];
+        let mut state = ("b1", VirtualPageStream::new(1024), Vec::<&'static str>::new());
+        state.1.cache_store("materials/3-v0-0-0.mat".into(), vec![1; 64]);
+        let err = execute_desktop_steps(
+            &mut state,
+            &steps,
+            |s, step| match step {
+                DesktopSwapStep::MaterialSwap => {
+                    s.0 = "b2";
+                    s.1.reset();
+                    Ok(json!({"materialBuild": "b2"}))
+                }
+                DesktopSwapStep::ProgramSwap => Ok(json!({"programBuild": "b2"})),
+                DesktopSwapStep::UiSwap => Err("corrupt interface.pui".into()),
+                _ => unreachable!(),
+            },
+            |s, step, _| {
+                s.2.push(step.kind());
+                if matches!(step, DesktopSwapStep::MaterialSwap) {
+                    s.0 = "b1";
+                    s.1.reset();
+                }
+                Ok(json!({"restored": step.kind()}))
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("rolled back cleanly"), "{err}");
+        assert_eq!(state.2, vec!["programSwap", "materialSwap"]);
+        assert_eq!(state.0, "b1");
+        assert_eq!(state.1.stats.cache_resets, 2);
+        assert_eq!(state.1.cached_bytes(), 0);
     }
 }

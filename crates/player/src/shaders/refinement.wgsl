@@ -27,9 +27,17 @@ struct Floor {
   error:vec4f, // and accumulated object-space error
 }
 // Written by rank_cut, settled by allocate, read by pack_cut. The floor's
-// first source index and the first node ride along, so pack_cut stays
-// within eight storage buffers.
+// first source index, first node, instance index (pad.x), and SW index count
+// (pad.y) ride along, so pack_cut stays within eight storage buffers.
 struct Grant { wanted:u32, least:u32, first:u32, mode:u32, floor:u32, node:u32, pad:vec2u }
+// Compute software-rasterized cluster entry (16 bytes). Packed with its
+// indirect dispatch arguments and atomic counter in one buffer so pack_cut
+// stays at 8/8 storage buffers under WebGPU's portable baseline.
+struct SwCluster { first_index:u32, tri_count:u32, instance:u32, packed:u32 }
+struct SwQueue {
+  dispatch_x:u32, dispatch_y:u32, dispatch_z:u32, count:atomic<u32>,
+  items:array<SwCluster>,
+}
 @group(0) @binding(1) var<storage,read> nodes:array<PatchNode>;
 @group(0) @binding(2) var<storage,read> placements:array<Placement>;
 @group(0) @binding(3) var<storage,read> pages:array<vec2u>; // first, verified
@@ -42,13 +50,21 @@ struct Grant { wanted:u32, least:u32, first:u32, mode:u32, floor:u32, node:u32, 
 @group(0) @binding(10) var wide_tiles:texture_2d<f32>;
 @group(0) @binding(11) var<storage,read> floors:array<Floor>;
 @group(0) @binding(12) var<storage,read_write> grants:array<Grant>;
+@group(0) @binding(13) var<storage,read_write> sw_queue:SwQueue;
 
 // Counters before the request keys. The Rust side reads the same layout.
-const FIELDS:u32=20u;
+// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
+const FIELDS:u32=24u;
 // Grant modes. The distance bucket sits in bits 8 to 12, the apex level
 // in bits 13 to 15.
 const APEX:u32=1u;   // far enough that an apex level meets the pixel limit
 const SHED:u32=2u;   // the shared output was full; draw the floor
+
+// Placement control.y bits (bits 8..31 hold instance index).
+const PLACE_ACTIVE:u32=1u;
+const PLACE_PROTOTYPE:u32=2u;
+const PLACE_VIS_ELIGIBLE:u32=4u;
+const PLACE_FOLIAGE:u32=8u;
 
 const IN_VIEW:u32=1u;
 const WANTS_DETAIL:u32=2u;
@@ -56,6 +72,14 @@ const AVAILABLE:u32=4u;
 const PREFETCH:u32=8u;
 const OCCLUDED:u32=16u;
 const ACTIVE:u32=32u;
+const SW_RASTER:u32=64u;
+const FOLIAGE_DENSE:u32=128u;
+
+// Small-cluster software rasterization thresholds. Match visbuffer.rs.
+const SW_CLUSTER_MAX_PX:f32=64.;
+const SW_TRI_MAX_PX:f32=4.;
+const SW_MAX_TRIS:u32=512u;
+const FOLIAGE_DENSE_TRI_PX:f32=6.;
 
 struct Box {mid:vec3f,extent:vec3f}
 fn world_box(node:PatchNode, place:Placement)->Box{
@@ -93,6 +117,18 @@ fn projected(lower:vec4f,box:Box,place:Placement)->f32{
   let oblique=max(1.,distance(box.mid,f.eye.xyz)/max(camera_near(),depth));
   return min(1e6,lower.w*stretch*f.lens.x*oblique/front);
 }
+// Conservative projected screen diameter in pixels, or 1e6 if crossing near.
+fn screen_extent_px(box:Box)->f32{
+  let depth=(f.clip*vec4f(box.mid,1.)).w;
+  let front=depth-dot(abs(transpose(f.clip)[3].xyz),box.extent);
+  if front<=camera_near()*1.25{return 1e6;}
+  return min(1e6,2.*length(box.extent)*f.lens.x/front);
+}
+// Only non-fallback (parent/leaf) small clusters route to compute SW raster,
+// keeping fallback support spans contiguous on hardware.
+fn is_sw_node(flags:u32,reason:u32)->bool{
+  return (flags&SW_RASTER)!=0u&&(reason==1u||reason==3u);
+}
 @compute @workgroup_size(64)
 fn assess(@builtin(global_invocation_id) id:vec3u){
   let i=id.x;
@@ -101,12 +137,23 @@ fn assess(@builtin(global_invocation_id) id:vec3u){
   let placement=placements[node.tree.y];
   var flags=0u;
   var error=0.;
-  if (placement.control.y&1u)!=0u{
+  if (placement.control.y&PLACE_ACTIVE)!=0u{
     flags=ACTIVE;
     let box=world_box(node,placement);
     if intersects(box){
       flags|=IN_VIEW;
       error=projected(node.lower,box,placement);
+      let tris=node.mesh.z/3u;
+      if tris>0u{
+        let ext_px=screen_extent_px(box);
+        let tri_px=ext_px/sqrt(max(1.,f32(tris)));
+        if (placement.control.y&PLACE_VIS_ELIGIBLE)!=0u&&ext_px<=SW_CLUSTER_MAX_PX&&tri_px<=SW_TRI_MAX_PX&&tris<=SW_MAX_TRIS{
+          flags|=SW_RASTER;
+        }
+        if (placement.control.y&PLACE_FOLIAGE)!=0u&&tri_px<=FOLIAGE_DENSE_TRI_PX{
+          flags|=FOLIAGE_DENSE;
+        }
+      }
       if node.mesh.w!=0u{
         let px=pixel_limit(node.upper.w,placement);
         let previous=(choices[i].flags&WANTS_DETAIL)!=0u&&f.settings.y==0u;
@@ -192,6 +239,7 @@ fn classification(i:u32,flags:u32)->u32{
 // would change triangle order on every frame, affecting derivatives when
 // sampling normal maps and albedo on small triangles.
 var<workgroup> offsets:array<u32,64>;
+var<workgroup> sw_offsets:array<u32,64>;
 @compute @workgroup_size(64)
 fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
   let draw=id.x;
@@ -200,24 +248,35 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
   let a=place.span.x+block*lane;
   let b=min(a+block,place.span.x+place.span.y);
   var local=0u;
+  var sw_local=0u;
   for(var i=a;i<b;i++){
-    let reason=classification(i,choices[i].flags);
+    let flags=choices[i].flags;
+    let reason=classification(i,flags);
     choices[i].reason=reason;
     if reason<=3u{
-      choices[i].destination=local;
-      local+=nodes[i].mesh.z+select(0u,nodes[i].tree.w>>8u,reason==2u);
+      if is_sw_node(flags,reason){
+        choices[i].destination=0u;
+        sw_local+=nodes[i].mesh.z;
+      }else{
+        choices[i].destination=local;
+        local+=nodes[i].mesh.z+select(0u,nodes[i].tree.w>>8u,reason==2u);
+      }
     }else{choices[i].destination=0u;}
   }
   offsets[lane]=local;
+  sw_offsets[lane]=sw_local;
   workgroupBarrier();
   if lane==0u{
     var size=0u;
+    var sw_size=0u;
     for(var j=0u;j<64u;j++){
       let length=offsets[j];
       offsets[j]=size;
       size+=length;
+      sw_size+=sw_offsets[j];
     }
-    if size>place.span.z{size=0u;}
+    if size+sw_size>place.span.z{size=0u;sw_size=0u;}
+    let total=size+sw_size;
     // Destinations stay relative to the placement until allocate grants
     // it a range of the shared output. Nearer placements are served first.
     let low=floors[draw];
@@ -225,13 +284,13 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     let reach=max(distance(box.mid,f.eye.xyz)-length(box.extent),.25);
     let bucket=min(31u,u32(max(0.,3.*log2(reach/.25))));
     var mode=bucket<<8u;
-    var wanted=size;
-    var least=min(size,low.range.y);
+    var wanted=total;
+    var least=min(total,low.range.y);
     var source=low.range.x;
     // Below the roots: the coarsest apex level whose error is under the
     // limit replaces the whole cut. A level as coarse as last frame's
     // holds until its error passes the full limit; a coarser one needs 80%.
-    if size>0u&&low.range.z>0u&&(place.control.y&1u)!=0u{
+    if total>0u&&low.range.z>0u&&(place.control.y&PLACE_ACTIVE)!=0u{
       let before=grants[draw].mode;
       let held=select(-1,i32((before>>13u)&7u),(before&APEX)!=0u&&f.settings.y==0u);
       let limit=pixel_limit(low.upper.w,place);
@@ -241,16 +300,18 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
           wanted=low.count[k];
           least=wanted;
           source=low.first[k];
+          sw_size=0u;
           break;
         }
       }
     }
-    if size==0u{least=0u;}
-    grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(0u));
+    if (mode&APEX)==0u&&total==0u{least=0u;}
+    grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));
   }
   workgroupBarrier();
   for(var i=a;i<b;i++){
-    if choices[i].reason<=3u{choices[i].destination+=offsets[lane];}
+    let reason=choices[i].reason;
+    if reason<=3u&&!is_sw_node(choices[i].flags,reason){choices[i].destination+=offsets[lane];}
   }
 }
 
@@ -327,9 +388,12 @@ fn allocate(@builtin(local_invocation_index) lane:u32){
       whole=before+extra<=edge.y;
       before+=extra;
     }
-    g.mode=(g.mode&~SHED)|select(0u,SHED,!whole&&g.least<g.wanted);
-    g.first=select(g.least,g.wanted,whole);
-    total+=g.first;
+    let shedding=!whole&&g.least<g.wanted;
+    g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
+    let draw_whole=(g.mode&(APEX|SHED))==0u;
+    let hw_count=select(g.least,g.wanted-g.pad.y,draw_whole);
+    g.first=hw_count;
+    total+=hw_count;
     grants[e]=g;
   }
   workgroupBarrier();
@@ -372,7 +436,7 @@ fn settle(i:u32,lane:u32){
   let offset=grant.first+choices[i].destination;
   // A placement drawing its floor copies that range once, from the lane of
   // its first node, in place of every node it selected.
-  let granted=select(grant.wanted,grant.least,(grant.mode&SHED)!=0u);
+  let granted=select(grant.wanted-grant.pad.y,grant.least,!whole);
   if !whole&&i==grant.node&&granted>0u{
     if grant.floor+granted>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
       count(7u,1u);
@@ -380,6 +444,7 @@ fn settle(i:u32,lane:u32){
       spans[lane]=vec3u(grant.floor,granted,grant.first);
       count(10u,granted);
       count(13u,1u);
+      count(22u,1u);
       count(select(17u,16u,(grant.mode&APEX)!=0u),1u);
     }
   }
@@ -394,21 +459,37 @@ fn settle(i:u32,lane:u32){
     let extra=select(0u,node.tree.w>>8u,reason==2u);
     let size=node.mesh.z+extra;
     let level=node.tree.w&255u;
+    let sw=is_sw_node(flags,reason);
     if page.y==0u||first+node.mesh.z>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||
-        (whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>granted)){
+        (!sw&&whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>granted)){
       count(7u,1u);
     }else{
       // Decisions are counted for every placement. Only a placement
-      // drawing its whole cut copies the nodes and reports their error.
+      // drawing its whole cut copies the nodes (or enqueues SW clusters)
+      // and reports their error.
       if whole{
-        spans[lane]=vec3u(first,node.mesh.z,offset);
-        supports[lane]=vec2u(node.tree.z,extra);
-        count(10u,size);
+        if sw{
+          let slot=atomicAdd(&sw_queue.count,1u);
+          if slot<arrayLength(&sw_queue.items){
+            let foliage_bit=select(0u,1u<<24u,(flags&FOLIAGE_DENSE)!=0u);
+            sw_queue.items[slot]=SwCluster(first,node.mesh.z/3u,grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit);
+            count(20u,1u);
+            count(21u,node.mesh.z);
+          }else{
+            count(7u,1u);
+          }
+        }else{
+          spans[lane]=vec3u(first,node.mesh.z,offset);
+          supports[lane]=vec2u(node.tree.z,extra);
+          count(10u,size);
+          count(22u,1u);
+          if choices[i].destination==0u{count(13u,1u);}
+        }
         atomicMax(&tally[8],error);
         atomicMax(&tally[14],level);
         atomicOr(&tally[15],1u<<level);
-        if choices[i].destination==0u{count(13u,1u);}
         if reason==2u{atomicMax(&tally[9],error);}
+        if (flags&FOLIAGE_DENSE)!=0u{count(23u,1u);}
       }
       count(0u,1u);
       if reason==2u{count(2u,1u);}

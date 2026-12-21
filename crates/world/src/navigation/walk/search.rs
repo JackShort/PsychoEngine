@@ -85,7 +85,7 @@ impl Ticket {
         let mut polygons = self
             .cells
             .iter()
-            .map(|&c| v.layer.spans[c as usize].poly)
+            .map(|&c| v.layer.poly_of(c))
             .collect::<Vec<_>>();
         polygons.dedup();
         let via=self.links.iter().map(|(&i,&n)|{

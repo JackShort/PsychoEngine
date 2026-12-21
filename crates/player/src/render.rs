@@ -80,6 +80,8 @@ struct VisualPrograms{
     living:RenderPipeline,
     /// Pieces with a relief map, and eyes, which read more of the material.
     deep:RenderPipeline,
+    /// Full-screen Visibility Buffer material + depth resolve pass.
+    vis_resolve:RenderPipeline,
 }
 #[path = "extensions/scene.rs"]
 mod opaque;
@@ -106,6 +108,7 @@ impl SurfacePrograms{
            solid:forward_surface(d,&lighting,"visual","model_surface",attachments,forward),
            living:forward_surface(d,&lighting,"visual","living_surface",attachments,forward),
            deep:forward_surface(d,&lighting,"visual","deep_surface",attachments,forward),
+           vis_resolve:forward_surface(d,&lighting,"fullscreen","vis_resolve",attachments,forward),
            blend:forward_surface(d,&lighting,"visual","transparent",attachments,forward),
        }),
        fixed:[raster(d,&lighting,"terrain_near",Some("cutout"),&[],true),raster(d,&lighting,"terrain_far",Some("cutout"),&[],true)],animated:[shadow("figure_near"),shadow("figure_far")],
@@ -126,6 +129,7 @@ struct Programs{
     signals:opaque::Demand,
     graph:graphics::Modules,
     clouds:crate::clouds::CloudPrograms,
+    vis:crate::visbuffer::VisPrograms,
     medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
@@ -146,7 +150,7 @@ impl Programs{
     let tile=d.create_sampler(&tile_sampler());
     Self{
        surface:SurfacePrograms::new(d,models,spec,signals,forward,detail),
-       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
+       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
@@ -216,7 +220,11 @@ impl SteadyBindings{
             buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
-            if slot==14{list.push(buf(26,&models.unwrap().deltas))}
+            if slot==14{
+                let m=models.unwrap();
+                list.push(buf(15,&m.instances));
+                list.push(buf(26,&m.deltas));
+            }
         }
         material_group(d,p,maps,program,&list)
     };
@@ -231,12 +239,12 @@ impl SteadyBindings{
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
         let visibility=|pass:&RenderPipeline,feedback:bool|{
-            let mut list=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(26,&models.deltas)];
+            let mut list=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
             if feedback{list.extend(decals.clone())}
             material_group(d,p,maps,pass,&list)
         };
         let solid_coverage={
-            let mut list=vec![buf(0,u),buf(14,&models.joints),buf(26,&models.deltas)];
+            let mut list=vec![buf(0,u),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
             if p.signals.feedback{list.extend([buf(29,&t.cluster_words),buf(42,&maps.tiles.table)]);}
             group(d,&programs.solid_coverage,&list)
         };
@@ -321,6 +329,8 @@ struct Targets{
     select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],
     /// The skin filter's inputs: light on skin and scene depth.
     skin:Option<BindGroup>,
+    /// Lazy Visibility Buffer targets for compute-rasterized small clusters.
+    vis:Option<crate::visbuffer::VisTargets>,
 }
 impl Targets{
  /// The composition pass reads one frame's targets and one world's steady
@@ -339,11 +349,46 @@ impl Targets{
  pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image)->BindGroup{
     group(d,&p.dust,&[buf(0,&r.uniform),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,r.dome.reflection_view(r.clouds.sky_coupled())),sample(23,&p.tile)])
  }
+ pub(super) fn vis_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&Image,gbuf1:&Image)->Option<[BindGroup;2]>{
+    let (programs,models)=p.visuals.as_ref().zip(r.world.visuals.as_ref())?;
+    let u=&r.uniform;
+    let t=&r.transport;
+    let maps=&r.materials;
+    let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
+    Some(std::array::from_fn(|i|{
+        let list=[buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),
+            tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),
+            buf(15,&models.instances),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),
+            tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),
+            tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter),tex(50,&gbuf0.view),tex(51,&gbuf1.view)];
+        material_group(d,p,maps,&programs.vis_resolve,&list)
+    }))
+ }
+ pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
+    let Some(models)=r.world.visuals.as_ref().filter(|m|m.vis_supported)else{return};
+    let Some(cuts)=models.cuts.as_ref()else{return};
+    if self.vis.as_ref().is_some_and(|v|v.width==self.color.width&&v.height==self.color.height){return}
+    let Some(_)=p.visuals.as_ref()else{return};
+    self.vis=Some(crate::visbuffer::VisTargets::new(
+        d,&p.vis,&r.uniform,&cuts.sw_queue,models,self.color.width,self.color.height,
+        |g0,g1|Self::vis_resolve_groups(d,p,r,g0,g1).expect("vis_resolve pipeline"),
+    ));
+ }
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
     self.clouds.rebind(d,&p.clouds,&r.clouds,&r.dome,&r.uniform,&p.sampler,&p.tile,self.color.width,self.color.height,&self.depth);
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact,&self.clouds);
     self.dust=Self::dust_group(d,p,r,&self.depth);
     self.refract=Self::refract_groups(d,p,&self.scene,&self.depth);
+    if let Some(vis)=&mut self.vis{
+        if let Some((models,cuts))=r.world.visuals.as_ref().filter(|m|m.vis_supported).and_then(|m|m.cuts.as_ref().map(|c|(m,c)))
+            && let Some(resolve_bg)=Self::vis_resolve_groups(d,p,r,&vis.gbuf0,&vis.gbuf1)
+        {
+            vis.rebind(d,&p.vis,&r.uniform,&cuts.sw_queue,models,resolve_bg);
+        }else{
+            self.vis=None;
+        }
+    }
  }
  /// The transparent pipeline's second group: the copy of the opaque scene
  /// with scene depth, or without. The group belongs to that pipeline, so a
@@ -428,7 +473,7 @@ impl Targets{
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals,skin,custom,clouds,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa}
+    Self{signals,skin,vis:None,custom,clouds,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -437,7 +482,8 @@ impl Targets{
  fn scalable_bytes(&self)->usize{
     [&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,
      &self.contact,&self.contact_trace,&self.water].into_iter()
-        .chain(self.signals.iter()).chain(&self.custom.images).map(|i|i.bytes).sum()
+        .chain(self.signals.iter()).chain(&self.custom.images).map(|i|i.bytes).sum::<usize>()
+        +self.vis.as_ref().map_or(0,|v|v.bytes)
  }
  fn allocations(&self)->[&Image;19]{[&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.water,&self.history[0],&self.history[1],&self.post.blur,&self.post.vel_tile,&self.post.vel_max,&self.post.dof_coc,&self.post.dof_near_tile,&self.post.dof_near,&self.post.dof_far,&self.bloom]}
 }
@@ -1075,9 +1121,20 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // neither the mark nor the pass costs anything.
       let flesh=r.world.visuals.as_ref().map_or(0.,|v|v.flesh());
       f.shading[1]=(self.targets.skin.is_some()&&quality.has(quality::SUBSURFACE)&&camera.debug==0&&flesh>=crate::skin::NEAR[0])as u32;
-      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}));
+      #[cfg(target_arch="wasm32")]
+      let live_active=camera.live_view.as_ref().is_some_and(|v|v.active);
+      #[cfg(not(target_arch="wasm32"))]
+      let live_active=false;
+      let vis_active=quality.has(quality::VIS_BUFFER)&&!matches!(f.settings[2],4|12)&&!live_active
+          &&r.world.visuals.as_ref().is_some_and(|m|m.vis_supported);
+      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active);
       // Account for optional targets and any instance-buffer growth before
       // admitting static depth. All views use the same visible model list.
+      if vis_active{
+          self.targets.ensure_visbuffer(&self.device,&self.program,&self.steady);
+          for sub in &mut self.subs{sub.ensure_visbuffer(&self.device,&self.program,&self.steady);}
+      }
+      let r=&mut self.steady;
       if quality.has(quality::REFRACTION)&&r.world.visuals.as_ref().is_some_and(|m|m.refractive()){
           self.targets.ensure_glass(&self.device,&self.program);
           for sub in &mut self.subs{sub.ensure_glass(&self.device,&self.program);}
@@ -1130,7 +1187,14 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.compact,self.non_cache_bytes(None),self.steady.distant.image.width);
       let r=&mut self.steady;
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustums,sun_position,&shadow_state,reset||offline,offline,skip_maps);
-      r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
+      let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
+      if instances_reallocated{
+          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+          self.rebind_subs();
+          self.invalidate_live_inspector();
+      }
+      let r=&mut self.steady;
       if offline && !camera.film_lights.is_empty()
         && let Some(id)=r.lamps.film_slots(&r.transport.clusters.omitted).next(){
          return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
@@ -1235,6 +1299,10 @@ impl Renderer{
           bytes+=survey.bytes();
           if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"visibilitySurvey","bytes":survey.bytes()}));}
       }
+      if let Some(vis)=&self.targets.vis{
+          bytes+=vis.bytes;
+          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"visBuffer","bytes":vis.bytes}));}
+      }
       if let Some(capture)=self.film.as_ref(){bytes+=capture.bytes();}
       for img in self.targets.allocations().into_iter().chain(self.targets.signals.iter()).chain(r.shadow.iter()).chain(&self.targets.custom.images){
           bytes+=img.bytes;
@@ -1328,6 +1396,24 @@ impl Renderer{
           _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
       };
       report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
+      let (sw_clusters,sw_indices,hw_clusters,foliage_dense)=self.steady.world.visuals.as_ref()
+          .and_then(|m|m.cuts.as_ref())
+          .map_or((0,0,0,0),|c|c.sw_stats());
+      let vis_rep=&mut report["visBuffer"];
+      vis_rep["supported"]=json!(self.steady.world.visuals.as_ref().is_some_and(|m|m.vis_supported));
+      vis_rep["drawn"]=json!(self.journal.has_visbuffer());
+      vis_rep["swClusters"]=json!(sw_clusters);
+      vis_rep["swTriangles"]=json!(sw_indices/3);
+      vis_rep["hwClusters"]=json!(hw_clusters);
+      vis_rep["foliageDenseClusters"]=json!(foliage_dense);
+      vis_rep["bufferBytes"]=json!(self.targets.vis.as_ref().map_or(0,|v|v.bytes));
+      if let Some(vis)=&self.targets.vis{
+          vis_rep["targets"]=vis.report();
+      }
+      vis_rep["timing"]=match pass(crate::visbuffer::VIS_TIMING_PAIR){
+          Some((frame,ms))=>json!({"frame":frame,"unpackMs":ms,"source":"timestamp-query","includes":"visibility buffer screen-space unpack pass"}),
+          None=>json!({"unavailable":"No completed timestamp batch ran the visibility buffer."}),
+      };
       report
   }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
@@ -1395,14 +1481,17 @@ impl Renderer{
     let depth_cut=cluster_depth&&!matches!(self.frame.settings[2],4|12)&&domains!=0;
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
-    for (cut,_) in geo.cuts(){e.clear_buffer(&cut.feedback,0,None)}
+    for (cut,_) in geo.cuts(){
+        e.clear_buffer(&cut.feedback,0,None);
+        e.clear_buffer(&cut.sw_queue,0,Some(16));
+    }
     {
         journal.add(Pass::Visibility);
         encoded|=1<<0;
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("cull and refine"),timestamp_writes:compute(0)});
         p.select.encode(&mut pass,&v.select,geo.ranges.len() as u32);
-        for (cut,source) in geo.cuts(){
-            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,false,k);
+        for (cut,source,joints) in geo.cuts_with_joints(){
+            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,joints,false,k);
         }
     }
     if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
@@ -1520,7 +1609,10 @@ impl Renderer{
             color_attachments:&v.forward_attachments(false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false);
         drop(pass);
-        for (cut,_) in geo.cuts(){e.clear_buffer(&cut.feedback,0,None)}
+        for (cut,_) in geo.cuts(){
+            e.clear_buffer(&cut.feedback,0,None);
+            e.clear_buffer(&cut.sw_queue,0,Some(16));
+        }
         journal.add(Pass::Refine);
         // Split storage-texture writes (hiz, wide) from subsequent sampled reads into
         // separate compute passes to guarantee explicit cross-pass synchronization on Metal/Vulkan.
@@ -1528,14 +1620,22 @@ impl Renderer{
         dispatch(e,"coarse depth pyramid",&p.reduce,&v.reduce,v.wide.width.div_ceil(8),v.wide.height.div_ceil(8),None);
         let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("current conservative depth"),timestamp_writes:compute(5)});
         encoded|=1<<5;
-        for (cut,source) in geo.cuts(){
-            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,true,k);
+        for (cut,source,joints) in geo.cuts_with_joints(){
+            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,joints,true,k);
         }
         drop(pass);
         if observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
         depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load=w::LoadOp::Load;
     }
     let ids=matches!(self.frame.settings[2],4|12);
+    let vis_active=!ids&&self.quality.has(quality::VIS_BUFFER)&&v.vis.is_some()
+        &&geo.visuals.as_ref().is_some_and(|m|m.vis_supported&&m.cuts.is_some());
+    if vis_active
+        && let (Some(vis),Some(cut))=(&v.vis,geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()))
+    {
+        journal.add(Pass::VisRaster);
+        vis.encode(e,&p.vis,cut.records.len(),timer);
+    }
     {
         journal.add(Pass::Forward);
         encoded|=1<<4;
@@ -1555,6 +1655,13 @@ impl Renderer{
                 pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
                 v.draw_opaque(&mut pass,kind);
             }
+        }
+        if vis_active
+            && let (Some(vis),Some(program))=(&v.vis,&p.visuals)
+        {
+            pass.set_pipeline(&program.vis_resolve);
+            pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
+            pass.draw(0..3,0..1);
         }
         self.cells.draw(&mut pass,&self.queue,&self.frame);
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);

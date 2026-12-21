@@ -34,7 +34,9 @@ At the end of every committed tick, the engine reads the focus positions: `cells
 
 Qualifying cells are taken nearest first. A live cell keeps its place over a new one. A new cell must fit `maxLive` (1–121), the per-tick `loadsPerTick` (1–64) and the `maxEntities` budget counted over live cells. The rest wait as `pending` with the budget that held them back. The live set at a tick depends only on committed poses and the stream record. Network, disk and decode timing never enter it.
 
-Loading a cell inserts its actors at their authored poses on the cell's ground, with handle generations derived from the load tick. Releasing a cell removes its static bodies and props. A moving actor (a Driver or non-static Body) belongs to the cell it stands in. If that cell is not live, the actor parks. A parked actor keeps its address and rotation if it moved, up to `maxParked`, oldest dropped first. It returns when its cell becomes live again. An unmoved actor simply respawns with its home cell. An actor standing in a live cell other than its home is a visitor and stays present while its home is released.
+Loading a cell inserts its actors (and Scene Graph subtrees when `play.sdk.sceneGraph` is enabled) at their authored poses on the cell's ground, with strictly monotonic handle generations derived from the load tick. Both classic script actors and `play.sdk` component storage, behaviors, timers, handles and Scene Graph parent/child hierarchies are supported in streamed worlds, including authored and stamped prefabs. Releasing a cell removes its static bodies, props and retired SDK members/timers in a single batch pass. A moving actor (a Driver or non-static Body) belongs to the cell it stands in. If that cell is not live, the actor parks (along with its Scene Graph subtree). A parked actor keeps its address and rotation if it moved, up to `maxParked`, oldest dropped first. It returns when its cell becomes live again. An unmoved actor simply respawns with its home cell. An actor standing in a live cell other than its home is a visitor and stays present—preserving its SDK state and children—while its home is released.
+
+Live-set changes update physics, stage/SDK metadata and the joined navigation mesh incrementally, inserting/removing only the changed cells and shifting coordinates on rebase while remaining bit-identical to a fresh region build across seek and snapshot restore.
 
 Events: `level.cellLoaded` and `level.cellReleased` name each cell. `level.parked` reports a parked actor and whether its pose was kept. `level.rebased` gives the old and new origin and the shift in metres.
 
@@ -58,7 +60,7 @@ During play, `play.inspect` and `f.level.stream` report `origin`, `focus`, every
 
 ## Packages
 
-The exporter cooks one shell foundation holding the shared roots and no ground. It writes a catalogue page for each 16 × 16 block of cells to `stream/pages/` and a package for every cell to `stream/cells/`. A page holds the far ground on a lattice of four samples per cell edge, colours, and up to six stand-in boxes per cell, the largest static visuals. A cell package lists every visual of the cell as a primitive in cell-local metres, the cell's full-detail ground heights, the authored root pose of each tree that can move and its navigation tile digest. Visuals of a moving tree follow that root's interpolated pose while it is present. Static visuals stay where they were authored. The exporter keeps the prefabs that stamps use in `world.json`, and keeps every page and package out of the startup set. `levels.json` lists the pages and the stream parameters. `build.verify` checks the index and that every page and package is present outside the startup budget.
+The exporter cooks one shell foundation holding the shared roots and no ground. It writes a catalogue page for each 16 × 16 block of cells to `stream/pages/` and a per-page manifest to `stream/manifests/{page}.json` carrying SHA-256 digests, byte sizes, entity/model counts and asset lists for every cell in that page. Worlds up to 4,096 cells write individual cell packages to `stream/cells/`; larger worlds switch automatically to **paged manifest mode**, writing per-page cell bundles to `stream/bundles/{page}.json` so startup manifests stay small and bounded instead of listing thousands of individual cell packages inline. A page holds the far ground on a lattice of four samples per cell edge, colours, up to six stand-in boxes per cell and compact per-cell HLOD bounds. A cell package lists every visual both as backward-compatible primitive proxies in cell-local metres and as structured `visuals`, resolved `assets` (formats, digests, instance counts) and spatial `hlod` quadrant clusters (for GPU model/HLOD rendering), along with the cell's full-detail ground heights, authored root poses for moving trees and its navigation tile digest. Visuals of a moving tree follow that root's interpolated pose while it is present. Static visuals stay where they were authored. The exporter keeps the prefabs that stamps use in `world.json`, and keeps every page, manifest, bundle and package out of the startup set. `levels.json` lists the pages, manifest mode and stream parameters. `build.verify` checks the index, every page manifest and every cell's digest (inline or bundled) outside the startup budget.
 
 In the browser, the worker asks the renderer which pages and packages it would draw, fetches up to four at a time and installs them between frames. The [desktop player](native-player.md) does the same with the files in its `content` folder. It reads up to four at a time on other threads and checks each file's size and digest against the manifest. A missing file leaves an empty cell or a hole in the far ground until it arrives. A file that fails its check is tried three times and then left out.
 
@@ -70,20 +72,17 @@ The cell renderer draws inside the forward pass, before the sky. Live cells with
 
 ## Navigation
 
-With `play.navigation`, each cell bakes its own walk tile. See [streamed navigation](navigation.md#streamed-worlds).
+With `play.navigation`, each cell bakes its own packed walk tile (~35 kB for a 32 × 32 1 m cell) and joins incrementally across all live cells and strata, including authored navigation links (`door`, `passage`, `ladder`, `platform`, etc.) and live `blockers`. Coarse long-range routing searches live and unloaded cells in three dimensions across strata. See [streamed navigation](navigation.md#streamed-worlds).
 
 ## Restrictions
 
-These are not supported in a streamed world yet and are rejected by validation: the component SDK (`play.sdk`), `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, navigation links and blockers, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. Navigation covers the origin's stratum. Live cells use primitive visuals. Model assets in cells draw as their bounding primitive.
+These are not supported in a streamed world yet and are rejected by validation: `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. The current far/near cell renderer draws primitive visuals while cell packages already publish structured model/material/HLOD metadata for GPU model/HLOD rendering.
 
 ## Not done yet
 
-- A live-set change rebuilds the whole region (about 10 ms for 9–11 cells). Inserting and removing single cells would cut this to the cost of the changed cells.
-- Navigation tiles take about 0.5 MB per cell in memory. A packed span format would reduce this.
-- The export manifest lists every cell package. A world of a few thousand cells adds a few hundred kilobytes to startup. Much larger worlds need a paged manifest.
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
-- Navigation covers one stratum. It has no links or blockers, no generated jumps, drops or climbs, and no fly or swim profiles.
-- Cell visuals draw as primitives. Model assets in cells, vegetation and terrain materials are not drawn for streamed cells.
+- Generated jumps, drops and climbs, and fly or swim profiles are not yet supported in streamed navigation.
+- The cell renderer still draws primitives; GPU rendering of cell model assets, HLOD clusters, vegetation and terrain materials will consume the structured `visuals`, `assets` and `hlod` fields already emitted in cell packages.
 
 ## Measurements
 
@@ -91,16 +90,17 @@ Measured on the development machine with a release build. The world is 64 × 64 
 
 | Quantity | Value |
 | --- | --- |
-| Route | 5,311 ticks, 16 rebases, 188 live-set changes, at most 11 live cells |
-| Tick, no live-set change | 0.15 ms median |
-| Tick, all | 0.58 ms mean, 13.8 ms p99, 18 ms max |
-| Region rebuild per live-set change | 10.1 ms mean, 16.6 ms max |
-| Cold cell content | 0.04 ms for three stamped crates |
-| Cold navigation tile bake | 7.6 ms, 1,021 spans |
-| Navigation tile memory | about 0.5 MB per cell |
-| Cache after the route | 45 cells: 55 kB of content, 23 MB of tiles |
+| Route | 5,311 ticks, 16 rebases, 188 live-set changes, at most 11 live cells (1.30 s total) |
+| Tick, no live-set change | 0.13 ms median |
+| Tick, all | 0.22 ms mean, 3.99 ms p99, 7.76 ms max |
+| Warm incremental region update (9 cells) | 0.64 ms |
+| Live-set change build (unthrottled loop, incl. cold tile bakes) | 2.21 ms mean, 7.49 ms max |
+| Cold cell content | 0.04–0.06 ms for three stamped crates |
+| Cold navigation tile bake | 3.5–4.5 ms, 1,021 spans |
+| Navigation tile memory (packed) | 34.6 kB per cell (down from ~512 kB; 14.8× reduction) |
+| Cache after the route | 45 cells: 55.2 kB of content, 1.56 MB of tiles (down from 23.0 MB) |
 
-A live-set change rebuilds the whole region: stage, physics and the joined navigation layer. This costs about 1 ms per live cell and dominates the tick budget during travel. Warm workers keep tile bakes off the tick.
+A warm live-set change incrementally updates only changed cells in ~0.64 ms (down from 10.1 ms mean / 16.6 ms max full-region rebuilds), reusing retained navigation spans, terrain patches and invariant stage subsystems. In the unthrottled headless benchmark (running ~125× faster than 60 Hz), cold tile bakes occasionally run on the tick; during real-time play, warm background workers keep tile bakes off the tick.
 
 The agent test's 4,096-cell world (`tests/e2e/levels_stream.py`) gives these figures:
 

@@ -51,8 +51,17 @@ impl<'a> Shared<'a> {
     ) -> Result<Self> {
         let profile = &mesh.layer(name)?.profile;
         View::validate_static(mesh, physics)?;
+        let is_live_static = |id: &str| {
+            mesh.config.blockers.iter().any(|b| b == id)
+                || mesh.config.links.iter().any(|l| l.body.as_deref() == Some(id))
+        };
         let include = |id: &str, b: &crate::Body, _: &crate::physics::Pose| {
-            !mesh.fixed.contains_key(id)
+            let baked_static = if mesh.tiled.is_some() {
+                b.kind == BodyKind::Static && !is_live_static(id)
+            } else {
+                mesh.fixed.contains_key(id)
+            };
+            !baked_static
                 && Some(id) != actor
                 && !skip.contains(id)
                 && !b.sensor
@@ -319,7 +328,7 @@ impl Mesh {
         let mut out = json!({"configured":true,"meshRevision":self.revision,"navigationRevision":v.revision,
             "profile":profile,"agent":l.profile,"actor":actor,"grid":l.grid,
             "profiles":self.config.profiles.keys().collect::<Vec<_>>(),
-            "stats":l.stats,"polygons":l.polygons.len(),"staticBodies":self.fixed.len(),
+            "stats":l.stats_view(),"polygons":l.polygons().len(),"staticBodies":self.fixed.len(),
             "blockerCount":v.moved().len(),"links":v.links()?,
             "medium":l.profile.medium,"traversals":l.hops.len()-l.spare.len(),
             "avoidance":self.config.avoidance,
@@ -346,9 +355,9 @@ impl Mesh {
         let v = View::new(self, t, p, profile, actor)?;
         let l = v.layer;
         let total = match table {
-            "polygons" => l.polygons.len(),
+            "polygons" => l.polygons().len(),
             "cells" => l.spans.len(),
-            "portals" => l.portals.len(),
+            "portals" => l.portals().len(),
             "blockers" => v.moved().len(),
             "traversals" => l.hops.len(),
             _ => {
@@ -362,8 +371,8 @@ impl Mesh {
         let mut rows = vec![];
         for k in offset..end {
             rows.push(match table {
-                "polygons" => json!(l.polygons[k]),
-                "portals" => json!(l.portals[k]),
+                "polygons" => json!(l.polygons()[k]),
+                "portals" => json!(l.portals()[k]),
                 "traversals" => {
                     // Generated jumps, drops and climbs follow the authored links.
                     let slot = self.config.links.len() + k;
@@ -394,8 +403,8 @@ impl Mesh {
                     if cell.dead() {
                         json!({"id":k,"removed":true})
                     } else {
-                        json!({"id":k,"polygon":cell.poly,"foot":cell.at,"normal":cell.normal,
-                       "support":cell.support,"blocked":v.blocked(cell.at,cell.at,None)?,
+                        json!({"id":k,"polygon":l.poly_of(k as Cell),"foot":cell.at,"normal":cell.normal,
+                       "support":cell.support.as_ref(),"blocked":v.blocked(cell.at,cell.at,None)?,
                        "edges":cell.edges})
                     }
                 }

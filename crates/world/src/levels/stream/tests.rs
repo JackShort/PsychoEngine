@@ -592,3 +592,675 @@ fn extent_volume_saturates_instead_of_overflowing_or_wrapping() {
     };
     assert_eq!(inverted.volume(), 0);
 }
+
+#[test]
+fn incremental_region_update_matches_fresh_rebuild_and_is_faster() {
+    use std::time::Instant;
+    let p = walker(TRAVEL, 40);
+    let mut warm = run(&p);
+    let mut cold = run(&p);
+    let mut incremental_builds = 0usize;
+    let mut compared_meshes = 0usize;
+    let mut prev_region = warm.stream_region().unwrap();
+
+    for tick in 1u32..=650 {
+        warm.step().unwrap();
+        cold.step().unwrap();
+        // Force cold to discard region_cache on every live-set change so it always runs build_fresh.
+        let cw = cold.stream_world().unwrap();
+        let live_changed =
+            live(&cold).last.as_ref().and_then(|v| v["tick"].as_u64()) == Some(u64::from(tick));
+        if live_changed {
+            cw.trim([i32::MIN, 0, 0], 0);
+        }
+        assert_eq!(
+            warm.state.digest(),
+            cold.state.digest(),
+            "incremental vs fresh digest mismatch at tick {tick}"
+        );
+        let now_region = warm.stream_region().unwrap();
+        if !Arc::ptr_eq(&now_region, &prev_region) {
+            assert_eq!(
+                now_region.stats["incremental"], true,
+                "expected incremental region update at tick {tick}: {}",
+                now_region.stats
+            );
+            incremental_builds += 1;
+            // Compare incremental walk mesh bit-for-bit against a fresh Region::build_fresh.
+            if compared_meshes < 12 {
+                let w = warm.stream_world().unwrap();
+                let (_, fresh_nav) = Region::build_fresh(&w, live(&warm), None).unwrap();
+                let inc_mesh = warm
+                    .nav
+                    .stage
+                    .as_ref()
+                    .unwrap()
+                    .walk
+                    .as_ref()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap();
+                let fresh_mesh = fresh_nav
+                    .stage
+                    .as_ref()
+                    .unwrap()
+                    .walk
+                    .as_ref()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap();
+                assert_eq!(inc_mesh.revision, fresh_mesh.revision, "mesh revision mismatch at tick {tick}");
+                assert_eq!(inc_mesh.config.bounds, fresh_mesh.config.bounds);
+                assert_eq!(
+                    inc_mesh.tiled.as_ref().unwrap().cells,
+                    fresh_mesh.tiled.as_ref().unwrap().cells
+                );
+                assert_eq!(
+                    inc_mesh.tiled.as_ref().unwrap().joined,
+                    fresh_mesh.tiled.as_ref().unwrap().joined
+                );
+                // Inspect JSON checks lazy polygons, portals, stats, and span counts.
+                let play = warm.state.play.as_ref().unwrap();
+                let terrain = &warm.nav.stage.as_ref().unwrap().terrain;
+                for p_name in inc_mesh.config.profiles.keys() {
+                    let inc_info = inc_mesh.inspect(terrain, &play.physics, p_name, None, true).unwrap();
+                    let fresh_info = fresh_mesh.inspect(terrain, &play.physics, p_name, None, true).unwrap();
+                    assert_eq!(inc_info, fresh_info, "mesh inspect mismatch at tick {tick}");
+                    // Sample multiple pages across the span table (including cell interiors and seams).
+                    let total = inc_info["stats"]["accepted"].as_u64().unwrap() as usize;
+                    for offset in [0usize, total / 2, total.saturating_sub(256)] {
+                        let a = inc_mesh
+                            .page(terrain, &play.physics, p_name, None, "cells", (offset, 256))
+                            .unwrap();
+                        let b = fresh_mesh
+                            .page(terrain, &play.physics, p_name, None, "cells", (offset, 256))
+                            .unwrap();
+                        assert_eq!(a["total"], b["total"], "span count mismatch at tick {tick}");
+                        assert_eq!(a["rows"], b["rows"], "span rows mismatch at tick {tick} offset {offset}");
+                    }
+                    let pa = inc_mesh.page(terrain, &play.physics, p_name, None, "polygons", (0, 256)).unwrap();
+                    let pb = fresh_mesh.page(terrain, &play.physics, p_name, None, "polygons", (0, 256)).unwrap();
+                    assert_eq!(pa, pb, "polygon merge mismatch at tick {tick}");
+                }
+                compared_meshes += 1;
+            }
+            prev_region = now_region;
+        }
+    }
+    assert!(incremental_builds >= 8, "expected >=8 incremental updates, got {incremental_builds}");
+    assert!(live(&warm).rebases >= 1, "expected at least one rebase during parity walk");
+
+    // Verify seek and recording restore match warm incremental state bit-for-bit.
+    let end = warm.state.digest();
+    let rec = warm.recording();
+    warm.seek(120).unwrap();
+    warm.advance(530).unwrap();
+    assert_eq!(warm.state.digest(), end);
+    let mut restored = run(&p);
+    restored.restore(&rec).unwrap();
+    assert_eq!(restored.state.digest(), end);
+
+    // Measure warm incremental update vs fresh rebuild on a live 9-cell region.
+    let w = warm.stream_world().unwrap();
+    let cur = live(&warm).clone();
+    // Ensure all tiles in cur and one neighbor cell are cached.
+    let mut alt = cur.clone();
+    if let Some(last) = alt.cells.pop() {
+        let _ = w.tile(last.cell).unwrap();
+    }
+    // Seed cache with `alt`, then benchmark incremental transition `alt -> cur` vs `build_fresh(cur)`.
+    let mut inc_total = std::time::Duration::ZERO;
+    let mut fresh_total = std::time::Duration::ZERO;
+    for _ in 0..5 {
+        let _ = Region::build_fresh(&w, &alt, None).unwrap();
+        let t0 = Instant::now();
+        let (_, nav_inc) = Region::build(&w, &cur, None).unwrap();
+        inc_total += t0.elapsed();
+        assert_eq!(
+            nav_inc.stage.as_ref().unwrap().level.as_ref().unwrap().stream.as_ref().unwrap().stats["incremental"],
+            true
+        );
+        let t1 = Instant::now();
+        let _ = Region::build_fresh(&w, &cur, None).unwrap();
+        fresh_total += t1.elapsed();
+    }
+    assert!(
+        inc_total < fresh_total,
+        "expected warm incremental ({inc_total:?}) to beat fresh rebuild ({fresh_total:?})"
+    );
+}
+
+#[test]
+fn packed_tiles_shrink_memory_and_support_multistratum_nav_links_and_blockers() {
+    // 1) Packed tile memory reduction: 32x32 1m tile should be well under 60 KB (down from ~512 KB).
+    let base_walk = walker(IDLE, 12);
+    let w_base = Arc::new(World::new(Arc::new(base_walk)).unwrap());
+    let tile = w_base.tile([0, 0, 0]).unwrap().unwrap();
+    assert!(tile.spans() >= 900, "expected >=900 spans, got {}", tile.spans());
+    assert!(
+        tile.bytes() < 60_000,
+        "packed tile bytes ({}) should be dramatically below the ~512 KB unpacked baseline",
+        tile.bytes()
+    );
+
+    // 2) Multi-stratum streamed world (y = 0 and y = 1) with an authored vertical ladder link
+    //    connecting stratum 0 ground to stratum 1 deck, a live blocker body guarding the ladder,
+    //    and a door link on stratum 1.
+    let nav_script = r#"return {step(f){
+        const openDoor = f.tick >= 60;
+        const nav = f.actors.hero.navigation;
+        return {
+            actors: {
+                gate: { enabled: !openDoor },
+                upper_door: { enabled: !openDoor },
+                hero: { navigate: { to: [2.5, 0.0, 0.5], cell: [0, 1, 0], speed: 8, acceptance: 0.5 } }
+            },
+            state: {
+                status: nav ? nav.status : "none",
+                y: f.actors.hero.translation[1],
+                live: f.level.stream.live.length
+            }
+        };
+    }}"#;
+    let p: Project = serde_json::from_value(json!({
+        "game": {
+            "schema": 1, "id": "multi_stratum", "name": "MultiStratum", "scene": "multi_stratum",
+            "seed": 1, "tickLimit": 2000, "armies": [], "rules": "main",
+            "terrain": {"form": "flat", "water": "dry"}, "environment": {},
+            "play": {
+                "state": {},
+                "physics": {"gravity": [0, -9.81, 0]},
+                "navigation": {
+                    "bounds": [-8, -8, 8, 8],
+                    "cell": 1.0,
+                    "expansionsPerTick": 4096,
+                    "blockers": ["gate"],
+                    "links": [
+                        {
+                            "id": "lift_ladder",
+                            "kind": "ladder",
+                            "from": [-0.5, 0.0, 0.5],
+                            "to": [0.5, 8.0, 0.5],
+                            "bidirectional": true
+                        },
+                        {
+                            "id": "upper_gate",
+                            "kind": "door",
+                            "from": [0.5, 8.0, 0.5],
+                            "to": [2.5, 8.0, 0.5],
+                            "bidirectional": true,
+                            "body": "upper_door"
+                        }
+                    ]
+                },
+                "levels": {
+                    "version": 1, "initial": "start",
+                    "shared": ["camera", "hero", "gate", "upper_door"],
+                    "references": ["hero"],
+                    "scenes": {"start": {}},
+                    "cells": {
+                        "size": 8,
+                        "origins": {"start": [0, 0, 0]},
+                        "focus": "hero",
+                        "terrain": {"segments": 8, "seed": 3, "relief": 0.0, "ridges": 0},
+                        "stream": {
+                            "extent": {"min": [-1, 0, -1], "max": [1, 1, 1]},
+                            "assign": true,
+                            "load": 10,
+                            "release": 14,
+                            "budget": {"maxLive": 25, "loadsPerTick": 18, "maxEntities": 4096, "maxParked": 16}
+                        }
+                    }
+                }
+            }
+        },
+        "scene": {
+            "schema": 1, "scene": "multi_stratum",
+            "entities": [
+                {"id": "camera", "name": "Eye", "components": {"Transform": {"translation": [0, 6, 12]}, "Camera": {"target": [0, 2, 0], "fov": 55}}},
+                {"id": "hero", "name": "Hero", "components": {
+                    "Transform": {"translation": [-2.5, 0.9, 0.5]},
+                    "Body": {"kind": "kinematic", "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}},
+                    "Driver": {}
+                }},
+                {"id": "gate", "name": "Gate", "components": {
+                    "Transform": {"translation": [-0.5, 1.0, 0.5]},
+                    "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.8, 1.0, 0.8]}}
+                }},
+                {"id": "upper_door", "name": "UpperDoor", "components": {
+                    "Transform": {"translation": [1.5, 9.0, 0.5]},
+                    "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.2, 1.0, 3.0]}}
+                }},
+                {"id": "upper_deck", "name": "UpperDeck", "components": {
+                    "Transform": {"translation": [2.0, 7.9, 0.5]},
+                    "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [2.0, 0.1, 3.0]}}
+                }}
+            ]
+        },
+        "scripts": {"main": nav_script}
+    })).unwrap();
+    p.validate().unwrap();
+
+    let mut r = run(&p);
+    // Verify multi-stratum cells (both y=0 and y=1) are live in the assembled mesh and joined via the link.
+    let mesh = r.nav.stage.as_ref().unwrap().walk.as_ref().unwrap().as_deref().unwrap();
+    let tiled = mesh.tiled.as_ref().unwrap();
+    assert!(
+        tiled.cells.iter().any(|c| c[1] == 0) && tiled.cells.iter().any(|c| c[1] == 1),
+        "expected both stratum 0 and stratum 1 live in nav mesh: {:?}",
+        tiled.cells
+    );
+    assert!(
+        tiled.joined.contains(&([0, 0, 0], [0, 1, 0])),
+        "expected vertical link to join stratum [0,0,0] and [0,1,0]: {:?}",
+        tiled.joined
+    );
+
+    // While gate is closed (ticks 1..59), hero cannot climb to stratum 1.
+    r.advance(40).unwrap();
+    let y_closed = r.state.play.as_ref().unwrap().poses["hero"].translation[1];
+    assert!(y_closed < 3.0, "hero should remain on lower stratum while gate blocks link, y={y_closed}");
+
+    // After tick 60, gate disables (without rebake) and hero climbs the ladder to stratum 1 and arrives!
+    let mut arrived = false;
+    for _ in 0..500 {
+        r.step().unwrap();
+        if r.state.play.as_ref().unwrap().state["status"] == "arrived" {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(
+        arrived,
+        "hero should arrive on upper stratum once gate opens: {}",
+        r.state.play.as_ref().unwrap().state
+    );
+    let hero_addr = Address::new(
+        live(&r).origin,
+        r.state.play.as_ref().unwrap().poses["hero"].translation,
+        8,
+    )
+    .unwrap();
+    assert_eq!(hero_addr.cell, [0, 1, 0], "hero should stand in upper stratum cell [0,1,0]");
+    let final_tick = r.state.tick;
+    let end = r.state.digest();
+    r.seek(30).unwrap();
+    r.advance(final_tick - 30).unwrap();
+    assert_eq!(r.state.digest(), end);
+}
+
+#[test]
+fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_and_seek() {
+    let sdk_config = json!({
+        "version": 1,
+        "sceneGraph": true,
+        "components": {
+            "counter": {
+                "type": "object",
+                "properties": {
+                    "ticks": {"type": "integer", "default": 0},
+                    "pulses": {"type": "integer", "default": 0},
+                    "pings": {"type": "integer", "default": 0}
+                }
+            }
+        },
+        "events": {
+            "ping": {"type": "object", "properties": {"step": {"type": "integer"}}}
+        },
+        "behaviors": {
+            "heroMod": {
+                "script": "heroMod",
+                "read": ["Transform", "Body", "counter"],
+                "write": ["Body", "counter"],
+                "publish": ["ping"],
+                "state": {"type": "object", "properties": {"starts": {"type": "integer", "default": 0}, "pulses": {"type": "integer", "default": 0}, "ticks": {"type": "integer", "default": 0}}}
+            },
+            "packMod": {
+                "script": "packMod",
+                "read": ["Transform", "counter"],
+                "write": ["counter"],
+                "subscribe": ["ping"],
+                "state": {"type": "object", "properties": {"parentId": {"type": "string", "default": ""}, "pings": {"type": "integer", "default": 0}}}
+            },
+            "beaconMod": {
+                "script": "beaconMod",
+                "read": ["Transform", "counter"],
+                "write": ["counter"],
+                "publish": ["ping"],
+                "state": {"type": "object", "properties": {"starts": {"type": "integer", "default": 0}, "childCount": {"type": "integer", "default": 0}, "pulses": {"type": "integer", "default": 0}, "ticks": {"type": "integer", "default": 0}}}
+            },
+            "orbMod": {
+                "script": "orbMod",
+                "read": ["Transform", "counter"],
+                "write": ["counter"],
+                "subscribe": ["ping"],
+                "state": {"type": "object", "properties": {"parentId": {"type": "string", "default": ""}, "pings": {"type": "integer", "default": 0}}}
+            }
+        }
+    });
+
+    let game_script = r#"return {step(f){
+        f.state = { live: f.level.stream.live.length, rebases: f.level.stream.rebases };
+        return {};
+    }}"#;
+    let hero_mod = r#"return {
+        onStart(c) { c.state.starts++; c.schedule("pulse", 10, null, 10); },
+        onTimer(c, t) {
+            c.state.pulses++;
+            c.sendDown("ping", { step: c.tick });
+        },
+        onTick(c) {
+            c.state.ticks++;
+            const vx = c.tick <= 180 ? 32 : (c.tick <= 360 ? -32 : 0);
+            c.change(c.me, { velocity: [vx, 0, 0] });
+            c.write(c.me, "counter", { ticks: c.state.ticks, pulses: c.state.pulses, pings: 0 });
+        }
+    }"#;
+    let pack_mod = r#"return {
+        onMessage(c, e) { c.state.pings++; },
+        onTick(c) {
+            const par = c.parent();
+            c.state.parentId = par ? par.id : "";
+            c.write(c.me, "counter", { ticks: 0, pulses: 0, pings: c.state.pings });
+        }
+    }"#;
+    let beacon_mod = r#"return {
+        onStart(c) {
+            c.state.starts++;
+            c.state.childCount = c.children().length;
+            c.schedule("pulse", 2, null, 4);
+        },
+        onTimer(c, t) {
+            c.state.pulses++;
+            c.sendDown("ping", { step: c.tick });
+        },
+        onTick(c) {
+            c.state.ticks++;
+            c.write(c.me, "counter", { ticks: c.state.ticks, pulses: c.state.pulses, pings: 0 });
+        }
+    }"#;
+    let orb_mod = r#"return {
+        onMessage(c, e) { c.state.pings++; },
+        onTick(c) {
+            const par = c.parent();
+            c.state.parentId = par ? par.id : "";
+            c.write(c.me, "counter", { ticks: 0, pulses: 0, pings: c.state.pings });
+        }
+    }"#;
+
+    let prefabs = json!({
+        "totem": {
+            "tree": {
+                "components": {
+                    "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.5, 0.5, 0.5]}},
+                    "Driver": {"components": {"counter": {}}, "bindings": {"main": {"module": "beaconMod"}}},
+                    "Visual": {"kind": "box", "size": [1, 1, 1], "color": "#C0A040"}
+                },
+                "children": {
+                    "orb": {
+                        "at": [0, 1.5, 0],
+                        "components": {
+                            "Driver": {"components": {"counter": {}}, "bindings": {"orb": {"module": "orbMod"}}},
+                            "Visual": {"kind": "sphere", "size": [0.5, 0.5, 0.5], "color": "#40E0FF"}
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let cells = json!({
+        "size": 16,
+        "origins": {"start": [0, 0, 0]},
+        "focus": "hero",
+        "terrain": {"segments": 8, "seed": 5, "relief": 0.0, "ridges": 0},
+        "stream": {
+            "extent": {"min": [-4, 0, -4], "max": [8, 0, 4]},
+            "assign": true,
+            "load": 16,
+            "release": 20,
+            "recenter": 1,
+            "stamps": [
+                {"id": "totem", "prefab": "totem", "count": 1, "seed": 11, "margin": 3, "skipInitial": true}
+            ],
+            "budget": {"maxLive": 25, "loadsPerTick": 8, "maxEntities": 4096, "maxParked": 32}
+        }
+    });
+    let entities = json!([
+        {"id": "camera", "name": "Eye", "components": {"Transform": {"translation": [0, 8, 12]}, "Camera": {"target": [0, 0, 0], "fov": 55}}},
+        {"id": "hero", "name": "Hero", "components": {
+            "Transform": {"translation": [0, 3, 0]},
+            "Body": {"kind": "dynamic", "linearDamping": 0, "shape": {"type": "sphere", "radius": 0.4}},
+            "Driver": {"components": {"counter": {}}, "bindings": {"hero": {"module": "heroMod"}}}
+        }},
+        {"id": "hero--pack", "name": "Pack", "parent": "hero", "components": {
+            "Transform": {"translation": [0, 1.2, -0.4]},
+            "Driver": {"components": {"counter": {}}, "bindings": {"pack": {"module": "packMod"}}},
+            "Visual": {"kind": "box", "size": [0.4, 0.5, 0.3], "color": "#4080C0"}
+        }},
+        {"id": "beacon", "name": "Beacon", "components": {
+            "Transform": {"translation": [16, 0.5, 4]},
+            "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.5, 0.5, 0.5]}},
+            "Driver": {"components": {"counter": {}}, "bindings": {"beacon": {"module": "beaconMod"}}},
+            "Visual": {"kind": "box", "size": [1, 1, 1], "color": "#FFAA00"}
+        }},
+        {"id": "beacon--orb", "name": "BeaconOrb", "parent": "beacon", "components": {
+            "Transform": {"translation": [0, 1.5, 0]},
+            "Driver": {"components": {"counter": {}}, "bindings": {"orb": {"module": "orbMod"}}},
+            "Visual": {"kind": "sphere", "size": [0.4, 0.4, 0.4], "color": "#00FFAA"}
+        }}
+    ]);
+    let p: Project = serde_json::from_value(json!({
+        "game": {
+            "schema": 1, "id": "sdk_stream", "name": "SdkStream", "scene": "sdk_stream",
+            "seed": 1, "tickLimit": 2000, "armies": [], "rules": "main",
+            "terrain": {"form": "flat", "water": "dry"}, "environment": {},
+            "play": {
+                "state": {},
+                "physics": {"gravity": [0, 0, 0]},
+                "sdk": sdk_config,
+                "levels": {
+                    "version": 1, "initial": "start",
+                    "shared": ["camera", "hero"],
+                    "references": ["hero"],
+                    "scenes": {"start": {}},
+                    "cells": cells
+                }
+            }
+        },
+        "scene": {
+            "schema": 1, "scene": "sdk_stream",
+            "prefabs": prefabs,
+            "entities": entities
+        },
+        "scripts": {
+            "main": game_script,
+            "heroMod": hero_mod,
+            "packMod": pack_mod,
+            "beaconMod": beacon_mod,
+            "orbMod": orb_mod
+        }
+    })).unwrap();
+    p.validate().unwrap();
+
+    let mut r = run(&p);
+    // Initial live set covers cell [1, 0, 0], so authored `beacon` + `beacon--orb` AND stamped totems are active.
+    r.advance(25).unwrap();
+    let play1 = r.state.play.as_ref().unwrap();
+    let sdk1 = play1.sdk.as_ref().expect("SDK storage should be active");
+    assert_eq!(sdk1.members["hero"].handle.generation, 1);
+    assert_eq!(sdk1.members["hero--pack"].bindings["pack"].state["parentId"], "hero");
+    assert!(sdk1.members["hero"].components["counter"]["pulses"].as_u64().unwrap() >= 2);
+    assert!(sdk1.members["hero--pack"].components["counter"]["pings"].as_u64().unwrap() >= 2);
+    // Authored cell [1,0,0] Scene Graph subtree ran onStart, timers, and sendDown to child orb!
+    let beacon_gen1 = sdk1.members["beacon"].handle.generation;
+    let orb_gen1 = sdk1.members["beacon--orb"].handle.generation;
+    assert_eq!(sdk1.members["beacon"].bindings["beacon"].state["childCount"], 1);
+    assert!(sdk1.members["beacon"].components["counter"]["pulses"].as_u64().unwrap() >= 2);
+    assert!(sdk1.members["beacon--orb"].components["counter"]["pings"].as_u64().unwrap() >= 2);
+    assert_eq!(sdk1.members["beacon--orb"].bindings["orb"].state["parentId"], "beacon");
+    // Stamped totem + child orb in neighbor cell also ran SDK hooks!
+    let stamped_orb = sdk1.members.keys().find(|k| k.starts_with("totem.") && k.ends_with("--orb")).cloned().expect("stamped SG child in SDK");
+    assert!(sdk1.members[&stamped_orb].components["counter"]["pings"].as_u64().unwrap() >= 1);
+
+    // Walk far east to trigger rebases and release cell [1, 0, 0] (`beacon` + `beacon--orb`).
+    r.advance(155).unwrap(); // tick 180
+    assert!(live(&r).rebases >= 2, "expected multiple rebases: {}", live(&r).rebases);
+    assert!(!live(&r).contains([1, 0, 0]), "cell [1,0,0] should have been released far behind hero");
+    let play2 = r.state.play.as_ref().unwrap();
+    let sdk2 = play2.sdk.as_ref().unwrap();
+    // Shared hero + SG child survived rebases with intact generation, state, and parent-relative local pose!
+    assert_eq!(sdk2.members["hero"].handle.generation, 1);
+    assert_eq!(sdk2.members["hero"].components["counter"]["ticks"], 180);
+    assert_eq!(play2.locals["hero--pack"].translation, [0., 1.2, -0.4]);
+    let hero_pos = play2.poses["hero"].translation;
+    let pack_pos = play2.poses["hero--pack"].translation;
+    assert!((pack_pos[0] - hero_pos[0]).abs() < 1e-3 && (pack_pos[1] - (hero_pos[1] + 1.2)).abs() < 1e-3);
+    // Released cell's beacon & orb retired cleanly from SDK members, timers, and poses!
+    assert!(!sdk2.members.contains_key("beacon"), "released beacon should leave SDK members");
+    assert!(!sdk2.members.contains_key("beacon--orb"), "released beacon--orb should leave SDK members");
+    assert!(
+        sdk2.timers.values().all(|t| !t.owner.starts_with("beacon/") && !t.owner.starts_with("beacon--orb/")),
+        "released cell timers should be cleaned up"
+    );
+    assert!(!play2.locals.contains_key("beacon--orb"));
+
+    // Walk back west to reload cell [1, 0, 0] and confirm strictly higher monotonic handle generations!
+    r.advance(195).unwrap(); // tick 375
+    assert!(live(&r).contains([1, 0, 0]), "cell [1,0,0] should reload on return");
+    let play3 = r.state.play.as_ref().unwrap();
+    let sdk3 = play3.sdk.as_ref().unwrap();
+    let beacon_gen2 = sdk3.members["beacon"].handle.generation;
+    let orb_gen2 = sdk3.members["beacon--orb"].handle.generation;
+    assert!(beacon_gen2 > beacon_gen1, "reloaded beacon generation ({beacon_gen2}) must exceed {beacon_gen1}");
+    assert!(orb_gen2 > orb_gen1, "reloaded orb generation ({orb_gen2}) must exceed {orb_gen1}");
+    assert!(sdk3.members["beacon--orb"].components["counter"]["pings"].as_u64().unwrap() >= 1);
+
+    // Determinism across seek and recording restore + cold cache!
+    let end = r.state.digest();
+    let rec = r.recording();
+    r.seek(90).unwrap();
+    r.advance(285).unwrap();
+    assert_eq!(r.state.digest(), end, "SDK streamed world must match bit-identically after seek");
+
+    let mut fresh = run(&p);
+    fresh.restore(&rec).unwrap();
+    assert_eq!(fresh.state.digest(), end, "SDK streamed world must match bit-identically after restore");
+}
+
+#[test]
+fn rich_cell_packages_emit_structured_visuals_assets_and_hlod_clusters() {
+    let mut p = world(IDLE, [0, 0, 0], 6, 32, [0.; 3]);
+    p.assets.insert(
+        "tower_glb".into(),
+        crate::Asset {
+            digest: "sha256:tower123".into(),
+            format: "glb".into(),
+            source: "author".into(),
+            license: "CC0".into(),
+            author: "test".into(),
+            distribute: true,
+            bytes: 4096,
+            settings: json!({}),
+        },
+    );
+    p.assets.insert(
+        "stone_mat".into(),
+        crate::Asset {
+            digest: "sha256:stone456".into(),
+            format: "material".into(),
+            source: "author".into(),
+            license: "CC0".into(),
+            author: "test".into(),
+            distribute: true,
+            bytes: 1024,
+            settings: json!({}),
+        },
+    );
+    p.scene.entities.push(
+        serde_json::from_value(json!({
+            "id": "watchtower",
+            "name": "Watchtower",
+            "components": {
+                "Transform": {"translation": [4, 0, 3]},
+                "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [1.5, 4.0, 1.5]}},
+                "Visual": {
+                    "kind": "model",
+                    "asset": "tower_glb",
+                    "material": "stone_mat",
+                    "size": [3, 8, 3],
+                    "color": "#B0A898",
+                    "sectionMask": 5,
+                    "clip": "idle",
+                    "parts": [
+                        {"kind": "box", "translation": [0, 4.5, 0], "size": [1, 1, 1], "color": "#FFCC66"}
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    p.scene.entities.push(
+        serde_json::from_value(json!({
+            "id": "signpost",
+            "name": "Signpost",
+            "components": {
+                "Transform": {"translation": [-5, 0, -4]},
+                "Prop": {"kind": "model", "asset": "tower_glb", "size": [1, 2, 1], "tint": "#805030"}
+            }
+        }))
+        .unwrap(),
+    );
+    let w = World::new(Arc::new(p)).unwrap();
+    let pack = far::package(&w, [0, 0, 0]).unwrap();
+    // Backward-compatible keys remain intact.
+    assert!(pack["proxies"].is_array() && pack["actors"].is_array() && pack["heights"].is_array());
+    // Structured visuals include watchtower model, its nested child part, and signpost prop.
+    let visuals = pack["visuals"].as_array().unwrap();
+    let tower_v = visuals
+        .iter()
+        .find(|v| v["entity"] == "watchtower" && v["kind"] == "model")
+        .expect("structured model visual for watchtower");
+    assert_eq!(tower_v["asset"], "tower_glb");
+    assert_eq!(tower_v["assetDigest"], "sha256:tower123");
+    assert_eq!(tower_v["material"], "stone_mat");
+    assert_eq!(tower_v["materialDigest"], "sha256:stone456");
+    assert_eq!(tower_v["sectionMask"], 5);
+    assert_eq!(tower_v["clip"], "idle");
+    assert_eq!(tower_v["staticPlacement"], true);
+    assert!(tower_v["lodRadius"].as_f64().unwrap() > 4.0);
+    assert!(
+        visuals.iter().any(|v| v["entity"] == "watchtower" && v["kind"] == "box"),
+        "nested Visual.parts should be flattened into structured visuals"
+    );
+    assert!(
+        visuals.iter().any(|v| v["entity"] == "signpost" && v["asset"] == "tower_glb"),
+        "Prop asset reference should appear in structured visuals"
+    );
+    // Asset manifest summarizes unique assets and instance counts.
+    let assets = pack["assets"].as_object().unwrap();
+    assert_eq!(assets["tower_glb"]["format"], "glb");
+    assert_eq!(assets["tower_glb"]["digest"], "sha256:tower123");
+    assert_eq!(assets["tower_glb"]["instances"], 2);
+    assert_eq!(assets["stone_mat"]["role"], "material");
+    assert_eq!(assets["stone_mat"]["instances"], 1);
+    // HLOD clusters group static visuals into spatial quadrants with model counts.
+    let hlod = &pack["hlod"];
+    assert!(hlod["modelVisuals"].as_u64().unwrap() >= 2);
+    assert!(hlod["staticVisuals"].as_u64().unwrap() >= 3);
+    assert!(hlod["radius"].as_f64().unwrap() > 4.0);
+    let clusters = hlod["clusters"].as_array().unwrap();
+    assert!(clusters.len() >= 2, "expected separate spatial clusters for (+4,+3) and (-5,-4)");
+    assert!(clusters.iter().any(|c| c["assets"].as_array().unwrap().iter().any(|a| a == "tower_glb")));
+
+    // Far page carries compact per-cell HLOD summary too.
+    let page = far::page(&w, far::page_of([0, 0, 0]).0, 0).unwrap();
+    let row = page["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["cell"] == json!([0, 0, 0]))
+        .unwrap();
+    assert!(row["hlod"]["modelVisuals"].as_u64().unwrap() >= 2);
+    assert!(row["hlod"]["radius"].as_f64().unwrap() > 4.0);
+}

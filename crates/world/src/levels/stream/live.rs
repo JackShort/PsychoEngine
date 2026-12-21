@@ -111,12 +111,18 @@ pub(super) fn ring(w: &World, origin: Cell, f: &Address, limit2: f64) -> Vec<(Ce
     let size = w.size();
     let reach = (limit2.sqrt() / f64::from(size)).ceil() as i32 + 1;
     let mut out = vec![];
-    for dz in -reach..=reach {
-        for dx in -reach..=reach {
-            let c = [f.cell[0].saturating_add(dx), f.cell[1], f.cell[2].saturating_add(dz)];
-            let d = gap2(f, c, size);
-            if d <= limit2 && w.exists(c) && offset(c, origin, size).iter().all(|v| v.abs() <= 9000.) {
-                out.push((c, d, "ahead"))
+    for dy in -1..=1 {
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                let c = [
+                    f.cell[0].saturating_add(dx),
+                    f.cell[1].saturating_add(dy),
+                    f.cell[2].saturating_add(dz),
+                ];
+                let d = gap2(f, c, size);
+                if d <= limit2 && w.exists(c) && offset(c, origin, size).iter().all(|v| v.abs() <= 9000.) {
+                    out.push((c, d, "ahead"))
+                }
             }
         }
     }
@@ -219,51 +225,165 @@ impl Arcade {
                 }
             }
         }
+        for view in self.views.iter_mut().chain(self.previous_views.iter_mut()) {
+            add(&mut view.eye);
+            add(&mut view.target);
+            view.cut = true;
+        }
+        for trail in self.emitter_trails.values_mut() {
+            for sample in &mut trail.samples {
+                add(&mut sample.position);
+            }
+        }
         if let Some(nav) = &mut self.navigation {
             nav.shift(delta)
         }
         self.camera.validate()
     }
-    fn release_actor(&mut self, id: &str) -> Result<()> {
-        self.poses.remove(id);
-        self.previous.remove(id);
-        if self.physics.body(id).is_some() {
-            self.physics.remove(id)?;
+    fn release_actors_batch(&mut self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
         }
-        if let Some(level) = &mut self.level {
-            level.generations.remove(id);
-        }
-        if let Some(locks) = &mut self.locks {
-            locks.actors.remove(id);
-        }
-        if let Some(nav) = &mut self.navigation {
-            nav.forget(id)
+        let bodies = ids
+            .iter()
+            .filter(|id| self.physics.body(id).is_some())
+            .cloned()
+            .collect::<Set<_>>();
+        self.physics.remove_many(&bodies)?;
+        for id in ids {
+            self.poses.remove(id);
+            self.previous.remove(id);
+            self.locals.remove(id);
+            self.emitter_trails.remove(id);
+            if let Some(level) = &mut self.level {
+                level.generations.remove(id);
+            }
+            if let Some(locks) = &mut self.locks {
+                locks.actors.remove(id);
+            }
+            if let Some(nav) = &mut self.navigation {
+                nav.forget(id)
+            }
+            if let Some(sdk) = &mut self.sdk {
+                sdk.release_stream_member(id, true);
+            }
         }
         Ok(())
     }
-    fn insert_actor(&mut self, e: &crate::Entity, translation: [f32; 3], rotation: [f32; 4], tick: u32) -> Result<()> {
+    fn insert_actor_scaled(
+        &mut self,
+        stage: &Stage,
+        e: &crate::Entity,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+        scale: [f32; 3],
+        tick: u32,
+    ) -> Result<()> {
         let c = &e.components;
         let rotation = glam::Quat::from_array(rotation).normalize().to_array();
+        let pooled = c.driver.as_ref().is_some_and(|d| d.pool.is_some());
         if let Some(b) = &c.body {
             self.physics.insert(&e.id, b, translation, rotation)?;
+            if pooled {
+                self.physics.apply(&e.id, crate::BodyAction::Enabled(false))?;
+            }
         }
-        let hidden = c.driver.as_ref().is_some_and(|d| d.hidden);
+        let hidden = pooled || c.driver.as_ref().is_some_and(|d| d.hidden);
         let pose = Presentation {
             light: c.light.as_ref().map(|v| v.runtime()),
             emitter: c.emitter.as_ref().map(Into::into),
             translation,
             rotation,
-            scale: c.transform.scale,
+            scale,
             visible: !hidden && c.visual.as_ref().is_none_or(|v| v.visible),
+            section_mask: c.visual.as_ref().map_or(u32::MAX, |v| v.section_mask),
             clip: c.visual.as_ref().and_then(|v| v.clip.clone()),
             ..Default::default()
         };
         self.previous.insert(e.id.clone(), pose.clone());
         self.poses.insert(e.id.clone(), pose);
-        if let Some(level) = &mut self.level {
-            level.generations.insert(e.id.clone(), tick.checked_add(1).ok_or("actor generation exhausted")?);
+        if let (Some(sdk), Some(plan)) = (&mut self.sdk, &stage.plan) {
+            if pooled {
+                sdk.generations.entry(e.id.clone()).or_insert(0);
+            } else {
+                let driver = c.driver.clone().unwrap_or_default();
+                sdk.spawn_stream_member(plan, &e.id, &driver, tick)?;
+            }
+        } else if let Some(level) = &mut self.level {
+            level
+                .generations
+                .insert(e.id.clone(), tick.checked_add(1).ok_or("actor generation exhausted")?);
         }
         Ok(())
+    }
+    fn spawn_tree(
+        &mut self,
+        stage: &Stage,
+        content: &Content,
+        start: usize,
+        end: usize,
+        root_at: [f32; 3],
+        root_rot: [f32; 4],
+        tick: u32,
+    ) -> Result<usize> {
+        let sg = stage.hierarchy.enabled;
+        let root = &content.entities[start];
+        let r_q = glam::Quat::from_array(root_rot).normalize();
+        let r_s = glam::Vec3::from_array(root.components.transform.scale);
+        let mut count = 0;
+        let root_actor = world::actor(root) || (sg && end > start + 1);
+        if root_actor && !self.poses.contains_key(&root.id) {
+            self.insert_actor_scaled(
+                stage,
+                root,
+                root_at,
+                r_q.to_array(),
+                root.components.transform.scale,
+                tick,
+            )?;
+            count += 1;
+        }
+        if end > start + 1 {
+            let mut frames: Map<&str, (glam::Vec3, glam::Quat, glam::Vec3)> = Map::new();
+            frames.insert(root.id.as_str(), (glam::Vec3::from_array(root_at), r_q, r_s));
+            for child in &content.entities[start + 1..end] {
+                let (pt, pq, ps) = child
+                    .parent
+                    .as_deref()
+                    .and_then(|pid| frames.get(pid).copied())
+                    .unwrap_or((glam::Vec3::from_array(root_at), r_q, r_s));
+                let tr = &child.components.transform;
+                let lq = glam::Quat::from_array(tr.rotation).normalize();
+                let wt = pt + pq * (ps * glam::Vec3::from_array(tr.translation));
+                let wq = (pq * lq).normalize();
+                let ws = ps * glam::Vec3::from_array(tr.scale);
+                frames.insert(child.id.as_str(), (wt, wq, ws));
+                let include = sg
+                    || (!self.poses.contains_key(&child.id)
+                        && (world::actor(child)
+                            || (child.components.driver.is_none()
+                                && child
+                                    .components
+                                    .body
+                                    .as_ref()
+                                    .is_some_and(|b| b.kind == crate::BodyKind::Static))));
+                if include && !self.poses.contains_key(&child.id) {
+                    if sg {
+                        self.locals.insert(
+                            child.id.clone(),
+                            crate::Transform {
+                                translation: tr.translation,
+                                rotation: lq.to_array(),
+                                scale: tr.scale,
+                            },
+                        );
+                    }
+                    self.insert_actor_scaled(stage, child, wt.to_array(), wq.to_array(), ws.to_array(), tick)?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 
     /// Apply the live-set rule after a committed tick.
@@ -318,29 +438,25 @@ impl Arcade {
         }
         let drops = held.iter().copied().filter(|c| !keep.contains(c)).collect::<Vec<_>>();
         let mut changed = false;
-        // Releases. Static actors leave with their home cell. Mobile actors
-        // leave with the cell that holds them, below.
+        // Releases. Static trees (root + children) leave with their home cell.
+        // Mobile trees follow their root's residency, below.
+        let mut static_release = vec![];
         for &c in &drops {
             live.cells.retain(|r| r.cell != c);
             let why = if want.iter().any(|(x, _, _)| *x == c) { "maxLive" } else { "distance" };
             live.depart(c, tick, why);
             changed = true;
             let content = w.content(c)?;
-            for id in &content.actors {
-                let e = content.root(id).unwrap();
-                if !world::mobile(&e.components) {
-                    if self.poses.contains_key(id) {
-                        self.release_actor(id)?;
-                    }
-                    Live::mark(&mut live.absent, id, false);
-                }
-            }
             for &(start, end) in &content.trees {
-                if end > start + 1 {
-                    for child in &content.entities[start + 1..end] {
-                        if !world::mobile(&child.components) && self.poses.contains_key(&child.id) {
-                            self.release_actor(&child.id)?;
+                let root = &content.entities[start];
+                if !world::mobile(&root.components) {
+                    for e in &content.entities[start..end] {
+                        if self.poses.contains_key(&e.id)
+                            || self.sdk.as_ref().is_some_and(|s| s.members.contains_key(&e.id))
+                        {
+                            static_release.push(e.id.clone());
                         }
+                        Live::mark(&mut live.absent, &e.id, false);
                     }
                 }
             }
@@ -350,38 +466,75 @@ impl Arcade {
                 Live::mark(&mut live.absent, &id, false)
             }
         }
-        // Residency: a cell-owned mobile actor outside every live cell parks.
+        self.release_actors_batch(&static_release)?;
+
+        // Residency: a cell-owned mobile actor (and its Scene Graph subtree) outside every live cell parks.
         let movers = self
             .poses
             .iter()
             .filter_map(|(id, p)| Some((id.clone(), w.home(id)?, p.translation, p.rotation)))
             .collect::<Vec<_>>();
+        let mut park_release = vec![];
         for (id, home, at, rotation) in movers {
             let content = w.content(home)?;
-            let Some(e) = content.root(&id) else { continue };
+            let Some(&(start, end)) = content
+                .trees
+                .iter()
+                .find(|&&(i, _)| content.entities[i].id == id)
+            else {
+                continue;
+            };
+            let e = &content.entities[start];
             if !world::mobile(&e.components) {
                 continue;
             }
             let address = Address::new(live.origin, at, size)?;
             let here = live.contains(address.cell);
             let home_live = live.contains(home);
+            let sdk_retired = self.sdk.as_ref().is_some_and(|s| !s.members.contains_key(&id));
+            if sdk_retired && !home_live {
+                for node in &content.entities[start..end] {
+                    if self.poses.contains_key(&node.id)
+                        || self.sdk.as_ref().is_some_and(|s| s.members.contains_key(&node.id))
+                    {
+                        park_release.push(node.id.clone());
+                    }
+                }
+                Live::mark(&mut live.visitors, &id, false);
+                Live::mark(&mut live.absent, &id, false);
+                changed = true;
+                continue;
+            }
             if here {
                 Live::mark(&mut live.visitors, &id, !home_live);
                 continue;
             }
-            self.release_actor(&id)?;
+            for node in &content.entities[start..end] {
+                if self.poses.contains_key(&node.id)
+                    || self.sdk.as_ref().is_some_and(|s| s.members.contains_key(&node.id))
+                {
+                    park_release.push(node.id.clone());
+                }
+            }
             Live::mark(&mut live.visitors, &id, false);
             Live::mark(&mut live.absent, &id, home_live);
             changed = true;
             let authored = e.components.transform.translation;
             let ground = content.ground.height(authored[0], authored[2]);
             let spawn = Address::new(home, [authored[0], authored[1] + ground, authored[2]], size)?;
-            let moved = spawn.cell != address.cell
-                || (0..3).any(|i| (spawn.local[i] - address.local[i]).abs() > 0.05)
-                || rotation != glam::Quat::from_array(e.components.transform.rotation).normalize().to_array();
+            let moved = !sdk_retired
+                && (spawn.cell != address.cell
+                    || (0..3).any(|i| (spawn.local[i] - address.local[i]).abs() > 0.05)
+                    || rotation != glam::Quat::from_array(e.components.transform.rotation).normalize().to_array());
             if moved && budget.max_parked > 0 {
                 if live.parked.len() >= budget.max_parked as usize {
-                    let oldest = live.parked.iter().enumerate().min_by_key(|(_, p)| (p.since, p.id.clone())).map(|(i, _)| i).unwrap();
+                    let oldest = live
+                        .parked
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, p)| (p.since, p.id.clone()))
+                        .map(|(i, _)| i)
+                        .unwrap();
                     let dropped = live.parked.remove(oldest);
                     Live::mark(&mut live.absent, &dropped.id, false);
                 }
@@ -392,8 +545,16 @@ impl Arcade {
                 // Unmoved actors respawn with their home cell.
                 Live::mark(&mut live.absent, &id, false);
             }
-            step.events.push(crate::Event::new(tick, "level.parked", None, None, None, &json!({"id":id,"cell":address.cell,"kept":moved}).to_string()));
+            step.events.push(crate::Event::new(
+                tick,
+                "level.parked",
+                None,
+                None,
+                None,
+                &json!({"id":id,"cell":address.cell,"kept":moved}).to_string(),
+            ));
         }
+        self.release_actors_batch(&park_release)?;
         if live.visitors.len() > MAX_VISITORS {
             return Err("more than 1024 actors outside their home cells".into());
         }
@@ -408,7 +569,14 @@ impl Arcade {
             if let Some(storage) = self.level.as_mut().and_then(|l| l.cells.as_mut()) {
                 storage.recenter(target);
             }
-            step.events.push(crate::Event::new(tick, "level.rebased", None, None, None, &json!({"from":from,"to":target,"shift":delta}).to_string()));
+            step.events.push(crate::Event::new(
+                tick,
+                "level.rebased",
+                None,
+                None,
+                None,
+                &json!({"from":from,"to":target,"shift":delta}).to_string(),
+            ));
             self.camera.cut = true;
             changed = true;
         }
@@ -416,7 +584,9 @@ impl Arcade {
         for &c in &adds {
             let content = w.content(c)?;
             let mut count = 0;
-            for id in &content.actors {
+            for &(start, end) in &content.trees {
+                let root = &content.entities[start];
+                let id = &root.id;
                 if self.poses.contains_key(id) || live.parked.iter().any(|p| &p.id == id) {
                     if !self.poses.contains_key(id) {
                         Live::mark(&mut live.absent, id, true);
@@ -425,51 +595,10 @@ impl Arcade {
                     }
                     continue;
                 }
-                let e = content.root(id).unwrap();
-                let local = e.components.transform.translation;
+                let local = root.components.transform.translation;
                 let mut at = place(c, local, live.origin, size);
                 at[1] += content.ground.height(local[0], local[2]);
-                self.insert_actor(e, at, e.components.transform.rotation, tick)?;
-                count += 1;
-            }
-            // Also install static child colliders from nested Scene Graph prefabs at composed world poses.
-            for &(start, end) in &content.trees {
-                if end <= start + 1 {
-                    continue;
-                }
-                let root = &content.entities[start];
-                let r_local = root.components.transform.translation;
-                let mut r_at = place(c, r_local, live.origin, size);
-                r_at[1] += content.ground.height(r_local[0], r_local[2]);
-                let r_q = glam::Quat::from_array(root.components.transform.rotation).normalize();
-                let mut frames: Map<&str, (glam::Vec3, glam::Quat, glam::Vec3)> = Map::new();
-                frames.insert(
-                    root.id.as_str(),
-                    (
-                        glam::Vec3::from_array(r_at),
-                        r_q,
-                        glam::Vec3::from_array(root.components.transform.scale),
-                    ),
-                );
-                for child in &content.entities[start + 1..end] {
-                    let (pt, pq, ps) = child
-                        .parent
-                        .as_deref()
-                        .and_then(|pid| frames.get(pid).copied())
-                        .unwrap_or((glam::Vec3::from_array(r_at), r_q, glam::Vec3::ONE));
-                    let tr = &child.components.transform;
-                    let wt = pt + pq * (ps * glam::Vec3::from_array(tr.translation));
-                    let wq = (pq * glam::Quat::from_array(tr.rotation).normalize()).normalize();
-                    let ws = ps * glam::Vec3::from_array(tr.scale);
-                    frames.insert(child.id.as_str(), (wt, wq, ws));
-                    if !self.poses.contains_key(&child.id)
-                        && child.components.driver.is_none()
-                        && child.components.body.as_ref().is_some_and(|b| b.kind == crate::BodyKind::Static)
-                    {
-                        self.insert_actor(child, wt.to_array(), wq.to_array(), tick)?;
-                        count += 1;
-                    }
-                }
+                count += self.spawn_tree(stage, &content, start, end, at, root.components.transform.rotation, tick)?;
             }
             let back = live.parked.iter().filter(|p| p.at.cell == c).map(|p| p.id.clone()).collect::<Vec<_>>();
             for id in back {
@@ -477,27 +606,49 @@ impl Arcade {
                 let row = live.parked.remove(i);
                 let home = w.home(&id).ok_or("parked actor without a home")?;
                 let source = w.content(home)?;
-                let e = source.root(&id).ok_or("parked actor missing from its cell")?;
+                let &(start, end) = source
+                    .trees
+                    .iter()
+                    .find(|&&(k, _)| source.entities[k].id == id)
+                    .ok_or("parked actor missing from its cell")?;
                 let at = place(row.at.cell, row.at.local, live.origin, size);
-                self.insert_actor(e, at, row.rotation, tick)?;
+                count += self.spawn_tree(stage, &source, start, end, at, row.rotation, tick)?;
                 Live::mark(&mut live.absent, &id, false);
                 let away = home != c && !live.contains(home) && !adds.contains(&home);
                 Live::mark(&mut live.visitors, &id, away);
-                count += 1;
             }
             let i = live.cells.binary_search_by(|r| r.cell.cmp(&c)).unwrap_err();
             live.cells.insert(i, Resident { cell: c, since: tick });
-            step.events.push(crate::Event::new(tick, "level.cellLoaded", None, None, None, &json!({"cell":c,"name":content.name,"actors":count}).to_string()));
+            step.events.push(crate::Event::new(
+                tick,
+                "level.cellLoaded",
+                None,
+                None,
+                None,
+                &json!({"cell":c,"name":content.name,"actors":count}).to_string(),
+            ));
             changed = true;
         }
         // A visitor whose home just became live is an ordinary resident.
-        let settled = live.visitors.iter().filter(|id| w.home(id).is_some_and(|h| live.contains(h))).cloned().collect::<Vec<_>>();
+        let settled = live
+            .visitors
+            .iter()
+            .filter(|id| w.home(id).is_some_and(|h| live.contains(h)))
+            .cloned()
+            .collect::<Vec<_>>();
         for id in settled {
             Live::mark(&mut live.visitors, &id, false)
         }
         for &c in &drops {
             let name = w.name(c);
-            step.events.push(crate::Event::new(tick, "level.cellReleased", None, None, None, &json!({"cell":c,"name":name}).to_string()));
+            step.events.push(crate::Event::new(
+                tick,
+                "level.cellReleased",
+                None,
+                None,
+                None,
+                &json!({"cell":c,"name":name}).to_string(),
+            ));
         }
         live.pending = pending;
         if changed {

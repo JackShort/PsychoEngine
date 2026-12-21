@@ -117,7 +117,7 @@ impl Arcade {
         self.extensions.inherit_extensions(&old.extensions, stage, carry)?;
         self.previous.clone_from(&self.poses);
         if let (Some(next), Some(before)) = (&mut self.sdk, &old.sdk) {
-            next.inherit(before, carry)?;
+            next.inherit(before, carry, frames.is_some().then_some(tick))?;
             if let Some(schema) = stage
                 .plan
                 .as_ref()
@@ -161,7 +161,7 @@ impl Arcade {
 }
 
 impl crate::sdk::Storage {
-    fn inherit(&mut self, old: &Self, carry: &Carry) -> Result<()> {
+    fn inherit(&mut self, old: &Self, carry: &Carry, stream_tick: Option<u32>) -> Result<()> {
         let owns = |owner: &str| {
             owner
                 .split_once('/')
@@ -172,15 +172,17 @@ impl crate::sdk::Storage {
             self.streams.clone_from(&old.streams)
         }
         for (id, &n) in &old.generations {
-            self.generations.insert(id.clone(), n);
+            if stream_tick.is_none() || self.members.contains_key(id) || self.generations.contains_key(id) {
+                self.generations.insert(id.clone(), n);
+            }
         }
         for (id, member) in &mut self.members {
             if !carry.entities.contains(id) {
-                let generation = old
-                    .generations
-                    .get(id)
-                    .copied()
-                    .unwrap_or(0)
+                let mut base = old.generations.get(id).copied().unwrap_or(0);
+                if let Some(t) = stream_tick {
+                    base = base.max(t);
+                }
+                let generation = base
                     .checked_add(1)
                     .ok_or("SDK generation exhausted")?;
                 member.handle.generation = generation;

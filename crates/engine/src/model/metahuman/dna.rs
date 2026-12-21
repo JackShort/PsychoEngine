@@ -1,15 +1,16 @@
-//! Pure-Rust import-time MetaHuman `.dna` expression table compiler.
+//! Pure-Rust import-time MetaHuman `.dna` expression and wrinkle-map compiler.
 //!
 //! Reads Epic's big-endian binary `.dna` (v2.1 `SectionLookupTable` and v2.2+
 //! tagged `IndexTable`) strictly within bounded memory limits and compiles its
 //! `Descriptor`, `Definition`, and `Behavior` (`RawControls` conditionals +
-//! `RawPSDMatrix`, `RawJoints` `RawJointGroup` matrices, and
-//! `RawBlendShapeChannels`) into PsychoEngine's deterministic
-//! [`world::visual::evaluator::ExpressionRule`] table.
+//! `RawPSDMatrix`, `RawJoints` `RawJointGroup` matrices,
+//! `RawBlendShapeChannels`, and `RawAnimatedMaps` wrinkle-map conditionals)
+//! into PsychoEngine's deterministic [`world::visual::evaluator::ExpressionRule`]
+//! table and wrinkle-map driver metadata.
 //!
-//! Animated wrinkle maps (`animatedMaps`) and geometry sections are intentionally
-//! skipped: PsychoEngine renders cooked meshes from FBX/glTF and keeps runtime
-//! evaluation 100% pure Rust with zero native C++ dependencies and zero Wasm bloat.
+//! DNA geometry sections and ML deformer blocks remain skipped: PsychoEngine
+//! renders cooked meshes from FBX/glTF and keeps runtime evaluation 100% pure
+//! Rust with zero native C++ dependencies and zero Wasm bloat.
 use super::*;
 use world::visual::MORPH_LIMIT;
 use world::visual::evaluator::{
@@ -19,6 +20,7 @@ use world::visual::evaluator::{
 
 pub(super) const MAX_DNA_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_DNA_FACIAL_JOINTS: usize = 64;
+pub(super) const MAX_ANIMATED_MAP_DRIVERS: usize = 256;
 const MAX_STRING_LEN: usize = 4096;
 const MAX_SECTIONS: usize = 64;
 const MAX_ITEMS: usize = 65_536;
@@ -122,6 +124,7 @@ struct Definition {
     raw_controls: Vec<String>,
     joints: Vec<String>,
     blend_shapes: Vec<String>,
+    animated_maps: Vec<String>,
 }
 
 struct Conditionals {
@@ -162,6 +165,11 @@ struct BlendShapesSection {
     outputs: Vec<u16>,
 }
 
+struct AnimatedMapsSection {
+    lods: Vec<u16>,
+    conditionals: Conditionals,
+}
+
 struct SectionSlices<'a> {
     generation: u16,
     version: u16,
@@ -171,6 +179,7 @@ struct SectionSlices<'a> {
     controls: Option<&'a [u8]>,
     joints: Option<&'a [u8]>,
     blend_shapes: Option<&'a [u8]>,
+    animated_maps: Option<&'a [u8]>,
 }
 
 fn parse_sections(bytes: &[u8]) -> Result<SectionSlices<'_>> {
@@ -201,10 +210,19 @@ fn parse_sections(bytes: &[u8]) -> Result<SectionSlices<'_>> {
         let ctrl_off = r.u32()? as usize;
         let jnts_off = r.u32()? as usize;
         let blsh_off = r.u32()? as usize;
-        let _anmp_off = r.u32()? as usize;
-        let _geom_off = r.u32()? as usize;
+        let anmp_off = r.u32()? as usize;
+        let geom_off = r.u32()? as usize;
         let end = bytes.len() - 3;
-        let slice_from = |off: usize, name: &str| -> Result<Option<&[u8]>> {
+        let all_offsets = [desc_off, defn_off, bhvr_off, ctrl_off, jnts_off, blsh_off, anmp_off, geom_off, end];
+        let next_after = |off: usize| -> usize {
+            all_offsets
+                .iter()
+                .copied()
+                .filter(|&o| o > off && o <= end)
+                .min()
+                .unwrap_or(end)
+        };
+        let slice_bounded = |off: usize, name: &str| -> Result<Option<&[u8]>> {
             if off == 0 {
                 return Ok(None);
             }
@@ -212,16 +230,28 @@ fn parse_sections(bytes: &[u8]) -> Result<SectionSlices<'_>> {
                 off < end,
                 "MetaHuman DNA section {name} offset {off} lies outside file"
             );
-            Ok(Some(&bytes[off..end]))
+            Ok(Some(&bytes[off..next_after(off)]))
         };
-        let descriptor = slice_from(desc_off, "descriptor")?
+        let slice_tail = |off: usize, name: &str| -> Result<Option<&[u8]>> {
+            if off == 0 {
+                return Ok(None);
+            }
+            ensure!(
+                off < end,
+                "MetaHuman DNA section {name} offset {off} lies outside file"
+            );
+            let limit = if geom_off > off && geom_off <= end { geom_off } else { end };
+            Ok(Some(&bytes[off..limit]))
+        };
+        let descriptor = slice_bounded(desc_off, "descriptor")?
             .context("MetaHuman DNA v2.1 is missing descriptor section")?;
-        let definition = slice_from(defn_off, "definition")?
+        let definition = slice_bounded(defn_off, "definition")?
             .context("MetaHuman DNA v2.1 is missing definition section")?;
-        let behavior = slice_from(bhvr_off, "behavior")?;
-        let controls = slice_from(ctrl_off, "controls")?;
-        let joints = slice_from(jnts_off, "joints")?;
-        let blend_shapes = slice_from(blsh_off, "blendShapes")?;
+        let behavior = slice_tail(bhvr_off, "behavior")?;
+        let controls = slice_bounded(ctrl_off, "controls")?;
+        let joints = slice_bounded(jnts_off, "joints")?;
+        let blend_shapes = slice_bounded(blsh_off, "blendShapes")?;
+        let animated_maps = slice_bounded(anmp_off, "animatedMaps")?;
         Ok(SectionSlices {
             generation,
             version,
@@ -231,6 +261,7 @@ fn parse_sections(bytes: &[u8]) -> Result<SectionSlices<'_>> {
             controls,
             joints,
             blend_shapes,
+            animated_maps,
         })
     } else {
         let count = r.u32()? as usize;
@@ -244,6 +275,7 @@ fn parse_sections(bytes: &[u8]) -> Result<SectionSlices<'_>> {
         let mut controls = None;
         let mut joints = None;
         let mut blend_shapes = None;
+        let mut animated_maps = None;
         for _ in 0..count {
             let tag = r.take(4)?;
             let _sec_gen = r.u16()?;
@@ -262,6 +294,7 @@ fn parse_sections(bytes: &[u8]) -> Result<SectionSlices<'_>> {
                 b"ctrl" => controls = Some(slice),
                 b"jnts" => joints = Some(slice),
                 b"blsh" => blend_shapes = Some(slice),
+                b"anmp" => animated_maps = Some(slice),
                 _ => {}
             }
         }
@@ -274,6 +307,7 @@ fn parse_sections(bytes: &[u8]) -> Result<SectionSlices<'_>> {
             controls,
             joints,
             blend_shapes,
+            animated_maps,
         })
     }
 }
@@ -318,16 +352,21 @@ fn read_definition(bytes: &[u8]) -> Result<Definition> {
     let raw_controls = r.vec_string(MAX_ITEMS)?;
     let joints = r.vec_string(MAX_ITEMS)?;
     let blend_shapes = r.vec_string(MAX_ITEMS)?;
+    let animated_maps = if r.remaining() >= 4 {
+        r.vec_string(MAX_ITEMS)?
+    } else {
+        Vec::new()
+    };
     Ok(Definition {
         gui_controls,
         raw_controls,
         joints,
         blend_shapes,
+        animated_maps,
     })
 }
 
-fn read_controls_from(r: &mut Reader<'_>) -> Result<ControlsSection> {
-    let psd_count = r.u16()?;
+fn read_conditionals_from(r: &mut Reader<'_>, context_label: &str) -> Result<Conditionals> {
     let inputs = r.vec_u16(MAX_ITEMS)?;
     let outputs = r.vec_u16(MAX_ITEMS)?;
     let from = r.vec_f32(MAX_ITEMS)?;
@@ -341,8 +380,21 @@ fn read_controls_from(r: &mut Reader<'_>) -> Result<ControlsSection> {
             && to.len() == n
             && slope.len() == n
             && cut.len() == n,
-        "MetaHuman DNA conditional table columns have mismatched lengths"
+        "MetaHuman DNA {context_label} conditional table columns have mismatched lengths"
     );
+    Ok(Conditionals {
+        inputs,
+        outputs,
+        from,
+        to,
+        slope,
+        cut,
+    })
+}
+
+fn read_controls_from(r: &mut Reader<'_>) -> Result<ControlsSection> {
+    let psd_count = r.u16()?;
+    let conditionals = read_conditionals_from(r, "controls")?;
     let rows = r.vec_u16(MAX_ITEMS)?;
     let columns = r.vec_u16(MAX_ITEMS)?;
     let values = r.vec_f32(MAX_ITEMS)?;
@@ -352,14 +404,7 @@ fn read_controls_from(r: &mut Reader<'_>) -> Result<ControlsSection> {
     );
     Ok(ControlsSection {
         psd_count,
-        conditionals: Conditionals {
-            inputs,
-            outputs,
-            from,
-            to,
-            slope,
-            cut,
-        },
+        conditionals,
         psds: PsdMatrix {
             rows,
             columns,
@@ -423,6 +468,105 @@ fn read_blend_shapes_from(r: &mut Reader<'_>) -> Result<BlendShapesSection> {
     })
 }
 
+fn read_animated_maps_from(r: &mut Reader<'_>) -> Result<AnimatedMapsSection> {
+    let lods = r.vec_u16(MAX_ITEMS)?;
+    let conditionals = read_conditionals_from(r, "animatedMaps")?;
+    Ok(AnimatedMapsSection { lods, conditionals })
+}
+
+/// Deterministic wrinkle-map driver compiled from `.dna` `RawAnimatedMaps`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AnimatedMapDriver {
+    pub channel: String,
+    pub map_slot: String,
+    /// Target PsychoEngine skin wrinkle region (`0..4`).
+    pub region: u8,
+    /// `+1.0` for stretch wrinkle response, `-1.0` for compress wrinkle response.
+    pub sign: f32,
+    /// Normalized raw control driver names (1 for direct raw control, 2+ for PSD combo).
+    pub inputs: Vec<String>,
+    pub from: f32,
+    pub to: f32,
+    pub slope: f32,
+    pub cut: f32,
+    /// Peak animated map mask weight at full driver activation (`0..=1`).
+    pub weight: f32,
+}
+
+fn classify_animated_map(channel: &str) -> (String, u8, f32) {
+    let tokens = names::words(channel);
+    let joined = tokens.concat();
+    let map_slot = if tokens.iter().any(|w| w == "wm1") || joined.contains("wm1") {
+        "wm1"
+    } else if tokens.iter().any(|w| w == "wm2") || joined.contains("wm2") {
+        "wm2"
+    } else if tokens.iter().any(|w| w == "wm3") || joined.contains("wm3") {
+        "wm3"
+    } else if tokens.iter().any(|w| w == "cm1") || joined.contains("cm1") {
+        "cm1"
+    } else if tokens.iter().any(|w| w == "cm2") || joined.contains("cm2") {
+        "cm2"
+    } else if tokens.iter().any(|w| w == "cm3") || joined.contains("cm3") {
+        "cm3"
+    } else if tokens.iter().any(|w| w == "stretched" || w == "stretch") {
+        "stretched"
+    } else if tokens.iter().any(|w| w == "compressed" || w == "compress") {
+        "compressed"
+    } else {
+        "wrinkle"
+    };
+
+    // Map facial anatomical zones deterministically onto PsychoEngine's 4 skin wrinkle regions:
+    // 0: brow / forehead / glabella
+    // 1: eye / squint / eyelid / crow's feet
+    // 2: nose / cheek / nasolabial / sneer
+    // 3: mouth / lip / chin / jaw / neck
+    let region: u8 = if joined.contains("brow")
+        || joined.contains("forehead")
+        || joined.contains("glabella")
+    {
+        0
+    } else if joined.contains("eye") || joined.contains("squint") || joined.contains("blink") {
+        1
+    } else if joined.contains("nose")
+        || joined.contains("cheek")
+        || joined.contains("nasolabial")
+        || joined.contains("sneer")
+    {
+        2
+    } else if joined.contains("mouth")
+        || joined.contains("lip")
+        || joined.contains("smile")
+        || joined.contains("frown")
+        || joined.contains("chin")
+        || joined.contains("jaw")
+        || joined.contains("neck")
+        || joined.contains("pucker")
+        || joined.contains("funnel")
+    {
+        3
+    } else {
+        match map_slot {
+            "wm1" | "cm1" => 0,
+            "wm2" | "cm2" => 1,
+            "wm3" | "cm3" => 2,
+            _ => 3,
+        }
+    };
+
+    let sign = if joined.contains("stretch")
+        || joined.contains("raise")
+        || joined.contains("wide")
+        || joined.contains("open")
+        || joined.contains("puff")
+    {
+        1.0
+    } else {
+        -1.0
+    };
+    (map_slot.to_string(), region, sign)
+}
+
 fn normalize_control_name(raw: &str) -> String {
     match face::classify(raw) {
         face::Shape::Arkit(standard) => standard.to_string(),
@@ -444,6 +588,15 @@ pub(super) struct CompiledDna {
     pub psd_rules: Vec<ExpressionRule>,
     pub referenced_shapes: BTreeSet<String>,
     pub referenced_joints: BTreeSet<String>,
+    pub animated_map_channels: Vec<String>,
+    pub animated_map_drivers: Vec<AnimatedMapDriver>,
+}
+
+/// Result of binding one compiled `.dna` against a cooked [`Rig`].
+pub(super) struct BoundDna {
+    pub rules: Vec<ExpressionRule>,
+    pub wrinkle_weights: BTreeMap<String, [f32; 4]>,
+    pub summary: Value,
 }
 
 impl CompiledDna {
@@ -456,9 +609,10 @@ impl CompiledDna {
 
         // Behavior sections may live at independent offsets (v2.1 / v2.2+ tagged)
         // or sequentially inside `bhvr`.
-        let (controls, joints, blend_shapes) = if sections.controls.is_some()
+        let (controls, joints, blend_shapes, animated_maps) = if sections.controls.is_some()
             || sections.joints.is_some()
             || sections.blend_shapes.is_some()
+            || sections.animated_maps.is_some()
         {
             let ctrl = sections
                 .controls
@@ -472,7 +626,11 @@ impl CompiledDna {
                 .blend_shapes
                 .map(|s| read_blend_shapes_from(&mut Reader::new(s)))
                 .transpose()?;
-            (ctrl, jnts, blsh)
+            let anmp = sections
+                .animated_maps
+                .map(|s| read_animated_maps_from(&mut Reader::new(s)))
+                .transpose()?;
+            (ctrl, jnts, blsh, anmp)
         } else if let Some(bhvr) = sections.behavior {
             let mut r = Reader::new(bhvr);
             let ctrl = (r.remaining() > 0)
@@ -484,9 +642,12 @@ impl CompiledDna {
             let blsh = (r.remaining() > 0)
                 .then(|| read_blend_shapes_from(&mut r))
                 .transpose()?;
-            (ctrl, jnts, blsh)
+            let anmp = (r.remaining() > 0)
+                .then(|| read_animated_maps_from(&mut r))
+                .transpose()?;
+            (ctrl, jnts, blsh, anmp)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         let raw_names: Vec<String> = defn
@@ -693,6 +854,87 @@ impl CompiledDna {
             });
         }
 
+        // Compile AnimatedMaps conditional curves -> deterministic wrinkle map drivers (LOD 0).
+        let mut animated_map_drivers = Vec::new();
+        if let Some(anmp) = &animated_maps {
+            let cond = &anmp.conditionals;
+            let active = anmp
+                .lods
+                .first()
+                .map_or(cond.inputs.len(), |&n| (n as usize).min(cond.inputs.len()));
+            for i in 0..active {
+                if animated_map_drivers.len() >= MAX_ANIMATED_MAP_DRIVERS {
+                    break;
+                }
+                let out_idx = cond.outputs[i] as usize;
+                let Some(channel_raw) = defn.animated_maps.get(out_idx) else {
+                    continue;
+                };
+                let channel = channel_raw.trim();
+                if channel.is_empty() {
+                    continue;
+                }
+                let from_v = cond.from[i];
+                let to_v = cond.to[i];
+                let slope = cond.slope[i];
+                let cut = cond.cut[i];
+                if slope.abs() <= 1e-7 || (to_v - from_v).abs() <= 1e-7 {
+                    continue;
+                }
+                let y_from = slope * from_v + cut;
+                let y_to = slope * to_v + cut;
+                let (inp_from, inp_to, peak) = if slope > 0. {
+                    (from_v, to_v, y_to.clamp(0., 1.))
+                } else {
+                    (to_v, from_v, y_from.clamp(0., 1.))
+                };
+                if peak <= 1e-6 {
+                    continue;
+                }
+                let inp_idx = cond.inputs[i];
+                let (inputs, psd_gain) = if (inp_idx as usize) < raw_count {
+                    let driver = &raw_names[inp_idx as usize];
+                    if driver.is_empty() {
+                        continue;
+                    }
+                    (vec![driver.clone()], 1.0f32)
+                } else if let Some(terms) = psd_terms.get(&inp_idx) {
+                    let mut list = Vec::new();
+                    let mut g = 1.0f32;
+                    for &(col, val) in terms.iter().take(MAX_EXPRESSION_INPUTS) {
+                        let driver = &raw_names[col as usize];
+                        if !driver.is_empty() {
+                            list.push(driver.clone());
+                            g *= val;
+                        }
+                    }
+                    if list.is_empty() || !g.is_finite() || g.abs() <= 1e-7 {
+                        continue;
+                    }
+                    (list, g.abs().clamp(0., 1.))
+                } else {
+                    continue;
+                };
+                let weight = (peak * psd_gain).clamp(0., 1.);
+                if weight <= 1e-6 {
+                    continue;
+                }
+                let (map_slot, region, sign) = classify_animated_map(channel);
+                animated_map_drivers.push(AnimatedMapDriver {
+                    channel: channel.to_string(),
+                    map_slot,
+                    region,
+                    sign,
+                    inputs,
+                    from: inp_from,
+                    to: inp_to,
+                    slope,
+                    cut,
+                    weight,
+                });
+            }
+        }
+
         // Compile PSD combination / corrective rules (raw_count..).
         let mut psd_rules = Vec::new();
         for (row_idx, terms) in psd_terms {
@@ -748,13 +990,15 @@ impl CompiledDna {
             psd_rules,
             referenced_shapes,
             referenced_joints,
+            animated_map_channels: defn.animated_maps,
+            animated_map_drivers,
         })
     }
 
-    /// Bind compiled DNA rules against the cooked `Rig`, keeping only drives
-    /// targeting present morph shapes or surviving joints and capping within
-    /// `MAX_EXPRESSION_RULES`.
-    pub(super) fn bind(&self, rig: &Rig) -> Result<(Vec<ExpressionRule>, Value)> {
+    /// Bind compiled DNA rules and wrinkle-map drivers against the cooked `Rig`,
+    /// keeping only drives targeting present morph shapes or surviving joints
+    /// and capping within `MAX_EXPRESSION_RULES`.
+    pub(super) fn bind(&self, rig: &Rig, wrinkle_slots: Option<&textures::WrinkleSlots>) -> Result<BoundDna> {
         let mut target_nodes: BTreeMap<String, Option<String>> = BTreeMap::new();
         for (&node_idx, list) in &rig.morphs {
             let label = &rig.nodes[node_idx].name;
@@ -859,6 +1103,88 @@ impl CompiledDna {
             active_joint_drives += rule.joints.len();
             final_rules.push(rule);
         }
+
+        // Bind AnimatedMaps drivers to rig morph targets (and normalized ARKit aliases)
+        // to compute PsychoEngine's per-morph `[f32; 4]` wrinkle region weights.
+        let mut rig_target_by_norm: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for list in rig.morphs.values() {
+            for t in list {
+                let norm = normalize_control_name(&t.name);
+                let bucket = rig_target_by_norm.entry(norm).or_default();
+                if !bucket.contains(&t.name) {
+                    bucket.push(t.name.clone());
+                }
+                if t.name != normalize_control_name(&t.name) {
+                    let exact = rig_target_by_norm.entry(t.name.clone()).or_default();
+                    if !exact.contains(&t.name) {
+                        exact.push(t.name.clone());
+                    }
+                }
+            }
+        }
+        let rule_names: BTreeSet<&str> = final_rules.iter().map(|r| r.name.as_str()).collect();
+        let mut wrinkle_weights: BTreeMap<String, [f32; 4]> = BTreeMap::new();
+        let mut bound_animated = 0usize;
+        let mut animated_bindings = Vec::with_capacity(self.animated_map_drivers.len());
+        let mut required_slots = BTreeSet::new();
+        for drv in &self.animated_map_drivers {
+            required_slots.insert(drv.map_slot.clone());
+            let mut matched_targets = Vec::new();
+            for inp in &drv.inputs {
+                if let Some(targets) = rig_target_by_norm.get(inp) {
+                    for target in targets {
+                        if !matched_targets.contains(target) {
+                            matched_targets.push(target.clone());
+                        }
+                    }
+                }
+            }
+            let active = !matched_targets.is_empty()
+                || drv.inputs.iter().any(|i| rule_names.contains(i.as_str()));
+            if active {
+                bound_animated += 1;
+            }
+            // Direct single-input drivers project cleanly onto PsychoEngine's
+            // per-morph 4-region signed wrinkle weights (`MorphTarget::wrinkle`).
+            if drv.inputs.len() == 1 {
+                let signed = (drv.sign * drv.weight).clamp(-1., 1.);
+                for target in &matched_targets {
+                    let slot = wrinkle_weights.entry(target.clone()).or_insert([0.; 4]);
+                    let r = drv.region as usize;
+                    if signed.abs() > slot[r].abs() {
+                        slot[r] = signed;
+                    }
+                }
+            }
+            animated_bindings.push(json!({
+                "channel": drv.channel,
+                "mapSlot": drv.map_slot,
+                "region": drv.region,
+                "polarity": if drv.sign >= 0. { "stretch" } else { "compress" },
+                "inputs": drv.inputs,
+                "from": drv.from,
+                "to": drv.to,
+                "slope": drv.slope,
+                "cut": drv.cut,
+                "weight": (drv.weight as f64 * 1000.).round() / 1000.,
+                "active": active,
+                "matchedMorphs": matched_targets,
+            }));
+        }
+
+        let texture_slots = wrinkle_slots
+            .map(textures::WrinkleSlots::report_json)
+            .unwrap_or_else(|| json!({"compressed": null, "stretched": null, "regions": null, "discoveredSlots": {}}));
+        let animated_report = json!({
+            "channels": self.animated_map_channels.len(),
+            "drivers": self.animated_map_drivers.len(),
+            "boundDrivers": bound_animated,
+            "requiredSlots": required_slots,
+            "textureSlots": texture_slots,
+            "bindings": animated_bindings,
+            "morphRegionWeights": wrinkle_weights,
+        });
+
         let summary = json!({
             "path": self.path,
             "version": self.version,
@@ -873,8 +1199,13 @@ impl CompiledDna {
             "psdRules": kept_psds,
             "morphDrives": active_morph_drives,
             "jointDrives": active_joint_drives,
+            "animatedMaps": animated_report,
         });
-        Ok((final_rules, summary))
+        Ok(BoundDna {
+            rules: final_rules,
+            wrinkle_weights,
+            summary,
+        })
     }
 }
 
@@ -898,6 +1229,10 @@ pub(super) mod synthetic {
         pub joint_groups: Vec<(Vec<u16>, Vec<u16>, Vec<f32>, Vec<u16>)>,
         /// `(input_idx, blend_shape_idx)`
         pub blend_channels: Vec<(u16, u16)>,
+        /// Optional animated wrinkle map channel names (`Definition::animatedMapNames`).
+        pub animated_maps: Vec<String>,
+        /// Optional `RawAnimatedMaps` conditionals: `(input_idx, animated_map_idx, from, to, slope, cut)`.
+        pub animated_map_conditionals: Vec<(u16, u16, f32, f32, f32, f32)>,
     }
 
     fn push_u16(out: &mut Vec<u8>, v: u16) {
@@ -962,6 +1297,9 @@ pub(super) mod synthetic {
             push_vec_str(&mut b, &self.raw_controls);
             push_vec_str(&mut b, &self.joints);
             push_vec_str(&mut b, &self.blend_shapes);
+            if !self.animated_maps.is_empty() {
+                push_vec_str(&mut b, &self.animated_maps);
+            }
             b
         }
 
@@ -1014,12 +1352,32 @@ pub(super) mod synthetic {
             b
         }
 
+        fn encode_animated_maps(&self) -> Vec<u8> {
+            let mut b = Vec::new();
+            push_vec_u16(&mut b, &[self.animated_map_conditionals.len() as u16]);
+            let inputs: Vec<u16> = self.animated_map_conditionals.iter().map(|c| c.0).collect();
+            let outputs: Vec<u16> = self.animated_map_conditionals.iter().map(|c| c.1).collect();
+            let from: Vec<f32> = self.animated_map_conditionals.iter().map(|c| c.2).collect();
+            let to: Vec<f32> = self.animated_map_conditionals.iter().map(|c| c.3).collect();
+            let slope: Vec<f32> = self.animated_map_conditionals.iter().map(|c| c.4).collect();
+            let cut: Vec<f32> = self.animated_map_conditionals.iter().map(|c| c.5).collect();
+            push_vec_u16(&mut b, &inputs);
+            push_vec_u16(&mut b, &outputs);
+            push_vec_f32(&mut b, &from);
+            push_vec_f32(&mut b, &to);
+            push_vec_f32(&mut b, &slope);
+            push_vec_f32(&mut b, &cut);
+            b
+        }
+
         pub fn encode_v21(&self) -> Vec<u8> {
             let desc = self.encode_descriptor();
             let defn = self.encode_definition();
             let ctrl = self.encode_controls();
             let jnts = self.encode_joints();
             let blsh = self.encode_blend_shapes();
+            let anmp = (!self.animated_map_conditionals.is_empty())
+                .then(|| self.encode_animated_maps());
 
             let header_len = 3 + 2 + 2 + 8 * 4;
             let desc_off = header_len;
@@ -1027,6 +1385,7 @@ pub(super) mod synthetic {
             let ctrl_off = defn_off + defn.len();
             let jnts_off = ctrl_off + ctrl.len();
             let blsh_off = jnts_off + jnts.len();
+            let anmp_off = anmp.as_ref().map_or(0, |_| blsh_off + blsh.len());
 
             let mut out = Vec::new();
             out.extend_from_slice(b"DNA");
@@ -1038,25 +1397,31 @@ pub(super) mod synthetic {
             push_u32(&mut out, ctrl_off as u32); // controls
             push_u32(&mut out, jnts_off as u32); // joints
             push_u32(&mut out, blsh_off as u32); // blendShapes
-            push_u32(&mut out, 0); // animatedMaps (skipped)
+            push_u32(&mut out, anmp_off as u32); // animatedMaps
             push_u32(&mut out, 0); // geometry (skipped)
             out.extend_from_slice(&desc);
             out.extend_from_slice(&defn);
             out.extend_from_slice(&ctrl);
             out.extend_from_slice(&jnts);
             out.extend_from_slice(&blsh);
+            if let Some(anmp) = &anmp {
+                out.extend_from_slice(anmp);
+            }
             out.extend_from_slice(b"AND");
             out
         }
 
         pub fn encode_v22(&self) -> Vec<u8> {
-            let sections: [(&[u8; 4], Vec<u8>); 5] = [
+            let mut sections: Vec<(&[u8; 4], Vec<u8>)> = vec![
                 (b"desc", self.encode_descriptor()),
                 (b"defn", self.encode_definition()),
                 (b"ctrl", self.encode_controls()),
                 (b"jnts", self.encode_joints()),
                 (b"blsh", self.encode_blend_shapes()),
             ];
+            if !self.animated_map_conditionals.is_empty() {
+                sections.push((b"anmp", self.encode_animated_maps()));
+            }
             let header_len = 3 + 2 + 2 + 4 + sections.len() * (4 + 2 + 2 + 4 + 4);
             let mut out = Vec::new();
             out.extend_from_slice(b"DNA");

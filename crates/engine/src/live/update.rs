@@ -3,8 +3,281 @@
 //! before touching the running browser, and rolls back earlier consumers in
 //! reverse order if a later step fails.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use world::{InputChange, InputReview, ParamSource};
+
+/// Parsed key for a virtual material page in a build manifest:
+/// `materials/<slot>-v<level>-<x>-<y>.mat` or
+/// `levels/<20-lower-hex>/materials/<slot>-v<level>-<x>-<y>.mat`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct VirtualPageKey {
+    pub prefix: String,
+    pub slot: u32,
+    pub level: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+pub(super) fn parse_virtual_page_name(name: &str) -> Option<VirtualPageKey> {
+    let (prefix, rest) = if let Some(after) = name.strip_prefix("levels/") {
+        let (hex, tail) = after.split_once('/')?;
+        if hex.len() != 20
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        (format!("levels/{hex}/"), tail)
+    } else {
+        (String::new(), name)
+    };
+    let stem = rest.strip_prefix("materials/")?.strip_suffix(".mat")?;
+    let (slot_s, coords) = stem.split_once("-v")?;
+    let mut parts = coords.split('-');
+    let level_s = parts.next()?;
+    let x_s = parts.next()?;
+    let y_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_u32 = |s: &str| {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            None
+        } else {
+            s.parse::<u32>().ok()
+        }
+    };
+    Some(VirtualPageKey {
+        prefix,
+        slot: parse_u32(slot_s)?,
+        level: parse_u32(level_s)?,
+        x: parse_u32(x_s)?,
+        y: parse_u32(y_s)?,
+    })
+}
+
+fn looks_like_virtual_page(name: &str) -> bool {
+    let tail = name
+        .strip_prefix("levels/")
+        .and_then(|rest| rest.split_once('/').map(|(_, t)| t))
+        .unwrap_or(name);
+    tail.starts_with("materials/") && tail.ends_with(".mat") && tail.contains("-v")
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VirtualPageEntry {
+    pub name: String,
+    pub key: VirtualPageKey,
+    pub bytes: u64,
+    pub sha256: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct VirtualPageInventory {
+    pub pages: BTreeMap<String, VirtualPageEntry>,
+    pub slots: BTreeSet<u32>,
+}
+
+impl VirtualPageInventory {
+    /// Extract and validate every virtual-texture page entry from a build
+    /// manifest. Returns the verified inventory alongside any schema/routing
+    /// issues so preflight catches malformed manifests before touching a live
+    /// player.
+    pub(super) fn from_manifest(manifest: &Value, build: &str) -> (Self, Vec<Value>) {
+        let mut inv = Self::default();
+        let mut issues = Vec::new();
+        let is_native = manifest["kind"] == "local-native";
+        let Some(files) = manifest["files"].as_object() else {
+            return (inv, issues);
+        };
+        for (name, entry) in files {
+            if !looks_like_virtual_page(name) {
+                continue;
+            }
+            let Some(key) = parse_virtual_page_name(name) else {
+                issues.push(json!({
+                    "domain": "materials",
+                    "code": "invalid_virtual_page",
+                    "id": name,
+                    "message": format!("Malformed virtual texture page name {name:?}"),
+                }));
+                continue;
+            };
+            let bytes = entry["bytes"].as_u64().unwrap_or(0);
+            if bytes == 0 || bytes > 64 * 1024 * 1024 {
+                issues.push(json!({
+                    "domain": "materials",
+                    "code": "invalid_virtual_page",
+                    "id": name,
+                    "message": format!("Virtual texture page {name:?} has invalid byte length {bytes}"),
+                }));
+                continue;
+            }
+            let Some(sha256) = entry["sha256"].as_str().filter(|s| is_sha256_hex(s)) else {
+                issues.push(json!({
+                    "domain": "materials",
+                    "code": "invalid_virtual_page",
+                    "id": name,
+                    "message": format!("Virtual texture page {name:?} is missing a valid SHA-256 seal"),
+                }));
+                continue;
+            };
+            let resolved_path = match entry.get("path").and_then(Value::as_str) {
+                Some(p) => {
+                    let expected_web = format!("app-{build}/{name}");
+                    let safe_segments = !p.is_empty()
+                        && !p.starts_with('/')
+                        && p.split('/')
+                            .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.contains(['\\', ':', '\0']));
+                    let matches_target = if is_native {
+                        p == name
+                    } else {
+                        p == expected_web || p == name
+                    };
+                    if !safe_segments || !matches_target {
+                        issues.push(json!({
+                            "domain": "materials",
+                            "code": "invalid_virtual_page",
+                            "id": name,
+                            "message": format!("Virtual texture page {name:?} path {p:?} does not match build {build}"),
+                        }));
+                        continue;
+                    }
+                    p.to_string()
+                }
+                None => name.clone(),
+            };
+            inv.slots.insert(key.slot);
+            inv.pages.insert(
+                name.clone(),
+                VirtualPageEntry {
+                    name: name.clone(),
+                    key,
+                    bytes,
+                    sha256: sha256.to_string(),
+                    path: resolved_path,
+                },
+            );
+        }
+        (inv, issues)
+    }
+
+    /// Resolve a requested virtual page name against this build's verified pins.
+    #[cfg(test)]
+    pub(super) fn resolve(&self, name: &str) -> Option<&VirtualPageEntry> {
+        parse_virtual_page_name(name)?;
+        self.pages.get(name)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct VirtualTextureTransition {
+    pub old_pages: usize,
+    pub next_pages: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub modified: usize,
+    pub unchanged: usize,
+    pub old_slots: BTreeSet<u32>,
+    pub next_slots: BTreeSet<u32>,
+    pub colliding_slots: BTreeSet<u32>,
+    pub admits_virtual: bool,
+    pub drops_virtual: bool,
+    pub cache_reset_required: bool,
+}
+
+impl VirtualTextureTransition {
+    pub(super) fn between(old: &VirtualPageInventory, next: &VirtualPageInventory) -> Self {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut modified = 0usize;
+        let mut unchanged = 0usize;
+        let mut colliding_slots = BTreeSet::new();
+        for (name, next_entry) in &next.pages {
+            match old.pages.get(name) {
+                None => {
+                    added += 1;
+                    if old.slots.contains(&next_entry.key.slot) {
+                        colliding_slots.insert(next_entry.key.slot);
+                    }
+                }
+                Some(old_entry) if old_entry.sha256 == next_entry.sha256 => {
+                    unchanged += 1;
+                }
+                Some(_) => {
+                    modified += 1;
+                    colliding_slots.insert(next_entry.key.slot);
+                }
+            }
+        }
+        for (name, old_entry) in &old.pages {
+            if !next.pages.contains_key(name) {
+                removed += 1;
+                if next.slots.contains(&old_entry.key.slot) {
+                    colliding_slots.insert(old_entry.key.slot);
+                }
+            }
+        }
+        let old_pages = old.pages.len();
+        let next_pages = next.pages.len();
+        Self {
+            old_pages,
+            next_pages,
+            added,
+            removed,
+            modified,
+            unchanged,
+            old_slots: old.slots.clone(),
+            next_slots: next.slots.clone(),
+            colliding_slots,
+            admits_virtual: old_pages == 0 && next_pages > 0,
+            drops_virtual: old_pages > 0 && next_pages == 0,
+            cache_reset_required: added > 0 || removed > 0 || modified > 0,
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.old_pages > 0 || self.next_pages > 0
+    }
+
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "oldPages": self.old_pages,
+            "nextPages": self.next_pages,
+            "added": self.added,
+            "removed": self.removed,
+            "modified": self.modified,
+            "unchanged": self.unchanged,
+            "oldSlots": self.old_slots,
+            "nextSlots": self.next_slots,
+            "collidingSlots": self.colliding_slots,
+            "admitsVirtual": self.admits_virtual,
+            "dropsVirtual": self.drops_virtual,
+            "cacheResetRequired": self.cache_reset_required,
+        })
+    }
+
+    pub(super) fn route_meta(&self, rollback: bool) -> Value {
+        let (pages, slots) = if rollback {
+            (self.old_pages, &self.old_slots)
+        } else {
+            (self.next_pages, &self.next_slots)
+        };
+        json!({
+            "resetCache": self.cache_reset_required,
+            "pageCount": pages,
+            "slots": slots,
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum PlannedStep {
@@ -110,6 +383,7 @@ pub(super) struct UpdatePlan {
     pub steps: Vec<PlannedStep>,
     pub issues: Vec<Value>,
     pub warnings: Vec<Value>,
+    pub virtual_texture: VirtualTextureTransition,
     pub reused_files: usize,
     pub reused_bytes: u64,
     pub rebuilt_files: usize,
@@ -119,7 +393,7 @@ pub(super) struct UpdatePlan {
 
 impl UpdatePlan {
     pub(super) fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "fromBuild": self.from_build,
             "build": self.build,
             "fromRevision": self.from_revision,
@@ -132,7 +406,11 @@ impl UpdatePlan {
             "issues": self.issues,
             "warnings": self.warnings,
             "elapsedMs": self.elapsed_ms,
-        })
+        });
+        if self.virtual_texture.active() {
+            out["virtualTexture"] = self.virtual_texture.to_json();
+        }
+        out
     }
 }
 
@@ -173,7 +451,9 @@ fn changed_entity_ids(old: &world::Project, next: &world::Project) -> Vec<String
 }
 
 fn scene_swap_compatible(old: &Snapshot, next: &Snapshot) -> std::result::Result<(), String> {
-    if old.manifest["renderer"] != next.manifest["renderer"] {
+    let old_renderer = old.manifest["renderer"].as_str().unwrap_or("spatial");
+    let next_renderer = next.manifest["renderer"].as_str().unwrap_or("spatial");
+    if old_renderer != next_renderer {
         return Err("Renderer mode changed (spatial vs planar); restart required".into());
     }
     if old.project.game.id != next.project.game.id
@@ -190,6 +470,30 @@ fn scene_swap_compatible(old: &Snapshot, next: &Snapshot) -> std::result::Result
         return Err("Installed plugin package lock changed; restart required".into());
     }
     Ok(())
+}
+
+/// Detect manifest-only visual/material changes (such as re-cooked surface maps
+/// or virtual-texture page updates where project JSON stayed identical).
+fn manifest_materials_changed(old: &Value, next: &Value) -> bool {
+    let old_files = old["files"].as_object();
+    let next_files = next["files"].as_object();
+    let is_material_asset = |name: &str| {
+        name == "scenery.json"
+            || name == "world.sky"
+            || name.starts_with("materials/")
+            || name.contains("/materials/")
+    };
+    let mut keys = BTreeSet::new();
+    if let Some(m) = old_files {
+        keys.extend(m.keys().filter(|k| is_material_asset(k)).cloned());
+    }
+    if let Some(m) = next_files {
+        keys.extend(m.keys().filter(|k| is_material_asset(k)).cloned());
+    }
+    keys.into_iter().any(|k| {
+        old_files.and_then(|m| m.get(&k)).map(|v| &v["sha256"])
+            != next_files.and_then(|m| m.get(&k)).map(|v| &v["sha256"])
+    })
 }
 
 #[cfg(test)]
@@ -244,20 +548,46 @@ pub(super) fn plan_between_with_pose(
         }));
     }
 
-    // 1. Player Wasm/JS engine runtime seal must match for any in-place live update.
-    for filename in ["player_bg.wasm", "player.js", "runtime.mjs"] {
-        let a = old.manifest["files"][filename]["sha256"].as_str();
-        let b = next.manifest["files"][filename]["sha256"].as_str();
-        if a.is_none() || a != b {
-            restart_required = true;
-            issues.push(json!({
-                "domain": "program",
-                "code": "program_changed",
-                "id": filename,
-                "message": format!("Player runtime changed ({filename}); restart required"),
-            }));
+    // 1. Player Wasm/JS engine runtime seal must match for web in-place live updates.
+    // Native desktop (`local-native`) manifests omit Wasm/JS files; the native
+    // player binary itself hosts the engine runtime.
+    let old_native = old.manifest["kind"] == "local-native";
+    let next_native = next.manifest["kind"] == "local-native";
+    if old_native != next_native {
+        restart_required = true;
+        issues.push(json!({
+            "domain": "program",
+            "code": "target_kind_changed",
+            "message": "Build target kind changed (web vs local-native); restart required",
+        }));
+    } else if !old_native {
+        for filename in ["player_bg.wasm", "player.js", "runtime.mjs"] {
+            let a = old.manifest["files"][filename]["sha256"].as_str();
+            let b = next.manifest["files"][filename]["sha256"].as_str();
+            if a.is_none() || a != b {
+                restart_required = true;
+                issues.push(json!({
+                    "domain": "program",
+                    "code": "program_changed",
+                    "id": filename,
+                    "message": format!("Player runtime changed ({filename}); restart required"),
+                }));
+            }
         }
     }
+
+    // 1a. Validate virtual-texture page routing and diff across builds.
+    let (old_vt, old_vt_issues) = VirtualPageInventory::from_manifest(&old.manifest, from_build);
+    let (next_vt, next_vt_issues) = VirtualPageInventory::from_manifest(&next.manifest, build);
+    issues.extend(next_vt_issues);
+    for issue in old_vt_issues {
+        warnings.push(json!({
+            "code": "rollback_virtual_page_invalid",
+            "id": issue["id"],
+            "message": format!("Prior build has invalid virtual page entry: {}", issue["message"].as_str().unwrap_or_default()),
+        }));
+    }
+    let virtual_texture = VirtualTextureTransition::between(&old_vt, &next_vt);
 
     // 1b. Gameplay bytecode (`orders.psbc`) changes can hot-swap via ProgramSwap!
     let old_code_sha = old.manifest["files"]["orders.psbc"]["sha256"].as_str();
@@ -368,6 +698,8 @@ pub(super) fn plan_between_with_pose(
     if let Some(w) = model_report["warnings"].as_array() {
         warnings.extend(w.iter().cloned());
     }
+    let same_foundation = old.manifest["files"]["scenery/foundation.mesh"]["sha256"]
+        == next.manifest["files"]["scenery/foundation.mesh"]["sha256"];
     if model_report.flag("compatible") {
         if let Some(changed) = model_report["changed"].as_array()
             && !changed.is_empty()
@@ -377,8 +709,6 @@ pub(super) fn plan_between_with_pose(
                     .and_then(|id| next.project.assets.get(id).or_else(|| old.project.assets.get(id)))
                     .is_some_and(|a| a.format == "surface")
             });
-            let same_foundation = old.manifest["files"]["scenery/foundation.mesh"]["sha256"]
-                == next.manifest["files"]["scenery/foundation.mesh"]["sha256"];
             if surfaces_only && same_foundation {
                 steps.push(PlannedStep::MaterialSwap {
                     changed: changed.clone(),
@@ -389,6 +719,20 @@ pub(super) fn plan_between_with_pose(
                     keep_collider,
                 });
             }
+        } else if !same_foundation {
+            steps.push(PlannedStep::ModelSwap {
+                changed: vec![],
+                keep_collider,
+            });
+        } else if virtual_texture.cache_reset_required
+            || manifest_materials_changed(&old.manifest, &next.manifest)
+        {
+            let changed: Vec<Value> = virtual_texture
+                .next_slots
+                .union(&virtual_texture.old_slots)
+                .map(|slot| json!({"slot": slot, "virtualTexture": true}))
+                .collect();
+            steps.push(PlannedStep::MaterialSwap { changed });
         }
     } else if old_models != next_models {
         match scene_swap_compatible(old, next) {
@@ -420,26 +764,23 @@ pub(super) fn plan_between_with_pose(
     // 4. Decompose portable UI changes.
     let old_ui_sha = old.manifest["files"]["interface.pui"]["sha256"].as_str();
     let next_ui_sha = next.manifest["files"]["interface.pui"]["sha256"].as_str();
-    if old.project.ui != next.project.ui || old_ui_sha != next_ui_sha {
-        match (
-            next.manifest["files"]["interface.pui"]["sha256"].as_str(),
-            next.manifest["files"]["interface.pui"]["path"].as_str(),
-        ) {
-            (Some(digest), Some(rel)) => {
-                steps.push(PlannedStep::UiSwap {
-                    digest: digest.to_string(),
-                    path: rel.to_string(),
-                });
-            }
-            _ => {
-                restart_required = true;
-                issues.push(json!({
-                    "domain": "ui",
-                    "code": "ui_removed",
-                    "id": "interface.pui",
-                    "message": "Target build omits portable interface.pui; restart required",
-                }));
-            }
+    if old_ui_sha != next_ui_sha || (old_ui_sha.is_some() && old.project.ui != next.project.ui) {
+        if let Some(digest) = next_ui_sha {
+            let rel = next.manifest["files"]["interface.pui"]["path"]
+                .as_str()
+                .unwrap_or("interface.pui");
+            steps.push(PlannedStep::UiSwap {
+                digest: digest.to_string(),
+                path: rel.to_string(),
+            });
+        } else if old_ui_sha.is_some() {
+            restart_required = true;
+            issues.push(json!({
+                "domain": "ui",
+                "code": "ui_removed",
+                "id": "interface.pui",
+                "message": "Target build omits portable interface.pui; restart required",
+            }));
         }
     }
 
@@ -461,6 +802,7 @@ pub(super) fn plan_between_with_pose(
                 steps,
                 issues,
                 warnings,
+                virtual_texture,
                 reused_files,
                 rebuilt_files,
                 reused_bytes,
@@ -518,6 +860,7 @@ pub(super) fn plan_between_with_pose(
         steps,
         issues,
         warnings,
+        virtual_texture,
         reused_files,
         rebuilt_files,
         reused_bytes,
@@ -617,9 +960,22 @@ fn step_args(base: &Value, key: String) -> Value {
     out
 }
 
+fn resolve_manifest_file(snap: &Snapshot, build: &str, name: &str) -> Result<PathBuf> {
+    if let Some(rel) = snap.manifest["files"][name]["path"].as_str() {
+        return project::local(&snap.path, rel);
+    }
+    let web_rel = format!("app-{build}/{name}");
+    if let Ok(web_path) = project::local(&snap.path, &web_rel)
+        && web_path.is_file()
+    {
+        return Ok(web_path);
+    }
+    project::local(&snap.path, name)
+}
+
 fn ui_payload(snap: &Snapshot, build: &str) -> Result<Value> {
     let asset = &snap.manifest["files"]["interface.pui"];
-    let path = project::local(&snap.path, asset.text("path")?)?;
+    let path = resolve_manifest_file(snap, build, "interface.pui")?;
     ensure!(
         pack::sha(&fs::read(&path)?) == asset["sha256"],
         "replacement UI differs from build manifest"
@@ -636,7 +992,7 @@ fn plugin_payload(
     expected: Option<u32>,
     review: &InputReview,
 ) -> Result<Value> {
-    let source = project::local(&to.path, &format!("app-{to_build}/world.json"))?;
+    let source = resolve_manifest_file(to, to_build, "world.json")?;
     let digest = to.manifest["files"]["world.json"]["sha256"]
         .as_str()
         .context("missing world seal")?;
@@ -660,11 +1016,11 @@ fn program_payload(
     to_build: &str,
     expected: Option<u32>,
 ) -> Result<Value> {
-    let world_path = project::local(&to.path, &format!("app-{to_build}/world.json"))?;
+    let world_path = resolve_manifest_file(to, to_build, "world.json")?;
     let world_sha = to.manifest["files"]["world.json"]["sha256"]
         .as_str()
         .context("missing world seal")?;
-    let code_path = project::local(&to.path, &format!("app-{to_build}/orders.psbc"))?;
+    let code_path = resolve_manifest_file(to, to_build, "orders.psbc")?;
     let code_sha = to.manifest["files"]["orders.psbc"]["sha256"]
         .as_str()
         .context("missing orders.psbc seal")?;
@@ -679,6 +1035,67 @@ fn program_payload(
         "code": code_path,
         "codeSha256": code_sha,
     }))
+}
+
+/// Compute an isolated reverse `InputReview` for rolling back a single
+/// `PluginSwap` without tripping over simultaneous scene, UI or sibling plugin
+/// changes that were not part of this step.
+fn plugin_rollback_review(
+    old: &world::Project,
+    next: &world::Project,
+    id: &str,
+) -> Result<InputReview> {
+    let rev_target = old
+        .game
+        .host()
+        .and_then(|h| h.plugin_inputs.get(id))
+        .context("missing prior plugin input for rollback")?;
+    let cur_input = next
+        .game
+        .host()
+        .and_then(|h| h.plugin_inputs.get(id))
+        .context("missing current plugin input for rollback")?;
+    // Isolate from `old` with ONLY this plugin updated to `cur_input`, then
+    // reverse back to `old`, matching the exact forward isolation invariant.
+    let mut with_cur = old.clone();
+    if let Some(h) = host_mut(&mut with_cur) {
+        h.plugin_inputs.insert(id.to_string(), cur_input.clone());
+    }
+    let mut restored = with_cur.clone();
+    if let Some(h) = host_mut(&mut restored) {
+        h.plugin_inputs.insert(id.to_string(), rev_target.clone());
+    }
+    InputReview::between(
+        &with_cur,
+        &restored,
+        &InputChange {
+            id: id.to_string(),
+            expected: cur_input.digest.clone(),
+        },
+    )
+    .map_err(anyhow::Error::msg)
+}
+
+/// Build the rollback payload for a `ParamSwap` step, filtering out keys that
+/// should be cleared from preview rather than re-written as preview values.
+pub(super) fn param_rollback_payload(applied_res: &Value, preview: bool) -> Value {
+    let clear: Vec<String> = applied_res
+        .get("clearPreview")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let clear_set: BTreeSet<&str> = clear.iter().map(String::as_str).collect();
+    let mut prior = serde_json::Map::new();
+    if let Some(map) = applied_res.get("rollback").and_then(Value::as_object) {
+        for (k, v) in map {
+            if !(preview && clear_set.contains(k.as_str())) {
+                prior.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    json!({"values": prior, "preview": preview, "clearPreview": clear})
 }
 
 pub(super) fn preflight(db: &Db, a: &Value) -> Result<Value> {
@@ -757,6 +1174,9 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         });
     }
 
+    let vt_forward = plan.virtual_texture.route_meta(false);
+    let vt_rollback = plan.virtual_texture.route_meta(true);
+
     let outcome = execute_steps(
         &plan.steps,
         |idx, step| {
@@ -777,6 +1197,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "poseMode": pose_mode,
                         "root": next.path,
                         "manifestSha256": next.seal,
+                        "virtualTexture": vt_forward,
                     });
                     intervene(db, s, "sceneSwap", &step_a, &payload)
                 }
@@ -789,6 +1210,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "expectedTick": expected,
                         "root": next.path,
                         "manifestSha256": next.seal,
+                        "virtualTexture": vt_forward,
                     });
                     intervene(db, s, "materialSwap", &step_a, &payload)
                 }
@@ -801,6 +1223,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "keepCollider": keep_collider,
                         "root": next.path,
                         "manifestSha256": next.seal,
+                        "virtualTexture": vt_forward,
                     });
                     intervene(db, s, "modelSwap", &step_a, &payload)
                 }
@@ -822,31 +1245,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
             let rb_a = step_args(a, format!("{key}/rollback-{idx}"));
             match step {
                 PlannedStep::PluginSwap { id, .. } => {
-                    let rev_target = old
-                        .project
-                        .game
-                        .host()
-                        .and_then(|h| h.plugin_inputs.get(id))
-                        .context("missing prior plugin input for rollback")?;
-                    let cur_input = next
-                        .project
-                        .game
-                        .host()
-                        .and_then(|h| h.plugin_inputs.get(id))
-                        .context("missing current plugin input for rollback")?;
-                    let mut isolated_old = next.project.clone();
-                    if let Some(h) = host_mut(&mut isolated_old) {
-                        h.plugin_inputs.insert(id.clone(), rev_target.clone());
-                    }
-                    let rev_review = InputReview::between(
-                        &next.project,
-                        &isolated_old,
-                        &InputChange {
-                            id: id.clone(),
-                            expected: cur_input.digest.clone(),
-                        },
-                    )
-                    .map_err(anyhow::Error::msg)?;
+                    let rev_review = plugin_rollback_review(&old.project, &next.project, id)?;
                     let payload =
                         plugin_payload(id, &next, build, &old, from, None, &rev_review)?;
                     intervene(db, s, "pluginSwap", &rb_a, &payload)
@@ -861,6 +1260,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "poseMode": "preserve",
                         "root": old.path,
                         "manifestSha256": old.seal,
+                        "virtualTexture": vt_rollback,
                     });
                     intervene(db, s, "sceneSwap", &rb_a, &payload)
                 }
@@ -873,6 +1273,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "expectedTick": Value::Null,
                         "root": old.path,
                         "manifestSha256": old.seal,
+                        "virtualTexture": vt_rollback,
                     });
                     intervene(db, s, "materialSwap", &rb_a, &payload)
                 }
@@ -885,6 +1286,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "keepCollider": keep_collider,
                         "root": old.path,
                         "manifestSha256": old.seal,
+                        "virtualTexture": vt_rollback,
                     });
                     intervene(db, s, "modelSwap", &rb_a, &payload)
                 }
@@ -897,15 +1299,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                     intervene(db, s, "uiSwap", &rb_a, &payload)
                 }
                 PlannedStep::ParamSwap { preview, .. } => {
-                    let prior = applied_res
-                        .get("rollback")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    let clear = applied_res
-                        .get("clearPreview")
-                        .cloned()
-                        .unwrap_or_else(|| json!([]));
-                    let payload = json!({"values": prior, "preview": preview, "clearPreview": clear});
+                    let payload = param_rollback_payload(applied_res, *preview);
                     intervene(db, s, "paramSwap", &rb_a, &payload)
                 }
             }
@@ -948,19 +1342,27 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                     })
                 })
                 .collect();
-            let rollback_params = applied
-                .iter()
-                .find(|item| item.kind == "paramSwap")
-                .and_then(|item| item.result.get("rollback"))
-                .cloned();
+            let param_step = applied.iter().find(|item| item.kind == "paramSwap");
             let mut rollback = json!({
                 "attachment": attachment,
                 "fromBuild": build,
                 "build": from,
                 "keepCollider": keep,
             });
-            if let Some(p) = rollback_params {
-                rollback["params"] = p;
+            if applied.iter().any(|item| item.kind == "sceneSwap") {
+                rollback["poseMode"] = json!("preserve");
+            }
+            if plan.virtual_texture.active() {
+                rollback["virtualTexture"] = plan.virtual_texture.route_meta(true);
+            }
+            if let Some(item) = param_step {
+                let rb = param_rollback_payload(&item.result, preview);
+                if rb["values"].as_object().is_some_and(|m| !m.is_empty()) {
+                    rollback["params"] = rb["values"].clone();
+                }
+                if rb["clearPreview"].as_array().is_some_and(|a| !a.is_empty()) {
+                    rollback["clearPreview"] = rb["clearPreview"].clone();
+                }
                 rollback["preview"] = json!(preview);
             }
             let mut out = plan.to_json();
@@ -1162,5 +1564,330 @@ mod tests {
         assert!(!plan.restart_required);
         let kinds: Vec<_> = plan.steps.iter().map(PlannedStep::kind).collect();
         assert_eq!(kinds, vec!["sceneSwap", "programSwap"]);
+    }
+
+    #[test]
+    fn native_manifest_live_update_does_not_require_restart_without_wasm_files() {
+        let p1 = project::template("blank").unwrap();
+        let mut p2 = p1.clone();
+        p2.ui = json!({"jsx": "function view(){return <screen/>}", "css": ""});
+
+        let native_snap = |p: world::Project, build: &str, rev: &str, code_sha: &str, ui_sha: &str| Snapshot {
+            path: PathBuf::from("/tmp/unused"),
+            seal: format!("seal-{build}"),
+            revision: rev.into(),
+            project: p,
+            manifest: json!({
+                "schema": 1,
+                "kind": "local-native",
+                "build": build,
+                "files": {
+                    "world.json": {"sha256": "w1", "bytes": 100},
+                    "orders.psbc": {"sha256": code_sha, "bytes": 200},
+                    "scenery.json": {"sha256": "s1", "bytes": 50},
+                    "scenery/foundation.mesh": {"sha256": "f1", "bytes": 300},
+                    // Native manifests omit `path` and Wasm/JS files.
+                    "interface.pui": {"sha256": ui_sha, "bytes": 400},
+                }
+            }),
+        };
+
+        let s1 = native_snap(p1.clone(), "b1", "r1", "code-1", "ui-1");
+        let s2 = native_snap(p2.clone(), "b2", "r2", "code-2", "ui-2");
+        let plan = plan_between(
+            std::path::Path::new("."),
+            "b1",
+            "b2",
+            &s1,
+            &s2,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(plan.compatible, "issues: {:?}", plan.issues);
+        assert!(!plan.restart_required);
+        let kinds: Vec<_> = plan.steps.iter().map(PlannedStep::kind).collect();
+        assert_eq!(kinds, vec!["programSwap", "uiSwap"]);
+
+        // Mixing web and local-native targets still requires a restart.
+        let web_snap = snapshot_for(p1, "b0", "r0", "ui-1", "code-1");
+        let mixed = plan_between(
+            std::path::Path::new("."),
+            "b0",
+            "b1",
+            &web_snap,
+            &s1,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!mixed.compatible);
+        assert!(mixed.restart_required);
+    }
+
+    #[test]
+    fn virtual_texture_page_validation_routing_and_transition_planning() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+
+        let p = project::template("blank").unwrap();
+        let mut s_512 = snapshot_for(p.clone(), "b1", "r1", "ui-1", "prog-1");
+        s_512.manifest["files"]["scenery.json"] = json!({"sha256": sha_a, "bytes": 100});
+        s_512.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
+
+        let mut s_4k_v1 = snapshot_for(p.clone(), "b2", "r2", "ui-1", "prog-1");
+        s_4k_v1.manifest["files"]["scenery.json"] = json!({"sha256": sha_b, "bytes": 120});
+        s_4k_v1.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
+        s_4k_v1.manifest["files"]["materials/3-v0-0-0.mat"] =
+            json!({"sha256": sha_a, "bytes": 4096, "path": "app-b2/materials/3-v0-0-0.mat"});
+        s_4k_v1.manifest["files"]["materials/3-v1-0-0.mat"] =
+            json!({"sha256": sha_b, "bytes": 2048, "path": "app-b2/materials/3-v1-0-0.mat"});
+
+        // 1. 512 -> 4096 admits virtual pages via MaterialSwap without restart.
+        let admit = plan_between(
+            std::path::Path::new("."),
+            "b1",
+            "b2",
+            &s_512,
+            &s_4k_v1,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(admit.compatible, "issues: {:?}", admit.issues);
+        assert!(!admit.restart_required);
+        assert_eq!(admit.steps.iter().map(PlannedStep::kind).collect::<Vec<_>>(), vec!["materialSwap"]);
+        assert!(admit.virtual_texture.admits_virtual);
+        assert!(!admit.virtual_texture.drops_virtual);
+        assert!(admit.virtual_texture.cache_reset_required);
+        assert_eq!(admit.virtual_texture.added, 2);
+        assert_eq!(admit.to_json()["virtualTexture"]["nextPages"], json!(2));
+
+        // 2. 4096 v1 -> 4096 v2 modifies slot 3 page -> detects slot collision & cache reset.
+        let mut s_4k_v2 = snapshot_for(p.clone(), "b3", "r3", "ui-1", "prog-1");
+        s_4k_v2.manifest["files"]["scenery.json"] = json!({"sha256": sha_b, "bytes": 120});
+        s_4k_v2.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
+        s_4k_v2.manifest["files"]["materials/3-v0-0-0.mat"] =
+            json!({"sha256": sha_c, "bytes": 4096, "path": "app-b3/materials/3-v0-0-0.mat"});
+        s_4k_v2.manifest["files"]["materials/3-v1-0-0.mat"] =
+            json!({"sha256": sha_b, "bytes": 2048, "path": "app-b3/materials/3-v1-0-0.mat"});
+
+        let update_vt = plan_between(
+            std::path::Path::new("."),
+            "b2",
+            "b3",
+            &s_4k_v1,
+            &s_4k_v2,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(update_vt.compatible, "issues: {:?}", update_vt.issues);
+        assert!(!update_vt.restart_required);
+        assert_eq!(update_vt.virtual_texture.modified, 1);
+        assert_eq!(update_vt.virtual_texture.unchanged, 1);
+        assert!(update_vt.virtual_texture.colliding_slots.contains(&3));
+        assert!(update_vt.virtual_texture.cache_reset_required);
+        assert_eq!(
+            update_vt.steps.iter().map(PlannedStep::kind).collect::<Vec<_>>(),
+            vec!["materialSwap"]
+        );
+
+        // Page resolution resolves pinned paths cleanly across both builds and rejects traversal.
+        let (inv_v1, err1) = VirtualPageInventory::from_manifest(&s_4k_v1.manifest, "b2");
+        let (inv_v2, err2) = VirtualPageInventory::from_manifest(&s_4k_v2.manifest, "b3");
+        assert!(err1.is_empty() && err2.is_empty());
+        assert_eq!(inv_v1.resolve("materials/3-v0-0-0.mat").unwrap().sha256, sha_a);
+        assert_eq!(inv_v2.resolve("materials/3-v0-0-0.mat").unwrap().sha256, sha_c);
+        assert!(inv_v2.resolve("../materials/3-v0-0-0.mat").is_none());
+
+        // 3. 4096 -> 512 rollback drops virtual pages cleanly without restart.
+        let drop_vt = plan_between(
+            std::path::Path::new("."),
+            "b2",
+            "b1",
+            &s_4k_v1,
+            &s_512,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(drop_vt.compatible, "issues: {:?}", drop_vt.issues);
+        assert!(!drop_vt.restart_required);
+        assert!(drop_vt.virtual_texture.drops_virtual);
+        assert_eq!(drop_vt.virtual_texture.removed, 2);
+        assert_eq!(drop_vt.virtual_texture.route_meta(false)["pageCount"], json!(0));
+        assert_eq!(drop_vt.virtual_texture.route_meta(true)["pageCount"], json!(2));
+
+        // 4. Malformed virtual-page entry or mismatched build path fails preflight before apply.
+        let mut s_corrupt = snapshot_for(p, "b2", "r2", "ui-1", "prog-1");
+        s_corrupt.manifest["files"]["scenery.json"] = json!({"sha256": sha_b, "bytes": 120});
+        s_corrupt.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
+        s_corrupt.manifest["files"]["materials/3-v0-0-0.mat"] =
+            json!({"sha256": sha_a, "bytes": 4096, "path": "app-other/../escape.mat"});
+        s_corrupt.manifest["files"]["materials/bad-v0-0.mat"] =
+            json!({"sha256": sha_a, "bytes": 0});
+        let corrupt = plan_between(
+            std::path::Path::new("."),
+            "b1",
+            "b2",
+            &s_512,
+            &s_corrupt,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!corrupt.compatible);
+        assert!(!corrupt.restart_required);
+        assert_eq!(
+            corrupt
+                .issues
+                .iter()
+                .filter(|i| i["code"] == "invalid_virtual_page")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn scene_swap_default_spatial_renderer_and_absent_ui_do_not_require_restart() {
+        let p1 = project::template("blank").unwrap();
+        let mut p2 = p1.clone();
+        p2.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "lamp_1",
+                "name": "Lamp",
+                "components": {
+                    "Transform": {"translation": [0, 2, 0]},
+                    "Prop": {"kind": "box", "tint": "#ffaa33", "size": [0.5, 0.5, 0.5]}
+                }
+            }))
+            .unwrap(),
+        );
+        let mut s1 = snapshot_for(p1, "b1", "r1", "ui-1", "prog-1");
+        let mut s2 = snapshot_for(p2, "b2", "r2", "ui-1", "prog-1");
+        // Omitted renderer in s1 matches explicit "spatial" in s2.
+        s2.manifest["renderer"] = json!("spatial");
+        // Neither build includes interface.pui (e.g. a journey game).
+        s1.manifest["files"].as_object_mut().unwrap().remove("interface.pui");
+        s2.manifest["files"].as_object_mut().unwrap().remove("interface.pui");
+
+        let plan = plan_between(
+            std::path::Path::new("."),
+            "b1",
+            "b2",
+            &s1,
+            &s2,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(plan.compatible, "issues: {:?}", plan.issues);
+        assert!(!plan.restart_required);
+        assert_eq!(plan.steps.iter().map(PlannedStep::kind).collect::<Vec<_>>(), vec!["sceneSwap"]);
+    }
+
+    #[test]
+    fn rollback_integrity_restores_virtual_pages_and_filters_param_clear_preview() {
+        // Param rollback payload excludes clearPreview keys from preview rewrites.
+        let applied_res = json!({
+            "rollback": {"a": 1.0, "b": 2.0},
+            "clearPreview": ["a"],
+        });
+        let rb_preview = param_rollback_payload(&applied_res, true);
+        assert_eq!(rb_preview, json!({"values": {"b": 2.0}, "preview": true, "clearPreview": ["a"]}));
+        let rb_persist = param_rollback_payload(&applied_res, false);
+        assert_eq!(
+            rb_persist,
+            json!({"values": {"a": 1.0, "b": 2.0}, "preview": false, "clearPreview": ["a"]})
+        );
+
+        // Multi-step rollback across virtual-texture MaterialSwap -> ProgramSwap -> UiSwap -> ParamSwap.
+        let steps = vec![
+            PlannedStep::MaterialSwap {
+                changed: vec![json!({"slot": 3, "virtualTexture": true})],
+            },
+            PlannedStep::ProgramSwap {
+                from_sha: "code-1".into(),
+                to_sha: "code-2".into(),
+            },
+            PlannedStep::UiSwap {
+                digest: "ui-2".into(),
+                path: "interface.pui".into(),
+            },
+            PlannedStep::ParamSwap {
+                values: json!({"speed": 5.0}).as_object().unwrap().clone(),
+                preview: true,
+            },
+        ];
+
+        let vt_cache = std::cell::RefCell::new(vec!["b1:materials/3-v0-0-0.mat".to_string()]);
+        let active_build = std::cell::RefCell::new("b1".to_string());
+        let mut rolled_back = Vec::new();
+        let err = execute_steps(
+            &steps,
+            |idx, step| match idx {
+                0 => {
+                    *active_build.borrow_mut() = "b2".into();
+                    vt_cache.borrow_mut().clear();
+                    vt_cache.borrow_mut().push("b2:materials/3-v0-0-0.mat".into());
+                    Ok(json!({"swapped": step.kind()}))
+                }
+                1 | 2 => Ok(json!({"swapped": step.kind()})),
+                _ => bail!("paramSwap rejected"),
+            },
+            |idx, step, _| {
+                rolled_back.push((idx, step.kind()));
+                if idx == 0 {
+                    *active_build.borrow_mut() = "b1".into();
+                    vt_cache.borrow_mut().clear();
+                    vt_cache.borrow_mut().push("b1:materials/3-v0-0-0.mat".into());
+                }
+                Ok(json!({"restored": step.kind()}))
+            },
+        )
+        .unwrap_err();
+        assert!(err.recovered);
+        assert_eq!(err.failed_index, 3);
+        assert_eq!(
+            rolled_back,
+            vec![(2, "uiSwap"), (1, "programSwap"), (0, "materialSwap")]
+        );
+        assert_eq!(*active_build.borrow(), "b1");
+        assert_eq!(*vt_cache.borrow(), vec!["b1:materials/3-v0-0-0.mat"]);
+
+        // Partial rollback failure reports recovered = false while still attempting remaining steps.
+        let mut attempted = Vec::new();
+        let partial = execute_steps(
+            &steps[..3],
+            |idx, step| {
+                if idx < 2 {
+                    Ok(json!({"swapped": step.kind()}))
+                } else {
+                    bail!("uiSwap failed")
+                }
+            },
+            |idx, step, _| {
+                attempted.push((idx, step.kind()));
+                if idx == 1 {
+                    bail!("program rollback failed")
+                }
+                Ok(json!({"restored": step.kind()}))
+            },
+        )
+        .unwrap_err();
+        assert!(!partial.recovered);
+        assert_eq!(attempted, vec![(1, "programSwap"), (0, "materialSwap")]);
+        assert_eq!(partial.recovery.len(), 2);
+        assert_eq!(partial.recovery[0]["rolledBack"], json!(false));
+        assert_eq!(partial.recovery[1]["rolledBack"], json!(true));
     }
 }

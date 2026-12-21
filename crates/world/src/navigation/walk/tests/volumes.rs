@@ -47,7 +47,7 @@ fn a_flyer_routes_over_a_wall_no_walker_can_pass() {
     let (walk, fly) = (&m.layers["walk"], &m.layers["fly"]);
     assert_eq!((fly.grid.width, fly.grid.height), (12, 8));
     assert!(fly.spans.len() > 400 && fly.polygons.is_empty(), "{}", fly.spans.len());
-    assert!(fly.spans.iter().all(|s| s.support == "@air" && s.at[1] >= 0.1));
+    assert!(fly.spans.iter().all(|s| s.support.as_ref() == "@air" && s.at[1] >= 0.1));
     assert_eq!(walk.grid.width, 24);
     let grounded = plan(&m, &t, &p);
     assert_eq!(grounded["reachable"], false, "{grounded}");
@@ -136,7 +136,7 @@ fn a_swimmer_stays_under_the_surface_and_a_flyer_above_it() {
     let (swim, fly) = (&m.layers["swim"], &m.layers["fly"]);
     assert_eq!(m.layers["walk"].spans.len(), 0);
     assert!(swim.spans.len() > 200 && fly.spans.len() > 200);
-    assert!(swim.spans.iter().all(|s| s.support == "@water" && s.at[1] + 0.3 <= level));
+    assert!(swim.spans.iter().all(|s| s.support.as_ref() == "@water" && s.at[1] + 0.3 <= level));
     assert!(fly.spans.iter().all(|s| s.at[1] >= level));
     let r = ask(&m, &t, &p, "swim", "fish", [4.5, deep, -2.5]);
     assert_eq!(r["reachable"], true, "{r}");

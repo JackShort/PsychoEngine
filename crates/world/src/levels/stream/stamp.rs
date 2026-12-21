@@ -82,19 +82,45 @@ impl Stamp {
             .prefabs
             .get(&self.prefab)
             .ok_or_else(|| format!("stamp {}: unknown prefab {}", self.id, self.prefab))?;
+        let sdk = p.game.play.as_ref().and_then(|play| play.sdk.as_ref());
+        let check_node = |c: &crate::Components| -> Result<()> {
+            if !c.extensions.is_empty() || c.camera.is_some() || c.player.is_some() || c.formation.is_some() {
+                return Err(format!("stamp {}: a stamped prefab cannot hold extensions, a camera, a player or a formation", self.id));
+            }
+            if let (Some(sdk), Some(d)) = (sdk, &c.driver) {
+                if d.pool.is_some() {
+                    return Err(format!("stamp {}: stamped prefabs cannot belong to a spawn pool", self.id));
+                }
+                if d.bindings.len() > 16 || d.components.len() > 64 {
+                    return Err(format!("stamp {}: binding or component budget exceeded", self.id));
+                }
+                for (id, b) in &d.bindings {
+                    let m = sdk.behaviors.get(&b.module).ok_or_else(|| format!("stamp {}/{id}: unknown behavior {}", self.id, b.module))?;
+                    m.params.value(&format!("stamp.{}.{id}.params", self.id), &b.params)?;
+                    m.state.value(&format!("stamp.{}.{id}.state", self.id), &b.state)?;
+                    if !b.controls.is_empty() {
+                        return Err(format!("stamp {}/{id}: stamped prefab bindings cannot declare external controls", self.id));
+                    }
+                }
+                for (k, v) in &d.components {
+                    sdk.components
+                        .get(k)
+                        .ok_or_else(|| format!("stamp {}: missing component schema {k}", self.id))?
+                        .value(&format!("stamp.{}.{k}", self.id), v)?;
+                }
+            }
+            Ok(())
+        };
         if p.scene.is_tree_prefab(&self.prefab) {
             let expanded = p.scene.expand_prefab(&self.prefab)?;
             if expanded.len() > 1 && self.scale != [1., 1.] {
                 return Err(format!("stamp {}: nested prefab trees require unit scale [1,1]", self.id));
             }
             for node in &expanded {
-                let c = &node.components;
-                if !c.extensions.is_empty() || c.camera.is_some() || c.player.is_some() || c.formation.is_some() {
-                    return Err(format!("stamp {}: a stamped prefab cannot hold extensions, a camera, a player or a formation", self.id));
-                }
+                check_node(&node.components)?;
             }
-        } else if !prefab.extensions.is_empty() || prefab.camera.is_some() || prefab.player.is_some() || prefab.formation.is_some() {
-            return Err(format!("stamp {}: a stamped prefab cannot hold extensions, a camera, a player or a formation", self.id));
+        } else {
+            check_node(prefab)?;
         }
         Ok(())
     }
@@ -200,9 +226,10 @@ impl Stamp {
         }
     }
 }
-/// Cell of a stamped entity ID.
+/// Cell of a stamped entity ID (root or `--child` descendant).
 pub fn home(id: &str) -> Option<Cell> {
-    let mut parts = id.split('.');
+    let base = id.split("--").next()?;
+    let mut parts = base.split('.');
     let (_, cell, k) = (parts.next()?, parts.next()?, parts.next()?);
     (parts.next().is_none() && k.parse::<u32>().is_ok()).then_some(())?;
     parse(cell)

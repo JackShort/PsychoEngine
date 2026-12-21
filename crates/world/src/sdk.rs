@@ -274,7 +274,7 @@ impl Plan{
         for list in pools.values_mut().chain(subscribers.values_mut()){list.sort()}
         Some(Self{world:p.game.id.clone(),game_script:p.game.rules.clone(),config,tags,base,base_locals,base_mass,pools,pool_subtrees,pool_root_of,node_keys,subscribers})
     }
-    fn member(&self,id:&str,d:&Driver,generation:u32)->Result<Member>{
+    pub(crate) fn member(&self,id:&str,d:&Driver,generation:u32)->Result<Member>{
         let mut components=Map::new();let mut bindings=Map::new();
         for (k,v) in &d.components{components.insert(k.clone(),self.config.components[k].value(&format!("{id}.{k}"),v)?);}
         for (key,b)in &d.bindings{
@@ -283,6 +283,133 @@ impl Plan{
             bindings.insert(key.clone(),Instance{module:b.module.clone(),version:m.version,state,enabled:!b.disabled,started:false,active:false,streams:Map::new(),reload:None});
         }
         Ok(Member{handle:Handle{world:self.world.clone(),id:id.into(),generation},components,bindings})
+    }
+    /// Build an SDK plan directly from projected entities and terrain for incremental
+    /// streamed region updates, matching `Plan::new` bit-for-bit without cloning `Project`.
+    pub(crate) fn from_stream_entities(
+        world: &str,
+        game_script: &str,
+        config: Config,
+        entities: &[crate::Entity],
+        terrain: &crate::Terrain,
+        hierarchy: &crate::arcade::SceneHierarchy,
+    ) -> Self {
+        let by_id: Map<&str, &crate::Entity> = entities.iter().map(|e| (e.id.as_str(), e)).collect();
+        let mut base_mass = Map::new();
+        let mut base = Map::new();
+        let mut base_locals = Map::new();
+        let mut tags = Map::new();
+        let mut pools = Map::<String, Vec<String>>::new();
+        let mut subscribers = Map::<String, Vec<String>>::new();
+        for id in &hierarchy.order {
+            let Some(e) = by_id.get(id.as_str()) else { continue };
+            let c = &e.components;
+            let (t, rotation, scale) = if hierarchy.enabled && let Some(pid) = hierarchy.parents.get(id) {
+                let local = crate::Transform {
+                    translation: c.transform.translation,
+                    rotation: glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
+                    scale: c.transform.scale,
+                };
+                let world_pose = if let Some(parent_pose) = base.get(pid) {
+                    crate::arcade::compose_world_pose(parent_pose, &local)
+                } else {
+                    (local.translation, local.rotation, local.scale)
+                };
+                base_locals.insert(e.id.clone(), local);
+                world_pose
+            } else {
+                let mut t = c.transform.translation;
+                t[1] += terrain.height(t[0], t[2]);
+                (
+                    t,
+                    glam::Quat::from_array(c.transform.rotation).normalize().to_array(),
+                    c.transform.scale,
+                )
+            };
+            let pose = Presentation {
+                light: c.light.as_ref().map(|v| v.runtime()),
+                emitter: c.emitter.as_ref().map(Into::into),
+                translation: t,
+                rotation,
+                scale,
+                visible: c.visual.as_ref().is_none_or(|v| v.visible),
+                section_mask: c.visual.as_ref().map_or(u32::MAX, |v| v.section_mask),
+                clip: c.visual.as_ref().and_then(|v| v.clip.clone()),
+                ..Default::default()
+            };
+            base.insert(e.id.clone(), pose);
+            tags.insert(e.id.clone(), e.tags.clone());
+            if let Some(d) = &c.driver {
+                if let Some(name) = &d.pool {
+                    pools.entry(name.clone()).or_default().push(e.id.clone());
+                }
+                for (k, b) in &d.bindings {
+                    if let Some(m) = config.behaviors.get(&b.module) {
+                        for ev in &m.subscribe {
+                            subscribers.entry(ev.clone()).or_default().push(format!("{}/{k}", e.id));
+                        }
+                    }
+                }
+            }
+        }
+        let mut pool_subtrees = Map::<String, Vec<String>>::new();
+        let mut pool_root_of = Map::<String, String>::new();
+        let mut node_keys = Map::<String, Map<String, String>>::new();
+        for slots in pools.values() {
+            for root_id in slots {
+                if let Some(body) = by_id
+                    .get(root_id.as_str())
+                    .and_then(|e| e.components.body.as_ref())
+                    .filter(|b| b.kind == crate::BodyKind::Dynamic)
+                {
+                    base_mass.insert(root_id.clone(), crate::physics::MassProperties::of(body));
+                }
+                let desc = hierarchy.descendants(root_id, None);
+                if !desc.is_empty() {
+                    let mut sub = Vec::with_capacity(desc.len());
+                    let mut keys = Map::new();
+                    let prefix = format!("{root_id}--");
+                    for (cid, _) in desc {
+                        pool_root_of.insert(cid.clone(), root_id.clone());
+                        if let Some(body) = by_id
+                            .get(cid.as_str())
+                            .and_then(|e| e.components.body.as_ref())
+                            .filter(|b| b.kind == crate::BodyKind::Dynamic)
+                        {
+                            base_mass.insert(cid.clone(), crate::physics::MassProperties::of(body));
+                        }
+                        if let Some(tail) = cid.strip_prefix(&prefix) {
+                            keys.entry(tail.to_string()).or_insert_with(|| cid.clone());
+                            let slash = tail.replace("--", "/");
+                            keys.entry(slash).or_insert_with(|| cid.clone());
+                        }
+                        if let Some(name) = hierarchy.names.get(&cid) {
+                            keys.entry(name.clone()).or_insert_with(|| cid.clone());
+                        }
+                        sub.push(cid);
+                    }
+                    pool_subtrees.insert(root_id.clone(), sub);
+                    node_keys.insert(root_id.clone(), keys);
+                }
+            }
+        }
+        for list in pools.values_mut().chain(subscribers.values_mut()) {
+            list.sort();
+        }
+        Self {
+            world: world.into(),
+            game_script: game_script.into(),
+            config,
+            tags,
+            base,
+            base_locals,
+            base_mass,
+            pools,
+            pool_subtrees,
+            pool_root_of,
+            node_keys,
+            subscribers,
+        }
     }
     pub fn start(&self,game:&mut Arcade,stage:&Stage)->Result<()>{
         if let Some(schema)=&self.config.state_schema{game.state=schema.value("state",&game.state)?}
@@ -310,6 +437,29 @@ impl Plan{
 impl Storage{
     pub fn resolve(&self,h:&Handle)->Result<&Member>{
         self.members.get(&h.id).filter(|a|a.handle==*h).ok_or_else(||format!("stale_reference {}#{} in {}",h.id,h.generation,h.world))
+    }
+    /// Spawn a newly loaded streamed cell entity into SDK storage with a strictly monotonic generation.
+    pub(crate) fn spawn_stream_member(&mut self, plan: &Plan, id: &str, d: &Driver, tick: u32) -> Result<()> {
+        if self.members.contains_key(id) {
+            return Ok(());
+        }
+        let prev = self.generations.get(id).copied().unwrap_or(0);
+        let generation = prev.max(tick).checked_add(1).ok_or("SDK generation exhausted")?;
+        let member = plan.member(id, d, generation)?;
+        self.generations.insert(id.to_string(), generation);
+        self.members.insert(id.to_string(), member);
+        Ok(())
+    }
+    /// Retire a released streamed cell entity from SDK storage, timers, pending messages, and results.
+    pub(crate) fn release_stream_member(&mut self, id: &str, forget_generation: bool) {
+        self.members.remove(id);
+        if forget_generation {
+            self.generations.remove(id);
+        }
+        let prefix = format!("{id}/");
+        self.timers.retain(|_, t| !t.owner.starts_with(&prefix));
+        self.queue.retain(|msg| !msg.target.starts_with(&prefix));
+        self.results.retain(|owner, _| !owner.starts_with(&prefix));
     }
     fn instance(&self,owner:&str)->Option<&Instance>{
         let(id,k)=owner.split_once('/')?;self.members.get(id)?.bindings.get(k)

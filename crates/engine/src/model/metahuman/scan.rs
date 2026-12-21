@@ -259,3 +259,175 @@ impl Inventory {
         Ok(out)
     }
 }
+
+/// Raw per-vertex skinning weights (up to all source influences) extracted from
+/// a selected FBX or glTF mesh node for 8-influence sidecar cooking.
+pub(super) struct RawSkin8Mesh {
+    pub name: String,
+    pub cluster_joints: Vec<String>,
+    pub vertices: Vec<Vec<(u16, f32)>>,
+    pub source_max_influences: u16,
+    pub source_vertices_over_four: u32,
+    pub source_vertices_over_eight: u32,
+}
+
+pub(super) fn extract_skin8_fbx(
+    path: &str,
+    bytes: &[u8],
+    wanted: Option<&BTreeSet<String>>,
+) -> Result<Vec<RawSkin8Mesh>> {
+    let limit = || f::AllocatorOpts {
+        memory_limit: 512 * 1024 * 1024,
+        allocation_limit: 3_000_000,
+        ..Default::default()
+    };
+    let scene = f::load_memory(
+        bytes,
+        f::LoadOpts {
+            ignore_embedded: true,
+            ignore_animation: true,
+            load_external_files: false,
+            ignore_missing_external_files: true,
+            clean_skin_weights: true,
+            node_depth_limit: 96,
+            temp_allocator: limit(),
+            result_allocator: limit(),
+            file_format: f::FileFormat::Fbx,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("FBX skin8 extract failed for {path}: {e:?}"))?;
+    let mut out = Vec::new();
+    for node in &scene.nodes {
+        let Some(mesh) = node.mesh.as_deref() else {
+            continue;
+        };
+        let name = node.element.name.to_string();
+        if wanted.is_some_and(|set| !set.contains(&name)) {
+            continue;
+        }
+        let Some(skin) = mesh.skin_deformers.first() else {
+            continue;
+        };
+        let cluster_joints = skin
+            .clusters
+            .iter()
+            .map(|c| {
+                c.bone_node
+                    .as_deref()
+                    .map_or_else(String::new, |b| b.element.name.to_string())
+            })
+            .collect::<Vec<_>>();
+        let mut vertices = Vec::with_capacity(skin.vertices.len());
+        let mut max_inf = 0u16;
+        let mut over_four = 0u32;
+        let mut over_eight = 0u32;
+        for v in &skin.vertices {
+            let first = v.weight_begin as usize;
+            let end = first.saturating_add(v.num_weights as usize);
+            let list = skin.weights.get(first..end).unwrap_or(&[]);
+            let mut row = Vec::with_capacity(list.len());
+            for w in list {
+                let weight = w.weight as f32;
+                if weight.is_finite() && weight > 0. {
+                    row.push((w.cluster_index as u16, weight));
+                }
+            }
+            let n = row.len();
+            max_inf = max_inf.max(n.min(u16::MAX as usize) as u16);
+            over_four += (n > 4) as u32;
+            over_eight += (n > 8) as u32;
+            vertices.push(row);
+        }
+        out.push(RawSkin8Mesh {
+            name,
+            cluster_joints,
+            vertices,
+            source_max_influences: max_inf,
+            source_vertices_over_four: over_four,
+            source_vertices_over_eight: over_eight,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn extract_skin8_gltf(
+    files: &Files,
+    path: &str,
+    wanted: Option<&BTreeSet<String>>,
+) -> Result<Vec<RawSkin8Mesh>> {
+    let doc = gltf::Gltf::from_slice_without_validation(&files[path])
+        .with_context(|| format!("glTF skin8 extract failed for {path}"))?;
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    for buf in doc.buffers() {
+        let data = match buf.source() {
+            gltf::buffer::Source::Bin => doc.blob.clone().unwrap_or_default(),
+            gltf::buffer::Source::Uri(uri) => lookup(files, path, uri)
+                .map(ToOwned::to_owned)
+                .unwrap_or_default(),
+        };
+        buffers.push(data);
+    }
+    let mut out = Vec::new();
+    for node in doc.nodes() {
+        let Some(mesh) = node.mesh() else { continue };
+        let Some(skin) = node.skin() else { continue };
+        let name = node.name().unwrap_or("").to_string();
+        if wanted.is_some_and(|set| !set.contains(&name)) {
+            continue;
+        }
+        let cluster_joints = skin
+            .joints()
+            .map(|j| j.name().unwrap_or("").to_string())
+            .collect::<Vec<_>>();
+        let mut vertices = Vec::new();
+        let mut max_inf = 0u16;
+        let mut over_four = 0u32;
+        let mut over_eight = 0u32;
+        for p in mesh.primitives() {
+            let reader = p.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+            let mut j_sets = Vec::new();
+            let mut w_sets = Vec::new();
+            for layer in 0..4 {
+                match (reader.read_joints(layer), reader.read_weights(layer)) {
+                    (Some(j), Some(w)) => {
+                        j_sets.push(j.into_u16().collect::<Vec<_>>());
+                        w_sets.push(w.into_f32().collect::<Vec<_>>());
+                    }
+                    _ => break,
+                }
+            }
+            let Some(count) = j_sets.first().map(Vec::len) else {
+                continue;
+            };
+            for vi in 0..count {
+                let mut row = Vec::new();
+                for (js, ws) in j_sets.iter().zip(&w_sets) {
+                    if let (Some(&jv), Some(&wv)) = (js.get(vi), ws.get(vi)) {
+                        for (j, w) in jv.into_iter().zip(wv) {
+                            if w.is_finite() && w > 0. {
+                                row.push((j, w));
+                            }
+                        }
+                    }
+                }
+                let n = row.len();
+                max_inf = max_inf.max(n.min(u16::MAX as usize) as u16);
+                over_four += (n > 4) as u32;
+                over_eight += (n > 8) as u32;
+                vertices.push(row);
+            }
+        }
+        if !vertices.is_empty() {
+            out.push(RawSkin8Mesh {
+                name,
+                cluster_joints,
+                vertices,
+                source_max_influences: max_inf,
+                source_vertices_over_four: over_four,
+                source_vertices_over_eight: over_eight,
+            });
+        }
+    }
+    Ok(out)
+}

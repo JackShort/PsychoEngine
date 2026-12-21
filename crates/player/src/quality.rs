@@ -28,6 +28,9 @@ pub const LIGHT_PROFILES: u32 = 2048;
 /// A detail sun cascade, finer than the near one, holds the near part of
 /// the view. See docs/sun-detail.md.
 pub const SUN_DETAIL: u32 = 1 << 13;
+/// Small and sub-pixel clustered opaque model patches rasterize through the
+/// portable Reverse-Z compute visibility buffer instead of hardware quads.
+pub const VIS_BUFFER: u32 = 1 << 14;
 /// Occlusion held in a material's relief map darkens the light that
 /// reaches it indirectly and the environment it reflects.
 pub const OCCLUSION_MAPS: u32 = 1 << 16;
@@ -78,6 +81,7 @@ pub struct Overrides {
     pub local_shadow_maps: Option<bool>,
     pub light_profiles: Option<bool>,
     pub sun_detail: Option<bool>,
+    pub vis_buffer: Option<bool>,
     pub occlusion_maps: Option<bool>,
     pub parallax: Option<bool>,
     pub anisotropy: Option<bool>,
@@ -173,6 +177,10 @@ impl Quality {
         if request.sun_detail.unwrap_or(true) {
             features |= SUN_DETAIL;
         }
+        // The compact profile keeps hardware rasterization without extra targets.
+        if request.vis_buffer.unwrap_or(true) && !compact {
+            features |= VIS_BUFFER;
+        }
         for (asked, feature) in [
             (request.occlusion_maps, OCCLUSION_MAPS),
             (request.parallax, PARALLAX),
@@ -265,6 +273,12 @@ impl Quality {
                 "appliesTo":"spot lights with a photometric or projected profile; the plain cone when off"},
             "sunDetail":{"enabled":self.has(SUN_DETAIL),"widthM":crate::cascades::DETAIL_WIDTH,
                 "appliesTo":"sunlit surfaces near the camera, inside the detail cascade; the near cascade when off"},
+            "visBuffer":{"enabled":self.has(VIS_BUFFER),"method":"lock-free reverse-z compute visibility buffer",
+                "maxClusterPx":crate::visbuffer::SW_CLUSTER_MAX_PX,
+                "maxTrianglePx":crate::visbuffer::SW_TRI_MAX_PX,
+                "maxClusterTriangles":crate::visbuffer::SW_MAX_TRIS,
+                "foliageDenseTrianglePx":crate::visbuffer::FOLIAGE_DENSE_TRI_PX,
+                "appliesTo":"small and sub-pixel opaque clustered model patches"},
             "occlusionMaps":{"enabled":self.has(OCCLUSION_MAPS),"appliesTo":"indirect light and environment reflections of materials with a relief map"},
             "parallax":self.parallax(),
             "anisotropy":{"enabled":self.has(ANISOTROPY),"lights":["sun","local","environment"],
@@ -312,7 +326,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | MATERIAL_DEPTH, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | VIS_BUFFER | MATERIAL_DEPTH, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -370,6 +384,18 @@ mod tests {
         let coarse: Overrides = serde_json::from_value(json!({"sunDetail":false})).unwrap();
         let q = Quality::new(true, false, &coarse, 480.);
         assert!(!q.has(SUN_DETAIL) && !q.cascades.detail && q.report()["sunDetail"]["enabled"] == false);
+        // Visibility buffer: on in standard and film, absent from compact,
+        // disableable via `visBuffer: false` and never forced on in compact.
+        assert!(standard.has(VIS_BUFFER) && film.has(VIS_BUFFER) && !compact.has(VIS_BUFFER));
+        assert_eq!(standard.report()["visBuffer"]["enabled"], true);
+        assert_eq!(compact.report()["visBuffer"]["enabled"], false);
+        let no_vis: Overrides = serde_json::from_value(json!({"visBuffer":false})).unwrap();
+        let q = Quality::new(false, false, &no_vis, 720.);
+        assert!(!q.has(VIS_BUFFER) && q.features == (standard.features & !VIS_BUFFER));
+        assert_eq!(q.report()["visBuffer"]["enabled"], false);
+        let forced_vis: Overrides = serde_json::from_value(json!({"visBuffer":true})).unwrap();
+        assert!(!Quality::new(true, false, &forced_vis, 480.).has(VIS_BUFFER));
+        assert_eq!(VIS_BUFFER & (AMBIENT_OCCLUSION | LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | MATERIAL_DEPTH), 0);
     }
     #[test]
     fn material_depth_is_on_in_every_profile_and_each_part_switches_off_alone() {

@@ -16,22 +16,30 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 |---|---|---|---|---|---|---|
 | Forward `surface`, no tiles | 12 | 4 | 4 | 0 | 4 | 44,032 B |
 | Forward `surface` and its model, relief and eye variants, tiles | 13 | 5 | 5 | 0 | 5 | 44,032 B |
+| Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 | 5 | 6 | 0 | 5 | 44,032 B |
 | Forward `transparent`, tiles | 15 | 6 | 5 | 0 | 5 | 44,032 B |
-| Coverage (tile feedback), tiles | 4 | 2 | 1 | 0 | 3 | 4,448 B |
+| Coverage (tile feedback), tiles | 4 | 2 | 1 | 0 | 3 | 4,480 B |
+| Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 3 | 0 | 1 | 4,480 B |
 | Probe update (web) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
 | Probe update (native, ray queries) | 6 | 3 | 8 | 1 | 3 | 44,032 B |
 | Image formation `compose` | 12 | 3 | 5 | 0 | 3 | 44,032 B |
 | Medium `inject_medium` | 5 | 3 | 3 | 1 | 3 | 44,032 B |
-| Contact shadows `contact_half` | 2 | 1 | 0 | 1 | 1 | 4,448 B |
+| Contact shadows `contact_half` | 2 | 1 | 0 | 1 | 1 | 4,480 B |
 | Live diagnostic `live_shaded` | 10 | 4 | 4 | 0 | 5 | 44,032 B |
 | Clouds `cloud_bake_shape` / `detail` / `weather` | 0 | 0 | 0 | 1 | 1 | 16 B |
-| Clouds `cloud_shadow_bake` | 3 | 1 | 0 | 1 | 1 | 4,448 B |
-| Clouds `cloud_sky_bake` | 4 | 1 | 0 | 1 | 1 | 4,448 B |
-| Clouds `cloud_trace` | 6 | 2 | 0 | 2 | 1 | 4,448 B |
-| Clouds `cloud_resolve` | 5 | 1 | 0 | 2 | 1 | 4,448 B |
-| Clouds `cloud_diagnostic` | 3 | 0 | 0 | 1 | 1 | 4,448 B |
+| Clouds `cloud_shadow_bake` | 3 | 1 | 0 | 1 | 1 | 4,480 B |
+| Clouds `cloud_sky_bake` | 4 | 1 | 0 | 1 | 1 | 4,480 B |
+| Clouds `cloud_trace` | 6 | 2 | 0 | 2 | 1 | 4,480 B |
+| Clouds `cloud_resolve` | 5 | 1 | 0 | 2 | 1 | 4,480 B |
+| Clouds `cloud_diagnostic` | 3 | 0 | 0 | 1 | 1 | 4,480 B |
+| Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 4,480 B |
+| Cluster refinement `pack_cut` (HW compaction + SW queue) | 0 | 0 | 8 | 0 | 0 | 0 B |
+| VisBuffer `vis_raster_depth` | 0 | 0 | 6 | 0 | 1 | 4,480 B |
+| VisBuffer `vis_raster_payload` | 0 | 0 | 7 | 0 | 1 | 4,480 B |
+| VisBuffer `vis_unpack` | 0 | 0 | 7 | 2 | 1 | 4,480 B |
+| Skinned cluster bounds `pose_skinned_nodes` / `pose_skinned_floors` | 0 | 0 | 6 / 3 | 0 | 0 | 0 B |
 
-The vertex, coverage and depth-only entry points read at most 2 storage buffers and 4 textures, so none of these limits constrains them.
+The model vertex entry points bind 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`) and 0 textures; coverage and depth-only fragment passes read at most 1 storage buffer and 4 textures, so none of these limits constrains them.
 
 ## What each binding holds
 
@@ -48,7 +56,10 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 10, 11 | `materials_rgb`, `materials_orm` | 2D arrays | Material colour and response layers (materials.rs) | per project | coverage (10), live |
 | 12 | `surfaces` | uniform | Material table | 2,048 B | coverage, live |
 | 13 | `nodes` | storage | Proxy hierarchy for traced shadows and rays | 48 B a node | probes, compose, medium, live |
+| 14 | `model_joints` | storage | Current and previous model skinning matrices | 128 B a joint | model vertex stages, visbuffer raster/unpack, GPU skinned bounds |
+| 15 | `model_instances` | storage | Per-instance model transforms (current + previous), tint, glow, response and material refs | 160 B an instance | model vertex stages (`visual`, `visual_depth`, `visual_near`, `visual_far`), `vis_resolve`, live |
 | 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds |
+| 26 | `model_deltas` | storage | Blend-shape and deformation vertex displacements | per project | model vertex stages, live |
 | 28, 29 | `lights`, `clusters` | storage | Lamp records and the cluster words that list them | 64 B a lamp, up to 256 | probes, compose, medium, live |
 | 32 | `local_radiance` | 2D array | Reflection probe faces, six layers a box | 20² (10²) × 8 B a face | probes write it, live |
 | 33, 34 | `local_depth`, `local_filter` | depth array, comparison sampler | The local shadow atlas | up to 4096² (2048², 1024²) × 4 B | probes, compose, medium, live, contact (34) |
@@ -62,6 +73,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 46 | `lamp_tables` | uniform | The area highlight table and the profile gains, written once | 9,344 B | probes, compose, medium, live |
 | 47 | `cloud_shadow_map` | 2D texture | Sun-aligned volumetric cloud shadow map (transmittance, base/top alt, optical depth); 1×1 white stand-in when dormant | 256² (128²) × 8 B | probes, compose, medium, live, reference |
 | 48, 49 | `cloud_color`, `cloud_meta` | 2D textures | Half-res temporally resolved volumetric clouds (radiance + transmittance) and bilateral depth metadata; read via `textureLoad` | half-res × 8 B each | compose only |
+| 50, 51 | `vis_gbuf0`, `vis_gbuf1` | 2D `rgba32uint` textures | Unpacked Visibility Buffer G-buffer (Reverse-Z depth bits, instance + analytic UV footprint, UV, octahedral normal, velocity, vertex color, tangent) | internal × 16 B each (lazy) | `vis_resolve` only |
 
 Native probe updates add the acceleration structure at 58 and its rows at 59 (staying at 8/8 storage buffers; volumetric cloud shadows add zero storage buffers). Image formation also reads the scene, motion, depth and contact targets, the integrated medium, the water records, the probes at 26, `cloud_shadow_map` at 47 and the half-res cloud buffers at 48–49, which give `compose` its 5 storage buffers and 12 sampled textures (4 free). The standalone volumetric cloud compute passes (`shaders/clouds.wgsl`) bind at most 6 sampled textures, 2 samplers, 0 storage buffers and 2 storage textures.
 
@@ -83,20 +95,24 @@ Every change keeps each value the shaders read. The fixtures read the same value
 
 ## Vertex attribute locations
 
-The materials session owns the vertex layout. This section only lists options for freeing locations; none of them is made here.
+Model per-instance payloads (160 bytes: current and previous affine rows, tint, glow, response, material refs) have been moved out of vertex attributes 6–15 into the `model_instances` storage buffer at `@group(0) @binding(15)` (Option 3 below).
 
 | Pipeline | Per vertex | Per instance | Locations |
 |---|---|---|---|
-| Models (`visual`, `visual_near`, `visual_far` and their forward, coverage and shadow programs) | 0–5: position, normal, colour, joints, UV, weights and tangent in one `Uint32x2`; 44 bytes | 6–15: current and previous affine rows, tint, glow, response, material references; 160 bytes | 16 of 16 |
+| Models depth & shadow (`visual_depth`, `visual_near`, `visual_far`) | 0–5: position, normal, colour, joints, UV, weights and tangent in one `Uint32x2`; 44 bytes | fetched from `@binding(15)` via `@builtin(instance_index)` | **6 of 16** (10 free) |
+| Models forward & coverage (`visual`) | 0–5: same 44-byte `ModelVertex` | 6: portable 4-byte `u32` instance ID (`instance_ids`) indexing `@binding(15)`, keeping indirect cluster draws independent of `INDIRECT_FIRST_INSTANCE` | **7 of 16** (9 free) |
 | Scenery and figures | 0–5 | 6–10 | 11 of 16 |
 | Far field | 0–2 | 2–4 | 5 of 16 |
 
-Options for the model pipelines, from least to most change:
+The `visual` entry point keeps a single 4-byte `u32` identity instance-ID stream at `@location(6)` (sliced per placement in `Cuts::draw`) so indirect cluster draws stay 100% portable without requiring WebGPU's optional `INDIRECT_FIRST_INSTANCE` feature and without duplicating pipelines. `visual_depth`, `visual_near`, and `visual_far` never run indirect cluster cuts and index `model_instances` directly via `@builtin(instance_index)` (6/16 locations). Every model vertex stage binds 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`), and rendered values are bit-for-bit identical. `crates/player/tests/binding_budget.rs::vertex_attribute_locations_and_visbuffer_budgets_hold` enforces these counts via Naga.
 
-1. **Read the previous affine rows from a storage buffer by instance index.** This frees 3 locations (9–11) and keeps every value. The instance stream falls to 112 bytes, and the 48 bytes move to a buffer that the vertex stage reads only for motion. The vertex stage then binds 3 storage buffers (joints, deltas, previous rows) of its 8. Each vertex reads 48 bytes from storage instead of fetching them as attributes, which costs about the same on desktop GPUs. The instance upload writes two buffers instead of one.
-2. **Pack tint and glow into one `Uint32x4` of half floats.** This frees 1 location for one unpack in the shader. Half floats round both colours to 11 bits, so rendered values change slightly.
-3. **Fetch the whole instance from a storage buffer by instance index.** This frees all 10 instance locations, and the vertex layout keeps only its 6. It costs one storage binding in the vertex stage and a 160-byte storage read per vertex. Fixed-function instance fetch may be faster on some mobile tile-based GPUs. Values are unchanged. This gives the most room for the least shader code.
-4. **Fetch the vertices too.** Indexed draws keep their vertex reuse, but the shader must unpack the 8- and 16-bit attributes itself. This frees the other 6 locations. `unpack4x8snorm` is specified like the fixed-function conversion, but each browser would need checking for identical results.
+## Visibility buffer & compute rasterizer budget
+
+Small and sub-pixel clustered opaque model patches route through a portable lock-free Reverse-Z Visibility Buffer (`crates/player/src/visbuffer.rs`, `crates/player/src/shaders/vis_raster.wgsl`, and `main.wgsl::vis_resolve`):
+
+- **Zero 64-bit atomics, zero spinlocks:** uses portable WGSL `atomic<u32>` only. Reverse-Z depths in `(0.0, 1.0]` preserve IEEE-754 order as unsigned `u32` integers under `atomicMax`.
+- **Two-stage compute raster + unpack keeps every stage inside WebGPU limits:** `refinement.wgsl::pack_cut` packs indirect dispatch arguments, atomic count, and `SwCluster` entries into a single `SwQueue` buffer at `@binding(13)` (8/8 storage buffers). `vis_raster_depth` (6/8 storage), `vis_raster_payload` (7/8 storage), and `vis_unpack` (7/8 storage, 2/4 `rgba32uint` storage textures) run in separate compute passes for guaranteed cross-pass visibility on Metal, Vulkan, and DX12.
+- **Two-texture G-buffer resolve:** `vis_unpack` writes unpacked depth, instance, UV, analytic footprint, octahedral normal, motion vector, vertex color, and analytic tangent into `vis_gbuf0` (@50) and `vis_gbuf1` (@51). `vis_resolve` runs inside `Pass::Forward` with `depth_compare: Greater`, `depth_write_enabled: true`, and `@builtin(frag_depth)`, binding 15/16 sampled textures, 6/8 storage buffers, 5/16 samplers, 5/12 uniforms, and 0 storage textures while sharing the full forward PBR, GI, shadow, decal, and virtual-texturing shader (`shade_vis_surface`) with zero `dpdx`/`dpdy` quad artifacts. Targets are lazily allocated only when `shading.visBuffer` is active on a scene with clustered models.
 
 ## Results
 

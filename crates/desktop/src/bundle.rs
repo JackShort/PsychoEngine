@@ -25,6 +25,7 @@ pub struct Pin {
     sha256: String,
     packed: Option<Packed>,
 }
+#[derive(Clone)]
 pub struct Bundle {
     root: PathBuf,
     pub manifest: Value,
@@ -112,6 +113,12 @@ impl Bundle {
     }
     pub fn build(&self) -> &str {
         self.manifest["build"].as_str().unwrap_or_default()
+    }
+    pub fn files(&self) -> &BTreeMap<String, Pin> {
+        &self.files
+    }
+    pub fn sha256(&self, name: &str) -> Option<&str> {
+        self.files.get(name).map(|p| p.sha256.as_str())
     }
     pub fn has(&self, name: &str) -> bool {
         self.files.contains_key(name)

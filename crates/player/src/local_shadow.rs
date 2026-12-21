@@ -138,6 +138,7 @@ impl Binding {
                         tex(10, &maps.maps[0]),
                         buf(12, &maps.settings),
                         buf(14, &m.joints),
+                        buf(15, &m.instances),
                         buf(26, &m.deltas),
                     ],
                 )

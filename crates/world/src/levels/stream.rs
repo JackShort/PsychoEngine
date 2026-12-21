@@ -160,16 +160,30 @@ impl Config {
             return Err("cells.stream replaces cells.collision, cells.prefetch and cells.visibility. Live cells share one physics world and far cells use stand-ins".into());
         }
         let play = p.game.play.as_ref().ok_or("levels require game.play")?;
-        if play.sdk.is_some() {
-            return Err("cells.stream does not yet support the component SDK. Use step(f) scripts".into());
-        }
         if let Some(j) = play.physics.joints.iter().find(|j| !c.shared.contains(&j.a) || !c.shared.contains(&j.b)) {
             return Err(format!("joint {}-{}: in a streamed world, joints may only join shared bodies", j.a, j.b));
         }
         if let Some(nav) = &play.navigation {
             crate::navigation::walk::tiles::side(nav, g.size).map_err(|e| format!("play.navigation: {e}"))?;
-            if !nav.links.is_empty() || !nav.blockers.is_empty() {
-                return Err("play.navigation: streamed navigation does not support links or blockers yet".into());
+            for id in &nav.blockers {
+                let body = p
+                    .by_id(id)
+                    .and_then(|e| e.components.body.as_ref())
+                    .ok_or_else(|| format!("play.navigation: unknown navigation blocker {id}"))?;
+                if body.sensor {
+                    return Err(format!("play.navigation: navigation ignores sensors, including {id}"));
+                }
+            }
+            for link in &nav.links {
+                if let Some(id) = &link.body {
+                    let body = p
+                        .by_id(id)
+                        .and_then(|e| e.components.body.as_ref())
+                        .ok_or_else(|| format!("play.navigation: {} references missing body {id}", link.id))?;
+                    if body.sensor || (link.kind == crate::navigation::walk::Kind::Platform && body.kind != crate::BodyKind::Kinematic) {
+                        return Err(format!("play.navigation: {} needs a solid gate or kinematic platform", link.id));
+                    }
+                }
             }
             // Tiles hold walk floors. Generated hops and volumes do not tile yet.
             for (name, p) in &nav.profiles {

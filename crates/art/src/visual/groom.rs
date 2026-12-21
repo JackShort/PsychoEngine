@@ -14,6 +14,7 @@
 //! the player uses to thin each one on its own where it is under a pixel.
 use super::{ModelVertex, flow};
 use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {
@@ -549,6 +550,270 @@ pub fn grow(vertices: &[ModelVertex], indices: &[u32], spec: &Spec, pigment: Opt
     grown
 }
 
+/// Maximum sampled guide roots stored in cooked groom metadata.
+pub const MAX_GUIDE_ROOTS: usize = 64;
+
+/// A representative strand/guide root sample on a hair card or groom asset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideRoot {
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub uv: [f32; 2],
+    pub width: f32,
+    pub length: f32,
+    pub card_index: u32,
+}
+
+/// Summary of width, flow and guide attributes available on a groom or card mesh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributeCoverage {
+    pub has_width: bool,
+    pub min_width: f32,
+    pub max_width: f32,
+    pub mean_width: f32,
+    pub has_flow: bool,
+    pub authored_flow_vertices: usize,
+    pub uv_flow_vertices: usize,
+    pub total_vertices: usize,
+    pub has_root_uv: bool,
+    pub has_guide_flags: bool,
+}
+
+/// Cooked inspection metadata extracted from hair cards without changing geometry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardGroomMetadata {
+    pub card_count: usize,
+    pub estimated_curves: usize,
+    pub total_card_width: f32,
+    pub mean_card_length: f32,
+    pub guide_roots: Vec<GuideRoot>,
+    pub attributes: AttributeCoverage,
+    pub recommended_spread: f32,
+}
+
+/// Cooked inspection metadata extracted from a grown strand ribbon mesh.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrownMetadata {
+    pub curve_count: usize,
+    pub card_count: usize,
+    pub guide_roots: Vec<GuideRoot>,
+    pub attributes: AttributeCoverage,
+}
+
+/// Inspect a hair-card piece to report card count, estimated strand curve count,
+/// representative guide roots, and width/flow attribute coverage.
+pub fn inspect_cards(vertices: &[ModelVertex], indices: &[u32], spec: &Spec) -> CardGroomMetadata {
+    let mut meta = CardGroomMetadata::default();
+    if vertices.is_empty() || indices.len() < 3 {
+        return meta;
+    }
+    let (islands, widths) = cards(vertices, indices);
+    let total: f32 = widths.iter().map(|w| w.0).sum();
+    let authored_flow = vertices
+        .iter()
+        .filter(|v| flow::decode(v.normal).is_some())
+        .count();
+    let mut uv_flow_flags = vec![false; vertices.len()];
+    for tri in indices.chunks_exact(3) {
+        if tri.iter().any(|&i| (i as usize) >= vertices.len()) {
+            continue;
+        }
+        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vec2::from_array(vertices[i as usize].uv));
+        let area = (b - a).perp_dot(c - a).abs();
+        if area > 1e-12 && (b.y - a.y).abs().max((c.y - a.y).abs()) > 1e-6 {
+            for &i in tri {
+                uv_flow_flags[i as usize] = true;
+            }
+        }
+    }
+    let uv_flow = uv_flow_flags.into_iter().filter(|&x| x).count();
+    let has_root_uv = islands.iter().any(|i| (i.hi.y - i.lo.y) > 1e-6);
+
+    if !(total > 0.) {
+        meta.card_count = islands.len();
+        meta.attributes = AttributeCoverage {
+            has_width: spec.width > 0.,
+            min_width: spec.width.max(0.),
+            max_width: spec.width.max(0.),
+            mean_width: spec.width.max(0.),
+            has_flow: authored_flow > 0 || uv_flow > 0,
+            authored_flow_vertices: authored_flow,
+            uv_flow_vertices: uv_flow,
+            total_vertices: vertices.len(),
+            has_root_uv,
+            has_guide_flags: false,
+        };
+        return meta;
+    }
+
+    let strands = if spec.strands > 0 {
+        spec.strands as usize
+    } else if spec.density > 0. {
+        (total * spec.density).round().clamp(200., 12_000.) as usize
+    } else {
+        0
+    };
+    let spread_for = |across: f32, long: f32| {
+        if spec.spread < 0. {
+            if across > long { 0.65 } else { 0. }
+        } else {
+            spec.spread.min(1.)
+        }
+    };
+    let reach = |spread: f32| 1. - 0.5 * spread;
+    let run = widths
+        .iter()
+        .map(|&(across, long)| across * reach(spread_for(across, long)))
+        .sum::<f32>()
+        / total;
+    let recommended_spread = widths
+        .iter()
+        .map(|&(across, long)| across * spread_for(across, long))
+        .sum::<f32>()
+        / total;
+    let effective_width = if strands > 0 && spec.width > 0. && run > 0. {
+        spec.width
+            .max((spec.cover.max(0.) * total / (strands as f32 * run)).min(spec.widest))
+    } else {
+        spec.width.max(0.)
+    };
+    let tip_width = effective_width * 0.15;
+
+    let mut length_sum = 0.0f32;
+    let mut valid_cards = 0usize;
+    let stride = (islands.len() / MAX_GUIDE_ROOTS).max(1);
+    for (idx, (island, &(across, long))) in islands.iter().zip(&widths).enumerate() {
+        if across > 0. && long > 0. {
+            length_sum += long;
+            valid_cards += 1;
+        }
+        if idx % stride != 0 || meta.guide_roots.len() >= MAX_GUIDE_ROOTS {
+            continue;
+        }
+        let span = island.hi - island.lo;
+        let u_mid = island.lo.x + span.x * 0.5;
+        let root_uv = Vec2::new(u_mid, island.lo.y + span.y * 0.02);
+        let tip_uv = Vec2::new(u_mid, island.lo.y + span.y * 0.25);
+        let root_anchor = island
+            .locate(root_uv, vertices)
+            .or_else(|| island.locate(Vec2::new(u_mid, island.lo.y + span.y * 0.5), vertices));
+        let Some(anchor) = root_anchor else {
+            continue;
+        };
+        let (root_pos, _) = place(&anchor, vertices);
+        let dir = island
+            .locate(tip_uv, vertices)
+            .map(|next| (place(&next, vertices).0 - root_pos).normalize_or_zero())
+            .filter(|d| d.length_squared() > 1e-6)
+            .or_else(|| flow::decode(vertices[anchor.corners[0] as usize].normal))
+            .unwrap_or(Vec3::NEG_Y)
+            .normalize_or(Vec3::NEG_Y);
+        meta.guide_roots.push(GuideRoot {
+            position: root_pos.to_array(),
+            direction: dir.to_array(),
+            uv: root_uv.to_array(),
+            width: effective_width,
+            length: long,
+            card_index: idx as u32,
+        });
+    }
+
+    meta.card_count = islands.len();
+    meta.estimated_curves = strands;
+    meta.total_card_width = total;
+    meta.mean_card_length = if valid_cards > 0 {
+        length_sum / valid_cards as f32
+    } else {
+        0.
+    };
+    meta.recommended_spread = recommended_spread;
+    meta.attributes = AttributeCoverage {
+        has_width: effective_width > 0.,
+        min_width: tip_width.min(effective_width),
+        max_width: effective_width,
+        mean_width: effective_width,
+        has_flow: authored_flow > 0 || uv_flow > 0,
+        authored_flow_vertices: authored_flow,
+        uv_flow_vertices: uv_flow,
+        total_vertices: vertices.len(),
+        has_root_uv,
+        has_guide_flags: false,
+    };
+    meta
+}
+
+/// Inspect already-grown strand ribbons to summarize curve count, guide roots,
+/// width bounds and flow attribute coverage.
+pub fn inspect_grown(grown: &Grown) -> GrownMetadata {
+    let mut meta = GrownMetadata {
+        curve_count: grown.strands,
+        card_count: grown.cards,
+        ..Default::default()
+    };
+    if grown.vertices.is_empty() || grown.strands == 0 {
+        return meta;
+    }
+    let mut min_w = f32::MAX;
+    let mut max_w = 0.0f32;
+    let mut sum_w = 0.0f64;
+    let mut flow_verts = 0usize;
+    let mut root_pairs = Vec::new();
+    for pair in grown.vertices.chunks_exact(2) {
+        let [a, b] = [pair[0], pair[1]];
+        let w = (a.uv[0].abs() + b.uv[0].abs()).max(0.);
+        min_w = min_w.min(w);
+        max_w = max_w.max(w);
+        sum_w += w as f64;
+        if flow::decode(a.normal).is_some() {
+            flow_verts += 1;
+        }
+        if flow::decode(b.normal).is_some() {
+            flow_verts += 1;
+        }
+        if a.uv[1] == 0.0 {
+            let center = (Vec3::from_array(a.pos) + Vec3::from_array(b.pos)) * 0.5;
+            let dir = flow::decode(a.normal).unwrap_or(Vec3::NEG_Y);
+            root_pairs.push((center, dir, w));
+        }
+    }
+    let mean_len = grown.length / grown.strands.max(1) as f32;
+    let stride = (root_pairs.len() / MAX_GUIDE_ROOTS).max(1);
+    for (idx, (pos, dir, w)) in root_pairs.into_iter().enumerate() {
+        if idx % stride == 0 && meta.guide_roots.len() < MAX_GUIDE_ROOTS {
+            meta.guide_roots.push(GuideRoot {
+                position: pos.to_array(),
+                direction: dir.to_array(),
+                uv: [0., 0.],
+                width: w,
+                length: mean_len,
+                card_index: 0,
+            });
+        }
+    }
+    let pair_count = grown.vertices.len() / 2;
+    meta.attributes = AttributeCoverage {
+        has_width: max_w > 0.,
+        min_width: if min_w.is_finite() { min_w } else { 0. },
+        max_width: max_w,
+        mean_width: if pair_count > 0 {
+            (sum_w / pair_count as f64) as f32
+        } else {
+            0.
+        },
+        has_flow: flow_verts > 0,
+        authored_flow_vertices: flow_verts,
+        uv_flow_vertices: 0,
+        total_vertices: grown.vertices.len(),
+        has_root_uv: true,
+        has_guide_flags: false,
+    };
+    meta
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +1040,46 @@ mod tests {
         // Texture coordinates that collapse leave no line to follow.
         let flat = vertices.iter().map(|v| ModelVertex { uv: [0.5, 0.5], ..*v }).collect::<Vec<_>>();
         assert_eq!(grow(&flat, &indices, &spec(), None).strands, 0);
+    }
+
+    #[test]
+    fn inspect_cards_and_grown_report_curves_guide_roots_width_and_flow() {
+        let (mut vertices, mut indices) = card(0., false);
+        let (second, more) = card(3., true);
+        let base = vertices.len() as u32;
+        vertices.extend(second);
+        indices.extend(more.into_iter().map(|i| base + i));
+
+        let meta = inspect_cards(&vertices, &indices, &spec());
+        assert_eq!(meta.card_count, 2);
+        assert_eq!(meta.estimated_curves, 20);
+        assert!((meta.total_card_width - 2.).abs() < 0.05);
+        assert!((meta.mean_card_length - 2.).abs() < 0.05);
+        assert_eq!(meta.guide_roots.len(), 2);
+        for root in &meta.guide_roots {
+            assert!(root.position[1] > 1.9, "{root:?}");
+            assert!(Vec3::from_array(root.direction).dot(Vec3::NEG_Y) > 0.99, "{root:?}");
+            assert!(root.width > 0. && root.length > 1.9);
+        }
+        assert!(meta.attributes.has_width && meta.attributes.has_flow && meta.attributes.has_root_uv);
+        assert_eq!(meta.attributes.uv_flow_vertices, vertices.len());
+        assert_eq!(meta.attributes.authored_flow_vertices, 0);
+        assert_eq!(meta.recommended_spread, 0.);
+
+        // Grown ribbons carry authored per-vertex flow and root samples.
+        let grown = grow(&vertices, &indices, &spec(), None);
+        let grown_meta = inspect_grown(&grown);
+        assert_eq!(grown_meta.curve_count, 20);
+        assert_eq!(grown_meta.card_count, 2);
+        assert_eq!(grown_meta.guide_roots.len(), 20);
+        assert!(grown_meta.attributes.has_flow && grown_meta.attributes.has_width);
+        assert_eq!(grown_meta.attributes.authored_flow_vertices, grown.vertices.len());
+        assert!(grown_meta.attributes.min_width > 0. && grown_meta.attributes.max_width >= grown_meta.attributes.min_width);
+
+        // Empty card mesh produces clean zeroed metadata.
+        let empty = inspect_cards(&[], &[], &spec());
+        assert_eq!(empty.card_count, 0);
+        assert_eq!(empty.estimated_curves, 0);
+        assert!(empty.guide_roots.is_empty());
     }
 }

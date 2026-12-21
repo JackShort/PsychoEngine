@@ -213,6 +213,18 @@ mod cooker{
     let [whole,texture]=area(&mesh.indices);
     let [kept,mapped]=area(&roots);
     assert!((kept-whole).abs()<=0.015*depth*whole&&(mapped-texture).abs()<=0.005*depth*texture);
+    // Foliage/cutout density measurement classifies all cutout leaves as dense
+    // and reports a finite SW visbuffer transition distance.
+    let density = builder::ClusterDensity::measure(&mesh.vertices, &tree, true);
+    assert!(density.leaf_count > 0 && density.total_leaf_triangles == mesh.indices.len() / 3);
+    assert_eq!(density.foliage_dense_leaves, density.leaf_count);
+    assert!(density.mean_triangle_area > 0.0 && density.mean_edge_length > 0.0);
+    assert!(density.sw_threshold_distance_m > 0.0 && density.sw_threshold_distance_m.is_finite());
+
+    // Dense micro-triangle rigid meshes also cross the micro-triangle density threshold.
+    let rigid_density = builder::ClusterDensity::measure(&mesh.vertices, &tree, false);
+    assert_eq!(rigid_density.leaf_count, density.leaf_count);
+    assert!(rigid_density.foliage_dense_leaves > 0);
  }
 
  fn boundary(mesh:&Stream, indices:&[u32])->BTreeMap<([u32;3],[u32;3]),i32>{

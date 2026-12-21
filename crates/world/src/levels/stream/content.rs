@@ -1,5 +1,5 @@
 //! Derived per-cell navigation tiles, shared by every region of a world.
-//! A tile depends on its cell, the eight neighbours' static bodies and the
+//! A tile depends on its cell, the neighbouring cells' static bodies and the
 //! ground lattice, so it is a pure function of the catalog.
 use super::*;
 use crate::navigation::walk::{self, Mesh, tiles};
@@ -28,54 +28,173 @@ impl World {
         }
         let size = self.size();
         let play = self.project.game.play.as_ref().unwrap();
+        let mut exclude = Set::new();
+        for id in &config.blockers {
+            exclude.insert(id.as_str());
+        }
+        for link in &config.links {
+            if let Some(id) = link.body.as_deref() {
+                exclude.insert(id);
+            }
+        }
         let mut physics = crate::Physics::new(play.physics.clone())?;
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let n = [c[0].saturating_add(dx), c[1], c[2].saturating_add(dz)];
-                if !self.exists(n) {
-                    continue;
-                }
-                let content = self.content(n)?;
-                for &(start, end) in &content.trees {
-                    let root = &content.entities[start];
-                    let root_local = root.components.transform.translation;
-                    let mut root_at = place(n, root_local, c, size);
-                    root_at[1] += content.ground.height(root_local[0], root_local[2]);
-                    let root_q = glam::Quat::from_array(root.components.transform.rotation).normalize();
-                    let mut poses: Map<&str, (glam::Vec3, glam::Quat, glam::Vec3)> = Map::new();
-                    poses.insert(root.id.as_str(), (glam::Vec3::from_array(root_at), root_q, glam::Vec3::from_array(root.components.transform.scale)));
-                    if let Some(body) = root.components.body.as_ref().filter(|b| b.kind == crate::BodyKind::Static) {
-                        physics.insert(&root.id, body, root_at, root_q.to_array())?;
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let Some(n) = (|| {
+                        Some([
+                            c[0].checked_add(dx)?,
+                            c[1].checked_add(dy)?,
+                            c[2].checked_add(dz)?,
+                        ])
+                    })() else {
+                        continue;
+                    };
+                    if !self.exists(n) {
+                        continue;
                     }
-                    for child in &content.entities[start + 1..end] {
-                        let tr = &child.components.transform;
-                        let (pt, pq, ps) = child.parent.as_deref().and_then(|pid| poses.get(pid).copied()).unwrap_or((glam::Vec3::from_array(root_at), root_q, glam::Vec3::ONE));
-                        let wt = pt + pq * (ps * glam::Vec3::from_array(tr.translation));
-                        let wq = (pq * glam::Quat::from_array(tr.rotation).normalize()).normalize();
-                        let ws = ps * glam::Vec3::from_array(tr.scale);
-                        poses.insert(child.id.as_str(), (wt, wq, ws));
-                        if let Some(body) = child.components.body.as_ref().filter(|b| b.kind == crate::BodyKind::Static) {
-                            physics.insert(&child.id, body, wt.to_array(), wq.to_array())?;
+                    let content = self.content(n)?;
+                    for &(start, end) in &content.trees {
+                        let root = &content.entities[start];
+                        let root_local = root.components.transform.translation;
+                        let mut root_at = place(n, root_local, c, size);
+                        root_at[1] += content.ground.height(root_local[0], root_local[2]);
+                        let root_q = glam::Quat::from_array(root.components.transform.rotation).normalize();
+                        let mut poses: Map<&str, (glam::Vec3, glam::Quat, glam::Vec3)> = Map::new();
+                        poses.insert(
+                            root.id.as_str(),
+                            (
+                                glam::Vec3::from_array(root_at),
+                                root_q,
+                                glam::Vec3::from_array(root.components.transform.scale),
+                            ),
+                        );
+                        if !exclude.contains(root.id.as_str())
+                            && let Some(body) = root
+                                .components
+                                .body
+                                .as_ref()
+                                .filter(|b| b.kind == crate::BodyKind::Static)
+                        {
+                            physics.insert(&root.id, body, root_at, root_q.to_array())?;
+                        }
+                        for child in &content.entities[start + 1..end] {
+                            let tr = &child.components.transform;
+                            let (pt, pq, ps) = child
+                                .parent
+                                .as_deref()
+                                .and_then(|pid| poses.get(pid).copied())
+                                .unwrap_or((glam::Vec3::from_array(root_at), root_q, glam::Vec3::ONE));
+                            let wt = pt + pq * (ps * glam::Vec3::from_array(tr.translation));
+                            let wq = (pq * glam::Quat::from_array(tr.rotation).normalize()).normalize();
+                            let ws = ps * glam::Vec3::from_array(tr.scale);
+                            poses.insert(child.id.as_str(), (wt, wq, ws));
+                            if !exclude.contains(child.id.as_str())
+                                && let Some(body) = child
+                                    .components
+                                    .body
+                                    .as_ref()
+                                    .filter(|b| b.kind == crate::BodyKind::Static)
+                            {
+                                physics.insert(&child.id, body, wt.to_array(), wq.to_array())?;
+                            }
                         }
                     }
                 }
             }
         }
+        let half = size as f32 * 0.5;
+        let y_min = if c[1]
+            .checked_sub(1)
+            .is_some_and(|y| self.exists([c[0], y, c[2]]))
+        {
+            -half
+        } else {
+            f32::NEG_INFINITY
+        };
+        let y_max = if c[1]
+            .checked_add(1)
+            .is_some_and(|y| self.exists([c[0], y, c[2]]))
+        {
+            half
+        } else {
+            f32::INFINITY
+        };
         let terrain = self.ground(c, 3)?;
-        let tile = Arc::new(tiles::bake(config, size, &terrain, self.project.game.environment.water_y, &physics).map_err(|e| format!("navigation tile {}: {e}", self.name(c)))?);
+        let tile = Arc::new(
+            tiles::bake_in(
+                config,
+                size,
+                &terrain,
+                self.project.game.environment.water_y,
+                &physics,
+                [y_min, y_max],
+            )
+            .map_err(|e| format!("navigation tile {}: {e}", self.name(c)))?,
+        );
         let mut memo = self.memo.lock().unwrap();
         memo.baked += 1;
         Ok(Some(memo.tiles.entry(c).or_insert(tile).clone()))
     }
 }
 
-/// The walk mesh of a live region, joined from the tiles of its cells.
-pub(super) fn assemble(w: &Arc<World>, live: &Live, config: &walk::Config) -> Result<Option<Arc<Mesh>>> {
-    let mut tiles = vec![];
-    for c in live.cells().into_iter().filter(|c| c[1] == live.origin[1]) {
+/// The walk mesh of a live region, joined from the tiles of all live cells across all strata.
+#[cfg(test)]
+pub(super) fn assemble(
+    w: &Arc<World>,
+    live: &Live,
+    config: &walk::Config,
+) -> Result<Option<Arc<Mesh>>> {
+    assemble_with_terrain(w, live, config, None)
+}
+
+pub(super) fn assemble_with_terrain(
+    w: &Arc<World>,
+    live: &Live,
+    config: &walk::Config,
+    terrain: Option<&crate::Terrain>,
+) -> Result<Option<Arc<Mesh>>> {
+    let mut tiles = Vec::with_capacity(live.cells.len());
+    for c in live.cells() {
         tiles.push((c, w.tile(c)?.ok_or("missing navigation tile")?));
     }
     let world = w.clone();
     let exists: Arc<dyn Fn(Cell) -> bool + Send + Sync> = Arc::new(move |c| world.exists(c));
-    Ok(Some(Arc::new(tiles::assemble(config, w.size(), live.origin, w.project.game.environment.water_y, &tiles, exists)?)))
+    Ok(Some(Arc::new(tiles::assemble_in(
+        config,
+        w.size(),
+        live.origin,
+        w.initial,
+        w.project.game.environment.water_y,
+        terrain,
+        &tiles,
+        exists,
+    )?)))
+}
+
+/// Incrementally update the walk mesh of a live region from `prev`, bit-identical to `assemble_with_terrain`.
+pub(super) fn update_with_terrain(
+    prev: &Mesh,
+    w: &Arc<World>,
+    live: &Live,
+    config: &walk::Config,
+    terrain: Option<&crate::Terrain>,
+) -> Result<Option<Arc<Mesh>>> {
+    let mut tiles = Vec::with_capacity(live.cells.len());
+    for c in live.cells() {
+        tiles.push((c, w.tile(c)?.ok_or("missing navigation tile")?));
+    }
+    let world = w.clone();
+    let exists: Arc<dyn Fn(Cell) -> bool + Send + Sync> = Arc::new(move |c| world.exists(c));
+    Ok(Some(Arc::new(tiles::update_in(
+        prev,
+        config,
+        w.size(),
+        live.origin,
+        w.initial,
+        w.project.game.environment.water_y,
+        terrain,
+        &tiles,
+        exists,
+    )?)))
 }

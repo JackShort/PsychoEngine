@@ -15,6 +15,7 @@ pub(super) enum Pass {
     Bounce,
     Depth,
     Refine,
+    VisRaster,
     Forward,
     Subsurface,
     Refraction,
@@ -55,6 +56,9 @@ impl Journal {
     }
     pub fn has_depth_prepass(&self) -> bool {
         self.order[..self.used].iter().any(|p| matches!(p, Pass::Depth))
+    }
+    pub fn has_visbuffer(&self) -> bool {
+        self.order[..self.used].iter().any(|p| matches!(p, Pass::VisRaster))
     }
     pub fn add(&mut self, pass: Pass) {
         self.order[self.used] = pass;
@@ -209,6 +213,12 @@ impl Renderer {
         if self.journal.has_refraction() {
             out.image("refractionScene", &t.scene, false);
         }
+        if self.journal.has_visbuffer()
+            && let Some(vis) = &t.vis
+        {
+            out.image("visGbuf0", &vis.gbuf0, false);
+            out.image("visGbuf1", &vis.gbuf1, false);
+        }
         out.image("pyramid", &t.hiz, true);
         for map in t.signals.iter() {
             out.image(map.name, map, false);
@@ -311,11 +321,22 @@ impl Renderer {
                     &["pyramid", "wide"],
                     &["draw lists", "cluster feedback"],
                 ),
+                Pass::VisRaster => out.stage(
+                    "visBufferRaster",
+                    "compute",
+                    &[],
+                    &["visGbuf0", "visGbuf1"],
+                    &["sw cluster queue", "vis depth", "vis payload", "model geometry"],
+                ),
                 Pass::Forward => {
                     let ids = matches!(self.frame.settings[2], 4 | 12);
                     let mut inputs = if ids { vec![] } else { illumination.clone() };
                     if !ids && local {
                         inputs.push("localRadiance")
+                    }
+                    if !ids && self.journal.has_visbuffer() {
+                        inputs.push("visGbuf0");
+                        inputs.push("visGbuf1");
                     }
                     if prepass {
                         inputs.push("depth")

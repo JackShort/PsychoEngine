@@ -1093,34 +1093,24 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
         source: w::ShaderSource::Wgsl(linked.into()),
     });
 
+    let model_vertex_layout = [Some(w::VertexBufferLayout {
+        array_stride: std::mem::size_of::<ModelVertex>() as u64,
+        step_mode: w::VertexStepMode::Vertex,
+        attributes: &[
+            w::VertexAttribute { format: w::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            w::VertexAttribute { format: w::VertexFormat::Snorm8x4, offset: 12, shader_location: 1 },
+            w::VertexAttribute { format: w::VertexFormat::Unorm8x4, offset: 16, shader_location: 2 },
+            w::VertexAttribute { format: w::VertexFormat::Uint16x4, offset: 20, shader_location: 3 },
+            w::VertexAttribute { format: w::VertexFormat::Float32x2, offset: 28, shader_location: 4 },
+            w::VertexAttribute { format: w::VertexFormat::Uint32x2, offset: 36, shader_location: 5 },
+        ],
+    })];
     let model_layouts = [
+        model_vertex_layout[0].clone(),
         Some(w::VertexBufferLayout {
-            array_stride: std::mem::size_of::<ModelVertex>() as u64,
-            step_mode: w::VertexStepMode::Vertex,
-            attributes: &[
-                w::VertexAttribute { format: w::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-                w::VertexAttribute { format: w::VertexFormat::Snorm8x4, offset: 12, shader_location: 1 },
-                w::VertexAttribute { format: w::VertexFormat::Unorm8x4, offset: 16, shader_location: 2 },
-                w::VertexAttribute { format: w::VertexFormat::Uint16x4, offset: 20, shader_location: 3 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x2, offset: 28, shader_location: 4 },
-                w::VertexAttribute { format: w::VertexFormat::Uint32x2, offset: 36, shader_location: 5 },
-            ],
-        }),
-        Some(w::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Object>() as u64,
+            array_stride: 4,
             step_mode: w::VertexStepMode::Instance,
-            attributes: &[
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 0, shader_location: 6 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 16, shader_location: 7 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 32, shader_location: 8 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 48, shader_location: 9 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 64, shader_location: 10 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 80, shader_location: 11 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 96, shader_location: 12 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 112, shader_location: 13 },
-                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 128, shader_location: 14 },
-                w::VertexAttribute { format: w::VertexFormat::Uint32x4, offset: 144, shader_location: 15 },
-            ],
+            attributes: &[w::VertexAttribute { format: w::VertexFormat::Uint32, offset: 0, shader_location: 6 }],
         }),
     ];
 
@@ -1131,7 +1121,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             module: &module,
             entry_point: Some("visual_depth"),
             compilation_options: Default::default(),
-            buffers: &model_layouts,
+            buffers: &model_vertex_layout,
         },
         fragment: None,
         primitive: Default::default(),
@@ -1209,7 +1199,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             module: &module,
             entry_point: Some("visual_near"),
             compilation_options: Default::default(),
-            buffers: &model_layouts,
+            buffers: &model_vertex_layout,
         },
         fragment: Some(w::FragmentState {
             module: &module,
@@ -1267,8 +1257,8 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             meta: [1, 0, NO_LAYER | shading_bits, NO_LAYER],
         }
     };
-    let inst_a = upload(&d, "inst A", B::VERTEX, &[make_inst(0.0)]);
-    let inst_b = upload(&d, "inst B", B::VERTEX, &[make_inst(10.0)]);
+    let instances_buf = upload(&d, "wind test instances", B::STORAGE, &[make_inst(0.0), make_inst(10.0)]);
+    let inst_ids = upload(&d, "wind test inst ids", B::VERTEX, &[0u32, 1u32]);
 
     let joints = empty(&d, "joints", B::STORAGE, 128);
     let deltas = empty(&d, "deltas", B::STORAGE, 64);
@@ -1300,10 +1290,10 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
     let color_view = color_tex.create_view(&Default::default());
     let depth_view = depth_tex.create_view(&Default::default());
 
-    let bind_depth = group(&d, &depth_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
-    let bind_color = group(&d, &color_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
-    let bind_always = group(&d, &color_always_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
-    let bind_shadow = group(&d, &shadow_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
+    let bind_color = group(&d, &color_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
+    let bind_always = group(&d, &color_always_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
+    let bind_shadow = group(&d, &shadow_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
 
     let read_rgba = |tex: &w::Texture| -> Vec<[f32; 4]> {
         let pitch = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -1335,7 +1325,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
         out
     };
 
-    let render_case = |ibuf: &w::Buffer, tx: f32, wind: f32, t_now: f32, t_prev: f32, mode: u32| -> Vec<[f32; 4]> {
+    let render_case = |inst_idx: u32, tx: f32, wind: f32, t_now: f32, t_prev: f32, mode: u32| -> Vec<[f32; 4]> {
         let eye = vec3(tx, 2.0, 9.0);
         let target = vec3(tx, 2.0, 0.0);
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
@@ -1369,8 +1359,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             pass.set_pipeline(&shadow_pipe);
             pass.set_bind_group(0, &bind_shadow, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, ibuf.slice(..));
-            pass.draw(0..12, 0..1);
+            pass.draw(0..12, inst_idx..inst_idx + 1);
         } else if mode == 1 {
             let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("always-depth color"),
@@ -1386,8 +1375,8 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             pass.set_pipeline(&color_always_pipe);
             pass.set_bind_group(0, &bind_always, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, ibuf.slice(..));
-            pass.draw(0..12, 0..1);
+            pass.set_vertex_buffer(1, inst_ids.slice(..));
+            pass.draw(0..12, inst_idx..inst_idx + 1);
         } else {
             // Depth prepass via production `visual_depth`, then `visual` with Equal depth compare!
             {
@@ -1404,8 +1393,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
                 pass.set_pipeline(&depth_pipe);
                 pass.set_bind_group(0, &bind_depth, &[]);
                 pass.set_vertex_buffer(0, vbuf.slice(..));
-                pass.set_vertex_buffer(1, ibuf.slice(..));
-                pass.draw(0..12, 0..1);
+                pass.draw(0..12, inst_idx..inst_idx + 1);
             }
             {
                 let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
@@ -1426,8 +1414,8 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
                 pass.set_pipeline(&color_pipe);
                 pass.set_bind_group(0, &bind_color, &[]);
                 pass.set_vertex_buffer(0, vbuf.slice(..));
-                pass.set_vertex_buffer(1, ibuf.slice(..));
-                pass.draw(0..12, 0..1);
+                pass.set_vertex_buffer(1, inst_ids.slice(..));
+                pass.draw(0..12, inst_idx..inst_idx + 1);
             }
         }
         q.submit([enc.finish()]);
@@ -1455,10 +1443,10 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
     };
 
     // 1. Compare wind = 0 vs wind = 1.5 (with t_now = 2.0, t_prev = 1.6) on tree A.
-    let still_a = render_case(&inst_a, 0.0, 0.0, 2.0, 1.6, 0);
-    let windy_a = render_case(&inst_a, 0.0, 1.5, 2.0, 1.6, 0);
-    let windy_a_always = render_case(&inst_a, 0.0, 1.5, 2.0, 1.6, 1);
-    let frozen_a = render_case(&inst_a, 0.0, 1.5, 2.0, 2.0, 0);
+    let still_a = render_case(0, 0.0, 0.0, 2.0, 1.6, 0);
+    let windy_a = render_case(0, 0.0, 1.5, 2.0, 1.6, 0);
+    let windy_a_always = render_case(0, 0.0, 1.5, 2.0, 1.6, 1);
+    let frozen_a = render_case(0, 0.0, 1.5, 2.0, 2.0, 0);
 
     let (rc0, root0, rm0) = stats(&still_a, false);
     let (rc1, root1, rm1) = stats(&windy_a, false);
@@ -1494,16 +1482,16 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
     assert!(cm1 > 0.002, "swaying crown must emit nonzero motion vectors, got {cm1}");
 
     // 2. Spatial variation: tree B at x = 10 sways differently from tree A at x = 0.
-    let still_b = render_case(&inst_b, 10.0, 0.0, 2.0, 1.6, 0);
-    let windy_b = render_case(&inst_b, 10.0, 1.5, 2.0, 1.6, 0);
+    let still_b = render_case(1, 10.0, 0.0, 2.0, 1.6, 0);
+    let windy_b = render_case(1, 10.0, 1.5, 2.0, 1.6, 0);
     let (_, crown_b0, _) = stats(&still_b, true);
     let (_, crown_b1, _) = stats(&windy_b, true);
     let shift_b = crown_b1 - crown_b0;
     assert!(gpu_shift.distance(shift_b) > 0.05, "neighboring trees must vary spatially: A={gpu_shift:?} B={shift_b:?}");
 
     // 3. Shadow map (`visual_near`): root shadow stays locked while crown shadow shifts under wind.
-    let shad0 = render_case(&inst_a, 0.0, 0.0, 2.0, 1.6, 2);
-    let shad1 = render_case(&inst_a, 0.0, 1.5, 2.0, 1.6, 2);
+    let shad0 = render_case(0, 0.0, 0.0, 2.0, 1.6, 2);
+    let shad1 = render_case(0, 0.0, 1.5, 2.0, 1.6, 2);
     let root_diff = ((size / 2) as usize..size as usize)
         .flat_map(|y| (0..size as usize).map(move |x| y * size as usize + x))
         .filter(|&i| (shad0[i][0] - shad1[i][0]).abs() > 0.5)
@@ -1838,9 +1826,10 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
         ModelVertex::new(vec3(-2.0, 2.0, 0.0), Vec3::Z, vec2(0., 1.)),
     ];
     let vbuf = upload(&d, "quad verts", B::VERTEX, &verts);
-    let ibuf = empty(&d, "inst", B::VERTEX | B::COPY_DST, std::mem::size_of::<Object>());
+    let ibuf = empty(&d, "inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>());
+    let inst_ids = upload(&d, "inst ids", B::VERTEX, &[0u32]);
 
-    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(26, &deltas_buf)]);
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
     let bind_color = group(
         &d,
         &color_pipe,
@@ -1868,6 +1857,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             tex(47, &cloud_shadow),
             sample(34, &shadow_sampler),
             buf(14, &joints_buf),
+            buf(15, &ibuf),
             buf(26, &deltas_buf),
         ],
     );
@@ -1942,7 +1932,6 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &bind_depth, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, ibuf.slice(..));
             pass.draw(0..6, 0..1);
         }
         {
@@ -1972,7 +1961,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             pass.set_pipeline(&color_pipe);
             pass.set_bind_group(0, &bind_color, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.set_vertex_buffer(1, inst_ids.slice(..));
             pass.draw(0..6, 0..1);
         }
         let row_bytes = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
