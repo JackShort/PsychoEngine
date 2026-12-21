@@ -677,5 +677,12 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
         self.assertEqual(plan["stale"], ["demo"])
         self.assertEqual(plan["wouldStage"], ["demo"])
 
+    def test_default_target_dir_guard_accepts_checkout_target(self):
+        with patch.dict(d.os.environ, {"CARGO_TARGET_DIR": str(d.ROOT / "target")}):
+            d.require_default_target_dir()
+        with patch.dict(d.os.environ, {"CARGO_TARGET_DIR": str(self.home / "other-target")}):
+            with self.assertRaises(ValueError):
+                d.require_default_target_dir()
+
 if __name__=="__main__":
     unittest.main()

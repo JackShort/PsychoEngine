@@ -938,9 +938,15 @@ def execute_plugins(args, *, confirmed=False, out_override=None, root=ROOT):
     return result
 
 
+def require_default_target_dir():
+    override = os.environ.get("CARGO_TARGET_DIR")
+    if override and Path(override).resolve() != (ROOT / "target").resolve():
+        require(False, "The build scripts use the checkout's target directory")
+
+
 def execute_engine(args, *, resolved=None, confirmed=False, out_override=None, preview_plugins=False):
     require(platform.system() == "Darwin" and platform.machine() in HOSTS, "Run on the release Mac")
-    require(not os.environ.get("CARGO_TARGET_DIR"), "The build scripts use the checkout's target directory")
+    require_default_target_dir()
     repo = getattr(args, "repo", REPO)
     validate_repo(repo)
     host = HOSTS[platform.machine()]
@@ -1026,7 +1032,7 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None, p
 def execute_all(args):
     """Publish plugins + pin catalog::OFFICIAL first, then release engine binaries on that commit."""
     require(platform.system() == "Darwin" and platform.machine() in HOSTS, "Run on the release Mac")
-    require(not os.environ.get("CARGO_TARGET_DIR"), "The build scripts use the checkout's target directory")
+    require_default_target_dir()
     repo = getattr(args, "repo", REPO)
     validate_repo(repo)
     version_info = resolve_engine_version(args)
