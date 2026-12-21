@@ -19,6 +19,13 @@ pub(super) struct Sub{
     stamp:BindGroup,
 }
 impl Sub{
+    pub(super) fn ensure_glass(&mut self,d:&Device,p:&Programs){
+        self.targets.ensure_glass(d,p);
+    }
+    pub(super) fn ensure_lens(&mut self,d:&Device,p:&Programs,u:&Buffer){
+        self.targets.ensure_lens(d,p,u,&self.exposure);
+    }
+    pub(super) fn scalable_bytes(&self)->usize{self.targets.scalable_bytes()}
     /// Images, fog history and adaptation state this view adds.
     pub(super) fn bytes(&self)->usize{
         let t=&self.targets;
@@ -44,7 +51,7 @@ impl Renderer{
         std::mem::swap(&mut self.steady.exposure,&mut exposure);
         std::mem::swap(&mut self.steady.medium,&mut medium);
         let (p,r)=(&self.program,&self.steady);
-        let targets=Targets::new(d,p,r,dim,self.tier.lens_effects());
+        let targets=Targets::new(d,p,r,dim,self.frame.uses_lens());
         let inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
         let integrate=r.medium.bind_integrate(d,&p.medium_integrate,&r.uniform);
         std::mem::swap(&mut self.steady.exposure,&mut exposure);
@@ -82,7 +89,7 @@ impl Renderer{
         if ports.iter().any(|p|p[2]<8||p[3]<8){return Err("a view covers at least 8 by 8 display pixels".into())}
         let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale)}).collect::<Vec<_>>();
         if sizes[0]!=self.targets.dimensions(){
-            self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.tier.lens_effects());
+            self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.frame.uses_lens());
             self.extensions.targets_changed();
             self.generation=0;
         }

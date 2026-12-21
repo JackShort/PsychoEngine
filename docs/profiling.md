@@ -47,6 +47,29 @@ In `profile.measure` the `gi` metric is just the probe update, and `gpuPasses` r
 
 Use `shot` for a project camera, or supply `camera` with `eye`, `target` and optional `fov`. A tick and an even 16 to 256 `pairs` are optional. Set `scale` to match the recorded release route. The default is full size. This test fixes subpixel jitter and uses a passive offscreen camera with no visible HUD. Use `gi.measure` for the independent response, blocker, leakage, second-bounce and movement checks. A working probe pass alone does not qualify a build.
 
+## Budget the sun shadow cache
+
+Live sun maps always keep their chosen resolution. An optional pool keeps copies of static depth so a moving caster can be drawn over a saved layer. On a miss, the renderer redraws the complete live map. Disabling backups still lets unchanged live maps skip work. This setting leaves local light shadows, simulation and replay unchanged.
+
+* **Auto** is the default. Each rendered frame subtracts estimated non-cache allocations from the renderer budget of 384 MiB on standard or 192 MiB on compact and mobile. WebGPU does not expose free device memory. These figures estimate renderer allocations and exclude driver overhead, other apps and transient copies. A host with a better estimate can pass a current whole-MiB allowance as `gpuBudgetMiB` to `Renderer.draw`. An already oversized scene gets no automatic backups.
+* **Fixed** sets a whole-MiB cap for backups alone. This overrides Auto and can push total memory above the renderer budget. Zero turns off all backups. A 2048-square depth layer takes 16 MiB, a 1024-square layer 4 MiB and a mobile 768-square layer 2.25 MiB. The pool accepts only complete layers, up to five. It allocates on demand and releases layers immediately under pressure. Auto keeps 1 MiB in reserve when growing to avoid repeated allocation near a boundary.
+* Each cascade earns priority for refreshes where static depth can be reused. Demand decays every frame. Ties favor near layers, and incumbents get one refresh of credit to prevent rapid switching. Eviction preserves the live depth and invalidates the backup before reassigning the texture.
+
+For a fixed cap, pass `shadowCacheMiB: 16` in the camera options to `Renderer.draw`. Omit it for Auto. The browser platform exports `setShadowCacheBudget(16)`, `setShadowCacheBudget(0)` and `setShadowCacheBudget('auto')`. The preference persists per origin under `game.renderer.shadowCacheMiB` when storage is available. The platform command is `{kind:"platform", name:"shadowCache", data:{mib:16}}`.
+
+Read `renderer.report().sunCascadeRefresh.staticCache` or the equivalent field on a `game-passes` mark or `inspect().metrics.graphics`. Sizes are bytes unless named MiB. `memoryEstimate` includes the live depth array and optional backups. Full-size lens and refraction targets are allocated on first use and retained until targets are rebuilt.
+
+| Field | Meaning |
+| --- | --- |
+| `mode`, `requestedMiB` | Auto (null), off (zero) or a fixed cap |
+| `memoryBudgetBytes`, `nonCacheBytes`, `headroomBytes` | Renderer allowance, estimate excluding backups and remaining space before caching |
+| `budgetBytes`, `usedBytes`, `layerBytes` | Current pool limit, allocated backup storage and cost per layer |
+| `capacity`, `layers` | Whole slots allowed and names of actual owners |
+| `hits`, `builds`, `fullDraws` | Reuses, static builds with composition and full redraws |
+| `bypasses`, `evictions` | Eligible refreshes denied a slot and layers released or reassigned |
+
+Use counter differences within the same renderer and shadow layout. Compare identical cameras, motion and resolution across trials. Report near and far timestamps separately because GPU work can overlap. Use the whole-frame time to judge the trade-off.
+
 ## Repeat a trial
 
 From the engine folder with Chromium WebGPU, Playwright, and an existing authoring receipt, run the following. Supply project-specific shot names.

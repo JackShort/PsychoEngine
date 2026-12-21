@@ -30,6 +30,8 @@ export function installStudio() {
       .topbar{position:fixed;top:8px;left:8px;right:8px;display:flex;flex-direction:column;gap:6px;pointer-events:none}
       .row{display:flex;flex-wrap:wrap;gap:4px;align-items:center;background:rgba(10,15,24,.88);
         border:1px solid rgba(120,165,210,.25);border-radius:8px;padding:5px 8px;pointer-events:auto;backdrop-filter:blur(8px)}
+      .cache{gap:6px 14px;max-width:min(100%,820px);font-size:11px;color:#cfe2f7;font-variant-numeric:tabular-nums}
+      .cache select{color-scheme:dark}
       .tag{color:#7ee8ff;font-weight:700;margin-right:4px}
       .sep{width:1px;height:16px;background:rgba(255,255,255,.15);margin:0 4px}
       .hoverbar{position:fixed;left:10px;bottom:10px;background:rgba(10,15,24,.88);border:1px solid rgba(120,165,210,.28);
@@ -363,6 +365,95 @@ export function installStudio() {
       modeBtns.set(m, b)
       modeRow.appendChild(b)
     }
+
+    // The worker already publishes these counters. No new readbacks and no
+    // renderer or project mutation while inspecting the performance panel.
+    const cacheBox = document.createElement('section')
+    cacheBox.className = 'row cache hidden'
+    cacheBox.setAttribute('aria-label', 'Sun shadow cache')
+    cacheBox.dataset.panel = 'shadow-cache'
+    const cacheBtn = mkBtn('Sun cache', () => {
+      const open = cacheBox.classList.toggle('hidden') === false
+      cacheBtn.setAttribute('aria-expanded', String(open))
+      cacheBtn.classList.toggle('on', open)
+    })
+    cacheBtn.dataset.action = 'shadow-cache'
+    cacheBtn.setAttribute('aria-expanded', 'false')
+    cacheBtn.classList.add('hidden')
+    modeRow.appendChild(cacheBtn)
+    const budgetLabel = document.createElement('label')
+    budgetLabel.textContent = 'Static depth '
+    const budget = document.createElement('select')
+    budget.className = 'pill'
+    budget.setAttribute('aria-label', 'Sun shadow cache budget')
+    budget.title = 'Auto uses remaining renderer memory. A fixed cap overrides Auto. Off redraws changed shadows at full resolution.'
+    budgetLabel.appendChild(budget)
+    const usage = document.createElement('span')
+    usage.className = 'tag'
+    const activity = document.createElement('span')
+    const timing = document.createElement('span')
+    const owners = document.createElement('span')
+    const pinned = document.createElement('span')
+    pinned.className = 'row cache hidden'
+    pinned.style.pointerEvents = 'none'
+    badge.appendChild(pinned)
+    const pin = mkBtn('Show in play', () => {
+      const show = pin.getAttribute('aria-pressed') !== 'true'
+      pin.setAttribute('aria-pressed', String(show))
+      pin.classList.toggle('on', show)
+      pinned.classList.toggle('hidden', !show)
+    })
+    pin.setAttribute('aria-pressed', 'false')
+    cacheBox.append(budgetLabel, pin, usage, owners, activity, timing)
+    topbar.appendChild(cacheBox)
+    budget.onchange = () => {
+      globalThis.__studioShadowCache?.(budget.value)
+      budget.blur()
+    }
+    const mib = bytes => Math.round(bytes / 1048576 * 100) / 100
+    function cacheSample(detail) {
+      const c = detail?.sunCascadeRefresh?.staticCache
+      if (!c?.layerBytes || !globalThis.__studioShadowCache) {
+        pinned.classList.add('hidden')
+        cacheBtn.classList.add('hidden')
+        cacheBox.classList.add('hidden')
+        cacheBtn.classList.remove('on')
+        cacheBtn.setAttribute('aria-expanded', 'false')
+        return
+      }
+      cacheBtn.classList.remove('hidden')
+      pinned.classList.toggle('hidden', pin.getAttribute('aria-pressed') !== 'true')
+      const layer = mib(c.layerBytes)
+      const current = String(c.requestedMiB ?? 'auto')
+      if (budget.dataset.layer !== String(layer)) {
+        budget.dataset.layer = String(layer)
+        budget.replaceChildren(new Option('Auto', 'auto'), new Option('Off', '0'))
+        for (let i = 1; i <= 5; i++) {
+          const cap = Math.ceil(i * layer)
+          budget.add(new Option(cap + ' MiB', String(cap)))
+        }
+      }
+      if (![...budget.options].some(o => o.value === current)) budget.add(new Option(current + ' MiB', current))
+      if (shadow.activeElement !== budget) budget.value = current
+      cacheBtn.textContent = 'Sun cache · ' + mib(c.usedBytes) + ' MiB'
+      usage.textContent = mib(c.usedBytes) + ' MiB used · ' + c.layers.length + '/' + c.capacity +
+        ' layers · ' + mib(detail.bytes) + '/' + mib(c.memoryBudgetBytes) + ' MiB estimated GPU memory'
+      owners.textContent = c.layers.length ? c.layers.join(', ') : 'No cached layers'
+      activity.textContent = c.hits + ' reuses · ' + c.builds + ' builds · ' + c.bypasses +
+        ' bypasses · ' + c.fullDraws + ' redraws · ' + c.evictions + ' evictions'
+      const ms = name => {
+        const t = detail.timing?.passes?.find(p => p.name === name)?.rawMs
+        return Number.isFinite(t) ? t.toFixed(2) + ' ms' : '—'
+      }
+      timing.textContent = 'Near ' + ms('shadowNear') + ' · Far ' + ms('shadowFar')
+      pinned.textContent = 'Sun cache ' + mib(c.usedBytes) + ' MiB · ' + c.hits + ' reuses · ' +
+        c.bypasses + ' bypasses · ' + timing.textContent
+      timing.title = 'Latest GPU pass spans. They can overlap. A dash means no timestamp is available.'
+    }
+    new PerformanceObserver(list => {
+      const mark = list.getEntriesByName('game-passes').at(-1)
+      if (mark) cacheSample(mark.detail)
+    }).observe({type: 'mark', buffered: true})
 
     // Screen-space transform gizmo projection + drag
     let gizmoHandles = []

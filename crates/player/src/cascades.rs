@@ -149,6 +149,11 @@ impl CascadeCache {
         self.live_dynamic = None;
         self.cached_static = None;
     }
+    /// Relinquishing an optional backup leaves the live depth intact.
+    pub fn release_static(&mut self) {
+        self.cached_static = None;
+        self.has_static_texture = false;
+    }
     /// Whether `scene_gen` or `sun` changed since the live layer was last drawn.
     /// Used to force immediate recentering of distant cascades on sun movement,
     /// page arrival, or level/material replacement.
@@ -420,6 +425,16 @@ mod tests {
         assert_eq!(c.decide(sk_a, dk_0, false, true), Action::ComposeOverStatic);
         // Frame 5: still empty -> Skip!
         assert_eq!(c.decide(sk_a, dk_0, false, true), Action::Skip);
+        // A budget cut discards only the backup. If the live image still
+        // matches it remains valid, but returning demand must rebuild the
+        // backup before any copy, even for the same static key.
+        let mut evicted = c;
+        evicted.release_static();
+        assert!(!evicted.has_static_texture);
+        assert_eq!(evicted.decide(sk_a, dk_0, false, true), Action::Skip);
+        assert_eq!(evicted.decide(sk_a, dk_1, false, false), Action::Full);
+        assert_eq!(evicted.decide(sk_a, dk_2, false, true), Action::BuildStaticAndCompose);
+        assert_eq!(evicted.decide(sk_a, dk_1, false, true), Action::ComposeOverStatic);
         // Frame 6: camera moves / static changes -> Full (hysteresis avoids thrashing static cache).
         assert_eq!(c.decide(sk_b, dk_1, false, true), Action::Full);
         // Frame 7: page arrival bumps scene_gen -> needs_immediate_recenter & Full.

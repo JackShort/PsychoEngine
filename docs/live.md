@@ -59,6 +59,12 @@ A poll may return fewer than four rows. Use its `next` cursor on the next call. 
 - `runtime.window` and `runtime.trace` take a tick-independent frame range or a spike name, center and radius. Pin the same range for later pages. [Performance observations](profiling.md) include render-pass and simulation timings. Browser and GPU clocks are distinct.
 - `runtime.ui` returns the engine interface tree. `ui.reload` requires compatible state and a control attachment. The running interface survives a rejected edit. See [portable UI](portable-ui.md).
 
+## Inspect the sun shadow cache
+
+In a spatial game launched with `pe play --edit`, press **F1** and choose **Sun cache**. The panel shows estimated GPU memory, the number and names of cached layers, reuse and eviction counters, and separate near and far GPU times when timestamps are available. Enable **Show in play** to keep a compact readout when you resume. Choose **Auto**, **Off** or a fixed MiB limit to compare settings. The browser saves the choice for this origin. Select Auto to restore adaptive allocation. The overlay is development-only.
+
+See [Budget the sun shadow cache](profiling.md#budget-the-sun-shadow-cache) for the renderer options, memory estimates and counter definitions.
+
 ## Check light before display processing
 
 Pass `hdrPoints` to `runtime.query` or `runtime.capture`. Provide 1–128 normalized `[u,v]` positions from the upper left of the canvas. Each requested texel is copied from the same frame’s HDR history after temporal resolution. The async readback owns its staging buffer so subsequent frames can run. A previous build or a planar renderer can return `hdr.unavailable`. Check the result before comparing samples.

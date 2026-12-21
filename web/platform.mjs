@@ -3,7 +3,7 @@
 import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
-import {Resolution,Cadence} from './resolution.mjs'
+import {Resolution,Cadence,shadowCacheBudget} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic} from './xr.mjs'
 const byId=s=>document.getElementById(s)
@@ -16,6 +16,15 @@ function preference(key){
 const preferred=preference('game.renderer.profile')
 const profile=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
+const shadowKey='game.renderer.shadowCacheMiB'
+let shadowLimit=shadowCacheBudget(preference(shadowKey))??'auto'
+export function setShadowCacheBudget(value){
+  const next=shadowCacheBudget(value)
+  if(next===undefined)return false
+  shadowLimit=next
+  try{localStorage.setItem(shadowKey,String(next))}catch{}
+  return true
+}
 const currentFrame=()=>presented.at(-1)?.frame??0
 const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
 let outputChoice=outputOptions().output
@@ -346,6 +355,9 @@ function command(c){
       // A new surface format: the worker reconnects and replies 'recovered'.
       if(storeOutput(d.mode)){outputChoice=d.mode;busy=true;send('output',{output:outputOptions()})}
       else sample(errors,'Expected output auto, sdr or hdr',24)
+      break
+    case 'shadowCache':
+      if(!setShadowCacheBudget(d.mib))sample(errors,'Expected shadow cache auto or a whole MiB value',24)
       break
     case 'resolution':
       if(resolution.configure(d.scale,currentFrame())){
@@ -825,6 +837,7 @@ function step(time,eyes){
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
     interface:uiPacket,
+    shadowCacheMiB:shadowLimit,gpuBudgetMiB:resolution.memoryBudget/1048576,
     ...(shading&&{shading}),
     stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false
@@ -886,7 +899,7 @@ export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
-    persistence,metrics:{load:latestMetrics,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
+    persistence,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     xr:{...xr,pendingGesture:!!xrPendingGesture,diegetic:xrDiegeticAnchor,comfort:{...xrComfort},pointer:xrInput.lastPointer,...(stereo&&{session:stereo.inspect()})},

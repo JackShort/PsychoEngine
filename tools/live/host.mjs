@@ -635,7 +635,8 @@ for(const name of ['main.mjs','runtime.mjs']){
   if(createHash('sha256').update(original).digest('hex')!==manifest.files[name].sha256)throw Error('Sealed player changed')
   const body=original.toString()+'\n'+(name==='runtime.mjs'?hooks:
     'globalThis.__observePage=()=>typeof inspect==="function"?inspect():typeof world==="object"?{phase:world.mode,tick:world.latest,hud:world.hud,audio:{enabled:world.settings.sound}}:{phase:mode,tick:hud?.tick,hud};\n')
-  const instrumented=name==='main.mjs'?body+audioHook(manifest):body
+  const shadowControl=config.editable?'\nif(typeof setShadowCacheBudget==="function")globalThis.__studioShadowCache=setShadowCacheBudget;\n':''
+  const instrumented=name==='main.mjs'?body+audioHook(manifest)+shadowControl:body
   await page.route(server.url+manifest.files[name].path,r=>r.fulfill({body:instrumented,contentType:'text/javascript',headers:{
     'cache-control':'no-store','cross-origin-resource-policy':'same-origin','cross-origin-embedder-policy':'require-corp'}}))
 }

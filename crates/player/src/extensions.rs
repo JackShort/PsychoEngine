@@ -832,11 +832,13 @@ impl Runtime {
         }
     }
 
-    pub(super) fn accounting(&self, allocations: &mut Vec<Value>) -> usize {
+    pub(super) fn accounting(&self, mut allocations: Option<&mut Vec<Value>>) -> usize {
         let Some(h) = &self.host else { return 0 };
         let mut sum = 0usize;
         let mut add = |id: &str, bytes: usize| {
-            allocations.push(json!({"id":id,"bytes":bytes}));
+            if let Some(a) = allocations.as_deref_mut() {
+                a.push(json!({"id":id,"bytes":bytes}));
+            }
             sum += bytes;
         };
         add("plugin.frame", abi::FRAME_BYTES as usize);
@@ -851,14 +853,21 @@ impl Runtime {
         for img in h.images.iter().flatten() {
             add(img.name, img.bytes);
         }
-        for item in &self.packages {
-            add(&format!("plugin.{}", item.id), item.bytes);
-            if item.local.is_some() {
-                add(&format!("plugin.{}.frame", item.id), abi::FRAME_BYTES as usize);
-            }
-        }
         if let Some(p) = &self.profile {
             add("plugin.timestamps", p.capacity as usize * 16);
+        }
+        // Admission runs every frame. Only format names for an actual report.
+        for item in &self.packages {
+            sum += item.bytes;
+            if let Some(a) = allocations.as_deref_mut() {
+                a.push(json!({"id":format!("plugin.{}", item.id),"bytes":item.bytes}));
+            }
+            if item.local.is_some() {
+                sum += abi::FRAME_BYTES as usize;
+                if let Some(a) = allocations.as_deref_mut() {
+                    a.push(json!({"id":format!("plugin.{}.frame", item.id),"bytes":abi::FRAME_BYTES}));
+                }
+            }
         }
         sum
     }

@@ -1,15 +1,35 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {Resolution,Cadence,QualityController,QUALITY_TIERS} from '../../web/resolution.mjs'
+import {Resolution,Cadence,QualityController,QUALITY_TIERS,shadowCacheBudget} from '../../web/resolution.mjs'
 
-function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz}={}){
+test('shadow cache distinguishes auto, disabled and fixed caps from bad preferences',()=>{
+  for(const value of [null,undefined,'',-1,2.5,'px','00','1e4','0.3',Infinity,2**32,{},false])
+    assert.equal(shadowCacheBudget(value),undefined)
+  assert.equal(shadowCacheBudget('auto'),'auto')
+  for(const mib of [0,4,16,23,80]){
+    assert.equal(shadowCacheBudget(mib),mib)
+    assert.equal(shadowCacheBudget(String(mib)),mib)
+  }
+})
+
+function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz,scalableTargetBytes,sunCascadeRefresh}={}){
    const gpu=[]
    for(let frame=begin+1;frame<=begin+32;frame++){
      r.present(frame,interval,refresh)
      if(cost!==null)gpu.push(frame,cost,...Array(10).fill(0))
    }
-   return r.update({frame:begin+32,bytes,gpu,renderer,device:{timestampsAvailable:cost!==null}},targetHz)
+   return r.update({frame:begin+32,bytes,gpu,renderer,scalableTargetBytes,sunCascadeRefresh,device:{timestampsAvailable:cost!==null}},targetHz)
 }
+test('promotion reclaims automatic depth but respects fixed cache and non-cache headroom',()=>{
+  const mib=1048576
+  for(const [mode,used,expected] of [['auto',16,.93],['fixed',16,.88],['auto',0,.88],['off',0,.88]]){
+    const r=new Resolution()
+    const sunCascadeRefresh={staticCache:{mode,usedBytes:used*mib}}
+    for(let i=0;i<6;i++)window(r,i*32,3,{bytes:383*mib,scalableTargetBytes:48*mib,sunCascadeRefresh})
+    assert.equal(r.scale,expected,mode+' '+used)
+  }
+})
+
 test('sustained pressure backs off and delayed samples never drive a new scale',()=>{
   const r=new Resolution()
   assert.equal(window(r,0,16),undefined)

@@ -58,6 +58,7 @@ mod debug_draw;
 mod lamps;
 mod light_profiles;
 mod sun_pair;
+mod shadow_cache;
 mod quality;mod cascades;mod decals;
 mod skin;
 mod shadows;

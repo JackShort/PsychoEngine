@@ -2,6 +2,13 @@
 // optional shading relief in auto mode. Never change the projection, sampling
 // budget, population, clock or UI scale.
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
+// Preserve a deliberate zero. Invalid or missing preferences must never turn
+// the pool off through Number(null) or enable an accidental oversized cache.
+export function shadowCacheBudget(value){
+  if(value==='auto')return value
+  if(typeof value==='string'&&/^(0|[1-9]\d*)$/.test(value))value=Number(value)
+  return Number.isInteger(value)&&value>=0&&value<=0xffffffff?value:undefined
+}
 // Ordered optional shading relief steps, least noticeable first. Activated only
 // in auto mode once adaptive scale is already at its floor and GPU p90 stays
 // persistently far over budget. Compact/Mobile already omit meshTracing and
@@ -130,7 +137,7 @@ export class Resolution {
     if(refresh<=this.ms*1.2&&interval<250)this.intervals.push(interval)
     if(this.intervals.length>96)this.intervals.shift()
   }
-  update({frame,bytes,gpu,renderer,device},targetHz=0){
+  update({frame,bytes,gpu,renderer,device,scalableTargetBytes=0,sunCascadeRefresh},targetHz=0){
     if(this.mode!=='auto'||renderer!=='spatial')return
     // GPU timestamp results arrive one or more batches late. Associate only
     // submitted frame IDs from this scale, after the first upload and reset.
@@ -156,7 +163,14 @@ export class Resolution {
     const goal=Math.min(1,Math.round((this.scale+.05)*100)/100)
     const interval=Number.isFinite(targetHz)&&targetHz>0?1000/targetHz:this.ms
     const promotionBudget=Math.min(this.gpuBudget*.65,interval*.88*(this.scale/goal)**2)
-    this.last={frame,p90,samples:xs.length,drops,memory,promotionBudget}
+    // A promotion can reclaim optional Auto layers. A fixed cache is an
+    // explicit reservation. Avoid promoting just to drop on memory pressure
+    // a window later, especially when a game is GPU-fast but memory-bound.
+    const cache=sunCascadeRefresh?.staticCache
+    const reclaim=cache?.mode==='auto'?cache.usedBytes:0
+    const growth=scalableTargetBytes*((goal/this.scale)**2-1)
+    const fits=!growth||bytes-reclaim+growth<=this.memoryBudget
+    this.last={frame,p90,samples:xs.length,drops,memory,promotionBudget,fits}
     this.gpu=[]
     this.intervals=[]
     this.windows++
@@ -181,7 +195,7 @@ export class Resolution {
     }
     if(memory||(timed?p90>this.gpuBudget:drops>.16)){
       this.slow++;this.fast=0
-    }else if(timed&&p90<promotionBudget&&(drops===null||drops<.04)){
+    }else if(fits&&timed&&p90<promotionBudget&&(drops===null||drops<.04)){
       this.fast++;this.slow=0
     }else {this.fast=this.slow=0}
     const pressure=memory||this.slow>=2

@@ -2,6 +2,7 @@
 //! plus dirty-state and static/dynamic split caching across all five sun
 //! cascades (`near`, `far`, `distant[0]`, `distant[1]`, `detail`).
 use super::*;
+use crate::shadow_cache::{Budget, Policy};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
     DynamicKey, Frustum, LAYERS, Plan, StaticKey,
@@ -32,7 +33,8 @@ pub(crate) struct ShadowState {
 pub(super) struct Distant {
     pub image: Image,
     layers: Vec<w::TextureView>,
-    static_cache: [Option<StaticLayer>; LAYERS],
+    static_cache: [Option<StaticLayer>; CASCADES],
+    policy: Policy,
     uniforms: Vec<Buffer>,
     /// Light view each layer was last drawn with. Shading keeps using it
     /// until the layer's next turn.
@@ -91,7 +93,8 @@ impl Distant {
         Self {
             image: Image { name, width: side, height: side, bytes: (side * side * 4) as usize * LAYERS, texture, view },
             layers,
-            static_cache: [None, None, None],
+            static_cache: std::array::from_fn(|_| None),
+            policy: Policy::default(),
             uniforms,
             clip: [Mat4::IDENTITY; LAYERS],
             valid: [false; LAYERS],
@@ -124,11 +127,7 @@ impl Distant {
             return;
         }
         let side = self.image.width;
-        let label = match layer {
-            0 => "distant sun 0 static cache",
-            1 => "distant sun 1 static cache",
-            _ => "detail sun static cache",
-        };
+        let label = "sun static depth pool";
         let texture = d.create_texture(&w::TextureDescriptor {
             label: Some(label),
             size: w::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
@@ -143,8 +142,11 @@ impl Distant {
         let view = texture.create_view(&Default::default());
         self.static_cache[layer] = Some(StaticLayer { texture, view, bytes: (side * side * 4) as usize });
     }
-    fn copy_static_to_live(&self, e: &mut w::CommandEncoder, layer: usize) {
-        let Some(src) = &self.static_cache[layer] else { return };
+    pub fn static_view(&self, cascade: usize) -> &w::TextureView {
+        &self.static_cache[cascade].as_ref().expect("assigned static shadow").view
+    }
+    pub fn copy_static_to_live(&self, e: &mut w::CommandEncoder, cascade: usize, target: &w::Texture, layer: usize) {
+        let src = self.static_cache[cascade].as_ref().expect("assigned static shadow");
         let side = self.image.width;
         e.copy_texture_to_texture(
             w::TexelCopyTextureInfo {
@@ -154,7 +156,7 @@ impl Distant {
                 aspect: w::TextureAspect::All,
             },
             w::TexelCopyTextureInfo {
-                texture: &self.image.texture,
+                texture: target,
                 mip_level: 0,
                 origin: w::Origin3d { x: 0, y: 0, z: layer as u32 },
                 aspect: w::TextureAspect::All,
@@ -165,8 +167,8 @@ impl Distant {
     pub fn static_bytes(&self) -> usize {
         self.static_cache.iter().flatten().map(|s| s.bytes).sum()
     }
-    pub fn bytes(&self) -> usize {
-        self.image.bytes + self.static_bytes() + self.uniforms.len() * std::mem::size_of::<Frame>()
+    pub fn live_bytes(&self) -> usize {
+        self.image.bytes + self.uniforms.len() * std::mem::size_of::<Frame>()
     }
     pub fn bind(
         &self,
@@ -226,7 +228,7 @@ impl Distant {
         d: &Device,
         q: &Queue,
         f: &mut Frame,
-        sun_pair: &mut crate::sun_pair::SunPair,
+        budget: Budget,
         plan: Plan,
         frustums: &[Frustum; CASCADES],
         sun: Vec3,
@@ -244,109 +246,75 @@ impl Distant {
         self.has_dynamic = std::array::from_fn(|k| state.dynamic_counts[k] > 0);
         self.wind = state.wind;
         let side = self.image.width;
-        let allow_static = !offline;
-
-        if !skip {
-            // Near and far sun cascades (0, 1).
-            for level in 0..2 {
-                let sk = StaticKey::new(
-                    frustums[level].clip,
-                    sun,
-                    self.scene_gen,
-                    state.static_hashes[level],
-                    state.static_counts[level],
-                );
-                let dk = DynamicKey {
-                    hash: state.dynamic_hashes[level],
-                    count: state.dynamic_counts[level],
-                };
-                let action = self.caches[level].decide(sk, dk, fresh, allow_static);
-                if action == Action::BuildStaticAndCompose {
-                    sun_pair.ensure_static(d, level);
-                }
-                self.actions[level] = action;
-            }
-            if self.actions[0] != Action::Skip {
-                self.near_draws = self.near_draws.saturating_add(1);
-            }
-            if self.actions[1] != Action::Skip {
-                self.far_draws = self.far_draws.saturating_add(1);
-            }
-            // Distant sun cascades (layers 0..plan.distant -> cascades 2..).
-            for layer in 0..DISTANT {
-                let k = 2 + layer;
-                if layer >= plan.distant {
-                    self.valid[layer] = false;
-                    self.caches[k].invalidate();
-                    continue;
-                }
-                if !frustums[k].active {
-                    // Off-cadence frame with unchanged sun and scene generation:
-                    // keep the held clip and depth texture so distant layers stay
-                    // staggered and never collide on the same frame.
-                    self.actions[k] = Action::Skip;
-                    self.due[layer] = false;
-                    continue;
-                }
-                let sk = StaticKey::new(
-                    frustums[k].clip,
-                    sun,
-                    self.scene_gen,
-                    state.static_hashes[k],
-                    state.static_counts[k],
-                );
-                let dk = DynamicKey {
-                    hash: state.dynamic_hashes[k],
-                    count: state.dynamic_counts[k],
-                };
-                let action = self.caches[k].decide(sk, dk, fresh || !self.valid[layer], allow_static);
-                if action == Action::BuildStaticAndCompose {
-                    self.ensure_static(d, layer);
-                }
-                self.clip[layer] = frustums[k].clip;
-                self.valid[layer] = true;
-                self.due[layer] = action != Action::Skip;
-                self.actions[k] = action;
-                if self.due[layer] {
-                    self.distant_draws[layer] = self.distant_draws[layer].saturating_add(1);
-                }
-            }
-            // Detail sun cascade (layer DETAIL -> cascade 4).
-            if !plan.detail {
-                self.valid[DETAIL] = false;
-                self.caches[DETAIL_CASCADE].invalidate();
-            } else {
-                let k = DETAIL_CASCADE;
-                let sk = StaticKey::new(
-                    frustums[k].clip,
-                    sun,
-                    self.scene_gen,
-                    state.static_hashes[k],
-                    state.static_counts[k],
-                );
-                let dk = DynamicKey {
-                    hash: state.dynamic_hashes[k],
-                    count: state.dynamic_counts[k],
-                };
-                let action = self.caches[k].decide(sk, dk, fresh || !self.valid[DETAIL], allow_static);
-                if action == Action::BuildStaticAndCompose {
-                    self.ensure_static(d, DETAIL);
-                }
-                self.clip[DETAIL] = frustums[k].clip;
-                self.valid[DETAIL] = true;
-                self.due[DETAIL] = action != Action::Skip;
-                self.actions[k] = action;
-                if self.due[DETAIL] {
-                    self.detail_draws = self.detail_draws.saturating_add(1);
-                }
-            }
-        } else {
-            if !plan.detail {
-                self.valid[DETAIL] = false;
-            }
-            for layer in plan.distant..DISTANT {
+        let active = [true, true, plan.distant > 0, plan.distant > 1, plan.detail];
+        for layer in 0..LAYERS {
+            if !active[2 + layer] {
                 self.valid[layer] = false;
+                self.caches[2 + layer].invalidate();
             }
+        }
+        // Simulate the dirty-state decision first. Only cascades whose static
+        // depth can actually be reused this frame compete for a new slot.
+        // Held distant layers retain their live state between scheduled turns.
+        let mut trial = self.caches;
+        let mut want = [false; CASCADES];
+        if !skip {
+            for k in 0..CASCADES {
+                if !active[k] || !frustums[k].active {
+                    continue;
+                }
+                let sk = StaticKey::new(
+                    frustums[k].clip, sun, self.scene_gen, state.static_hashes[k], state.static_counts[k],
+                );
+                let dk = DynamicKey { hash: state.dynamic_hashes[k], count: state.dynamic_counts[k] };
+                let force = fresh || (k >= 2 && !self.valid[k - 2]);
+                let action = trial[k].decide(sk, dk, force, !offline);
+                want[k] = matches!(action, Action::BuildStaticAndCompose | Action::ComposeOverStatic);
+                self.actions[k] = action;
+                if k >= 2 {
+                    self.clip[k - 2] = frustums[k].clip;
+                    self.valid[k - 2] = true;
+                    self.due[k - 2] = action != Action::Skip;
+                }
+            }
+        }
+
+        let keep = self.policy.assign(budget, active.map(|on| on && !offline && !skip), want);
+        // Evict before allocating. Transfer identical depth textures directly
+        // between cascades so priority changes never transiently grow the pool.
+        let mut free: [Option<StaticLayer>; CASCADES] = std::array::from_fn(|_| None);
+        let mut n = 0;
+        for k in 0..CASCADES {
+            if !keep[k] {
+                if let Some(layer) = self.static_cache[k].take() {
+                    free[n] = Some(layer);
+                    n += 1;
+                }
+                trial[k].release_static();
+                if want[k] {
+                    // Both Full and Compose leave exactly the same live keys.
+                    self.actions[k] = Action::Full;
+                }
+            }
+        }
+        for k in 0..CASCADES {
+            if self.actions[k] == Action::BuildStaticAndCompose && self.static_cache[k].is_none() {
+                if n > 0 {
+                    n -= 1;
+                    self.static_cache[k] = free[n].take();
+                } else {
+                    self.ensure_static(d, k);
+                }
+            }
+            debug_assert_eq!(trial[k].has_static_texture, self.static_cache[k].is_some());
+        }
+        self.caches = trial;
+        self.policy.record(self.actions);
+        self.near_draws = self.near_draws.saturating_add(u32::from(self.actions[0] != Action::Skip));
+        self.far_draws = self.far_draws.saturating_add(u32::from(self.actions[1] != Action::Skip));
+        self.detail_draws = self.detail_draws.saturating_add(u32::from(self.due[DETAIL]));
+        for layer in 0..DISTANT {
+            self.distant_draws[layer] = self.distant_draws[layer].saturating_add(u32::from(self.due[layer]));
         }
 
         // A layer with no depth yet is left out rather than read as open sky.
@@ -400,17 +368,17 @@ impl Distant {
                     b[layer].draw_cascade_full(&mut pass, geo, p, cast, cascade, cast_actors);
                 }
                 Action::BuildStaticAndCompose => {
-                    if let Some(static_layer) = &self.static_cache[layer] {
+                    {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                             label: Some(label),
                             timestamp_writes: ts(),
                             color_attachments: &[],
-                            depth_stencil_attachment: z_attach(&static_layer.view),
+                            depth_stencil_attachment: z_attach(self.static_view(cascade)),
                             ..Default::default()
                         });
                         b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind);
                     }
-                    self.copy_static_to_live(e, layer);
+                    self.copy_static_to_live(e, cascade, &self.image.texture, layer);
                     if has_dyn {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                             label: Some(label),
@@ -423,7 +391,7 @@ impl Distant {
                     }
                 }
                 Action::ComposeOverStatic => {
-                    self.copy_static_to_live(e, layer);
+                    self.copy_static_to_live(e, cascade, &self.image.texture, layer);
                     if has_dyn {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                             label: Some(label),
@@ -463,6 +431,7 @@ impl Distant {
         let intervals = &[1, 1, self.plan.interval[0], self.plan.interval[1]][..self.plan.count() as usize];
         json!({
             "frames": self.frames,
+            "staticCache": self.policy.report(self.static_bytes()),
             "nearDraws": self.near_draws,
             "farDraws": self.far_draws,
             "detailDraws": self.detail_draws,
@@ -475,10 +444,12 @@ impl Distant {
             "detailInterval": if self.plan.detail { 1 } else { 0 },
         })
     }
-    pub fn report(&self, near: f32, side: u32, pair_static_bytes: usize, clock: Option<&crate::timing::Timer>) -> Value {
+    pub fn report(&self, near: f32, side: u32, clock: Option<&crate::timing::Timer>) -> Value {
         let mut report = cascades::report(&self.plan, near, side, self.image.width);
-        report["bytes"] = json!(self.bytes());
-        report["staticCacheBytes"] = json!(self.static_bytes() + pair_static_bytes);
+        let live = self.live_bytes() + 2 * side as usize * side as usize * 4;
+        report["liveBytes"] = json!(live);
+        report["bytes"] = json!(live + self.static_bytes());
+        report["staticCacheBytes"] = json!(self.static_bytes());
         report["drawnLayers"] = json!((0..DISTANT).filter(|&l| self.due[l]).collect::<Vec<_>>());
         report["refresh"] = self.refresh_report();
         report["cachedLayers"] = json!((0..self.plan.distant).filter(|&l| self.valid[l] && !self.due[l]).collect::<Vec<_>>());

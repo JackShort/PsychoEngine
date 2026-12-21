@@ -21,7 +21,7 @@ impl Renderer {
         p.skin = Some(crate::skin::pipeline(&self.device));
         p.surface = SurfacePrograms::new(&self.device, p.visuals.is_some(), p.graph.spec.as_ref(), p.signals, p.forward, p.detail);
         self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
-        self.targets = Targets::new(&self.device, &self.program, &self.steady, self.targets.dimensions(), self.tier.lens_effects());
+        self.targets = Targets::new(&self.device, &self.program, &self.steady, self.targets.dimensions(), self.frame.uses_lens());
         self.extensions.targets_changed();
         true
     }
