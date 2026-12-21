@@ -11,11 +11,11 @@ use std::collections::{BTreeMap,BTreeSet};
 /// Observed cut frames a page stays protected after it was last needed or
 /// installed. Covers the three-deep readback ring and split views, which
 /// report demand in turn.
-pub(crate) const HOLD:u64=8;
+pub const HOLD:u64=8;
 
 /// First-fit free list over one buffer, in elements. Free runs coalesce.
 #[derive(Debug,Clone)]
-pub(crate) struct Pool{
+pub struct Pool{
     free:BTreeMap<u32,u32>,
     capacity:u32,
 }
@@ -63,7 +63,7 @@ impl Pool{
 }
 
 #[derive(Debug,Clone,Copy)]
-pub(crate) struct Entry{
+pub struct Entry{
     /// [first, count] in the vertex and index pools.
     pub vertex:[u32;2],
     pub index:[u32;2],
@@ -75,7 +75,7 @@ pub(crate) struct Entry{
 /// GPU demand as the readback ring last reported it: the newest observed cut
 /// frame and, per page ID, the last observed frame whose cut needed it.
 #[derive(Default,Clone)]
-pub(crate) struct Demand{
+pub struct Demand{
     pub seen:u64,
     pub needed:Vec<u64>,
 }
@@ -85,7 +85,7 @@ impl Demand{
 
 /// One page sliding toward the front of the pools: [from, to] in each.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(crate) struct Move{
+pub struct Move{
     pub page:u32,
     pub vertex:[u32;2],
     pub index:[u32;2],
@@ -94,7 +94,7 @@ pub(crate) struct Move{
 }
 
 #[derive(Debug)]
-pub(crate) struct Admission{
+pub struct Admission{
     pub vertex:u32,
     pub index:u32,
     pub evicted:Vec<u32>,
@@ -103,7 +103,7 @@ pub(crate) struct Admission{
     pub moves:Vec<Move>,
 }
 
-pub(crate) struct Residency{
+pub struct Residency{
     vertices:Pool,
     indices:Pool,
     stride:usize,
@@ -147,11 +147,11 @@ impl Residency{
     pub fn index_end(&self)->u32{self.indices.end()}
     pub fn pool(&self)->(u32,u32){(self.vertices.capacity(),self.indices.capacity())}
     pub fn pool_bytes(&self)->usize{self.vertices.capacity() as usize*self.stride+self.indices.capacity() as usize*4}
-    #[cfg(test)]
+    #[cfg(any(test, feature = "verification"))]
     pub fn used(&self)->usize{self.used}
-    #[cfg(test)]
+    #[cfg(any(test, feature = "verification"))]
     pub fn entry(&self,page:u32)->Option<&Entry>{self.entries.get(&page)}
-    #[cfg(test)]
+    #[cfg(any(test, feature = "verification"))]
     pub fn resident(&self)->impl Iterator<Item=(&u32,&Entry)>{self.entries.iter()}
     /// Set the ceiling. `None` restores the profile budget.
     pub fn set_limit(&mut self,bytes:Option<usize>)->usize{

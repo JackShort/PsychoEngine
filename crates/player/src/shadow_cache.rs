@@ -9,7 +9,7 @@ const NAMES: [&str; CASCADES] = ["near", "far", "distant0", "distant1", "detail"
 type Mask = [bool; CASCADES];
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Budget {
+pub struct Budget {
     requested: Option<u32>,
     target: usize,
     base: usize,
@@ -17,7 +17,7 @@ pub(crate) struct Budget {
     limit: usize,
 }
 impl Budget {
-    pub(crate) fn new(
+    pub fn new(
         requested: Option<u32>,
         target_mib: Option<u32>,
         compact: bool,
@@ -42,7 +42,7 @@ impl Budget {
 }
 
 #[derive(Default)]
-pub(crate) struct Policy {
+pub struct Policy {
     budget: Budget,
     // Decaying count of refreshes that actually could reuse static depth.
     // An off-cadence cascade ages just like one whose casters stopped moving.
@@ -59,7 +59,7 @@ pub(crate) struct Policy {
 impl Policy {
     /// Decide all ownership before recording any draws. A dormant backup may
     /// stay while there is space, but can never trigger an allocation.
-    pub(crate) fn assign(&mut self, budget: Budget, enabled: Mask, want: Mask) -> Mask {
+    pub fn assign(&mut self, budget: Budget, enabled: Mask, want: Mask) -> Mask {
         let old = self.owners;
         self.budget = budget;
         let mut slots = (budget.limit / budget.layer).min(CASCADES);
@@ -100,7 +100,7 @@ impl Policy {
         self.owners = keep;
         keep
     }
-    pub(crate) fn record(&mut self, actions: [Action; CASCADES]) {
+    pub fn record(&mut self, actions: [Action; CASCADES]) {
         for action in actions {
             match action {
                 Action::BuildStaticAndCompose => self.builds += 1,
@@ -110,7 +110,7 @@ impl Policy {
             }
         }
     }
-    pub(crate) fn report(&self, bytes: usize) -> Value {
+    pub fn report(&self, bytes: usize) -> Value {
         let b = self.budget;
         let layers: Vec<_> = NAMES
             .iter()

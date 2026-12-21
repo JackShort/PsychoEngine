@@ -165,7 +165,7 @@ impl Clusters {
         [self.layout.levels as u32, self.layout.limit as u32, self.layout.lamps as u32, self.assigned as u32]
     }
     /// The same lookup as the shader, for tests and inspection.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "verification"))]
     pub fn lookup(&self, x: f32, z: f32) -> &[u32] {
         let mut level = 0;
         while level + 1 < self.layout.levels {

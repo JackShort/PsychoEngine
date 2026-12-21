@@ -112,6 +112,226 @@ pub mod test_hooks {
         }
         frames
     }
+
+    pub fn ws_roundtrip_chunks(
+        opcode: u8,
+        payload: &[u8],
+        chunk_sizes: &[usize],
+        masked: bool,
+    ) -> Result<(u8, Vec<u8>)> {
+        let op = match opcode {
+            1 => rfc6455::Opcode::Text,
+            2 => rfc6455::Opcode::Binary,
+            9 => rfc6455::Opcode::Ping,
+            10 => rfc6455::Opcode::Pong,
+            _ => rfc6455::Opcode::Binary,
+        };
+        let mut wire = Vec::new();
+        rfc6455::write_frame(&mut wire, op, payload, masked)?;
+        let mut parser = rfc6455::FrameParser::new(payload.len().max(64), masked);
+        let mut off = 0usize;
+        let mut idx = 0usize;
+        let mut out = None;
+        while off < wire.len() {
+            let step = chunk_sizes.get(idx).copied().unwrap_or(wire.len()).max(1);
+            let end = (off + step).min(wire.len());
+            parser.push(&wire[off..end]);
+            off = end;
+            idx += 1;
+            if let Some(f) = parser.next_frame()? {
+                out = Some((f.opcode as u8, f.payload));
+            }
+        }
+        out.ok_or_else(|| anyhow::anyhow!("incomplete websocket frame after all bytes fed"))
+    }
+
+    pub fn pack_quat(raw: [f32; 4]) -> u32 {
+        slab::pack_quat_smallest_three(raw)
+    }
+
+    pub fn unpack_quat(bits: u32) -> [f32; 4] {
+        slab::unpack_quat_smallest_three(bits)
+    }
+
+    pub fn decode_delta_raw(bytes: &[u8]) -> Result<usize> {
+        let f = codec::decode_delta(bytes)?;
+        Ok(f.entities.len() + f.removed.len() + f.names.len())
+    }
+
+    pub fn compact_seat_input_roundtrip(
+        seat: u8,
+        sequence: u32,
+        tick: u32,
+        axes: &BTreeMap<String, i16>,
+    ) -> Result<(u8, u32, u32, BTreeMap<String, i16>)> {
+        let bin = codec::encode_compact_seat_input(seat, sequence, tick, axes);
+        codec::decode_compact_seat_input(&bin)
+    }
+
+    pub fn decode_compact_seat_input_raw(bytes: &[u8]) -> Result<usize> {
+        let (_, _, _, axes) = codec::decode_compact_seat_input(bytes)?;
+        Ok(axes.len())
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DeltaSimInput {
+        pub pos: [i32; 3],
+        pub rot: u32,
+        pub visible: bool,
+        pub components: BTreeMap<String, Value>,
+    }
+
+    /// Encode a transition `prev -> cur` via `BinaryEntityDelta::from_quantized` + `encode_delta`
+    /// + `decode_delta`, apply the decoded delta onto a client mirror starting at `prev`, and
+    /// return the resulting `(pos, rot, visible, components)` on the client.
+    pub fn apply_quantized_delta_roundtrip(
+        prev: Option<&DeltaSimInput>,
+        cur: &DeltaSimInput,
+    ) -> Result<DeltaSimInput> {
+        let make_ent = |d: &DeltaSimInput| slab::QuantizedEntity {
+            net_id: 1,
+            id: "e1".into(),
+            pos: d.pos,
+            rot: d.rot,
+            scale: [1000, 1000, 1000],
+            visible: d.visible,
+            clip: String::new(),
+            seconds_ms: 0,
+            tint: [255, 255, 255],
+            emission: 256,
+            opacity: 255,
+            parent_net_id: 0,
+            parent_id: None,
+            components: d.components.clone(),
+            state_hash: 0,
+            last_changed_tick: 1,
+            sleeping: false,
+            slab_offset: 0,
+            slab_len: 0,
+        };
+        let cur_ent = make_ent(cur);
+        let prev_ent = prev.map(make_ent);
+        let delta = codec::BinaryEntityDelta::from_quantized(
+            &cur_ent,
+            prev_ent.as_ref(),
+            Some(&cur.components),
+            prev.map(|p| &p.components),
+        );
+        let mut client = prev.cloned().unwrap_or(DeltaSimInput {
+            pos: [0, 0, 0],
+            rot: 0,
+            visible: true,
+            components: BTreeMap::new(),
+        });
+        let Some(delta) = delta else {
+            return Ok(client);
+        };
+        let frame = codec::BinaryDeltaFrame {
+            flags: if prev.is_none() {
+                codec::FLAG_BASELINE | codec::FLAG_PROJECTED
+            } else {
+                codec::FLAG_PROJECTED
+            },
+            from_tick: 1,
+            to_tick: 2,
+            server_tick: 2,
+            ack: 1,
+            next_seq: 1,
+            seat: 0,
+            generation: 1,
+            digest: String::new(),
+            names: if prev.is_none() {
+                vec![(1, "e1".into())]
+            } else {
+                vec![]
+            },
+            entities: vec![delta],
+            removed: vec![],
+            state_json: None,
+            events: vec![],
+            clock_json: None,
+            commits: vec![],
+        };
+        let bytes = codec::encode_delta(&frame)?;
+        let decoded = codec::decode_delta(&bytes)?;
+        ensure!(decoded.entities.len() == 1, "expected 1 entity delta");
+        let d = &decoded.entities[0];
+        if d.field_mask & slab::BIT_POS != 0 {
+            if d.field_mask & slab::BIT_POS_DELTA != 0 {
+                // Non-wrapping checked add catches encoder wrapping overflow bugs too.
+                for i in 0..3 {
+                    client.pos[i] = client.pos[i]
+                        .checked_add(d.pos[i])
+                        .ok_or_else(|| anyhow::anyhow!("BIT_POS_DELTA overflowed i32"))?;
+                }
+            } else {
+                client.pos = d.pos;
+            }
+        }
+        if d.field_mask & slab::BIT_ROT != 0 {
+            client.rot = d.rot;
+        }
+        if d.field_mask & slab::BIT_VIS != 0 {
+            client.visible = d.visible;
+        }
+        if d.field_mask & slab::BIT_COMPONENTS != 0 {
+            let raw = d.components_json.as_deref().unwrap_or(b"{}");
+            client.components = serde_json::from_slice(raw)?;
+        }
+        Ok(client)
+    }
+
+    pub fn spatial_grid_query_matches_bruteforce(
+        positions: &[[f32; 3]],
+        cell_size: f32,
+        center: [f32; 3],
+        radius: f32,
+    ) -> (BTreeSet<u32>, BTreeSet<u32>) {
+        let mut slab = slab::TickSlab::default();
+        for (idx, &p) in positions.iter().enumerate() {
+            let net_id = idx as u32 + 1;
+            let qpos = slab::quantize_pos(p);
+            slab.current.insert(
+                net_id,
+                slab::QuantizedEntity {
+                    net_id,
+                    id: format!("e{net_id}"),
+                    pos: qpos,
+                    rot: 0,
+                    scale: [1000, 1000, 1000],
+                    visible: true,
+                    clip: String::new(),
+                    seconds_ms: 0,
+                    tint: [255, 255, 255],
+                    emission: 256,
+                    opacity: 255,
+                    parent_net_id: 0,
+                    parent_id: None,
+                    components: BTreeMap::new(),
+                    state_hash: 0,
+                    last_changed_tick: 1,
+                    sleeping: false,
+                    slab_offset: 0,
+                    slab_len: 0,
+                },
+            );
+        }
+        let grid = relevancy::SpatialGrid::build(&slab, cell_size);
+        let got = grid.query_radius(&slab, center, radius);
+        let r = radius.max(0.0);
+        let r_sq = r * r;
+        let mut expected = BTreeSet::new();
+        for (&net_id, ent) in &slab.current {
+            let p = ent.world_pos();
+            let dx = p[0] - center[0];
+            let dy = p[1] - center[1];
+            let dz = p[2] - center[2];
+            if dx * dx + dy * dy + dz * dz <= r_sq {
+                expected.insert(net_id);
+            }
+        }
+        (got, expected)
+    }
 }
 mod trace;
 mod wire;

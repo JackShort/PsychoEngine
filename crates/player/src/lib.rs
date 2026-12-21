@@ -409,6 +409,27 @@ impl Game {
         world::verification::exercise(&mut self.run.rules,n as usize,batch,timestamp).map_err(err)
     }
 }
+#[cfg(feature="verification")]
+pub mod verify_hooks {
+    pub use crate::cascades::{
+        Action, CASCADES, CascadeCache, DynamicKey, Frustum, Plan as CascadePlan, StaticKey,
+        matrix as cascade_matrix, reach as cascade_reach,
+    };
+    pub use crate::lighting::clusters::{
+        Clusters, Layout as ClusterLayout, MAX_LAMPS, MAX_MESH_LAMPS_PER_CELL,
+    };
+    pub use crate::quality::{
+        AMBIENT_OCCLUSION, LIGHT_CLUSTERS, LOCAL_MAPS, MESH_TRACING, Overrides as QualityOverrides,
+        Quality, SOFT_SHADOWS,
+    };
+    pub use crate::residency::{Admission, Demand, Entry as ResidencyEntry, HOLD, Move, Pool, Residency};
+    pub use crate::shadow_cache::{Budget as ShadowCacheBudget, Policy as ShadowCachePolicy};
+    pub use crate::shadows::{
+        Budget as LocalShadowBudget, Tile as LocalShadowTile, Tiles as LocalShadowTiles,
+        View as LocalShadowView,
+    };
+    pub use crate::tier::Tier;
+}
 #[cfg(test)]
 mod param_preview_tests {
     use super::*;

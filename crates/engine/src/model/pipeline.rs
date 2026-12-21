@@ -62,6 +62,45 @@ pub fn convert_for_test(file: &str, bytes: &[u8], settings: &Value) -> Result<()
     let _ = convert(file, bytes, settings)?;
     Ok(())
 }
+#[cfg(feature = "test-hooks")]
+pub fn distribute_chunk_caps_for_test(
+    weights: &[usize],
+    total_cap: usize,
+    per_batch_cap: usize,
+) -> Vec<usize> {
+    optimize::distribute_chunk_caps(weights, total_cap, per_batch_cap)
+}
+#[cfg(feature = "test-hooks")]
+pub fn allocate_coarse_budgets_for_test(chunk_tris: &[usize], total_budget: usize) -> Vec<usize> {
+    optimize::allocate_coarse_budgets(chunk_tris, total_budget)
+}
+#[cfg(feature = "test-hooks")]
+pub fn weld_and_pack_for_test(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    chunk_split: usize,
+) -> Result<(Vec<[f32; 3]>, Vec<Vec<u32>>)> {
+    let mut piece = RawPiece {
+        vertices: positions
+            .iter()
+            .map(|&p| ModelVertex::new(Vec3::from_array(p), Vec3::Y, Vec2::ZERO))
+            .collect(),
+        indices: indices.to_vec(),
+        ..Default::default()
+    };
+    let _ = optimize::weld(&mut piece);
+    let tri_count = piece.indices.len() / 3;
+    let split = chunk_split.min(tri_count);
+    let mut chunks = Vec::new();
+    if split > 0 {
+        chunks.push(piece.indices[..split * 3].to_vec());
+    }
+    if split < tri_count {
+        chunks.push(piece.indices[split * 3..].to_vec());
+    }
+    let (packed, out_chunks) = optimize::pack_shared_chunks(&piece.vertices, chunks)?;
+    Ok((packed.into_iter().map(|v| v.pos).collect(), out_chunks))
+}
 type Files = BTreeMap<String, Vec<u8>>;
 
 const MAX_TRIANGLES: usize = 3_000_000;
