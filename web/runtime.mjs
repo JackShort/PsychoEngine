@@ -55,6 +55,7 @@ function resolveArm(lens,opts,menu){
   if(!lens?.arm||menu){armActive=false;return}
   delete opts.arm
   const requested={...lens,fov:normal(lens.fov,5,155)}
+  if(opts.clip!==undefined)requested.clip=opts.clip
   if(manifest.renderer==='planar'){
     armActive=false
     return {status:'unsupported',requested,reason:'A spring arm requires a spatial camera'}
@@ -672,6 +673,7 @@ async function render(data) {
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
      selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
   // Only renderer preferences. Never put cache state into the simulation.
+  if(data.clip!==undefined)opts.clip=data.clip
   if(Number.isInteger(data.shadowCacheMiB))opts.shadowCacheMiB=data.shadowCacheMiB
   if(Number.isInteger(data.gpuBudgetMiB))opts.gpuBudgetMiB=data.gpuBudgetMiB
   // Headset eyes sit at the game camera, after the spring arm has placed it.

@@ -48,9 +48,22 @@ Each mount creates an independent module worker, transfers one canvas and allows
 - `player.resize(width, height)` sets the viewport in CSS pixels and returns its backing dimensions. The SDK respects device pixel ratio and the chosen profile's bounds. Call `resize()` to resume automatic container sizing. Set `scale` in (0, 1] at mount to adjust internal resolution.
 - `await player.setQuality('compact')` waits for graphics reconnection on the same game. `player.quality` reports the last confirmed profile: `standard`, `compact` or `mobile`. [Mobile](mobile.md#quality-tiers) loads Compact's content with smaller renderer targets and no lens passes. Detail can continue streaming afterward.
 - `player.setSpeed(0)` keeps drawing with simulation paused. The speed range is 0–2, default 1. `player.setActive(false)` suspends scheduling after startup. Resume with `setActive(true)` without advancing by the whole hidden interval.
-- Supply a fixed `camera` with `eye`, `target` and `fov`, or use the synchronous `frame({now, elapsed, width, height})` callback. Return any of `camera`, `cut`, `input`, `pulse`, `interface` and `time`. Use the exported project's input and UI schemas. `now` is the animation timestamp in milliseconds. `elapsed` and an optional explicit presentation `time` are seconds. Omit `time` to use simulation time.
+- Supply a fixed `camera` with `eye`, `target` and `fov`, or use the synchronous `frame({now, elapsed, width, height})` callback. Return any of `camera`, `clip`, `cut`, `input`, `pulse`, `interface` and `time`. Use the exported project's input and UI schemas. `now` is the animation timestamp in milliseconds. `elapsed` and an optional explicit presentation `time` are seconds. Omit `time` to use simulation time.
 - `onEvent` receives worker events including `load`, `world`, `ready`, `state`, `frame`, `statistics`, `notice`, `recovering`, `recovered` and terminal `error`. `onDeviceLost` runs when graphics recovery begins. A graphics profile change can also emit `recovered`. The worker attempts at most two device recoveries. Terminal failures release resources and reject outstanding requests.
 - `player.destroy()` cancels startup, detaches resize and animation callbacks, terminates the worker and rejects pending operations. It is safe to call repeatedly.
+
+## Camera depth
+
+A single live 3D view defaults to a near plane of 0.07 m and a far plane of 490 m. For an aerial camera, move the near plane outward as far as the closest visible object allows. This gives the depth buffer more precision to separate distant surfaces such as road markings and pavement. Set the far plane just beyond the most distant geometry you want to see.
+
+```js
+const player = mount(container, {
+  camera: {eye: [0, 600, 530], target: [0, 0, 0], fov: 49},
+  clip: [12, 1600]
+})
+```
+
+Both distances are in metres along the camera's forward axis. A `clip` pair returned from `frame()` overrides the mount setting for that frame. Set it alongside `camera`. The renderer requires `near >= 0.01`, `near * 1.0001 <= far <= 10000` and `far / near <= 100000`. Split views and headset views use their own projections. Offline film shots keep their existing `filmClip` option.
 
 ## Game controls
 

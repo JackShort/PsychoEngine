@@ -166,6 +166,7 @@ export function mount(container, options = {}) {
       worker.postMessage({
         op: 'frame', ...size, scale, speed: active ? speed : 0, elapsed, sequence: ++sequence,
         camera: frame.camera ?? options.camera, input: frame.input, pulse: frame.pulse,
+        clip: frame.clip ?? options.clip,
         interface: frame.interface, reducedMotion: options.reducedMotion, cut: cut || frame.cut,
         menu: frame.time !== undefined, time: frame.time
       })

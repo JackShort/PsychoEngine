@@ -71,7 +71,7 @@ fn air_lamps(p:vec3f,ray:vec3f,sigma:f32)->vec3f{
 fn integrate_air(base:vec3f,ray:vec3f,limit:f32,px:vec2f)->vec3f{
     // Sort entry and exit planes to integrate overlaps once. Each interval
     // has a fixed set of active media, including when the eye is inside.
-    let first=film_near_along(ray);
+    let first=clip_near_along(ray);
     var knots:array<f32,16>;
     var masks:array<u32,16>;
     var count=0u;
@@ -238,10 +238,17 @@ fn integrate_medium(@builtin(global_invocation_id) id:vec3u){
     var throughput=1.;
     var radiance=vec3f(0.);
     var lo=0.;
+    // Integrate only the part of each interval behind the camera's near
+    // plane. The cached volume itself stays in uncut world coordinates.
+    var first=0.;
+    if custom_depth(){
+        let uv=(vec2f(id.xy)+.5)/vec2f(size.xy);
+        first=clip_near_along(normalize(clip_ray(uv)));
+    }
     textureStore(medium_grid,vec3u(id.xy,0u),vec4f(0.,0.,0.,1.));
     for(var z=1u;z<size.z;z++){
         let hi=exp2(f32(z)*step)-1.;
-        let stride=hi-lo;
+        let stride=max(0.,hi-max(lo,first));
         lo=hi;
         let cell=textureLoad(medium_prev,vec3i(vec2i(id.xy),i32(z)),0);
         let sigma=max(0.,cell.a);

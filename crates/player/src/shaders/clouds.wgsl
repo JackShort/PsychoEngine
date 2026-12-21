@@ -798,15 +798,15 @@ fn cloud_half_depth(cid: vec2u, full_dim: vec2i) -> vec3f {
 }
 
 fn cloud_ray_and_dist(uv: vec2f, z: f32) -> vec4f {
-    let sky_z = select(0.99999, 1.0, film_depth_override());
+    let sky_z = sky_depth();
     let solid = z < sky_z;
     var dir: vec3f;
     var d: f32;
-    if film_depth_override() {
-        let fr = film_ray(uv);
+    if custom_depth() {
+        let fr = clip_ray(uv);
         let len_fr = max(length(fr), 1e-6);
         dir = fr / len_fr;
-        d = select(1e7, film_axial(z) * len_fr, solid);
+        d = select(1e7, clip_axial(z) * len_fr, solid);
     } else {
         let p = point(uv, select(0.9995, z, solid));
         let v = p - f.eye.xyz;
@@ -828,7 +828,7 @@ fn cloud_trace(@builtin(global_invocation_id) gid: vec3u) {
     let uv = (vec2f(gid.xy) + 0.5) / vec2f(cdim);
     let zs = cloud_half_depth(gid.xy, full_dim);
     let z_rep = zs.x;
-    let sky_z = select(0.99999, 1.0, film_depth_override());
+    let sky_z = sky_depth();
     let solid = z_rep < sky_z;
     let rd = cloud_ray_and_dist(uv, z_rep);
     let ray = rd.xyz;
@@ -876,7 +876,7 @@ fn cloud_trace(@builtin(global_invocation_id) gid: vec3u) {
     let film = f.aux.x < 0.0;
     let steps = select(select(56u, 32u, f.settings.x != 0u), 84u, film);
     let s_steps = select(select(6u, 4u, f.settings.x != 0u), 6u, film);
-    let near_t = film_near_along(ray);
+    let near_t = clip_near_along(ray);
     let res = cloud_march(f.eye.xyz, ray, near_t, scene_d, solid, jitter, steps, s_steps, true);
     let log_cloud_d = select(0.0, log2(1.0 + res.depth), res.depth > 0.0);
     textureStore(cloud_out_a, vec2i(gid.xy), vec4f(min(res.rad, vec3f(65000.0)), sat(res.trans)));
@@ -1002,7 +1002,7 @@ fn cloud_diagnostic(@builtin(global_invocation_id) gid: vec3u) {
     }
     let uv = (vec2f(gid.xy) + 0.5) / vec2f(fdim);
     let z = textureLoad(cloud_scene_depth, vec2i(gid.xy), 0);
-    let sky_z = select(0.99999, 1.0, film_depth_override());
+    let sky_z = sky_depth();
     let solid = z < sky_z;
     let rd = cloud_ray_and_dist(uv, z);
     let full_log_d = select(20.0, log2(1.0 + rd.w), solid);

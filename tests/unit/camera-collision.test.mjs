@@ -56,7 +56,9 @@ test('unarmed and menu views never construct an index',async()=>{
 test('scripted lens and explicit overrides stay isolated and reset on navigation',async()=>{
   const worker=await create('enabled')
   worker.setup(armed)
-  const first=await worker.frame({fovScale:1.25,reducedMotion:true})
+  const first=await worker.frame({fovScale:1.25,reducedMotion:true,clip:[.3,140]})
+  assert.deepEqual(first.frame.cameraArm.requested.clip,[.3,140])
+  assert.deepEqual(first.draw.clip,[.3,140])
   assert.equal(worker.calls[0],'init:4')
   assert.equal(first.frame.cameraArm.tick,42)
   assert.equal(first.frame.cameraArm.frame,first.frame.frame)

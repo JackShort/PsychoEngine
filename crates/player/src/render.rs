@@ -41,6 +41,8 @@ use serde_json::{json,Value};
 struct Camera{
     // Only the gameplay worker runs the arm. Direct draws retain full camera control.
     #[serde(rename="arm")] _arm:Option<serde::de::IgnoredAny>,
+    /// Near and far planes in metres along a single live camera's view axis.
+    clip:Option<[f64;2]>,
     grade:Option<world::grading::Grade>,optics:Option<world::grading::Optics>,
     measure_draw:Option<extensions::Coverage>,
     shading:quality::Overrides,
@@ -64,7 +66,7 @@ struct Camera{
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,
-      grade:None,optics:None,_arm:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],
       #[cfg(target_arch="wasm32")]live_view:None}}
@@ -905,19 +907,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // A tier without lens effects renders as a game with no camera lens.
       let lens=if offline||!self.tier.lens_effects(){None}else{camera.optics};
       let resolve_height=self.targets.dimensions()[3] as f32;
-      let mut optics=match lens{
+      let optics=match lens{
           Some(o)=>o.compile(camera.fov.clamp(5.,155.),resolve_height).map_err(err)?,
           None=>Vec4::ZERO,
       };
-      let (near,far)=if let Some([n,z])=camera.film_clip {
-          if !offline||!(n>=0.01&&z<=10000.&&z>=n*1.0001&&z<=100000.*n){
-              return Err(err("invalid offline filmClip planes"));
-          }
-          // Offline DoF uses the authored pupil, leaving the realtime
-          // lens uniform free. A negative w selects directed depth.
-          optics=vec4(0.,n as f32,z as f32,-1.);
-          (optics.y,optics.z)
-      } else {(0.07,490.)};
+      let planes=crate::lens::planes(camera.clip,camera.film_clip,offline,!lenses.is_empty()).map_err(err)?;
+      let [near,far]=planes.unwrap_or(crate::lens::DEFAULT_PLANES);
+      // Do not borrow the lens uniform. A live camera may use both custom
+      // depth and a physical aperture, independently of the quality tier.
+      let depth_planes=if planes.is_some(){vec4(near,far,near*far,far-near)}else{Vec4::ZERO};
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
       let tex=if offline{None}else{Some(match acquire(&self.output,&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
       let display=tex.as_ref().map(|tex|tex.texture.create_view(&Default::default()));
@@ -993,7 +991,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           motion_ctrl:if offline||stereo||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)},
           shading:[quality.features,0,quality.mesh_lamp_visits,quality.proxy_lamp_visits],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
-          inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
+          depth_planes,
+          inv_clip:if planes.is_some(){crate::lens::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
           sun_far:shadow_matrix(center,sun_position,148.,shadows),
           eye:eye.extend(camera.seconds),view:focus.extend(if reset{camera.seconds}else{last.eye.w}),sun,weather,
@@ -1008,7 +1007,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           sky_diffuse:self.steady.dome.diffuse,
           zenith:env.sky.as_ref().map_or(Vec4::ONE,|s|(linear(to_rgb(&s.tint))*s.brightness).extend(1.)),
           mask:camera.mask,settings:[self.compact as u32,reset as u32,camera.debug,camera.gi],
-          aux:vec4(if offline{-1.}else{camera.focus},(offline||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z),
+          // The previous depth pyramid cannot occlude after a clip change.
+          aux:vec4(if offline{-1.}else{camera.focus},(offline||depth_planes!=last.depth_planes||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z),
           ..Default::default()
       };
       sky.bind(&mut f);

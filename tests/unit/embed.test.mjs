@@ -101,7 +101,7 @@ test('worker draws native samples, advances only one clock, and emits crossed cu
     advance_profiled:n=>calls.push(['advance',n]),ended:()=>false,tick:()=>1,
     positions:()=>new Float32Array(),hud:()=>'{"play":true}',events:()=>'[]'
   },(_,raw)=>{draws.push(JSON.parse(raw));return true})
-  const frame=(speed=1)=>worker.render({sequence:1,camera:{fov:90},time:99,menu:true,
+  const frame=(speed=1,clip)=>worker.render({sequence:1,camera:{fov:90},clip,time:99,menu:true,
     speed,elapsed:.125,width:320,height:180,scale:1,deferDetail:true})
   worker.syncSequence('load',status)
   await frame()
@@ -109,6 +109,7 @@ test('worker draws native samples, advances only one clock, and emits crossed cu
   assert.equal(draws[0].seconds,3.2)
   assert.equal(draws[0].alpha,.25)
   assert.equal(draws[0].fog,.02)
+  assert.equal('clip' in draws[0],false)
   worker.syncSequence('play',{...status,playing:true})
   await frame(0)
   assert.deepEqual(calls,[])
@@ -120,7 +121,8 @@ test('worker draws native samples, advances only one clock, and emits crossed cu
   assert.equal(events[0].finished,true)
   assert.deepEqual(events[0].cues,sample.cues)
   worker.syncSequence('clear',{loaded:false})
-  await frame()
+  await frame(1,[12,1600])
+  assert.deepEqual(draws.at(-1).clip,[12,1600])
   assert.equal(draws.at(-1).fov,90)
   assert.deepEqual(calls.at(-1),['advance',7])
 })
@@ -170,6 +172,21 @@ function browser(t) {
     }
   }
 }
+
+test('frame clip takes precedence over the mount default for that draw alone', async t => {
+  const b=browser(t)
+  let i=0
+  const player=mount(b.host,{url:'/game',clip:[12,1600],frame:()=>++i===2?{clip:[1,120]}:{}})
+  t.after(()=>player.destroy())
+  await settle()
+  b.send('ready',{embed:1,build,device:'gpu'})
+  assert.deepEqual(b.draw().clip,[12,1600])
+  b.send('frame',{frame:1,tick:0})
+  await player.ready
+  assert.deepEqual(b.draw().clip,[1,120])
+  b.send('frame',{frame:2,tick:0})
+  assert.deepEqual(b.draw().clip,[12,1600])
+})
 
 test('rendered readiness, bounded frame queue, quality, resize, device recovery and teardown', async t => {
   const b=browser(t)

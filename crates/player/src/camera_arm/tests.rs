@@ -90,6 +90,20 @@ fn padding_is_optional_but_a_minimum_never_overrides_contact() {
 }
 
 #[test]
+fn custom_live_planes_also_bound_the_framing_report() {
+    let mut raw = json!(request());
+    raw["clip"] = json!([2., 12.]);
+    let Request { mut lens, clip } = world::parse_json(&raw.to_string()).unwrap();
+    lens.arm.as_mut().unwrap().subjects = vec![[0., 2., 8., 0.25], [0., 2., 0., 1.], [0., 2., -5., 0.5]];
+    let mut ray = Cast::new(&lens).unwrap();
+    assert!(frame_subjects(&ray, &lens, 9., 2., 0.).1.clipped.is_empty());
+    ray.planes = crate::lens::planes(clip, None, false, false).unwrap().unwrap();
+    assert_eq!(frame_subjects(&ray, &lens, 9., 2., 0.).1.clipped, [0, 2]);
+    raw["typo"] = json!(true);
+    assert!(world::parse_json::<Request>(&raw.to_string()).is_err());
+}
+
+#[test]
 fn framing_is_roll_aware_and_never_widens_without_consent() {
     let mut lens = request();
     lens.arm.as_mut().unwrap().subjects = vec![[1.5, 2., 0., 0.25], [0., 2., 0., 1.]];

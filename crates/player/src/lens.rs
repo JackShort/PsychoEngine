@@ -6,6 +6,49 @@ use serde::Deserialize;
 pub(crate) const MAX_VIEWS:usize=4;
 const NEAR:f32=0.07;
 const FAR:f32=490.;
+pub(crate) const DEFAULT_PLANES: [f32; 2] = [NEAR, FAR];
+
+/// Live and offline draws share one projection and depth reconstruction.
+/// Split and headset views retain their own (possibly off-axis) projections.
+pub(crate) fn planes(
+    clip: Option<[f64; 2]>,
+    film: Option<[f64; 2]>,
+    offline: bool,
+    multiple: bool,
+) -> Result<Option<[f32; 2]>, &'static str> {
+    if clip.is_some() && (offline || multiple) {
+        return Err("clip requires a single live view");
+    }
+    if film.is_some() && !offline {
+        return Err("invalid offline filmClip planes");
+    }
+    let Some([near, far]) = clip.or(film) else { return Ok(None) };
+    // Match cinema's limits, checking in f64 before narrowing the GPU values.
+    if !(near >= 0.01 && far <= 10000. && far >= near * 1.0001 && far <= near * 100000.) {
+        return Err(if offline {
+            "invalid offline filmClip planes"
+        } else {
+            "clip needs [near, far] in metres with 0.01 <= near, near * 1.0001 <= far <= 10000 and far / near <= 100000"
+        });
+    }
+    Ok(Some([near as f32, far as f32]))
+}
+
+/// Exact camera-space form of the inverse, with a homogeneous inverse
+/// distance of (1-z)/near + z/far. Keep the first two columns independent
+/// of camera translation so depth reconstruction can use them as a ray basis.
+pub(crate) fn inverse_clip(view: Mat4, proj: Mat4, jitter: Vec2, eye: Vec3, near: f32, far: f32) -> Mat4 {
+    let right = view.row(0).truncate() / proj.x_axis.x;
+    let up = view.row(1).truncate() / proj.y_axis.y;
+    let direction = -view.row(2).truncate() - right * jitter.x - up * jitter.y;
+    let origin = eye.extend(1.);
+    Mat4::from_cols(
+        right.extend(0.),
+        up.extend(0.),
+        origin * (far.recip() - near.recip()),
+        direction.extend(0.) + origin * near.recip(),
+    )
+}
 
 /// One camera of a multi-view frame.
 #[derive(Deserialize,Clone,Debug)]
@@ -107,6 +150,45 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn live_clip_is_opt_in_and_separate_from_film() {
+        let live = Some([12., 1600.]);
+        assert_eq!(planes(None, None, false, false), Ok(None));
+        assert_eq!(planes(None, None, true, false), Ok(None));
+        assert_eq!(planes(live, None, false, false), Ok(Some([12., 1600.])));
+        assert_eq!(planes(None, live, true, false), Ok(Some([12., 1600.])));
+        assert!(planes(live, None, true, false).is_err());
+        assert!(planes(live, live, true, false).is_err());
+        assert!(planes(None, live, false, false).is_err());
+        assert!(planes(live, None, false, true).is_err());
+        for invalid in [[0., 490.], [0.01, 1001.], [10., 10.0001], [5., 10001.], [f64::NAN, 1.]] {
+            assert!(planes(Some(invalid), None, false, false).is_err());
+            assert!(planes(None, Some(invalid), true, false).is_err());
+        }
+    }
+    #[test]
+    fn distant_layers_keep_their_order_through_jitter_and_reconstruction() {
+        let [n, z] = planes(Some([12., 1600.]), None, false, false).unwrap().unwrap();
+        let proj = Mat4::perspective_rh(32f32.to_radians(), 16./9., n, z);
+        let forward = vec3(-0.4, -0.7, -0.6).normalize();
+        for distance in [300., 800., 1100.] {
+            let surface = vec3(50., 20., -30.);
+            let eye = surface - distance * forward;
+            let view = Mat4::look_to_rh(eye, forward, Vec3::Y);
+            for jitter in [vec2(0., -0.00037), vec2(-0.00055, 0.00096)] {
+                let clip = tr(jitter.x, jitter.y, 0.) * proj * view;
+                let inv = inverse_clip(view, proj, jitter, eye, n, z);
+                let front = clip.project_point3(surface);
+                let behind = clip.project_point3(surface - Vec3::Y * 0.0465);
+                assert!(front.z > 0. && behind.z < 1. && front.z < behind.z);
+                // Same axial distance and ray reconstruction as the shared shader.
+                let d = n * z / (n + (1. - front.z) * (z - n));
+                let shift = front.truncate() - jitter;
+                let ray = clip.row(3).truncate() + inv.x_axis.truncate() * shift.x + inv.y_axis.truncate() * shift.y;
+                assert!((eye + d * ray).distance(surface) < 0.02);
+            }
+        }
+    }
     #[test]fn players_split_the_display(){
         assert_eq!(split(1,[1280,720]),vec![[0.,0.,1.,1.]]);
         assert_eq!(split(2,[1280,720]),vec![[0.,0.,0.5,1.],[0.5,0.,0.5,1.]]);

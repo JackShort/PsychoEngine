@@ -62,7 +62,7 @@ struct Frame {
     shadow_clip:array<mat4x4f,12>,
     shadow_pitch:vec4f, // one over resolution, normal bias, depth bias, reserved
     display:array<vec4f,5>, // world::grading::Transform
-    optics:vec4f, // realtime lens or film depth override (0, near, far, -1)
+    optics:vec4f, // realtime lens
     solar:vec4f, lunar:vec4f, direct:vec4f, aerial:vec4f,
     domain:vec4f, // light tile xz origin, terrain heightmap xz origin
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
@@ -92,6 +92,7 @@ struct Frame {
     cloud_ctrl:vec4u,    // active, shadow active, seed, flags (bit0=temporal, bit1=sky coupled, bit2=cirrus)
     cloud_shadow_u:vec4f,// orthographic sun-aligned shadow projection U row
     cloud_shadow_v:vec4f,// orthographic sun-aligned shadow projection V row
+    depth_planes:vec4f, // custom near, far, product and span (zero for the default projection)
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
@@ -110,27 +111,30 @@ fn sq(x:f32) -> f32 {return x*x;}
 fn rgb(x:vec3f) -> vec3f { return x*x; }
 fn luma(c:vec3f) -> f32 {return dot(c,vec3f(.2126,.7152,.0722));}
 fn uv_for(clip:vec4f) -> vec2f {return clip.xy/max(clip.w,.000001)*vec2f(.5,-.5)+.5;}
-// Film views use a physical aperture instead of the realtime lens blur.
-// In that path the lens block also supplies directed near/far depth planes.
-// The rest of the frame ABI stays unchanged.
-fn film_depth_override()->bool{return f.optics.w<0.;}
-fn camera_near()->f32{return select(.07,f.optics.y,film_depth_override());}
-fn film_axial(z:f32)->f32{
-    let n=f.optics.y;let far=f.optics.z;
-    return n*far/(n+(1.-z)*(far-n));
+// Live and offline cameras can author their own depth range. Use the
+// depth clear value, rather than a fixed NDC tolerance, for those cameras.
+fn custom_depth()->bool{return f.depth_planes.x>0.;}
+fn camera_near()->f32{return select(.07,f.depth_planes.x,custom_depth());}
+fn camera_far()->f32{return select(490.,f.depth_planes.y,custom_depth());}
+fn sky_depth()->f32{return select(.99999,1.,custom_depth());}
+fn clip_axial(z:f32)->f32{
+    return f.depth_planes.z/(f.depth_planes.x+(1.-z)*f.depth_planes.w);
 }
-fn film_near_along(ray:vec3f)->f32{
-    if !film_depth_override(){return 0.;}
-    return f.optics.y/max(1e-7,dot(ray,normalize(f.view.xyz-f.eye.xyz)));
+// Row three holds the exact forward direction, including the fallback
+// when the camera and target coincide. Jitter leaves this row unchanged.
+fn clip_forward()->vec3f{return transpose(f.clip)[3].xyz;}
+fn clip_near_along(ray:vec3f)->f32{
+    if !custom_depth(){return 0.;}
+    return f.depth_planes.x/max(1e-7,dot(ray,clip_forward()));
 }
-fn film_ray(uv:vec2f)->vec3f{
+fn clip_ray(uv:vec2f)->vec3f{
     let xy=(uv-.5)*vec2f(2.,-2.)-f.lens.yz;
-    return normalize(f.view.xyz-f.eye.xyz)+f.inv_clip[0].xyz*xy.x+f.inv_clip[1].xyz*xy.y;
+    return clip_forward()+f.inv_clip[0].xyz*xy.x+f.inv_clip[1].xyz*xy.y;
 }
 fn point(uv:vec2f,depth:f32) -> vec3f {
     // Computing the axial distance before adding translation avoids cancellation
     // at a large far/near ratio and keeps the no-geometry depth exactly at far.
-    if film_depth_override(){return f.eye.xyz+film_ray(uv)*film_axial(depth);}
+    if custom_depth(){return f.eye.xyz+clip_ray(uv)*clip_axial(depth);}
     let pos=f.inv_clip*vec4f((uv-.5)*vec2f(2.,-2.),depth,1.);
     return pos.xyz/max(pos.w,.0000001);
 }

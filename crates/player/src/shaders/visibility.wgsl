@@ -21,7 +21,8 @@ fn hidden(c:vec3f,r:f32)->bool{
   let dims=vec2f(textureDimensions(prev_depth));
   let a=vec2i(lo*dims);let b=vec2i(hi*dims);
   if any(b-a>vec2i(6)){return false;}
-  let nearest=1.-.07/max(.07,p.w-r);
+  // The far plane would increase this value. Omitting it is conservative.
+  let nearest=1.-camera_near()/max(camera_near(),p.w-r);
   for(var y=a.y;y<=b.y;y++){
     for(var x=a.x;x<=b.x;x++){
       if textureLoad(prev_depth,vec2i(x,y),0).x>=nearest-.00022{return false;}

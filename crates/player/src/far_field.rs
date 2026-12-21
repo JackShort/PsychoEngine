@@ -250,9 +250,12 @@ impl Field {
             screen: Vec4::new(f.screen.x, f.screen.y, self.reach, 0.).to_array(),
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
-        // Within the far plane first, then the same geometry past it at the
-        // back of depth, where it only fills what would be sky.
-        for (ground, boxes) in [(&g.near, &g.proxy), (&g.horizon, &g.proxy_horizon)] {
+        // Only the default projection uses the compressed horizon band.
+        // Replaying the whole mesh at the back would resurrect geometry
+        // outside an explicitly authored clip range, including the near cut.
+        let layers = [(&g.near, &g.proxy), (&g.horizon, &g.proxy_horizon)];
+        let passes = if f.depth_planes.x > 0. { 1 } else { 2 };
+        for (ground, boxes) in layers.into_iter().take(passes) {
             if let Some((v, i, n)) = &g.terrain {
                 pass.set_pipeline(ground);
                 pass.set_bind_group(0, &g.bind[0], &[]);

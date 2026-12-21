@@ -64,7 +64,7 @@ struct Billboard{
         if depth<=v.pos.z{discard;}
         // Convert depth at a fixed screen point to distance along the view axis.
         var z=.07*490./max(.07,490.-depth*(490.-.07));
-        if film_depth_override(){z=film_axial(depth);}
+        if custom_depth(){z=clip_axial(depth);}
         let space=z-1./v.pos.w;
         a*=sat(space/(.035+.55*v.origin.w));
         if kind==0u{

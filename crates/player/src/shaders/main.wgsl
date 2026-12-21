@@ -1994,7 +1994,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
     let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
     var prev_off=0.;
     var offset=select(.10,.05,film)*(.45+.55*jitter);
-    let sky_z=select(.99999,1.,film_depth_override());
+    let sky_z=sky_depth();
     for(var i=0;i<steps;i++){
         let pos=origin+dir*offset;
         let u=f.clip*vec4f(pos,1.);
@@ -2003,9 +2003,9 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
         let z=scene_z(v);
         if z<sky_z{
             var gap=(u.z/u.w-z)*u.w*u.w/.07;
-            if film_depth_override(){
-                if u.w<f.optics.y||u.w>f.optics.z{break;}
-                gap=u.w-film_axial(z);
+            if custom_depth(){
+                if u.w<camera_near()||u.w>camera_far(){break;}
+                gap=u.w-clip_axial(z);
             }
             let thick=.14+offset*.22;
             if gap>=.0&&gap<thick{
@@ -2018,7 +2018,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
                     let mv=uv_for(mu);
                     let mz=scene_z(mv);
                     var mg=(mu.z/mu.w-mz)*mu.w*mu.w/.07;
-                    if film_depth_override(){mg=mu.w-film_axial(mz);}
+                    if custom_depth(){mg=mu.w-clip_axial(mz);}
                     if mz<sky_z&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
                 }
                 let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.)*(1.-smoothstep(thick*.55,thick,best_gap));

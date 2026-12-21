@@ -5,22 +5,6 @@ use super::*;
 use crate::rig::FilmPose;
 use wgpu::BufferUsages as B;
 
-/// Exact camera-space form of the inverse, with a homogeneous inverse
-/// distance of (1-z)/near + z/far. Keep the first two columns independent
-/// of camera translation so depth reconstruction can use them as a ray basis.
-pub(super) fn inverse_clip(view: Mat4, proj: Mat4, jitter: Vec2, eye: Vec3, near: f32, far: f32) -> Mat4 {
-    let right = view.row(0).truncate() / proj.x_axis.x;
-    let up = view.row(1).truncate() / proj.y_axis.y;
-    let direction = -view.row(2).truncate() - right * jitter.x - up * jitter.y;
-    let origin = eye.extend(1.);
-    Mat4::from_cols(
-        right.extend(0.),
-        up.extend(0.),
-        origin * (far.recip() - near.recip()),
-        direction.extend(0.) + origin * near.recip(),
-    )
-}
-
 pub(super) struct Film {
     sum: Buffer,
     params: Buffer,

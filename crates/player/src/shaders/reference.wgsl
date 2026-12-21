@@ -250,8 +250,7 @@ fn reference_gloss(n:vec3f,v:vec3f,l:vec3f,f0:vec3f,alpha:f32)->vec3f{
     let depth=textureLoad(reference_depth,px,0);
     if depth>=1.{return;}
     let uv=(vec2f(gid.xy)+.5)/vec2f(size);
-    let world=f.inv_clip*vec4f(uv.x*2.-1.,1.-uv.y*2.,depth,1.);
-    let p=world.xyz/world.w;
+    let p=point(uv,depth);
     let n=normalize(textureLoad(reference_normal,px,0).xyz+vec3f(0.,1e-6,0.));
     let v=normalize(f.eye.xyz-p);
     let base=textureLoad(reference_base,px,0).rgb;

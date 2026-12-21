@@ -15,12 +15,22 @@ use world::{
 use crate::{Game, JsResult, err, render::Renderer};
 use wasm_bindgen::prelude::*;
 
+// Clip planes belong to the presentation. Keep them out of the game's Lens.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    clip: Option<[f64; 2]>,
+    #[serde(flatten)]
+    lens: Lens,
+}
+
 struct Cast<'a> {
     eye: Vec3,
     target: Vec3,
     axis: Vec3,
     length: f32,
     arm: &'a CameraArm,
+    planes: [f32; 2],
 }
 impl<'a> Cast<'a> {
     fn new(lens: &'a Lens) -> Result<Self, String> {
@@ -35,6 +45,7 @@ impl<'a> Cast<'a> {
             axis: (eye - target) / length,
             length,
             arm,
+            planes: crate::lens::DEFAULT_PLANES,
         })
     }
 
@@ -135,7 +146,7 @@ fn frame_subjects(
         let local = basis.transform_vector3(Vec3::new(x, y, z) - ray.target);
         let depth = f64::from(distance - local.z);
         let radius = f64::from(r);
-        if depth - radius < 0.07 || depth + radius > 490. {
+        if depth - radius < f64::from(ray.planes[0]) || depth + radius > f64::from(ray.planes[1]) {
             framing.clipped.push(i);
             continue;
         }
@@ -338,8 +349,11 @@ impl CameraController {
         if game.project.scene.scene != self.scene || generation != self.model_generation {
             return Err(err("camera scenery changed, rebuild the camera controller"));
         }
-        let lens: Lens = world::parse_json(request).map_err(err)?;
-        let ray = Cast::new(&lens).map_err(err)?;
+        let Request { lens, clip } = world::parse_json(request).map_err(err)?;
+        let mut ray = Cast::new(&lens).map_err(err)?;
+        if let Some(planes) = crate::lens::planes(clip, None, false, false).map_err(err)? {
+            ray.planes = planes;
+        }
         let fallback = Physics::default();
         let physics = game
             .run
