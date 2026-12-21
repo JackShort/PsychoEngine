@@ -8,6 +8,7 @@ use super::query::ScanTime;
 use super::*;
 
 pub const MAX_WHEELS: usize = 16;
+const WHEEL_PARALLEL_THRESHOLD: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -141,6 +142,15 @@ impl Physics {
         id: &str,
         wheels: &[Wheel],
     ) -> Result<Vec<WheelContact>> {
+        self.wheel_contacts_at(terrain, id, wheels, ScanTime::Current)
+    }
+    fn wheel_contacts_at(
+        &self,
+        terrain: &Terrain,
+        id: &str,
+        wheels: &[Wheel],
+        time: ScanTime<'_>,
+    ) -> Result<Vec<WheelContact>> {
         let entry = self
             .0
             .bodies
@@ -183,7 +193,7 @@ impl Physics {
                 q,
             };
             let hit = self
-                .scan(terrain, origin, d, &filter, ScanTime::Current, |h| {
+                .scan(terrain, origin, d, &filter, time, |h| {
                     vec(h.normal).dot(axis) < -0.15
                 })?
                 .into_iter()
@@ -236,11 +246,36 @@ impl Physics {
     }
     pub(super) fn wheels(&self, terrain: &Terrain) -> Result<WheelPlan> {
         let mut plan = WheelPlan::default();
-        for (id, e) in &self.0.bodies {
-            if !e.pose.enabled || e.wheels.is_empty() {
-                continue;
-            }
-            let contacts = self.wheel_contacts(terrain, id, &e.wheels)?;
+        let wheeled: Vec<(&String, &Entry)> = self
+            .0
+            .bodies
+            .iter()
+            .filter(|(_, e)| e.pose.enabled && !e.wheels.is_empty())
+            .collect();
+        if wheeled.is_empty() {
+            return Ok(plan);
+        }
+        let index = (wheeled.len() >= 2 && self.len() >= 32).then(|| self.query_index());
+        let index_ref = index.as_ref();
+        let all_contacts = if wheeled.len() >= WHEEL_PARALLEL_THRESHOLD
+            && crate::parallel::configured_threads() > 1
+        {
+            crate::parallel::par_try_map_indexed(
+                &wheeled,
+                WHEEL_PARALLEL_THRESHOLD,
+                |_, &(id, e)| {
+                    let time = index_ref.map_or(ScanTime::Current, ScanTime::Indexed);
+                    self.wheel_contacts_at(terrain, id, &e.wheels, time)
+                },
+            )?
+        } else {
+            let time = index_ref.map_or(ScanTime::Current, ScanTime::Indexed);
+            wheeled
+                .iter()
+                .map(|&(id, e)| self.wheel_contacts_at(terrain, id, &e.wheels, time))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for ((id, e), contacts) in wheeled.into_iter().zip(all_contacts) {
             for wheel in &contacts {
                 if let Some(h) = &wheel.hit {
                     let p = vec(h.point);

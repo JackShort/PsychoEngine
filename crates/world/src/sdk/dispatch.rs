@@ -1,6 +1,13 @@
 use super::*;
 use crate::Scratch;
 
+/// Minimum pending contact events before parallelizing SDK contact projection.
+const SDK_CONTACT_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 32 };
+/// Minimum bound animated actors before parallelizing SDK marker evaluation.
+const SDK_MARKER_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 16 };
+/// Minimum behavior batch owners before parallelizing read-only row assembly.
+const SDK_ROW_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 16 };
+
 /// A single read barrier shared by the world and every scheduled behavior.
 struct Turn<'a>{
     plan:&'a Plan,stage:&'a Stage,tick:u32,seed:u32,
@@ -35,7 +42,9 @@ impl<'a> Turn<'a>{
             });
         }
         let mut contacts=Map::<String,Vec<Value>>::new();
-        for c in game.physics.pending_contacts(){
+        let pending=game.physics.pending_contacts();
+        let build_contact=|c:&crate::physics::ContactEvent|->Vec<(String,Value)>{
+            let mut out=Vec::with_capacity(2);
             for(id,other,sign)in [(&c.a,&c.b,1.),(&c.b,&c.a,-1.)]{
                 if let Some(m)=store.members.get(id){
                     let mut hit=json!(c);
@@ -44,7 +53,22 @@ impl<'a> Turn<'a>{
                     hit["other"]=json!(store.members.get(other).map(|m|&m.handle));
                     hit["otherId"]=json!(other);
                     hit["layer"]=json!(game.physics.body(other).map(|b|b.layer).unwrap_or(1));
-                    contacts.entry(id.clone()).or_default().push(hit);
+                    out.push((id.clone(),hit));
+                }
+            }
+            out
+        };
+        if pending.len()>=SDK_CONTACT_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
+            let projected=crate::parallel::par_map_indexed(pending,SDK_CONTACT_PARALLEL_THRESHOLD,|_,c|build_contact(c));
+            for pair in projected{
+                for (id,hit) in pair{
+                    contacts.entry(id).or_default().push(hit);
+                }
+            }
+        }else{
+            for c in pending{
+                for (id,hit) in build_contact(c){
+                    contacts.entry(id).or_default().push(hit);
                 }
             }
         }
@@ -56,14 +80,24 @@ impl<'a> Turn<'a>{
         }
         let sg=plan.config.uses_scene_graph();
         let mut all_visible=Vec::with_capacity(store.members.len());
-        let mut markers=Map::<String,Value>::new();
+        let mut marker_actors:Vec<&str>=Vec::new();
         for(id,member)in &store.members{
             if stage.actors[id].receive==Some(false)&&member.bindings.is_empty(){continue}
             all_visible.push(id.clone());
             if !member.bindings.is_empty()&&stage.timelines.has_actor(id){
+                marker_actors.push(id.as_str());
+            }
+        }
+        let mut markers=Map::<String,Value>::new();
+        if marker_actors.len()>=SDK_MARKER_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
+            for (id,m) in stage.timelines.evaluate_markers_batch(&marker_actors,&game.poses,&game.previous)?{
+                markers.insert(id,m);
+            }
+        }else{
+            for id in marker_actors{
                 let m=world_view::actor_markers(stage,&game.poses,&game.previous,id)?;
                 if m.as_array().is_some_and(|a|!a.is_empty()){
-                    markers.insert(id.clone(),m);
+                    markers.insert(id.to_owned(),m);
                 }
             }
         }
@@ -160,7 +194,13 @@ impl<'a> Turn<'a>{
             }
             (f,rows)
         }else{
-            let rows=owners.iter().map(|k|self.row(store,k)).collect::<Result<Vec<_>>>()?;
+            // Read-phase row assembly is pure over immutable `&Turn` and `&Storage`;
+            // parallelize large batched behavior frames and commit in exact owner order.
+            let rows=if owners.len()>=SDK_ROW_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
+                crate::parallel::par_try_map_indexed(owners,SDK_ROW_PARALLEL_THRESHOLD,|_,k|self.row(store,k))?
+            }else{
+                owners.iter().map(|k|self.row(store,k)).collect::<Result<Vec<_>>>()?
+            };
             let spec=&self.plan.config.behaviors[module];
             let sg=self.plan.config.uses_scene_graph();
             let mut frame=json!({"module":module,"batch":spec.batch,"hooks":spec.hooks,"free":{}});

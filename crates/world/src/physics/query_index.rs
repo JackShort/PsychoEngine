@@ -166,7 +166,7 @@ pub(crate) struct FrameQueries {
     many: std::cell::Cell<bool>,
     stats: std::cell::Cell<ScanStats>,
 }
-struct FrameTree {
+pub(crate) struct FrameTree {
     items: Vec<Item<String>>,
     root: Option<Node>,
 }
@@ -180,7 +180,7 @@ pub(crate) struct ScanStats {
     pub full_scan: u64,
 }
 impl FrameTree {
-    fn build(p: &Physics) -> Self {
+    pub(crate) fn build(p: &Physics) -> Self {
         let plane = p.config().plane;
         let mut items =
             p.0.bodies
@@ -201,6 +201,11 @@ impl FrameTree {
                 .collect::<Vec<_>>();
         let root = (!items.is_empty()).then(|| Node::build(&mut items, 0));
         Self { items, root }
+    }
+    pub(super) fn visit(&self, p: &Physics, bounds: Bounds, f: &mut impl FnMut(&str, &Entry)) {
+        if let Some(root) = &self.root {
+            root.visit(&self.items, bounds, &mut |id| f(id, &p.0.bodies[id]));
+        }
     }
 }
 impl FrameQueries {

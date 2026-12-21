@@ -1,4 +1,5 @@
 //! Authoritative, platform-independent game data. No platform clock or renderer lives here.
+pub mod parallel;
 pub mod schema;
 pub mod budgets;
 pub use budgets::{

@@ -133,6 +133,148 @@ impl ClipSamples {
             false,
         )
     }
+
+    /// Deterministic batch version of [`Self::sample`].
+    ///
+    /// Assigns exact cache reuse and cache population slots in canonical index
+    /// order so every pose, `reused` flag, and cache table slot matches calling
+    /// [`Self::sample`] serially, while evaluating all unique and controlled
+    /// poses in parallel on native when above threshold.
+    pub fn sample_batch(
+        &mut self,
+        rig: &Rig,
+        keys: &[Key],
+        playbacks: &[Playback<'_>],
+        layers: &[Blend<'_>],
+        out: &mut [Pose],
+    ) -> Vec<(PoseStats, Option<ClipTime>, bool)> {
+        assert_eq!(playbacks.len(), layers.len());
+        assert_eq!(playbacks.len(), out.len());
+        let len = playbacks.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let threshold = if cfg!(debug_assertions) { 4 } else { 12 };
+        if len < threshold || crate::parallel::configured_threads() <= 1 {
+            return playbacks
+                .iter()
+                .zip(layers.iter())
+                .zip(out.iter_mut())
+                .map(|((p, &blend), pose)| {
+                    self.sample(
+                        rig,
+                        keys,
+                        Playback {
+                            clip: p.clip,
+                            seconds: p.seconds,
+                            speed: p.speed,
+                            looping: p.looping,
+                            animation: p.animation,
+                            model: p.model,
+                        },
+                        pose,
+                        blend,
+                    )
+                })
+                .collect();
+        }
+
+        #[derive(Clone, Copy)]
+        enum Plan {
+            Hit(usize, ClipTime),
+            Populate(usize, ClipTime),
+            Direct,
+        }
+
+        // Phase 1: Assign cache slots in exact canonical index order.
+        let mut planned_keys: Vec<ClipTime> = self.rows[..self.used].iter().map(|r| r.key).collect();
+        let mut plans = Vec::with_capacity(len);
+        let mut eval_indices = Vec::with_capacity(len);
+        for i in 0..len {
+            let plan = if self.limit > 0
+                && let Some(key) = ClipTime::resolve(rig, &playbacks[i], layers[i])
+            {
+                if let Some(row_idx) = planned_keys.iter().position(|&k| k == key) {
+                    Plan::Hit(row_idx, key)
+                } else if planned_keys.len() < self.limit {
+                    let row_idx = planned_keys.len();
+                    planned_keys.push(key);
+                    eval_indices.push(i);
+                    Plan::Populate(row_idx, key)
+                } else {
+                    eval_indices.push(i);
+                    Plan::Direct
+                }
+            } else {
+                eval_indices.push(i);
+                Plan::Direct
+            };
+            plans.push(plan);
+        }
+
+        // Phase 2: Evaluate all non-reused poses in parallel into disjoint slots.
+        let mut eval_poses: Vec<Pose> = eval_indices.iter().map(|_| Pose::default()).collect();
+        // Swap caller-owned buffers in so inertialization caches and scratch allocations persist.
+        for (&actor_idx, temp) in eval_indices.iter().zip(eval_poses.iter_mut()) {
+            std::mem::swap(&mut out[actor_idx], temp);
+        }
+        let eval_items: Vec<(Playback<'_>, Blend<'_>)> = eval_indices
+            .iter()
+            .map(|&i| {
+                let p = &playbacks[i];
+                (
+                    Playback {
+                        clip: p.clip,
+                        seconds: p.seconds,
+                        speed: p.speed,
+                        looping: p.looping,
+                        animation: p.animation,
+                        model: p.model,
+                    },
+                    layers[i],
+                )
+            })
+            .collect();
+        let eval_stats = rig.evaluate_batch_staged(keys, &eval_items, &mut eval_poses);
+        let mut actor_stats = vec![PoseStats::default(); len];
+        for ((&actor_idx, temp), stat) in eval_indices
+            .iter()
+            .zip(eval_poses.into_iter())
+            .zip(eval_stats)
+        {
+            out[actor_idx] = temp;
+            actor_stats[actor_idx] = stat;
+        }
+
+        // Phase 3: Commit newly populated cache entries & fill reused outputs in canonical order.
+        let mut results = Vec::with_capacity(len);
+        for (i, plan) in plans.into_iter().enumerate() {
+            match plan {
+                Plan::Populate(row_idx, key) => {
+                    debug_assert_eq!(row_idx, self.used);
+                    if self.used == self.rows.len() {
+                        self.rows.push(Entry {
+                            key,
+                            pose: Pose::default(),
+                        });
+                    }
+                    let row = &mut self.rows[self.used];
+                    row.key = key;
+                    row.pose.copy_sample(&out[i]);
+                    self.used += 1;
+                    results.push((actor_stats[i], Some(key), false));
+                }
+                Plan::Hit(row_idx, key) => {
+                    out[i].copy_sample(&self.rows[row_idx].pose);
+                    results.push((PoseStats::default(), Some(key), true));
+                }
+                Plan::Direct => {
+                    results.push((actor_stats[i], None, false));
+                }
+            }
+        }
+        results
+    }
 }
 
 #[cfg(test)]

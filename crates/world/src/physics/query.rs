@@ -3,6 +3,7 @@ use super::*;
 mod index;
 pub use index::QueryIndex;
 pub(crate) use index::{FrameQueries, ScanStats};
+pub(super) use index::FrameTree;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
@@ -250,12 +251,13 @@ pub(super) enum ScanTime<'a> {
     Current,
     Indexed(&'a QueryIndex<'a>),
     Frame(&'a FrameQueries, bool),
+    SharedTree(&'a FrameTree, bool),
     Target,
 }
 impl ScanTime<'_> {
     pub fn collider(self, e: &Entry) -> Collider<'_> {
         let now = Collider::from_entry(e);
-        if !matches!(self, Self::Target | Self::Frame(_, true))
+        if !matches!(self, Self::Target | Self::Frame(_, true) | Self::SharedTree(_, true))
             || e.body.kind != BodyKind::Kinematic
         {
             return now;
@@ -538,6 +540,7 @@ impl Physics {
         match time {
             ScanTime::Indexed(index) => index.visit(bounds, &mut candidate),
             ScanTime::Frame(index, _) => index.visit(self, bounds, &mut candidate),
+            ScanTime::SharedTree(tree, _) => tree.visit(self, bounds, &mut candidate),
             _ => {
                 for (id, e) in &self.0.bodies {
                     candidate(id, e)

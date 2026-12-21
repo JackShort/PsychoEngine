@@ -9,6 +9,9 @@ use std::collections::{BTreeSet,VecDeque};
 
 pub const PLAYER_NONE:u8 = 255;
 pub const DIR:i32=1000;
+const SIM_GROUP_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 8 };
+const SIM_PATH_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 2 } else { 4 };
+const SIM_PAIR_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 8 };
 pub fn mix(mut x:u32)->u32{x^=x>>16;x=x.wrapping_mul(0x7feb352d);x^=x>>15;x=x.wrapping_mul(0x846ca68b);x^(x>>16)}
 
 #[derive(Clone,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
@@ -308,7 +311,20 @@ impl State {
         else{
             let mut ids=BTreeSet::new();
             let centroid=cmd.groups.iter().fold(Pos::ZERO,|a,&i|a+self.groups[i].center).scale(1,cmd.groups.len() as i32);
-            for &idx in &cmd.groups{
+            // Precompute Move/Regroup A* paths in parallel when a multi-group order
+            // issues enough path queries, preserving exact canonical group order.
+            let precomputed_paths:Option<Vec<Option<Vec<Pos>>>>=if matches!(cmd.action,Action::Move|Action::Regroup)
+                && cmd.groups.len()>=SIM_PATH_PARALLEL_THRESHOLD
+                && crate::parallel::configured_threads()>1
+            {
+                Some(crate::parallel::par_map_indexed(&cmd.groups,SIM_PATH_PARALLEL_THRESHOLD,|_,&idx|{
+                    let g=&self.groups[idx];
+                    let p=if cmd.action==Action::Regroup{Some(g.origin)}else{cmd.point}?;
+                    let p=if cmd.action==Action::Move&&cmd.groups.len()>1{(p+(g.center-centroid).scale(3,5)).clamp()}else{p};
+                    nav.path(g.anchor,p,g.role.radius())
+                }))
+            }else{None};
+            for (group_pos,&idx) in cmd.groups.iter().enumerate(){
                 let g=&self.groups[idx];
                 let valid_owner=g.owner==cmd.seat;
                 let mut goal=Goal{action:cmd.action.clone(),point:None,target:None,facing:cmd.facing.map(|v|v.norm(DIR))};
@@ -318,7 +334,12 @@ impl State {
                       if let Some(p)=if cmd.action==Action::Regroup{Some(g.origin)}else{cmd.point}{
                           let p=if cmd.action==Action::Move&&cmd.groups.len()>1{(p+(g.center-centroid).scale(3,5)).clamp()}else{p};
                           goal.point=Some(p);
-                          if let Some(trail)=nav.path(g.anchor,p,g.role.radius()){path=trail}else{ok=false}
+                          let trail=if let Some(cache)=&precomputed_paths{
+                              cache[group_pos].clone()
+                          }else{
+                              nav.path(g.anchor,p,g.role.radius())
+                          };
+                          if let Some(trail)=trail{path=trail}else{ok=false}
                       }else{ok=false}
                    }
                    Action::Engage=>{ok=cmd.target.is_some_and(|i|self.groups.get(i).is_some_and(|x|x.owner!=g.owner&&x.ready()));goal.target=cmd.target}
@@ -429,22 +450,26 @@ impl State {
  fn steer(&mut self,nav:&Navigation,s:&mut Scratch,events:&mut Vec<Event>){
     let tick=self.tick;
     s.targets.clear();
-    for (id,g) in self.groups.iter().enumerate(){
-        let target=if g.ready(){
+    let pick_target=|id:usize,g:&FormationState|->Option<usize>{
+        if g.ready(){
             let pinned=g.goal.target.filter(|&i|self.groups[i].ready());
             pinned.or_else(||{
               if g.goal.action==Action::Advance||g.goal.action==Action::Engage{self.nearest(id,true)}
               else if g.goal.action==Action::Hold{self.nearest(id,false).filter(|&k|self.groups[k].center.dist(g.center)<g.range()+245)}
               else{None}
             })
-        }else{None};
-        s.targets.push(target)
+        }else{None}
+    };
+    if self.groups.len()>=SIM_GROUP_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
+        let computed=crate::parallel::par_map_indexed(&self.groups,SIM_GROUP_PARALLEL_THRESHOLD,pick_target);
+        s.targets.extend(computed);
+    }else{
+        for (id,g) in self.groups.iter().enumerate(){
+            s.targets.push(pick_target(id,g));
+        }
     }
-    for idx in 0..self.groups.len(){
-        let target=s.targets[idx];
-        let focus=target.map(|k|self.groups[k].center);
-        let g=&mut self.groups[idx];
-        if g.active==0{continue}
+    let steer_one=|idx:usize,g:&mut FormationState,target:Option<usize>,focus:Option<Pos>,out_events:&mut Vec<Event>|{
+        if g.active==0{return}
         g.cooldown=g.cooldown.saturating_sub(1);
         let mut point=g.goal.point;
         g.focus=target;
@@ -452,7 +477,7 @@ impl State {
            let edge=g.origin.norm(6800).clamp();
            point=Some(nav.separate(edge,g.role.radius()));
         }else if g.goal.action==Action::Engage&&target!=g.goal.target{
-            if !g.queue.is_empty(){complete_goal(g);continue}
+            if !g.queue.is_empty(){complete_goal(g);return}
             g.goal.target=target;
         }
         if let Some(q)=focus{
@@ -465,16 +490,16 @@ impl State {
         }
         if let Some(goal)=point{
             let changed=g.last_goal.is_none_or(|old|old.dist(goal)>100||g.path.is_empty()&&old.dist(goal)>20);
-            // A stationary target still needs a retry. Back off for a blocked 
+            // A stationary target still needs a retry. Back off for a blocked
             // moving target too, to bound worst-case pathfinding work.
             let retry=g.blocked.as_ref().map_or(changed,|b|tick>=b.retry_at);
             if retry{
                 g.last_goal=Some(goal);
                 if let Some(path)=nav.path(g.anchor,goal,g.role.radius()){
-                    g.resumed(tick,idx,events);
+                    g.resumed(tick,idx,out_events);
                     g.path=path.into()
                 }else{
-                    g.block(tick,idx,"no_path",events);
+                    g.block(tick,idx,"no_path",out_events);
                 }
             }
         }else{g.blocked=None;}
@@ -490,10 +515,10 @@ impl State {
                 if g.path.is_empty()&&!g.routing&&matches!(g.goal.action,Action::Move|Action::Regroup) {
                    if let Some(d)=g.goal.facing{g.dir=d;facing=d}
                    complete_goal(g);
-                   events.push(Event::new(tick,"formation.arrived",Some(idx),None,None,"destination"))
+                   out_events.push(Event::new(tick,"formation.arrived",Some(idx),None,None,"destination"))
                 }
             }else if tick>g.last_progress+180{
-                g.block(tick,idx,"stalled",events);g.last_goal=None
+                g.block(tick,idx,"stalled",out_events);g.last_goal=None
             }
         }else if let Some(d)=g.goal.facing{facing=d}
         if facing.len2()>0{
@@ -506,6 +531,30 @@ impl State {
             let margin=g.columns*g.spacing/2+60;
             let limit=if nav.valid(g.anchor,margin){0}else{42};
             g.compressed+=(limit-g.compressed).clamp(-7,7);
+        }
+    };
+    if self.groups.len()>=SIM_GROUP_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
+        // `g.center` is never mutated during `steer`, so snapshotting focus
+        // centers makes every formation completely independent.
+        let focus_centers:Vec<Option<Pos>>=s.targets.iter().map(|t|t.map(|k|self.groups[k].center)).collect();
+        let targets=&s.targets;
+        let mut per_group_events:Vec<Vec<Event>>=(0..self.groups.len()).map(|_|Vec::new()).collect();
+        let mut work:Vec<(&mut FormationState,&mut Vec<Event>)>=self.groups.iter_mut().zip(per_group_events.iter_mut()).collect();
+        crate::parallel::par_for_each_mut_chunks(&mut work,SIM_GROUP_PARALLEL_THRESHOLD,1,|start,chunk|{
+            for (offset,(g,ev)) in chunk.iter_mut().enumerate(){
+                let idx=start+offset;
+                steer_one(idx,g,targets[idx],focus_centers[idx],ev);
+            }
+        });
+        for mut ev in per_group_events{
+            events.append(&mut ev);
+        }
+    }else{
+        for idx in 0..self.groups.len(){
+            let target=s.targets[idx];
+            let focus=target.map(|k|self.groups[k].center);
+            let g=&mut self.groups[idx];
+            steer_one(idx,g,target,focus,events);
         }
     }
  }
@@ -530,34 +579,81 @@ impl State {
       }
     }
     let mut loss=vec![0;self.groups.len()];
-    for &(a,b) in &s.pairs {
-        for (i,j) in [(a,b),(b,a)]{
-          let g=&self.groups[i];let other=&self.groups[j];
-          let salt=mix(self.seed.wrapping_mul(66437)^tick.wrapping_mul(1664525)^(i as u32*9173)^(j as u32*75721));
-          // Seeded tokens determine how a group's shared contest points are distributed.
-          let pool=if g.role==Role::Siege&&!g.ready_crew(){self.battle.foot.rating}else{g.stats.rating};
-          let scaled=pool*g.active*(g.morale+100)*(if tick<g.rallied_until{self.battle.rally_factor_tenths}else{10});
-          let divisor=200*10*s.contacts[i]*self.battle.point_cost;
-          let points=(scaled+(salt%divisor as u32)as i32)/divisor;
-          let mut members=[0;64];let mut n=0;
-          for u in other.indices(){if self.units[u].alive(){members[n]=u;n+=1}}
-          if n==0{continue}
-          let mut shares=Vec::new();
-          for k in 0..((points+4)/5){
-             let slot=mix(salt^(k as u32*31))as usize%n;
-             let share=(points-k*5).min(5);
-             s.hits[members[slot]]+=share;
-             if s.trace.is_some(){shares.push((members[slot],share))}
-          }
-          if let Some(trace)=s.trace.as_mut(){
-             trace.contributions.push(Contribution{source:i,target:j,sample:salt,rating:pool,participants:g.active,
-                 contacts:s.contacts[i],morale:g.morale,points,shares});
-          }
-          for u in g.indices(){
-              if self.units[u].alive()&&mix(salt^u as u32)%5==0{
-                  self.units[u].gesture=tick;
+    if s.pairs.len()>=SIM_PAIR_PARALLEL_THRESHOLD && crate::parallel::configured_threads()>1 {
+        let capture_trace=s.trace.is_some();
+        let contacts=&s.contacts;
+        let groups=&self.groups;
+        let units=&self.units;
+        let seed=self.seed;
+        let battle=&self.battle;
+        let pair_outputs=crate::parallel::par_map_indexed(&s.pairs,SIM_PAIR_PARALLEL_THRESHOLD,|_,&(a,b)|{
+            let mut hit_deltas:Vec<(usize,i32)>=Vec::new();
+            let mut gestures:Vec<usize>=Vec::new();
+            let mut contribs:Vec<Contribution>=Vec::new();
+            for (i,j) in [(a,b),(b,a)]{
+                let g=&groups[i];let other=&groups[j];
+                let salt=mix(seed.wrapping_mul(66437)^tick.wrapping_mul(1664525)^(i as u32*9173)^(j as u32*75721));
+                let pool=if g.role==Role::Siege&&!g.ready_crew(){battle.foot.rating}else{g.stats.rating};
+                let scaled=pool*g.active*(g.morale+100)*(if tick<g.rallied_until{battle.rally_factor_tenths}else{10});
+                let divisor=200*10*contacts[i]*battle.point_cost;
+                let points=(scaled+(salt%divisor as u32)as i32)/divisor;
+                let mut members=[0;64];let mut n=0;
+                for u in other.indices(){if units[u].alive(){members[n]=u;n+=1}}
+                if n==0{continue}
+                let mut shares=Vec::new();
+                for k in 0..((points+4)/5){
+                    let slot=mix(salt^(k as u32*31))as usize%n;
+                    let share=(points-k*5).min(5);
+                    hit_deltas.push((members[slot],share));
+                    if capture_trace{shares.push((members[slot],share))}
+                }
+                if capture_trace{
+                    contribs.push(Contribution{source:i,target:j,sample:salt,rating:pool,participants:g.active,
+                        contacts:contacts[i],morale:g.morale,points,shares});
+                }
+                for u in g.indices(){
+                    if units[u].alive()&&mix(salt^u as u32)%5==0{
+                        gestures.push(u);
+                    }
+                }
+            }
+            (hit_deltas,gestures,contribs)
+        });
+        for (hit_deltas,gestures,mut contribs) in pair_outputs{
+            for (u,share) in hit_deltas{s.hits[u]+=share}
+            for u in gestures{self.units[u].gesture=tick}
+            if let Some(trace)=s.trace.as_mut(){trace.contributions.append(&mut contribs)}
+        }
+    }else{
+        for &(a,b) in &s.pairs {
+            for (i,j) in [(a,b),(b,a)]{
+              let g=&self.groups[i];let other=&self.groups[j];
+              let salt=mix(self.seed.wrapping_mul(66437)^tick.wrapping_mul(1664525)^(i as u32*9173)^(j as u32*75721));
+              // Seeded tokens determine how a group's shared contest points are distributed.
+              let pool=if g.role==Role::Siege&&!g.ready_crew(){self.battle.foot.rating}else{g.stats.rating};
+              let scaled=pool*g.active*(g.morale+100)*(if tick<g.rallied_until{self.battle.rally_factor_tenths}else{10});
+              let divisor=200*10*s.contacts[i]*self.battle.point_cost;
+              let points=(scaled+(salt%divisor as u32)as i32)/divisor;
+              let mut members=[0;64];let mut n=0;
+              for u in other.indices(){if self.units[u].alive(){members[n]=u;n+=1}}
+              if n==0{continue}
+              let mut shares=Vec::new();
+              for k in 0..((points+4)/5){
+                 let slot=mix(salt^(k as u32*31))as usize%n;
+                 let share=(points-k*5).min(5);
+                 s.hits[members[slot]]+=share;
+                 if s.trace.is_some(){shares.push((members[slot],share))}
               }
-          }
+              if let Some(trace)=s.trace.as_mut(){
+                 trace.contributions.push(Contribution{source:i,target:j,sample:salt,rating:pool,participants:g.active,
+                     contacts:s.contacts[i],morale:g.morale,points,shares});
+              }
+              for u in g.indices(){
+                  if self.units[u].alive()&&mix(salt^u as u32)%5==0{
+                      self.units[u].gesture=tick;
+                  }
+              }
+            }
         }
     }
     for (id,u) in self.units.iter_mut().enumerate(){

@@ -1,0 +1,1864 @@
+//! Zero-dependency deterministic intra-tick parallelism for the `world` crate.
+//!
+//! All helpers guarantee exact canonical index ordering and identical results
+//! across `1, 2, 4, 8, ...` native threads and `wasm32-unknown-unknown` (which
+//! always runs the identical serial path without spawning threads).
+//!
+//! On native targets a lazy, bounded persistent worker pool avoids per-tick OS
+//! thread creation overhead (`pthread_create`) while supporting scoped borrowed
+//! closures (`Fn + Sync`) with full panic safety and zero re-entrancy deadlocks.
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::Cell;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// Upper bound on worker threads used by intra-tick world parallelism.
+pub const MAX_THREADS: usize = 16;
+
+/// Environment variable overriding the automatic native thread count.
+pub const THREADS_ENV: &str = "PSYCHOENGINE_WORLD_THREADS";
+
+#[cfg(not(target_arch = "wasm32"))]
+static GLOBAL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Scoped per-thread override set by [`with_threads`], allowing parallel
+    /// unit tests to compare `threads = 1, 2, 4, 8` without env-var races.
+    static SCOPED_THREADS: Cell<Option<usize>> = const { Cell::new(None) };
+    /// True while executing inside an active parallel pool dispatch (on either
+    /// a pool worker thread or the calling thread), preventing re-entrant
+    /// dispatch-lock deadlocks and nested oversubscription.
+    static IN_PARALLEL_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Set the process-wide thread count for intra-tick world parallelism.
+///
+/// Passing `0` restores automatic selection (`PSYCHOENGINE_WORLD_THREADS` if
+/// set, otherwise `std::thread::available_parallelism`, clamped to
+/// `1..=MAX_THREADS`). On `wasm32`, this is a no-op and [`configured_threads`]
+/// always returns `1`.
+pub fn set_threads(count: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        GLOBAL_THREADS.store(count.min(MAX_THREADS), Ordering::Relaxed);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = count;
+    }
+}
+
+/// Effective thread count for the calling thread.
+///
+/// Always returns `1` on `wasm32-unknown-unknown` and inside pool worker
+/// threads (preventing nested oversubscription). On native targets, precedence
+/// is:
+/// 1. Scoped override from [`with_threads`]
+/// 2. Process-wide override from [`set_threads`] (when non-zero)
+/// 3. `PSYCHOENGINE_WORLD_THREADS` environment variable (parsed once)
+/// 4. `std::thread::available_parallelism()`, clamped to `1..=MAX_THREADS`
+pub fn configured_threads() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if IN_PARALLEL_SCOPE.with(Cell::get) {
+            return 1;
+        }
+        if let Some(n) = SCOPED_THREADS.with(Cell::get) {
+            return n;
+        }
+        match GLOBAL_THREADS.load(Ordering::Relaxed) {
+            0 => default_threads(),
+            n => n.clamp(1, MAX_THREADS),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_threads() -> usize {
+    static DEFAULT: OnceLock<usize> = OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        if let Ok(raw) = std::env::var(THREADS_ENV)
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+            && parsed >= 1
+        {
+            return parsed.clamp(1, MAX_THREADS);
+        }
+        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, MAX_THREADS))
+    })
+}
+
+/// Execute `f` with a scoped thread-local thread count override.
+///
+/// Restores the previous override on return or unwind. On `wasm32`, runs `f`
+/// directly on the single thread.
+pub fn with_threads<R>(threads: usize, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        f()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        struct Guard(Option<usize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                SCOPED_THREADS.with(|cell| cell.set(self.0));
+            }
+        }
+        let clamped = threads.clamp(1, MAX_THREADS);
+        let prev = SCOPED_THREADS.with(|cell| cell.replace(Some(clamped)));
+        let _guard = Guard(prev);
+        f()
+    }
+}
+
+/// Compute how many worker threads (including the caller) should execute
+/// `work_items` given a minimum work-item threshold to leave the serial path.
+#[inline]
+pub fn worker_count(work_items: usize, threshold: usize) -> usize {
+    if work_items < threshold.max(2) {
+        return 1;
+    }
+    configured_threads().min(work_items).max(1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod pool {
+    use super::*;
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    /// Short spin count before parking on `Condvar` (~5-15 us), eliminating OS
+    /// syscall wakeup latency across consecutive substeps inside a 60 Hz tick
+    /// while parking cleanly to 0% CPU when idle.
+    const SPIN_ITERS: u32 = 1024;
+
+    struct Job {
+        call: fn(*const (), usize),
+        data: *const (),
+        panic: Mutex<Option<Box<dyn Any + Send + 'static>>>,
+    }
+
+    // SAFETY: `Job::data` points to an `F: Sync` closure on the caller's stack
+    // that lives strictly longer than the pool dispatch (enforced by waiting
+    // until `shared.pending == 0` before `run_scoped` returns or unwinds).
+    unsafe impl Sync for Job {}
+
+    struct Shared {
+        /// Packed atomic state: `(generation << 5) | active_pool_workers`.
+        /// Low 5 bits are `0` when idle and `1..=15` while a job is live,
+        /// ensuring workers observe `generation` and `active` atomically in
+        /// a single load and can never mix fields across generations.
+        state_word: AtomicU64,
+        job: AtomicPtr<Job>,
+        pending: AtomicUsize,
+        /// Bit `id - 1` is set while worker `id` is parked on `wake`.
+        parked_mask: AtomicU32,
+        park_lock: Mutex<()>,
+        wake: Condvar,
+        caller_parked: AtomicBool,
+        done_lock: Mutex<()>,
+        done: Condvar,
+    }
+
+    pub(super) struct Pool {
+        /// Serializes outer pool dispatches so workers never oversubscribe.
+        /// Stores `(spawned_workers, last_generation)`.
+        dispatch: Mutex<(usize, u64)>,
+        shared: Arc<Shared>,
+    }
+
+    impl Pool {
+        fn new() -> Self {
+            Self {
+                dispatch: Mutex::new((0, 0)),
+                shared: Arc::new(Shared {
+                    state_word: AtomicU64::new(0),
+                    job: AtomicPtr::new(std::ptr::null_mut()),
+                    pending: AtomicUsize::new(0),
+                    parked_mask: AtomicU32::new(0),
+                    park_lock: Mutex::new(()),
+                    wake: Condvar::new(),
+                    caller_parked: AtomicBool::new(false),
+                    done_lock: Mutex::new(()),
+                    done: Condvar::new(),
+                }),
+            }
+        }
+
+        fn ensure_workers(&self, spawned: &mut usize, needed: usize) {
+            while *spawned < needed {
+                let id = *spawned + 1;
+                let shared = Arc::clone(&self.shared);
+                let builder = std::thread::Builder::new().name(format!("pe-world-{id}"));
+                let spawn_res = builder.spawn(move || worker_loop(id, shared));
+                match spawn_res {
+                    Ok(_) => *spawned += 1,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        /// Invoke `f(worker_id)` on `total_threads` threads (worker `0` on the
+        /// caller, `1..total_threads` on persistent pool workers) and block
+        /// until every participating worker finishes.
+        pub(super) fn run_scoped<F>(&self, total_threads: usize, f: &F)
+        where
+            F: Fn(usize) + Sync,
+        {
+            if total_threads <= 1 || IN_PARALLEL_SCOPE.with(Cell::get) {
+                f(0);
+                return;
+            }
+            struct ScopeGuard(bool);
+            impl Drop for ScopeGuard {
+                fn drop(&mut self) {
+                    IN_PARALLEL_SCOPE.with(|flag| flag.set(self.0));
+                }
+            }
+            let prev_scope = IN_PARALLEL_SCOPE.with(|flag| flag.replace(true));
+            let _scope_guard = ScopeGuard(prev_scope);
+
+            let mut state = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            let desired_pool = (total_threads - 1).min(MAX_THREADS - 1);
+            self.ensure_workers(&mut state.0, desired_pool);
+            let pool_workers = state.0.min(desired_pool);
+            if pool_workers == 0 {
+                drop(state);
+                f(0);
+                return;
+            }
+            state.1 = state.1.wrapping_add(1);
+            if state.1 == 0 {
+                state.1 = 1;
+            }
+            let epoch = state.1;
+
+            fn trampoline<F: Fn(usize) + Sync>(data: *const (), worker_id: usize) {
+                let f = unsafe { &*(data as *const F) };
+                f(worker_id);
+            }
+
+            let job = Job {
+                call: trampoline::<F>,
+                data: (f as *const F).cast::<()>(),
+                panic: Mutex::new(None),
+            };
+
+            self.shared.pending.store(pool_workers, Ordering::Relaxed);
+            self.shared
+                .job
+                .store((&job as *const Job).cast_mut(), Ordering::Relaxed);
+            // Publish `(gen << 5) | pool_workers` with SeqCst so it pairs with
+            // workers' SeqCst `parked_mask` updates (Dekker fence: zero lost wakeups).
+            let word = (epoch << 5) | (pool_workers as u64);
+            self.shared.state_word.store(word, Ordering::SeqCst);
+
+            let need_mask = (1u32 << pool_workers) - 1;
+            if (self.shared.parked_mask.load(Ordering::SeqCst) & need_mask) != 0 {
+                let _lock = self
+                    .shared
+                    .park_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.shared.wake.notify_all();
+            }
+
+            // Guard ensures workers always finish before `job` leaves the stack.
+            struct FinishGuard<'a> {
+                shared: &'a Shared,
+                epoch: u64,
+                finished: bool,
+            }
+            impl Drop for FinishGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.finished {
+                        wait_and_clear(self.shared, self.epoch);
+                    }
+                }
+            }
+            let mut guard = FinishGuard {
+                shared: &self.shared,
+                epoch,
+                finished: false,
+            };
+
+            let caller_res = catch_unwind(AssertUnwindSafe(|| f(0)));
+            wait_and_clear(&self.shared, epoch);
+            guard.finished = true;
+
+            let mut first_panic = job.panic.into_inner().unwrap_or_else(|e| e.into_inner());
+            if first_panic.is_none()
+                && let Err(err) = caller_res
+            {
+                first_panic = Some(err);
+            }
+            drop(state);
+            if let Some(payload) = first_panic {
+                resume_unwind(payload);
+            }
+        }
+    }
+
+    fn wait_and_clear(shared: &Shared, epoch: u64) {
+        let mut spins = 0u32;
+        while shared.pending.load(Ordering::Acquire) != 0 {
+            if spins < SPIN_ITERS {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut guard = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            shared.caller_parked.store(true, Ordering::SeqCst);
+            while shared.pending.load(Ordering::SeqCst) != 0 {
+                guard = shared.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            shared.caller_parked.store(false, Ordering::Relaxed);
+            break;
+        }
+        // Mark pool idle (`active = 0`) while keeping `epoch` intact.
+        shared.state_word.store(epoch << 5, Ordering::Release);
+        shared.job.store(std::ptr::null_mut(), Ordering::Relaxed);
+    }
+
+    fn worker_loop(id: usize, shared: Arc<Shared>) {
+        IN_PARALLEL_SCOPE.with(|flag| flag.set(true));
+        let bit = 1u32 << (id - 1);
+        let mut my_gen = 0u64;
+        loop {
+            let job_ptr = 'wait: {
+                for _ in 0..SPIN_ITERS {
+                    let w = shared.state_word.load(Ordering::Acquire);
+                    let active = (w & 31) as usize;
+                    let g = w >> 5;
+                    if active > 0 && g != my_gen {
+                        my_gen = g;
+                        if id <= active {
+                            break 'wait shared.job.load(Ordering::Relaxed);
+                        }
+                    }
+                    std::hint::spin_loop();
+                }
+                let mut guard = shared.park_lock.lock().unwrap_or_else(|e| e.into_inner());
+                shared.parked_mask.fetch_or(bit, Ordering::SeqCst);
+                loop {
+                    let w = shared.state_word.load(Ordering::SeqCst);
+                    let active = (w & 31) as usize;
+                    let g = w >> 5;
+                    if active > 0 && g != my_gen {
+                        my_gen = g;
+                        if id <= active {
+                            shared.parked_mask.fetch_and(!bit, Ordering::SeqCst);
+                            break 'wait shared.job.load(Ordering::Relaxed);
+                        }
+                    }
+                    guard = shared.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            // SAFETY: Because `id <= active` from the atomic `state_word` load,
+            // this worker is counted in `shared.pending`, so the caller cannot
+            // exit `wait_and_clear` or invalidate `job_ptr` until after our
+            // `pending.fetch_sub(1, SeqCst)` below.
+            {
+                let job = unsafe { &*job_ptr };
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| (job.call)(job.data, id))) {
+                    let mut slot = job.panic.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(payload);
+                    }
+                }
+            }
+            // Do NOT touch `job_ptr` after decrementing `shared.pending`.
+            if shared.pending.fetch_sub(1, Ordering::SeqCst) == 1
+                && shared.caller_parked.load(Ordering::SeqCst)
+            {
+                let _lock = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                shared.done.notify_one();
+            }
+        }
+    }
+
+    pub(super) fn global() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(Pool::new)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SyncMutPtr<T>(*mut T);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> SyncMutPtr<T> {
+    #[inline]
+    unsafe fn add(&self, offset: usize) -> *mut T {
+        unsafe { self.0.add(offset) }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+// SAFETY: Used strictly with disjoint index ranges partitioned via atomic
+// counter inside scoped parallel dispatches where `T: Send`.
+unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
+
+/// Process disjoint mutable chunks of `slice`, passing `(start_index, chunk)`
+/// to `f`.
+///
+/// Runs serially without thread synchronization when `slice.len() < threshold`,
+/// when `configured_threads() <= 1`, or on `wasm32`. When parallel, chunks are
+/// claimed lock-free via an atomic counter for load balance across uneven tasks
+/// and asymmetric CPU cores, while each chunk writes only to its own disjoint
+/// elements.
+pub fn par_for_each_mut_chunks<T, F>(slice: &mut [T], threshold: usize, min_chunk: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let len = slice.len();
+    if len == 0 {
+        return;
+    }
+    let workers = worker_count(len, threshold);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        let target_chunks = (workers * 4).min(len);
+        let chunk_size = len.div_ceil(target_chunks).max(min_chunk.max(1));
+        if chunk_size < len {
+            let chunk_count = len.div_ceil(chunk_size);
+            let next_chunk = AtomicUsize::new(0);
+            let base = SyncMutPtr(slice.as_mut_ptr());
+            let task = |_worker_id: usize| loop {
+                let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if chunk_idx >= chunk_count {
+                    break;
+                }
+                let start = chunk_idx * chunk_size;
+                let count = (len - start).min(chunk_size);
+                // SAFETY: Every `chunk_idx` is claimed at most once, so slices
+                // `[start .. start + count]` are strictly disjoint and in bounds.
+                let chunk = unsafe { std::slice::from_raw_parts_mut(base.add(start), count) };
+                f(start, chunk);
+            };
+            pool::global().run_scoped(workers, &task);
+            return;
+        }
+    }
+    let _ = (workers, min_chunk);
+    f(0, slice);
+}
+
+/// Mutate every element of `slice` in parallel chunks, passing `(index, &mut item)`.
+pub fn par_for_each_mut<T, F>(slice: &mut [T], threshold: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut T) + Sync,
+{
+    par_for_each_mut_chunks(slice, threshold, 1, |start, chunk| {
+        for (offset, item) in chunk.iter_mut().enumerate() {
+            f(start + offset, item);
+        }
+    });
+}
+
+/// Claim elements of `slice` dynamically one at a time across workers.
+///
+/// Ideal for coarse, uneven work items (such as physics islands sorted by
+/// descending constraint weight) where grouping two heavy neighbors into the
+/// same chunk would create straggler tail latency.
+pub fn par_for_each_mut_dynamic<T, F>(slice: &mut [T], threshold: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut T) + Sync,
+{
+    let len = slice.len();
+    if len == 0 {
+        return;
+    }
+    let workers = worker_count(len, threshold);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        let next = AtomicUsize::new(0);
+        let base = SyncMutPtr(slice.as_mut_ptr());
+        let task = |_worker_id: usize| loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= len {
+                break;
+            }
+            // SAFETY: Every `idx < len` is claimed at most once across workers.
+            let item = unsafe { &mut *base.add(idx) };
+            f(idx, item);
+        };
+        pool::global().run_scoped(workers, &task);
+        return;
+    }
+    let _ = workers;
+    for (idx, item) in slice.iter_mut().enumerate() {
+        f(idx, item);
+    }
+}
+
+/// Map `items` to `Vec<R>` in exact input index order.
+///
+/// Workers write only into disjoint indexed output slots; output order never
+/// depends on thread count or scheduling.
+pub fn par_map_indexed<T, R, F>(items: &[T], threshold: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    let len = items.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let workers = worker_count(len, threshold);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        let mut slots: Vec<Option<R>> = (0..len).map(|_| None).collect();
+        par_for_each_mut_chunks(&mut slots, threshold, 1, |start, chunk| {
+            for (offset, slot) in chunk.iter_mut().enumerate() {
+                let idx = start + offset;
+                *slot = Some(f(idx, &items[idx]));
+            }
+        });
+        return slots
+            .into_iter()
+            .map(|slot| slot.expect("every parallel output slot is initialized"))
+            .collect();
+    }
+    let _ = workers;
+    items.iter().enumerate().map(|(i, x)| f(i, x)).collect()
+}
+
+/// Fallible [`par_map_indexed`]. Always returns the first error in canonical
+/// input index order (`0..items.len()`), matching serial short-circuit errors.
+pub fn par_try_map_indexed<T, R, E, F>(
+    items: &[T],
+    threshold: usize,
+    f: F,
+) -> std::result::Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    F: Fn(usize, &T) -> std::result::Result<R, E> + Sync,
+{
+    let len = items.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = worker_count(len, threshold);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        let results = par_map_indexed(items, threshold, f);
+        return results.into_iter().collect();
+    }
+    let _ = workers;
+    items.iter().enumerate().map(|(i, x)| f(i, x)).collect()
+}
+
+/// Map chunks of `items` via `f(start_index, chunk) -> Vec<R>` and flatten
+/// back in exact canonical input order.
+///
+/// Useful when workers benefit from chunk-local scratch or memoization caches
+/// without touching any shared mutable state.
+pub fn par_map_chunks<T, R, F>(
+    items: &[T],
+    threshold: usize,
+    min_chunk: usize,
+    f: F,
+) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &[T]) -> Vec<R> + Sync,
+{
+    let len = items.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let workers = worker_count(len, threshold);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        let target_chunks = (workers * 4).min(len);
+        let chunk_size = len.div_ceil(target_chunks).max(min_chunk.max(1));
+        if chunk_size < len {
+            let chunk_count = len.div_ceil(chunk_size);
+            let mut chunk_outputs: Vec<Option<Vec<R>>> = (0..chunk_count).map(|_| None).collect();
+            let next_chunk = AtomicUsize::new(0);
+            let base = SyncMutPtr(chunk_outputs.as_mut_ptr());
+            let task = |_worker_id: usize| loop {
+                let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if chunk_idx >= chunk_count {
+                    break;
+                }
+                let start = chunk_idx * chunk_size;
+                let end = (start + chunk_size).min(len);
+                // SAFETY: Every `chunk_idx < chunk_count` is claimed at most once.
+                let slot = unsafe { &mut *base.add(chunk_idx) };
+                *slot = Some(f(start, &items[start..end]));
+            };
+            pool::global().run_scoped(workers, &task);
+            let mut out = Vec::with_capacity(len);
+            for slot in chunk_outputs {
+                out.extend(slot.expect("every parallel chunk output is initialized"));
+            }
+            return out;
+        }
+    }
+    let _ = (workers, min_chunk);
+    f(0, items)
+}
+
+/// Fallible [`par_map_chunks`]. Always returns the first error in canonical
+/// input index order.
+pub fn par_try_map_chunks<T, R, E, F>(
+    items: &[T],
+    threshold: usize,
+    min_chunk: usize,
+    f: F,
+) -> std::result::Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    F: Fn(usize, &[T]) -> Vec<std::result::Result<R, E>> + Sync,
+{
+    let results = par_map_chunks(items, threshold, min_chunk, f);
+    results.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primitives_match_across_thread_counts_and_preserve_canonical_order() {
+        let input: Vec<u64> = (0..257).map(|i| (i * 2654435761) ^ 0x5a5a_a5a5).collect();
+        let compute = |idx: usize, &x: &u64| {
+            let mut v = x.wrapping_add(idx as u64);
+            for _ in 0..8 {
+                v = v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+            (idx, v)
+        };
+        let baseline = with_threads(1, || par_map_indexed(&input, 4, compute));
+        for threads in [2, 3, 4, 8] {
+            let mapped = with_threads(threads, || par_map_indexed(&input, 4, compute));
+            assert_eq!(mapped, baseline, "par_map_indexed diverged at {threads} threads");
+
+            let chunked = with_threads(threads, || {
+                par_map_chunks(&input, 4, 2, |start, chunk| {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(off, x)| compute(start + off, x))
+                        .collect()
+                })
+            });
+            assert_eq!(chunked, baseline, "par_map_chunks diverged at {threads} threads");
+
+            let mut mutated: Vec<(usize, u64)> = input.iter().map(|&x| (0, x)).collect();
+            with_threads(threads, || {
+                par_for_each_mut(&mut mutated, 4, |idx, slot| {
+                    *slot = compute(idx, &slot.1);
+                });
+            });
+            assert_eq!(mutated, baseline, "par_for_each_mut diverged at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn try_map_reports_first_canonical_error() {
+        let input: Vec<usize> = (0..64).collect();
+        for threads in [1, 2, 4, 8] {
+            let res: std::result::Result<Vec<usize>, usize> = with_threads(threads, || {
+                par_try_map_indexed(&input, 4, |idx, &x| {
+                    if x == 17 || x == 42 || x == 55 {
+                        Err(idx)
+                    } else {
+                        Ok(x * 2)
+                    }
+                })
+            });
+            assert_eq!(res, Err(17), "wrong first error at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn nested_parallel_calls_never_deadlock() {
+        let outer: Vec<usize> = (0..16).collect();
+        let inner: Vec<usize> = (0..16).collect();
+        let expected: Vec<Vec<usize>> = with_threads(1, || {
+            par_map_indexed(&outer, 2, |_, &a| {
+                par_map_indexed(&inner, 2, |_, &b| a * 100 + b)
+            })
+        });
+        for threads in [2, 4, 8] {
+            let actual = with_threads(threads, || {
+                par_map_indexed(&outer, 2, |_, &a| {
+                    par_map_indexed(&inner, 2, |_, &b| a * 100 + b)
+                })
+            });
+            assert_eq!(actual, expected, "nested parallel diverged at {threads}");
+        }
+    }
+
+    #[test]
+    fn panic_inside_worker_propagates_cleanly_and_pool_stays_healthy() {
+        let input: Vec<usize> = (0..32).collect();
+        let caught = std::panic::catch_unwind(|| {
+            with_threads(4, || {
+                par_map_indexed(&input, 2, |idx, _| {
+                    if idx == 19 {
+                        panic!("synthetic worker panic");
+                    }
+                    idx
+                })
+            })
+        });
+        assert!(caught.is_err());
+        // Pool remains completely operational after a caught worker panic.
+        let ok = with_threads(4, || par_map_indexed(&input, 2, |idx, &x| idx + x));
+        assert_eq!(ok.len(), 32);
+        assert_eq!(ok[19], 38);
+    }
+
+    fn build_multi_island_physics(islands: usize) -> (crate::Physics, crate::Terrain) {
+        use crate::physics::{
+            Body, BodyKind, CharacterMove, Joint, JointKind, Physics, PhysicsConfig, Shape, Spring,
+            Wheel,
+        };
+        let mut config = PhysicsConfig {
+            substeps: 2,
+            iterations: 8,
+            ..Default::default()
+        };
+        let mut bodies: Vec<(String, Body, [f32; 3])> = Vec::new();
+        let mut joints = Vec::new();
+        for isl in 0..islands {
+            let gx = (isl % 4) as f32 * 8.0 - 12.0;
+            let gz = (isl / 4) as f32 * 8.0 - 12.0;
+            // Static plinth per island — static bodies must NOT merge dynamic islands.
+            bodies.push((
+                format!("pad_{isl:02}"),
+                Body {
+                    kind: BodyKind::Static,
+                    shape: Shape::Box {
+                        half_extents: [2.5, 0.2, 2.5],
+                    },
+                    ..Default::default()
+                },
+                [gx, 0.2, gz],
+            ));
+            match isl % 3 {
+                0 => {
+                    // 4-high box stack + 4 falling spheres + 2 capsules = 10 dynamic bodies.
+                    for level in 0..4 {
+                        bodies.push((
+                            format!("isl{isl:02}_box{level}"),
+                            Body {
+                                shape: Shape::Box {
+                                    half_extents: [0.3, 0.3, 0.3],
+                                },
+                                friction: 0.7,
+                                restitution: 0.1,
+                                ..Default::default()
+                            },
+                            [gx - 0.8 + (level as f32) * 0.015, 0.72 + (level as f32) * 0.62, gz],
+                        ));
+                    }
+                    for k in 0..4 {
+                        bodies.push((
+                            format!("isl{isl:02}_sph{k}"),
+                            Body {
+                                shape: Shape::Sphere { radius: 0.24 },
+                                restitution: 0.45,
+                                ccd: k == 0,
+                                velocity: if k == 0 { [0.6, -2.5, -0.3] } else { [0.0; 3] },
+                                ..Default::default()
+                            },
+                            [
+                                gx + 0.7 + (k % 2) as f32 * 0.52,
+                                1.1 + (k / 2) as f32 * 0.65,
+                                gz - 0.2 + (k % 2) as f32 * 0.4,
+                            ],
+                        ));
+                    }
+                    for k in 0..2 {
+                        bodies.push((
+                            format!("isl{isl:02}_cap{k}"),
+                            Body {
+                                shape: Shape::Capsule {
+                                    radius: 0.18,
+                                    half_height: 0.28,
+                                },
+                                restitution: 0.25,
+                                ..Default::default()
+                            },
+                            [gx + 0.1, 0.95 + (k as f32) * 1.0, gz + 0.9],
+                        ));
+                    }
+                }
+                1 => {
+                    // Jointed mechanism: static anchor + 3-link hinge/ball/distance chain + 6 crates = 9 dynamic.
+                    let anchor_id = format!("isl{isl:02}_post");
+                    bodies.push((
+                        anchor_id.clone(),
+                        Body {
+                            kind: BodyKind::Static,
+                            shape: Shape::Box {
+                                half_extents: [0.15, 0.15, 0.15],
+                            },
+                            ..Default::default()
+                        },
+                        [gx, 3.0, gz],
+                    ));
+                    let mut prev = anchor_id;
+                    for link in 0..3 {
+                        let id = format!("isl{isl:02}_arm{link}");
+                        bodies.push((
+                            id.clone(),
+                            Body {
+                                shape: Shape::Box {
+                                    half_extents: [0.16, 0.35, 0.16],
+                                },
+                                mass: 1.5,
+                                ..Default::default()
+                            },
+                            [gx + 0.2 * (link + 1) as f32, 2.5 - (link as f32) * 0.72, gz],
+                        ));
+                        let kind = match link {
+                            0 => JointKind::Hinge {
+                                axis_a: [0., 0., 1.],
+                                axis_b: [0., 0., 1.],
+                                motor_speed: 0.5,
+                                max_torque: 4.0,
+                                limits: Some([-1.2, 1.2]),
+                                spring: Some(Spring {
+                                    stiffness: 18.0,
+                                    damping: 2.0,
+                                    rest: 0.0,
+                                    max_force: 25.0,
+                                }),
+                            },
+                            1 => JointKind::ConeTwist {
+                                axis_a: [0., -1., 0.],
+                                axis_b: [0., 1., 0.],
+                                swing: 0.9,
+                                twist: Some([-0.5, 0.5]),
+                                spring: None,
+                                target: None,
+                            },
+                            _ => JointKind::Ball,
+                        };
+                        joints.push(Joint {
+                            id: None,
+                            a: prev.clone(),
+                            b: id.clone(),
+                            anchor_a: [0., -0.35, 0.],
+                            anchor_b: [0., 0.35, 0.],
+                            kind,
+                            contacts: false,
+                        });
+                        prev = id;
+                    }
+                    for k in 0..6 {
+                        bodies.push((
+                            format!("isl{isl:02}_crate{k}"),
+                            Body {
+                                shape: Shape::Box {
+                                    half_extents: [0.22, 0.22, 0.22],
+                                },
+                                restitution: 0.2,
+                                ..Default::default()
+                            },
+                            [
+                                gx - 1.1 + (k % 3) as f32 * 0.48,
+                                0.65 + (k / 3) as f32 * 0.48,
+                                gz + 0.6,
+                            ],
+                        ));
+                    }
+                }
+                _ => {
+                    // Wheeled chassis + pile + kinematic character = 10 dynamic + 1 kinematic.
+                    let chassis_id = format!("isl{isl:02}_car");
+                    bodies.push((
+                        chassis_id,
+                        Body {
+                            shape: Shape::Box {
+                                half_extents: [0.7, 0.25, 1.1],
+                            },
+                            mass: 12.0,
+                            ..Default::default()
+                        },
+                        [gx, 0.95, gz],
+                    ));
+                    for k in 0..9 {
+                        bodies.push((
+                            format!("isl{isl:02}_pile{k}"),
+                            Body {
+                                shape: Shape::Box {
+                                    half_extents: [0.2, 0.2, 0.2],
+                                },
+                                restitution: 0.35,
+                                ..Default::default()
+                            },
+                            [
+                                gx + 1.2 + (k % 3) as f32 * 0.42,
+                                0.65 + (k / 3) as f32 * 0.44,
+                                gz - 0.8,
+                            ],
+                        ));
+                    }
+                    bodies.push((
+                        format!("isl{isl:02}_walker"),
+                        Body {
+                            kind: BodyKind::Kinematic,
+                            shape: Shape::Capsule {
+                                radius: 0.22,
+                                half_height: 0.35,
+                            },
+                            ..Default::default()
+                        },
+                        [gx - 1.4, 1.0, gz - 1.0],
+                    ));
+                }
+            }
+        }
+        config.joints = joints;
+        let mut world = Physics::new(config).unwrap();
+        for (id, body, pos) in bodies {
+            world.insert(&id, &body, pos, [0., 0., 0., 1.]).unwrap();
+        }
+        // Attach wheels to cars on tick 0 so wheel sweep path is also exercised.
+        let _ = (Wheel::default(), CharacterMove::default());
+        world.validate().unwrap();
+        (world, crate::Terrain::default())
+    }
+
+    fn step_multi_island(
+        world: &mut crate::Physics,
+        terrain: &crate::Terrain,
+        islands: usize,
+        ticks: u32,
+    ) -> Vec<String> {
+        use crate::physics::{BodyAction, CharacterMove, Wheel};
+        let mut digests = Vec::new();
+        for tick in 1..=ticks {
+            for isl in (2..islands).step_by(3) {
+                let car = format!("isl{isl:02}_car");
+                for (mx, mz) in [(-0.55, -0.7), (0.55, -0.7), (-0.55, 0.7), (0.55, 0.7)] {
+                    world
+                        .apply(
+                            &car,
+                            BodyAction::Wheel(Wheel {
+                                mount: [mx, -0.2, mz],
+                                stiffness: 1800.0,
+                                damping: 180.0,
+                                drive: 8.0,
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap();
+                }
+                let walker = format!("isl{isl:02}_walker");
+                world
+                    .apply(
+                        &walker,
+                        BodyAction::MoveAndSlide(CharacterMove {
+                            displacement: [0.02, -0.05, 0.015],
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+            }
+            if tick % 25 == 10 {
+                for isl in 0..islands {
+                    let target = match isl % 3 {
+                        0 => format!("isl{isl:02}_box0"),
+                        1 => format!("isl{isl:02}_arm2"),
+                        _ => format!("isl{isl:02}_pile4"),
+                    };
+                    let bits = crate::sim::mix(0x51a7 ^ tick ^ (isl as u32 * 97));
+                    let imp = [
+                        ((bits & 255) as f32 / 128.0 - 1.0) * 1.4,
+                        0.6,
+                        (((bits >> 8) & 255) as f32 / 128.0 - 1.0) * 1.4,
+                    ];
+                    world.apply(&target, BodyAction::Impulse(imp)).unwrap();
+                }
+            }
+            world.step_at(terrain, -10.0, tick).unwrap();
+            if tick % 20 == 0 || tick == ticks {
+                digests.push(crate::fingerprint(world));
+            }
+        }
+        digests
+    }
+
+    #[test]
+    fn physics_multi_island_bit_parity_across_thread_counts() {
+        let islands = 12;
+        let (template, terrain) = build_multi_island_physics(islands);
+        assert!(template.len() > 120, "expected 120+ bodies, got {}", template.len());
+
+        let run_with = |threads: usize| {
+            with_threads(threads, || {
+                let mut w = template.clone();
+                let before = crate::physics::parallel_splits();
+                let digests = step_multi_island(&mut w, &terrain, islands, 80);
+                let after = crate::physics::parallel_splits();
+                let bytes = serde_json::to_vec(&w).unwrap();
+                (
+                    digests,
+                    bytes,
+                    (after.0 - before.0, after.1 - before.1),
+                )
+            })
+        };
+
+        let (base_digests, base_bytes, splits_1) = run_with(1);
+        assert_eq!(splits_1, (0, 0), "1 thread must not split contacts or islands");
+
+        for threads in [2, 4, 8] {
+            let (digests, bytes, (contact_splits, island_splits)) = run_with(threads);
+            assert!(
+                contact_splits > 10,
+                "{threads} threads split only {contact_splits} contact passes"
+            );
+            assert!(
+                island_splits > 50,
+                "{threads} threads split only {island_splits} island solves"
+            );
+            assert_eq!(digests, base_digests, "physics digests diverged at {threads} threads");
+            assert_eq!(bytes, base_bytes, "physics snapshot diverged at {threads} threads");
+        }
+    }
+
+    fn build_articulated_rig() -> (crate::visual::evaluator::Rig, Vec<crate::visual::evaluator::Key>) {
+        use crate::visual::evaluator::{
+            Channel, Clip, Curve, ExpressionInput, ExpressionRule, Key, Local, MorphDrive,
+            MorphTarget, Node, Path, Rig, Skin,
+        };
+        let mut nodes = Vec::new();
+        let mut add_node = |name: &str, parent: Option<usize>, translation: [f32; 3]| -> usize {
+            let idx = nodes.len();
+            nodes.push(Node {
+                name: name.into(),
+                parent,
+                rest: Local {
+                    translation,
+                    rotation: [0., 0., 0., 1.],
+                    scale: [1., 1., 1.],
+                },
+                matrix: None,
+            });
+            idx
+        };
+        let pelvis = add_node("pelvis", None, [0., 1.0, 0.]);
+        let spine = add_node("spine", Some(pelvis), [0., 0.25, 0.]);
+        let chest = add_node("chest", Some(spine), [0., 0.30, 0.]);
+        let neck = add_node("neck", Some(chest), [0., 0.20, 0.]);
+        let head = add_node("head", Some(neck), [0., 0.14, 0.]);
+
+        let sh_l = add_node("shoulder_l", Some(chest), [-0.22, 0.14, 0.]);
+        let el_l = add_node("elbow_l", Some(sh_l), [-0.28, 0., 0.]);
+        let ha_l = add_node("hand_l", Some(el_l), [-0.26, 0., 0.]);
+        let tw_l = add_node("twist_l", Some(el_l), [-0.13, 0., 0.]);
+
+        let sh_r = add_node("shoulder_r", Some(chest), [0.22, 0.14, 0.]);
+        let el_r = add_node("elbow_r", Some(sh_r), [0.28, 0., 0.]);
+        let ha_r = add_node("hand_r", Some(el_r), [0.26, 0., 0.]);
+        let prop = add_node("prop", Some(pelvis), [0., 0., 0.]);
+
+        let hip_l = add_node("hip_l", Some(pelvis), [-0.12, -0.08, 0.]);
+        let knee_l = add_node("knee_l", Some(hip_l), [0., -0.44, 0.]);
+        let foot_l = add_node("foot_l", Some(knee_l), [0., -0.44, 0.]);
+
+        let hip_r = add_node("hip_r", Some(pelvis), [0.12, -0.08, 0.]);
+        let knee_r = add_node("knee_r", Some(hip_r), [0., -0.44, 0.]);
+        let foot_r = add_node("foot_r", Some(knee_r), [0., -0.44, 0.]);
+
+        let mut keys = Vec::new();
+        let mut channels_walk = Vec::new();
+        let mut channels_wave = Vec::new();
+
+        let push_rot = |keys: &mut Vec<Key>, channels: &mut Vec<Channel>, node: usize, a: f32, b: f32| {
+            let first = keys.len() as u32;
+            let qa = glam::Quat::from_rotation_x(a).normalize().to_array();
+            let qb = glam::Quat::from_rotation_x(b).normalize().to_array();
+            keys.push(Key { time: 0.0, value: qa });
+            keys.push(Key { time: 0.5, value: qb });
+            keys.push(Key { time: 1.0, value: qa });
+            channels.push(Channel {
+                node,
+                path: Path::Rotation,
+                curve: Curve::Linear,
+                first,
+                count: 3,
+            });
+        };
+        for (n, amp) in [
+            (spine, 0.12),
+            (chest, -0.1),
+            (sh_l, 0.45),
+            (el_l, -0.35),
+            (sh_r, -0.45),
+            (el_r, -0.35),
+            (hip_l, -0.5),
+            (knee_l, 0.6),
+            (hip_r, 0.5),
+            (knee_r, 0.6),
+        ] {
+            push_rot(&mut keys, &mut channels_walk, n, amp, -amp);
+        }
+        for (n, amp) in [(sh_r, 1.1), (el_r, -0.8), (head, 0.2), (tw_l, 0.4)] {
+            push_rot(&mut keys, &mut channels_wave, n, 0.0, amp);
+        }
+        // Morph channel on head.
+        let m_first = keys.len() as u32;
+        keys.push(Key { time: 0.0, value: [0.0, 0.0, 0.0, 0.0] });
+        keys.push(Key { time: 0.5, value: [0.8, 0.3, 0.0, 0.0] });
+        keys.push(Key { time: 1.0, value: [0.0, 0.0, 0.0, 0.0] });
+        channels_walk.push(Channel {
+            node: head,
+            path: Path::Weights(0),
+            curve: Curve::Linear,
+            first: m_first,
+            count: 3,
+        });
+
+        let mut morphs = std::collections::BTreeMap::new();
+        morphs.insert(
+            head,
+            vec![
+                MorphTarget { name: "smile".into(), weight: 0., wrinkle: [0.; 4] },
+                MorphTarget { name: "blink".into(), weight: 0., wrinkle: [0.; 4] },
+                MorphTarget { name: "smile_blink".into(), weight: 0., wrinkle: [0.; 4] },
+            ],
+        );
+
+        let skin = Skin {
+            joints: (0..nodes.len()).collect(),
+            inverse: vec![glam::Mat4::IDENTITY.to_cols_array(); nodes.len()],
+        };
+        let _ = (ha_l, ha_r, prop, foot_l, foot_r);
+
+        let rig = Rig {
+            nodes,
+            skins: vec![skin],
+            clips: vec![
+                Clip { name: "walk".into(), length: 1.0, channels: channels_walk },
+                Clip { name: "wave".into(), length: 1.0, channels: channels_wave },
+            ],
+            morphs,
+            expressions: vec![ExpressionRule {
+                name: "smile_blink_corr".into(),
+                inputs: vec![
+                    ExpressionInput { source: "smile".into(), ..Default::default() },
+                    ExpressionInput { source: "blink".into(), ..Default::default() },
+                ],
+                morphs: vec![MorphDrive {
+                    node: Some("head".into()),
+                    target: "smile_blink".into(),
+                    weight: 1.0,
+                    additive: true,
+                }],
+                ..Default::default()
+            }],
+        };
+        rig.validate(&keys).unwrap();
+        (rig, keys)
+    }
+
+    fn build_actor_animations(count: usize) -> Vec<crate::visual::Animation> {
+        use crate::visual::{
+            Animation, BoneLimit, Constraint, ConstraintSpace, ConstraintTarget, CutSample, Fbik,
+            FbikEffector, Ik, Inertialize, Layer, Look, MorphControl, Transition,
+        };
+        use crate::visual::evaluator::Expressions;
+        (0..count)
+            .map(|i| {
+                let phase = (i as f32) * 0.07;
+                let mut expr_controls = std::collections::BTreeMap::new();
+                expr_controls.insert("smile".into(), ((i % 10) as f32) * 0.1);
+                expr_controls.insert("blink".into(), (((i + 3) % 10) as f32) * 0.1);
+                Animation {
+                    rate: 1.0,
+                    fade: 0.25,
+                    transition: (i % 3 == 0).then(|| Transition {
+                        clip: Some("wave".into()),
+                        seconds: phase,
+                        rate: 1.0,
+                        elapsed: 0.12,
+                        duration: 0.25,
+                    }),
+                    inertialize: (i % 3 == 1).then(|| {
+                        Box::new(Inertialize {
+                            serial: (i + 1) as u32,
+                            elapsed: 0.08,
+                            duration: 0.2,
+                            from: vec![CutSample {
+                                clip: Some("wave".into()),
+                                seconds: 0.3 + phase * 0.1,
+                                rate: 1.0,
+                                looping: true,
+                                weight: 1.0,
+                                scaled: false,
+                            }],
+                            to: vec![CutSample {
+                                clip: Some("walk".into()),
+                                seconds: phase,
+                                rate: 1.0,
+                                looping: true,
+                                weight: 1.0,
+                                scaled: false,
+                            }],
+                            prior: None,
+                        })
+                    }),
+                    layers: vec![Layer {
+                        clip: "wave".into(),
+                        seconds: phase * 1.3,
+                        speed: 1.0,
+                        looping: true,
+                        weight: 0.45,
+                        additive: i % 2 == 0,
+                        mask: Some("shoulder_r".into()),
+                    }],
+                    look: vec![Look {
+                        node: "head".into(),
+                        axis: [0., 0., 1.],
+                        target: [phase.sin() * 3.0, 1.7, 4.0],
+                        weight: 0.8,
+                        limit: 1.2,
+                    }],
+                    ik: vec![Ik {
+                        root: "shoulder_l".into(),
+                        joint: "elbow_l".into(),
+                        end: "hand_l".into(),
+                        target: [-0.45, 1.45 + phase.cos() * 0.1, 0.35],
+                        pole: Some([-0.6, 1.2, -0.4]),
+                        weight: 0.9,
+                    }],
+                    fbik: Some(Box::new(Fbik {
+                        root: "pelvis".into(),
+                        iterations: 8,
+                        effectors: vec![
+                            FbikEffector {
+                                node: "hand_r".into(),
+                                chain_root: Some("shoulder_r".into()),
+                                target: [0.42, 1.5, 0.3 + phase.sin() * 0.1],
+                                ..Default::default()
+                            },
+                            FbikEffector {
+                                node: "foot_l".into(),
+                                chain_root: Some("hip_l".into()),
+                                target: [-0.14, 0.05, 0.1],
+                                ..Default::default()
+                            },
+                        ],
+                        limits: vec![BoneLimit {
+                            node: "spine".into(),
+                            swing: Some(0.6),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })),
+                    constraints: vec![
+                        Constraint::Twist {
+                            node: "twist_l".into(),
+                            source: "hand_l".into(),
+                            axis: [1., 0., 0.],
+                            factor: 0.5,
+                            additive: true,
+                            weight: 1.0,
+                        },
+                        Constraint::ParentSpace {
+                            node: "prop".into(),
+                            parent: "hand_r".into(),
+                            offset_translation: [0., 0.05, 0.1],
+                            offset_rotation: [0., 0., 0., 1.],
+                            translate: true,
+                            rotate: true,
+                            scale: false,
+                            weight: 1.0,
+                        },
+                        Constraint::CopyTransform {
+                            node: "neck".into(),
+                            source: "chest".into(),
+                            space: ConstraintSpace::Local,
+                            translate: false,
+                            rotate: true,
+                            scale: false,
+                            additive: false,
+                            weight: 0.2,
+                        },
+                        Constraint::Aim {
+                            node: "head".into(),
+                            target: ConstraintTarget::Point([1.0, 1.8, 3.0]),
+                            axis: [0., 0., 1.],
+                            up_axis: None,
+                            world_up: None,
+                            limit: 1.0,
+                            weight: 0.25,
+                        },
+                    ],
+                    morphs: vec![MorphControl {
+                        node: "head".into(),
+                        target: "smile".into(),
+                        weight: 0.35,
+                        mix: 0.5,
+                    }],
+                    expressions: Some(Box::new(Expressions {
+                        controls: expr_controls,
+                        rules: vec![],
+                        use_rig: true,
+                    })),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    fn pose_digest(poses: &[crate::visual::evaluator::Pose], stats: &[crate::visual::evaluator::PoseStats]) -> String {
+        let mut bytes = Vec::new();
+        for (pose, stat) in poses.iter().zip(stats.iter()) {
+            for m in &pose.world {
+                for x in m.to_cols_array() {
+                    bytes.extend_from_slice(&x.to_bits().to_le_bytes());
+                }
+            }
+            for m in &pose.joints {
+                for x in m.to_cols_array() {
+                    bytes.extend_from_slice(&x.to_bits().to_le_bytes());
+                }
+            }
+            for (&node, weights) in &pose.morphs {
+                bytes.extend_from_slice(&(node as u64).to_le_bytes());
+                for &w in weights {
+                    bytes.extend_from_slice(&w.to_bits().to_le_bytes());
+                }
+            }
+            bytes.extend_from_slice(&(stat.ik as u64).to_le_bytes());
+            bytes.extend_from_slice(&(stat.fbik as u64).to_le_bytes());
+            bytes.extend_from_slice(&(stat.constraints as u64).to_le_bytes());
+            bytes.extend_from_slice(&(stat.expressions as u64).to_le_bytes());
+            bytes.extend_from_slice(&(stat.inertialized as u64).to_le_bytes());
+        }
+        crate::digest(&bytes)
+    }
+
+    #[test]
+    fn animation_rig_evaluation_bit_parity_across_thread_counts() {
+        use crate::visual::evaluator::{ClipSamples, Playback, Pose};
+        use crate::visual::joints::Blend;
+        let (rig, keys) = build_articulated_rig();
+        let animations = build_actor_animations(48);
+
+        let eval_with = |threads: usize| {
+            with_threads(threads, || {
+                let before = crate::visual::evaluator::eval_splits();
+                let mut poses: Vec<Pose> = (0..animations.len()).map(|_| Pose::default()).collect();
+                let playbacks: Vec<Playback<'_>> = animations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, anim)| Playback {
+                        clip: Some(0),
+                        seconds: (i as f32) * 0.037,
+                        speed: 1.0,
+                        looping: true,
+                        animation: Some(anim),
+                        model: glam::Mat4::from_translation(glam::Vec3::new((i % 8) as f32 * 2.0, 0., (i / 8) as f32 * 2.0)),
+                    })
+                    .collect();
+                let stats = rig.evaluate_batch(&keys, &playbacks, &mut poses);
+
+                // Also test ClipSamples::sample_batch with mixed cacheable & controlled actors.
+                let mut budget = 10_000;
+                let mut cache = ClipSamples::for_model(&rig, 48, &mut budget);
+                let mixed_playbacks: Vec<Playback<'_>> = (0..48)
+                    .map(|i| Playback {
+                        clip: Some(i % 2),
+                        seconds: if i % 4 == 0 { 0.25 } else { (i as f32) * 0.03 },
+                        speed: 1.0,
+                        looping: true,
+                        animation: (i % 3 == 0).then_some(&animations[i]),
+                        model: glam::Mat4::IDENTITY,
+                    })
+                    .collect();
+                let blends = vec![Blend::default(); 48];
+                let mut cached_poses: Vec<Pose> = (0..48).map(|_| Pose::default()).collect();
+                let batch_res = cache.sample_batch(&rig, &keys, &mixed_playbacks, &blends, &mut cached_poses);
+                let cached_stats: Vec<_> = batch_res.iter().map(|r| r.0).collect();
+                let reused_flags: Vec<_> = batch_res.iter().map(|r| (r.1, r.2)).collect();
+
+                let after = crate::visual::evaluator::eval_splits();
+                (
+                    pose_digest(&poses, &stats),
+                    pose_digest(&cached_poses, &cached_stats),
+                    reused_flags,
+                    after - before,
+                )
+            })
+        };
+
+        let (base_ctrl, base_cached, base_reused, splits_1) = eval_with(1);
+        assert_eq!(splits_1, 0, "1 thread must not split animation evaluation");
+        assert!(base_reused.iter().any(|(_, reused)| *reused));
+
+        for threads in [2, 4, 8] {
+            let (ctrl, cached, reused, splits) = eval_with(threads);
+            assert!(splits >= 2, "{threads} threads split only {splits} eval passes");
+            assert_eq!(ctrl, base_ctrl, "controlled pose eval diverged at {threads} threads");
+            assert_eq!(cached, base_cached, "ClipSamples batch eval diverged at {threads} threads");
+            assert_eq!(reused, base_reused, "ClipSamples reuse flags diverged at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn sim_battle_multi_tick_bit_parity_across_thread_counts() {
+        use crate::{Action, Command, Disc, Navigation, Pos, Scratch, State};
+        let mut project = crate::fixtures::example();
+        // Replicate formations across 4 sides to get 16+ formations for parallel steering & resolve.
+        let mut extra = Vec::new();
+        let existing: Vec<_> = project
+            .scene
+            .entities
+            .iter()
+            .filter(|e| e.components.formation.is_some())
+            .cloned()
+            .collect();
+        for copy in 1..4 {
+            for (k, e) in existing.iter().enumerate() {
+                let mut clone = e.clone();
+                clone.id = format!("{}_c{copy}_{k}", e.id);
+                clone.components.transform.translation[0] += (copy as f32) * 3.5 - 5.0;
+                clone.components.transform.translation[2] += if copy % 2 == 0 { 4.0 } else { -4.0 };
+                extra.push(clone);
+            }
+        }
+        project.scene.entities.extend(extra);
+        let mut nav = Navigation::cook(&project);
+        nav.solids.push(Disc {
+            id: "rock_mid_a".into(),
+            center: Pos(0, 0),
+            radius: 320,
+        });
+        nav.solids.push(Disc {
+            id: "rock_mid_b".into(),
+            center: Pos(900, 400),
+            radius: 260,
+        });
+        let initial = State::start(&project, &nav, project.game.seed, 0).unwrap();
+        assert!(initial.groups.len() >= 12);
+
+        let run_with = |threads: usize| {
+            with_threads(threads, || {
+                let mut state = initial.clone();
+                let mut scratch = Scratch::default();
+                let mut policy = crate::verification::Reference;
+                let mut digests = Vec::new();
+                let mut all_events = Vec::new();
+                let side0_groups: Vec<usize> = state
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.owner == 0)
+                    .map(|(i, _)| i)
+                    .collect();
+                for tick in 1..=60u32 {
+                    let cmds = if tick == 1 {
+                        vec![Command {
+                            action: Action::Move,
+                            seat: 0,
+                            groups: side0_groups.clone(),
+                            point: Some(Pos(400, 200)),
+                            id: "move_all".into(),
+                            tick,
+                            ..Default::default()
+                        }]
+                    } else if tick == 20 {
+                        vec![Command {
+                            action: Action::Advance,
+                            seat: 0,
+                            groups: side0_groups.clone(),
+                            id: "advance_all".into(),
+                            tick,
+                            ..Default::default()
+                        }]
+                    } else {
+                        vec![]
+                    };
+                    let step = state.step(&cmds, &nav, &mut policy, &mut scratch).unwrap();
+                    all_events.extend(step.events.into_iter().map(|e| serde_json::to_string(&e).unwrap()));
+                    if tick % 15 == 0 {
+                        digests.push(state.digest());
+                    }
+                    if state.result.is_some() {
+                        break;
+                    }
+                }
+                (digests, state.digest(), all_events)
+            })
+        };
+
+        let base = run_with(1);
+        for threads in [2, 4, 8] {
+            let actual = run_with(threads);
+            assert_eq!(actual, base, "sim.rs battle diverged at {threads} threads");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn sdk_batched_dispatch_bit_parity_across_thread_counts() {
+        use serde_json::json;
+        let mut p = crate::fixtures::example();
+        p.game.armies.clear();
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.game.terrain = Some(crate::Terrain::default());
+        p.game.play = Some(
+            serde_json::from_value(json!({
+                "sdk": {
+                    "version": 1,
+                    "behaviors": {
+                        "agent": {
+                            "script": "agent",
+                            "batch": true,
+                            "interval": 1,
+                            "priority": 1,
+                            "read": ["Transform", "Body"],
+                            "write": ["Transform"],
+                            "state": {
+                                "type": "object",
+                                "properties": {
+                                    "count": {"type": "integer", "default": 0}
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut entities = vec![json!({
+            "id": "camera",
+            "name": "Opening",
+            "components": {
+                "Transform": {"translation": [0, 8, 16]},
+                "Camera": {"target": [0, 0, 0], "fov": 45}
+            }
+        })];
+        for i in 0..24 {
+            let gx = (i % 6) as f32 * 2.0 - 5.0;
+            let gz = (i / 6) as f32 * 2.0 - 3.0;
+            entities.push(json!({
+                "id": format!("bot_{i:02}"),
+                "name": format!("Bot {i}"),
+                "components": {
+                    "Transform": {"translation": [gx, 1.2 + (i % 3) as f32 * 0.4, gz]},
+                    "Driver": {"bindings": {"ai": {"module": "agent"}}},
+                    "Body": {"kind": "dynamic", "shape": {"type": "box", "halfExtents": [0.3, 0.3, 0.3]}},
+                    "Visual": {"kind": "model", "asset": "rig", "clip": "walk"}
+                }
+            }));
+        }
+        p.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": p.game.scene,
+            "entities": entities
+        }))
+        .unwrap();
+        p.assets.insert(
+            "rig".into(),
+            serde_json::from_value(json!({
+                "format": "model",
+                "source": "rig.model",
+                "license": "Test",
+                "digest": "test",
+                "settings": {
+                    "motion": {
+                        "walk": {
+                            "seconds": 0.5,
+                            "markers": [{"name": "step", "time": 0.25}],
+                            "root": [[0, 0, 0], [0, 0, 1]]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let world_src = r#"return { step(f) { f.state.tick = f.tick; return {}; } };"#;
+        let agent_src = r#"
+function update(c) {
+  const hits = (c.contacts ? c.contacts.length : 0) + (c.markers ? c.markers.length : 0);
+  c.state.count = (c.state.count || 0) + 1 + hits;
+}
+return { onTick: update, onBatch(ctx, rows) { for (const r of rows) update(r); } };
+"#;
+        p.scripts.insert(p.game.rules.clone(), world_src.into());
+        p.scripts.insert("agent".into(), agent_src.into());
+        p.validate().unwrap();
+        let linked = crate::sdk::link(&p, world_src).unwrap();
+        let program = crate::cook_rules(&linked).unwrap();
+
+        let run_with = |threads: usize| {
+            with_threads(threads, || {
+                let mut run = crate::Run::new(&p, &program, 777, 0).unwrap();
+                run.advance(35).unwrap();
+                (run.state.digest(), run.recording().digest)
+            })
+        };
+
+        let base = run_with(1);
+        for threads in [2, 4, 8] {
+            assert_eq!(run_with(threads), base, "SDK batched dispatch diverged at {threads} threads");
+        }
+    }
+
+    /// Release benchmark measuring wall-clock scaling across `threads = 1, 2, 4, 8`
+    /// on heavy multi-island physics, NPC perception, and articulated animation evaluation,
+    /// while asserting 100% bit-identical digests at every thread count.
+    #[test]
+    #[ignore]
+    fn benchmark_world_ticks() {
+        use crate::visual::evaluator::{Playback, Pose};
+        use serde_json::json;
+        use std::time::Instant;
+
+        // 1. Heavy multi-island physics: 24 islands (~270 dynamic bodies + joints + wheels + movers)
+        let phys_islands = 24;
+        let phys_ticks = 150;
+        let (phys_template, phys_terrain) = build_multi_island_physics(phys_islands);
+
+        // 2. Heavy NPC perception: 96 agents × 24 targets × 16 occluders + sun + 4 shadow lights + 8 sounds
+        let mut p = crate::fixtures::example();
+        p.game.armies.clear();
+        p.kits.clear();
+        p.game.requirements.clear();
+        p.game.terrain = Some(crate::Terrain::default());
+        let mut entities = vec![json!({
+            "id": "camera",
+            "name": "Opening",
+            "components": {
+                "Transform": {"translation": [0, 10, 20]},
+                "Camera": {"target": [0, 0, 0], "fov": 45}
+            }
+        })];
+        let mut targets = Vec::new();
+        for t in 0..24 {
+            let id = format!("target_{t:02}");
+            let a = (t as f32) * std::f32::consts::TAU / 24.0;
+            let r = 3.0 + (t % 4) as f32 * 1.4;
+            entities.push(json!({
+                "id": id,
+                "name": format!("Target {t}"),
+                "components": {
+                    "Transform": {"translation": [a.cos() * r, 1.0, a.sin() * r]},
+                    "Driver": {},
+                    "Body": {"kind": "kinematic", "shape": {"type": "sphere", "radius": 0.3}}
+                }
+            }));
+            targets.push(id);
+        }
+        for w in 0..16 {
+            let a = (w as f32) * std::f32::consts::TAU / 16.0 + 0.12;
+            entities.push(json!({
+                "id": format!("wall_{w:02}"),
+                "name": format!("Wall {w}"),
+                "components": {
+                    "Transform": {"translation": [a.cos() * 6.0, 1.0, a.sin() * 6.0]},
+                    "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.4, 1.5, 1.2]}}
+                }
+            }));
+        }
+        let mut agents = serde_json::Map::new();
+        for a in 0..96 {
+            let id = format!("npc_{a:03}");
+            let ang = (a as f32) * std::f32::consts::TAU / 96.0;
+            let r = 9.0 + (a % 5) as f32 * 1.2;
+            let yaw = (-ang.cos()).atan2(-ang.sin());
+            let q = glam::Quat::from_rotation_y(yaw).to_array();
+            entities.push(json!({
+                "id": id,
+                "name": format!("Npc {a}"),
+                "components": {
+                    "Transform": {"translation": [ang.cos() * r, 1.0, ang.sin() * r], "rotation": q},
+                    "Driver": {},
+                    "Body": {"kind": "kinematic", "shape": {"type": "sphere", "radius": 0.25}}
+                }
+            }));
+            agents.insert(
+                id,
+                json!({
+                    "profile": "guard",
+                    "targets": targets,
+                    "team": if a % 2 == 0 { "north" } else { "south" }
+                }),
+            );
+        }
+        let npc_cfg = json!({
+            "ambient": 0.15,
+            "sun": {"direction": [0.4, 1.0, 0.3], "intensity": 0.9, "distance": 30.0},
+            "lights": {
+                "l0": {"origin": [3.0, 3.0, 3.0], "intensity": 1.2, "radius": 14.0, "shadows": true},
+                "l1": {"origin": [-3.0, 3.0, -3.0], "intensity": 1.2, "radius": 14.0, "shadows": true},
+                "l2": {"origin": [3.0, 3.0, -3.0], "intensity": 1.0, "radius": 14.0, "shadows": true},
+                "l3": {"origin": [-3.0, 3.0, 3.0], "intensity": 1.0, "radius": 14.0, "shadows": true}
+            },
+            "profiles": {
+                "guard": {
+                    "forward": [0.0, 0.0, 1.0],
+                    "range": 25.0,
+                    "fov": 160.0,
+                    "hearing": 26.0,
+                    "obstruction": 0.35,
+                    "proximity": 4.0,
+                    "occlusion": true,
+                    "minExposure": 0.05
+                }
+            },
+            "agents": agents
+        });
+        p.game.play = Some(serde_json::from_value(json!({"npc": npc_cfg})).unwrap());
+        p.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": p.game.scene,
+            "entities": entities
+        }))
+        .unwrap();
+        p.validate().unwrap();
+        let npc_stage = crate::Stage::from_project(&p);
+        let npc_template = crate::Arcade::start(&p, &npc_stage, p.game.play.as_ref().unwrap()).unwrap();
+        let npc_ticks = 60u32;
+
+        // 3. Heavy animation rig evaluation: 128 articulated actors with IK, FBIK, constraints, expressions, inertialize
+        let (rig, keys) = build_articulated_rig();
+        let anim_actors = 128;
+        let anim_frames = 120;
+        let animations = build_actor_animations(anim_actors);
+
+        // Warm up the thread pool once before timing.
+        let _ = with_threads(8, || par_map_indexed(&(0..64).collect::<Vec<_>>(), 2, |i, &x| i + x));
+
+        let mut base_digests: Option<(String, String, String)> = None;
+        let mut base_times: Option<(f64, f64, f64, f64)> = None;
+        let mut rows = Vec::new();
+
+        for threads in [1usize, 2, 4, 8] {
+            let (phys_ms, phys_digest) = with_threads(threads, || {
+                let mut w = phys_template.clone();
+                let t0 = Instant::now();
+                let digests = step_multi_island(&mut w, &phys_terrain, phys_islands, phys_ticks);
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                (elapsed, digests.last().cloned().unwrap())
+            });
+
+            let (npc_ms, npc_digest) = with_threads(threads, || {
+                let mut g = npc_template.clone();
+                let t0 = Instant::now();
+                for tick in 1..=npc_ticks {
+                    g.sense_npc(&npc_stage, tick).unwrap();
+                    let sounds: Vec<crate::npc::Sound> = (0..8)
+                        .map(|s| crate::npc::Sound {
+                            category: "step".into(),
+                            source: Some(format!("target_{:02}", (tick as usize + s) % 24)),
+                            origin: None,
+                            intensity: 0.95,
+                            range: Some(22.0),
+                        })
+                        .collect();
+                    g.commit_npc(
+                        &npc_stage,
+                        Some(crate::npc::Changes {
+                            sounds,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                }
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                let digest = crate::fingerprint(g.npc.as_ref().unwrap());
+                (elapsed, digest)
+            });
+
+            let (anim_ms, anim_digest) = with_threads(threads, || {
+                let mut poses: Vec<Pose> = (0..anim_actors).map(|_| Pose::default()).collect();
+                let mut last_stats = Vec::new();
+                let t0 = Instant::now();
+                for frame in 0..anim_frames {
+                    let t_sec = (frame as f32) / 60.0;
+                    let playbacks: Vec<Playback<'_>> = animations
+                        .iter()
+                        .enumerate()
+                        .map(|(i, anim)| Playback {
+                            clip: Some(0),
+                            seconds: t_sec + (i as f32) * 0.017,
+                            speed: 1.0,
+                            looping: true,
+                            animation: Some(anim),
+                            model: glam::Mat4::from_translation(glam::Vec3::new(
+                                (i % 16) as f32 * 2.0,
+                                0.,
+                                (i / 16) as f32 * 2.0,
+                            )),
+                        })
+                        .collect();
+                    last_stats = rig.evaluate_batch(&keys, &playbacks, &mut poses);
+                }
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                (elapsed, pose_digest(&poses, &last_stats))
+            });
+
+            let total_ms = phys_ms + npc_ms + anim_ms;
+            let digests = (phys_digest, npc_digest, anim_digest);
+            if let Some(ref expected) = base_digests {
+                assert_eq!(digests.0, expected.0, "physics digest diverged at {threads} threads");
+                assert_eq!(digests.1, expected.1, "NPC digest diverged at {threads} threads");
+                assert_eq!(digests.2, expected.2, "animation digest diverged at {threads} threads");
+            } else {
+                base_digests = Some(digests);
+            }
+            let (b_phys, b_npc, b_anim, b_tot) = *base_times.get_or_insert((phys_ms, npc_ms, anim_ms, total_ms));
+            rows.push(json!({
+                "threads": threads,
+                "physicsMs": (phys_ms * 100.0).round() / 100.0,
+                "physicsSpeedup": ((b_phys / phys_ms) * 100.0).round() / 100.0,
+                "npcMs": (npc_ms * 100.0).round() / 100.0,
+                "npcSpeedup": ((b_npc / npc_ms) * 100.0).round() / 100.0,
+                "animationMs": (anim_ms * 100.0).round() / 100.0,
+                "animationSpeedup": ((b_anim / anim_ms) * 100.0).round() / 100.0,
+                "totalMs": (total_ms * 100.0).round() / 100.0,
+                "totalSpeedup": ((b_tot / total_ms) * 100.0).round() / 100.0
+            }));
+        }
+
+        let report = json!({
+            "workload": {
+                "physicsIslands": phys_islands,
+                "physicsBodies": phys_template.len(),
+                "physicsTicks": phys_ticks,
+                "npcAgents": 96,
+                "npcTargets": 24,
+                "npcTicks": npc_ticks,
+                "animationActors": anim_actors,
+                "animationFrames": anim_frames
+            },
+            "bitIdentical": true,
+            "results": rows
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    }
+}

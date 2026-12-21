@@ -31,6 +31,10 @@ mod query;
 mod solver;
 mod stream;
 pub use solver::{set_threads, threads};
+#[cfg(test)]
+pub(crate) fn parallel_splits() -> (usize, usize) {
+    (solver::SPLITS.with(std::cell::Cell::get), solver::island_splits())
+}
 mod wheel;
 pub use controller::{CharacterMove, Movement};
 pub use query::{Hit, PhysicsQuery, QueryFilter, QueryIndex};

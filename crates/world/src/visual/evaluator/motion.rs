@@ -804,7 +804,7 @@ pub struct Playback<'a> {
     pub animation: Option<&'a crate::visual::Animation>,
     pub model: Mat4,
 }
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct PoseStats {
     pub plants: usize,
     pub pelvis_drop: f32,
@@ -821,6 +821,148 @@ pub struct PoseStats {
     pub missing_clips: usize,
     /// Bones driven by a supplied physics pose.
     pub ragdoll: usize,
+}
+
+/// Minimum active actor poses before engaging parallel rig evaluation.
+const ANIM_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 12 };
+
+#[cfg(test)]
+thread_local! {
+    /// Batch pose evaluation passes this thread dispatched in parallel.
+    pub(crate) static EVAL_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn eval_splits() -> usize {
+    EVAL_SPLITS.with(std::cell::Cell::get)
+}
+
+/// One actor's read-only rig evaluation inputs for deterministic batch pose
+/// evaluation across native threads (or serial on `wasm32`).
+pub struct PoseJob<'a> {
+    pub rig: &'a Rig,
+    pub keys: &'a [Key],
+    pub playback: Playback<'a>,
+    pub blend: crate::visual::joints::Blend<'a>,
+}
+
+/// Evaluate independent actor poses in parallel on native when `jobs.len()`
+/// meets the parallel threshold, writing each actor into its own disjoint
+/// [`Pose`] slot and returning [`PoseStats`] in exact canonical index order.
+pub fn evaluate_poses(jobs: &[PoseJob<'_>], poses: &mut [Pose]) -> Vec<PoseStats> {
+    assert_eq!(
+        jobs.len(),
+        poses.len(),
+        "evaluate_poses requires matching jobs and poses lengths"
+    );
+    let len = jobs.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut stats = vec![PoseStats::default(); len];
+    if len >= ANIM_PARALLEL_THRESHOLD && crate::parallel::configured_threads() > 1 {
+        #[cfg(test)]
+        EVAL_SPLITS.with(|n| n.set(n.get() + 1));
+
+        let mut outputs: Vec<(&mut Pose, &mut PoseStats)> =
+            poses.iter_mut().zip(stats.iter_mut()).collect();
+        crate::parallel::par_for_each_mut_chunks(
+            &mut outputs,
+            ANIM_PARALLEL_THRESHOLD,
+            2,
+            |start, chunk| {
+                for (offset, (pose, stat)) in chunk.iter_mut().enumerate() {
+                    let job = &jobs[start + offset];
+                    **stat = job.rig.controlled_staged(
+                        job.keys,
+                        Playback {
+                            clip: job.playback.clip,
+                            seconds: job.playback.seconds,
+                            speed: job.playback.speed,
+                            looping: job.playback.looping,
+                            animation: job.playback.animation,
+                            model: job.playback.model,
+                        },
+                        pose,
+                        job.blend,
+                    );
+                }
+            },
+        );
+        return stats;
+    }
+    for ((job, pose), stat) in jobs.iter().zip(poses.iter_mut()).zip(stats.iter_mut()) {
+        *stat = job.rig.controlled_staged(
+            job.keys,
+            Playback {
+                clip: job.playback.clip,
+                seconds: job.playback.seconds,
+                speed: job.playback.speed,
+                looping: job.playback.looping,
+                animation: job.playback.animation,
+                model: job.playback.model,
+            },
+            pose,
+            job.blend,
+        );
+    }
+    stats
+}
+
+impl Rig {
+    /// Evaluate a batch of independent actors sharing this rig in deterministic
+    /// canonical index order (parallel on native when above threshold).
+    pub fn evaluate_batch(
+        &self,
+        keys: &[Key],
+        playbacks: &[Playback<'_>],
+        poses: &mut [Pose],
+    ) -> Vec<PoseStats> {
+        let jobs: Vec<PoseJob<'_>> = playbacks
+            .iter()
+            .map(|p| PoseJob {
+                rig: self,
+                keys,
+                playback: Playback {
+                    clip: p.clip,
+                    seconds: p.seconds,
+                    speed: p.speed,
+                    looping: p.looping,
+                    animation: p.animation,
+                    model: p.model,
+                },
+                blend: Default::default(),
+            })
+            .collect();
+        evaluate_poses(&jobs, poses)
+    }
+
+    /// Evaluate a batch of independent actors sharing this rig with per-actor
+    /// staged joint blends, in deterministic canonical index order.
+    pub fn evaluate_batch_staged(
+        &self,
+        keys: &[Key],
+        items: &[(Playback<'_>, crate::visual::joints::Blend<'_>)],
+        poses: &mut [Pose],
+    ) -> Vec<PoseStats> {
+        let jobs: Vec<PoseJob<'_>> = items
+            .iter()
+            .map(|(p, blend)| PoseJob {
+                rig: self,
+                keys,
+                playback: Playback {
+                    clip: p.clip,
+                    seconds: p.seconds,
+                    speed: p.speed,
+                    looping: p.looping,
+                    animation: p.animation,
+                    model: p.model,
+                },
+                blend: *blend,
+            })
+            .collect();
+        evaluate_poses(&jobs, poses)
+    }
 }
 
 impl Rig {

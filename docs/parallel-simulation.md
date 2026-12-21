@@ -133,7 +133,7 @@ A worker holds one run at a time. Its size is estimated as 52 copies of the seri
 
 ## Threads and panics
 
-A run holds a script session and cannot move between threads, so no run is ever shared. The calling thread reads the ledger and every program it names from the journal, checks the plan against the rebuilt base run, and hands plain data to scoped worker threads. All threading is in the `engine` crate. The `world` crate has none.
+A run holds a script session and cannot move between threads, so no run is ever shared. The calling thread reads the ledger and every program it names from the journal, checks the plan against the rebuilt base run, and hands plain data to scoped worker threads. Sweep-level threading lives in the `engine` crate, while intra-tick world parallelism lives in `crates/world/src/parallel.rs` (see [Intra-tick world parallelism](#intra-tick-world-parallelism) below). Because `world`'s persistent worker pool serializes outer dispatches, concurrent `run.sweep` workers never oversubscribe the machine.
 
 In test and development builds a panic inside a variant is caught. That variant reports `failed` and the rest continue. Release builds are compiled with `panic = "abort"`, so a panic there ends the process: an inline sweep takes the calling process down and a job's worker exits, leaving the job `interrupted` until `job.wait` restarts it. Script errors, rejected interventions and invariant failures are ordinary results in every build and never panic.
 
@@ -177,4 +177,58 @@ The Rust tests run a queued sweep on a thread inside the test process. The comma
 ./scripts/with-env cargo test --locked -p engine --lib runner::
 ./scripts/with-env cargo test --locked -p world --lib
 ./scripts/with-env cargo test --locked --workspace --no-fail-fast
+```
+
+## Intra-tick world parallelism
+
+In addition to multi-variant `run.sweep` parallelism in `engine`, the `world` crate parallelizes independent read-only and disjoint-mutable work **within a single simulation tick** on native targets while preserving **100% bit-identical digests, physics states, NPC facts/stats/traces, animation poses, and replay recordings** across `1, 2, 4, 8, ...` native threads and WebAssembly (`wasm32-unknown-unknown`).
+
+### Deterministic worker pool (`crates/world/src/parallel.rs`)
+
+- **Zero external dependencies:** built strictly on Rust's standard library (`std::thread`, `std::sync::{Arc, Condvar, Mutex, OnceLock}`, `std::sync::atomic`). No external runtime crates (such as `rayon`) are added to the locked workspace.
+- **Persistent bounded spin-before-park pool:** worker threads (`pe-world-1..N`, capped at `MAX_THREADS = 16`) are spawned lazily on first parallel dispatch and reused across 60 Hz ticks so substeps never pay OS `pthread_create` latency. A single packed atomic state word `(epoch << 5) | active_pool_workers` paired with a short spin loop (~1024 `spin_loop` iterations) before parking on a `Condvar` wakes workers in sub-microsecond latency across consecutive substeps while parking cleanly to 0% CPU when idle.
+- **Re-entrancy & panic safety:** thread-local `IN_PARALLEL_SCOPE` forces any nested parallel call onto the inline serial path (preventing self-deadlock and nested oversubscription). Worker panics are caught with `catch_unwind`, synchronized before the caller's stack frame exits, and resumed on the caller thread.
+- **Configuration & WebAssembly parity:**
+  - Native thread count precedence: scoped thread-local override `parallel::with_threads(n, f)` (race-free deterministic testing) → process-wide `parallel::set_threads(n)` / `physics::set_threads(n)` → `PSYCHOENGINE_WORLD_THREADS` environment variable → `std::thread::available_parallelism().clamp(1, 16)`.
+  - On `wasm32-unknown-unknown`, all thread spawning is compiled out under `#[cfg(not(target_arch = "wasm32"))]` and `configured_threads()` always returns `1`, executing the identical serial path.
+  - Work-item thresholds gate every subsystem so small scenes pay zero synchronization overhead.
+
+### Parallelized subsystems vs. serial boundaries
+
+| Subsystem | Parallel phase (native above threshold) | Serial phase & bit-parity guarantee |
+| --- | --- | --- |
+| **Physics (`crates/world/src/physics/`)** | Narrowphase contact patch evaluation (`Scene::examine`), CCD swept pair casts (`Scene::travel`), **connected-component dynamic island solving** (`solve_islands_parallel` via Union-Find where static/kinematic bodies never merge islands, LPT-sorted for dynamic claiming), half-kick integration (for 1024+ bodies), and batched read-only `MoveAndSlide` / `Wheel` sweeps against immutable `FrameTree` / `QueryIndex`. | Broadphase pair sorting, warm-start initialization, post-solve support tie-breaking, impulse accumulation, and snapshot publication run in exact canonical body/pair/joint order. Within each island, `JointRow` and `ContactRow` preserve exact global canonical order; non-dynamic bodies have zero inverse mass and zero inverse inertia, so independent islands commute bit-for-bit with single-threaded Gauss–Seidel. |
+| **NPC perception (`crates/world/src/npc/perception.rs`)** | `Storage::observe` runs read-only per-agent FOV/range/proximity/occlusion/exposure/atmosphere sweeps across due agents against one shared immutable `QueryIndex` (with chunk-local target exposure caches). `Storage::emit` evaluates per-listener sound attenuation and occlusion raycasts in parallel. | `observe` commits views, probes, heard queues, and `Stats` in exact canonical group/agent order, deduplicating `stats.light_rays` via a canonical `seen_lights` set so light ray counts match the single-threaded cache identically. `emit` validates sounds serially first and applies `pending` pushes and `trim_sounds` in canonical order. |
+| **Animation & rig evaluation (`crates/world/src/visual/`)** | `evaluator::evaluate_poses`, `Rig::evaluate_batch`, `Rig::evaluate_batch_staged`, and `ClipSamples::sample_batch` evaluate independent actor skeletons (clips, fades, C² quintic inertialization, layers, morphs, facial expressions, foot planting, look-at, 2-bone IK, FBIK, rig constraints, ragdoll blend, joint palettes) into disjoint `&mut Pose` slots. `animation.rs` also parallelizes `advance_animations`, `interpolate_batch`, and `Timelines::evaluate_markers_batch`. | `ClipSamples::sample_batch` assigns cache hit/population slots in canonical index order before parallel evaluation and fills cache entries/reused outputs in exact index order. All batch APIs return `PoseStats` and outputs in exact input index order. |
+| **SDK read-phase (`crates/world/src/sdk/dispatch.rs`)** | `Turn::new` parallelizes pending contact JSON projection and bound animated actor marker extraction. `Turn::frame` parallelizes pure read-only behavior batch row assembly (`Turn::row`) for `batch: true` modules (up to 128 owners per frame). | **Psychoscript VM execution** (`rules.bounded` / `rules.timed_frame`), pool handle reservation, and transactional `commit::Changeset::apply` remain **strictly serial** in canonical `(priority, module, owner)` order because the Psychoscript VM is `!Send` and state writes must commit atomically. |
+| **Formation simulation (`crates/world/src/sim.rs`)** | `State::steer` parallelizes target selection and independent per-formation steering, A* `nav.path` queries, obstacle separation, and compression checks (snapshotting immutable `g.center` first). `State::plans` precomputes multi-group `Move`/`Regroup` paths in parallel. `State::resolve` evaluates per-pair contest distributions in parallel. | Events, contest damage hits, unit gestures, trace contributions, morale updates, and elimination checks commit in exact canonical formation/pair/unit index order. |
+
+### Intra-tick benchmark
+
+Run the release benchmark (which also asserts exact bit-identical digests across `threads = 1, 2, 4, 8`):
+
+```sh
+./scripts/with-env cargo test --locked --release -p world --features compiler --lib parallel::tests::benchmark -- --ignored --nocapture
+```
+
+Measured on Apple silicon (`--release`, `bitIdentical: true` across all thread counts) on a combined workload of:
+- **Physics:** 24 independent islands (272 bodies: box stacks, hinged/cone-twist/ball jointed chains, bouncing spheres/capsules, 8 wheeled chassis, 8 `MoveAndSlide` characters) × 150 ticks (`substeps = 2`, `iterations = 8`)
+- **NPC perception:** 96 agents observing 24 targets across 16 static LOS occluders + directional sun + 4 shadow-casting lights + 8 emitted sounds/tick × 60 ticks
+- **Animation rig evaluation:** 128 articulated 19-bone rigs (transitions, inertialization, additive/masked layers, look-at, 2-bone IK, FBIK with bone limits, 4 rig constraints, morphs, facial expressions) × 120 frames
+
+| Threads | Physics (ms) | Physics speed-up | NPC perception (ms) | NPC speed-up | Animation rigs (ms) | Animation speed-up | Combined total (ms) | Total speed-up |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 270.76 | 1.00× | 567.16 | 1.00× | 176.75 | 1.00× | 1014.66 | 1.00× |
+| 2 | 246.55 | 1.10× | 312.68 | 1.81× | 99.03 | 1.78× | 658.26 | 1.54× |
+| 4 | 214.03 | 1.27× | 182.10 | 3.11× | 52.95 | 3.34× | 449.08 | 2.26× |
+| 8 | 238.79 | 1.13× | 114.60 | 4.95× | 32.35 | 5.46× | 385.73 | 2.63× |
+
+On this 272-body physics scene (~1.8 ms/tick single-threaded), many islands settle and sleep mid-run while serial bookkeeping (`BTreeMap` body snapshots, broadphase sorting, contact event diffs, and periodic JSON fingerprints) forms Amdahl's serial floor (~1.27× at 4 threads). Compute-heavy per-agent workloads scale strongly up to 8 threads (**4.95×** on NPC raycast/shadow perception and **5.46×** on full articulated rig/IK/FBIK evaluation), yielding **2.63×** overall speedup with zero digest divergence.
+
+### Intra-tick determinism tests
+
+```sh
+./scripts/with-env cargo test --locked -p world --features compiler --lib parallel
+./scripts/with-env cargo test --locked -p world --features compiler --lib physics::tests::joint_tests::every_joint_kind_ignores_the_contact_thread_count
+./scripts/with-env cargo test --locked -p world --features compiler --lib physics::tests::ragdoll_tests::thread_count_never_changes_a_result
 ```

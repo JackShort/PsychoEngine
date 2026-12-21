@@ -12,6 +12,15 @@ const REST: f64 = 0.0005;
 const JOINT_SWEEPS: usize = 3;
 /// How far past a limit a loaded stop may rest, in metres or radians.
 const LIMIT_SLOP: f64 = 0.0002;
+/// Minimum total constraint rows across at least 2 dynamic islands before
+/// engaging parallel island solving.
+const ISLAND_WORK_THRESHOLD: usize = if cfg!(debug_assertions) { 8 } else { 32 };
+
+#[cfg(test)]
+thread_local! {
+    /// Constraint passes this thread solved across parallel dynamic islands.
+    pub(crate) static ISLAND_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone)]
 struct Axis {
@@ -618,6 +627,9 @@ pub(super) fn solve(
         }
     }
     if !contacts.is_empty() || !joints.is_empty() {
+        if solve_islands_parallel(scene, bodies, seen, memory, warm_start, &mut joints, &mut contacts) {
+            return finish_solve(scene, bodies);
+        }
         for _ in 0..scene.config.iterations {
             // Angular rows are strongly coupled to the pin through the two
             // bodies: a stop turns a limb about its own centre and the pin
@@ -664,6 +676,10 @@ pub(super) fn solve(
             obs.impulse += contact.normal.impulse;
         }
     }
+    finish_solve(scene, bodies)
+}
+
+fn finish_solve(scene: &Scene, bodies: &mut [Rigid]) -> Result<()> {
     let held = scene.held(bodies);
     for (i, r) in bodies.iter_mut().enumerate() {
         if r.sleeping
@@ -677,4 +693,246 @@ pub(super) fn solve(
         r.correct()?;
     }
     Ok(())
+}
+
+/// Connected dynamic-body island solved independently with bit-exact parity.
+struct Island<'a> {
+    dynamic_globals: Vec<usize>,
+    static_globals: Vec<usize>,
+    bodies: Vec<Rigid<'a>>,
+    joints: Vec<JointRow>,
+    contacts: Vec<(usize, ContactRow)>,
+    weight: usize,
+}
+
+impl<'a> Island<'a> {
+    fn local_index(&mut self, global: usize, all: &[Rigid<'a>], dyn_local: &[usize]) -> usize {
+        if all[global].dynamic() {
+            return dyn_local[global];
+        }
+        if let Some(pos) = self.static_globals.iter().position(|&g| g == global) {
+            return self.dynamic_globals.len() + pos;
+        }
+        let idx = self.bodies.len();
+        self.static_globals.push(global);
+        self.bodies.push(all[global].clone());
+        idx
+    }
+}
+
+/// Partition dynamic bodies, joints, and contacts into independent connected
+/// components (static/kinematic bodies never merge islands) and solve islands
+/// in parallel when at least 2 islands exist and total work exceeds threshold.
+///
+/// Every island keeps the exact global canonical order of its `JointRow`s and
+/// `ContactRow`s, and non-dynamic bodies are read-only (zero inverse mass and
+/// zero inverse inertia), so every floating-point operation executes in the
+/// exact same sequence as single-threaded Gauss–Seidel.
+fn solve_islands_parallel<'a>(
+    scene: &Scene,
+    bodies: &mut [Rigid<'a>],
+    seen: &mut Observations,
+    memory: &mut Memory,
+    warm_start: bool,
+    joints: &mut Vec<JointRow>,
+    contacts: &mut Vec<ContactRow>,
+) -> bool {
+    let total_rows = contacts.len() + joints.len();
+    if crate::parallel::configured_threads() <= 1 || total_rows < ISLAND_WORK_THRESHOLD {
+        return false;
+    }
+
+    let n = bodies.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut active = vec![false; n];
+    let mut unite = |(i, j): Pair| {
+        let di = bodies[i].dynamic();
+        let dj = bodies[j].dynamic();
+        if di {
+            active[i] = true;
+        }
+        if dj {
+            active[j] = true;
+        }
+        if di && dj {
+            let a = root(&mut parent, i);
+            let b = root(&mut parent, j);
+            if a != b {
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    };
+    for j in joints.iter() {
+        unite(j.pair);
+    }
+    for c in contacts.iter() {
+        unite(c.pair);
+    }
+
+    let mut root_to_island = vec![usize::MAX; n];
+    let mut island_count = 0usize;
+    for i in 0..n {
+        if active[i] {
+            let r = root(&mut parent, i);
+            if root_to_island[r] == usize::MAX {
+                root_to_island[r] = island_count;
+                island_count += 1;
+            }
+        }
+    }
+    if island_count < 2 {
+        return false;
+    }
+
+    let mut dyn_counts = vec![0usize; island_count];
+    for i in 0..n {
+        if active[i] {
+            dyn_counts[root_to_island[root(&mut parent, i)]] += 1;
+        }
+    }
+    let mut joint_counts = vec![0usize; island_count];
+    for row in joints.iter() {
+        let (i, j) = row.pair;
+        let dyn_end = if bodies[i].dynamic() { i } else { j };
+        joint_counts[root_to_island[root(&mut parent, dyn_end)]] += 1;
+    }
+    let mut contact_counts = vec![0usize; island_count];
+    for row in contacts.iter() {
+        let (i, j) = row.pair;
+        let dyn_end = if bodies[i].dynamic() { i } else { j };
+        contact_counts[root_to_island[root(&mut parent, dyn_end)]] += 1;
+    }
+
+    let mut islands: Vec<Island<'a>> = (0..island_count)
+        .map(|id| Island {
+            dynamic_globals: Vec::with_capacity(dyn_counts[id]),
+            static_globals: Vec::with_capacity(2),
+            bodies: Vec::with_capacity(dyn_counts[id] + 2),
+            joints: Vec::with_capacity(joint_counts[id]),
+            contacts: Vec::with_capacity(contact_counts[id]),
+            weight: 0,
+        })
+        .collect();
+    let mut dyn_local = vec![usize::MAX; n];
+    for i in 0..n {
+        if active[i] {
+            let id = root_to_island[root(&mut parent, i)];
+            let island = &mut islands[id];
+            dyn_local[i] = island.bodies.len();
+            island.dynamic_globals.push(i);
+            island.bodies.push(bodies[i].clone());
+        }
+    }
+
+    let num_contacts = contacts.len();
+    for mut row in std::mem::take(joints) {
+        let (i, j) = row.pair;
+        let dyn_end = if bodies[i].dynamic() { i } else { j };
+        let id = root_to_island[root(&mut parent, dyn_end)];
+        let island = &mut islands[id];
+        let li = island.local_index(i, bodies, &dyn_local);
+        let lj = island.local_index(j, bodies, &dyn_local);
+        row.pair = (li, lj);
+        island.joints.push(row);
+    }
+    for (orig_idx, mut row) in std::mem::take(contacts).into_iter().enumerate() {
+        let (i, j) = row.pair;
+        let dyn_end = if bodies[i].dynamic() { i } else { j };
+        let id = root_to_island[root(&mut parent, dyn_end)];
+        let island = &mut islands[id];
+        let li = island.local_index(i, bodies, &dyn_local);
+        let lj = island.local_index(j, bodies, &dyn_local);
+        row.pair = (li, lj);
+        island.contacts.push((orig_idx, row));
+    }
+
+    for island in &mut islands {
+        island.weight = island.contacts.len() + island.joints.len() * 3;
+    }
+    // Longest Processing Time first for optimal dynamic work claiming.
+    islands.sort_unstable_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| a.dynamic_globals.first().cmp(&b.dynamic_globals.first()))
+    });
+
+    #[cfg(test)]
+    ISLAND_SPLITS.with(|n| n.set(n.get() + 1));
+
+    let iterations = scene.config.iterations;
+    crate::parallel::par_for_each_mut_dynamic(&mut islands, 2, |_, island| {
+        for _ in 0..iterations {
+            for group in island.joints.chunk_by_mut(|x, y| x.joint == y.joint) {
+                let (a, b) = pair_mut(&mut island.bodies, group[0].pair);
+                let sweeps = if group.len() > 3 { JOINT_SWEEPS } else { 1 };
+                for _ in 0..sweeps {
+                    for joint in group.iter_mut() {
+                        joint.row.solve(a, b);
+                    }
+                }
+            }
+            for (_, contact) in &mut island.contacts {
+                let (a, b) = pair_mut(&mut island.bodies, contact.pair);
+                contact.solve(a, b);
+            }
+        }
+    });
+
+    // Scatter disjoint dynamic body states back deterministically and collect
+    // joint/contact post-solve updates without cloning `Rigid`.
+    let mut contact_post: Vec<Option<(Pair, Axis, f64)>> = (0..num_contacts).map(|_| None).collect();
+    for island in islands {
+        let dyn_len = island.dynamic_globals.len();
+        let mut body_iter = island.bodies.into_iter();
+        for &global_idx in &island.dynamic_globals {
+            bodies[global_idx] = body_iter.next().expect("dynamic body slot");
+        }
+        for &global_idx in &island.static_globals {
+            let static_body = body_iter.next().expect("static body slot");
+            if !static_body.sleeping && bodies[global_idx].sleeping {
+                bodies[global_idx].wake();
+            }
+        }
+        for joint in island.joints {
+            let axis = &joint.row.axis;
+            match joint.role {
+                Role::Motor => memory.motors[joint.joint] += joint.row.impulse,
+                Role::Rigid if warm_start => {
+                    let [push, twist] = &mut memory.impulses[joint.joint];
+                    *push += axis.n * joint.row.impulse;
+                    if axis.n == V::ZERO {
+                        *twist += axis.ra * joint.row.impulse;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let global = |local: usize| {
+            if local < dyn_len {
+                island.dynamic_globals[local]
+            } else {
+                island.static_globals[local - dyn_len]
+            }
+        };
+        for (orig_idx, contact) in island.contacts {
+            let pair = (global(contact.pair.0), global(contact.pair.1));
+            contact_post[orig_idx] = Some((pair, contact.normal.axis, contact.normal.impulse));
+        }
+    }
+
+    // Commit contact support marks and accumulated pair impulses in exact
+    // canonical contact order.
+    for item in contact_post {
+        let (pair @ (i, j), axis, impulse) = item.expect("every contact index populated");
+        let (a, b) = pair_mut(bodies, pair);
+        if axis.speed(a, b) <= 0.10 {
+            let y = axis.n.y;
+            a.mark_support(j, y);
+            b.mark_support(i, -y);
+        }
+        if let Some(obs) = seen.0.get_mut(&pair) {
+            obs.impulse += impulse;
+        }
+    }
+    true
 }

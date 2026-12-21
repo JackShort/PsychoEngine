@@ -1,11 +1,12 @@
 //! Kinematic locomotion. The exact same procedure serves a preview query and a
 //! queued BodyAction, so a navigation planner can exercise the real controller.
 use super::geometry::Collider;
-use super::query::ScanTime;
+use super::query::{FrameTree, ScanTime};
 use super::*;
 
 const SKIN: f64 = 0.00012;
 const MAX_HITS: usize = 16;
+const MOVE_PARALLEL_THRESHOLD: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -94,9 +95,16 @@ struct FrameStep {
     end_q: Q,
 }
 
+#[derive(Clone, Copy)]
+enum MoveIndex<'a> {
+    None,
+    Frame(&'a FrameQueries),
+    Shared(&'a FrameTree),
+}
+
 struct Controller<'a> {
     physics: &'a Physics,
-    cache: Option<&'a FrameQueries>,
+    cache: MoveIndex<'a>,
     entry: &'a Entry,
     facing: Q,
     up: V,
@@ -122,9 +130,12 @@ impl<'a> Controller<'a> {
             p,
             q,
         };
-        let time = self.cache.map_or(time, |cache| {
-            ScanTime::Frame(cache, matches!(time, ScanTime::Target))
-        });
+        let target = matches!(time, ScanTime::Target);
+        let time = match self.cache {
+            MoveIndex::None => time,
+            MoveIndex::Frame(cache) => ScanTime::Frame(cache, target),
+            MoveIndex::Shared(tree) => ScanTime::SharedTree(tree, target),
+        };
         let hits = self
             .physics
             .scan(self.terrain, shape, d, &self.filter, time, |hit| {
@@ -459,6 +470,16 @@ impl Physics {
         request: &CharacterMove,
         cache: Option<&FrameQueries>,
     ) -> Result<Movement> {
+        let index = cache.map_or(MoveIndex::None, MoveIndex::Frame);
+        self.move_with_index(terrain, id, request, index)
+    }
+    fn move_with_index(
+        &self,
+        terrain: &Terrain,
+        id: &str,
+        request: &CharacterMove,
+        cache: MoveIndex<'_>,
+    ) -> Result<Movement> {
         request.validate()?;
         if let Some(plane) = self.config().plane {
             plane.linear(request.displacement)?;
@@ -514,19 +535,41 @@ impl Physics {
         .plan()
     }
     pub(super) fn moves(&self, terrain: &Terrain) -> Result<BTreeMap<String, Movement>> {
-        let cache = FrameQueries::default();
-        self.0
+        let movers: Vec<(&String, &CharacterMove)> = self
+            .0
             .bodies
             .iter()
             .filter_map(|(id, e)| {
                 let request = e.controller.as_ref()?;
-                if !e.pose.enabled {
-                    return None;
-                }
-                Some(
-                    self.move_with_cache(terrain, id, request, Some(&cache))
-                        .map(|m| (id.clone(), m)),
-                )
+                e.pose.enabled.then_some((id, request))
+            })
+            .collect();
+        if movers.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if movers.len() >= MOVE_PARALLEL_THRESHOLD && crate::parallel::configured_threads() > 1 {
+            let tree = (self.len() >= 32).then(|| FrameTree::build(self));
+            let tree_ref = tree.as_ref();
+            let solved = crate::parallel::par_try_map_indexed(
+                &movers,
+                MOVE_PARALLEL_THRESHOLD,
+                |_, &(id, request)| {
+                    let index = tree_ref.map_or(MoveIndex::None, MoveIndex::Shared);
+                    self.move_with_index(terrain, id, request, index)
+                },
+            )?;
+            let mut out = BTreeMap::new();
+            for ((id, _), movement) in movers.into_iter().zip(solved) {
+                out.insert(id.clone(), movement);
+            }
+            return Ok(out);
+        }
+        let cache = FrameQueries::default();
+        movers
+            .into_iter()
+            .map(|(id, request)| {
+                self.move_with_cache(terrain, id, request, Some(&cache))
+                    .map(|m| (id.clone(), m))
             })
             .collect()
     }

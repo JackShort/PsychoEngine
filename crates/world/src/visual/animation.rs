@@ -980,6 +980,44 @@ impl Transition {
     }
 }
 
+/// Advance animation playback clocks for all unlocked actors.
+///
+/// Parallelizes across disjoint mutable [`Presentation`] entries when actor
+/// count exceeds threshold; results are bit-identical across all thread counts.
+pub fn advance_animations(
+    poses: &mut BTreeMap<String, Presentation>,
+    locked: Option<&std::collections::BTreeSet<String>>,
+) {
+    let threshold = if cfg!(test) { 8 } else { 64 };
+    if poses.len() >= threshold && crate::parallel::configured_threads() > 1 {
+        let mut refs: Vec<&mut Presentation> = poses
+            .iter_mut()
+            .filter(|(id, _)| locked.is_none_or(|set| !set.contains(*id)))
+            .map(|(_, pose)| pose)
+            .collect();
+        crate::parallel::par_for_each_mut_chunks(&mut refs, threshold, 16, |_, chunk| {
+            for pose in chunk.iter_mut() {
+                pose.advance_animation();
+            }
+        });
+        return;
+    }
+    for (id, pose) in poses.iter_mut() {
+        if locked.is_none_or(|set| !set.contains(id)) {
+            pose.advance_animation();
+        }
+    }
+}
+
+/// Deterministically interpolate animation states for a batch of actors at
+/// subframe fraction `t`, returning results in exact input index order.
+pub fn interpolate_batch(pairs: &[(&Presentation, &Presentation)], t: f32) -> Vec<Option<Animation>> {
+    let threshold = if cfg!(test) { 4 } else { 16 };
+    crate::parallel::par_map_indexed(pairs, threshold, |_, &(current, old)| {
+        interpolate(current, old, t)
+    })
+}
+
 pub fn interpolate(current: &Presentation, old: &Presentation, t: f32) -> Option<Animation> {
     let mut pose = current.animation.clone()?;
     pose.subframe(current, old, t);
@@ -1404,6 +1442,38 @@ impl Timelines {
         actor["rootDelta"] = json!(world.to_array());
         actor["markers"] = json!(events);
         Ok(())
+    }
+
+    /// Evaluate non-empty marker lists for a batch of actors in exact canonical
+    /// input order (parallel on native when above threshold).
+    pub fn evaluate_markers_batch(
+        &self,
+        actors: &[&str],
+        poses: &BTreeMap<String, Presentation>,
+        previous: &BTreeMap<String, Presentation>,
+    ) -> Result<Vec<(String, Value)>> {
+        self.check()?;
+        let threshold = if cfg!(test) { 4 } else { 16 };
+        let eval_one = |id: &str| -> Result<Option<(String, Value)>> {
+            if !self.has_actor(id) {
+                return Ok(None);
+            }
+            let Some(pose) = poses.get(id) else {
+                return Ok(None);
+            };
+            let mut tmp = json!({});
+            if let Some(a) = &pose.animation {
+                tmp["animation"] = json!(a);
+            }
+            self.decorate(id, &mut tmp, previous.get(id), pose)?;
+            let markers = tmp
+                .get("markers")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                .cloned();
+            Ok(markers.map(|m| (id.to_owned(), m)))
+        };
+        let results = crate::parallel::par_try_map_indexed(actors, threshold, |_, &id| eval_one(id))?;
+        Ok(results.into_iter().flatten().collect())
     }
 }
 impl Binding {

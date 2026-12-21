@@ -30,6 +30,7 @@ fn rotation(q: Q) -> [f32; 4] {
     q.to_array().map(|x| snap(x, 8388608.))
 }
 
+#[derive(Clone)]
 struct Rigid<'a> {
     id: &'a str,
     body: &'a SharedBody,
@@ -443,12 +444,16 @@ struct Witnessed {
 }
 
 /// Least contact generation worth a worker thread of its own, counted in
-/// round pairs. Tests use a small share so a few bodies reach many workers.
-const WORKER_LOAD: usize = if cfg!(test) { 64 } else { 4096 };
+/// round pairs. Debug test builds use a small share so a few bodies reach many
+/// workers, while release builds amortize dispatch cleanly.
+const WORKER_LOAD: usize = if cfg!(debug_assertions) { 64 } else { 128 };
+/// Minimum CCD candidate pairs before parallelizing swept cast tests.
+const CCD_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 8 } else { 64 };
+/// Minimum body count before parallelizing half-step kick integration.
+const KICK_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 256 } else { 1024 };
 /// A pair involving a box, hull, mesh or compound costs about this many
 /// pairs of spheres and capsules.
 const POLYHEDRAL: usize = 16;
-static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 thread_local! {
     /// Contact passes this thread split between workers, so a test can show
@@ -456,26 +461,22 @@ thread_local! {
     pub(super) static SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Set how many threads may generate contacts, for every world in the
-/// process. Zero, the default, uses the machine's cores up to eight. The
-/// count changes speed only: every result is bit for bit the same, and
+#[cfg(test)]
+pub(super) fn island_splits() -> usize {
+    constraints::ISLAND_SPLITS.with(std::cell::Cell::get)
+}
+
+/// Set how many threads may step physics, for every world in the process.
+/// Zero, the default, uses the machine's cores (or `PSYCHOENGINE_WORLD_THREADS`).
+/// The count changes speed only: every result is bit for bit the same, and
 /// WebAssembly always uses one.
 pub fn set_threads(count: usize) {
-    THREADS.store(count, std::sync::atomic::Ordering::Relaxed);
+    crate::parallel::set_threads(count);
 }
 
 /// The thread count in effect.
 pub fn threads() -> usize {
-    if cfg!(target_arch = "wasm32") {
-        return 1;
-    }
-    match THREADS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => {
-            static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
-        }
-        n => n.min(64),
-    }
+    crate::parallel::configured_threads()
 }
 
 fn pose_bits(r: &Rigid) -> [u64; 7] {
@@ -660,21 +661,14 @@ impl<'a> Scene<'a> {
             .sum::<usize>();
         let workers = threads().min(load / WORKER_LOAD);
         #[cfg(not(target_arch = "wasm32"))]
-        if workers > 1 {
+        if workers > 1 && fresh.len() > 1 {
             #[cfg(test)]
             SPLITS.with(|n| n.set(n.get() + 1));
-            let size = fresh.len().div_ceil(workers);
             let pairs = &*patches;
-            let work = |chunk: &[usize]| chunk.iter().map(|&k| self.patch(bodies, pairs[k].pair)).collect::<Vec<_>>();
-            let mut chunks = fresh.chunks(size);
-            let first = chunks.next().unwrap_or_default();
-            let found = std::thread::scope(|scope| {
-                let spawned = chunks.map(|chunk| scope.spawn(move || work(chunk))).collect::<Vec<_>>();
-                let mut found = vec![work(first)];
-                found.extend(spawned.into_iter().map(|h| h.join().expect("a contact worker panicked")));
-                found
+            let found = crate::parallel::with_threads(workers, || {
+                crate::parallel::par_map_indexed(fresh, 2, |_, &k| self.patch(bodies, pairs[k].pair))
             });
-            for (&k, patch) in fresh.iter().zip(found.into_iter().flatten()) {
+            for (&k, patch) in fresh.iter().zip(found) {
                 patches[k].patch = patch;
             }
             return;
@@ -718,23 +712,43 @@ impl<'a> Scene<'a> {
             let mut fraction = 1.;
             if ccd {
                 let mut touches = vec![];
-                for pair @ (i, j) in self.candidates(bodies, Some(left))? {
+                let candidates = self.candidates(bodies, Some(left))?;
+                let eval_cast = |pair @ (i, j): Pair| -> Option<(Pair, Cast, bool, bool)> {
                     let a = &bodies[i];
                     let b = &bodies[j];
                     if a.v == b.v && a.w == V::ZERO && b.w == V::ZERO {
-                        continue;
+                        return None;
                     }
-                    let Some(hit) = self.cast(bodies, pair, left) else {
-                        continue;
-                    };
+                    let hit = self.cast(bodies, pair, left)?;
                     if hit.fraction <= 1e-10 {
-                        continue;
+                        return None;
                     }
                     let sensor = a.body.sensor || b.body.sensor;
-                    if sensor || (!a.dynamic() && !b.dynamic()) {
-                        touches.push((pair, hit, sensor));
-                    } else if hit.fraction < fraction {
-                        fraction = hit.fraction;
+                    let passthrough = sensor || (!a.dynamic() && !b.dynamic());
+                    Some((pair, hit, sensor, passthrough))
+                };
+                if candidates.len() >= CCD_PARALLEL_THRESHOLD && threads() > 1 {
+                    let hits = crate::parallel::par_map_indexed(
+                        &candidates,
+                        CCD_PARALLEL_THRESHOLD,
+                        |_, &pair| eval_cast(pair),
+                    );
+                    for (pair, hit, sensor, passthrough) in hits.into_iter().flatten() {
+                        if passthrough {
+                            touches.push((pair, hit, sensor));
+                        } else if hit.fraction < fraction {
+                            fraction = hit.fraction;
+                        }
+                    }
+                } else {
+                    for pair in candidates {
+                        if let Some((pair, hit, sensor, passthrough)) = eval_cast(pair) {
+                            if passthrough {
+                                touches.push((pair, hit, sensor));
+                            } else if hit.fraction < fraction {
+                                fraction = hit.fraction;
+                            }
+                        }
                     }
                 }
                 for (pair, hit, sensor) in touches {
@@ -999,6 +1013,26 @@ pub(super) fn step(
                 } else {
                     r.kick(gravity, terrain, f64::from(water_y), dt)?;
                 }
+            }
+        } else if bodies.len() >= KICK_PARALLEL_THRESHOLD && threads() > 1 {
+            let mut errs: Vec<Option<String>> = vec![None; bodies.len()];
+            let water_f = f64::from(water_y);
+            let mut pairs: Vec<(&mut Rigid, &mut Option<String>)> =
+                bodies.iter_mut().zip(errs.iter_mut()).collect();
+            crate::parallel::par_for_each_mut_chunks(
+                &mut pairs,
+                KICK_PARALLEL_THRESHOLD,
+                32,
+                |_, chunk| {
+                    for (r, err) in chunk.iter_mut() {
+                        if let Err(e) = r.kick(gravity, terrain, water_f, dt) {
+                            **err = Some(e);
+                        }
+                    }
+                },
+            );
+            if let Some(err) = errs.into_iter().flatten().next() {
+                return Err(err);
             }
         } else {
             for r in bodies {
