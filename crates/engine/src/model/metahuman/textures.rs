@@ -56,9 +56,15 @@ pub(super) struct ChannelMask {
 
 fn encode_l8_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(pixels, width, height, image::ExtendedColorType::L8)
-        .context("could not encode unpacked grayscale PNG channel")?;
+    // Unpacked channels stay ephemeral in memory for immediate material cooking,
+    // so skip expensive adaptive PNG filtering and deep deflate passes.
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    )
+    .write_image(pixels, width, height, image::ExtendedColorType::L8)
+    .context("could not encode unpacked grayscale PNG channel")?;
     Ok(out)
 }
 
