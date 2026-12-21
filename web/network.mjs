@@ -203,8 +203,10 @@ export function decodeBinaryDelta(input,state){
     throw Error('Unsupported 0xB1 binary delta header')
   const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
   const decoder=new TextDecoder()
-  const names=state?.names??new Map()
-  const baselines=state?.baselines??new Map()
+  const names=state?.names??null
+  const baselines=state?.baselines??null
+  const nextNames=new Map(names??[])
+  const nextBaselines=new Map()
   let pos=3
   const readUvarint=()=>{
     let out=0,mult=1
@@ -261,16 +263,18 @@ export function decodeBinaryDelta(input,state){
   for(let i=0;i<nameCount;i++){
     const netId=readUvarint()
     const name=readStr()
-    names.set(netId,name)
+    nextNames.set(netId,name)
   }
 
-  if(baseline)baselines.clear()
+  if(!baseline&&baselines){
+    for(const [k,v] of baselines)nextBaselines.set(k,v)
+  }
   const entityCount=readUvarint()
   const entities=[]
   for(let i=0;i<entityCount;i++){
     const netId=readUvarint()
     const mask=readUvarint()
-    const prev=baselines.get(netId)||{
+    const prev=nextBaselines.get(netId)||{
       qpos:[0,0,0],at:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1],
       visible:true,clip:'',seconds:0,tint:[1,1,1],emission:1,opacity:1,parentNetId:0,components:{}
     }
@@ -283,7 +287,7 @@ export function decodeBinaryDelta(input,state){
     if(mask&BIT_POS){
       const x=readIvarint(),y=readIvarint(),z=readIvarint()
       if(mask&BIT_POS_DELTA){
-        cur.qpos=[prev.qpos[0]+x,prev.qpos[1]+y,prev.qpos[2]+z]
+        cur.qpos=[(prev.qpos[0]+x)|0,(prev.qpos[1]+y)|0,(prev.qpos[2]+z)|0]
       }else{
         cur.qpos=[x,y,z]
       }
@@ -320,9 +324,9 @@ export function decodeBinaryDelta(input,state){
     if(mask&BIT_COMPONENTS){
       cur.components=JSON.parse(readStr())
     }
-    baselines.set(netId,cur)
-    const id=names.get(netId)||('#'+netId)
-    const parent=cur.parentNetId?(names.get(cur.parentNetId)||null):null
+    nextBaselines.set(netId,cur)
+    const id=nextNames.get(netId)||('#'+netId)
+    const parent=cur.parentNetId?(nextNames.get(cur.parentNetId)||null):null
     entities.push({
       id,netId,parent,at:cur.at,rotation:cur.rotation,scale:cur.scale,visible:cur.visible,
       clip:cur.clip||null,seconds:cur.seconds,tint:cur.tint,emission:cur.emission,
@@ -334,8 +338,8 @@ export function decodeBinaryDelta(input,state){
   const removed=[]
   for(let i=0;i<removedCount;i++){
     const netId=readUvarint()
-    baselines.delete(netId)
-    const name=names.get(netId)
+    nextBaselines.delete(netId)
+    const name=nextNames.get(netId)
     if(name)removed.push(name)
   }
 
@@ -362,6 +366,16 @@ export function decodeBinaryDelta(input,state){
       for(let j=0;j<evCount;j++)evIds.push(readStr())
       commits.push({tick,digest:cDigest,commands,events:evIds})
     }
+  }
+  // Commit staged decoder state only after the entire frame parses cleanly, so
+  // truncated or corrupt datagrams never wipe or half-mutate client baselines.
+  if(names){
+    names.clear()
+    for(const [k,v] of nextNames)names.set(k,v)
+  }
+  if(baselines){
+    baselines.clear()
+    for(const [k,v] of nextBaselines)baselines.set(k,v)
   }
   return {
     binary:true,mode:projected?'projected':'lockstep',projected,baseline,rewound,
