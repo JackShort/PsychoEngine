@@ -675,6 +675,10 @@ struct Planner {
     requests: BTreeSet<u32>,
     /// Whether hair that has strands may draw them.
     strands: bool,
+    /// Current weather wind scalar and presentation clock for imported foliage sway.
+    wind: f32,
+    wind_clock: f32,
+    has_wind: bool,
     /// Per colour map slot, the slot of its relief map.
     relief: [Option<u32>; material::MAX_LAYERS],
 }
@@ -812,6 +816,9 @@ impl Planner {
             shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
             requests: BTreeSet::new(),
             demand: demand::Demand::default(),
+            wind: 0.,
+            wind_clock: 0.,
+            has_wind: false,
             relief,
         })
     }
@@ -840,6 +847,7 @@ impl Planner {
         if let Some(keys)=&mut self.shadow_keys{keys.clear()}
         self.marks.clear();
         self.requests.clear();
+        self.has_wind = false;
         self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
         self.sun_static_hash = [0; crate::cascades::CASCADES];
@@ -988,7 +996,14 @@ impl Planner {
                         .shapes
                         .as_ref()
                         .map(|s| s.offset(part.pose.weights(piece.node)));
-                    let aabb = gpu.volume[i].in_world(matrix, &part.pose, piece.skin, offset);
+                    let mut aabb = gpu.volume[i].in_world(matrix, &part.pose, piece.skin, offset);
+                    if let Some(w) = piece.material.wind {
+                        let reach = w.max_displacement(self.wind);
+                        if reach > 0. {
+                            aabb.lo -= Vec3::splat(reach);
+                            aabb.hi += Vec3::splat(reach);
+                        }
+                    }
                     current.push((matrix, aabb, offset));
                     bounds.union(aabb);
                 }
@@ -1162,7 +1177,7 @@ impl Planner {
                             && volume.rest.transform(matrix).radius() > 0.4
                             && self.proxies.len() + proxies <= proxy_limit;
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
-                            && offset.is_none() && binding.is_none();
+                            && offset.is_none() && binding.is_none() && piece.material.wind.is_none();
                         // Traced probe rays skip these boxes. See traced.rs.
                         let covered = part.traced.get(i).copied().unwrap_or(false);
                         let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
@@ -1267,6 +1282,22 @@ impl Planner {
                     } else {
                         0.
                     };
+                    let wind_cfg = response.wind.filter(|_| {
+                        matches!(
+                            shading.family,
+                            world::shading::Family::Standard | world::shading::Family::Foliage
+                        )
+                    });
+                    let wind_moving = wind_cfg.is_some() && self.wind != 0.;
+                    if wind_cfg.is_some() {
+                        self.has_wind = true;
+                    }
+                    let mut shading_bits = shading.packed() << 8;
+                    if shading.family == world::shading::Family::Foliage {
+                        // Foliage does not read roughness/IOR bits (18..32); reserve them for wind.
+                        shading_bits &= 0x0003_ffff;
+                    }
+                    let wind_bits = wind_cfg.map_or(0, |w| w.pack());
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(old),
@@ -1284,7 +1315,7 @@ impl Planner {
                         meta: [
                             root.tag,
                             joints,
-                            response.texture.unwrap_or(NO_LAYER) | (shading.packed()<<8),
+                            response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
                             response.emissive_map.unwrap_or(NO_LAYER) | meta,
                         ],
                     };
@@ -1331,6 +1362,7 @@ impl Planner {
                             } else {
                                 self.jobs.submit_with(job,self.instances.len(),matrix,program as u32);
                             }
+                            self.jobs.set_wind(job, wind_cfg.is_some());
                             self.instances.push(object);
                             self.stats.cut_programs[program as usize] += 1;
                             self.stats.programs[program as usize] += 1;
@@ -1372,6 +1404,10 @@ impl Planner {
                         if morph != 0 {
                             hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
                         }
+                        if wind_moving {
+                            hash.write_u32(self.wind.to_bits());
+                            hash.write_u32(self.wind_clock.to_bits());
+                        }
                         for v in [opacity, cutoff, repeat, object.response.w] {
                             hash.write_u32(v.to_bits());
                         }
@@ -1400,7 +1436,7 @@ impl Planner {
                         }
                     }
                     if sun_frustums.is_some() && piece_any_sun {
-                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0;
+                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving;
                         let mut sun_stamp = 0u64;
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -1954,6 +1990,13 @@ impl Visuals {
         self.planner.sun_frustums = Some(frustums);
         self.planner.focus = focus;
         self.planner.pair = pair;
+    }
+    pub fn set_wind(&mut self, wind: f32, seconds: f32) {
+        self.planner.wind = wind;
+        self.planner.wind_clock = seconds;
+    }
+    pub fn has_wind(&self) -> bool {
+        self.planner.has_wind
     }
     pub fn sun_shadow_hashes(&self) -> ([u64; crate::cascades::CASCADES], [u32; crate::cascades::CASCADES], [u64; crate::cascades::CASCADES], [u32; crate::cascades::CASCADES]) {
         (

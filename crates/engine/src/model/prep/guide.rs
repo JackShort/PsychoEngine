@@ -134,6 +134,15 @@ pub fn schema(name: &str, root: &mut Value) {
         "coarseTriangles":{"type":"integer","minimum":1,"maximum":500000},
         "lockBorders":{"type":"boolean","default":false,"description":"Lock open boundary vertices during coarse LOD simplification and disable sloppy collapse. Preserves seams between adjacent terrain halves, bridges and connected structures."},
         "maxCoarseError":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Maximum meshopt relative geometric error bound for the coarse startup LOD. Suppresses sloppy fallback and stops simplification when the bound is reached."},
+        "wind":{"description":"Opt-in procedural foliage wind driven by weather.wind without per-actor animation. Set true or {amplitude,flutter,frequency,source,rootHeight,tipHeight,exponent} at top level (applies to foliage materials or primitives carrying _WIND_WEIGHT) or per material under materials.<name>.wind. Per-vertex bend weight (0 = anchored root/wood, 1 = tip) comes from glTF _WIND_WEIGHT, COLOR_0 channels or fitted height above rootHeight.","oneOf":[{"type":"boolean"},{"type":"object","additionalProperties":false,"properties":{
+            "amplitude":{"type":"number","exclusiveMinimum":0,"maximum":2,"default":0.14},
+            "flutter":{"type":"number","minimum":0,"maximum":0.5,"default":0.035},
+            "frequency":{"type":"number","minimum":0.5,"maximum":4,"default":1.0},
+            "source":{"type":"string","enum":["auto","attribute","height","colorRed","colorGreen","colorBlue","colorAlpha"],"default":"auto"},
+            "rootHeight":{"type":"number"},
+            "tipHeight":{"type":"number"},
+            "exponent":{"type":"number","minimum":0.25,"maximum":6,"default":1.5}
+        }}]},
         "lodAdvice":{"type":"object","additionalProperties":false,
             "description":"models.prepare dryRun only on an existing rigid model. Give coarseTriangles as a hard cap. Compares conventional startup to fine geometry and measures seam-preserving area and face allocations. Read details.lodAdvice. When recommended, use recommendation.settings unchanged with the same source and base in a separate models.prepare. No asset changes during advice.",
             "required":["maxStreamBytes","maxAddedStretch","maxSilhouetteError"],

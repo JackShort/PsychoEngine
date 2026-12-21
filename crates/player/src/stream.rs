@@ -168,7 +168,8 @@ impl Resources{
     seconds:f32,
  ) -> crate::render::ShadowState {
     let mut state=crate::render::ShadowState::default();
-    let wind=wind_strength!=0.&&(self.shadow_count>0||self.instances.count>0);
+    let visual_wind=self.visuals.as_ref().is_some_and(|v|v.has_wind());
+    let wind=wind_strength!=0.&&(self.shadow_count>0||self.instances.count>0||visual_wind);
     state.wind=wind;
     if let Some(v)=&self.visuals{
         let (sh,sc,dh,dc)=v.sun_shadow_hashes();

@@ -472,7 +472,7 @@ fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Valu
     for (key, value) in fields {
         match key.as_str() {
             "version" | "height" | "layer" | "scattering" | "cavity" | "wrinkles" => {}
-            "shading" | "groom" | "relief" | "heightMm" => {
+            "shading" | "groom" | "wind" | "relief" | "heightMm" => {
                 if settings["materials"].get(name).and_then(|m| m.get(key)).is_none() {
                     merged["materials"][name][key] = value.clone();
                 }
@@ -787,7 +787,7 @@ fn primitive(
     // Authored tangents describe the authored coordinates. A lightmap or a
     // texture transform draws in others, whose tangents are generated.
     let mut authored_frame = layout.is_none();
-    let (material, uv) = if let Some(layout) = layout {
+    let (mut material, uv) = if let Some(layout) = layout {
         let coords = |set| {
             read.read_tex_coords(set)
                 .map(|v| v.into_f32().map(Vec2::from_array).collect::<Vec<_>>())
@@ -887,8 +887,16 @@ fn primitive(
         }
     }
     // One spare byte per vertex holds what the piece's family reads there:
-    // hair its direction, skin its depth. Another family leaves it clear.
+    // hair its direction, skin its depth, foliage its wind bend weight.
+    // Another family leaves it clear.
     let family = material.shading.as_ref().map(|s| s.family);
+    let wind_compatible = matches!(
+        family,
+        None | Some(world::shading::Family::Standard | world::shading::Family::Foliage)
+    );
+    let wind_disabled = source.is_wind_disabled(&material);
+    let wind_spec = source.wind_spec_for(&material);
+    let mut wind_authored = false;
     // An authored root to tip direction for hair, in the mesh's own space.
     // Vertices without one take the direction of V when the piece is stored.
     if let Some(a) = p.get(&S::Extras("FLOW".into())) {
@@ -925,9 +933,64 @@ fn primitive(
             }
         }
     }
+    // An authored bend weight for imported foliage, 0 (anchored root/trunk) to 1 (tip).
+    if let Some(a) = p.get(&S::Extras("WIND_WEIGHT".into())) {
+        ensure!(
+            a.dimensions() == D::Scalar && a.data_type() == T::F32,
+            "_WIND_WEIGHT holds one float per vertex"
+        );
+        let values = gl::accessor::Iter::<f32>::new(a, |b| {
+            buffers.get(b.index()).map(Vec::as_slice)
+        })
+        .context("invalid _WIND_WEIGHT accessor")?;
+        let use_attr = wind_compatible
+            && !wind_disabled
+            && wind_spec.is_none_or(|s| {
+                matches!(
+                    s.source,
+                    maps::WindSource::Auto | maps::WindSource::Attribute
+                )
+            });
+        let mut any_nonzero = false;
+        for (v, w) in vertices.iter_mut().zip(values) {
+            ensure!(
+                w.is_finite() && (0.0..=1.0).contains(&w),
+                "invalid _WIND_WEIGHT value (expected 0..1)"
+            );
+            if use_attr {
+                v.normal[3] = art::visual::wind::encode_weight(w);
+                any_nonzero |= v.normal[3] > 0;
+            }
+        }
+        if use_attr {
+            wind_authored = true;
+            if material.wind.is_none() && any_nonzero {
+                material.wind = Some(
+                    wind_spec
+                        .map(|s| s.config)
+                        .unwrap_or_default(),
+                );
+            }
+        }
+    }
     if let Some(colors) = read.read_colors(0) {
+        let color_channel = if wind_compatible && !wind_disabled {
+            wind_spec.and_then(|s| match s.source {
+                maps::WindSource::ColorRed => Some(0usize),
+                maps::WindSource::ColorGreen => Some(1),
+                maps::WindSource::ColorBlue => Some(2),
+                maps::WindSource::ColorAlpha => Some(3),
+                _ => None,
+            })
+        } else {
+            None
+        };
         for (v, c) in vertices.iter_mut().zip(colors.into_rgba_f32()) {
             ensure!(c.iter().all(|x| x.is_finite()), "invalid vertex color");
+            if let Some(ch) = color_channel {
+                v.normal[3] = art::visual::wind::encode_weight(c[ch]);
+                wind_authored = true;
+            }
             // Preserve glTF's linear vertex tint in the renderer's gamma-2 RGB packing.
             v.color = c.map(|x| (x.clamp(0., 1.) * 255.).round() as u8);
             for i in 0..3 {
@@ -1016,6 +1079,7 @@ fn primitive(
         }
         ensure!(targets.len() == width, "missing blend shape data");
     }
+    let piece_index = source.pieces.len();
     source.add(RawPiece {
         tress: None,
         vertices,
@@ -1024,7 +1088,11 @@ fn primitive(
         node: Some(node),
         skin,
         material,
-    })
+    })?;
+    if wind_authored {
+        source.wind_authored.insert(piece_index);
+    }
+    Ok(())
 }
 impl Source {
     pub(super) fn read_gltf(&mut self, files: &Files, file: &str, settings: &Value) -> Result<()> {

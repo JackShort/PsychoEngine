@@ -17,6 +17,7 @@ pub mod flow;
 pub mod groom;
 pub mod skin;
 pub mod tangent;
+pub mod wind;
 #[cfg(feature = "cook")]
 mod shape;
 #[cfg(feature = "cook")]
@@ -535,6 +536,9 @@ pub struct Finish {
     pub blend: bool,
     pub repeat: f32,
     pub average: [f32; 3],
+    /// Opt-in procedural wind sway for imported plants (bend weights in `ModelVertex.normal[3]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wind: Option<wind::Wind>,
 }
 impl Default for Finish {
     fn default() -> Self {
@@ -557,6 +561,7 @@ impl Default for Finish {
             blend: false,
             repeat: 1.,
             average: [1.; 3],
+            wind: None,
         }
     }
 }

@@ -444,7 +444,8 @@ A character GLB needs nothing new to import. Everything below is optional, and a
 | `TEXCOORD_0` on hair cards | V grows from root to tip | Fibre direction, and the line each strand follows | Direction from screen derivatives |
 | `_FLOW` on a hair primitive | `VEC3` of floats, the mesh's own space before any node transform, any length | Root-to-tip direction at the vertex. It follows skinning. A vector with no part in the surface leaves the vertex to its UVs. | Direction from the UVs |
 | `_THICKNESS` on a skin primitive | `SCALAR` float, metres whatever the node's scale | Depth of body under the vertex, stored from 0.5 to 64 mm. Zero leaves the vertex to be measured. | Measured at the rest pose |
-| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `relief` and `heightMm`, and a `height` texture as `{"index":N}` | The import settings |
+| `_WIND_WEIGHT` on a standard or foliage primitive | `SCALAR` float, 0 to 1 | Opt-in bend weight for wind sway driven by `weather.wind` (0 = anchored root/wood, 1 = flexible crown tip). Stored in the fourth normal byte and evaluated across color, motion vectors, depth prepass and shadows. | Height above `rootHeight` when `wind` is enabled; rigid without `wind` |
+| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `wind`, `relief` and `heightMm`, and a `height` texture as `{"index":N}` | The import settings |
 | `KHR_materials_anisotropy` on a material | Strength, rotation and texture | [Anisotropy](#anisotropy) on the standard and clearcoat families | Round highlights |
 
 Positions are in metres on glTF's axes. Material names are matched exactly.

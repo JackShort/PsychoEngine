@@ -1726,3 +1726,173 @@ fn locked_terrain_preserves_boundaries_after_spatial_chunking() {
     assert!(strict.imported.model.detail.is_none());
     assert_eq!(strict.imported.stream.indices.len(), 80 * 80 * 6);
 }
+
+#[test]
+fn foliage_wind_weights_support_gltf_attribute_height_fallback_and_anchored_roots() {
+    fn tree_glb(
+        crown_weights: Option<&[f32]>,
+        trunk_weights: Option<&[f32]>,
+        crown_extras: Option<Value>,
+    ) -> Vec<u8> {
+        let mut f = Document::default();
+        // Trunk quad (Y = 0..4, opaque bark)
+        let trunk_pos = [
+            [-0.2f32, 0., 0.],
+            [0.2, 0., 0.],
+            [0.2, 4., 0.],
+            [-0.2, 4., 0.],
+        ];
+        let trunk_nrm = [[0f32, 0., 1.]; 4];
+        let trunk_uv = [[0f32, 0.], [1., 0.], [1., 1.], [0., 1.]];
+        let quad_idx = [0u32, 1, 2, 0, 2, 3];
+        let tp = f.add("VEC3", 5126, &trunk_pos);
+        f.accessors[tp]["min"] = json!([-0.2, 0., 0.]);
+        f.accessors[tp]["max"] = json!([0.2, 4., 0.]);
+        let tn = f.add("VEC3", 5126, &trunk_nrm);
+        let tu = f.add("VEC2", 5126, &trunk_uv);
+        let ti = f.add("SCALAR", 5125, &quad_idx);
+
+        // Crown quad (Y = 2..8, masked tree-foliage)
+        let crown_pos = [
+            [-1.5f32, 2., 0.],
+            [1.5, 2., 0.],
+            [1.5, 8., 0.],
+            [-1.5, 8., 0.],
+        ];
+        let cp = f.add("VEC3", 5126, &crown_pos);
+        f.accessors[cp]["min"] = json!([-1.5, 2., 0.]);
+        f.accessors[cp]["max"] = json!([1.5, 8., 0.]);
+        let cn = f.add("VEC3", 5126, &trunk_nrm);
+        let cu = f.add("VEC2", 5126, &trunk_uv);
+        let ci = f.add("SCALAR", 5125, &quad_idx);
+
+        let mut trunk_attrs = json!({"POSITION":tp,"NORMAL":tn,"TEXCOORD_0":tu});
+        if let Some(w) = trunk_weights {
+            trunk_attrs["_WIND_WEIGHT"] = json!(f.add("SCALAR", 5126, w));
+        }
+        let mut crown_attrs = json!({"POSITION":cp,"NORMAL":cn,"TEXCOORD_0":cu});
+        if let Some(w) = crown_weights {
+            crown_attrs["_WIND_WEIGHT"] = json!(f.add("SCALAR", 5126, w));
+        }
+        let mut crown_mat = json!({
+            "name": "tree-foliage",
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+            "pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.5, 0.2, 1.0]}
+        });
+        if let Some(ex) = crown_extras {
+            crown_mat["extras"] = ex;
+        }
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [
+                {"name": "trunk", "mesh": 0},
+                {"name": "crown", "mesh": 1}
+            ],
+            "materials": [
+                {"name": "bark", "pbrMetallicRoughness": {"baseColorFactor": [0.3, 0.2, 0.1, 1.0]}},
+                crown_mat
+            ],
+            "meshes": [
+                {"primitives": [{"attributes": trunk_attrs, "indices": ti, "material": 0}]},
+                {"primitives": [{"attributes": crown_attrs, "indices": ci, "material": 1}]}
+            ],
+            "buffers": [{"byteLength": f.data.len()}],
+            "bufferViews": f.views,
+            "accessors": f.accessors
+        });
+        glb((doc, f.data))
+    }
+
+    // 1. Default import without opt-in keeps both pieces completely rigid and unchanged.
+    let plain = convert("tree.glb", &tree_glb(None, None, None), &json!({"pivot": "floor"})).unwrap();
+    assert!(plain.imported.model.pieces.iter().all(|p| p.material.wind.is_none()));
+    assert!(plain.imported.stream.vertices.iter().all(|v| v.normal[3] == 0));
+    assert!(plain.report.get("wind").is_none());
+
+    // 2. Explicit _WIND_WEIGHT attribute enables wind on crown while zero-weighted trunk stays rigid,
+    //    even across mergeStatic + rotation bake.
+    let authored_glb = tree_glb(
+        Some(&[0.0, 0.0, 1.0, 1.0]),
+        Some(&[0.0, 0.0, 0.0, 0.0]),
+        None,
+    );
+    let authored = convert(
+        "tree.glb",
+        &authored_glb,
+        &json!({
+            "pivot": "floor",
+            "mergeStatic": true,
+            "rotation": [0.0, 0.7, 0.0],
+            "wind": {"amplitude": 0.25, "flutter": 0.05, "frequency": 1.5}
+        }),
+    )
+    .unwrap();
+    assert_eq!(authored.imported.model.pieces.len(), 2);
+    let rigid_pieces = authored.imported.model.pieces.iter().filter(|p| p.material.wind.is_none()).count();
+    let wind_pieces: Vec<_> = authored.imported.model.pieces.iter().filter(|p| p.material.wind.is_some()).collect();
+    assert_eq!(rigid_pieces, 1, "zero-weighted trunk must stay rigid");
+    assert_eq!(wind_pieces.len(), 1, "weighted crown must carry wind parameters");
+    let cfg = wind_pieces[0].material.wind.unwrap();
+    assert!((cfg.amplitude - 0.25).abs() < 1e-6 && (cfg.flutter - 0.05).abs() < 1e-6 && (cfg.frequency - 1.5).abs() < 1e-6);
+    let p_wind = wind_pieces[0];
+    let crown_verts: Vec<_> = authored.imported.stream.indices[p_wind.first as usize..(p_wind.first + p_wind.count) as usize]
+        .iter()
+        .map(|&idx| authored.imported.stream.vertices[idx as usize])
+        .collect();
+    // Bottom vertices (anchored) have exact weight 0; top vertices have full weight 127.
+    assert!(crown_verts.iter().any(|v| v.pos[1] < 3.0 && v.normal[3] == 0));
+    assert!(crown_verts.iter().any(|v| v.pos[1] > 7.0 && v.normal[3] == 127));
+    assert_eq!(authored.report["wind"]["pieces"], 1);
+    assert_eq!(authored.report["wind"]["authored"], 4);
+
+    // 3. Explicit wind:false suppresses even an authored _WIND_WEIGHT attribute.
+    let disabled = convert("tree.glb", &authored_glb, &json!({"pivot": "floor", "wind": false})).unwrap();
+    assert!(disabled.imported.model.pieces.iter().all(|p| p.material.wind.is_none()));
+    assert!(disabled.imported.stream.vertices.iter().all(|v| v.normal[3] == 0));
+
+    // 4. Height-from-root fallback when model-wide wind:true is set on a tree without _WIND_WEIGHT:
+    //    trunk (non-foliage) stays rigid; tree-foliage gets anchored height-from-root weights.
+    let height_wind = convert(
+        "tree.glb",
+        &tree_glb(None, None, None),
+        &json!({"pivot": "floor", "wind": {"amplitude": 0.18, "rootHeight": 2.0}}),
+    )
+    .unwrap();
+    assert_eq!(height_wind.imported.model.pieces.iter().filter(|p| p.material.wind.is_none()).count(), 1);
+    let p_h = height_wind.imported.model.pieces.iter().find(|p| p.material.wind.is_some()).unwrap();
+    for &idx in &height_wind.imported.stream.indices[p_h.first as usize..(p_h.first + p_h.count) as usize] {
+        let v = height_wind.imported.stream.vertices[idx as usize];
+        if v.pos[1] <= 2.01 {
+            assert_eq!(v.normal[3], 0, "vertex at rootHeight must be anchored (0)");
+        } else {
+            assert_eq!(v.normal[3], 127, "vertex at top of crown must reach full bend weight");
+        }
+    }
+
+    // 5. Carried extras.psychoengine.wind + shading:foliage works out of the box.
+    let carried = convert(
+        "tree.glb",
+        &tree_glb(
+            Some(&[0.0, 0.0, 0.8, 0.8]),
+            None,
+            Some(json!({"psychoengine": {"version": 1, "shading": {"family": "foliage"}, "wind": {"amplitude": 0.2}}})),
+        ),
+        &json!({"pivot": "floor"}),
+    )
+    .unwrap();
+    let carried_crown = carried.imported.model.pieces.iter().find(|p| p.material.wind.is_some()).unwrap();
+    assert_eq!(carried_crown.material.shading.map(|s| s.family), Some(world::shading::Family::Foliage));
+    assert!((carried_crown.material.wind.unwrap().amplitude - 0.2).abs() < 1e-6);
+
+    // 6. Validation rejects invalid wind parameters and incompatible families.
+    assert!(convert("tree.glb", &tree_glb(None, None, None), &json!({"wind": {"amplitude": 0.0}})).is_err());
+    assert!(convert("tree.glb", &tree_glb(None, None, None), &json!({"wind": {"amplitude": 5.0}})).is_err());
+    assert!(convert(
+        "tree.glb",
+        &tree_glb(None, None, None),
+        &json!({"materials": {"bark": {"shading": {"family": "skin"}, "wind": true}}})
+    ).is_err());
+}

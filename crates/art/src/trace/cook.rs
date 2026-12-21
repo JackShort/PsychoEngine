@@ -46,9 +46,13 @@ impl Cooked {
 }
 
 /// Whether a piece can be traced at all: it neither deforms nor follows a
-/// joint and is not hair.
+/// joint and is not hair or wind-swaying foliage.
 pub fn rigid_piece(piece: &Piece) -> bool {
-    piece.skin.is_none() && piece.morph.is_none() && piece.node.is_none() && piece.tress.is_none()
+    piece.skin.is_none()
+        && piece.morph.is_none()
+        && piece.node.is_none()
+        && piece.tress.is_none()
+        && piece.material.wind.is_none()
 }
 /// Whether a material stops light like an opaque solid.
 pub fn opaque(response: &Finish, shading: world::shading::Shading) -> bool {

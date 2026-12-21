@@ -138,6 +138,15 @@ struct Source {
     material_names: BTreeSet<String>,
     /// Materials asked to grow strands, by their cooked finish.
     grooms: Vec<(Finish, strands::Setting)>,
+    /// Opt-in wind weight recipes, by cooked finish.
+    wind_specs: Vec<(Finish, maps::WindSpec)>,
+    /// Model-wide wind fallback for primitives carrying `_WIND_WEIGHT`.
+    wind_fallback: Option<maps::WindSpec>,
+    /// Finishes that explicitly opted out via `wind: false`.
+    wind_disabled: Vec<Finish>,
+    /// Piece indices whose per-vertex wind weights were authored directly
+    /// (from `_WIND_WEIGHT` or a `COLOR_0` channel).
+    wind_authored: BTreeSet<usize>,
     /// Materials that took settings the file carries for them.
     carried: BTreeSet<String>,
     /// What each material's relief map holds, by material name.
@@ -157,6 +166,16 @@ struct Package {
     report: Value,
 }
 impl Source {
+    pub(super) fn wind_spec_for(&self, finish: &Finish) -> Option<maps::WindSpec> {
+        self.wind_specs
+            .iter()
+            .find(|(m, _)| m == finish)
+            .map(|(_, s)| *s)
+            .or(self.wind_fallback)
+    }
+    pub(super) fn is_wind_disabled(&self, finish: &Finish) -> bool {
+        self.wind_disabled.iter().any(|m| m == finish)
+    }
     fn add(&mut self, part: RawPiece) -> Result<()> {
         if part.indices.is_empty() {
             return Ok(());
@@ -424,6 +443,63 @@ impl Source {
         let mut depths = None::<skin::Summary>;
         let mut tresses = None::<strands::Summary>;
         let mut welded_vertices = 0usize;
+        #[derive(Default)]
+        struct WindSummary {
+            pieces: usize,
+            vertices: usize,
+            authored: usize,
+            anchored: usize,
+            moving: usize,
+        }
+        let mut wind_summary = WindSummary::default();
+        // Resolve per-vertex wind weights in the fitted Y-up frame before
+        // reduction and merging so anchored roots stay at exact zero and
+        // completely rigid pieces drop wind overhead.
+        let wind_specs = &self.wind_specs;
+        let wind_fallback = self.wind_fallback;
+        let wind_authored = &self.wind_authored;
+        for (piece_idx, p) in self.pieces.iter_mut().enumerate() {
+            if p.material.wind.is_none() {
+                continue;
+            }
+            let authored = wind_authored.contains(&piece_idx);
+            let spec = wind_specs
+                .iter()
+                .find(|(m, _)| m == &p.material)
+                .map(|(_, s)| *s)
+                .or(wind_fallback)
+                .unwrap_or_default();
+            let derive_height = spec.source == maps::WindSource::Height
+                || (spec.source == maps::WindSource::Auto && !authored);
+            if derive_height {
+                let node_world = p
+                    .node
+                    .and_then(|n| rest.world.get(n).copied())
+                    .unwrap_or(Mat4::IDENTITY);
+                let to_fitted = matrix * node_world;
+                let root_y = spec.root_height.unwrap_or(lo.y);
+                let tip_y = spec.tip_height.unwrap_or(hi.y);
+                let span = (tip_y - root_y).max(1e-4);
+                for v in &mut p.vertices {
+                    let y = to_fitted.transform_point3(Vec3::from_array(v.pos)).y;
+                    let t = ((y - root_y) / span).clamp(0., 1.);
+                    let w = if t <= 0. { 0. } else { t.powf(spec.exponent) };
+                    v.normal[3] = art::visual::wind::encode_weight(w);
+                }
+            }
+            let moving = p.vertices.iter().filter(|v| v.normal[3] > 0).count();
+            if moving == 0 {
+                p.material.wind = None;
+            } else {
+                wind_summary.pieces += 1;
+                wind_summary.vertices += p.vertices.len();
+                if authored && !derive_height {
+                    wind_summary.authored += p.vertices.len();
+                }
+                wind_summary.anchored += p.vertices.len() - moving;
+                wind_summary.moving += moving;
+            }
+        }
         // Hair that asks for strands without a number shares one budget.
         let wanted = self
             .pieces
@@ -817,6 +893,15 @@ impl Source {
             // Occlusion, height and anisotropy held apart from the colour map.
             report["relief"] = json!({"materials":self.relief});
         }
+        if wind_summary.pieces > 0 {
+            report["wind"] = json!({
+                "pieces": wind_summary.pieces,
+                "vertices": wind_summary.vertices,
+                "authored": wind_summary.authored,
+                "anchoredVertices": wind_summary.anchored,
+                "movingVertices": wind_summary.moving
+            });
+        }
         if let Some(d) = depths {
             // Body under skin vertices, measured at rest. Thin ones pass light.
             report["skinThickness"] = json!({"vertices":d.vertices,"authored":d.authored,"thinVertices":d.thin,
@@ -863,9 +948,14 @@ impl RawPiece {
         let y = m.y_axis.truncate();
         let z = m.z_axis.truncate();
         let normal = glam::Mat3::from_cols(y.cross(z), z.cross(x), x.cross(y)) * det.signum();
-        // Skin keeps a depth in the spare byte. It is in metres already and
-        // does not turn with the node.
-        let depth = self.material.shading.as_ref().is_some_and(|s| s.family == world::shading::Family::Skin);
+        // Skin thickness and foliage wind bend weights are scalar values in the
+        // spare byte; neither turns with the node transform.
+        let scalar_spare = self
+            .material
+            .shading
+            .as_ref()
+            .is_some_and(|s| s.family == world::shading::Family::Skin)
+            || self.material.wind.is_some();
         for (i, vertex) in self.vertices.iter_mut().enumerate() {
             vertex.pos = m.transform_point3(Vec3::from_array(vertex.pos)).to_array();
             let n = Vec3::from_array(
@@ -873,7 +963,7 @@ impl RawPiece {
             );
             let before = n;
             let spare = vertex.normal[3];
-            let along = if depth { None } else { flow::decode(vertex.normal).map(|d| m.transform_vector3(d)) };
+            let along = if scalar_spare { None } else { flow::decode(vertex.normal).map(|d| m.transform_vector3(d)) };
             let n = (normal * n).normalize_or(Vec3::Y);
             for shape in &mut self.targets {
                 let d = &mut shape[i];
@@ -882,7 +972,7 @@ impl RawPiece {
             }
             vertex.normal = n.extend(0.).to_array().map(|x| (x * 127.).round() as i8);
             art::visual::tangent::transform(vertex, glam::Mat3::from_mat4(m));
-            if depth {
+            if scalar_spare {
                 vertex.normal[3] = spare;
             } else if let Some(along) = along {
                 vertex.normal[3] = flow::encode(vertex.normal, along);
@@ -1024,10 +1114,14 @@ fn simplify_piece_with(
         joints.truncate(8);
         let mut weights = vec![0.008, 0.008, 0.008, 0.05, 0.05];
         weights.resize(5 + joints.len(), 0.065);
-        // Preserve moving details such as a lip or eyelid during reduction.
+        // Preserve moving details such as a lip, eyelid or foliage bend weights during reduction.
         let deformation = piece.deformation_attribute();
         if deformation.is_some() {
             weights.extend([0.08; 3]);
+        }
+        let has_wind = piece.material.wind.is_some();
+        if has_wind {
+            weights.push(0.08);
         }
         let mut attr = Vec::with_capacity(v.len() * weights.len());
         for (vi, p) in v.iter().enumerate() {
@@ -1048,6 +1142,9 @@ fn simplify_piece_with(
             }
             if let Some(d) = &deformation {
                 attr.extend(d[vi].to_array());
+            }
+            if has_wind {
+                attr.push(art::visual::wind::decode_weight(p.normal[3]));
             }
         }
         let strict_shape = policy.lock_borders || policy.max_error.is_some();

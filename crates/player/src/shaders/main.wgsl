@@ -406,14 +406,48 @@ fn strand_dither(p:vec2f,own:f32)->f32{
     let phase=fract(dot(f.lens.yz*f.screen.xy,vec2f(.754877669,.569840296)));
     return fract(52.9829189*fract(dot(floor(p),vec2f(.06711056,.00583715)))+phase+own*97.618034);
 }
+// Opt-in per-vertex wind sway for imported plants (Standard or Foliage family).
+// Bend weight sits in v.norm.w (0 = anchored root/trunk, 1 = flexible tip);
+// amplitude, flutter and frequency pack in bits 18..32 of instance.refs.z.
+fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
+    let fam=(refs_z>>8u)&7u;
+    if fam!=0u&&fam!=6u{return vec3f(0.);}
+    let amp_bits=(refs_z>>18u)&127u;
+    let w=max(0.,norm_w);
+    let wind=f.weather.x;
+    if amp_bits==0u||w<=0.||wind==0.{return vec3f(0.);}
+    let a=f32(amp_bits)/127.;
+    let amp=2.*a*a;
+    let flut=f32((refs_z>>25u)&15u)*(.5/15.);
+    let freq=.5+f32((refs_z>>29u)&7u)*.5;
+    let abs_w=abs(wind);
+    let w_mag=min(abs_w,3.+.25*max(0.,abs_w-3.));
+    let w_eff=sign(wind)*w_mag;
+    let gust_dir=vec2f(.9325048,.3611576);
+    let cross_dir=vec2f(-.3611576,.9325048);
+    let root_phase=root.x*.27+root.z*.19;
+    let front=dot(root.xz,gust_dir)*.09;
+    let tau_t=t*freq;
+    let primary=sin(tau_t*1.45-front+root_phase)+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7);
+    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25);
+    let lean=.35+.65*primary;
+    let xz=(gust_dir*lean+cross_dir*lateral)*(amp*w*w_eff);
+    let droop=-.18*length(xz);
+    let f_phase=rest_p.x*2.31+rest_p.y*1.77-rest_p.z*1.93+root_phase;
+    let flutter=vec3f(sin(tau_t*4.6+f_phase),.55*cos(tau_t*5.3+f_phase*1.3),cos(tau_t*4.1-f_phase*.8))*(flut*w*w_mag);
+    return vec3f(xz.x,droop,xz.y)+flutter;
+}
 @vertex fn visual(v:ModelVertex,instance:ModelInstance,@builtin(vertex_index) index:u32)->Varying{
     var o:Varying;
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
     let shape=morph_vertex(v,instance.refs.w,index);
-    o.p=(m*vec4f(shape.point,1.)).xyz;
+    let rest_p=(m*vec4f(shape.point,1.)).xyz;
+    let rest_old=(old*vec4f(shape.previous,1.)).xyz;
+    o.p=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
     o.pos=f.clip*vec4f(o.p,1.);
-    o.old=f.previous*old*vec4f(shape.previous,1.);
+    let old_p=rest_old+model_wind(rest_old,old[3].xyz,v.norm.w,instance.refs.z,f.view.w);
+    o.old=f.previous*vec4f(old_p,1.);
     o.n=transform_normal(m,shape.normal);
     // The tangent turns with the surface; a mirroring transform turns its
     // handedness over. Shading keeps it in the plane of the final normal,
@@ -457,7 +491,8 @@ struct DepthPoint{
 @vertex fn visual_depth(v:ModelVertex,instance:ModelInstance,@builtin(vertex_index) index:u32)->DepthPoint{
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
-    var p=(m*vec4f(point,1.)).xyz;
+    let rest_p=(m*vec4f(point,1.)).xyz;
+    var p=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
     /*OE_STREAM_DEPTH*/
     return DepthPoint(f.clip*vec4f(p,1.));
 }
@@ -479,7 +514,9 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
         let cosine=abs(dot(normal,f.sun.xyz));
         tint_alpha*=pane_alpha(layer,cosine);
     }
-    var projected=light*m*vec4f(shape.point,1.);
+    let rest_p=(m*vec4f(shape.point,1.)).xyz;
+    let swayed=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
+    var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z,64u+(instance.refs.z&255u),
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)));

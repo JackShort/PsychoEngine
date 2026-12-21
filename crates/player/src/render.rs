@@ -1068,7 +1068,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS))}
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);}
       r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
@@ -1121,7 +1121,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Rigged actors draw over cached static depth. Wind moves terrain cards.
       let actors=r.cast.proxies.iter().map(|b|{let (lo,hi)=(Vec4::from_array(b.min).truncate(),Vec4::from_array(b.max).truncate());
           crate::shadows::Caster{center:(lo+hi)*0.5,radius:(hi-lo).length()*0.5,stamp:0}}).collect::<Vec<_>>();
-      let wind=r.world.shadow_count>0&&f.weather.x!=0.;
+      let wind=(r.world.shadow_count>0||r.world.visuals.as_ref().is_some_and(|v|v.has_wind()))&&f.weather.x!=0.;
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights(),offline);
       let shadow_state=r.world.shadow_state(&r.cast,&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional

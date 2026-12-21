@@ -943,3 +943,575 @@ fn per_instance_section_mask_hides_damaged_pieces_from_draws_proxies_and_shadows
     assert_eq!(plan.opaque.of(Program::Plain).len(), 1);
     assert_eq!(plan.proxies.len(), 1);
 }
+
+#[test]
+fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
+    use art::visual::wind::Wind;
+    use crate::cascades::Frustum;
+
+    let p = project(json!([
+        {"id":"sun_lamp","name":"Lamp","components":{"Transform":{"translation":[0,5,5]},"Light":{"color":"#ffffff","radius":25,"lumens":1200,"shadow":"map"}}},
+        {"id":"tree_wind","name":"WindTree","components":{"Visual":{"kind":"model","asset":"wind_tree"}}},
+        {"id":"tree_still","name":"StillTree","components":{"Visual":{"kind":"model","asset":"still_tree"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "wind_tree");
+    triangle(&mut m, &mut g, "still_tree");
+    let cfg = Wind { amplitude: 0.22, flutter: 0.04, frequency: 1.5 };
+    m.visuals.models[0].pieces[0].material.shading = Some(world::shading::Shading {
+        family: world::shading::Family::Foliage,
+        weight: 0.9,
+        ..Default::default()
+    });
+    m.visuals.models[0].pieces[0].material.wind = Some(cfg);
+    // Non-wind foliage piece must clear bits 18..32 so shader never misreads roughness/IOR as wind.
+    m.visuals.models[1].pieces[0].material.shading = Some(world::shading::Shading {
+        family: world::shading::Family::Foliage,
+        weight: 0.9,
+        roughness: 0.4,
+        ior: 1.8,
+        ..Default::default()
+    });
+    m.visuals.models[1].pieces[0].material.wind = None;
+    m.visuals.slots = vec![0, 1];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let wide = Frustum::from_clip(Mat4::orthographic_rh(-100., 100., -100., 100., -100., 100.));
+    plan.sun_frustums = Some([wide; crate::cascades::CASCADES]);
+
+    // At wind == 0: both pieces stay in sun_static (zero dynamic shadow churn),
+    // wind tree packs Wind into meta[2] bits 18..32, still foliage clears bits 18..32.
+    plan.wind = 0.0;
+    plan.wind_clock = 1.0;
+    plan.extract(&m.visuals, &camera(), 1.0, true, false, 16, None, |_| None);
+    assert!(plan.has_wind);
+    assert_eq!(plan.sun_dynamic_count[0], 0);
+    assert_eq!(plan.sun_static_count[0], 2);
+    let wind_tag = plan.roots[0].tag;
+    let still_tag = plan.roots[1].tag;
+    let wind_obj = plan.instances.iter().find(|o| o.meta[0] == wind_tag).unwrap();
+    let still_obj = plan.instances.iter().find(|o| o.meta[0] == still_tag).unwrap();
+    let unpacked = Wind::unpack(wind_obj.meta[2]).expect("wind tree must unpack Wind from meta[2]");
+    assert!((unpacked.amplitude - cfg.amplitude).abs() < 0.015);
+    assert_eq!(unpacked.frequency, 1.5);
+    assert_eq!((wind_obj.meta[2] >> 8) & 7, 6);
+    assert!(Wind::unpack(still_obj.meta[2]).is_none(), "non-wind foliage must not trigger wind");
+    assert_eq!((still_obj.meta[2] >> 8) & 7, 6);
+    let r_still = plan.shadow_keys.as_ref().unwrap()[0].radius;
+
+    // At wind == 1.5: wind tree moves into sun_dynamic, bounds pad, and shadow hashes evolve with time.
+    plan.wind = 1.5;
+    plan.wind_clock = 1.0;
+    plan.extract(&m.visuals, &camera(), 1.0, false, false, 16, None, |_| None);
+    assert_eq!(plan.sun_dynamic_count[0], 1);
+    assert_eq!(plan.sun_static_count[0], 1);
+    let h1 = plan.sun_dynamic_hash[0];
+    let k1 = plan.shadow_keys.as_ref().unwrap()[0];
+    assert!(k1.radius > r_still + 0.1, "wind must pad caster radius: {} vs {}", k1.radius, r_still);
+
+    plan.wind_clock = 2.0;
+    plan.extract(&m.visuals, &camera(), 2.0, false, false, 16, None, |_| None);
+    assert_ne!(plan.sun_dynamic_hash[0], h1, "dynamic sun shadow hash must advance with wind clock");
+    assert_ne!(plan.shadow_keys.as_ref().unwrap()[0].stamp, k1.stamp, "local shadow stamp must advance with wind clock");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
+    use crate::gpu::{buf, group, upload};
+    use art::visual::wind::{Wind, displace, encode_weight};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::Duration;
+    use wgpu as w;
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn wait<F: std::future::Future>(d: Option<&w::Device>, f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            if let Some(dev) = d {
+                let _ = dev.poll(w::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_millis(4)),
+                });
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    let instance = w::Instance::default();
+    let Ok(adapter) = wait(
+        None,
+        instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }),
+    ) else {
+        eprintln!("[visual_tests] skipping GPU foliage wind test: no adapter available");
+        return;
+    };
+    let Ok((d, q)) = wait(
+        None,
+        adapter.request_device(&w::DeviceDescriptor {
+            label: Some("foliage wind GPU test"),
+            ..Default::default()
+        }),
+    ) else {
+        return;
+    };
+
+    // Append minimal test fragment entry points to the real production main.wgsl so we exercise
+    // the exact production `visual`, `visual_depth`, and `visual_near` vertex shaders on Metal.
+    let probe_fs = r#"
+@fragment fn test_wind_probe(v: Varying) -> @location(0) vec4f {
+    let cur_ndc = v.pos.xy / f.screen.xy;
+    let old_ndc = uv_for(v.old);
+    let motion = length(cur_ndc - old_ndc);
+    return vec4f(v.p, motion);
+}
+@fragment fn test_shadow_probe(v: ModelShadow) -> @location(0) vec4f {
+    return vec4f(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+    let linked = crate::gpu::shader_source::link(
+        &[include_str!("shaders/main.wgsl"), probe_fs].join("\n"),
+        true,
+    );
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("main.wgsl foliage wind test"),
+        source: w::ShaderSource::Wgsl(linked.into()),
+    });
+
+    let model_layouts = [
+        Some(w::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ModelVertex>() as u64,
+            step_mode: w::VertexStepMode::Vertex,
+            attributes: &[
+                w::VertexAttribute { format: w::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                w::VertexAttribute { format: w::VertexFormat::Snorm8x4, offset: 12, shader_location: 1 },
+                w::VertexAttribute { format: w::VertexFormat::Unorm8x4, offset: 16, shader_location: 2 },
+                w::VertexAttribute { format: w::VertexFormat::Uint16x4, offset: 20, shader_location: 3 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x2, offset: 28, shader_location: 4 },
+                w::VertexAttribute { format: w::VertexFormat::Uint32x2, offset: 36, shader_location: 5 },
+            ],
+        }),
+        Some(w::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Object>() as u64,
+            step_mode: w::VertexStepMode::Instance,
+            attributes: &[
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 0, shader_location: 6 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 16, shader_location: 7 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 32, shader_location: 8 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 48, shader_location: 9 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 64, shader_location: 10 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 80, shader_location: 11 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 96, shader_location: 12 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 112, shader_location: 13 },
+                w::VertexAttribute { format: w::VertexFormat::Float32x4, offset: 128, shader_location: 14 },
+                w::VertexAttribute { format: w::VertexFormat::Uint32x4, offset: 144, shader_location: 15 },
+            ],
+        }),
+    ];
+
+    let depth_pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("visual_depth test"),
+        layout: None,
+        vertex: w::VertexState {
+            module: &module,
+            entry_point: Some("visual_depth"),
+            compilation_options: Default::default(),
+            buffers: &model_layouts,
+        },
+        fragment: None,
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: w::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let color_pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("visual Equal-depth wind test"),
+        layout: None,
+        vertex: w::VertexState {
+            module: &module,
+            entry_point: Some("visual"),
+            compilation_options: Default::default(),
+            buffers: &model_layouts,
+        },
+        fragment: Some(w::FragmentState {
+            module: &module,
+            entry_point: Some("test_wind_probe"),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState {
+                format: w::TextureFormat::Rgba32Float,
+                blend: None,
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: w::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(w::CompareFunction::Equal),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let color_always_pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("visual Always-depth wind test"),
+        layout: None,
+        vertex: w::VertexState {
+            module: &module,
+            entry_point: Some("visual"),
+            compilation_options: Default::default(),
+            buffers: &model_layouts,
+        },
+        fragment: Some(w::FragmentState {
+            module: &module,
+            entry_point: Some("test_wind_probe"),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState {
+                format: w::TextureFormat::Rgba32Float,
+                blend: None,
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let shadow_pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("visual_near wind shadow test"),
+        layout: None,
+        vertex: w::VertexState {
+            module: &module,
+            entry_point: Some("visual_near"),
+            compilation_options: Default::default(),
+            buffers: &model_layouts,
+        },
+        fragment: Some(w::FragmentState {
+            module: &module,
+            entry_point: Some("test_shadow_probe"),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState {
+                format: w::TextureFormat::Rgba32Float,
+                blend: None,
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // Two quads in one mesh: anchored root card at Y=0..1 (weight=0), flexible crown card at Y=3..4 (weight=1).
+    let make_quad = |y0: f32, y1: f32, weight: f32| -> [ModelVertex; 6] {
+        let mut pts = [
+            ModelVertex::new(Vec3::new(-0.8, y0, 0.), Vec3::Z, Vec2::new(0., 0.)),
+            ModelVertex::new(Vec3::new(0.8, y0, 0.), Vec3::Z, Vec2::new(1., 0.)),
+            ModelVertex::new(Vec3::new(0.8, y1, 0.), Vec3::Z, Vec2::new(1., 1.)),
+            ModelVertex::new(Vec3::new(-0.8, y1, 0.), Vec3::Z, Vec2::new(0., 1.)),
+        ];
+        for v in &mut pts {
+            v.normal[3] = encode_weight(weight);
+        }
+        [pts[0], pts[1], pts[2], pts[0], pts[2], pts[3]]
+    };
+    let mut verts = Vec::new();
+    verts.extend_from_slice(&make_quad(0.0, 1.0, 0.0)); // anchored root (weight 0)
+    verts.extend_from_slice(&make_quad(3.0, 4.0, 1.0)); // flexible crown (weight 1)
+    let vbuf = upload(&d, "wind test verts", B::VERTEX, &verts);
+
+    let cfg = Wind { amplitude: 0.35, flutter: 0.06, frequency: 1.0 };
+    let shading_bits = ((world::shading::Shading {
+        family: world::shading::Family::Foliage,
+        weight: 1.0,
+        ..Default::default()
+    }
+    .packed()
+        & 0x3ff)
+        << 8)
+        | cfg.pack();
+    let make_inst = |tx: f32| {
+        let m = Mat4::from_translation(Vec3::new(tx, 0., 0.));
+        Object {
+            current: rows(m),
+            previous: rows(m),
+            tint: Vec4::ONE,
+            glow: Vec4::ZERO,
+            response: vec4(0.5, 0., 1., 0.),
+            meta: [1, 0, NO_LAYER | shading_bits, NO_LAYER],
+        }
+    };
+    let inst_a = upload(&d, "inst A", B::VERTEX, &[make_inst(0.0)]);
+    let inst_b = upload(&d, "inst B", B::VERTEX, &[make_inst(10.0)]);
+
+    let joints = empty(&d, "joints", B::STORAGE, 128);
+    let deltas = empty(&d, "deltas", B::STORAGE, 64);
+    let uniform = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
+
+    let size = 64u32;
+    let color_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("wind probe color"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba32Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("wind probe depth"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Depth32Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let color_view = color_tex.create_view(&Default::default());
+    let depth_view = depth_tex.create_view(&Default::default());
+
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
+    let bind_color = group(&d, &color_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
+    let bind_always = group(&d, &color_always_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
+    let bind_shadow = group(&d, &shadow_pipe, &[buf(0, &uniform), buf(14, &joints), buf(26, &deltas)]);
+
+    let read_rgba = |tex: &w::Texture| -> Vec<[f32; 4]> {
+        let pitch = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = empty(&d, "readback", B::COPY_DST | B::MAP_READ, (pitch * size) as usize);
+        let mut enc = d.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            w::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(size) },
+            },
+            w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+        q.submit([enc.finish()]);
+        let done = Arc::new(Mutex::new(None));
+        let slot = done.clone();
+        staging.map_async(w::MapMode::Read, .., move |r| *slot.lock().unwrap() = Some(r));
+        wait(Some(&d), std::future::poll_fn(|_| match done.lock().unwrap().take() {
+            Some(r) => Poll::Ready(r),
+            None => Poll::Pending,
+        })).unwrap();
+        let data = staging.slice(..).get_mapped_range().unwrap().to_vec();
+        staging.unmap();
+        let mut out = Vec::with_capacity((size * size) as usize);
+        for y in 0..size as usize {
+            let row = &data[y * pitch as usize..y * pitch as usize + (size * 16) as usize];
+            out.extend_from_slice(bytemuck::cast_slice(row));
+        }
+        out
+    };
+
+    let render_case = |ibuf: &w::Buffer, tx: f32, wind: f32, t_now: f32, t_prev: f32, mode: u32| -> Vec<[f32; 4]> {
+        let eye = vec3(tx, 2.0, 9.0);
+        let target = vec3(tx, 2.0, 0.0);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let near = 0.5_f32;
+        let proj = Mat4::perspective_infinite_reverse_rh(45_f32.to_radians(), 1.0, near);
+        let ortho = Mat4::orthographic_rh(-4., 4., -4., 4., 1., 20.) * view;
+        let mut frame = crate::lighting::Frame::zeroed();
+        frame.clip = proj * view;
+        frame.previous = proj * view;
+        frame.sun_near = ortho;
+        frame.eye = eye.extend(t_now);
+        frame.view = target.extend(t_prev);
+        frame.screen = vec4(size as f32, size as f32, size as f32, size as f32);
+        frame.lens = vec4(size as f32 * 0.5, 0., 0., 1.);
+        frame.clip_planes = vec4(near, 500., near.recip(), 1. / 500.);
+        frame.weather = vec4(wind, 0., 0., -10.);
+        q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
+        let mut enc = d.create_command_encoder(&Default::default());
+        if mode == 2 {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("shadow probe"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations { load: w::LoadOp::Clear(w::Color::TRANSPARENT), store: w::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&shadow_pipe);
+            pass.set_bind_group(0, &bind_shadow, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.draw(0..12, 0..1);
+        } else if mode == 1 {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("always-depth color"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations { load: w::LoadOp::Clear(w::Color { r: -999., g: -999., b: -999., a: -1. }), store: w::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&color_always_pipe);
+            pass.set_bind_group(0, &bind_always, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.draw(0..12, 0..1);
+        } else {
+            // Depth prepass via production `visual_depth`, then `visual` with Equal depth compare!
+            {
+                let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some("depth prepass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(w::Operations { load: w::LoadOp::Clear(0.0), store: w::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&depth_pipe);
+                pass.set_bind_group(0, &bind_depth, &[]);
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.set_vertex_buffer(1, ibuf.slice(..));
+                pass.draw(0..12, 0..1);
+            }
+            {
+                let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some("equal-depth color"),
+                    color_attachments: &[Some(w::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations { load: w::LoadOp::Clear(w::Color { r: -999., g: -999., b: -999., a: -1. }), store: w::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(w::Operations { load: w::LoadOp::Load, store: w::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&color_pipe);
+                pass.set_bind_group(0, &bind_color, &[]);
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.set_vertex_buffer(1, ibuf.slice(..));
+                pass.draw(0..12, 0..1);
+            }
+        }
+        q.submit([enc.finish()]);
+        read_rgba(&color_tex)
+    };
+
+    // Helper: average world position and motion over hit pixels in upper half (crown) vs lower half (root).
+    let stats = |img: &[[f32; 4]], upper: bool| -> (usize, Vec3, f32) {
+        let rows = if upper { 0..(size / 2) as usize } else { (size / 2) as usize..size as usize };
+        let mut count = 0usize;
+        let mut sum_p = Vec3::ZERO;
+        let mut sum_m = 0.0f32;
+        for y in rows {
+            for x in 0..size as usize {
+                let px = img[y * size as usize + x];
+                if px[3] >= 0.0 {
+                    count += 1;
+                    sum_p += Vec3::new(px[0], px[1], px[2]);
+                    sum_m += px[3];
+                }
+            }
+        }
+        assert!(count > 0, "Equal-depth prepass must keep full coverage (upper={upper})");
+        (count, sum_p / count as f32, sum_m / count as f32)
+    };
+
+    // 1. Compare wind = 0 vs wind = 1.5 (with t_now = 2.0, t_prev = 1.6) on tree A.
+    let still_a = render_case(&inst_a, 0.0, 0.0, 2.0, 1.6, 0);
+    let windy_a = render_case(&inst_a, 0.0, 1.5, 2.0, 1.6, 0);
+    let windy_a_always = render_case(&inst_a, 0.0, 1.5, 2.0, 1.6, 1);
+    let frozen_a = render_case(&inst_a, 0.0, 1.5, 2.0, 2.0, 0);
+
+    let (rc0, root0, rm0) = stats(&still_a, false);
+    let (rc1, root1, rm1) = stats(&windy_a, false);
+    let (_cc0, crown0, cm0) = stats(&still_a, true);
+    let (cc1, crown1, cm1) = stats(&windy_a, true);
+    let (cc1_always, _, _) = stats(&windy_a_always, true);
+    let (_, _, cm_frozen) = stats(&frozen_a, true);
+
+    // Anchored root stays completely rigid (same coverage, zero shift, zero wind motion vector).
+    assert_eq!(rc0, rc1);
+    assert!(root0.distance(root1) < 1e-4, "anchored root moved: {root0:?} -> {root1:?}");
+    assert!(rm1 < 1e-4 && (rm1 - rm0).abs() < 1e-6, "anchored root motion changed under wind: {rm0} -> {rm1}");
+
+    // Crown passes Equal depth prepass with EXACT same pixel count as no-depth-test (bit-identical depth),
+    // visibly sways, and emits motion vectors.
+    assert_eq!(cc1, cc1_always, "visual_depth and visual Equal-depth coverage must match pixel-for-pixel");
+    let gpu_shift = crown1 - crown0;
+    let packed_cfg = Wind::unpack(shading_bits).unwrap();
+    let corners = [
+        vec3(-0.8, 3.0, 0.),
+        vec3(0.8, 3.0, 0.),
+        vec3(0.8, 4.0, 0.),
+        vec3(-0.8, 4.0, 0.),
+    ];
+    let cpu_shift = corners
+        .iter()
+        .map(|&c| displace(c, Vec3::ZERO, 1.0, packed_cfg, 1.5, 2.0))
+        .sum::<Vec3>()
+        / 4.0;
+    assert!(gpu_shift.length() > 0.1, "expected clear GPU crown sway at wind=1.5, got {gpu_shift:?}");
+    assert!(gpu_shift.distance(cpu_shift) < 0.08, "GPU shift {gpu_shift:?} diverged from CPU corner mean {cpu_shift:?}");
+    assert!(cm0 < 1e-4 && cm_frozen < 1e-4, "still/frozen crown must have zero motion vector: {cm0}, {cm_frozen}");
+    assert!(cm1 > 0.002, "swaying crown must emit nonzero motion vectors, got {cm1}");
+
+    // 2. Spatial variation: tree B at x = 10 sways differently from tree A at x = 0.
+    let still_b = render_case(&inst_b, 10.0, 0.0, 2.0, 1.6, 0);
+    let windy_b = render_case(&inst_b, 10.0, 1.5, 2.0, 1.6, 0);
+    let (_, crown_b0, _) = stats(&still_b, true);
+    let (_, crown_b1, _) = stats(&windy_b, true);
+    let shift_b = crown_b1 - crown_b0;
+    assert!(gpu_shift.distance(shift_b) > 0.05, "neighboring trees must vary spatially: A={gpu_shift:?} B={shift_b:?}");
+
+    // 3. Shadow map (`visual_near`): root shadow stays locked while crown shadow shifts under wind.
+    let shad0 = render_case(&inst_a, 0.0, 0.0, 2.0, 1.6, 2);
+    let shad1 = render_case(&inst_a, 0.0, 1.5, 2.0, 1.6, 2);
+    let root_diff = ((size / 2) as usize..size as usize)
+        .flat_map(|y| (0..size as usize).map(move |x| y * size as usize + x))
+        .filter(|&i| (shad0[i][0] - shad1[i][0]).abs() > 0.5)
+        .count();
+    let crown_diff = (0..(size / 2) as usize)
+        .flat_map(|y| (0..size as usize).map(move |x| y * size as usize + x))
+        .filter(|&i| (shad0[i][0] - shad1[i][0]).abs() > 0.5)
+        .count();
+    assert_eq!(root_diff, 0, "anchored root shadow should not move");
+    assert!(crown_diff > 0, "swaying crown shadow must shift under wind");
+}

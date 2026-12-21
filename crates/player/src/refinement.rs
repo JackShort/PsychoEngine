@@ -34,15 +34,20 @@ pub(crate) struct Job{
     matrix:Mat4,
     /// Model-space skinning matrices of a skinned placement's skin.
     joints:Vec<Mat4>,
+    /// Whether this placement sways with weather wind and needs padded bounds.
+    wind:bool,
 }
 impl Jobs{
     pub fn add(&mut self,index:usize,tag:u32)->usize{
         let entry=self.rows.len();
-        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY,joints:vec![]});
+        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY,joints:vec![],wind:false});
         entry
     }
     pub fn reset(&mut self){
-        for row in &mut self.rows{row.instance=None;}
+        for row in &mut self.rows{row.instance=None;row.wind=false;}
+    }
+    pub fn set_wind(&mut self,index:usize,wind:bool){
+        self.rows[index].wind=wind;
     }
     pub fn submit(&mut self,index:usize,instance:usize,matrix:Mat4){
         self.submit_with(index,instance,matrix,0)
@@ -386,7 +391,7 @@ impl Cuts{
             entry.instance=job.instance;
             entry.program=job.program;
             let transform=job.matrix.transpose();
-            let flags=job.instance.is_some()as u32 | ((self.prototype as u32)<<1);
+            let flags=job.instance.is_some()as u32 | (((self.prototype||job.wind) as u32)<<1);
             self.upload.push(Placement{
                 row:[transform.x_axis,transform.y_axis,transform.z_axis].map(|v|v.to_array()),
                 control:[self.cap as u32,flags,stretch(job.matrix).to_bits(),pixels.to_bits()],

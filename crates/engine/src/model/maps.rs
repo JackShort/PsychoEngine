@@ -1,6 +1,118 @@
 use super::*;
+use art::visual::wind::Wind;
 use image::{Rgba, RgbaImage, imageops::FilterType};
 use surfaces::Maps;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum WindSource {
+    #[default]
+    Auto,
+    Attribute,
+    Height,
+    ColorRed,
+    ColorGreen,
+    ColorBlue,
+    ColorAlpha,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct WindSpec {
+    pub enabled: bool,
+    pub config: Wind,
+    pub source: WindSource,
+    pub root_height: Option<f32>,
+    pub tip_height: Option<f32>,
+    pub exponent: f32,
+}
+
+impl Default for WindSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            config: Wind::default(),
+            source: WindSource::Auto,
+            root_height: None,
+            tip_height: None,
+            exponent: 1.5,
+        }
+    }
+}
+
+impl WindSpec {
+    pub(super) fn parse(value: &Value) -> Result<Self> {
+        match value {
+            Value::Null | Value::Bool(false) => Ok(Self {
+                enabled: false,
+                ..Default::default()
+            }),
+            Value::Bool(true) => Ok(Self::default()),
+            Value::Object(map) => {
+                let mut spec = Self::default();
+                for (k, v) in map {
+                    match k.as_str() {
+                        "amplitude" => {
+                            spec.config.amplitude = v
+                                .as_f64()
+                                .context("wind.amplitude must be a number in (0, 2]")?
+                                as f32;
+                        }
+                        "flutter" => {
+                            spec.config.flutter = v
+                                .as_f64()
+                                .context("wind.flutter must be a number in [0, 0.5]")?
+                                as f32;
+                        }
+                        "frequency" => {
+                            spec.config.frequency = v
+                                .as_f64()
+                                .context("wind.frequency must be a number in [0.5, 4]")?
+                                as f32;
+                        }
+                        "source" => {
+                            spec.source = match v.as_str() {
+                                Some("auto") => WindSource::Auto,
+                                Some("attribute") => WindSource::Attribute,
+                                Some("height") => WindSource::Height,
+                                Some("colorRed") => WindSource::ColorRed,
+                                Some("colorGreen") => WindSource::ColorGreen,
+                                Some("colorBlue") => WindSource::ColorBlue,
+                                Some("colorAlpha") => WindSource::ColorAlpha,
+                                _ => bail!(
+                                    "wind.source must be auto, attribute, height, colorRed, colorGreen, colorBlue or colorAlpha"
+                                ),
+                            };
+                        }
+                        "rootHeight" => {
+                            let h = v.as_f64().context("wind.rootHeight must be a finite number")? as f32;
+                            ensure!(h.is_finite(), "wind.rootHeight must be finite");
+                            spec.root_height = Some(h);
+                        }
+                        "tipHeight" => {
+                            let h = v.as_f64().context("wind.tipHeight must be a finite number")? as f32;
+                            ensure!(h.is_finite(), "wind.tipHeight must be finite");
+                            spec.tip_height = Some(h);
+                        }
+                        "exponent" => {
+                            let e = v.as_f64().context("wind.exponent must be a number in [0.25, 6]")? as f32;
+                            ensure!(e.is_finite() && (0.25..=6.0).contains(&e), "wind.exponent must be in [0.25, 6]");
+                            spec.exponent = e;
+                        }
+                        other => bail!("unknown wind option {other:?}"),
+                    }
+                }
+                ensure!(
+                    spec.config.valid(),
+                    "wind requires amplitude in (0, 2], flutter in [0, 0.5] and frequency in [0.5, 4]"
+                );
+                if let (Some(lo), Some(hi)) = (spec.root_height, spec.tip_height) {
+                    ensure!(hi > lo, "wind.tipHeight must exceed wind.rootHeight");
+                }
+                Ok(spec)
+            }
+            _ => bail!("wind must be a boolean or an object"),
+        }
+    }
+}
 
 /// Downsample while the source is local. At most one full-resolution decode
 /// per input is kept alive, independent of the number of model materials.
@@ -498,6 +610,47 @@ impl Textures {
             "groom grows on a material of the hair family"
         );
         let groom = groom.filter(|_| hair);
+        let explicit_wind = settings["materials"]
+            .get(name)
+            .and_then(|m| m.get("wind"))
+            .is_some();
+        let wind_setting = match option("wind") {
+            Some(value) => Some(WindSpec::parse(value)?),
+            None => None,
+        };
+        let wind_compatible = finish.shading.is_none_or(|s| {
+            matches!(
+                s.family,
+                world::shading::Family::Standard | world::shading::Family::Foliage
+            )
+        });
+        ensure!(
+            wind_compatible || !explicit_wind || !wind_setting.is_some_and(|w| w.enabled),
+            "wind applies to standard or foliage materials"
+        );
+        let is_foliage_named = match option("foliage") {
+            Some(v) => v.as_bool().context("foliage must be a boolean")?,
+            None => {
+                self.alpha
+                    && name.split(|c: char| !c.is_ascii_alphabetic()).any(|v| {
+                        matches!(
+                            v.to_ascii_lowercase().as_str(),
+                            "leaves" | "leaf" | "foliage" | "fronds" | "grass"
+                        )
+                    })
+            }
+        };
+        let is_foliage_material = is_foliage_named
+            || finish
+                .shading
+                .is_some_and(|s| s.family == world::shading::Family::Foliage);
+        if let Some(spec) = wind_setting
+            && spec.enabled
+            && wind_compatible
+            && (explicit_wind || is_foliage_material)
+        {
+            finish.wind = Some(spec.config);
+        }
         if let Some(value) = option("cutoff") {
             let value = value
                 .as_f64()
@@ -807,6 +960,15 @@ impl Textures {
         }
         if let Some(setting) = groom {
             source.grooms.push((finish, setting));
+        }
+        if let Some(spec) = wind_setting {
+            if !spec.enabled {
+                source.wind_disabled.push(finish);
+            } else if finish.wind.is_some() {
+                source.wind_specs.push((finish, spec));
+            } else if wind_compatible {
+                source.wind_fallback = Some(spec);
+            }
         }
         Ok(finish)
     }
