@@ -246,6 +246,7 @@ class Continuous{
         if(this.wide)node.connect(this.m.placed[name],i+5)
       })
       this.node=node
+      if(this.paused)node.port.postMessage({paused:true})
       if(this.pending.length){
         // Keep event separation on first load, even after asynchronous
         // worklet startup. Never truncate a sustained start to a one-shot.
@@ -259,7 +260,12 @@ class Continuous{
   }
 
   fail(error){this.status={ready:false,error};this.m.error(error)}
+  pause(paused){
+    this.paused=paused
+    this.node?.port.postMessage({paused})
+  }
   reset(){
+    this.paused=false
     this.pending.length=0
     this.node?.port.postMessage({reset:true})
   }
@@ -389,6 +395,11 @@ class Sources{
     }
     this.lastSend=send
     this.zone=id
+  }
+  pause(paused){
+    this.stream?.pause(paused)
+    this.anchor=null
+    this.batchTick=null
   }
   reset(){
     this.stream?.reset()
@@ -577,6 +588,7 @@ export async function prepare(mixer,module,spatial,samples=null){
   const bank=await load(mixer.config,module,libraries,mixer.build,samples)
   const result=new Sources(mixer,bank,performance.now()-start,spatial,module)
   if(mixer.ctx)result.bind(mixer.ctx)
+  if(mixer.pausedFrom)result.pause(true)
   mixer.graphs=result
   if(mixer.running){
     result.startLoops(mixer.ctx.currentTime+.009)

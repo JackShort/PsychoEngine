@@ -614,27 +614,39 @@ export class Mixer {
       this.bus[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
       this.placed[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
     }
-    if(!this.prefs.sound)this.stop()
+    if(!this.prefs.sound)this.stop(false,!!this.pausedFrom)
   }
   get playing(){return this.phase==='playing'||this.phase==='replay'}
   scene(phase,tick=0,seek=false){
+    // A simulation emits a continuous start only once. Hold the worklet for
+    // a normal pause, but never carry its voices across a seek or new game.
+    const hold=!seek&&phase==='paused'&&(this.playing||!!this.pausedFrom)
+    const resume=!seek&&tick>0&&phase===this.pausedFrom
+    const from=this.pausedFrom||this.phase
     this.phase=phase;this.tick=tick
     if(seek||phase==='menu'||tick===0){this.seen.clear();this.lastCue.clear()}
-    this.stop(phase==='result')
+    this.stop(phase==='result',hold||resume)
+    if(hold||resume){
+      this.pausedFrom=hold?from:null
+      this.graphs?.pause(hold)
+    }
     if(this.playing&&this.ctx&&this.prefs.sound)this.startLoops()
   }
   suspend(){
-    this.stop()
+    this.stop(false,!!this.pausedFrom)
     if(this.ctx?.state==='running')this.ctx.suspend().catch(e=>this.error(e.message))
   }
-  stop(keepTail=false){
+  stop(keepTail=false,keepTransport=false){
     this.running=false
     for(const v of this.instances.values())this.stopCursor(v)
     this.instances.clear()
     this.virtual.clear()
     this.audioEpoch=null
-    this.graphs?.reset()
-    this.waiting.length=0
+    if(!keepTransport){
+      this.pausedFrom=null
+      this.graphs?.reset()
+      this.waiting.length=0
+    }
     if(this.ctx&&!keepTail){
       const t=this.ctx.currentTime
       this.duck.gain.cancelScheduledValues(t)

@@ -30,12 +30,14 @@ class StreamPlayer extends AudioWorkletProcessor {
     this.port.onmessage=({data})=>{
       if(data.reset){this.reset();return}
       if(data.dispose){this.done=true;this.bank.free();return}
+      if(typeof data.paused==='boolean'){this.pause(data.paused);return}
       if(this.pending.length+data.length>4096){this.port.postMessage({error:'Stream queue overflow'});return}
       this.pending.push(...data)
     }
   }
   reset(){
     this.bank.resetStream()
+    this.pausedAt=null
     this.origin=null
     this.timing.epoch++
     this.nextFrame=null
@@ -44,6 +46,19 @@ class StreamPlayer extends AudioWorkletProcessor {
     this.phase=0
     this.carry=null
     this.pending.length=0
+    this.nextReport=0
+  }
+  pause(paused){
+    if(paused===(this.pausedAt!==null))return
+    if(paused){this.pausedAt=currentFrame;return}
+    // Advance only the device origin. Preserve the source cursor, resampler
+    // phase and queued starts, including any not yet submitted to the bank.
+    const shift=Math.round(currentFrame*this.ratio)-Math.round(this.pausedAt*this.ratio)
+    if(this.origin!==null)this.origin+=shift
+    if(this.nextFrame!==null)this.nextFrame+=currentFrame-this.pausedAt
+    if(this.previousListener!==null)this.previousListener+=shift
+    for(const item of this.pending)item.sample+=shift
+    this.pausedAt=null
     this.nextReport=0
   }
   anchor(device){
@@ -85,6 +100,7 @@ class StreamPlayer extends AudioWorkletProcessor {
   }
   process(inputs,outputs){
     if(this.done)return false
+    if(this.pausedAt!==null)return true
     try{
       const count=outputs[0][0].length,W=this.width
       const device=this.timing.device
