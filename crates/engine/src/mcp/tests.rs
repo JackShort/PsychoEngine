@@ -439,3 +439,41 @@ fn resource_list_changes_are_announced_after_a_listing() {
     tool(&mut bridge, &session, "session.attach", json!({}));
     assert!(bridge.resources_changed);
 }
+
+#[test]
+fn tools_list_recovers_after_active_session_closed_externally() {
+    let fixture = Fixture::new();
+    let service = fixture.service("agent", ALL);
+    let session = fixture.open(&service, ALL);
+    let mut bridge = bridge(service.clone());
+    let opened = rpc(
+        &mut bridge,
+        "tools/list",
+        json!({"_meta":{"engine/session":session}}),
+    );
+    assert_eq!(opened["result"]["_meta"]["engine/session"], json!(session));
+
+    // Close the session outside the MCP bridge (e.g. via CLI or another client).
+    service
+        .call(
+            "session.close",
+            json!({"session":session,"requestKey":"ext-close"}),
+        )
+        .unwrap();
+
+    // Unqualified tools/list must clear the stale active session instead of wedging with -32602.
+    let listed = rpc(&mut bridge, "tools/list", json!({}));
+    assert!(
+        listed.get("result").is_some(),
+        "tools/list wedged after external session.close: {listed}"
+    );
+    assert_eq!(listed["result"]["_meta"]["engine/session"], Value::Null);
+
+    // An explicit request for the closed session still returns a structured RPC error.
+    let explicit = rpc(
+        &mut bridge,
+        "tools/list",
+        json!({"_meta":{"engine/session":session}}),
+    );
+    assert_eq!(explicit["error"]["code"], -32602);
+}

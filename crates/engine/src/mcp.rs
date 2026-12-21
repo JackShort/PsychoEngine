@@ -387,12 +387,21 @@ impl Bridge {
             }
             "ping" => json!({}),
             "tools/list" => {
-                let requested = params["_meta"]
-                    .opt("engine/session")
-                    .map(str::to_string)
-                    .or_else(|| self.active.clone());
+                let explicit = params["_meta"].opt("engine/session").map(str::to_string);
+                let requested = explicit.clone().or_else(|| self.active.clone());
                 if let Err(e) = self.sync(requested, false) {
-                    return Some(rpc_error(id, -32602, &e.to_string()));
+                    let recoverable = explicit.is_none()
+                        && matches!(
+                            error::message("toolset.list", &e).opt("code"),
+                            Some("session_closed" | "session_unknown")
+                        );
+                    if recoverable {
+                        if let Err(clear_err) = self.sync(None, false) {
+                            return Some(rpc_error(id, -32602, &clear_err.to_string()));
+                        }
+                    } else {
+                        return Some(rpc_error(id, -32602, &e.to_string()));
+                    }
                 }
                 self.listed = true;
                 json!({"tools":self.list(),"_meta":{"engine/session":self.active,"engine/schema":&*registry::DIGEST}})
