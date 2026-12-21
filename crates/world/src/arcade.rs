@@ -874,6 +874,7 @@ impl Arcade{
         let view=projection.filter(|v|v.pose_only());
         let mut receiving=0;
         for (key,spec) in &stage.actors{
+            if !self.poses.contains_key(key){continue}
             if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(key)){continue}
             if !spec.receive.unwrap_or_else(||!self.physics.body(key).is_some_and(|b|b.kind==BodyKind::Static)){continue}
             receiving+=1;

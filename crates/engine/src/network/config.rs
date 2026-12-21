@@ -1,10 +1,11 @@
 use super::*;
 
-/// A seat index travels as a JSON number and as `Command.seat: u8`, so up to
-/// 255 seats fit on the wire. Sixty-four seats pair cleanly with versioned
-/// per-seat compact input records, optional host diagnostic replicas, and
+/// A seat index travels as a JSON number and as `Command.seat: u8`, so seats
+/// `0..=253` (`MAX_SEATS = 254`) sit strictly below `world::PLAYER_NONE = 255`.
+/// High seat counts pair with versioned per-seat compact input records (up to
+/// 254 seats / 2048 active axes), optional host diagnostic replicas, and
 /// scaled WebSocket/relay/WebTransport session limits.
-pub const MAX_SEATS: usize = 64;
+pub const MAX_SEATS: usize = 254;
 /// Rooms of up to this many seats keep the journal and client-history
 /// budgets that rooms had before larger rooms existed.
 const BASE_SEATS: usize = 8;
@@ -114,11 +115,11 @@ pub(super) struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relevancy: Option<world::network_view::RelevancyConfig>,
     /// When true, authority composes versioned v2 per-seat compact input records
-    /// lifting the shared 48-axis ceiling to 64 seats / 512 axes.
+    /// lifting the shared 48-axis ceiling to 254 seats / 2048 axes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub compact_inputs: bool,
     /// Enable periodic verified checkpoint compaction in the room journal so
-    /// long or 64-seat matches never stall at the 8 MiB journal blob ceiling.
+    /// long or high-seat matches never stall at the 8 MiB journal blob ceiling.
     #[serde(default, skip_serializing_if = "is_false")]
     pub checkpoint_journal: bool,
     /// Retain compressed archived inputs across journal checkpoints so
@@ -274,8 +275,8 @@ impl Config {
         );
         let checkpoint_ops = a.int("checkpointOps", 0)? as usize;
         ensure!(
-            checkpoint_ops <= 200_000,
-            "checkpointOps must be 0–200000"
+            checkpoint_ops <= 400_000,
+            "checkpointOps must be 0–400000"
         );
         let bounded = |name: &str, default, lo, hi| -> Result<u32> {
             let n = a.int(name, default)?;
@@ -575,4 +576,78 @@ pub(super) fn pose(state: &State, id: &str) -> Option<Actor> {
         return None;
     }
     state.units.get(g.first + n).map(|u| Actor::xz(u.p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+
+    #[test]
+    fn seat_scaling_to_254_preserves_legacy_budgets_and_rejects_player_none() {
+        assert_eq!(MAX_SEATS, 254);
+        assert!(MAX_SEATS < usize::from(world::PLAYER_NONE));
+        assert!(seat_count(1).is_ok());
+        assert!(seat_count(64).is_ok());
+        assert!(seat_count(200).is_ok());
+        assert!(seat_count(254).is_ok());
+        assert!(seat_count(0).is_err());
+        assert!(seat_count(255).is_err());
+
+        let source = scripted_source(AXIS_SCRIPT);
+        let state = source.run(7).unwrap().state;
+
+        // Validate 254 seats with unique axes AND shared axes (projected mode).
+        let unique_254 = axis_seats(254);
+        assert_eq!(
+            validate_seats_with_mode(&unique_254, &state, ReplicationMode::Lockstep, false).unwrap(),
+            true
+        );
+        let shared_254: Vec<Seat> = (0..254)
+            .map(|_| Seat {
+                axes: vec!["moveX".into(), "moveY".into(), "jump".into()],
+                entities: vec![],
+                ui: false,
+                team: None,
+            })
+            .collect();
+        assert_eq!(
+            validate_seats_with_mode(&shared_254, &state, ReplicationMode::Projected, false)
+                .unwrap(),
+            true
+        );
+        // Rejects 255 seats (PLAYER_NONE collision) and > 2048 total axes.
+        assert!(
+            validate_seats_with_mode(&axis_seats(255), &state, ReplicationMode::Projected, false)
+                .is_err()
+        );
+        let too_many_axes: Vec<Seat> = (0..254)
+            .map(|_| Seat {
+                axes: (0..9).map(|k| format!("ax{k}")).collect(),
+                entities: vec![],
+                ui: false,
+                team: None,
+            })
+            .collect();
+        assert!(
+            validate_seats_with_mode(&too_many_axes, &state, ReplicationMode::Projected, false)
+                .is_err()
+        );
+
+        // Verify backwards-compatible budgets for <= 8 & <= 64 seats and clean scaling up to 254.
+        for (seats, history, ops) in [
+            (1, 32, 10_000),
+            (8, 32, 10_000),
+            (9, 36, 20_000),
+            (16, 64, 20_000),
+            (64, 256, 80_000),
+            (200, 800, 250_000),
+            (254, 1016, 320_000),
+        ] {
+            let cfg = scripted_config(&source, axis_seats(seats));
+            assert_eq!(cfg.client_history(), history, "{seats} seats client_history");
+            assert_eq!(cfg.journal_operations(), ops, "{seats} seats journal_operations");
+            assert_eq!(cfg.effective_checkpoint_ops(), ops, "{seats} seats checkpoint_ops");
+        }
+    }
 }

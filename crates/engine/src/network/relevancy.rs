@@ -142,10 +142,31 @@ pub(super) struct ViewerContext<'a> {
     pub status: &'a str,
 }
 
-fn entity_owner(cfg: &Config, entity_id: &str) -> Option<usize> {
-    cfg.seats
-        .iter()
-        .position(|s| s.entities.iter().any(|e| e == entity_id))
+/// Maximum worker threads spawned by [`project_seats_parallel`].
+pub(super) const PARALLEL_PROJECTION_MAX_THREADS: usize = 8;
+/// Minimum seat batch size before [`project_seats_parallel`] spawns worker threads.
+pub(super) const PARALLEL_PROJECTION_MIN_SEATS: usize = 8;
+
+/// One seat's disjoint projection parameters and mutable baseline state.
+#[allow(dead_code)]
+pub(super) struct SeatProjectionJob<'a> {
+    pub viewer: ViewerContext<'a>,
+    pub state: &'a mut SeatProjectionState,
+    pub from_tick: u32,
+    pub is_baseline: bool,
+    pub rewound: bool,
+    pub visible_events: Vec<BinaryEvent>,
+    pub clock_json: Option<Value>,
+}
+
+fn build_owner_index(cfg: &Config) -> BTreeMap<&str, usize> {
+    let mut map = BTreeMap::new();
+    for (seat_idx, seat) in cfg.seats.iter().enumerate() {
+        for ent_id in &seat.entities {
+            map.entry(ent_id.as_str()).or_insert(seat_idx);
+        }
+    }
+    map
 }
 
 fn viewer_anchor(
@@ -273,18 +294,193 @@ pub(super) fn project_for_seat(
     visible_events: Vec<BinaryEvent>,
     clock_json: Option<Value>,
 ) -> Result<ProjectedPacket> {
+    let terrain = run.nav.stage.as_deref().map(|s| &s.terrain);
+    project_for_seat_state(
+        cfg,
+        project,
+        &run.state,
+        terrain,
+        slab,
+        grid,
+        viewer,
+        seat_state,
+        from_tick,
+        is_baseline,
+        rewound,
+        visible_events,
+        clock_json,
+    )
+}
+
+/// Build a projected baseline or incremental delta for one seat directly from
+/// immutable `&State` + optional `&world::Terrain` (allowing thread-safe parallel fan-out).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_for_seat_state(
+    cfg: &Config,
+    project: &Project,
+    state: &State,
+    terrain: Option<&world::Terrain>,
+    slab: &TickSlab,
+    grid: &SpatialGrid,
+    viewer: &ViewerContext<'_>,
+    seat_state: &mut SeatProjectionState,
+    from_tick: u32,
+    is_baseline: bool,
+    rewound: bool,
+    visible_events: Vec<BinaryEvent>,
+    clock_json: Option<Value>,
+) -> Result<ProjectedPacket> {
+    let owner_index = build_owner_index(cfg);
+    project_for_seat_inner(
+        cfg,
+        project,
+        state,
+        terrain,
+        slab,
+        grid,
+        &owner_index,
+        viewer,
+        seat_state,
+        from_tick,
+        is_baseline,
+        rewound,
+        visible_events,
+        clock_json,
+    )
+}
+
+/// Project many seats in parallel against the immutable shared `&TickSlab`, `&SpatialGrid`,
+/// `&State`, `&Project`, and `&Config` while updating each seat's own disjoint
+/// `&mut SeatProjectionState`.
+///
+/// Uses `std::thread::scope` capped at `<= 8` threads, falls back to sequential execution
+/// when `jobs.len() < 8`, and guarantees bit-for-bit identical binary and JSON output to
+/// sequential projection across every seat.
+#[allow(dead_code)]
+pub(super) fn project_seats_parallel(
+    cfg: &Config,
+    project: &Project,
+    state: &State,
+    terrain: Option<&world::Terrain>,
+    slab: &TickSlab,
+    grid: &SpatialGrid,
+    jobs: &mut [SeatProjectionJob<'_>],
+) -> Vec<Result<ProjectedPacket>> {
+    let n = jobs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let owner_index = build_owner_index(cfg);
+    let run_job = |job: &mut SeatProjectionJob<'_>| {
+        let events = std::mem::take(&mut job.visible_events);
+        let clock = job.clock_json.take();
+        project_for_seat_inner(
+            cfg,
+            project,
+            state,
+            terrain,
+            slab,
+            grid,
+            &owner_index,
+            &job.viewer,
+            job.state,
+            job.from_tick,
+            job.is_baseline,
+            job.rewound,
+            events,
+            clock,
+        )
+    };
+
+    if n < PARALLEL_PROJECTION_MIN_SEATS {
+        return jobs.iter_mut().map(run_job).collect();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, PARALLEL_PROJECTION_MAX_THREADS)
+        .min(n);
+
+    if workers <= 1 {
+        return jobs.iter_mut().map(run_job).collect();
+    }
+
+    let chunk_size = n.div_ceil(workers);
+    let mut chunk_results: Vec<Vec<Result<ProjectedPacket>>> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in jobs.chunks_mut(chunk_size) {
+            let owners = &owner_index;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for job in chunk.iter_mut() {
+                    let events = std::mem::take(&mut job.visible_events);
+                    let clock = job.clock_json.take();
+                    local.push(project_for_seat_inner(
+                        cfg,
+                        project,
+                        state,
+                        terrain,
+                        slab,
+                        grid,
+                        owners,
+                        &job.viewer,
+                        job.state,
+                        job.from_tick,
+                        job.is_baseline,
+                        job.rewound,
+                        events,
+                        clock,
+                    ));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            chunk_results.push(
+                handle
+                    .join()
+                    .expect("parallel seat projection worker panicked"),
+            );
+        }
+    });
+
+    let mut out = Vec::with_capacity(n);
+    for chunk in chunk_results {
+        out.extend(chunk);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_for_seat_inner(
+    cfg: &Config,
+    project: &Project,
+    state: &State,
+    terrain: Option<&world::Terrain>,
+    slab: &TickSlab,
+    grid: &SpatialGrid,
+    owner_index: &BTreeMap<&str, usize>,
+    viewer: &ViewerContext<'_>,
+    seat_state: &mut SeatProjectionState,
+    from_tick: u32,
+    is_baseline: bool,
+    rewound: bool,
+    visible_events: Vec<BinaryEvent>,
+    clock_json: Option<Value>,
+) -> Result<ProjectedPacket> {
     if is_baseline {
         seat_state.reset();
     }
     let rel = effective_relevancy(cfg, project);
     let radius = viewer.interest.radius.unwrap_or(rel.radius);
-    let (anchor_pos, anchor_fwd, anchor_id) = viewer_anchor(cfg, &run.state, viewer);
-    let terrain = run.nav.stage.as_deref().map(|s| &s.terrain);
+    let (anchor_pos, anchor_fwd, anchor_id) = viewer_anchor(cfg, state, viewer);
 
     // 1. Determine all visibility-authorized entities.
     let mut allowed: BTreeMap<u32, (Option<usize>, Option<&str>)> = BTreeMap::new();
     for (&net_id, ent) in &slab.current {
-        let owner = entity_owner(cfg, &ent.id);
+        let owner = owner_index.get(ent.id.as_str()).copied();
         let owner_team = owner.and_then(|s| cfg.seats.get(s)?.team.as_deref());
         let team = entity_team(project, &ent.id, owner_team);
         let vis = effective_entity_visibility(project, &ent.id);
@@ -308,7 +504,7 @@ pub(super) fn project_for_seat(
             }
             if rel.occlusion
                 && is_occluded(
-                    &run.state,
+                    state,
                     terrain,
                     anchor_pos,
                     ent.world_pos(),
@@ -450,8 +646,7 @@ pub(super) fn project_for_seat(
 
     // 7. Pack under per-seat byte budget, ensuring whenever a child is selected its
     //    missing/pending ancestor chain is packed atomically with it!
-    let projected_state = run
-        .state
+    let projected_state = state
         .play
         .as_ref()
         .map(|p| filter_play_state(project, &p.state, viewer.seat, viewer.team));
@@ -650,7 +845,7 @@ pub(super) fn project_for_seat(
         flags,
         from_tick,
         to_tick: slab.tick,
-        server_tick: run.state.tick,
+        server_tick: state.tick,
         ack: viewer.ack,
         next_seq: viewer.next_seq,
         seat: seat_byte,
@@ -682,7 +877,7 @@ pub(super) fn project_for_seat(
         "seat": viewer.seat,
         "handshake": cfg.handshake(),
         "slot": slot,
-        "serverTick": run.state.tick,
+        "serverTick": state.tick,
         "status": viewer.status,
         "from": from_tick,
         "to": slab.tick,
@@ -982,5 +1177,262 @@ mod tests {
         let pkt = project_for_seat(&cfg, &project, &run, &slab, &grid, &viewer, &mut seat_state, 0, true, false, vec![], None).unwrap();
         assert!(pkt.selected_ids.contains(&"visible".to_owned()), "unoccluded entity must be visible");
         assert!(!pkt.selected_ids.contains(&"hidden".to_owned()), "entity behind wall must be occluded out");
+    }
+
+    #[test]
+    fn parallel_projection_is_bit_for_bit_identical_to_sequential_across_200_seats() {
+        const SEAT_COUNT: usize = 200;
+        let mut entity_list = Vec::with_capacity(SEAT_COUNT + 5);
+        for i in 0..SEAT_COUNT {
+            let x = (i % 20) as f32 * 10.0;
+            let z = (i / 20) as f32 * 10.0;
+            entity_list.push(json!({
+                "id": format!("p{i}"), "name": format!("P{i}"),
+                "components": {"Transform": {"translation": [x, 0, z]}, "Driver": {}}
+            }));
+        }
+        entity_list.push(json!({
+            "id": "secretVault", "name": "Vault",
+            "components": {"Transform": {"translation": [10, 0, 10]}, "Driver": {"visibility": "serverOnly"}}
+        }));
+        entity_list.push(json!({
+            "id": "turretBase", "name": "Base",
+            "components": {"Transform": {"translation": [20, 0, 20]}, "Driver": {}}
+        }));
+        entity_list.push(json!({
+            "id": "turretBarrel", "name": "Barrel", "parent": "turretBase",
+            "components": {"Transform": {"translation": [0, 1.5, 0]}, "Driver": {}}
+        }));
+        entity_list.push(json!({
+            "id": "statue", "name": "Statue",
+            "components": {"Transform": {"translation": [5, 0, 5]}, "Driver": {}}
+        }));
+
+        let script = r#"return {step(f){
+            const actors = {};
+            for (let i = 0; i < 200; i++) {
+                const bx = (i % 20) * 10;
+                const bz = Math.floor(i / 20) * 10;
+                actors['p' + i] = {translation: [bx + f.tick * 0.25, 0, bz + ((i % 3) - 1) * f.tick * 0.1]};
+            }
+            actors.turretBase = {translation: [20 + f.tick * 0.1, 0, 20]};
+            actors.turretBarrel = {translation: [20 + f.tick * 0.1, 1.5, 20]};
+            return {state: {publicScore: f.tick, secretSeed: "hidden", blueIntel: "north"}, actors};
+        }}"#;
+        let net_cfg = json!({
+            "relevancy": {"cellSize": 16, "radius": 35, "dormancyTicks": 2, "byteBudget": 360},
+            "stateVisibility": {
+                "publicScore": "all",
+                "secretSeed": "serverOnly",
+                "blueIntel": "team"
+            },
+            "stateTeams": {"blueIntel": "blue"}
+        });
+        let (project, code) = projected_scene(script, Value::Array(entity_list), net_cfg);
+        let mut run = project::run(&project, &code, 7, 0).unwrap();
+        let source = Source {
+            project: project.clone(),
+            code,
+            seal: "seal".into(),
+        };
+        let seats: Vec<Seat> = (0..SEAT_COUNT)
+            .map(|i| Seat {
+                axes: vec!["moveX".into(), "moveY".into()],
+                entities: vec![format!("p{i}")],
+                ui: false,
+                team: Some(if i % 2 == 0 { "blue" } else { "red" }.into()),
+            })
+            .collect();
+        let mut cfg = scripted_config(&source, seats);
+        cfg.mode = ReplicationMode::Projected;
+        cfg.compact_inputs = true;
+
+        let mut slab = TickSlab::new(&project);
+        slab.capture(0, &run.state, &project);
+
+        let client_ids: Vec<String> = (0..SEAT_COUNT).map(|i| format!("player-{i}")).collect();
+        let interests: Vec<Interest> = (0..SEAT_COUNT).map(|_| Interest::default()).collect();
+        let mut seq_states: Vec<SeatProjectionState> =
+            (0..SEAT_COUNT).map(|_| SeatProjectionState::default()).collect();
+        let mut par_states: Vec<SeatProjectionState> =
+            (0..SEAT_COUNT).map(|_| SeatProjectionState::default()).collect();
+
+        // Compare baseline (tick 0) AND 4 incremental ticks under budget saturation & dormancy.
+        for step_idx in 0..=4u32 {
+            if step_idx > 0 {
+                run.step().unwrap();
+                slab.capture(run.state.tick, &run.state, &project);
+            }
+            let grid = SpatialGrid::build(&slab, 16.0);
+            let is_baseline = step_idx == 0;
+            let from_tick = step_idx.saturating_sub(1);
+            let terrain = run.nav.stage.as_deref().map(|s| &s.terrain);
+
+            let mut seq_packets = Vec::with_capacity(SEAT_COUNT);
+            for i in 0..SEAT_COUNT {
+                let viewer = ViewerContext {
+                    client_id: &client_ids[i],
+                    seat: Some(i),
+                    generation: 1,
+                    team: cfg.seats[i].team.as_deref(),
+                    interest: &interests[i],
+                    ack: step_idx,
+                    next_seq: step_idx + 1,
+                    last_requested: step_idx,
+                    status: "connected",
+                };
+                let pkt = project_for_seat(
+                    &cfg,
+                    &project,
+                    &run,
+                    &slab,
+                    &grid,
+                    &viewer,
+                    &mut seq_states[i],
+                    from_tick,
+                    is_baseline,
+                    false,
+                    vec![],
+                    None,
+                )
+                .unwrap();
+                seq_packets.push(pkt);
+            }
+
+            let mut jobs: Vec<SeatProjectionJob<'_>> = par_states
+                .iter_mut()
+                .enumerate()
+                .map(|(i, st)| SeatProjectionJob {
+                    viewer: ViewerContext {
+                        client_id: &client_ids[i],
+                        seat: Some(i),
+                        generation: 1,
+                        team: cfg.seats[i].team.as_deref(),
+                        interest: &interests[i],
+                        ack: step_idx,
+                        next_seq: step_idx + 1,
+                        last_requested: step_idx,
+                        status: "connected",
+                    },
+                    state: st,
+                    from_tick,
+                    is_baseline,
+                    rewound: false,
+                    visible_events: vec![],
+                    clock_json: None,
+                })
+                .collect();
+
+            let par_packets = project_seats_parallel(
+                &cfg,
+                &project,
+                &run.state,
+                terrain,
+                &slab,
+                &grid,
+                &mut jobs,
+            );
+            assert_eq!(par_packets.len(), SEAT_COUNT);
+
+            for i in 0..SEAT_COUNT {
+                let seq_pkt = &seq_packets[i];
+                let par_pkt = par_packets[i].as_ref().unwrap();
+                let seq_bytes = codec::encode_delta(&seq_pkt.binary).unwrap();
+                let par_bytes = codec::encode_delta(&par_pkt.binary).unwrap();
+                assert_eq!(
+                    par_bytes, seq_bytes,
+                    "tick {step_idx} seat {i} binary delta diverged between parallel and sequential projection"
+                );
+                assert_eq!(par_pkt.projected_digest, seq_pkt.projected_digest);
+                assert_eq!(par_pkt.json, seq_pkt.json);
+                assert_eq!(par_pkt.selected_ids, seq_pkt.selected_ids);
+                assert_eq!(par_pkt.deferred_ids, seq_pkt.deferred_ids);
+                assert_eq!(par_pkt.removed_ids, seq_pkt.removed_ids);
+                assert_eq!(par_pkt.binary.seat, i as u8);
+            }
+
+            for i in 0..SEAT_COUNT {
+                assert_eq!(par_states[i].known_names, seq_states[i].known_names);
+                assert_eq!(par_states[i].sent_baselines, seq_states[i].sent_baselines);
+                assert_eq!(par_states[i].sent_components, seq_states[i].sent_components);
+                assert_eq!(par_states[i].starvation, seq_states[i].starvation);
+                assert_eq!(par_states[i].last_state_hash, seq_states[i].last_state_hash);
+                assert_eq!(par_states[i].last_tick, seq_states[i].last_tick);
+                assert_eq!(par_states[i].total_delivered, seq_states[i].total_delivered);
+                assert_eq!(par_states[i].total_deferred, seq_states[i].total_deferred);
+            }
+        }
+
+        // Also verify sequential fallback path (< 8 seats) matches `project_for_seat` byte-for-byte.
+        let grid = SpatialGrid::build(&slab, 16.0);
+        let terrain = run.nav.stage.as_deref().map(|s| &s.terrain);
+        let mut small_seq: Vec<SeatProjectionState> =
+            (0..4).map(|_| SeatProjectionState::default()).collect();
+        let mut small_par: Vec<SeatProjectionState> =
+            (0..4).map(|_| SeatProjectionState::default()).collect();
+        let mut small_jobs: Vec<SeatProjectionJob<'_>> = small_par
+            .iter_mut()
+            .enumerate()
+            .map(|(i, st)| SeatProjectionJob {
+                viewer: ViewerContext {
+                    client_id: &client_ids[i],
+                    seat: Some(i),
+                    generation: 1,
+                    team: cfg.seats[i].team.as_deref(),
+                    interest: &interests[i],
+                    ack: 0,
+                    next_seq: 1,
+                    last_requested: 0,
+                    status: "connected",
+                },
+                state: st,
+                from_tick: 0,
+                is_baseline: true,
+                rewound: false,
+                visible_events: vec![],
+                clock_json: None,
+            })
+            .collect();
+        let small_out = project_seats_parallel(
+            &cfg,
+            &project,
+            &run.state,
+            terrain,
+            &slab,
+            &grid,
+            &mut small_jobs,
+        );
+        for i in 0..4 {
+            let viewer = ViewerContext {
+                client_id: &client_ids[i],
+                seat: Some(i),
+                generation: 1,
+                team: cfg.seats[i].team.as_deref(),
+                interest: &interests[i],
+                ack: 0,
+                next_seq: 1,
+                last_requested: 0,
+                status: "connected",
+            };
+            let expected = project_for_seat(
+                &cfg,
+                &project,
+                &run,
+                &slab,
+                &grid,
+                &viewer,
+                &mut small_seq[i],
+                0,
+                true,
+                false,
+                vec![],
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                codec::encode_delta(&small_out[i].as_ref().unwrap().binary).unwrap(),
+                codec::encode_delta(&expected.binary).unwrap()
+            );
+        }
     }
 }

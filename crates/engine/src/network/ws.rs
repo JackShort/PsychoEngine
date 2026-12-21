@@ -22,12 +22,13 @@ use std::{
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_WS_PEERS: usize = 128;
+const MAX_WS_PEERS: usize = 320;
 /// Live connections of any kind: the WebSocket peers plus handshakes in
 /// progress and short HTTP requests.
-const MAX_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS: usize = 512;
 const MAX_WS_CLIENT_FRAME: usize = 65536;
 const OUTBOUND_CAPACITY: usize = 64;
+const INCOMING_CAPACITY: usize = 512;
 
 /// Optional TLS certificate + private key files (PEM format) for direct
 /// `https://` / `wss://` listeners in `pe host`.
@@ -1069,7 +1070,7 @@ impl WsHost {
             datagram_origin: prepared.as_ref().map(|(_, origin)| origin.clone()),
         });
 
-        let (tx, incoming) = mpsc::sync_channel::<Pending>(64);
+        let (tx, incoming) = mpsc::sync_channel::<Pending>(INCOMING_CAPACITY);
         let datagram = match (prepared, datagram_info, datagrams) {
             (Some((prepared, _)), Some(info), Some(options)) => {
                 let room = DatagramRoom {
@@ -1513,7 +1514,7 @@ impl WsMux {
             own_origin: self.own_origin.clone(),
             datagram_origin: self.datagram_base.as_ref().map(|(o, _)| o.clone()),
         });
-        let (tx, incoming) = mpsc::sync_channel::<Pending>(64);
+        let (tx, incoming) = mpsc::sync_channel::<Pending>(INCOMING_CAPACITY);
         let entry = MuxRoomEntry {
             slug: slug.to_owned(),
             url: url.clone(),
@@ -2171,5 +2172,12 @@ mod tests {
         );
         mux.set_draining(true);
         assert!(mux.mount("gamma", true, false).is_err());
+    }
+
+    #[test]
+    fn ws_limits_accommodate_254_seats_plus_spectators() {
+        assert!(MAX_WS_PEERS >= config::MAX_SEATS + 64);
+        assert!(MAX_CONNECTIONS >= MAX_WS_PEERS);
+        assert!(INCOMING_CAPACITY >= config::MAX_SEATS);
     }
 }

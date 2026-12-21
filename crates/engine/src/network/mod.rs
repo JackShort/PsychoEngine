@@ -23,6 +23,7 @@ mod http;
 mod journal;
 mod lobby;
 mod location;
+pub(crate) mod mesh;
 mod pace;
 mod package;
 mod peer;

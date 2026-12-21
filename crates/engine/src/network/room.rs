@@ -1185,6 +1185,8 @@ mod tests {
             (9, 36, 20_000),
             (16, 64, 20_000),
             (64, 256, 80_000),
+            (200, 800, 250_000),
+            (254, 1016, 320_000),
         ] {
             let config = scripted_config(&source, axis_seats(seats));
             assert_eq!(config.client_history(), history, "{seats} seats");
@@ -1220,5 +1222,122 @@ mod tests {
         };
         assert_eq!(fill(8), 32);
         assert_eq!(fill(16), 64);
+    }
+
+    #[test]
+    fn two_hundred_seat_projected_room_with_diagnostics_off() {
+        const SEATS: usize = 200;
+        let script = r#"return {step(f){
+            const actors = {};
+            const inputs = f.seatInputs || {};
+            for (let i = 0; i < 200; i++) {
+                const s = inputs[String(i)] || {};
+                const dx = (s.moveX || 0) * 2.0;
+                const bx = (i % 20) * 12;
+                const bz = Math.floor(i / 20) * 12;
+                actors['p' + i] = {translation: [bx + dx + f.tick * 0.25, 0, bz]};
+            }
+            return {state: {tick: f.tick}, actors};
+        }}"#;
+        let mut project = project::template("blank").unwrap();
+        project.game.play.as_mut().unwrap().sdk = None;
+        project.game.play.as_mut().unwrap().network = Some(
+            serde_json::from_value(json!({
+                "relevancy": {"cellSize": 16, "radius": 32, "dormancyTicks": 30, "byteBudget": 900}
+            }))
+            .unwrap(),
+        );
+        for i in 0..SEATS {
+            let x = (i % 20) as f32 * 12.0;
+            let z = (i / 20) as f32 * 12.0;
+            project.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": format!("p{i}"), "name": format!("P{i}"),
+                    "components": {"Transform": {"translation": [x, 0, z]}, "Driver": {}}
+                }))
+                .unwrap(),
+            );
+        }
+        project.scripts.insert(project.game.rules.clone(), script.into());
+        let code = world::cook_rules(script).unwrap();
+        let source = Source {
+            project,
+            code,
+            seal: "projected-200-seal".into(),
+        };
+        let seats: Vec<Seat> = (0..SEATS)
+            .map(|i| Seat {
+                axes: vec!["moveX".into(), "moveY".into()],
+                entities: vec![format!("p{i}")],
+                ui: false,
+                team: Some(if i % 2 == 0 { "blue" } else { "red" }.into()),
+            })
+            .collect();
+        let state = source.run(7).unwrap().state;
+        assert!(
+            validate_seats_with_mode(&seats, &state, ReplicationMode::Projected, false).unwrap()
+        );
+        assert!(
+            validate_seats_with_mode(&axis_seats(MAX_SEATS), &state, ReplicationMode::Lockstep, false)
+                .is_ok()
+        );
+        assert!(
+            validate_seats_with_mode(
+                &axis_seats(MAX_SEATS + 1),
+                &state,
+                ReplicationMode::Projected,
+                false
+            )
+            .is_err()
+        );
+
+        let mut cfg = scripted_config(&source, seats);
+        cfg.mode = ReplicationMode::Projected;
+        cfg.diagnostics = DiagnosticsMode::Off;
+        cfg.compact_inputs = true;
+        let mut room = Room::new(cfg, &source).unwrap();
+        assert_eq!(room.config.mode, ReplicationMode::Projected);
+        assert_eq!(room.config.diagnostics, DiagnosticsMode::Off);
+        assert_eq!(room.config.seats.len(), SEATS);
+
+        for seat in 0..SEATS {
+            join(&mut room, &source, &format!("player-{seat}"), seat).unwrap();
+        }
+        assert_eq!(room.peers.len(), SEATS);
+        assert!(room.peers.values().all(|p| !p.has_replicas()));
+
+        // Submit inputs from first, middle, and last seats using shared axis names (`moveX`).
+        for (seat, val) in [(0usize, 0.5), (100, -0.5), (199, 1.0)] {
+            room.apply(
+                &source,
+                "network.input",
+                &json!({
+                    "client": format!("player-{seat}"),
+                    "sequence": 1,
+                    "tick": 1,
+                    "input": {"moveX": val}
+                }),
+            )
+            .unwrap();
+        }
+        let step = room
+            .apply(&source, "network.advance", &json!({"ticks": 3, "settle": true}))
+            .unwrap();
+        assert_eq!(step["mode"], "projected");
+        assert_eq!(step["diagnostics"], "off");
+        assert_eq!(step["converged"], true);
+        assert_eq!(step["simSteps"]["authority"], 3);
+        assert_eq!(step["simSteps"]["replicas"], 0);
+
+        // Verify projected sync works cleanly for seat 0 and seat 199 with spatial culling.
+        let pkt0 = room.sync_projected("player-0", 1, None, None, None).unwrap();
+        assert_eq!(pkt0.binary.seat, 0);
+        assert!(pkt0.selected_ids.contains(&"p0".to_owned()));
+        assert!(!pkt0.selected_ids.contains(&"p199".to_owned()));
+
+        let pkt199 = room.sync_projected("player-199", 1, None, None, None).unwrap();
+        assert_eq!(pkt199.binary.seat, 199);
+        assert!(pkt199.selected_ids.contains(&"p199".to_owned()));
+        assert!(!pkt199.selected_ids.contains(&"p0".to_owned()));
     }
 }

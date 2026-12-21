@@ -58,7 +58,7 @@ Import `inspect` from `./network-session.mjs` for a read-only browser report. It
 
 ## Larger rooms, server-projected replication, host migration, datagrams and dedicated servers
 
-[Room depth](network-rooms.md) covers rooms of up to **64 seats** (with versioned per-seat compact inputs, optional host diagnostic replicas via `diagnostics: "off" | "sampled" | "all"`, checkpointed ring journals past 8 MiB, quantize-once dirty tick slabs, and `0xB1` binary deltas), host migration with **WebTransport datagram continuity**, and single-room or **multi-room `pe host`** dedicated servers with optional TLS termination and graceful drain.
+[Room depth](network-rooms.md) covers single-shard rooms up to **254 seats** (with versioned per-seat compact inputs, optional host diagnostic replicas via `diagnostics: "off" | "sampled" | "all"`, checkpointed ring journals past 8 MiB, quantize-once dirty tick slabs, multi-threaded per-seat projection, and `0xB1` binary deltas), host migration with **WebTransport datagram continuity**, and single-room or **multi-room `pe host`** dedicated servers with optional TLS termination and graceful drain. For multi-server world meshing across cooperating shards, see [Layer 2 multi-server world meshing](network-mesh.md).
 
 ### Server-Projected Replication (`mode: "projected"`)
 

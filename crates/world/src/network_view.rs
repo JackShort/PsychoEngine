@@ -12,12 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const INPUT_RECORD_V2: u8 = 2;
 /// Classic v1 input record field cap (shared across all seats).
 pub const MAX_V1_FIELDS: usize = 48;
-/// Maximum seat count supported by compact v2 input records.
-pub const MAX_COMPACT_SEATS: usize = 64;
+/// Maximum seat count supported by compact v2 input records (`0..=253`, strictly below `PLAYER_NONE = 255`).
+pub const MAX_COMPACT_SEATS: usize = 254;
 /// Maximum axes owned by one seat in a compact v2 input record.
 pub const MAX_SEAT_AXES: usize = 32;
 /// Maximum total active axes across all seats in one tick.
-pub const MAX_TOTAL_AXES: usize = 512;
+pub const MAX_TOTAL_AXES: usize = 2048;
 
 /// Declarative replication visibility for entities, components, or state keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,7 +391,7 @@ pub fn filter_play_state(
 }
 
 /// Parsed input record supporting both v1 flat maps (<= 48 fields) and
-/// v2 versioned per-seat compact input records (up to 64 seats / 512 active axes).
+/// v2 versioned per-seat compact input records (up to 254 seats / 2048 active axes).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedControls {
     pub flat: BTreeMap<String, i16>,
@@ -560,6 +560,654 @@ pub fn restore_verified_state(run: &mut Run, state: State, expected_digest: &str
     Ok(())
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Authoritative snapshot of one entity inside a [`WorldSubtree`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldSubtreeEntity {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub linear_velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub grounded: bool,
+    pub presentation: crate::Presentation,
+    /// Optional parent-relative Scene Graph local transform (`play.locals[id]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_transform: Option<crate::Transform>,
+    /// Optional physics body descriptor for lossless body recreation across shards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<crate::Body>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub body_enabled: bool,
+    /// SDK entity data components (`play.sdk.members[id].components`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub components: BTreeMap<String, Value>,
+    /// Optional SDK member handle for exact generation/handle preservation across handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_handle: Option<crate::sdk::Handle>,
+    /// Optional SDK behavior binding instances on this entity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sdk_bindings: BTreeMap<String, crate::sdk::Instance>,
+}
+
+/// Complete authoritative snapshot of a root entity and all its descendants in
+/// strict parent-before-child order for cross-shard handoff or checkpointing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldSubtree {
+    pub root_id: String,
+    pub tick: u32,
+    /// Root and all descendants in strict parent-before-child order.
+    pub entities: Vec<WorldSubtreeEntity>,
+    /// Scoped `play.state` entries belonging to entities in this subtree.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub state_entries: BTreeMap<String, Value>,
+    /// Active SDK timers (`slot -> Timer`) whose owner belongs to an entity in this subtree.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timers: BTreeMap<String, crate::sdk::Timer>,
+}
+
+fn owner_matches_entity(owner: &str, entity_id: &str) -> bool {
+    owner == entity_id
+        || owner
+            .strip_prefix(entity_id)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_prefab_descendant(id: &str, root_id: &str) -> bool {
+    id.strip_prefix(root_id).is_some_and(|rest| {
+        rest.starts_with("--") || rest.starts_with('/') || rest.starts_with('.')
+    })
+}
+
+fn state_key_matches_entity(key: &str, entity_id: &str) -> bool {
+    key == entity_id
+        || key.strip_prefix(entity_id).is_some_and(|rest| {
+            rest.starts_with('.') || rest.starts_with(':') || rest.starts_with('/')
+        })
+}
+
+fn inferred_parent_id(id: &str, candidates: &BTreeSet<String>) -> Option<String> {
+    // Check canonical prefab separator `--`, then `/` and `.`, longest prefix first.
+    for sep in ["--", "/", "."] {
+        let mut search = id;
+        while let Some((prefix, _)) = search.rsplit_once(sep) {
+            if candidates.contains(prefix) {
+                return Some(prefix.to_owned());
+            }
+            search = prefix;
+        }
+    }
+    None
+}
+
+fn collect_live_entity_ids(play: &crate::Arcade) -> BTreeSet<String> {
+    let mut live = BTreeSet::new();
+    live.extend(play.poses.keys().cloned());
+    live.extend(play.physics.poses().map(|(id, _)| id.to_owned()));
+    if let Some(sdk) = &play.sdk {
+        live.extend(sdk.members.keys().cloned());
+    }
+    live
+}
+
+fn validate_vec3(v: [f32; 3], limit: f32, label: &str) -> Result<()> {
+    if v.iter().all(|x| x.is_finite() && x.abs() <= limit) {
+        Ok(())
+    } else {
+        Err(format!("{label} must be finite within ±{limit}"))
+    }
+}
+
+fn validate_quat(q: [f32; 4], label: &str) -> Result<()> {
+    let len_sq: f32 = q.iter().map(|x| x * x).sum();
+    if q.iter().all(|x| x.is_finite()) && (0.999..=1.001).contains(&len_sq) {
+        Ok(())
+    } else {
+        Err(format!("{label} must be a finite unit XYZW quaternion"))
+    }
+}
+
+fn validate_presentation(p: &crate::Presentation) -> Result<()> {
+    validate_vec3(p.translation, 10_000.0, "presentation.translation")?;
+    validate_quat(p.rotation, "presentation.rotation")?;
+    if !p.scale.iter().all(|x| x.is_finite() && (0.0001..=1000.0).contains(x)) {
+        return Err("presentation.scale must be 0.0001 to 1000".into());
+    }
+    if !p.tint.iter().all(|x| x.is_finite() && (0.0..=64.0).contains(x))
+        || !p.emission.is_finite()
+        || !(0.0..=1e4).contains(&p.emission)
+        || !p.opacity.is_finite()
+        || !(0.0..=1.0).contains(&p.opacity)
+        || !p.seconds.is_finite()
+        || !(0.0..=1e6).contains(&p.seconds)
+        || p.clip.as_ref().is_some_and(|s| s.len() > 160)
+    {
+        return Err("invalid presentation style or animation field".into());
+    }
+    Ok(())
+}
+
+/// Export an authoritative snapshot of `root_id` and all its live descendants in
+/// strict parent-before-child order, capturing actor/body poses, velocities,
+/// `Presentation`, local transforms, SDK entity components/bindings, scoped
+/// `play.state` entries, and active SDK timers referencing entities in the subtree.
+pub fn export_subtree(state: &State, project: &Project, root_id: &str) -> Result<WorldSubtree> {
+    if !valid_id(root_id) {
+        return Err(format!("invalid subtree root ID {root_id:?}"));
+    }
+    let play = state
+        .play
+        .as_ref()
+        .ok_or("export_subtree requires scripted play state")?;
+    let live = collect_live_entity_ids(play);
+    if !live.contains(root_id) {
+        return Err(format!("unknown subtree root entity {root_id:?}"));
+    }
+
+    let mut parents = parent_map(project);
+    // Infer parent links for runtime-imported prefab descendants not listed in `project`.
+    for id in &live {
+        if id != root_id && !parents.contains_key(id) && is_prefab_descendant(id, root_id) {
+            if let Some(inferred) = inferred_parent_id(id, &live) {
+                parents.insert(id.clone(), inferred);
+            }
+        }
+    }
+
+    // Build parent -> children adjacency list.
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (child, parent) in &parents {
+        children
+            .entry(parent.as_str())
+            .or_default()
+            .push(child.as_str());
+    }
+    for kids in children.values_mut() {
+        kids.sort_unstable();
+    }
+
+    // Collect root + all reachable descendants (depth-bounded against cycles).
+    let mut subtree_set: BTreeSet<String> = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    subtree_set.insert(root_id.to_owned());
+    queue.push_back((root_id, 0usize));
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 32 {
+            continue;
+        }
+        if let Some(kids) = children.get(cur) {
+            for &kid in kids {
+                if live.contains(kid) && subtree_set.insert(kid.to_owned()) {
+                    queue.push_back((kid, depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut ordered_ids: Vec<String> = subtree_set.iter().cloned().collect();
+    order_parent_before_child(&mut ordered_ids, &parents);
+
+    let mut entities = Vec::with_capacity(ordered_ids.len());
+    for id in &ordered_ids {
+        let presentation = play.poses.get(id).cloned().unwrap_or_default();
+        let physics_pose = play.physics.pose(id);
+        let body = play.physics.body(id).cloned();
+        let translation = physics_pose.map_or(presentation.translation, |p| p.translation);
+        let rotation = physics_pose.map_or(presentation.rotation, |p| p.rotation);
+        let scale = presentation.scale;
+        let linear_velocity = physics_pose.map_or([0.0; 3], |p| p.velocity);
+        let angular_velocity = physics_pose.map_or([0.0; 3], |p| p.angular_velocity);
+        let grounded = physics_pose.is_some_and(|p| p.grounded);
+        let body_enabled = physics_pose.map_or(true, |p| p.enabled);
+        let local_transform = play.locals.get(id).cloned();
+
+        let (components, sdk_handle, sdk_bindings) = if let Some(member) =
+            play.sdk.as_ref().and_then(|sdk| sdk.members.get(id))
+        {
+            (
+                member.components.clone(),
+                Some(member.handle.clone()),
+                member.bindings.clone(),
+            )
+        } else {
+            (BTreeMap::new(), None, BTreeMap::new())
+        };
+
+        let parent_id = parents.get(id).cloned();
+        entities.push(WorldSubtreeEntity {
+            id: id.clone(),
+            parent_id,
+            translation,
+            rotation,
+            scale,
+            linear_velocity,
+            angular_velocity,
+            grounded,
+            presentation,
+            local_transform,
+            body,
+            body_enabled,
+            components,
+            sdk_handle,
+            sdk_bindings,
+        });
+    }
+
+    // Capture scoped `play.state` entries referencing any entity in the subtree.
+    let mut state_entries = BTreeMap::new();
+    if let Some(obj) = play.state.as_object() {
+        for (key, value) in obj {
+            if ordered_ids
+                .iter()
+                .any(|eid| state_key_matches_entity(key, eid))
+            {
+                state_entries.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    // Capture active SDK timers whose owner belongs to any entity in the subtree.
+    let mut timers = BTreeMap::new();
+    if let Some(sdk) = &play.sdk {
+        for (slot, timer) in &sdk.timers {
+            if ordered_ids
+                .iter()
+                .any(|eid| owner_matches_entity(&timer.owner, eid))
+            {
+                timers.insert(slot.clone(), timer.clone());
+            }
+        }
+    }
+
+    Ok(WorldSubtree {
+        root_id: root_id.to_owned(),
+        tick: state.tick,
+        entities,
+        state_entries,
+        timers,
+    })
+}
+
+/// Atomically import a [`WorldSubtree`] into `state`, restoring parent-before-child
+/// presentations, local transforms, physics bodies/velocities, SDK components/bindings,
+/// scoped `play.state` entries, and active SDK timers.
+pub fn import_subtree(state: &mut State, subtree: &WorldSubtree) -> Result<()> {
+    if !valid_id(&subtree.root_id) {
+        return Err(format!("invalid subtree root ID {:?}", subtree.root_id));
+    }
+    if subtree.entities.is_empty() {
+        return Err("cannot import an empty WorldSubtree".into());
+    }
+    let play = state
+        .play
+        .as_mut()
+        .ok_or("import_subtree requires scripted play state")?;
+
+    // Validate all IDs, transforms, velocities, and parent-before-child ordering before mutation.
+    let all_ids: BTreeSet<&str> = subtree.entities.iter().map(|e| e.id.as_str()).collect();
+    if all_ids.len() != subtree.entities.len() {
+        return Err("duplicate entity ID inside WorldSubtree".into());
+    }
+    if !all_ids.contains(subtree.root_id.as_str()) {
+        return Err(format!(
+            "WorldSubtree root {:?} missing from entities list",
+            subtree.root_id
+        ));
+    }
+    let mut seen_so_far: BTreeSet<&str> = BTreeSet::new();
+    for ent in &subtree.entities {
+        if !valid_id(&ent.id) {
+            return Err(format!("invalid subtree entity ID {:?}", ent.id));
+        }
+        if let Some(pid) = &ent.parent_id {
+            if !valid_id(pid) {
+                return Err(format!("invalid subtree parent ID {pid:?}"));
+            }
+            if all_ids.contains(pid.as_str()) && !seen_so_far.contains(pid.as_str()) {
+                return Err(format!(
+                    "WorldSubtree violates parent-before-child order: {:?} precedes parent {:?}",
+                    ent.id, pid
+                ));
+            }
+        }
+        validate_vec3(ent.translation, 100_000.0, "entity.translation")?;
+        validate_quat(ent.rotation, "entity.rotation")?;
+        if !ent
+            .scale
+            .iter()
+            .all(|x| x.is_finite() && (0.0001..=1000.0).contains(x))
+        {
+            return Err("entity.scale must be 0.0001 to 1000".into());
+        }
+        validate_vec3(ent.linear_velocity, 10_000.0, "entity.linearVelocity")?;
+        validate_vec3(ent.angular_velocity, 1000.0, "entity.angularVelocity")?;
+        validate_presentation(&ent.presentation)?;
+        if let Some(local) = &ent.local_transform {
+            validate_vec3(local.translation, 10_000.0, "localTransform.translation")?;
+            validate_quat(local.rotation, "localTransform.rotation")?;
+            if !local
+                .scale
+                .iter()
+                .all(|x| x.is_finite() && (0.0001..=1000.0).contains(x))
+            {
+                return Err("localTransform.scale must be 0.0001 to 1000".into());
+            }
+        }
+        seen_so_far.insert(ent.id.as_str());
+    }
+
+    // Stage all mutations onto a clone so any validation failure leaves `state` untouched.
+    let mut next_play = play.clone();
+    let default_world = next_play
+        .sdk
+        .as_ref()
+        .and_then(|s| s.members.values().next().map(|m| m.handle.world.clone()))
+        .unwrap_or_else(|| "world".into());
+
+    for ent in &subtree.entities {
+        let mut pres = ent.presentation.clone();
+        pres.translation = ent.translation;
+        pres.rotation = ent.rotation;
+        pres.scale = ent.scale;
+        next_play.poses.insert(ent.id.clone(), pres.clone());
+        next_play.previous.insert(ent.id.clone(), pres);
+
+        if let Some(local) = &ent.local_transform {
+            next_play.locals.insert(ent.id.clone(), local.clone());
+        } else {
+            next_play.locals.remove(&ent.id);
+        }
+
+        let target_pose = crate::physics::Pose {
+            translation: ent.translation,
+            rotation: ent.rotation,
+            velocity: ent.linear_velocity,
+            angular_velocity: ent.angular_velocity,
+            enabled: ent.body_enabled,
+            sleeping: false,
+            grounded: false,
+            support: None,
+            movement: None,
+            wheels: Vec::new(),
+        };
+        if let Some(existing_body) = next_play.physics.body(&ent.id).cloned() {
+            next_play
+                .physics
+                .apply(&ent.id, crate::BodyAction::Enabled(ent.body_enabled))?;
+            next_play.physics.apply(
+                &ent.id,
+                crate::BodyAction::Teleport {
+                    translation: ent.translation,
+                    rotation: ent.rotation,
+                },
+            )?;
+            let stop = existing_body.kind == crate::BodyKind::Static;
+            next_play.physics.inherit_motion(
+                &ent.id,
+                &target_pose,
+                ent.translation,
+                ent.rotation,
+                stop,
+            )?;
+            if !stop && existing_body.lock_rotation {
+                next_play
+                    .physics
+                    .apply(&ent.id, crate::BodyAction::AngularVelocity([0.0; 3]))?;
+            }
+        } else if let Some(body_desc) = &ent.body {
+            let mut body = body_desc.clone();
+            body.enabled = ent.body_enabled;
+            let stop = body.kind == crate::BodyKind::Static;
+            if !stop {
+                body.velocity = ent.linear_velocity;
+                body.angular_velocity = if body.lock_rotation {
+                    [0.0; 3]
+                } else {
+                    ent.angular_velocity
+                };
+            } else {
+                body.velocity = [0.0; 3];
+                body.angular_velocity = [0.0; 3];
+            }
+            next_play
+                .physics
+                .insert(&ent.id, &body, ent.translation, ent.rotation)?;
+            // Preserve exact quaternion/velocity bits without extra 1-ULP re-normalization drift.
+            let exact_pose = crate::physics::Pose {
+                velocity: body.velocity,
+                angular_velocity: body.angular_velocity,
+                ..target_pose
+            };
+            next_play.physics.inherit_motion(
+                &ent.id,
+                &exact_pose,
+                ent.translation,
+                ent.rotation,
+                stop,
+            )?;
+        }
+
+        let has_sdk_data = ent.sdk_handle.is_some()
+            || !ent.components.is_empty()
+            || !ent.sdk_bindings.is_empty();
+        if has_sdk_data {
+            let sdk = next_play.sdk.get_or_insert_with(|| crate::sdk::Storage {
+                version: 1,
+                members: BTreeMap::new(),
+                generations: BTreeMap::new(),
+                timers: BTreeMap::new(),
+                queue: Vec::new(),
+                streams: BTreeMap::new(),
+                results: BTreeMap::new(),
+                serial: 0,
+                reload: None,
+            });
+            let handle = ent.sdk_handle.clone().unwrap_or_else(|| {
+                let generation = sdk.generations.get(&ent.id).copied().unwrap_or(0).max(1);
+                crate::sdk::Handle {
+                    world: default_world.clone(),
+                    id: ent.id.clone(),
+                    generation,
+                }
+            });
+            let gen_slot = sdk.generations.entry(ent.id.clone()).or_insert(0);
+            *gen_slot = (*gen_slot).max(handle.generation);
+            sdk.members.insert(
+                ent.id.clone(),
+                crate::sdk::Member {
+                    handle,
+                    components: ent.components.clone(),
+                    bindings: ent.sdk_bindings.clone(),
+                },
+            );
+        }
+    }
+
+    if !subtree.timers.is_empty() {
+        let sdk = next_play.sdk.get_or_insert_with(|| crate::sdk::Storage {
+            version: 1,
+            members: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            timers: BTreeMap::new(),
+            queue: Vec::new(),
+            streams: BTreeMap::new(),
+            results: BTreeMap::new(),
+            serial: 0,
+            reload: None,
+        });
+        for (slot, timer) in &subtree.timers {
+            if timer.interval > crate::MAX_TICKS || timer.data.to_string().len() > 2048 {
+                return Err(format!("timer {slot:?} outside allowed limits"));
+            }
+            sdk.timers.insert(slot.clone(), timer.clone());
+        }
+        if sdk.timers.len() > 1024 {
+            return Err("too many live timers after subtree import".into());
+        }
+    }
+
+    if !subtree.state_entries.is_empty() {
+        if next_play.state.is_null() {
+            next_play.state = Value::Object(Map::new());
+        }
+        let obj = next_play
+            .state
+            .as_object_mut()
+            .ok_or("play.state must be an object to import scoped state entries")?;
+        for (key, value) in &subtree.state_entries {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+
+    next_play.physics.validate()?;
+    *play = next_play;
+    Ok(())
+}
+
+fn remove_entity_ids(play: &mut crate::Arcade, ids: Vec<String>) -> Vec<String> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    for id in &ids {
+        play.poses.remove(id);
+        play.previous.remove(id);
+        play.locals.remove(id);
+        play.emitter_trails.remove(id);
+        if play.physics.body(id).is_some() && play.physics.remove(id).is_err() {
+            let _ = play.physics.apply(id, crate::BodyAction::Enabled(false));
+        }
+        if let Some(sdk) = &mut play.sdk {
+            sdk.members.remove(id);
+            sdk.timers.retain(|_, t| !owner_matches_entity(&t.owner, id));
+            sdk.queue
+                .retain(|msg| !owner_matches_entity(&msg.target, id));
+            sdk.results.retain(|owner, _| !owner_matches_entity(owner, id));
+        }
+    }
+    if let Some(obj) = play.state.as_object_mut() {
+        let keys: Vec<String> = obj
+            .keys()
+            .filter(|k| ids.iter().any(|eid| state_key_matches_entity(k, eid)))
+            .cloned()
+            .collect();
+        for k in keys {
+            obj.remove(&k);
+        }
+    }
+    ids
+}
+
+/// Remove an exported root entity and its identifiable descendants cleanly from `state`
+/// after migration (poses, locals, physics bodies, SDK members, timers, and scoped state).
+/// Returns the removed entity IDs in deterministic parent-before-child order.
+pub fn remove_subtree(state: &mut State, root_id: &str) -> Vec<String> {
+    let Some(play) = state.play.as_mut() else {
+        return Vec::new();
+    };
+    let live = collect_live_entity_ids(play);
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    if live.contains(root_id) {
+        matched.insert(root_id.to_owned());
+    }
+    for id in &live {
+        if id != root_id && is_prefab_descendant(id, root_id) {
+            matched.insert(id.clone());
+        }
+    }
+    // Also clean up orphan timers/locals/previous if only present there for `root_id`.
+    if matched.is_empty()
+        && (play.previous.contains_key(root_id)
+            || play.locals.contains_key(root_id)
+            || play
+                .sdk
+                .as_ref()
+                .is_some_and(|s| s.timers.values().any(|t| owner_matches_entity(&t.owner, root_id))))
+    {
+        matched.insert(root_id.to_owned());
+    }
+    let mut parents = BTreeMap::new();
+    for id in &matched {
+        if id != root_id
+            && let Some(parent) = inferred_parent_id(id, &matched)
+        {
+            parents.insert(id.clone(), parent);
+        }
+    }
+    let mut ordered: Vec<String> = matched.into_iter().collect();
+    order_parent_before_child(&mut ordered, &parents);
+    remove_entity_ids(play, ordered)
+}
+
+/// Remove `root_id` and all its scene-graph descendants (including non-prefixed child IDs
+/// resolved from `project`) cleanly from `state` after migration.
+pub fn remove_subtree_with_project(
+    state: &mut State,
+    project: &Project,
+    root_id: &str,
+) -> Vec<String> {
+    let Some(play) = state.play.as_mut() else {
+        return Vec::new();
+    };
+    let live = collect_live_entity_ids(play);
+    let mut parents = parent_map(project);
+    for id in &live {
+        if id != root_id && !parents.contains_key(id) && is_prefab_descendant(id, root_id) {
+            if let Some(inferred) = inferred_parent_id(id, &live) {
+                parents.insert(id.clone(), inferred);
+            }
+        }
+    }
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (child, parent) in &parents {
+        children
+            .entry(parent.as_str())
+            .or_default()
+            .push(child.as_str());
+    }
+    let mut matched = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    if live.contains(root_id) {
+        matched.insert(root_id.to_owned());
+    }
+    queue.push_back((root_id, 0usize));
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 32 {
+            continue;
+        }
+        if let Some(kids) = children.get(cur) {
+            for &kid in kids {
+                if live.contains(kid) && matched.insert(kid.to_owned()) {
+                    queue.push_back((kid, depth + 1));
+                }
+            }
+        }
+    }
+    let mut ordered: Vec<String> = matched.into_iter().collect();
+    order_parent_before_child(&mut ordered, &parents);
+    remove_entity_ids(play, ordered)
+}
+
+/// Remove every entity belonging to a previously exported [`WorldSubtree`] cleanly from `state`.
+pub fn remove_exported_subtree(state: &mut State, subtree: &WorldSubtree) -> Vec<String> {
+    let Some(play) = state.play.as_mut() else {
+        return Vec::new();
+    };
+    let ids: Vec<String> = subtree.entities.iter().map(|e| e.id.clone()).collect();
+    remove_entity_ids(play, ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +1283,361 @@ mod tests {
         let mut ids = vec!["grandchild".into(), "root".into(), "child".into()];
         order_parent_before_child(&mut ids, &parents);
         assert_eq!(ids, vec!["root", "child", "grandchild"]);
+    }
+
+    #[test]
+    fn compact_v2_inputs_support_254_seats_and_2048_axes_below_player_none() {
+        assert_eq!(MAX_COMPACT_SEATS, 254);
+        assert!(MAX_COMPACT_SEATS < usize::from(crate::PLAYER_NONE));
+        assert_eq!(MAX_TOTAL_AXES, 2048);
+
+        // v1 flat record still rejects 49 axes.
+        let mut big_v1 = Map::new();
+        for i in 0..49 {
+            big_v1.insert(format!("a{i}"), json!(0.25));
+        }
+        assert!(parse_controls(&Value::Object(big_v1)).is_err());
+
+        // 254 seats (`0..=253`) with 8 axes each = 2032 axes (<= 2048) parse cleanly.
+        let mut seats = Map::new();
+        for seat in 0..254u8 {
+            let mut axes = Map::new();
+            axes.insert("moveX".into(), json!(0.5));
+            axes.insert("moveY".into(), json!(-0.25));
+            axes.insert(format!("p{seat}"), json!(((u32::from(seat) % 99) + 1) as f64 / 100.0));
+            for extra in 0..5 {
+                axes.insert(format!("ax{extra}"), json!(0.1));
+            }
+            seats.insert(seat.to_string(), Value::Object(axes));
+        }
+        let parsed = parse_controls(&json!({"v": 2, "seats": seats})).unwrap();
+        assert_eq!(parsed.version, INPUT_RECORD_V2);
+        assert_eq!(parsed.by_seat.len(), 254);
+        assert_eq!(parsed.by_seat[&0]["moveX"], 500);
+        assert_eq!(parsed.by_seat[&253]["moveY"], -250);
+        assert_eq!(parsed.flat["p253"], (((253 % 99) + 1) * 10) as i16);
+
+        // Seat 254 and PLAYER_NONE (255) are rejected.
+        for bad_seat in ["254", "255"] {
+            let err = parse_controls(&json!({"v": 2, "seats": { bad_seat: {"moveX": 1.0} }}));
+            assert!(err.is_err(), "seat {bad_seat} must be rejected");
+        }
+
+        // Exceeding 2048 total axes is rejected (254 seats * 9 axes = 2286 > 2048).
+        let mut too_many_axes = Map::new();
+        for seat in 0..254u8 {
+            let mut axes = Map::new();
+            for a in 0..9 {
+                axes.insert(format!("k{a}"), json!(0.1));
+            }
+            too_many_axes.insert(seat.to_string(), Value::Object(axes));
+        }
+        assert!(parse_controls(&json!({"v": 2, "seats": too_many_axes})).is_err());
+
+        // NetworkConfig::validate accepts seat 253 and rejects seat 254 and 255.
+        let ok_cfg: NetworkConfig = serde_json::from_value(json!({
+            "stateOwners": {"hand253": 253}
+        }))
+        .unwrap();
+        ok_cfg.validate().unwrap();
+        for bad in [254u8, crate::PLAYER_NONE] {
+            let bad_cfg: NetworkConfig = serde_json::from_value(json!({
+                "stateOwners": {"hand": bad}
+            }))
+            .unwrap();
+            assert!(bad_cfg.validate().is_err(), "stateOwners seat {bad} must fail");
+        }
+    }
+
+    #[test]
+    fn world_subtree_export_remove_import_round_trip() {
+        let mut project = fixtures::example();
+        project.game.armies.clear();
+        project.game.play = Some(
+            serde_json::from_value(json!({
+                "state": {
+                    "score": 99,
+                    "ship": {"fuel": 85},
+                    "ship.boost": 1.5,
+                    "ship--turret:heat": 12
+                },
+                "sdk": {
+                    "version": 2,
+                    "sceneGraph": true,
+                    "components": {
+                        "Health": {"type": "object", "properties": {"hp": {"type": "number"}, "max": {"type": "number"}}},
+                        "Ammo": {"type": "object", "properties": {"rounds": {"type": "integer"}}}
+                    },
+                    "events": {},
+                    "behaviors": {},
+                    "queries": {}
+                }
+            }))
+            .unwrap(),
+        );
+        project.scene.entities = serde_json::from_value(json!([
+            {"id": "cam", "name": "Cam", "components": {"Transform": {"translation": [0, 8, 12]}, "Camera": {"target": [0, 0, 0], "fov": 60}}},
+            {
+                "id": "ship", "name": "Ship",
+                "components": {
+                    "Transform": {"translation": [10, 0.5, -4]},
+                    "Body": {"kind": "dynamic", "shape": {"type": "sphere", "radius": 0.5}, "mass": 4.0},
+                    "Driver": {"components": {"Health": {"hp": 100, "max": 100}}}
+                }
+            },
+            {
+                "id": "ship--turret", "name": "Turret", "parent": "ship",
+                "components": {
+                    "Transform": {"translation": [0, 1.2, 0.4]},
+                    "Body": {"kind": "kinematic", "shape": {"type": "box", "halfExtents": [0.3, 0.3, 0.3]}},
+                    "Driver": {"components": {"Ammo": {"rounds": 24}}}
+                }
+            },
+            {
+                "id": "ship--turret--barrel", "name": "Barrel", "parent": "ship--turret",
+                "components": {
+                    "Transform": {"translation": [0, 0.1, -0.8]},
+                    "Driver": {}
+                }
+            },
+            {
+                "id": "beacon", "name": "Beacon",
+                "components": {
+                    "Transform": {"translation": [-20, 1, 5]},
+                    "Body": {"kind": "dynamic", "shape": {"type": "sphere", "radius": 0.5}},
+                    "Driver": {"components": {"Health": {"hp": 50, "max": 50}}}
+                }
+            }
+        ]))
+        .unwrap();
+
+        let nav = crate::Navigation::cook(&project);
+        let mut state = State::start(&project, &nav, 42, 0).unwrap();
+        state.tick = 17;
+
+        // Populate rich runtime state: grounded physics + linear/angular velocities, presentation,
+        // SDK components, SDK bindings, and active timers on both parent and child + unrelated beacon.
+        {
+            let terrain = &nav.stage.as_ref().unwrap().terrain;
+            let play = state.play.as_mut().unwrap();
+            // Step physics briefly so `ship` rests on terrain (`grounded == true`), then apply velocities.
+            for t in 1..=6u32 {
+                play.physics.step_at(terrain, -10.0, t).unwrap();
+            }
+            let ship_rot = glam::Quat::from_rotation_y(0.6).normalize().to_array();
+            play.physics
+                .apply("ship", crate::BodyAction::Velocity([3.5, 0.0, -1.25]))
+                .unwrap();
+            play.physics
+                .apply("ship", crate::BodyAction::AngularVelocity([0.0, 0.75, 0.0]))
+                .unwrap();
+            let ship_pos = play.physics.pose("ship").unwrap().translation;
+            let ship_pres = play.poses.get_mut("ship").unwrap();
+            ship_pres.translation = ship_pos;
+            ship_pres.rotation = ship_rot;
+            ship_pres.scale = [1.0, 1.0, 1.0];
+            ship_pres.clip = Some("cruise".into());
+            ship_pres.seconds = 2.25;
+            ship_pres.tint = [0.2, 0.6, 1.0];
+            ship_pres.emission = 2.5;
+            ship_pres.opacity = 0.9;
+            play.physics
+                .apply(
+                    "ship",
+                    crate::BodyAction::Rotation(ship_rot),
+                )
+                .unwrap();
+            // Step once more so `ship` stays grounded while keeping horizontal velocity.
+            play.physics.step_at(terrain, -10.0, 7).unwrap();
+            let ship_pose_now = play.physics.pose("ship").unwrap().clone();
+            assert!(ship_pose_now.grounded, "expected ship to be grounded on terrain");
+            assert!(ship_pose_now.velocity[0].abs() > 0.1);
+            play.poses.get_mut("ship").unwrap().translation = ship_pose_now.translation;
+            play.poses.get_mut("ship").unwrap().rotation = ship_pose_now.rotation;
+
+            // Update kinematic child velocity + presentation + local transform.
+            play.physics
+                .apply("ship--turret", crate::BodyAction::Velocity([1.0, 0.0, -0.5]))
+                .unwrap();
+            play.physics
+                .apply(
+                    "ship--turret",
+                    crate::BodyAction::AngularVelocity([0.0, 1.5, 0.0]),
+                )
+                .unwrap();
+            let turret_pose = play.physics.pose("ship--turret").unwrap().clone();
+            let turret_pres = play.poses.get_mut("ship--turret").unwrap();
+            turret_pres.translation = turret_pose.translation;
+            turret_pres.rotation = turret_pose.rotation;
+            turret_pres.clip = Some("aim".into());
+            turret_pres.seconds = 0.75;
+            turret_pres.tint = [0.9, 0.3, 0.1];
+
+            play.poses.get_mut("ship--turret--barrel").unwrap().emission = 4.0;
+
+            let sdk = play.sdk.as_mut().unwrap();
+            sdk.members
+                .get_mut("ship")
+                .unwrap()
+                .components
+                .insert("Health".into(), json!({"hp": 73, "max": 100}));
+            sdk.members
+                .get_mut("ship--turret")
+                .unwrap()
+                .components
+                .insert("Ammo".into(), json!({"rounds": 9}));
+            sdk.timers.insert(
+                "ship/ai/cooldown".into(),
+                crate::sdk::Timer {
+                    owner: "ship/ai".into(),
+                    key: "cooldown".into(),
+                    due: 45,
+                    interval: 0,
+                    data: json!({"ability": "boost"}),
+                },
+            );
+            sdk.timers.insert(
+                "ship--turret/gun/reload".into(),
+                crate::sdk::Timer {
+                    owner: "ship--turret/gun".into(),
+                    key: "reload".into(),
+                    due: 60,
+                    interval: 15,
+                    data: json!({"mag": 2}),
+                },
+            );
+            sdk.timers.insert(
+                "beacon/ping/tick".into(),
+                crate::sdk::Timer {
+                    owner: "beacon/ping".into(),
+                    key: "tick".into(),
+                    due: 30,
+                    interval: 30,
+                    data: json!({"keep": true}),
+                },
+            );
+        }
+
+        // 1. Export subtree and verify strict parent-before-child ordering + wire round-trip.
+        let subtree = export_subtree(&state, &project, "ship").unwrap();
+        let exported_ids: Vec<&str> = subtree.entities.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            exported_ids,
+            vec!["ship", "ship--turret", "ship--turret--barrel"]
+        );
+        assert_eq!(subtree.root_id, "ship");
+        assert_eq!(subtree.tick, 17);
+        assert!(subtree.entities[0].grounded);
+        assert_eq!(subtree.entities[0].parent_id, None);
+        assert_eq!(subtree.entities[1].parent_id.as_deref(), Some("ship"));
+        assert_eq!(
+            subtree.entities[2].parent_id.as_deref(),
+            Some("ship--turret")
+        );
+        assert_eq!(subtree.timers.len(), 2);
+        assert!(subtree.timers.contains_key("ship/ai/cooldown"));
+        assert!(subtree.timers.contains_key("ship--turret/gun/reload"));
+        assert!(!subtree.timers.contains_key("beacon/ping/tick"));
+        assert_eq!(subtree.state_entries.len(), 3);
+        assert_eq!(subtree.state_entries["ship"], json!({"fuel": 85}));
+        assert_eq!(subtree.state_entries["ship.boost"], json!(1.5));
+        assert_eq!(subtree.state_entries["ship--turret:heat"], json!(12));
+
+        let wire_bytes = serde_json::to_vec(&subtree).unwrap();
+        let decoded: WorldSubtree = serde_json::from_slice(&wire_bytes).unwrap();
+        assert_eq!(decoded, subtree);
+
+        // Capture expected values before removal.
+        let orig_ship_pres = state.play.as_ref().unwrap().poses["ship"].clone();
+        let orig_turret_pres = state.play.as_ref().unwrap().poses["ship--turret"].clone();
+        let orig_barrel_pres = state.play.as_ref().unwrap().poses["ship--turret--barrel"].clone();
+        let orig_turret_local = state.play.as_ref().unwrap().locals["ship--turret"].clone();
+        let orig_ship_vel = state.play.as_ref().unwrap().physics.pose("ship").unwrap().velocity;
+        let orig_ship_ang = state.play.as_ref().unwrap().physics.pose("ship").unwrap().angular_velocity;
+        let orig_turret_vel = state.play.as_ref().unwrap().physics.pose("ship--turret").unwrap().velocity;
+        let orig_turret_ang = state.play.as_ref().unwrap().physics.pose("ship--turret").unwrap().angular_velocity;
+
+        // 2. Remove exported subtree cleanly and confirm unrelated entities/state/timers survive.
+        let removed = remove_subtree(&mut state, "ship");
+        assert_eq!(
+            removed,
+            vec![
+                "ship".to_string(),
+                "ship--turret".to_string(),
+                "ship--turret--barrel".to_string()
+            ]
+        );
+        state.invariant().unwrap();
+        {
+            let play = state.play.as_ref().unwrap();
+            assert!(!play.poses.contains_key("ship"));
+            assert!(!play.poses.contains_key("ship--turret"));
+            assert!(!play.poses.contains_key("ship--turret--barrel"));
+            assert!(play.physics.body("ship").is_none());
+            assert!(play.physics.body("ship--turret").is_none());
+            assert!(play.poses.contains_key("beacon"));
+            assert!(play.physics.body("beacon").is_some());
+            assert_eq!(play.state["score"], json!(99));
+            assert!(play.state.get("ship").is_none());
+            assert!(play.state.get("ship.boost").is_none());
+            assert!(play.state.get("ship--turret:heat").is_none());
+            let sdk = play.sdk.as_ref().unwrap();
+            assert!(!sdk.members.contains_key("ship"));
+            assert!(!sdk.members.contains_key("ship--turret"));
+            assert!(sdk.members.contains_key("beacon"));
+            assert_eq!(sdk.timers.len(), 1);
+            assert!(sdk.timers.contains_key("beacon/ping/tick"));
+        }
+
+        // 3. Import decoded subtree and assert exact preservation across every field.
+        import_subtree(&mut state, &decoded).unwrap();
+        state.invariant().unwrap();
+        {
+            let play = state.play.as_ref().unwrap();
+            assert_eq!(play.poses["ship"], orig_ship_pres);
+            assert_eq!(play.poses["ship--turret"], orig_turret_pres);
+            assert_eq!(play.poses["ship--turret--barrel"], orig_barrel_pres);
+            assert_eq!(play.locals["ship--turret"], orig_turret_local);
+
+            let ship_p = play.physics.pose("ship").unwrap();
+            assert_eq!(ship_p.translation, orig_ship_pres.translation);
+            assert_eq!(ship_p.rotation, orig_ship_pres.rotation);
+            assert_eq!(ship_p.velocity, orig_ship_vel);
+            assert_eq!(ship_p.angular_velocity, orig_ship_ang);
+
+            let turret_p = play.physics.pose("ship--turret").unwrap();
+            assert_eq!(turret_p.translation, orig_turret_pres.translation);
+            assert_eq!(turret_p.rotation, orig_turret_pres.rotation);
+            assert_eq!(turret_p.velocity, orig_turret_vel);
+            assert_eq!(turret_p.angular_velocity, orig_turret_ang);
+
+            assert_eq!(play.state["score"], json!(99));
+            assert_eq!(play.state["ship"], json!({"fuel": 85}));
+            assert_eq!(play.state["ship.boost"], json!(1.5));
+            assert_eq!(play.state["ship--turret:heat"], json!(12));
+
+            let sdk = play.sdk.as_ref().unwrap();
+            assert_eq!(
+                sdk.members["ship"].components["Health"],
+                json!({"hp": 73, "max": 100})
+            );
+            assert_eq!(
+                sdk.members["ship--turret"].components["Ammo"],
+                json!({"rounds": 9})
+            );
+            assert_eq!(sdk.timers.len(), 3);
+            assert_eq!(sdk.timers["ship/ai/cooldown"].due, 45);
+            assert_eq!(
+                sdk.timers["ship--turret/gun/reload"].data,
+                json!({"mag": 2})
+            );
+            assert!(sdk.timers.contains_key("beacon/ping/tick"));
+        }
+
+        // 4. Reject out-of-order parent/child and unknown roots cleanly without partial mutation.
+        assert!(export_subtree(&state, &project, "missing_entity").is_err());
+        let mut bad_order = decoded.clone();
+        bad_order.entities.swap(0, 1);
+        assert!(import_subtree(&mut state, &bad_order).is_err());
     }
 }
