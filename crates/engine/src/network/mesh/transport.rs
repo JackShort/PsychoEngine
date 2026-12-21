@@ -1,5 +1,4 @@
 //! Server-to-server framed mesh transport over TCP with auth handshake and bounded queues.
-#![allow(dead_code)]
 
 use super::protocol::{
     MAX_MESH_FRAME_BYTES, MESH_PROTOCOL_VERSION, MeshMessage, MeshTopology, ShardId,
@@ -137,6 +136,76 @@ impl MeshListener {
         let _ = conn.stream.set_read_timeout(None);
 
         Ok((conn, sender, shard))
+    }
+
+    /// Non-blocking check for one incoming TCP peer: returns `Ok(None)` immediately if no
+    /// connection is queued, otherwise performs the `Hello`/`Welcome` handshake within
+    /// `handshake_timeout`.
+    pub fn try_accept_handshake(
+        &self,
+        handshake_timeout: Duration,
+    ) -> Result<Option<(MeshConnection, String, Option<ShardId>)>> {
+        self.listener.set_nonblocking(true)?;
+        let _guard = NonblockingGuard(&self.listener);
+        let stream = match self.listener.accept() {
+            Ok((stream, _peer)) => {
+                stream.set_nonblocking(false)?;
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        drop(_guard);
+
+        let deadline = Instant::now() + handshake_timeout;
+        let mut conn = MeshConnection::from_stream(stream);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(hello) = conn.recv_timeout(remaining)? else {
+            bail!("timed out awaiting MeshMessage::Hello handshake");
+        };
+        let MeshMessage::Hello {
+            sender,
+            shard,
+            token,
+            protocol_version,
+        } = hello
+        else {
+            bail!("expected MeshMessage::Hello during handshake");
+        };
+        ensure!(
+            protocol_version == MESH_PROTOCOL_VERSION,
+            "mesh handshake protocol version mismatch: expected {MESH_PROTOCOL_VERSION}, got {protocol_version}"
+        );
+        ensure!(
+            ct_eq(token.as_bytes(), self.expected_token.as_bytes()),
+            "mesh handshake authentication failed: invalid token"
+        );
+        let write_remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        conn.stream.set_write_timeout(Some(write_remaining))?;
+        conn.send(&MeshMessage::Welcome {
+            topology: self.topology.clone(),
+        })?;
+        let _ = conn.stream.set_write_timeout(None);
+        let _ = conn.stream.set_read_timeout(None);
+        Ok(Some((conn, sender, shard)))
+    }
+}
+
+/// Write-half handle cloned from a `MeshConnection` for concurrent sending without blocking reads.
+pub struct MeshWriter {
+    stream: TcpStream,
+}
+
+impl MeshWriter {
+    pub fn send(&mut self, msg: &MeshMessage) -> Result<()> {
+        let frame = encode_mesh_frame(msg)?;
+        self.stream.write_all(&frame)?;
+        self.stream.flush()?;
+        Ok(())
     }
 }
 
@@ -286,6 +355,16 @@ impl MeshConnection {
 
     pub fn peer_addr(&self) -> Result<SocketAddr> {
         Ok(self.stream.peer_addr()?)
+    }
+
+    pub fn try_recv(&mut self) -> Result<Option<MeshMessage>> {
+        self.recv_timeout(Duration::ZERO)
+    }
+
+    pub fn try_clone_writer(&self) -> Result<MeshWriter> {
+        Ok(MeshWriter {
+            stream: self.stream.try_clone()?,
+        })
     }
 }
 

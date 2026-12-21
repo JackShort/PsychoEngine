@@ -1,12 +1,15 @@
 //! Layer 2 multi-server world meshing built on top of PsychoEngine's
 //! Iris-style server-projected replication (`slab`, `relevancy`, `codec`, `datagram`)
 //! and 3D `cells.stream` partitioning.
-#![allow(dead_code)]
 
+pub mod cli;
 pub mod coordinator;
+pub mod coordinator_server;
 pub mod protocol;
 pub mod proxy;
+pub mod proxy_server;
 pub mod shard;
+pub mod shard_server;
 pub mod transport;
 
 #[cfg(test)]

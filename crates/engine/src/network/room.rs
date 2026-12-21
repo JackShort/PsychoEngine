@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(super) struct ProjectedSyncRequest {
+    pub client_id: String,
+    pub generation: u32,
+    pub after: Option<u32>,
+    pub known: Option<String>,
+}
+
 pub(super) struct Room {
     pub config: Config,
     pub server: Authority,
@@ -644,6 +652,165 @@ impl Room {
         let mut pkt = pkt?;
         pkt.json["ownership"] = self.ownership_for_viewer(Some(seat_idx), team.as_deref());
         Ok(pkt)
+    }
+
+    /// Batched Server-Projected sync (`mode: "projected"`): recaptures the shared
+    /// tick slab and spatial grid ONCE per batch, fans out per-seat projection via
+    /// [`relevancy::project_seats_parallel`], restores each peer's updated
+    /// [`relevancy::SeatProjectionState`], attaches redacted ownership, and returns
+    /// `(client_id, ProjectedPacket)` in deterministic request order.
+    pub fn sync_projected_batch(
+        &mut self,
+        requests: &[ProjectedSyncRequest],
+        clock_json: Option<Value>,
+    ) -> Result<Vec<(String, relevancy::ProjectedPacket)>> {
+        ensure!(
+            self.config.mode == ReplicationMode::Projected,
+            "sync_projected_batch requires mode: projected"
+        );
+        if self.closed || requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = self.tick();
+        if self.slab.tick != end || self.grid.is_none() {
+            self.recapture_slab();
+        }
+
+        struct PreparedSeat {
+            client_id: String,
+            seat_idx: usize,
+            generation: u32,
+            team: Option<String>,
+            interest: Interest,
+            ack: u32,
+            next_seq: u32,
+            last_req: u32,
+            status_str: String,
+            from_tick: u32,
+            is_baseline: bool,
+            rewound: bool,
+        }
+
+        let mut prepared: Vec<PreparedSeat> = Vec::with_capacity(requests.len());
+        let mut seat_states: Vec<relevancy::SeatProjectionState> =
+            Vec::with_capacity(requests.len());
+        let mut event_lists: Vec<Vec<codec::BinaryEvent>> = Vec::with_capacity(requests.len());
+        let mut events_cache: BTreeMap<u32, Vec<codec::BinaryEvent>> = BTreeMap::new();
+        let mut seen_clients: BTreeSet<&str> = BTreeSet::new();
+
+        for req in requests {
+            let Some(p) = self.peers.get(&req.client_id) else {
+                continue;
+            };
+            if p.status.is_some() || p.generation != req.generation {
+                continue;
+            }
+            if !seen_clients.insert(req.client_id.as_str()) {
+                continue;
+            }
+            let status_str = p.summary(&self.config, end)["status"]
+                .as_str()
+                .unwrap_or("connected")
+                .to_owned();
+            let seat_idx = p.seat;
+            let team = self.config.seats[seat_idx].team.clone();
+            let interest = p.interest.clone();
+            let ack = p.ack;
+            let next_seq = p.next;
+            let last_req = p.last_requested;
+
+            let (after, rewound) = self.cursor(req.after, req.known.as_deref(), end);
+            let start = after.unwrap_or(0);
+            let is_baseline = after.is_none() || end.saturating_sub(start) > 180 || rewound;
+            let visible_events = if is_baseline && after.is_none() {
+                Vec::new()
+            } else {
+                events_cache
+                    .entry(start)
+                    .or_insert_with(|| self.visible_events_in_range(start, end))
+                    .clone()
+            };
+
+            let seat_state =
+                std::mem::take(&mut self.peers.get_mut(&req.client_id).unwrap().projection);
+            prepared.push(PreparedSeat {
+                client_id: req.client_id.clone(),
+                seat_idx,
+                generation: req.generation,
+                team,
+                interest,
+                ack,
+                next_seq,
+                last_req,
+                status_str,
+                from_tick: start,
+                is_baseline,
+                rewound,
+            });
+            seat_states.push(seat_state);
+            event_lists.push(visible_events);
+        }
+
+        if prepared.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut jobs: Vec<relevancy::SeatProjectionJob<'_>> = prepared
+            .iter()
+            .zip(seat_states.iter_mut())
+            .zip(event_lists)
+            .map(|((prep, st), visible_events)| relevancy::SeatProjectionJob {
+                viewer: relevancy::ViewerContext {
+                    client_id: &prep.client_id,
+                    seat: Some(prep.seat_idx),
+                    generation: prep.generation,
+                    team: prep.team.as_deref(),
+                    interest: &prep.interest,
+                    ack: prep.ack,
+                    next_seq: prep.next_seq,
+                    last_requested: prep.last_req,
+                    status: &prep.status_str,
+                },
+                state: st,
+                from_tick: prep.from_tick,
+                is_baseline: prep.is_baseline,
+                rewound: prep.rewound,
+                visible_events,
+                clock_json: clock_json.clone(),
+            })
+            .collect();
+
+        let results = {
+            let project = self.server.run.template();
+            let terrain = self.server.run.nav.stage.as_deref().map(|s| &s.terrain);
+            let grid = self.grid.as_ref().unwrap();
+            relevancy::project_seats_parallel(
+                &self.config,
+                project,
+                &self.server.run.state,
+                terrain,
+                &self.slab,
+                grid,
+                &mut jobs,
+            )
+        };
+        drop(jobs);
+
+        // Always restore every peer's updated projection state before propagating any error.
+        for (prep, seat_state) in prepared.iter().zip(seat_states) {
+            if let Some(peer) = self.peers.get_mut(&prep.client_id) {
+                peer.projection = seat_state;
+            }
+        }
+
+        let mut out = Vec::with_capacity(prepared.len());
+        for (prep, res) in prepared.into_iter().zip(results) {
+            let mut pkt = res?;
+            pkt.json["ownership"] =
+                self.ownership_for_viewer(Some(prep.seat_idx), prep.team.as_deref());
+            out.push((prep.client_id, pkt));
+        }
+        Ok(out)
     }
 
     /// Spectator projection in `mode: "projected"` (`viewer.seat = None` -> sees ONLY `Visibility::All`).
@@ -1339,5 +1506,213 @@ mod tests {
         assert_eq!(pkt199.binary.seat, 199);
         assert!(pkt199.selected_ids.contains(&"p199".to_owned()));
         assert!(!pkt199.selected_ids.contains(&"p0".to_owned()));
+    }
+
+    #[test]
+    fn sync_projected_batch_matches_sequential_sync_projected_across_32_seats() {
+        const SEATS: usize = 32;
+        let script = r#"return {step(f){
+            const actors = {};
+            const inputs = f.seatInputs || {};
+            for (let i = 0; i < 32; i++) {
+                const s = inputs[String(i)] || {};
+                const dx = (s.moveX || 0) * 1.5;
+                const bx = (i % 8) * 10;
+                const bz = Math.floor(i / 8) * 10;
+                actors['p' + i] = {translation: [bx + dx + f.tick * 0.25, 0, bz + ((i % 3) - 1) * f.tick * 0.1]};
+                actors['hand' + i] = {translation: [bx + dx + f.tick * 0.25, 1, bz]};
+            }
+            actors.turretBase = {translation: [15 + f.tick * 0.1, 0, 15]};
+            actors.turretBarrel = {translation: [15 + f.tick * 0.1, 1.5, 15]};
+            return {
+                state: {publicScore: f.tick * 3, secretSeed: "hidden", blueIntel: "flank-" + f.tick},
+                actors
+            };
+        }}"#;
+        let mut project = project::template("blank").unwrap();
+        project.game.play.as_mut().unwrap().sdk = None;
+        project.game.play.as_mut().unwrap().network = Some(
+            serde_json::from_value(json!({
+                "relevancy": {"cellSize": 16, "radius": 38, "dormancyTicks": 2, "byteBudget": 340},
+                "stateVisibility": {
+                    "publicScore": "all",
+                    "secretSeed": "serverOnly",
+                    "blueIntel": "team"
+                },
+                "stateTeams": {"blueIntel": "blue"}
+            }))
+            .unwrap(),
+        );
+        for i in 0..SEATS {
+            let x = (i % 8) as f32 * 10.0;
+            let z = (i / 8) as f32 * 10.0;
+            project.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": format!("p{i}"), "name": format!("P{i}"),
+                    "components": {"Transform": {"translation": [x, 0, z]}, "Driver": {}}
+                }))
+                .unwrap(),
+            );
+            project.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": format!("hand{i}"), "name": format!("Hand{i}"),
+                    "components": {"Transform": {"translation": [x, 1, z]}, "Driver": {"visibility": "owner"}}
+                }))
+                .unwrap(),
+            );
+        }
+        project.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "secretVault", "name": "Vault",
+                "components": {"Transform": {"translation": [10, 0, 10]}, "Driver": {"visibility": "serverOnly"}}
+            }))
+            .unwrap(),
+        );
+        project.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "turretBase", "name": "Base",
+                "components": {"Transform": {"translation": [15, 0, 15]}, "Driver": {}}
+            }))
+            .unwrap(),
+        );
+        project.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "turretBarrel", "name": "Barrel", "parent": "turretBase",
+                "components": {"Transform": {"translation": [0, 1.5, 0]}, "Driver": {}}
+            }))
+            .unwrap(),
+        );
+        project.scripts.insert(project.game.rules.clone(), script.into());
+        let code = world::cook_rules(script).unwrap();
+        let source = Source {
+            project,
+            code,
+            seal: "projected-batch-32-seal".into(),
+        };
+        let seats: Vec<Seat> = (0..SEATS)
+            .map(|i| Seat {
+                axes: vec!["moveX".into(), "moveY".into()],
+                entities: vec![format!("p{i}"), format!("hand{i}")],
+                ui: false,
+                team: Some(if i % 2 == 0 { "blue" } else { "red" }.into()),
+            })
+            .collect();
+
+        let make_room = || {
+            let mut cfg = scripted_config(&source, seats.clone());
+            cfg.mode = ReplicationMode::Projected;
+            cfg.diagnostics = DiagnosticsMode::Off;
+            cfg.compact_inputs = true;
+            let mut room = Room::new(cfg, &source).unwrap();
+            for seat in 0..SEATS {
+                join(&mut room, &source, &format!("player-{seat}"), seat).unwrap();
+            }
+            room
+        };
+        let mut seq_room = make_room();
+        let mut batch_room = make_room();
+
+        // Submit identical inputs across a handful of seats before advancing.
+        for room in [&mut seq_room, &mut batch_room] {
+            for (seat, val) in [(0usize, 0.5), (11, -0.75), (23, 0.25), (31, 1.0)] {
+                room.apply(
+                    &source,
+                    "network.input",
+                    &json!({
+                        "client": format!("player-{seat}"),
+                        "sequence": 1,
+                        "tick": 1,
+                        "input": {"moveX": val}
+                    }),
+                )
+                .unwrap();
+            }
+        }
+
+        // Verify baseline (tick 0) AND 4 incremental ticks under budget saturation & clock attachment.
+        for step_idx in 0..=4u32 {
+            if step_idx > 0 {
+                seq_room
+                    .apply(&source, "network.advance", &json!({"ticks": 1, "settle": true}))
+                    .unwrap();
+                batch_room
+                    .apply(&source, "network.advance", &json!({"ticks": 1, "settle": true}))
+                    .unwrap();
+            }
+            let after = if step_idx == 0 {
+                None
+            } else {
+                Some(step_idx - 1)
+            };
+            let clock = Some(json!({"id": "clk-1", "state": "running", "tick": step_idx}));
+
+            let mut seq_packets = Vec::with_capacity(SEATS);
+            for seat in 0..SEATS {
+                let id = format!("player-{seat}");
+                let pkt = seq_room
+                    .sync_projected(&id, 1, after, None, clock.clone())
+                    .unwrap();
+                seq_packets.push((id, pkt));
+            }
+
+            // Include an unknown client and a stale generation in the batch request list
+            // to confirm invalid peers are cleanly skipped without disrupting ordering.
+            let mut requests: Vec<ProjectedSyncRequest> = (0..SEATS)
+                .map(|seat| ProjectedSyncRequest {
+                    client_id: format!("player-{seat}"),
+                    generation: 1,
+                    after,
+                    known: None,
+                })
+                .collect();
+            requests.insert(
+                0,
+                ProjectedSyncRequest {
+                    client_id: "ghost-peer".into(),
+                    generation: 1,
+                    after,
+                    known: None,
+                },
+            );
+            requests.push(ProjectedSyncRequest {
+                client_id: "player-0".into(),
+                generation: 99,
+                after,
+                known: None,
+            });
+
+            let batch_packets = batch_room
+                .sync_projected_batch(&requests, clock.clone())
+                .unwrap();
+            assert_eq!(batch_packets.len(), SEATS);
+
+            for seat in 0..SEATS {
+                let (seq_id, seq_pkt) = &seq_packets[seat];
+                let (batch_id, batch_pkt) = &batch_packets[seat];
+                assert_eq!(batch_id, seq_id, "tick {step_idx} seat {seat} order mismatch");
+                let seq_bin = codec::encode_delta(&seq_pkt.binary).unwrap();
+                let batch_bin = codec::encode_delta(&batch_pkt.binary).unwrap();
+                assert_eq!(
+                    batch_bin, seq_bin,
+                    "tick {step_idx} seat {seat} 0xB1 binary packet diverged"
+                );
+                assert_eq!(
+                    batch_pkt.json, seq_pkt.json,
+                    "tick {step_idx} seat {seat} JSON packet diverged"
+                );
+                assert_eq!(batch_pkt.projected_digest, seq_pkt.projected_digest);
+
+                let seq_state = &seq_room.peers[seq_id].projection;
+                let batch_state = &batch_room.peers[batch_id].projection;
+                assert_eq!(batch_state.known_names, seq_state.known_names);
+                assert_eq!(batch_state.sent_baselines, seq_state.sent_baselines);
+                assert_eq!(batch_state.sent_components, seq_state.sent_components);
+                assert_eq!(batch_state.starvation, seq_state.starvation);
+                assert_eq!(batch_state.last_state_hash, seq_state.last_state_hash);
+                assert_eq!(batch_state.last_tick, seq_state.last_tick);
+                assert_eq!(batch_state.total_delivered, seq_state.total_delivered);
+                assert_eq!(batch_state.total_deferred, seq_state.total_deferred);
+            }
+        }
     }
 }

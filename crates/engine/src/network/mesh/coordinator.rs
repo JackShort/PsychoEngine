@@ -1,5 +1,4 @@
 //! Mesh Coordinator: cell-to-shard topology ownership, dynamic hot-cell split/merge, and SQLite checkpointing.
-#![allow(dead_code)]
 
 use super::protocol::{
     CellBounds, EntitySubtreeSnapshot, GlobalNetId, MeshTopology, RebalancePlan, ShardAssignment,

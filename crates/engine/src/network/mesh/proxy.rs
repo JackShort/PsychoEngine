@@ -11,7 +11,6 @@
 //!   spatially culled, dormancy-aware, starvation-fair, byte-budgeted `0xB1` binary
 //!   delta stream with parent-before-child update ordering and child-before-parent
 //!   removal ordering.
-#![allow(dead_code)]
 
 use crate::network::{
     codec::{

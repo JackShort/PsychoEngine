@@ -37,6 +37,8 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe play [project] [--edit]          Launch a live WebGPU game (--edit enables F1 live-edit studio)
   pe relay [--bind 0.0.0.0:7777]      Forward multiplayer rooms for hosts behind NAT
   pe host --project DIR [--help]      Run one multiplayer room as a dedicated server
+  pe mesh <coordinator|shard|proxy>   Run a Layer 2 multi-server world mesh node
+  pe proxy --bind ADDR --coordinator  Run a Layer 2 edge replication WebSocket proxy
   pe fab.accept --session ID          Record a human's Fab decision locally
   pe registry add --official --online --key official-1
   pe registry add ID --source DIR --key register-1
@@ -116,6 +118,14 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     if raw.first().is_some_and(|x|x=="host"){
         *op="host".to_owned();
         engine::network::run_host_cli(&raw[1..])?;return Ok(None)
+    }
+    if raw.first().is_some_and(|x|x=="mesh"){
+        *op="mesh".to_owned();
+        engine::network::run_mesh_cli(&raw[1..])?;return Ok(None)
+    }
+    if raw.first().is_some_and(|x|x=="proxy"){
+        *op="proxy".to_owned();
+        engine::network::run_proxy_cli(&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="__worker"){
         ensure!(raw.len()==6,"invalid build worker");

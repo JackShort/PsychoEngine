@@ -509,3 +509,287 @@ fn end_to_end_loopback_tcp_mesh_handoff_and_proxy_stream() {
     assert_eq!(received.buffered_inputs[0].sequence, 10);
     let _ = testing::AXIS_SCRIPT;
 }
+
+/// Full live 4-process-equivalent loopback cluster test:
+/// real `CoordinatorServer` (SQLite) + 2 live `ShardServer`s (`world::Run` + border ghosts +
+/// hysteresis TCP handoff) + live `ProxyServer` (RFC 6455 WebSocket + `0xB1` binary streaming)
+/// driven by a single persistent WebSocket client crossing the shard seam with zero disconnect
+/// and zero wire NetID pop.
+#[test]
+fn end_to_end_live_ws_proxy_coordinator_two_shards_seam_crossing() {
+    use super::{
+        coordinator_server::{CoordinatorServerConfig, start_coordinator_server},
+        proxy_server::{ProxyServerConfig, start_proxy_server},
+        shard_server::{ShardServerConfig, start_shard_server},
+    };
+    use crate::network::{
+        rfc6455::{FrameParser, Opcode, connect_ws, write_frame},
+        slab::{BIT_POS, BIT_POS_DELTA, dequantize_pos},
+    };
+    use serde_json::Value;
+    use std::time::Instant;
+
+    let token = "live-cluster-secret";
+    let mut initial_shards = BTreeMap::new();
+    initial_shards.insert(
+        ShardId(0),
+        ShardAssignment {
+            shard: ShardId(0),
+            bounds: CellBounds::new([-1, 0, -1], [-1, 0, 1]),
+            address: String::new(),
+            epoch: 1,
+        },
+    );
+    initial_shards.insert(
+        ShardId(1),
+        ShardAssignment {
+            shard: ShardId(1),
+            bounds: CellBounds::new([0, 0, -1], [0, 0, 1]),
+            address: String::new(),
+            epoch: 1,
+        },
+    );
+    let initial_topology = MeshTopology {
+        version: 1,
+        cell_size: 64.0,
+        shards: initial_shards,
+    };
+
+    // 1. Start live CoordinatorServer with in-memory SQLite MeshStore.
+    let mut coord_cfg = CoordinatorServerConfig::default();
+    coord_cfg.bind_addr = "127.0.0.1:0".into();
+    coord_cfg.token = token.into();
+    coord_cfg.initial_topology = initial_topology.clone();
+    coord_cfg.rebalance_policy.merge_seats = 0;
+    coord_cfg.rebalance_policy.merge_entities = 0;
+    coord_cfg.rebalance_policy.merge_tick_ms = 0.0;
+    coord_cfg.heartbeat_timeout = Duration::from_secs(15);
+    coord_cfg.poll_interval = Duration::from_millis(2);
+    let coordinator = start_coordinator_server(coord_cfg).expect("start coordinator");
+    let coord_addr = coordinator.addr().to_string();
+
+    // 2. Start Shard 0 ([-64..0)) and Shard 1 ([0..64)) wired to the coordinator.
+    let (project, compiled_rules) = build_parent_child_world();
+    let mut s0_cfg = ShardServerConfig::new(
+        ShardId(0),
+        "127.0.0.1:0",
+        token,
+        initial_topology.clone(),
+        project.clone(),
+    );
+    s0_cfg.compiled_rules = Some(compiled_rules.clone());
+    s0_cfg.coordinator_addr = Some(coord_addr.clone());
+    s0_cfg.tick_interval = Duration::from_millis(12);
+    s0_cfg.health_interval_ticks = 5;
+    s0_cfg.checkpoint_interval_ticks = 10;
+    s0_cfg.initial_actor_seats.insert("hero".into(), 0);
+    let shard0 = start_shard_server(s0_cfg).expect("start shard 0");
+
+    let mut s1_cfg = ShardServerConfig::new(
+        ShardId(1),
+        "127.0.0.1:0",
+        token,
+        initial_topology.clone(),
+        project,
+    );
+    s1_cfg.compiled_rules = Some(compiled_rules);
+    s1_cfg.coordinator_addr = Some(coord_addr.clone());
+    s1_cfg.tick_interval = Duration::from_millis(12);
+    s1_cfg.health_interval_ticks = 5;
+    s1_cfg.checkpoint_interval_ticks = 10;
+    let shard1 = start_shard_server(s1_cfg).expect("start shard 1");
+
+    // Wait until coordinator learns both bound shard addresses.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let topo = coordinator.topology();
+        let s0_ready = topo
+            .shards
+            .get(&ShardId(0))
+            .is_some_and(|a| !a.address.is_empty());
+        let s1_ready = topo
+            .shards
+            .get(&ShardId(1))
+            .is_some_and(|a| !a.address.is_empty());
+        if s0_ready && s1_ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shard addresses in coordinator topology: {topo:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 3. Start live Edge Replication ProxyServer connected to the coordinator & both shards.
+    let mut proxy_cfg = ProxyServerConfig::default();
+    proxy_cfg.bind_addr = "127.0.0.1:0".into();
+    proxy_cfg.coordinator_addr = Some(coord_addr);
+    proxy_cfg.token = token.into();
+    proxy_cfg.initial_topology = coordinator.topology();
+    proxy_cfg.relevancy.radius = 256.0;
+    proxy_cfg.relevancy.byte_budget = 16_384;
+    let proxy = start_proxy_server(proxy_cfg).expect("start proxy");
+
+    // Wait until proxy connects to both shards.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = proxy.status();
+        if st.connected_shards.contains(&ShardId(0)) && st.connected_shards.contains(&ShardId(1)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for proxy to connect to both shards: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 4. Connect one persistent RFC 6455 WebSocket client to the Edge Proxy.
+    let ws_url = format!("ws://{}/ws", proxy.ws_addr());
+    let (mut ws_stream, leftover) =
+        connect_ws(&ws_url, &[], Duration::from_secs(3)).expect("ws connect");
+    ws_stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut parser = FrameParser::new(1024 * 1024, false);
+    if !leftover.is_empty() {
+        parser.push(&leftover);
+    }
+
+    let join = json!({
+        "op": "join",
+        "client": "ws-hero",
+        "seat": 0,
+        "pos": [-1.5, 1.0, 0.0],
+        "radius": 256.0,
+        "binary": true
+    })
+    .to_string();
+    write_frame(&mut ws_stream, Opcode::Text, join.as_bytes(), true).expect("send join");
+
+    let mut welcomed = false;
+    let welcome_deadline = Instant::now() + Duration::from_secs(5);
+    while !welcomed && Instant::now() < welcome_deadline {
+        if let Ok(Some(frame)) = parser.read_next(&mut ws_stream) {
+            if frame.opcode == Opcode::Text {
+                let msg: Value = serde_json::from_slice(&frame.payload).unwrap();
+                if msg["op"] == "welcome" {
+                    assert_eq!(msg["seat"], 0);
+                    assert_eq!(msg["ownerShard"], 0);
+                    welcomed = true;
+                }
+            }
+        }
+    }
+    assert!(welcomed, "expected welcome JSON from ProxyServer");
+
+    // 5. Drive `hero` across the seam (x = -3.0 -> x > +3.5, past the 2.5 m hysteresis threshold)
+    //    using WebSocket `input` frames and verify zero disconnect + invariant 0xB1 wire NetID.
+    let mut tracked_pos_mm: BTreeMap<u32, [i32; 3]> = BTreeMap::new();
+    let mut hero_wire_id: Option<u32> = None;
+    let mut hero_x_before_seam: Option<f32> = None;
+    let mut hero_x_after_handoff: Option<f32> = None;
+    let mut binary_frames_seen = 0usize;
+    let mut seq = 1u32;
+
+    let drive_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < drive_deadline {
+        let input = json!({
+            "op": "input",
+            "seq": seq,
+            "tick": seq,
+            "payload": { "moveX": 1.0 }
+        })
+        .to_string();
+        write_frame(&mut ws_stream, Opcode::Text, input.as_bytes(), true).expect("send ws input");
+        seq += 1;
+
+        // Drain any ready 0xB1 binary deltas from the persistent WebSocket stream.
+        for _ in 0..8 {
+            match parser.read_next(&mut ws_stream) {
+                Ok(Some(frame)) if frame.opcode == Opcode::Binary => {
+                    let decoded = decode_delta(&frame.payload).expect("decode 0xB1 delta");
+                    binary_frames_seen += 1;
+                    for ent in &decoded.entities {
+                        if ent.field_mask & BIT_POS != 0 {
+                            let new_pos = if ent.field_mask & BIT_POS_DELTA != 0 {
+                                let prev = tracked_pos_mm.get(&ent.net_id).copied().unwrap_or([0; 3]);
+                                [
+                                    prev[0].saturating_add(ent.pos[0]),
+                                    prev[1].saturating_add(ent.pos[1]),
+                                    prev[2].saturating_add(ent.pos[2]),
+                                ]
+                            } else {
+                                ent.pos
+                            };
+                            tracked_pos_mm.insert(ent.net_id, new_pos);
+                            let world_pos = dequantize_pos(new_pos);
+                            // Root moving hero starts on Shard 0 (x < 0) with parent_net_id == 0.
+                            if hero_wire_id.is_none()
+                                && ent.parent_net_id == 0
+                                && world_pos[0] < 0.0
+                            {
+                                hero_wire_id = Some(ent.net_id);
+                                hero_x_before_seam = Some(world_pos[0]);
+                            }
+                            if hero_wire_id == Some(ent.net_id)
+                                && shard1.status().handoffs_received >= 1
+                                && world_pos[0] > 3.5
+                            {
+                                hero_x_after_handoff = Some(world_pos[0]);
+                            }
+                        }
+                    }
+                    if let Some(hid) = hero_wire_id {
+                        assert!(
+                            !decoded.removed.contains(&hid),
+                            "hero wire NetID must NEVER be emitted in removed across seamless handoff"
+                        );
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("WebSocket unexpectedly closed during live shard handoff"),
+                Err(_) => break,
+            }
+        }
+
+        if shard0.status().handoffs_completed >= 1
+            && shard1.status().handoffs_received >= 1
+            && hero_x_after_handoff.is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert!(
+        binary_frames_seen >= 2,
+        "expected continuous 0xB1 binary frames over WebSocket, got {binary_frames_seen}"
+    );
+    assert!(
+        hero_wire_id.is_some() && hero_x_before_seam.is_some_and(|x| x < 0.0),
+        "expected hero to appear on Shard 0 in 0xB1 WebSocket deltas (wire_id={hero_wire_id:?}, before={hero_x_before_seam:?})"
+    );
+    assert!(
+        shard0.status().handoffs_completed >= 1 && shard1.status().handoffs_received >= 1,
+        "expected live TCP handoff Shard 0 -> Shard 1 (s0={:?}, s1={:?})",
+        shard0.status(),
+        shard1.status()
+    );
+    assert!(
+        hero_x_after_handoff.is_some_and(|x| x > 3.5),
+        "expected post-handoff WebSocket inputs routed to Shard 1 to advance hero past 3.5m (got {hero_x_after_handoff:?})"
+    );
+    assert!(
+        coordinator.status().checkpoints_stored >= 1,
+        "expected SQLite checkpoints stored on CoordinatorServer: {:?}",
+        coordinator.status()
+    );
+
+    drop(ws_stream);
+    proxy.shutdown();
+    shard0.shutdown();
+    shard1.shutdown();
+    coordinator.shutdown();
+}

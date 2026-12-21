@@ -1208,6 +1208,243 @@ pub fn remove_exported_subtree(state: &mut State, subtree: &WorldSubtree) -> Vec
     remove_entity_ids(play, ids)
 }
 
+/// Read-only remote entity pose replicated across a shard border halo so local
+/// physics raycasts, spatial queries, and collision bumps interact with entities
+/// simulated on an adjacent shard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BorderGhostPose {
+    pub id: String,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub linear_velocity: [f32; 3],
+    pub radius_m: f32,
+    pub visible: bool,
+}
+
+/// Synchronize read-only remote border-ghost proxy bodies and presentations into `state`.
+///
+/// Safety and determinism guarantees:
+/// - Never overwrites an entity that already exists in `state` and is not in `tracked`,
+///   preventing a border ghost from clobbering a locally owned authoritative entity.
+/// - Maintains a kinematic proxy collider sized from `radius_m.clamp(0.1, 16.0)` so
+///   spatial queries, raycasts, and collision bumps across a shard seam hit remote ghosts.
+/// - Removes every previously `tracked` ID absent from `ghosts` from physics, `poses`,
+///   and `previous`, without touching non-ghost entities.
+/// - Stages mutations on a clone so validation failures leave `state` and `tracked` untouched.
+pub fn sync_border_ghosts(
+    state: &mut State,
+    tracked: &mut BTreeSet<String>,
+    ghosts: &[BorderGhostPose],
+) -> Result<()> {
+    let play = state
+        .play
+        .as_mut()
+        .ok_or("sync_border_ghosts requires scripted play state")?;
+
+    for ghost in ghosts {
+        if !valid_id(&ghost.id) {
+            return Err(format!("invalid border ghost ID {:?}", ghost.id));
+        }
+        validate_vec3(ghost.translation, 100_000.0, "borderGhost.translation")?;
+        validate_quat(ghost.rotation, "borderGhost.rotation")?;
+        if !ghost
+            .scale
+            .iter()
+            .all(|x| x.is_finite() && (0.0001..=1000.0).contains(x))
+        {
+            return Err("borderGhost.scale must be 0.0001 to 1000".into());
+        }
+        validate_vec3(
+            ghost.linear_velocity,
+            10_000.0,
+            "borderGhost.linearVelocity",
+        )?;
+        if !ghost.radius_m.is_finite() {
+            return Err("borderGhost.radiusM must be finite".into());
+        }
+    }
+
+    let mut existing_live = collect_live_entity_ids(play);
+    existing_live.extend(play.locals.keys().cloned());
+
+    let mut next_play = play.clone();
+    let mut next_tracked = tracked.clone();
+    let mut incoming_ids: BTreeSet<String> = BTreeSet::new();
+
+    for ghost in ghosts {
+        // Safety guard: never overwrite an entity that ALREADY exists in `state`
+        // and is NOT in `tracked`.
+        if !tracked.contains(&ghost.id) && existing_live.contains(&ghost.id) {
+            continue;
+        }
+
+        let radius = ghost.radius_m.clamp(0.1, 16.0);
+        let shape = crate::Shape::Sphere { radius };
+        let needs_recreate = match next_play.physics.body(&ghost.id) {
+            Some(existing) => existing.kind != crate::BodyKind::Kinematic || existing.shape != shape,
+            None => true,
+        };
+        if needs_recreate {
+            let can_insert = if next_play.physics.body(&ghost.id).is_some() {
+                next_play.physics.remove(&ghost.id).is_ok()
+            } else {
+                true
+            };
+            if can_insert {
+                let mut body = crate::Body::default();
+                body.kind = crate::BodyKind::Kinematic;
+                body.shape = shape;
+                body.enabled = ghost.visible;
+                body.velocity = ghost.linear_velocity;
+                body.angular_velocity = [0.0; 3];
+                body.gravity_scale = 0.0;
+                body.can_sleep = false;
+                body.terrain = false;
+                next_play
+                    .physics
+                    .insert(&ghost.id, &body, ghost.translation, ghost.rotation)?;
+            } else {
+                next_play
+                    .physics
+                    .apply(&ghost.id, crate::BodyAction::Enabled(ghost.visible))?;
+                next_play.physics.apply(
+                    &ghost.id,
+                    crate::BodyAction::Teleport {
+                        translation: ghost.translation,
+                        rotation: ghost.rotation,
+                    },
+                )?;
+                next_play
+                    .physics
+                    .apply(&ghost.id, crate::BodyAction::Velocity(ghost.linear_velocity))?;
+            }
+        } else {
+            next_play
+                .physics
+                .apply(&ghost.id, crate::BodyAction::Enabled(ghost.visible))?;
+            next_play.physics.apply(
+                &ghost.id,
+                crate::BodyAction::Teleport {
+                    translation: ghost.translation,
+                    rotation: ghost.rotation,
+                },
+            )?;
+            next_play
+                .physics
+                .apply(&ghost.id, crate::BodyAction::Velocity(ghost.linear_velocity))?;
+        }
+
+        let prev_pres = play.poses.get(&ghost.id).cloned();
+        let mut pres = prev_pres.clone().unwrap_or_default();
+        pres.translation = ghost.translation;
+        pres.rotation = ghost.rotation;
+        pres.scale = ghost.scale;
+        pres.visible = ghost.visible;
+        next_play
+            .previous
+            .insert(ghost.id.clone(), prev_pres.unwrap_or_else(|| pres.clone()));
+        next_play.poses.insert(ghost.id.clone(), pres);
+
+        incoming_ids.insert(ghost.id.clone());
+        next_tracked.insert(ghost.id.clone());
+    }
+
+    let expired: Vec<String> = tracked
+        .iter()
+        .filter(|id| !incoming_ids.contains(*id))
+        .cloned()
+        .collect();
+    for id in &expired {
+        next_play.poses.remove(id);
+        next_play.previous.remove(id);
+        next_play.locals.remove(id);
+        if next_play.physics.body(id).is_some() && next_play.physics.remove(id).is_err() {
+            let _ = next_play
+                .physics
+                .apply(id, crate::BodyAction::Enabled(false));
+        }
+        next_tracked.remove(id);
+    }
+
+    next_play.physics.validate()?;
+    *play = next_play;
+    *tracked = next_tracked;
+    Ok(())
+}
+
+/// Reserved `play.state` key carrying incoming cross-shard intents from adjacent shards.
+pub const MESH_INBOX_KEY: &str = "__meshInbox";
+/// Reserved `play.state` key carrying outgoing cross-shard intents emitted by gameplay rules.
+pub const MESH_OUTBOX_KEY: &str = "__meshOutbox";
+const MAX_MESH_INTENTS: usize = 256;
+
+fn push_mesh_intent(state: &mut State, key: &str, intent: Value) -> Result<()> {
+    let play = state
+        .play
+        .as_mut()
+        .ok_or("mesh intent bridge requires scripted play state")?;
+    if play.state.is_null() {
+        play.state = Value::Object(Map::new());
+    }
+    let obj = play
+        .state
+        .as_object_mut()
+        .ok_or("play.state must be an object to store mesh intents")?;
+    let entry = obj
+        .entry(key.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if entry.is_null() {
+        *entry = Value::Array(Vec::new());
+    }
+    let arr = entry
+        .as_array_mut()
+        .ok_or_else(|| format!("play.state.{key} must be a JSON array"))?;
+    if arr.len() >= MAX_MESH_INTENTS {
+        return Err(format!(
+            "play.state.{key} exceeds maximum of {MAX_MESH_INTENTS} intents"
+        ));
+    }
+    arr.push(intent);
+    Ok(())
+}
+
+fn drain_mesh_intents(state: &mut State, key: &str) -> Vec<Value> {
+    let Some(play) = state.play.as_mut() else {
+        return Vec::new();
+    };
+    let Some(obj) = play.state.as_object_mut() else {
+        return Vec::new();
+    };
+    match obj.remove(key) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
+/// Append a cross-shard intent to `play.state.__meshInbox` (creating the array if absent,
+/// bounded to 256 entries).
+pub fn push_mesh_inbox_intent(state: &mut State, intent: serde_json::Value) -> Result<()> {
+    push_mesh_intent(state, MESH_INBOX_KEY, intent)
+}
+
+/// Take and clear all queued incoming cross-shard intents from `play.state.__meshInbox`.
+pub fn drain_mesh_inbox_intents(state: &mut State) -> Vec<serde_json::Value> {
+    drain_mesh_intents(state, MESH_INBOX_KEY)
+}
+
+/// Append a cross-shard intent to `play.state.__meshOutbox` (creating the array if absent,
+/// bounded to 256 entries).
+pub fn push_mesh_outbox_intent(state: &mut State, intent: serde_json::Value) -> Result<()> {
+    push_mesh_intent(state, MESH_OUTBOX_KEY, intent)
+}
+
+/// Take and clear all queued outgoing cross-shard intents from `play.state.__meshOutbox`.
+pub fn drain_mesh_outbox_intents(state: &mut State) -> Vec<serde_json::Value> {
+    drain_mesh_intents(state, MESH_OUTBOX_KEY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,5 +1876,261 @@ mod tests {
         let mut bad_order = decoded.clone();
         bad_order.entities.swap(0, 1);
         assert!(import_subtree(&mut state, &bad_order).is_err());
+    }
+
+    #[test]
+    fn border_ghost_sync_inserts_updates_guards_owned_and_removes_expired() {
+        let mut project = fixtures::example();
+        project.game.armies.clear();
+        project.game.play = Some(
+            serde_json::from_value(json!({
+                "state": {"score": 1}
+            }))
+            .unwrap(),
+        );
+        project.scene.entities = serde_json::from_value(json!([
+            {"id": "cam", "name": "Cam", "components": {"Transform": {"translation": [0, 8, 12]}, "Camera": {"target": [0, 0, 0], "fov": 60}}},
+            {
+                "id": "hero", "name": "Hero",
+                "components": {
+                    "Transform": {"translation": [0, 1, 0]},
+                    "Body": {"kind": "dynamic", "shape": {"type": "sphere", "radius": 0.5}, "mass": 2.0},
+                    "Driver": {}
+                }
+            }
+        ]))
+        .unwrap();
+
+        let nav = crate::Navigation::cook(&project);
+        let terrain = &nav.stage.as_ref().unwrap().terrain;
+        let mut state = State::start(&project, &nav, 9, 0).unwrap();
+        let orig_hero_pos = state.play.as_ref().unwrap().physics.pose("hero").unwrap().translation;
+        let mut tracked = BTreeSet::new();
+
+        // 1. Insert remote border ghost + attempt to spoof locally owned `hero`.
+        let ghost_a = BorderGhostPose {
+            id: "remote_a".into(),
+            translation: [10.0, 2.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            linear_velocity: [3.0, 0.0, -1.0],
+            radius_m: 1.0,
+            visible: true,
+        };
+        let spoof_hero = BorderGhostPose {
+            id: "hero".into(),
+            translation: [99.0, 99.0, 99.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [2.0, 2.0, 2.0],
+            linear_velocity: [5.0, 0.0, 0.0],
+            radius_m: 2.0,
+            visible: true,
+        };
+        sync_border_ghosts(&mut state, &mut tracked, &[ghost_a.clone(), spoof_hero]).unwrap();
+        state.invariant().unwrap();
+
+        assert!(tracked.contains("remote_a"));
+        assert!(!tracked.contains("hero"), "owned entity must never be added to tracked ghosts");
+        {
+            let play = state.play.as_ref().unwrap();
+            // Owned entity is completely untouched.
+            assert_eq!(play.physics.body("hero").unwrap().kind, crate::BodyKind::Dynamic);
+            assert_eq!(play.physics.pose("hero").unwrap().translation, orig_hero_pos);
+            assert_eq!(play.poses["hero"].translation, orig_hero_pos);
+
+            // Remote ghost exists as kinematic sphere collider and is hit by physics raycast.
+            let body = play.physics.body("remote_a").unwrap();
+            assert_eq!(body.kind, crate::BodyKind::Kinematic);
+            assert_eq!(body.shape, crate::Shape::Sphere { radius: 1.0 });
+            let pose = play.physics.pose("remote_a").unwrap();
+            assert_eq!(pose.translation, [10.0, 2.0, 0.0]);
+            assert_eq!(pose.velocity, [3.0, 0.0, -1.0]);
+            assert!(pose.enabled);
+            assert_eq!(play.poses["remote_a"].translation, [10.0, 2.0, 0.0]);
+            assert_eq!(play.previous["remote_a"].translation, [10.0, 2.0, 0.0]);
+
+            let ray = crate::physics::PhysicsQuery::Ray {
+                origin: [5.0, 2.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                distance: 20.0,
+                filter: crate::physics::QueryFilter {
+                    terrain: false,
+                    ..Default::default()
+                },
+            };
+            let hits = play.physics.query(terrain, &ray).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "remote_a");
+            assert!((hits[0].distance - 4.0).abs() < 1e-3, "hit distance={}", hits[0].distance);
+        }
+
+        // 2. Update remote_a position & radius, plus add hidden ghost with out-of-range radius (clamped).
+        let ghost_a_moved = BorderGhostPose {
+            id: "remote_a".into(),
+            translation: [14.0, 2.0, 0.0],
+            rotation: glam::Quat::from_rotation_y(0.5).normalize().to_array(),
+            scale: [1.0, 1.0, 1.0],
+            linear_velocity: [1.5, 0.0, 0.0],
+            radius_m: 1.5,
+            visible: true,
+        };
+        let ghost_b_hidden = BorderGhostPose {
+            id: "remote_b".into(),
+            translation: [8.0, 2.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            linear_velocity: [0.0, 0.0, 0.0],
+            radius_m: 50.0,
+            visible: false,
+        };
+        sync_border_ghosts(&mut state, &mut tracked, &[ghost_a_moved, ghost_b_hidden]).unwrap();
+        state.invariant().unwrap();
+        {
+            let play = state.play.as_ref().unwrap();
+            assert_eq!(play.previous["remote_a"].translation, [10.0, 2.0, 0.0]);
+            assert_eq!(play.poses["remote_a"].translation, [14.0, 2.0, 0.0]);
+            assert_eq!(
+                play.physics.body("remote_a").unwrap().shape,
+                crate::Shape::Sphere { radius: 1.5 }
+            );
+            assert_eq!(
+                play.physics.body("remote_b").unwrap().shape,
+                crate::Shape::Sphere { radius: 16.0 }
+            );
+            assert!(!play.physics.pose("remote_b").unwrap().enabled);
+
+            // Raycast skips disabled remote_b and hits moved remote_a at x = 14 - 1.5 = 12.5 (dist 7.5).
+            let ray = crate::physics::PhysicsQuery::Ray {
+                origin: [5.0, 2.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                distance: 20.0,
+                filter: crate::physics::QueryFilter {
+                    terrain: false,
+                    ..Default::default()
+                },
+            };
+            let hits = play.physics.query(terrain, &ray).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "remote_a");
+            assert!((hits[0].distance - 7.5).abs() < 1e-3, "hit distance={}", hits[0].distance);
+        }
+
+        // 3. Invalid ghost fails atomically without mutating state or tracked set.
+        let invalid_ghost = BorderGhostPose {
+            id: "remote_bad".into(),
+            translation: [f32::NAN, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            linear_velocity: [0.0, 0.0, 0.0],
+            radius_m: 1.0,
+            visible: true,
+        };
+        assert!(sync_border_ghosts(&mut state, &mut tracked, &[invalid_ghost]).is_err());
+        assert_eq!(tracked.len(), 2);
+
+        // 4. Empty incoming slice removes all expired ghosts cleanly while preserving owned entities.
+        sync_border_ghosts(&mut state, &mut tracked, &[]).unwrap();
+        state.invariant().unwrap();
+        assert!(tracked.is_empty());
+        {
+            let play = state.play.as_ref().unwrap();
+            assert!(!play.poses.contains_key("remote_a"));
+            assert!(!play.previous.contains_key("remote_a"));
+            assert!(play.physics.body("remote_a").is_none());
+            assert!(!play.poses.contains_key("remote_b"));
+            assert!(play.physics.body("remote_b").is_none());
+            assert!(play.poses.contains_key("hero"));
+            assert!(play.physics.body("hero").is_some());
+
+            let ray = crate::physics::PhysicsQuery::Ray {
+                origin: [5.0, 2.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                distance: 20.0,
+                filter: crate::physics::QueryFilter {
+                    terrain: false,
+                    ..Default::default()
+                },
+            };
+            assert!(play.physics.query(terrain, &ray).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn mesh_intent_bridge_inbox_and_outbox_roundtrip_and_bound() {
+        let mut project = fixtures::example();
+        project.game.armies.clear();
+        project.game.play = Some(
+            serde_json::from_value(json!({
+                "state": {"score": 42}
+            }))
+            .unwrap(),
+        );
+        project.scene.entities = serde_json::from_value(json!([
+            {"id": "cam", "name": "Cam", "components": {"Transform": {"translation": [0, 8, 12]}, "Camera": {"target": [0, 0, 0], "fov": 60}}}
+        ]))
+        .unwrap();
+        let nav = crate::Navigation::cook(&project);
+        let mut state = State::start(&project, &nav, 7, 0).unwrap();
+
+        assert!(drain_mesh_inbox_intents(&mut state).is_empty());
+        assert!(drain_mesh_outbox_intents(&mut state).is_empty());
+
+        push_mesh_inbox_intent(&mut state, json!({"kind": "damage", "target": "p1", "hp": 15}))
+            .unwrap();
+        push_mesh_inbox_intent(&mut state, json!({"kind": "ping", "seq": 2})).unwrap();
+        push_mesh_outbox_intent(&mut state, json!({"kind": "spawnProjectile", "id": "bolt_7"}))
+            .unwrap();
+
+        // Both queues coexist under reserved keys without clobbering user play.state keys.
+        {
+            let play = state.play.as_ref().unwrap();
+            assert_eq!(play.state["score"], json!(42));
+            assert_eq!(play.state[MESH_INBOX_KEY].as_array().unwrap().len(), 2);
+            assert_eq!(play.state[MESH_OUTBOX_KEY].as_array().unwrap().len(), 1);
+        }
+
+        let inbox = drain_mesh_inbox_intents(&mut state);
+        assert_eq!(
+            inbox,
+            vec![
+                json!({"kind": "damage", "target": "p1", "hp": 15}),
+                json!({"kind": "ping", "seq": 2})
+            ]
+        );
+        assert!(drain_mesh_inbox_intents(&mut state).is_empty());
+        assert!(state.play.as_ref().unwrap().state.get(MESH_INBOX_KEY).is_none());
+        assert_eq!(
+            state.play.as_ref().unwrap().state[MESH_OUTBOX_KEY]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let outbox = drain_mesh_outbox_intents(&mut state);
+        assert_eq!(
+            outbox,
+            vec![json!({"kind": "spawnProjectile", "id": "bolt_7"})]
+        );
+        assert!(drain_mesh_outbox_intents(&mut state).is_empty());
+        assert!(state.play.as_ref().unwrap().state.get(MESH_OUTBOX_KEY).is_none());
+        assert_eq!(state.play.as_ref().unwrap().state["score"], json!(42));
+
+        // Verify 256-entry deterministic bound on both inbox and outbox.
+        for i in 0..256u32 {
+            push_mesh_inbox_intent(&mut state, json!({"idx": i})).unwrap();
+            push_mesh_outbox_intent(&mut state, json!({"out": i})).unwrap();
+        }
+        assert!(push_mesh_inbox_intent(&mut state, json!({"overflow": true})).is_err());
+        assert!(push_mesh_outbox_intent(&mut state, json!({"overflow": true})).is_err());
+
+        let drained_in = drain_mesh_inbox_intents(&mut state);
+        let drained_out = drain_mesh_outbox_intents(&mut state);
+        assert_eq!(drained_in.len(), 256);
+        assert_eq!(drained_out.len(), 256);
+        assert_eq!(drained_in[0], json!({"idx": 0}));
+        assert_eq!(drained_in[255], json!({"idx": 255}));
+        assert_eq!(drained_out[0], json!({"out": 0}));
+        assert_eq!(drained_out[255], json!({"out": 255}));
     }
 }

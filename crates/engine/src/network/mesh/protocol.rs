@@ -3,7 +3,6 @@
 //! All four mesh subsystems (single-shard scale & subtree snapshots, shard border
 //! ghosts & atomic handoff, edge replication proxy, and dynamic coordinator + S2S
 //! transport) share these exact types with zero overlapping module state.
-#![allow(dead_code)]
 
 use crate::network::{
     codec::BinaryEvent,
@@ -580,6 +579,33 @@ pub enum MeshMessage {
     },
     Health(ShardHealth),
     Rebalance(RebalancePlan),
+    CheckpointBatch {
+        shard: ShardId,
+        tick: u32,
+        snapshots: Vec<EntitySubtreeSnapshot>,
+    },
+    RecoverEntities {
+        shard: ShardId,
+        from_dead_shard: ShardId,
+        topology_version: u64,
+        snapshots: Vec<EntitySubtreeSnapshot>,
+    },
+    ProxySubscribe {
+        proxy_id: String,
+        shards: Vec<ShardId>,
+    },
+    RequestSpawn {
+        seat: u8,
+        client_id: String,
+        pos: [f32; 3],
+    },
+    SpawnAck {
+        seat: u8,
+        client_id: String,
+        owner_shard: ShardId,
+        root_global_id: GlobalNetId,
+        epoch: u32,
+    },
 }
 
 /// Encode a `MeshMessage` as `[magic: 2][ver: 1][len: u32 LE][json payload]`.

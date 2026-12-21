@@ -671,54 +671,96 @@ fn push_updates<T: HostTransport>(
     let clock = pace::status(&db.sql, &network.id)?;
     let projected = network.room.config.mode == ReplicationMode::Projected;
     let network_id = network.id.clone();
-    for seat in seats.iter_mut() {
-        let Some(last) = seat.synced_tick else {
-            continue;
-        };
-        if !adapter.has_subscriber(&seat.key) {
-            continue;
-        }
-        let confirmed = {
+    if projected {
+        let confirmed = network.room.tick();
+        let mut eligible: Vec<(usize, bool)> = Vec::new();
+        let mut requests: Vec<ProjectedSyncRequest> = Vec::new();
+        for (idx, seat) in seats.iter().enumerate() {
+            let Some(last) = seat.synced_tick else {
+                continue;
+            };
+            if !adapter.has_subscriber(&seat.key) {
+                continue;
+            }
             let Ok(peer) = network.room.peer(&seat.client) else {
                 continue;
             };
             if peer.status.is_some() || peer.generation != seat.generation {
                 continue;
             }
-            if projected {
-                network.room.tick()
-            } else {
-                peer.confirmed_tick()
+            let clock_changed = seat.synced_clock.as_ref() != Some(&clock);
+            if confirmed <= last && !clock_changed {
+                continue;
             }
-        };
-        let clock_changed = seat.synced_clock.as_ref() != Some(&clock);
-        if confirmed <= last && !clock_changed {
-            continue;
+            // A delta that also reports a clock starting, stopping or ending
+            // goes reliably: it may be the last one for a while, and nothing
+            // later would reveal its loss.
+            let turned = seat.synced_clock.as_ref().map(clock_phase) != Some(clock_phase(&clock));
+            eligible.push((idx, turned));
+            requests.push(ProjectedSyncRequest {
+                client_id: seat.client.clone(),
+                generation: seat.generation,
+                after: Some(last),
+                known: None,
+            });
         }
-        // A delta that also reports a clock starting, stopping or ending
-        // goes reliably: it may be the last one for a while, and nothing
-        // later would reveal its loss.
-        let turned = seat.synced_clock.as_ref().map(clock_phase) != Some(clock_phase(&clock));
-        let reply = if projected {
-            let Ok(mut pkt) = network.room.sync_projected(
-                &seat.client,
-                seat.generation,
-                Some(last),
-                None,
-                Some(clock.clone()),
-            ) else {
+        if !requests.is_empty()
+            && let Ok(packets) = network
+                .room
+                .sync_projected_batch(&requests, Some(clock.clone()))
+        {
+            let mut packet_map: BTreeMap<String, relevancy::ProjectedPacket> =
+                packets.into_iter().collect();
+            for (idx, turned) in eligible {
+                let seat = &mut seats[idx];
+                let Some(mut pkt) = packet_map.remove(&seat.client) else {
+                    continue;
+                };
+                let reply = if seat.binary_delta
+                    && let Ok(bytes) = codec::encode_delta(&pkt.binary)
+                {
+                    HostReply::binary(bytes)
+                } else {
+                    pkt.json["clock"] = clock.clone();
+                    pkt.json["network"] = json!(network_id);
+                    HostReply::json(200, pkt.json)
+                };
+                let sent = if turned {
+                    adapter.push(&seat.key, reply)
+                } else {
+                    adapter.push_unreliable(&seat.key, reply)
+                };
+                if sent {
+                    seat.synced_tick = Some(confirmed);
+                    seat.synced_clock = Some(clock.clone());
+                }
+            }
+        }
+    } else {
+        for seat in seats.iter_mut() {
+            let Some(last) = seat.synced_tick else {
                 continue;
             };
-            if seat.binary_delta
-                && let Ok(bytes) = codec::encode_delta(&pkt.binary)
-            {
-                HostReply::binary(bytes)
-            } else {
-                pkt.json["clock"] = clock.clone();
-                pkt.json["network"] = json!(network_id);
-                HostReply::json(200, pkt.json)
+            if !adapter.has_subscriber(&seat.key) {
+                continue;
             }
-        } else {
+            let confirmed = {
+                let Ok(peer) = network.room.peer(&seat.client) else {
+                    continue;
+                };
+                if peer.status.is_some() || peer.generation != seat.generation {
+                    continue;
+                }
+                peer.confirmed_tick()
+            };
+            let clock_changed = seat.synced_clock.as_ref() != Some(&clock);
+            if confirmed <= last && !clock_changed {
+                continue;
+            }
+            // A delta that also reports a clock starting, stopping or ending
+            // goes reliably: it may be the last one for a while, and nothing
+            // later would reveal its loss.
+            let turned = seat.synced_clock.as_ref().map(clock_phase) != Some(clock_phase(&clock));
             let binary_reply = if seat.binary_delta && !turned && confirmed > last {
                 network
                     .room
@@ -729,7 +771,7 @@ fn push_updates<T: HostTransport>(
             } else {
                 None
             };
-            if let Some(bin) = binary_reply {
+            let reply = if let Some(bin) = binary_reply {
                 bin
             } else {
                 let Ok(mut delta) =
@@ -742,16 +784,16 @@ fn push_updates<T: HostTransport>(
                 delta["clock"] = clock.clone();
                 delta["network"] = json!(network_id);
                 HostReply::json(200, delta)
+            };
+            let sent = if turned {
+                adapter.push(&seat.key, reply)
+            } else {
+                adapter.push_unreliable(&seat.key, reply)
+            };
+            if sent {
+                seat.synced_tick = Some(confirmed);
+                seat.synced_clock = Some(clock.clone());
             }
-        };
-        let sent = if turned {
-            adapter.push(&seat.key, reply)
-        } else {
-            adapter.push_unreliable(&seat.key, reply)
-        };
-        if sent {
-            seat.synced_tick = Some(confirmed);
-            seat.synced_clock = Some(clock.clone());
         }
     }
     for spec in lobby.spectators.iter_mut() {

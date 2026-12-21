@@ -1,5 +1,4 @@
 //! Shard border ghosts, hysteresis crossing detection, atomic handoff & cross-shard intents.
-#![allow(dead_code)]
 
 use crate::network::{
     mesh::protocol::{
@@ -806,6 +805,12 @@ impl MeshShard {
 
         let active = self.active_handoffs.remove(&ack.handoff_id);
         if let Some(active) = active {
+            ensure!(
+                active.to_shard == ack.new_owner,
+                "active handoff destination {:?} mismatched ack owner {:?}",
+                active.to_shard,
+                ack.new_owner
+            );
             for &(child_id, _, _, _) in &active.children {
                 if let Some(EntityOwnership::Migrating {
                     handoff_id,
