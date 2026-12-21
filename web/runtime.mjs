@@ -382,7 +382,7 @@ function queueMaterials(resident){
 }
 // Reconsider outstanding layers at dispatch, after the actual camera and poses
 // have been submitted. No slot implies a character, landscape or other role.
-function nextMaterial(){
+function nextMaterial(allowExtra=true){
   const coverage=renderer.materialDemand?.()
   const model=32,fur=8,armour=16,leaves=2
   const pendingBase=new Set()
@@ -390,7 +390,7 @@ function nextMaterial(){
   let best=-1,tier=-1,score=-1,tie=-1
   for(let i=0;i<materialRequests.length;i++){
     const layer=materialRequests[i]
-    if(layer.extra&&pendingBase.has(layer.slot))continue
+    if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)))continue
     const projected=coverage?.[layer.slot]||0
     // Terrain, built-in actors and procedural foliage do not use Visual
     // bounds. Let them precede tiny props, while close-ups win immediately.
@@ -405,7 +405,7 @@ function nextMaterial(){
       best=i;tier=layerTier;score=area;tie=category
     }
   }
-  return materialRequests.splice(best,1)[0]
+  return best<0?null:materialRequests.splice(best,1)[0]
 }
 // Mobile is Compact's content (256 px materials, no extra detail or photographed
 // sky) with smaller renderer targets. Standard and Compact pass no tier, so
@@ -518,7 +518,7 @@ function recordDetailFailure(key, entry, text) {
 function stream() {
   if (complete.length) {
     const item = complete.shift()
-    const {id,bytes,edge} = item
+    const {id,bytes,edge,extra} = item
     try {
        if(item.background){
           item.offset=renderer.backgroundSlice(bytes,item.offset??0)
@@ -537,20 +537,26 @@ function stream() {
          const file = id>=0 ? scenery.pages.find(p=>p.id===id) : null
          const name = file ? file.name+'.mesh' : `material-${-1-id}-${edge}`
          const url = file ? levelPrefix+'scenery/'+file.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+edge+'.mat'
-         recordDetailFailure(id>=0 ? `mesh:${id}` : `mat:${-1-id}-${edge}`, {kind: id>=0 ? 'mesh' : 'material', id, name, url, reason: message(e)}, 'Detail unavailable. Keeping distant scenery.')
+         // Only the completion queue uses negative material IDs. Retrying
+         // needs the original nonnegative slot, resolution and priority.
+         const failure=id>=0 ? {kind:'mesh',id} : {kind:'material',id:-1-id,edge,extra}
+         recordDetailFailure(id>=0 ? `mesh:${id}` : `mat:${-1-id}-${edge}`, {...failure,name,url,reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
        }
     }
   }
   // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
   // stream first and keep at most one large decoded packet in flight.
-  const extra=materialRequests[0]?.extra
-  if(materialRequests.length && activeLoads<(extra?1:2) && complete.length<(extra?1:2)) {
-    const {slot,edge}=nextMaterial()
+  // Camera demand can move an upgrade ahead of offscreen base layers.
+  // Gate the selected job, including retries, while a sliced packet is live.
+  const layer=materialRequests.length && activeLoads<2 && complete.length<2
+    && nextMaterial(activeLoads===0 && complete.length===0)
+  if(layer) {
+    const {slot,edge,extra}=layer
     const job=loadGeneration
     activeLoads++
     const url=levelPrefix+'materials/'+slot+'-'+edge+'.mat'
     asset(url,false,streamAbort.signal).then(prepare)
-      .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,bytes})})
+      .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,extra,bytes})})
       .catch(e=>{if(job===loadGeneration)recordDetailFailure(`mat:${slot}-${edge}`,{kind:'material',id:slot,name:`${slot}-${edge}.mat`,url,edge,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
       .finally(()=>activeLoads--)
   }

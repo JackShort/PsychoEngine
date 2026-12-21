@@ -18,7 +18,7 @@ function stream(requests,{pages=0,prepare=decoded}={}){
   const ctx={
     activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
-    decoder:null,complete:[],held:new Set(),failed:new Set(),materialRequests:requests.slice(),
+    decoder:null,complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
     renderer:{
       requests:()=>Uint32Array.from(ctx.scenery.pages,r=>r.id),
@@ -29,12 +29,13 @@ function stream(requests,{pages=0,prepare=decoded}={}){
         return offset===20?0:offset+10
       }
     },
-    nextMaterial:()=>ctx.materialRequests.shift(),prepare,
+    prepare,
     asset(name){events.push(['get',name]);return Promise.resolve(name)},
     send:(_,warn)=>warnings.push(warn),message:String
   }
   const api=vm.runInNewContext([
     functions('nextGeneration','selectLevel'),
+    functions('nextMaterial','reduced'),
     functions('backgroundError','state'),
     ';({tick:stream,reset:nextGeneration})'
   ].join('\n'),ctx)
@@ -123,6 +124,8 @@ test('a failed partial upload leaves no dangling job and the next packet can pro
   for(let i=0;i<10;i++){t.tick();await settle()}
   assert.equal(t.warnings.length,1)
   assert(t.ctx.failed.has(-3))
+  const entry=t.ctx.failedDetails.get('mat:2-2048')
+  assert.deepEqual([entry.id,entry.edge,entry.extra],[2,2048,true])
   assert.deepEqual(t.events.at(-1),['part',5,1024,20])
   assert.equal(t.ctx.complete.length+t.ctx.activeLoads,0)
 })
@@ -178,4 +181,28 @@ test('a late sky decoder and a failed optional transfer cannot poison a new scen
   assert.equal(t.ctx.failed.size,0)
   assert.equal(t.ctx.activeLoads,0)
   assert.equal(t.ctx.backgroundRequest,false)
+})
+
+test('camera priority cannot interleave two sliced uploads behind an offscreen base',async()=>{
+  const t=stream([layer(40,512),layer(16,1024),layer(17,2048)].map(r=>({...r,flags:32})))
+  t.ctx.renderer.materialDemand=()=>({16:1,17:.75})
+  for(let i=0;i<16;i++){t.tick();await settle()}
+  const parts=t.events.filter(e=>e[0]==='part')
+  assert.deepEqual(parts.map(e=>[e[1],e[3]]),[
+    [16,0],[16,10],[16,20],[17,0],[17,10],[17,20]
+  ])
+  const committed=t.events.findIndex(e=>e[0]==='part'&&e[1]===16&&e[3]===20)
+  assert.ok(t.events.findIndex(e=>e[1]==='materials/17-2048.mat')>committed)
+  assert.equal(t.events.filter(e=>e[0]==='full').length,1)
+  assert.equal(t.ctx.complete.length+t.ctx.activeLoads+t.ctx.materialRequests.length,0)
+})
+
+test('failed priority download remembers the selected upgrade for retry',async()=>{
+  const t=stream([layer(40,512),layer(16,1024)].map(r=>({...r,flags:32})))
+  t.ctx.renderer.materialDemand=()=>({16:1})
+  t.ctx.asset=async()=>{throw Error('missing')}
+  t.tick()
+  await settle()
+  const entry=t.ctx.failedDetails.get('mat:16-1024')
+  assert.deepEqual([entry.id,entry.edge,entry.extra],[16,1024,true])
 })
