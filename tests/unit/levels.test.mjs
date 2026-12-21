@@ -171,4 +171,28 @@ function makeStream() {
   assert.deepEqual(game.calls.advanceProfiled, [1, 1, 1, 1])
 }
 
+// 6. Discarding/cancelling while prepareLevel() is awaiting must free the prepared handle and never commit stale work
+{
+  const {stream} = makeStream()
+  const game = makeGame({pendingAt: 1})
+  let releasePrepare
+  let freed = 0
+  let committed = 0
+  const renderer = {
+    prepareLevel: () => new Promise(resolve => {
+      releasePrepare = () => resolve({free() { freed++ }})
+    }),
+    commitLevel: () => { committed++ },
+  }
+  stream.observe(game, JSON.parse(game.levelStatus()))
+  await new Promise(r => setTimeout(r, 10))
+  const inFlight = stream.tick(game, renderer, {}, () => game.advance_profiled(1))
+  stream.discard()
+  releasePrepare()
+  const res = await inFlight
+  assert.equal(res, 'held')
+  assert.equal(freed, 1, 'prepared handle from discarded job must be freed immediately')
+  assert.equal(committed, 0, 'discarded job must never commit')
+}
+
 console.log('PASS LevelStream batched stepping, pulse split, early pending break, hold and mock fallback')

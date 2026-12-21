@@ -217,14 +217,22 @@ export class LevelStream {
         return 'held'
       }
       const start=this.now()
-      try{job.prepared=await this.prepare(renderer,game,job.ready)}
+      let prepared
+      try{prepared=await this.prepare(renderer,game,job.ready)}
       catch(error){
         const reason=message(error)
         if(reason.includes('device_lost')||reason.includes('Device was lost'))throw error
+        if(this.job!==job)return 'held'
         job.wait??=start
         this.retry(job,error)
         return 'held'
       }
+      if(this.job!==job){
+        prepared?.free?.()
+        return 'held'
+      }
+      job.prepared?.free?.()
+      job.prepared=prepared
       job.prepareMs=this.now()-start
     }
     try{
@@ -247,11 +255,13 @@ export class LevelStream {
         this.discard()
       }else if(job && (due||!after.pending)){
         this.report(job,after.last?.status||'cancelled',after.last?.reason)
+        if(job!==this.job){job.prepared?.free?.();job.prepared=null}
         this.discard()
       }
       this.observe(game,after)
       return changed?'loaded':'advanced'
     }catch(error){
+      if(job&&job!==this.job){job.prepared?.free?.();job.prepared=null}
       this.discard()
       throw error
     }
