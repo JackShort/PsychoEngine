@@ -524,3 +524,343 @@ pub(crate) fn pack(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     }
     zip.finish().unwrap().into_inner()
 }
+
+/// Add a compact MetaHuman facial hierarchy (32 `FACIAL_` joints including jaw,
+/// eyes, teeth, and surface joints) onto an existing skeleton `s`.
+fn compact_facial_joints(doc: &mut Document, s: &mut Skeleton) -> usize {
+    let start = s.names.len();
+    s.add(doc, "FACIAL_C_Neck1Root", Some("neck_01"), [0., 2., 155.]);
+    s.add(doc, "FACIAL_C_Neck2Root", Some("neck_02"), [0., 2., 160.]);
+    s.add(doc, "FACIAL_C_FacialRoot", Some("head"), [0., 2., 168.]);
+    s.add(doc, "FACIAL_C_Jaw", Some("FACIAL_C_FacialRoot"), [0., 1., 166.]);
+    s.add(doc, "FACIAL_L_Eye", Some("FACIAL_C_FacialRoot"), [3.2, 9., 172.]);
+    s.add(doc, "FACIAL_R_Eye", Some("FACIAL_C_FacialRoot"), [-3.2, 9., 172.]);
+    s.add(doc, "FACIAL_C_TeethUpper", Some("FACIAL_C_FacialRoot"), [0., 8., 165.]);
+    s.add(doc, "FACIAL_C_TeethLower", Some("FACIAL_C_Jaw"), [0., 8., 163.]);
+    s.add(doc, "FACIAL_C_Skull", Some("FACIAL_C_FacialRoot"), [0., 0., 178.]);
+    for (i, region) in REGIONS.iter().enumerate() {
+        let z = 179. - 1.2 * i as f32;
+        let low = matches!(*region, "LipLower" | "Chin" | "Jawline");
+        let parent = if low { "FACIAL_C_Jaw" } else { "FACIAL_C_FacialRoot" };
+        s.add(doc, &format!("FACIAL_L_{region}1"), Some(parent), [3.0, 11.5, z]);
+        s.add(doc, &format!("FACIAL_R_{region}1"), Some(parent), [-3.0, 11.5, z]);
+    }
+    start
+}
+
+/// Build a synthetic UE5 MetaHuman Creator **Geometry Export** combined
+/// full-body FBX: either one combined mesh per LOD (`single_mesh = true`) or
+/// separate body and face mesh nodes in one FBX sharing a single unified skeleton.
+pub(crate) fn combined_full_body(single_mesh: bool, named_shapes: bool) -> Vec<u8> {
+    let mut doc = Document::new();
+    let mut s = Skeleton::new();
+    trunk(&mut doc, &mut s);
+    limbs(&mut doc, &mut s);
+    let facial_start = compact_facial_joints(&mut doc, &mut s);
+    let all = (0..s.names.len()).collect::<Vec<_>>();
+    let facial = (facial_start..s.names.len()).collect::<Vec<_>>();
+    let slot = |name: &str| s.index[name];
+    let torso = ["pelvis", "spine_01", "spine_02", "spine_03", "spine_04", "spine_05", "neck_01", "neck_02"]
+        .map(slot);
+    let head_slot = slot("head");
+    let body_mat = doc.material("MI_Body_Baked");
+    let teeth_mat = doc.material("MI_Teeth_Baked");
+    let eye_l_mat = doc.material("MI_EyeL_Baked");
+    let eye_r_mat = doc.material("MI_EyeR_Baked");
+    let lash_mat = doc.material("MI_Eyelashes_Baked");
+
+    let add_body_geom = |mesh: &mut Mesh, n: u32, lod: usize| {
+        mesh.add_box([0., 0., 126.], [34., 20., 64.], n, |p| {
+            nearest(&s, &torso, if lod >= 2 { 4 } else { 8 }, p)
+                .into_iter()
+                .map(|(i, w)| (torso[i], w))
+                .collect()
+        });
+        for x in [1f32, -1.] {
+            let side = if x > 0. { "l" } else { "r" };
+            let one = |name: &str| vec![(slot(&format!("{name}_{side}")), 1.)];
+            mesh.add_box([32. * x, 0., 150.], [28., 9., 9.], n, |_| one("upperarm"));
+            mesh.add_box([59. * x, 0., 150.], [26., 8., 8.], n, |_| one("lowerarm"));
+            mesh.add_box([79. * x, 0., 150.], [14., 8., 3.], n, |_| one("hand"));
+            mesh.add_box([9. * x, 0., 72.], [15., 16., 44.], n, |_| one("thigh"));
+            mesh.add_box([9. * x, 0., 30.], [12., 13., 40.], n, |_| one("calf"));
+            mesh.add_box([9. * x, 6., 4.5], [10., 26., 9.], n, |p| {
+                if p.y > 12. { one("ball") } else { one("foot") }
+            });
+        }
+    };
+
+    let add_face_geom = |mesh: &mut Mesh, ids: &mut Vec<i64>, head_mat: i64, n: u32, lod: usize| {
+        let one = |name: &str| vec![(slot(name), 1.)];
+        let before = mesh.triangles.len();
+        mesh.add_box([0., 2., 170.], [16., 20., 24.], n, |p| {
+            let near = nearest(&s, &facial, if lod >= 2 { 3 } else { 7 }, p);
+            let mut rows = near
+                .into_iter()
+                .map(|(i, w)| (facial[i], w * 0.7))
+                .collect::<Vec<_>>();
+            rows.push((head_slot, 0.3));
+            rows
+        });
+        let s_head = ids.len() as u32;
+        ids.push(head_mat);
+        mesh.slots.extend(std::iter::repeat_n(s_head, mesh.triangles.len() - before));
+
+        let before = mesh.triangles.len();
+        mesh.add_box([0., 8., 165.6], [5., 2., 1.], 1, |_| one("FACIAL_C_TeethUpper"));
+        mesh.add_box([0., 8., 164.2], [5., 2., 1.], 1, |_| one("FACIAL_C_TeethLower"));
+        let s_teeth = ids.len() as u32;
+        ids.push(teeth_mat);
+        mesh.slots.extend(std::iter::repeat_n(s_teeth, mesh.triangles.len() - before));
+
+        let before = mesh.triangles.len();
+        mesh.add_box([3.2, 10., 172.], [2.4, 2.4, 2.4], 1, |_| one("FACIAL_L_Eye"));
+        let s_el = ids.len() as u32;
+        ids.push(eye_l_mat);
+        mesh.slots.extend(std::iter::repeat_n(s_el, mesh.triangles.len() - before));
+
+        let before = mesh.triangles.len();
+        mesh.add_box([-3.2, 10., 172.], [2.4, 2.4, 2.4], 1, |_| one("FACIAL_R_Eye"));
+        let s_er = ids.len() as u32;
+        ids.push(eye_r_mat);
+        mesh.slots.extend(std::iter::repeat_n(s_er, mesh.triangles.len() - before));
+
+        if lod == 0 {
+            let before = mesh.triangles.len();
+            mesh.add_box([0., 11.6, 173.4], [10., 0.6, 0.1], 1, |_| one("FACIAL_C_FacialRoot"));
+            let s_lash = ids.len() as u32;
+            ids.push(lash_mat);
+            mesh.slots.extend(std::iter::repeat_n(s_lash, mesh.triangles.len() - before));
+        }
+    };
+
+    if single_mesh {
+        let group = doc.group(&format!("SKM_{NAME}_CombinedMesh"), 0, true);
+        for (lod, n) in [4u32, 2, 1].into_iter().enumerate() {
+            let mut mesh = Mesh::default();
+            let mut ids = vec![];
+            let before = mesh.triangles.len();
+            add_body_geom(&mut mesh, n, lod);
+            let s_body = ids.len() as u32;
+            ids.push(body_mat);
+            mesh.slots.extend(std::iter::repeat_n(s_body, mesh.triangles.len() - before));
+
+            let head_vertex_start = mesh.positions.len() as u32;
+            let head_mat = doc.material(&format!("MI_Face_Skin_Baked_LOD{lod}"));
+            add_face_geom(&mut mesh, &mut ids, head_mat, n, lod);
+
+            if lod == 0 && named_shapes {
+                for (label, offset) in [
+                    ("jawOpen", [0., 0., -1.5]),
+                    ("eyeBlinkLeft", [0., 0.2, -0.4]),
+                    ("mouthSmileLeft", [0.6, 0., 0.5]),
+                    ("browDownLeft", [0., 0., -0.5]),
+                    ("browInnerUp", [0., 0., 0.7]),
+                ] {
+                    mesh.shapes.push((
+                        label.into(),
+                        (head_vertex_start..head_vertex_start + 12)
+                            .map(|v| (v, offset))
+                            .collect(),
+                    ));
+                }
+            }
+            doc.mesh(
+                &format!("SKM_{NAME}_CombinedMesh_LOD{lod}"),
+                group,
+                &mesh,
+                &ids,
+                &s.palette(all.iter().copied()),
+            );
+        }
+    } else {
+        let body_group = doc.group(&format!("SKM_{NAME}_BodyMesh"), 0, true);
+        let face_group = doc.group(&format!("SKM_{NAME}_FaceMesh"), 0, true);
+        for (lod, n) in [4u32, 2, 1].into_iter().enumerate() {
+            let mut bmesh = Mesh::default();
+            add_body_geom(&mut bmesh, n, lod);
+            doc.mesh(
+                &format!("SKM_{NAME}_BodyMesh_LOD{lod}"),
+                body_group,
+                &bmesh,
+                &[body_mat],
+                &s.palette(all.iter().copied()),
+            );
+
+            let mut fmesh = Mesh::default();
+            let mut ids = vec![];
+            let head_mat = doc.material(&format!("MI_Face_Skin_Baked_LOD{lod}"));
+            add_face_geom(&mut fmesh, &mut ids, head_mat, n, lod);
+            if lod == 0 && named_shapes {
+                for (label, offset) in [
+                    ("jawOpen", [0., 0., -1.5]),
+                    ("eyeBlinkLeft", [0., 0.2, -0.4]),
+                    ("mouthSmileLeft", [0.6, 0., 0.5]),
+                    ("browDownLeft", [0., 0., -0.5]),
+                    ("browInnerUp", [0., 0., 0.7]),
+                ] {
+                    fmesh.shapes.push((label.into(), (0..12).map(|v| (v, offset)).collect()));
+                }
+            }
+            doc.mesh(
+                &format!("SKM_{NAME}_FaceMesh_LOD{lod}"),
+                face_group,
+                &fmesh,
+                &ids,
+                &s.palette(all.iter().copied()),
+            );
+        }
+    }
+    doc.finish()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TeethBug {
+    /// Teeth-skinned triangles live inside the `MI_Face_Skin_Baked_LOD0` head section.
+    TeethInHeadSection,
+    /// UE5 misassigned `MI_Teeth_Baked` onto the face section covering head + teeth.
+    TeethMaterialOnFaceSection,
+    /// DNA-named `head_lod0_mesh` carries separate `MI_Face_Skin_Baked_LOD0` and `MI_Teeth_Baked` slots.
+    MultiSectionDnaHeadMesh,
+}
+
+/// Build a compact face FBX reproducing the three teeth-on-face export layouts.
+pub(crate) fn face_with_teeth_bug(mode: TeethBug) -> Vec<u8> {
+    let mut doc = Document::new();
+    let mut s = Skeleton::new();
+    trunk(&mut doc, &mut s);
+    let facial_start = compact_facial_joints(&mut doc, &mut s);
+    let all = (0..s.names.len()).collect::<Vec<_>>();
+    let facial = (facial_start..s.names.len()).collect::<Vec<_>>();
+    let slot = |name: &str| s.index[name];
+    let head_slot = slot("head");
+    let one = |name: &str| vec![(slot(name), 1.)];
+
+    let head_mat = doc.material("MI_Face_Skin_Baked_LOD0");
+    let teeth_mat = doc.material("MI_Teeth_Baked");
+    let eye_l_mat = doc.material("MI_EyeL_Baked");
+    let eye_r_mat = doc.material("MI_EyeR_Baked");
+
+    let mut mesh = Mesh::default();
+    let mut ids = Vec::new();
+
+    match mode {
+        TeethBug::TeethInHeadSection | TeethBug::TeethMaterialOnFaceSection => {
+            let before = mesh.triangles.len();
+            // Head skin vertices weighted to head + non-teeth facial joints.
+            let non_teeth_facial: Vec<usize> = facial
+                .iter()
+                .copied()
+                .filter(|&j| !s.names[j].contains("Teeth"))
+                .collect();
+            mesh.add_box([0., 2., 170.], [16., 20., 24.], 2, |p| {
+                let near = nearest(&s, &non_teeth_facial, 3, p);
+                let mut rows = near
+                    .into_iter()
+                    .map(|(i, w)| (non_teeth_facial[i], w * 0.7))
+                    .collect::<Vec<_>>();
+                rows.push((head_slot, 0.3));
+                rows
+            });
+            // Teeth triangles in the SAME material section, skinned to TeethUpper/TeethLower.
+            mesh.add_box([0., 8., 165.6], [5., 2., 1.], 1, |_| one("FACIAL_C_TeethUpper"));
+            mesh.add_box([0., 8., 164.2], [5., 2., 1.], 1, |_| one("FACIAL_C_TeethLower"));
+            let mat = match mode {
+                TeethBug::TeethInHeadSection => head_mat,
+                TeethBug::TeethMaterialOnFaceSection => teeth_mat,
+                TeethBug::MultiSectionDnaHeadMesh => unreachable!(),
+            };
+            ids.push(mat);
+            mesh.slots.extend(std::iter::repeat_n(0u32, mesh.triangles.len() - before));
+        }
+        TeethBug::MultiSectionDnaHeadMesh => {
+            let before = mesh.triangles.len();
+            mesh.add_box([0., 2., 170.], [16., 20., 24.], 2, |_| vec![(head_slot, 1.)]);
+            ids.push(head_mat);
+            mesh.slots.extend(std::iter::repeat_n(0u32, mesh.triangles.len() - before));
+
+            let before = mesh.triangles.len();
+            mesh.add_box([0., 8., 165.6], [5., 2., 1.], 1, |_| one("FACIAL_C_TeethUpper"));
+            mesh.add_box([0., 8., 164.2], [5., 2., 1.], 1, |_| one("FACIAL_C_TeethLower"));
+            ids.push(teeth_mat);
+            mesh.slots.extend(std::iter::repeat_n(1u32, mesh.triangles.len() - before));
+        }
+    }
+
+    let before = mesh.triangles.len();
+    mesh.add_box([3.2, 10., 172.], [2.4, 2.4, 2.4], 1, |_| one("FACIAL_L_Eye"));
+    let s_el = ids.len() as u32;
+    ids.push(eye_l_mat);
+    mesh.slots.extend(std::iter::repeat_n(s_el, mesh.triangles.len() - before));
+
+    let before = mesh.triangles.len();
+    mesh.add_box([-3.2, 10., 172.], [2.4, 2.4, 2.4], 1, |_| one("FACIAL_R_Eye"));
+    let s_er = ids.len() as u32;
+    ids.push(eye_r_mat);
+    mesh.slots.extend(std::iter::repeat_n(s_er, mesh.triangles.len() - before));
+
+    // Include a standard morph shape to prove morph targets survive section splitting.
+    mesh.shapes.push((
+        "jawOpen".into(),
+        (0..12).map(|v| (v, [0., 0., -1.5])).collect(),
+    ));
+
+    let node_name = match mode {
+        TeethBug::MultiSectionDnaHeadMesh => "head_lod0_mesh",
+        _ => "SKM_Aria_FaceMesh_LOD0",
+    };
+    doc.mesh(node_name, 0, &mesh, &ids, &s.palette(all.iter().copied()));
+    doc.finish()
+}
+
+/// Synthetic MetaHuman DCC Export PNG texture set (using DCC naming conventions
+/// including directory-hinted maps, packed SRMF/ORM maps, and wrinkle normals).
+pub(crate) fn dcc_textures() -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for (path, color) in [
+        ("Aria/Textures/head_color_map.png", [196, 150, 128, 255]),
+        ("Aria/Textures/head_normal_map.png", [128, 128, 255, 255]),
+        ("Aria/Textures/head_cavity_map.png", [210, 210, 210, 255]),
+        ("Aria/Textures/head_srmf_map.png", [180, 96, 64, 220]),
+        ("Aria/Textures/head_wm1_normal_map.png", [160, 128, 240, 255]),
+        ("Aria/Textures/head_wm2_normal_map.png", [96, 160, 240, 255]),
+        ("Aria/Textures/head_wrinkle_regions.png", [255, 128, 64, 32]),
+        ("Aria/Maps/Body/color_map.png", [190, 146, 124, 255]),
+        ("Aria/Maps/Body/normal_map.png", [128, 128, 255, 255]),
+        ("Aria/Maps/Body/orm_map.png", [140, 200, 32, 255]),
+        ("Aria/Textures/teeth_color_map.png", [236, 230, 214, 255]),
+        ("Aria/Textures/eyes_color_map.png", [240, 240, 236, 255]),
+        ("Aria/Textures/eyelashes_opacity_map.png", [20, 16, 12, 0]),
+        ("Aria/Textures/hair_coverage_map.png", [255, 255, 255, 0]),
+    ] {
+        out.insert(path.to_string(), png(16, color, false));
+    }
+    out
+}
+
+/// Synthetic binary Ogawa Alembic `.abc` hair strand groom with 12 curves,
+/// 4 guide curves, width and flow attributes.
+pub(crate) fn ogawa_groom() -> Vec<u8> {
+    let mut positions = Vec::new();
+    let mut widths_cm = Vec::new();
+    let mut guides = Vec::new();
+    for c in 0..12 {
+        let x = -5.5 + c as f32;
+        for step in 0..5 {
+            positions.push([x, -5.0, 178.0 - step as f32 * 4.0]);
+        }
+        // 0.007..0.014 cm => 0.07..0.14 mm
+        widths_cm.push(if c == 0 { 0.007 } else if c == 11 { 0.014 } else { 0.010 });
+        guides.push(i32::from(c % 3 == 0));
+    }
+    super::super::strands::synthetic_abc::OgawaGroomBuilder {
+        curve_vertices: vec![5; 12],
+        positions,
+        widths_cm,
+        guides,
+        has_root_uv: true,
+        has_flow: true,
+        has_group_id: true,
+    }
+    .encode()
+}

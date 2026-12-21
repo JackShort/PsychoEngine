@@ -123,6 +123,8 @@ pub(super) struct Collapse {
     pub kept: Vec<String>,
     pub removed: usize,
     pub rebound: usize,
+    /// Map from folded facial joint name to the surviving ancestor joint name it folded into.
+    pub folded_to: BTreeMap<String, String>,
 }
 
 /// Bind every face vertex to the joints the engine can drive. A joint that
@@ -154,11 +156,18 @@ pub(super) fn collapse(source: &mut Source, keep: &BTreeSet<String>) -> Result<C
             .as_ref()
             .map_or_else(|| rig.nodes[i].rest.matrix(), Mat4::from_cols_array)
     };
+    let mut folded_to = BTreeMap::new();
+    for i in 0..rig.nodes.len() {
+        if target[i] != i {
+            folded_to.insert(rig.nodes[i].name.clone(), rig.nodes[target[i]].name.clone());
+        }
+    }
     let mut out = Collapse {
         facial: facial.iter().filter(|f| **f).count(),
         kept: vec![],
         removed: 0,
         rebound: 0,
+        folded_to,
     };
     let mut skins = vec![];
     let mut remaps = vec![];

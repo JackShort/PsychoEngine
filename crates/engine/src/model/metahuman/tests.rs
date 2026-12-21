@@ -334,13 +334,20 @@ fn parts_get_their_material_family_and_textures() {
     assert_eq!(row("MI_Eyelashes_Baked")["maps"]["alpha"], "Aria/Textures/T_Eyelashes_Coverage.png");
     assert_eq!(row("MI_Hair_Cards")["maps"]["alpha"], "Aria/Textures/T_Hair_Cards_Coverage.png");
     // What has no counterpart is listed, not silently lost.
+    // SRMF is now unpacked into roughness/metallic channels rather than dropped.
+    assert!(!mentions(&report["dropped"], "packed specular maps"));
+    assert_eq!(head["maps"]["roughness"], "Aria/Textures/T_Head_SRMF.png#G");
+    assert_eq!(head["maps"]["metallic"], "Aria/Textures/T_Head_SRMF.png#B");
+    assert_eq!(head["maps"]["cavity"], "Aria/Textures/T_Head_Cavity.png");
+    assert_eq!(head["packedChannels"]["layout"], "SRMF");
+    assert_eq!(report["packedTextures"].as_array().unwrap().len(), 1);
+    assert!(mentions(&report["mapped"], "unpacked SRMF texture Aria/Textures/T_Head_SRMF.png"));
     for needle in [
         "eyeshell sections",
         "eyeEdge sections",
         "saliva sections",
         "strand groom Aria/Grooms/Hair_S_Bob.abc",
         "Aria/head.dna",
-        "packed specular maps",
         "scatter maps",
         "animated wrinkle",
         "underwear variants",
@@ -813,6 +820,7 @@ fn synthetic_dna_builder() -> dna::synthetic::Builder {
         // Raw[0] -> head_lod0_mesh__jaw_open (0)
         // PSD[3] -> head_lod0_mesh__c7_BraiseIn_Bdown__browInnerRaise_L (1)
         blend_channels: vec![(0, 0), (3, 1)],
+        ..Default::default()
     }
 }
 
@@ -947,4 +955,413 @@ fn dna_compiler_reads_v21_and_v22_and_evaluates_corrective_expressions_end_to_en
             "malformed DNA ({label}) was unexpectedly accepted"
         );
     }
+}
+
+#[test]
+fn combined_full_body_fbx_imports_cleanly_in_single_mesh_and_single_file_layouts() {
+    for (single_mesh, expected_layout) in [
+        (true, "combined-single-mesh"),
+        (false, "combined-single-file"),
+    ] {
+        let mut files = fixture::dcc_textures();
+        files.insert(
+            format!("{NAME}/SKM_{NAME}_Combined.fbx"),
+            fixture::combined_full_body(single_mesh, true),
+        );
+        let zip = fixture::pack(&files);
+        let package = cook(&zip, json!({})).unwrap();
+        let report = &package.report["metahuman"];
+        assert_eq!(report["layout"], expected_layout);
+        assert_eq!(report["files"]["layout"], expected_layout);
+        assert_eq!(report["files"]["read"].as_array().unwrap().len(), 1);
+        assert_eq!(report["skeleton"]["mergedJoints"], 0);
+        assert!(mentions(&report["mapped"], expected_layout));
+
+        let parts = texts(&report["pieces"]);
+        for required in ["body", "head", "teeth", "eye", "eyelashes"] {
+            assert!(parts.contains(&required), "{expected_layout}: missing {required} in {parts:?}");
+        }
+        assert_eq!(family(&package, "body"), Family::Skin);
+        assert_eq!(family(&package, "head"), Family::Skin);
+        assert_eq!(family(&package, "teeth"), Family::Clearcoat);
+        assert_eq!(family(&package, "eye"), Family::Eye);
+        assert_eq!(family(&package, "eyelashes"), Family::Hair);
+        assert_eq!(report["lod"]["face"]["chosen"], 0);
+        assert_eq!(report["lod"]["body"]["chosen"], 0);
+        assert_eq!(report["lod"]["face"]["available"], json!([0, 1, 2]));
+        assert_eq!(report["lod"]["body"]["available"], json!([0, 1, 2]));
+
+        let rig = &package.imported.model.rig;
+        assert!(rig.node_index("pelvis").is_some() && rig.node_index(names::JAW).is_some());
+        assert_rest_surface(&package, &rest(&package));
+
+        // Named morph targets on the combined mesh work without moving the body.
+        let node = face_node(&package);
+        let open = with_shape(&package, node, "jawOpen", 1.);
+        let still = rest(&package);
+        assert!(movement(&package, part_index(&package, "head"), &still, &open).0 > 0.01);
+        assert_eq!(movement(&package, part_index(&package, "body"), &still, &open).0, 0.);
+
+        // Explicit LOD selection chooses only one LOD level (never duplicates LODs).
+        let lod1 = cook(&zip, json!({"metahuman":{"lod":1}})).unwrap();
+        assert_eq!(lod1.report["metahuman"]["lod"]["face"]["chosen"], 1);
+        assert_eq!(lod1.report["metahuman"]["lod"]["body"]["chosen"], 1);
+        if single_mesh {
+            assert!(lod1.imported.model.rig.node_index(&format!("SKM_{NAME}_CombinedMesh_LOD1")).is_some());
+            assert!(lod1.imported.model.rig.node_index(&format!("SKM_{NAME}_CombinedMesh_LOD0")).is_none());
+            // Conflicting face/body LOD overrides on a shared combined mesh resolve cleanly to the finer level.
+            let conflict = cook(&zip, json!({"metahuman":{"lod":{"face":0,"body":2}}})).unwrap();
+            assert_eq!(conflict.report["metahuman"]["lod"]["face"]["chosen"], 0);
+            assert_eq!(conflict.report["metahuman"]["lod"]["body"]["chosen"], 0);
+            assert!(mentions(&conflict.report["metahuman"]["approximated"], "share a combined full-body mesh"));
+        }
+    }
+}
+
+#[test]
+fn teeth_on_face_section_splitting_and_dna_multi_section_classification() {
+    let base_textures = || {
+        let mut files = BTreeMap::new();
+        files.insert("Aria/Textures/T_Head_Basecolor.png".into(), fixture::png(16, [196, 150, 128, 255], false));
+        files.insert("Aria/Textures/T_Head_Normal.png".into(), fixture::png(16, [128, 128, 255, 255], false));
+        files.insert("Aria/Textures/T_Teeth_Basecolor.png".into(), fixture::png(16, [240, 236, 224, 255], false));
+        files.insert("Aria/Textures/T_Eye_Basecolor.png".into(), fixture::png(16, [240, 240, 236, 255], false));
+        files
+    };
+
+    // 1. Teeth triangles embedded inside the head/face material section split out as clearcoat teeth.
+    let mut files = base_textures();
+    files.insert(
+        "Aria/SKM_Aria_FaceMesh.fbx".into(),
+        fixture::face_with_teeth_bug(fixture::TeethBug::TeethInHeadSection),
+    );
+    let split_from_head = cook(&fixture::pack(&files), json!({})).unwrap();
+    let report = &split_from_head.report["metahuman"];
+    assert_eq!(texts(&report["pieces"]), ["head", "teeth", "eye", "eye"]);
+    assert_eq!(family(&split_from_head, "head"), Family::Skin);
+    assert_eq!(family(&split_from_head, "teeth"), Family::Clearcoat);
+    let splits = report["sectionSplits"].as_array().unwrap();
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0]["sourcePart"], "head");
+    assert_eq!(splits[0]["teethTriangles"], 24);
+    assert!(splits[0]["headTriangles"].as_u64().unwrap() > 0);
+    assert_ne!(
+        split_from_head.imported.model.pieces[part_index(&split_from_head, "head")].material.texture,
+        split_from_head.imported.model.pieces[part_index(&split_from_head, "teeth")].material.texture,
+    );
+    // Morph targets survive section splitting intact.
+    let node = face_node(&split_from_head);
+    assert!(split_from_head.imported.model.rig.morph_index(node, "jawOpen").is_some());
+    assert!(
+        movement(
+            &split_from_head,
+            part_index(&split_from_head, "head"),
+            &rest(&split_from_head),
+            &with_shape(&split_from_head, node, "jawOpen", 1.)
+        )
+        .0 > 0.01
+    );
+
+    // 2. UE5 bug where MI_Teeth_Baked was placed on the face section covering head + teeth.
+    let mut files = base_textures();
+    files.insert(
+        "Aria/SKM_Aria_FaceMesh.fbx".into(),
+        fixture::face_with_teeth_bug(fixture::TeethBug::TeethMaterialOnFaceSection),
+    );
+    let split_from_teeth = cook(&fixture::pack(&files), json!({})).unwrap();
+    let report = &split_from_teeth.report["metahuman"];
+    assert_eq!(texts(&report["pieces"]), ["head", "teeth", "eye", "eye"]);
+    assert_eq!(family(&split_from_teeth, "head"), Family::Skin);
+    assert_eq!(family(&split_from_teeth, "teeth"), Family::Clearcoat);
+    let splits = report["sectionSplits"].as_array().unwrap();
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0]["sourcePart"], "teeth");
+    assert_eq!(splits[0]["teethTriangles"], 24);
+    assert!(splits[0]["headTriangles"].as_u64().unwrap() > 0);
+    assert!(
+        split_from_teeth.imported.model.pieces[part_index(&split_from_teeth, "head")]
+            .material
+            .texture
+            .is_some()
+    );
+
+    // 3. Multi-section DNA mesh `head_lod0_mesh` with separate head and teeth materials.
+    let mut files = base_textures();
+    files.insert(
+        "Aria/head_lod0_mesh.fbx".into(),
+        fixture::face_with_teeth_bug(fixture::TeethBug::MultiSectionDnaHeadMesh),
+    );
+    let dna_multi = cook(&fixture::pack(&files), json!({})).unwrap();
+    let report = &dna_multi.report["metahuman"];
+    assert_eq!(texts(&report["pieces"]), ["head", "teeth", "eye", "eye"]);
+    assert_eq!(family(&dna_multi, "head"), Family::Skin);
+    assert_eq!(family(&dna_multi, "teeth"), Family::Clearcoat);
+    assert!(report.get("sectionSplits").is_none());
+}
+
+#[test]
+fn dcc_export_textures_and_dna_reuse_plus_structured_geometryless_diagnostics() {
+    let mut dna_builder = synthetic_dna_builder();
+    dna_builder.animated_maps = vec!["head_wm1.browDown_L".into()];
+    dna_builder.animated_map_conditionals = vec![(0, 0, 0., 1., 1., 0.)];
+
+    // 1. Geometry-less DCC Export ZIP returns structured diagnostics listing reusable DNA + textures.
+    let mut dcc_only = fixture::dcc_textures();
+    dcc_only.insert("Aria/head.dna".into(), dna_builder.encode_v22());
+    dcc_only.insert("Aria/Grooms/Hair_S_Bob.abc".into(), fixture::ogawa_groom());
+    let err = cook(&fixture::pack(&dcc_only), json!({})).err().unwrap().to_string();
+    assert!(err.contains("DNA") && err.contains("FBX"), "{err}");
+    assert!(err.contains("metahuman-dcc-no-geometry"), "{err}");
+    assert!(err.contains("\"reusable\":true"), "{err}");
+    assert!(err.contains("\"animatedMapDrivers\":1"), "{err}");
+    assert!(err.contains("head.color"), "{err}");
+    assert!(err.contains("body.color"), "{err}");
+    assert!(err.contains("SRMF"), "{err}");
+
+    // 2. Pairing the same DCC textures + binary DNA with FBX geometry reuses everything cleanly.
+    let mut paired = dcc_only;
+    paired.insert(
+        "Aria/SKM_Aria_Combined.fbx".into(),
+        fixture::combined_full_body(true, true),
+    );
+    let package = cook(&fixture::pack(&paired), json!({})).unwrap();
+    let report = &package.report["metahuman"];
+    let row = |part: &str| {
+        report["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["part"] == part)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("head")["maps"]["color"], "Aria/Textures/head_color_map.png");
+    assert_eq!(row("head")["maps"]["normal"], "Aria/Textures/head_normal_map.png");
+    assert_eq!(row("head")["maps"]["cavity"], "Aria/Textures/head_cavity_map.png");
+    assert_eq!(row("head")["maps"]["roughness"], "Aria/Textures/head_srmf_map.png#G");
+    assert_eq!(row("head")["maps"]["metallic"], "Aria/Textures/head_srmf_map.png#B");
+    assert_eq!(row("body")["maps"]["color"], "Aria/Maps/Body/color_map.png");
+    assert_eq!(row("body")["maps"]["normal"], "Aria/Maps/Body/normal_map.png");
+    assert_eq!(row("body")["maps"]["roughness"], "Aria/Maps/Body/orm_map.png#G");
+    assert_eq!(row("body")["maps"]["metallic"], "Aria/Maps/Body/orm_map.png#B");
+    assert_eq!(row("body")["maps"]["cavity"], "Aria/Maps/Body/orm_map.png#R");
+    assert_eq!(row("teeth")["maps"]["color"], "Aria/Textures/teeth_color_map.png");
+    assert_eq!(row("eye")["maps"]["color"], "Aria/Textures/eyes_color_map.png");
+    assert_eq!(row("eyelashes")["maps"]["alpha"], "Aria/Textures/eyelashes_opacity_map.png");
+    assert!(report["dccReuse"]["dccTexturesBound"].as_u64().unwrap() >= 8);
+    assert_eq!(report["dccReuse"]["dnaFilesCompiled"], 1);
+    assert_eq!(report["dccReuse"]["wrinkleMapsBound"], true);
+}
+
+#[test]
+fn srmf_and_orm_packed_textures_unpack_exact_channels_into_cooked_materials() {
+    // Build a combined FBX paired with SRMF on Head (NO standalone cavity map,
+    // so SRMF R->cavity, G->roughness, B->metallic, A->fuzz dropped) and ORM on Body
+    // (R->cavity+occlusion, G->roughness, B->metallic).
+    let mut files = BTreeMap::new();
+    files.insert("Aria/SKM_Aria_Combined.fbx".into(), fixture::combined_full_body(true, false));
+    files.insert("Aria/Textures/T_Head_Basecolor.png".into(), fixture::png(16, [200, 155, 130, 255], false));
+    files.insert("Aria/Textures/T_Head_SRMF.png".into(), fixture::png(16, [180, 96, 64, 220], false));
+    files.insert("Aria/Textures/T_Body_Basecolor.png".into(), fixture::png(16, [190, 146, 124, 255], false));
+    files.insert("Aria/Textures/T_Body_ORM.png".into(), fixture::png(16, [140, 200, 32, 255], false));
+    files.insert("Aria/Textures/T_Teeth_Basecolor.png".into(), fixture::png(16, [236, 230, 214, 255], false));
+    files.insert("Aria/Textures/T_Eye_Basecolor.png".into(), fixture::png(16, [240, 240, 236, 255], false));
+
+    let package = cook(&fixture::pack(&files), json!({})).unwrap();
+    let report = &package.report["metahuman"];
+    let packed = report["packedTextures"].as_array().unwrap();
+    assert_eq!(packed.len(), 2);
+
+    let head_packed = packed.iter().find(|p| p["part"] == "head").unwrap();
+    assert_eq!(head_packed["layout"], "SRMF");
+    assert_eq!(head_packed["channels"]["R"]["source"], "specular");
+    assert_eq!(head_packed["channels"]["R"]["target"], "cavity");
+    assert_eq!(head_packed["channels"]["G"]["target"], "roughness");
+    assert_eq!(head_packed["channels"]["B"]["target"], "metallic");
+    assert!(head_packed["channels"]["A"]["target"].as_str().unwrap().contains("dropped"));
+
+    let body_packed = packed.iter().find(|p| p["part"] == "body").unwrap();
+    assert_eq!(body_packed["layout"], "ORM");
+    assert_eq!(body_packed["channels"]["R"]["source"], "occlusion");
+    assert_eq!(body_packed["channels"]["R"]["target"], "cavity+occlusion");
+    assert_eq!(body_packed["channels"]["G"]["target"], "roughness");
+    assert_eq!(body_packed["channels"]["B"]["target"], "metallic");
+
+    // Verify ACTUAL decoded cooked material tile pixels carry the unpacked values!
+    let check_piece_channels = |part_name: &str, exp_rough: u8, exp_metal: u8, exp_cavity: u8| {
+        let piece = &package.imported.model.pieces[part_index(&package, part_name)];
+        let tex_slot = piece.material.texture.expect("main cooked texture") as usize;
+        let tile = art::material::parse(&package.maps[tex_slot]).unwrap()[0]
+            .decode()
+            .unwrap();
+        // Response tile layout: [normal_x, normal_y, roughness, metallic].
+        let rough = tile.response[2];
+        let metal = tile.response[3];
+        assert!(
+            (rough as i32 - exp_rough as i32).abs() <= 4,
+            "{part_name} cooked roughness {rough} vs expected {exp_rough}"
+        );
+        assert!(
+            (metal as i32 - exp_metal as i32).abs() <= 2,
+            "{part_name} cooked metallic {metal} vs expected {exp_metal}"
+        );
+        // Skin relief map holds skin cavity in response alpha (`response[3]`).
+        let relief_slot = piece.material.relief_map.expect("skin relief map for cavity") as usize;
+        let relief = art::material::parse(&package.maps[relief_slot]).unwrap()[0]
+            .decode()
+            .unwrap();
+        let cavity = relief.response[3];
+        assert!(
+            (cavity as i32 - exp_cavity as i32).abs() <= 2,
+            "{part_name} cooked skin cavity {cavity} vs expected {exp_cavity}"
+        );
+    };
+    check_piece_channels("head", 96, 64, 180);
+    check_piece_channels("body", 200, 32, 140);
+}
+
+#[test]
+fn dna_animated_maps_v21_and_v22_compile_wrinkle_drivers_and_bind_textures() {
+    let mut builder = synthetic_dna_builder();
+    builder.raw_controls.push("CTRL_expressions_browDownL".into());
+    builder.raw_controls.push("CTRL_expressions_browRaiseInL".into());
+    // Animated map channels (outputs 0..4):
+    // 0: head_wm1.browDown_L   -> region 0 (brow), compress (-1.0)
+    // 1: head_wm1.browRaiseInL -> region 0 (brow), stretch (+1.0)
+    // 2: head_wm2.mouthSmile_L -> region 3 (mouth), compress (-1.0)
+    // 3: head_wm3.eyeSquint_L  -> region 1 (eye), compress (-1.0), driven by PSD row 3 (smile * blink)
+    builder.animated_maps = vec![
+        "head_wm1.browDown_L".into(),
+        "head_wm1.browRaiseIn_L".into(),
+        "head_wm2.mouthSmile_L".into(),
+        "head_wm3.eyeSquint_L".into(),
+    ];
+    // Raw indices: 0=jawOpen, 1=mouthSmileLeft, 2=eyeBlinkLeft, 3=browDownLeft, 4=browRaiseInL (other)
+    // PSD row 5 = raw[1] * raw[2] (note PSD rows start at raw_count=5!)
+    builder.psds = vec![(5, 1, 1.), (5, 2, 1.)];
+    builder.blend_channels = vec![(0, 0), (5, 1)];
+    builder.animated_map_conditionals = vec![
+        (3, 0, 0.0, 1.0, 1.0, 0.0), // browDownLeft -> wm1.browDown_L (weight 1.0, region 0, compress)
+        (1, 2, 0.0, 1.0, 0.8, 0.0), // mouthSmileLeft -> wm2.mouthSmile_L (weight 0.8, region 3, compress)
+        (0, 1, 0.0, 1.0, 0.6, 0.0), // jawOpen -> wm1.browRaiseIn_L (weight 0.6, region 0, stretch)
+        (5, 3, 0.0, 1.0, 1.0, 0.0), // PSD(smile*blink) -> wm3.eyeSquint_L (weight 1.0, region 1, compress)
+    ];
+
+    let v21 = builder.encode_v21();
+    let v22 = builder.encode_v22();
+    let c21 = dna::CompiledDna::compile("Aria/head.dna", &v21).unwrap();
+    let c22 = dna::CompiledDna::compile("Aria/head.dna", &v22).unwrap();
+    assert_eq!(c21.animated_map_channels, c22.animated_map_channels);
+    assert_eq!(c21.animated_map_drivers, c22.animated_map_drivers);
+    assert_eq!(c21.animated_map_drivers.len(), 4);
+    assert_eq!(c21.animated_map_drivers[0].map_slot, "wm1");
+    assert_eq!(c21.animated_map_drivers[0].region, 0);
+    assert_eq!(c21.animated_map_drivers[0].sign, -1.0);
+    assert_eq!(c21.animated_map_drivers[2].sign, 1.0);
+    assert_eq!(c21.animated_map_drivers[3].inputs, ["mouthSmileLeft", "eyeBlinkLeft"]);
+
+    // End-to-end import with v2.1 DNA + DCC wrinkle normal maps + combined FBX with named shapes.
+    let mut files = fixture::dcc_textures();
+    files.insert("Aria/SKM_Aria_Combined.fbx".into(), fixture::combined_full_body(true, true));
+    files.insert("Aria/head.dna".into(), v21);
+    let package = cook(&fixture::pack(&files), json!({})).unwrap();
+    let report = &package.report["metahuman"];
+    let anmp = &report["face"]["dna"][0]["animatedMaps"];
+    assert_eq!(anmp["channels"], 4);
+    assert_eq!(anmp["drivers"], 4);
+    assert_eq!(anmp["boundDrivers"], 4);
+    assert_eq!(anmp["textureSlots"]["compressed"], "Aria/Textures/head_wm1_normal_map.png");
+    assert_eq!(anmp["textureSlots"]["stretched"], "Aria/Textures/head_wm2_normal_map.png");
+    assert_eq!(anmp["textureSlots"]["regions"], "Aria/Textures/head_wrinkle_regions.png");
+    assert_eq!(report["face"]["wrinkles"]["mapsBound"], true);
+
+    // Head piece has cooked compressed, stretched, and skin relief maps!
+    let head = &package.imported.model.pieces[part_index(&package, "head")];
+    assert!(head.material.compressed_map.is_some());
+    assert!(head.material.stretched_map.is_some());
+    assert!(head.material.relief_map.is_some());
+
+    // Compiled wrinkle weights live on MorphTargets and survive binary Package round-trip.
+    let decoded = Package::read(&package.encode().unwrap()).unwrap();
+    let rig = &decoded.imported.model.rig;
+    let node = face_node(&decoded);
+    let target_wrinkle = |name: &str| {
+        rig.morphs[&node]
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .wrinkle
+    };
+    assert!((target_wrinkle("browDownLeft")[0] + 1.0).abs() < 1e-5);
+    assert!((target_wrinkle("mouthSmileLeft")[3] + 0.8).abs() < 1e-5);
+    assert!((target_wrinkle("jawOpen")[0] - 0.6).abs() < 1e-5);
+
+    // Malformed `anmp` section (truncated payload) is rejected cleanly.
+    let mut bad_v22 = v22;
+    let len = bad_v22.len();
+    bad_v22.truncate(len - 8);
+    assert!(dna::CompiledDna::compile("bad_anmp.dna", &bad_v22).is_err());
+}
+
+#[test]
+fn skin8_sidecar_and_groom_metadata_cook_end_to_end() {
+    let mut files = Fixture {
+        poses: false,
+        ..Default::default()
+    }
+    .files();
+    // Replace placeholder `.abc` with a real binary Ogawa `.abc` groom fixture.
+    files.insert("Aria/Grooms/Hair_S_Bob.abc".into(), fixture::ogawa_groom());
+    let zip = fixture::pack(&files);
+
+    // 1. Default import (`faceJoints: "driven"`): body trunk preserves 8 influences in SKN8 sidecar
+    // while ModelVertex keeps deterministic 4-influence rendering; Ogawa groom links to hair cards.
+    let package = cook(&zip, json!({})).unwrap();
+    let report = &package.report["metahuman"];
+    let skin8 = &report["skeleton"]["skinning8"];
+    assert_eq!(skin8["preserved"], true);
+    assert_eq!(skin8["format"], "SKN8");
+    assert_eq!(skin8["compactFallback"], "top4-renormalized");
+    assert_eq!(skin8["maxSourceInfluences"], 8);
+    assert_eq!(skin8["maxPreservedInfluences"], 8);
+    assert!(skin8["verticesOverFour"].as_u64().unwrap() > 0);
+    assert!(skin8["meanCompactWeightLoss"].as_f64().unwrap() > 0.0);
+    assert!(skin8["binaryBytes"].as_u64().unwrap() > 0);
+    assert_rest_surface(&package, &rest(&package));
+
+    let grooms = &report["grooms"];
+    assert_eq!(grooms["readiness"], "ready-fallback-cards");
+    assert_eq!(grooms["summary"]["totalAlembicGrooms"], 1);
+    assert_eq!(grooms["summary"]["totalCurves"], 12);
+    assert_eq!(grooms["summary"]["linkedFallbackCards"], 1);
+    let abc = &grooms["alembicGrooms"][0];
+    assert_eq!(abc["container"], "ogawa");
+    assert_eq!(abc["validHeader"], true);
+    assert_eq!(abc["curveCount"], 12);
+    assert_eq!(abc["controlPoints"], 60);
+    assert_eq!(abc["guideCount"], 4);
+    assert_eq!(abc["guideRootSamples"], 12);
+    assert_eq!(abc["attributes"]["width"], true);
+    assert_eq!(abc["attributes"]["widthRangeMm"], json!([0.07, 0.14]));
+    assert_eq!(abc["attributes"]["flow"], true);
+    assert_eq!(abc["attributes"]["rootUv"], true);
+    assert_eq!(abc["attributes"]["guideFlags"], true);
+    assert_eq!(abc["fallbackCards"]["linked"], true);
+    assert_eq!(abc["fallbackCards"]["hasCoverage"], true);
+
+    // 2. With `faceJoints: "all"`, both body AND face preserve 8-influence vertices.
+    let all_joints = cook(&zip, json!({"metahuman":{"faceJoints":"all","lod":{"face":0,"body":0}}})).unwrap();
+    let details = all_joints.report["metahuman"]["skeleton"]["skinning8"]["meshDetails"]
+        .as_array()
+        .unwrap();
+    let face_entry = details.iter().find(|d| d["mesh"].as_str().unwrap().contains("FaceMesh")).unwrap();
+    assert_eq!(face_entry["preservedMaxInfluences"], 8);
+    assert!(face_entry["preservedVerticesOverFour"].as_u64().unwrap() > 0);
+
+    // 3. With `hair: "none"`, the Ogawa groom reports `metadata-only` (unlinked) cleanly.
+    let bald = cook(&zip, json!({"metahuman":{"hair":"none"}})).unwrap();
+    let bald_grooms = &bald.report["metahuman"]["grooms"];
+    assert_eq!(bald_grooms["readiness"], "metadata-only");
+    assert_eq!(bald_grooms["alembicGrooms"][0]["fallbackCards"]["linked"], false);
+    assert_eq!(bald_grooms["summary"]["unlinkedGrooms"], 1);
 }
