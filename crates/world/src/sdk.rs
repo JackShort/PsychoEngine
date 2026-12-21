@@ -180,7 +180,8 @@ impl Config{
                 }
             }
         }
-        if count>1024{return Err("over 1024 authored bindings".into())}
+        let slot_limit=p.budgets().simulation.sdk_slots;
+        if count>slot_limit{return Err(format!("simulation.sdkSlots budget exceeded: observed {count} authored bindings, limit {slot_limit}"))}
         if let Some(s)=&self.state_schema{s.value("state",&p.game.play.as_ref().unwrap().state)?;}
         Ok(())
     }
@@ -217,6 +218,7 @@ impl Plan{
             };
             let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),translation:t,rotation,
                 scale,visible:c.visual.as_ref().is_none_or(|v|v.visible),
+                section_mask:c.visual.as_ref().map_or(u32::MAX,|v|v.section_mask),
                 clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
             base.insert(e.id.clone(),pose);
             tags.insert(e.id.clone(),e.tags.clone());
@@ -284,7 +286,11 @@ impl Plan{
     }
     pub fn start(&self,game:&mut Arcade,stage:&Stage)->Result<()>{
         if let Some(schema)=&self.config.state_schema{game.state=schema.value("state",&game.state)?}
-        if stage.actors.len()>1024{return Err("more than 1024 scripted slots".into())}
+        let slot_limit=stage.budgets.simulation.sdk_slots;
+        if stage.actors.len()>slot_limit{
+            return Err(format!("simulation.sdkSlots budget exceeded: observed {} scripted slots, limit {slot_limit} (raise game.budgets.simulation.sdkSlots)",stage.actors.len()))
+        }
+        game.telemetry.record_sdk_slots(stage.actors.len());
         let mut members=Map::new();let mut generations=Map::new();
         for(id,d)in &stage.actors{
             if d.pool.is_some()||self.pool_root_of.contains_key(id){

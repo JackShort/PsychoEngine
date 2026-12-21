@@ -35,6 +35,7 @@ pub struct Game {
     pub tick_limit:u32,pub armies:Vec<Army>,pub rules:String,
     pub environment:Environment,
     #[serde(default,skip_serializing_if="Option::is_none")]pub gpu:Option<crate::graphics::Graph>,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub budgets:Option<crate::Budgets>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub play:Option<crate::Play>,
     /// Extension host for a world with a separate controller.
     #[serde(default,skip_serializing_if="Option::is_none")] pub passive:Option<crate::Play>,
@@ -903,6 +904,9 @@ pub struct Counts {#[serde(default,skip_serializing_if="zero")]pub players:usize
 fn zero(v:&usize)->bool{*v==0}
 impl Project {
     pub fn by_id(&self,id:&str)->Option<&Entity> {self.scene.entities.iter().find(|e|e.id==id)}
+    pub fn budgets(&self)->crate::ResolvedBudgets{
+        self.game.budgets.as_ref().and_then(|b|b.resolve().ok()).unwrap_or_default()
+    }
     pub fn side(&self,id:&str)->Option<usize> {self.game.armies.iter().position(|a|a.id==id)}
     pub fn counts(&self)->Counts{
         let mut c=Counts{sides:vec![0;self.game.armies.len()],..Default::default()};
@@ -921,6 +925,13 @@ impl Project {
     pub fn issues(&self)->Vec<Issue>{
         let mut issues=Vec::new();
         let mut check=|ok:bool,rule:&str,path:&str,message:&str|if !ok{issues.push(Issue{rule:rule.into(),path:path.into(),message:message.into()})};
+        let resolved_budgets=match &self.game.budgets{
+            Some(b)=>match b.resolve(){
+                Ok(r)=>r,
+                Err(e)=>{check(false,"game.budgets","game.budgets",&e);crate::ResolvedBudgets::default()}
+            },
+            None=>crate::ResolvedBudgets::default(),
+        };
         check(self.game.packages_match(),"package.lock","game.packageLock","Package graph, runtime or permissions disagree with the project lock");
         if let Some(passive)=&self.game.passive{
             check(self.game.play.is_none(),"plugin.conflict","game.passive","Choose exactly one extension host");
@@ -1036,8 +1047,12 @@ impl Project {
             if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&(0.0..=500.).contains(&d.rate),"emitter.bounds",id,"Invalid emitter settings");
                 if let Some(config)=&d.simulation{
                     emitters+=1;slots=slots.saturating_add(config.capacity);
-                    if let Err(error)=config.validate(){check(false,"emitter.simulation",id,&error)}
-                    check(emitters<=crate::particles::MAX_EMITTERS&&slots<=crate::particles::MAX_CAPACITY,"emitter.capacity",id,"Limit of 128 GPU emitters and 32768 slots per scene");
+                    let pb=resolved_budgets.particles;
+                    if let Err(error)=config.validate_with_max(pb.per_emitter){check(false,"emitter.simulation",id,&error)}
+                    if emitters>pb.emitters||slots>pb.slots{
+                        let msg=format!("Particle budget exceeded: observed {emitters} GPU emitters and {slots} slots, configured limit is {} emitters and {} slots per scene",pb.emitters,pb.slots);
+                        check(false,"emitter.capacity",id,&msg);
+                    }
                 }
             }
         }
@@ -1117,6 +1132,7 @@ impl Project {
         let base=if let Some(h)=&self.game.terrain().hydrology{fingerprint(&(base,h))}else{base};
         let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()||e.components.spot.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy,&e.components.spot)).collect();
         let base=if !npc_entities.is_empty(){fingerprint(&(base,"npc-components.v1",npc_entities))}else{base};
+        let base=if self.game.budgets.is_some(){fingerprint(&(base,"budgets.v1",self.budgets()))}else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }
 }

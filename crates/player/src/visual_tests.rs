@@ -906,3 +906,40 @@ fn solid_prepass_classification_respects_cutoff_and_low_vertex_alpha() {
     assert!(plan.opaque.slice(Program::Plain, false).is_empty());
     assert_eq!(plan.opaque.slice(Program::Plain, true).len(), 3);
 }
+
+#[test]
+fn per_instance_section_mask_hides_damaged_pieces_from_draws_proxies_and_shadows() {
+    let p = project(json!([
+        {"id":"bldg","name":"Building","components":{"Driver":{},"Visual":{"kind":"model","asset":"bldg"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    let mut pieces = Vec::new();
+    for offset in [Vec3::new(-2., 0., 0.), Vec3::new(0., 0., 0.), Vec3::new(2., 0., 0.)] {
+        let first = g.indices.len();
+        for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
+            g.indices.push(g.vertices.len() as u32);
+            g.vertices.push(ModelVertex::new(pos + offset, Vec3::Z, Vec2::ZERO));
+        }
+        pieces.push(Piece::measure(&g, first).unwrap());
+    }
+    m.visuals.models.push(Model {
+        source: "bldg".into(),
+        pieces,
+        ..Default::default()
+    });
+    m.visuals.slots = vec![0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+
+    // All 3 sections visible by default.
+    let intact = Presentation::default();
+    plan.extract(&m.visuals, &camera(), 0., true, false, 16, None, |_| Some(intact.clone()));
+    assert_eq!(plan.opaque.of(Program::Plain).len(), 3);
+    assert_eq!(plan.proxies.len(), 3);
+
+    // Mask out section 0 and section 2 (leave only bit 1 set).
+    let breached = Presentation { section_mask: 1u32 << 1, ..Default::default() };
+    plan.extract(&m.visuals, &camera(), 0., false, false, 16, None, |_| Some(breached.clone()));
+    assert_eq!(plan.opaque.of(Program::Plain).len(), 1);
+    assert_eq!(plan.proxies.len(), 1);
+}

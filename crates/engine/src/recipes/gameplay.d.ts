@@ -127,7 +127,7 @@ interface ActorChange {
   light?:LightEdit, emitter?:EmitterEdit,
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
   navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean,
-  visible?:boolean, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
+  visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
 }
 interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }
@@ -186,7 +186,7 @@ interface BehaviorContext extends GameContext {
 /** Actor projections can omit pose and component fields. Write intents belong in ActorChange. */
 type ActorSnapshot = Data & Partial<BodySnapshot> & {
   handle:Handle, tags:string[], layer:number, components:Data, data?:unknown,
-  translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, clip?:string|null, seconds?:number,
+  translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, sectionMask?:number, clip?:string|null, seconds?:number,
   tint?:Vec3, emission?:number, opacity?:number, light?:LightSnapshot, emitter?:EmitterSnapshot,
   animation?:Data, clipDuration?:number, clipTime?:number, clipEnded?:boolean, rootDelta?:Vec3, markers?:string[]
 }
@@ -278,8 +278,11 @@ interface DebugDraw {
   /** Up to 64 printable ASCII characters. size is pixels per font cell, 1 to 6. */
   labels?:(DebugStyle&{at:Vec3,text:string,size?:number})[]
 }
+interface ActorBatch {
+  ids:string[], translations?:Vec3[], rotations?:Quat[], scales?:Vec3[], visibles?:boolean[], sectionMasks?:number[], snap?:boolean
+}
 interface GameChanges {
-  state?:Data, actors?:Record<string,ActorChange>, joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
+  state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   views?:SeatView[], rumble?:RumbleRequest[],
   sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},

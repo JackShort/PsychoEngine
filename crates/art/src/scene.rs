@@ -190,8 +190,10 @@ pub const FIXED:u32=8;
 pub const PARENT:u32=16;
 pub const MOVEMENT:u32=32;
 pub const INSTANCE:u32=64;
-pub const MAX_VERTICES:usize=2400000;
-pub const MAX_INDICES:usize=5400000;
+pub const MAX_VERTICES:usize=world::budgets::DEFAULT_GEOMETRY_VERTICES;
+pub const MAX_INDICES:usize=world::budgets::DEFAULT_GEOMETRY_INDICES;
+pub const MAX_CONFIGURED_VERTICES:usize=world::budgets::MAX_GEOMETRY_VERTICES;
+pub const MAX_CONFIGURED_INDICES:usize=world::budgets::MAX_GEOMETRY_INDICES;
 pub const MAX_CLUSTERS:usize=8192;
 impl Geometry{
  pub fn add(&mut self,mesh:&Mesh,id:u32,page:u32,flags:u32,threshold:u32){

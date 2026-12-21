@@ -33,6 +33,9 @@ pub struct Visual {
     pub gi: bool,
     #[serde(skip_serializing_if = "yes")]
     pub visible: bool,
+    /// Per-instance 32-bit visibility bitmask over authored model pieces (bit `i` = piece `i`).
+    #[serde(default = "all_sections", skip_serializing_if = "is_all_sections")]
+    pub section_mask: u32,
     #[serde(skip_serializing_if = "default_segments")]
     pub segments: u32,
     #[serde(skip_serializing_if = "default_tube")]
@@ -80,6 +83,12 @@ fn one(x: &f32) -> bool {
 fn yes(x: &bool) -> bool {
     *x
 }
+fn all_sections() -> u32 {
+    u32::MAX
+}
+fn is_all_sections(x: &u32) -> bool {
+    *x == u32::MAX
+}
 fn unit3(x: &[f32; 3]) -> bool {
     *x == [1.; 3]
 }
@@ -116,6 +125,7 @@ impl Default for Visual {
             casts_shadow: true,
             gi: true,
             visible: true,
+            section_mask: u32::MAX,
             segments: 24,
             tube: 0.12,
             bevel: 0.,

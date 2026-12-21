@@ -132,6 +132,8 @@ pub fn schema(name: &str, root: &mut Value) {
         "uv":{"description":"atlas, box or {mode,padding,maxAngle,bake,texelsPerMetre}. Omit to preserve author UVs."},
         "triangles":{"type":"integer","minimum":1,"maximum":500000,"default":32000},
         "coarseTriangles":{"type":"integer","minimum":1,"maximum":500000},
+        "lockBorders":{"type":"boolean","default":false,"description":"Lock open boundary vertices during coarse LOD simplification and disable sloppy collapse. Preserves seams between adjacent terrain halves, bridges and connected structures."},
+        "maxCoarseError":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Maximum meshopt relative geometric error bound for the coarse startup LOD. Suppresses sloppy fallback and stops simplification when the bound is reached."},
         "lodAdvice":{"type":"object","additionalProperties":false,
             "description":"models.prepare dryRun only on an existing rigid model. Give coarseTriangles as a hard cap. Compares conventional startup to fine geometry and measures seam-preserving area and face allocations. Read details.lodAdvice. When recommended, use recommendation.settings unchanged with the same source and base in a separate models.prepare. No asset changes during advice.",
             "required":["maxStreamBytes","maxAddedStretch","maxSilhouetteError"],

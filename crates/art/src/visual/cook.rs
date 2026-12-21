@@ -79,9 +79,16 @@ impl Cook<'_> {
                 self.vertices += data.stream.vertices.len() + data.detail.vertices.len();
                 self.indices += data.stream.indices.len() + data.detail.indices.len();
                 self.deltas += data.stream.deltas.len() + data.detail.deltas.len();
-                if self.vertices > scene::MAX_VERTICES
-                    || self.deltas > MAX_MORPH_DELTAS
-                    || self.indices > scene::MAX_INDICES
+                let geom = self.project.budgets().geometry;
+                if self.vertices > geom.vertices
+                    || self.indices > geom.indices
+                {
+                    return Err(format!(
+                        "visual geometry budget exceeded: observed {} vertices (limit {}) and {} indices (limit {})",
+                        self.vertices, geom.vertices, self.indices, geom.indices
+                    ));
+                }
+                if self.deltas > MAX_MORPH_DELTAS
                     || self.base.keys.len() + data.stream.keys.len() > MAX_KEYS
                 {
                     return Err("visual geometry or animation budget exceeded".into());
@@ -179,13 +186,16 @@ pub fn compile(
     }
     c.base.validate()?;
     c.catalog.validate(c.base)?;
-    if c.details.len() > 1024
-        || c.base.vertices.len() + c.details.values().map(|s| s.vertices.len()).sum::<usize>()
-            > scene::MAX_VERTICES
-        || c.base.indices.len() + c.details.values().map(|s| s.indices.len()).sum::<usize>()
-            > scene::MAX_INDICES
-    {
-        return Err("visual geometry or page budget exceeded".into());
+    let geom = project.budgets().geometry;
+    let total_v = c.base.vertices.len() + c.details.values().map(|s| s.vertices.len()).sum::<usize>();
+    let total_i = c.base.indices.len() + c.details.values().map(|s| s.indices.len()).sum::<usize>();
+    if c.details.len() > 1024 || total_v > geom.vertices || total_i > geom.indices {
+        return Err(format!(
+            "visual geometry or page budget exceeded: {} pages (limit 1024), {total_v} vertices (limit {}), {total_i} indices (limit {})",
+            c.details.len(),
+            geom.vertices,
+            geom.indices
+        ));
     }
     Ok(c.details)
 }

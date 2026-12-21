@@ -143,8 +143,8 @@ impl Stream {
         }
         let h = read::<u32>(&mut bytes, 4)?;
         if !matches!(h[0], MAGIC | MORPH_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
-            || h[1] as usize > scene::MAX_VERTICES
-            || h[2] as usize > scene::MAX_INDICES
+            || h[1] as usize > scene::MAX_CONFIGURED_VERTICES
+            || h[2] as usize > scene::MAX_CONFIGURED_INDICES
             || h[3] as usize > MAX_KEYS
             || h[1] == 0
             || h[2] == 0
@@ -187,8 +187,8 @@ impl Stream {
         Ok(stream)
     }
     pub fn validate(&self) -> Result<(), String> {
-        if self.vertices.len() > scene::MAX_VERTICES
-            || self.indices.len() > scene::MAX_INDICES
+        if self.vertices.len() > scene::MAX_CONFIGURED_VERTICES
+            || self.indices.len() > scene::MAX_CONFIGURED_INDICES
             || self.keys.len() > MAX_KEYS
             || self.deltas.len() > MAX_MORPH_DELTAS
             || self.indices.len() % 3 != 0

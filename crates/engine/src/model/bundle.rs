@@ -140,10 +140,115 @@ pub fn from_fab(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
 pub struct ProjectModels {
     pub models: BTreeMap<String, Imported>,
     pub materials: Vec<(material::Layer, Vec<u8>)>,
+    pub usage: Value,
+}
+#[derive(Clone)]
+struct AssetContribution {
+    name: String,
+    stream_vertices: usize,
+    detail_vertices: usize,
+    stream_indices: usize,
+    detail_indices: usize,
+}
+impl AssetContribution {
+    fn vertices(&self) -> usize {
+        self.stream_vertices + self.detail_vertices
+    }
+    fn indices(&self) -> usize {
+        self.stream_indices + self.detail_indices
+    }
+}
+fn geometry_report(
+    geom: world::ResolvedGeometryBudgets,
+    contributors: &[AssetContribution],
+) -> Value {
+    let stream_v: usize = contributors.iter().map(|c| c.stream_vertices).sum();
+    let detail_v: usize = contributors.iter().map(|c| c.detail_vertices).sum();
+    let stream_i: usize = contributors.iter().map(|c| c.stream_indices).sum();
+    let detail_i: usize = contributors.iter().map(|c| c.detail_indices).sum();
+    let total_v = stream_v + detail_v;
+    let total_i = stream_i + detail_i;
+    let mut top = contributors.to_vec();
+    top.sort_by(|a, b| {
+        b.vertices()
+            .max(b.indices() / 3)
+            .cmp(&a.vertices().max(a.indices() / 3))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    top.truncate(8);
+    let mut warnings = Vec::new();
+    let v_ratio = if geom.vertices > 0 {
+        total_v as f64 / geom.vertices as f64
+    } else {
+        0.
+    };
+    let i_ratio = if geom.indices > 0 {
+        total_i as f64 / geom.indices as f64
+    } else {
+        0.
+    };
+    if v_ratio >= world::budgets::WARN_RATIO {
+        warnings.push(format!(
+            "geometry.vertices at {total_v}/{} ({:.0}%; stream {stream_v} + detail {detail_v})",
+            geom.vertices,
+            v_ratio * 100.
+        ));
+    }
+    if i_ratio >= world::budgets::WARN_RATIO {
+        warnings.push(format!(
+            "geometry.indices at {total_i}/{} ({:.0}%; stream {stream_i} + detail {detail_i})",
+            geom.indices,
+            i_ratio * 100.
+        ));
+    }
+    json!({
+        "stream": { "vertices": stream_v, "indices": stream_i },
+        "detail": { "vertices": detail_v, "indices": detail_i },
+        "total": { "vertices": total_v, "indices": total_i },
+        "limits": { "vertices": geom.vertices, "indices": geom.indices },
+        "warnings": warnings,
+        "topContributors": top.into_iter().map(|c| json!({
+            "asset": c.name,
+            "vertices": c.vertices(),
+            "indices": c.indices(),
+            "streamVertices": c.stream_vertices,
+            "detailVertices": c.detail_vertices,
+            "streamIndices": c.stream_indices,
+            "detailIndices": c.detail_indices,
+        })).collect::<Vec<_>>(),
+    })
+}
+/// Inspect combined `stream` and `detail` geometry usage for a project before export.
+pub fn geometry_usage(root: &Path, p: &Project) -> Result<Value> {
+    let geom = p.budgets().geometry;
+    let mut contributors = Vec::new();
+    for (name, a) in &p.assets {
+        if !matches!(a.format.as_str(), "glb" | "gltf" | "model")
+            || !p
+                .scene
+                .entities
+                .iter()
+                .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(name)))
+        {
+            continue;
+        }
+        let bytes = assets::bytes(root, a)?;
+        let data = Package::for_asset(a, &bytes)
+            .map_err(|e| anyhow::anyhow!("Visual asset {name:?} could not be prepared. {e:#}"))?;
+        contributors.push(AssetContribution {
+            name: name.clone(),
+            stream_vertices: data.imported.stream.vertices.len(),
+            detail_vertices: data.imported.detail.vertices.len(),
+            stream_indices: data.imported.stream.indices.len(),
+            detail_indices: data.imported.detail.indices.len(),
+        });
+    }
+    Ok(geometry_report(geom, &contributors))
 }
 /// User-authored slots are fixed. Assign only free slots to automatic maps,
 /// deduplicating multiple models which share a texture set in deterministic order.
 pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
+    let geom = p.budgets().geometry;
     let mut used = BTreeSet::new();
     for a in p.assets.values().filter(|a| a.format == "surface") {
         used.insert(a.settings.int("slot", 255)?);
@@ -151,8 +256,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
     let mut slots = BTreeMap::new();
     let mut materials = vec![];
     let mut models = BTreeMap::new();
-    let mut vertices = 0usize;
-    let mut indices = 0usize;
+    let mut contributors = Vec::new();
     let mut deltas = 0usize;
     for (name, a) in &p.assets {
         if !matches!(a.format.as_str(), "glb" | "gltf" | "model")
@@ -269,18 +373,59 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
             }
         }
         asset.model.source = name.clone();
-        vertices += asset.stream.vertices.len() + asset.detail.vertices.len();
-        indices += asset.stream.indices.len() + asset.detail.indices.len();
+        contributors.push(AssetContribution {
+            name: name.clone(),
+            stream_vertices: asset.stream.vertices.len(),
+            detail_vertices: asset.detail.vertices.len(),
+            stream_indices: asset.stream.indices.len(),
+            detail_indices: asset.detail.indices.len(),
+        });
         deltas += asset.stream.deltas.len() + asset.detail.deltas.len();
         ensure!(
             deltas <= MAX_MORPH_DELTAS,
             "blend shape geometry exceeds scene capacity"
         );
-        ensure!(
-            vertices <= art::scene::MAX_VERTICES && indices <= art::scene::MAX_INDICES,
-            "model geometry exceeds project capacity"
-        );
         models.insert(name.clone(), asset);
     }
-    Ok(ProjectModels { models, materials })
+    let usage = geometry_report(geom, &contributors);
+    let stream_v: usize = contributors.iter().map(|c| c.stream_vertices).sum();
+    let detail_v: usize = contributors.iter().map(|c| c.detail_vertices).sum();
+    let stream_i: usize = contributors.iter().map(|c| c.stream_indices).sum();
+    let detail_i: usize = contributors.iter().map(|c| c.detail_indices).sum();
+    let vertices = stream_v + detail_v;
+    let indices = stream_i + detail_i;
+    if vertices > geom.vertices || indices > geom.indices {
+        let mut failed = Vec::new();
+        if vertices > geom.vertices {
+            failed.push(format!(
+                "geometry.vertices: {vertices} (stream {stream_v} + detail {detail_v}) > limit {} (+{} over)",
+                geom.vertices,
+                vertices - geom.vertices
+            ));
+        }
+        if indices > geom.indices {
+            failed.push(format!(
+                "geometry.indices: {indices} (stream {stream_i} + detail {detail_i}) > limit {} (+{} over)",
+                geom.indices,
+                indices - geom.indices
+            ));
+        }
+        let mut by_size = contributors;
+        by_size.sort_by(|a, b| {
+            let ka = if vertices > geom.vertices { a.vertices() } else { a.indices() };
+            let kb = if vertices > geom.vertices { b.vertices() } else { b.indices() };
+            kb.cmp(&ka).then_with(|| a.name.cmp(&b.name))
+        });
+        let top = by_size
+            .into_iter()
+            .take(5)
+            .map(|c| format!("{} ({}v/{}i)", c.name, c.vertices(), c.indices()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "model geometry exceeds project capacity [{}]. Largest contributors: {top}. Raise game.budgets.geometry or enable clustered streaming on dense models.",
+            failed.join("; ")
+        );
+    }
+    Ok(ProjectModels { models, materials, usage })
 }

@@ -47,7 +47,7 @@ mod metahuman;
 mod obj_scene;
 #[path = "usd_scene.rs"]
 mod usd_scene;
-pub use bundle::{describe, for_project, from_fab, import_local};
+pub use bundle::{describe, for_project, from_fab, geometry_usage, import_local};
 /// True for a GLB or glTF with Draco, meshopt or quantized geometry.
 pub fn compressed_gltf(bytes: &[u8]) -> bool {
     gltf_scene::needs_expansion(bytes)
@@ -352,6 +352,29 @@ impl Source {
         let coarse =
             settings.int("coarseTriangles", (requested / 12).clamp(64, 2400) as u32)? as usize;
         let threshold = settings.int("threshold", 112)?;
+        let lock_borders = match settings.get("lockBorders") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => bail!("lockBorders must be true or false"),
+        };
+        let max_coarse_error = match settings.get("maxCoarseError") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let e = v
+                    .as_f64()
+                    .context("maxCoarseError must be a number in (0, 1]")? as f32;
+                ensure!(
+                    e.is_finite() && e > 0. && e <= 1.,
+                    "maxCoarseError must be in (0, 1]"
+                );
+                Some(e)
+            }
+        };
+        let coarse_policy = SimplifyPolicy {
+            lock_borders,
+            max_error: max_coarse_error,
+        };
+        let mut coarse_achieved_error = 0.0f32;
         art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
         ensure!(
             (1..=500_000).contains(&requested)
@@ -463,7 +486,13 @@ impl Source {
             let lite = if atlas {
                 coarse_uv.unwrap_or_else(|| fine.clone())
             } else {
-                reduce(&fine, piece_coarse, true)?
+                reduce_with(
+                    &fine,
+                    piece_coarse,
+                    true,
+                    coarse_policy,
+                    &mut coarse_achieved_error,
+                )?
             };
             let mergeable = merge
                 && fine.tress.is_none()
@@ -702,7 +731,14 @@ impl Source {
             .validate(&pack.stream)
             .map_err(anyhow::Error::msg)?;
         if pack.stream.indices.len() / 3 > coarse + coarse / 10 {
-            self.warnings.insert("Surface islands constrained coarse simplification. See coarseTriangles for the delivered count.".into());
+            if lock_borders || max_coarse_error.is_some() {
+                self.warnings.insert(format!(
+                    "Coarse simplification stopped at {} triangles (requested {coarse}) to honor locked borders / error bound.",
+                    pack.stream.indices.len() / 3
+                ));
+            } else {
+                self.warnings.insert("Surface islands constrained coarse simplification. See coarseTriangles for the delivered count.".into());
+            }
         }
         let delivered_triangles = pack.detail.indices.len().max(pack.stream.indices.len()) / 3;
         let cluster_eligible = pack.model.rig.morphs.is_empty()
@@ -737,6 +773,13 @@ impl Source {
             "min":lo.to_array(),"max":hi.to_array(),"size":(hi-lo).to_array(),"meters":true,"warnings":self.warnings});
         if welded_vertices > 0 {
             report["weldedVertices"] = json!(welded_vertices);
+        }
+        if lock_borders || max_coarse_error.is_some() {
+            report["coarsePolicy"] = json!({
+                "lockBorders": lock_borders,
+                "maxCoarseError": max_coarse_error,
+                "achievedError": coarse_achieved_error,
+            });
         }
         if chunked_batches > 0 {
             report["spatialChunks"] = json!({
@@ -910,10 +953,38 @@ fn append_shared(
     }
     Ok(out)
 }
+#[derive(Clone, Copy, Default)]
+struct SimplifyPolicy {
+    lock_borders: bool,
+    max_error: Option<f32>,
+}
 fn reduce(piece: &RawPiece, limit: usize, coarse: bool) -> Result<RawPiece> {
-    simplify_piece(piece, limit, coarse, false)
+    let mut err = 0.0f32;
+    simplify_piece_with(piece, limit, coarse, false, SimplifyPolicy::default(), Some(&mut err))
+}
+fn reduce_with(
+    piece: &RawPiece,
+    limit: usize,
+    coarse: bool,
+    policy: SimplifyPolicy,
+    achieved_error: &mut f32,
+) -> Result<RawPiece> {
+    let mut local = 0.0f32;
+    let out = simplify_piece_with(piece, limit, coarse, false, policy, Some(&mut local))?;
+    *achieved_error = achieved_error.max(local);
+    Ok(out)
 }
 fn simplify_piece(piece: &RawPiece, limit: usize, coarse: bool, preserve: bool) -> Result<RawPiece> {
+    simplify_piece_with(piece, limit, coarse, preserve, SimplifyPolicy::default(), None)
+}
+fn simplify_piece_with(
+    piece: &RawPiece,
+    limit: usize,
+    coarse: bool,
+    preserve: bool,
+    policy: SimplifyPolicy,
+    mut achieved_error: Option<&mut f32>,
+) -> Result<RawPiece> {
     use meshopt::{SimplifyOptions as S, VertexDataAdapter};
     let v = &piece.vertices;
     let max = limit.saturating_mul(3);
@@ -969,12 +1040,18 @@ fn simplify_piece(piece: &RawPiece, limit: usize, coarse: bool, preserve: bool) 
                 attr.extend(d[vi].to_array());
             }
         }
-        let mut options = S::Regularize | S::Permissive;
-        if coarse || piece.skin.is_none() {
+        let strict_shape = policy.lock_borders || policy.max_error.is_some();
+        let mut options = if policy.lock_borders {
+            S::Regularize | S::LockBorder
+        } else {
+            S::Regularize | S::Permissive
+        };
+        if !strict_shape && (coarse || piece.skin.is_none()) {
             options |= S::Prune;
         }
+        let target_error = policy.max_error.unwrap_or(1.);
         let locks = vec![false; v.len()];
-        let simplify = |flags| {
+        let simplify = |flags, err_out: Option<&mut f32>| {
             meshopt::simplify_with_attributes_and_locks(
                 &piece.indices,
                 &adapter,
@@ -983,27 +1060,41 @@ fn simplify_piece(piece: &RawPiece, limit: usize, coarse: bool, preserve: bool) 
                 weights.len() * 4,
                 &locks,
                 max,
-                1.,
+                target_error,
                 flags,
-                None,
+                err_out,
             )
         };
-        let mut result = simplify(if preserve { S::Regularize } else { options });
-        if !preserve && (result.is_empty() || result.len() > max * 2) {
+        let initial_flags = if preserve {
+            if policy.lock_borders {
+                S::Regularize | S::LockBorder
+            } else {
+                S::Regularize
+            }
+        } else {
+            options
+        };
+        let mut result = simplify(initial_flags, achieved_error.as_deref_mut());
+        if !preserve && !strict_shape && (result.is_empty() || result.len() > max * 2) {
             let simpler = meshopt::simplify_sloppy(&piece.indices, &adapter, max, 1., None);
             if !simpler.is_empty() {
                 result = simpler;
             }
         }
         // Even an extremely small material island retains at least one face.
-        if result.is_empty() && preserve {
+        if result.is_empty() && (preserve || strict_shape) {
             return Ok(piece.clone());
         }
         if result.is_empty() {
             result.extend_from_slice(&piece.indices[..3]);
         }
         if !preserve && coarse && (piece.material.texture.is_some() || piece.material.emissive_map.is_some()) {
-            coarse_uv::guard(piece, result, max, || simplify(S::Regularize))
+            let guard_flags = if policy.lock_borders {
+                S::Regularize | S::LockBorder
+            } else {
+                S::Regularize
+            };
+            coarse_uv::guard(piece, result, max, || simplify(guard_flags, None))
         } else {
             result
         }

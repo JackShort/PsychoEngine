@@ -1,5 +1,10 @@
 //! Authoritative, platform-independent game data. No platform clock or renderer lives here.
 pub mod schema;
+pub mod budgets;
+pub use budgets::{
+    BudgetTelemetry, Budgets, GeometryBudgets, ParticleBudgets, ResolvedBudgets,
+    ResolvedGeometryBudgets, ResolvedParticleBudgets, ResolvedSimulationBudgets, SimulationBudgets,
+};
 pub mod geometry;
 pub mod physics;
 pub use physics::{Body,BodyKind,Shape,Physics,PhysicsConfig,BodyAction};

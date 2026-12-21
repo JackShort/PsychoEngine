@@ -1495,3 +1495,168 @@ fn dense_non_clustered_static_import_emits_cluster_advisory_warning() {
         assert!(!explicit.report["warnings"].to_string().contains("settings.clustered"), "{mode}: {}", explicit.report["warnings"]);
     }
 }
+
+#[test]
+fn geometry_budget_diagnostics_report_totals_and_honor_project_overrides() {
+    let dir = std::env::temp_dir().join(format!("pe-geom-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let base = dir.join("proj");
+    std::fs::create_dir_all(base.join("assets")).unwrap();
+    let mut f = Document::default();
+    let n = 16usize;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    for z in 0..=n {
+        for x in 0..=n {
+            positions.push([x as f32, ((x * z) % 3) as f32 * 0.1, z as f32]);
+            normals.push([0f32, 1., 0.]);
+            uvs.push([x as f32 / n as f32, z as f32 / n as f32]);
+        }
+    }
+    let mut indices = Vec::new();
+    let row = (n + 1) as u32;
+    for z in 0..n as u32 {
+        for x in 0..n as u32 {
+            let a = z * row + x;
+            indices.extend([a, a + row, a + 1, a + 1, a + row, a + row + 1]);
+        }
+    }
+    let pos = f.add("VEC3", 5126, &positions);
+    f.accessors[pos]["min"] = json!([0., 0., 0.]);
+    f.accessors[pos]["max"] = json!([16., 0.2, 16.]);
+    let norm = f.add("VEC3", 5126, &normals);
+    let uv = f.add("VEC2", 5126, &uvs);
+    let idx = f.add("SCALAR", 5125, &indices);
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"mesh":0,"name":"grid"}],
+        "materials":[{"name":"mat","pbrMetallicRoughness":{"baseColorFactor":[0.5,0.5,0.5,1.0]}}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":pos,"NORMAL":norm,"TEXCOORD_0":uv},"indices":idx,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    let raw = glb((doc, f.data));
+    let (pkg_bytes, _) = import_local("grid.glb", &raw, &json!({"triangles": 1000, "coarseTriangles": 100})).unwrap();
+    let digest = world::digest(&pkg_bytes);
+    std::fs::write(base.join("assets/grid.vmd"), &pkg_bytes).unwrap();
+
+    let mut p = world::fixtures::example();
+    p.assets.insert(
+        "terrain_half".into(),
+        world::Asset {
+            digest,
+            format: "model".into(),
+            source: "assets/grid.vmd".into(),
+            license: "CC0".into(),
+            author: String::new(),
+            distribute: true,
+            bytes: pkg_bytes.len(),
+            settings: json!({}),
+        },
+    );
+    p.scene.entities.push(serde_json::from_value(json!({
+        "id": "ground",
+        "name": "Ground",
+        "components": { "Visual": { "kind": "model", "asset": "terrain_half" } }
+    })).unwrap());
+
+    let usage = geometry_usage(&base, &p).unwrap();
+    let total_v = usage["total"]["vertices"].as_u64().unwrap() as usize;
+    let total_i = usage["total"]["indices"].as_u64().unwrap() as usize;
+    assert!(total_v > 0 && total_i > 0);
+    assert_eq!(usage["topContributors"][0]["asset"], "terrain_half");
+
+    // Failing vertex budget reports exact observed count, limit, and contributor.
+    p.game.budgets = Some(world::Budgets {
+        geometry: Some(world::GeometryBudgets { vertices: Some(total_v - 1), indices: None }),
+        ..Default::default()
+    });
+    let err_v = for_project(&base, &p).err().unwrap().to_string();
+    assert!(
+        err_v.contains("geometry.vertices") && err_v.contains("terrain_half") && err_v.contains(&total_v.to_string()),
+        "{err_v}"
+    );
+
+    // Failing index budget reports geometry.indices and contributor.
+    p.game.budgets = Some(world::Budgets {
+        geometry: Some(world::GeometryBudgets { vertices: Some(total_v + 10), indices: Some(total_i - 1) }),
+        ..Default::default()
+    });
+    let err_i = for_project(&base, &p).err().unwrap().to_string();
+    assert!(err_i.contains("geometry.indices") && err_i.contains("terrain_half"), "{err_i}");
+
+    // Exact limits pass and emit >=85% near-capacity warnings.
+    p.game.budgets = Some(world::Budgets {
+        geometry: Some(world::GeometryBudgets { vertices: Some(total_v), indices: Some(total_i) }),
+        ..Default::default()
+    });
+    let ok = for_project(&base, &p).unwrap();
+    assert_eq!(ok.usage["warnings"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
+    let mut f = Document::default();
+    let n = 12usize;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    for z in 0..=n {
+        for x in 0..=n {
+            let fx = x as f32 / n as f32;
+            let fz = z as f32 / n as f32;
+            // Curved hills along the outer border + interior ridges.
+            let y = (fx * std::f32::consts::PI).sin() * 1.5 + (fz * std::f32::consts::PI).sin() * 1.5;
+            positions.push([fx * 10., y, fz * 10.]);
+            normals.push([0f32, 1., 0.]);
+            uvs.push([fx, fz]);
+        }
+    }
+    let mut indices = Vec::new();
+    let row = (n + 1) as u32;
+    for z in 0..n as u32 {
+        for x in 0..n as u32 {
+            let a = z * row + x;
+            indices.extend([a, a + row, a + 1, a + 1, a + row, a + row + 1]);
+        }
+    }
+    let pos = f.add("VEC3", 5126, &positions);
+    f.accessors[pos]["min"] = json!([0., 0., 0.]);
+    f.accessors[pos]["max"] = json!([10., 3., 10.]);
+    let norm = f.add("VEC3", 5126, &normals);
+    let uv = f.add("VEC2", 5126, &uvs);
+    let idx = f.add("SCALAR", 5125, &indices);
+    let doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"mesh":0,"name":"terrain_tile"}],
+        "materials":[{"name":"mat","pbrMetallicRoughness":{"baseColorFactor":[0.4,0.6,0.3,1.0]}}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":pos,"NORMAL":norm,"TEXCOORD_0":uv},"indices":idx,"material":0}]}],
+        "buffers":[{"byteLength":f.data.len()}],"bufferViews":f.views,"accessors":f.accessors
+    });
+    let raw = glb((doc, f.data));
+    // Aggressive coarse cap (8 tris) with lockBorders + maxCoarseError must keep all 4*n border vertices intact.
+    let locked = convert(
+        "tile.glb",
+        &raw,
+        &json!({"triangles": 500, "coarseTriangles": 8, "lockBorders": true, "maxCoarseError": 0.02}),
+    )
+    .unwrap();
+    assert_eq!(locked.report["coarsePolicy"]["lockBorders"], true);
+    let fine_verts = &locked.imported.detail.vertices;
+    let coarse_verts = &locked.imported.stream.vertices;
+    let border_count = fine_verts
+        .iter()
+        .filter(|v| v.pos[0].abs() < 1e-3 || (v.pos[0] - 10.).abs() < 1e-3 || v.pos[2].abs() < 1e-3 || (v.pos[2] - 10.).abs() < 1e-3)
+        .count();
+    let kept_border = fine_verts
+        .iter()
+        .filter(|v| v.pos[0].abs() < 1e-3 || (v.pos[0] - 10.).abs() < 1e-3 || v.pos[2].abs() < 1e-3 || (v.pos[2] - 10.).abs() < 1e-3)
+        .filter(|fv| coarse_verts.iter().any(|cv| Vec3::from_array(cv.pos).distance(Vec3::from_array(fv.pos)) < 1e-3))
+        .count();
+    assert_eq!(kept_border, border_count, "locked border vertices were collapsed in coarse LOD");
+    // Invalid settings are rejected.
+    assert!(convert("tile.glb", &raw, &json!({"lockBorders": "yes"})).is_err());
+    assert!(convert("tile.glb", &raw, &json!({"maxCoarseError": 0.0})).is_err());
+    assert!(convert("tile.glb", &raw, &json!({"maxCoarseError": 1.5})).is_err());
+}

@@ -115,6 +115,7 @@ pub trait OrderPolicy{
     }
     fn bounded(&mut self,view:&serde_json::Value,_budget:u32)->Result<serde_json::Value>{self.frame(view)}
     fn frame(&mut self,_frame:&serde_json::Value)->Result<serde_json::Value>{Err("no gameplay runner".into())}
+    fn frame_with_scale(&mut self,frame:&serde_json::Value,_scale:u32)->Result<serde_json::Value>{self.frame(frame)}
     fn decide(&mut self,batch:&[Intent])->Result<Vec<Verdict>>;
 }
 fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
@@ -180,6 +181,10 @@ fn marshal<'a>(c:&mut HostCtx<'a>,item:&Intent)->Result<Val<'a>>{
 }
 impl OrderPolicy for Rules{
     fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
+    fn frame_with_scale(&mut self,frame:&serde_json::Value,scale:u32)->Result<serde_json::Value>{
+        let s=scale.clamp(1,8);
+        self.transfer_scaled(frame,250_000*s,s,None,&mut None)
+    }
     fn retained(&self)->usize{self.heap_bytes()}
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.transfer(view,budget,Some(clock),sample)
@@ -443,7 +448,16 @@ impl Rules{
         self.transfer(frame,budget,None,&mut None)
     }
     fn transfer(&mut self,frame:&serde_json::Value,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
-        let mut l=limits();l.max_steps=Some(budget as u64);
+        self.transfer_scaled(frame,budget,1,clock,sample)
+    }
+    fn transfer_scaled(&mut self,frame:&serde_json::Value,budget:u32,scale:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+        let s=scale.clamp(1,8) as usize;
+        let result_cap=256*1024*s;
+        let mut l=limits();
+        l.max_steps=Some(budget as u64);
+        l.max_result_bytes=Some(result_cap);
+        l.max_heap_bytes=Some(8*1024*1024*(s as u64));
+        let result_msg=if s==1{"gameplay result exceeds 256 KiB".to_string()}else{format!("gameplay result exceeds {} KiB",result_cap/1024)};
         let mut hook=None;
         let mut stamps=[0.;6];
         let mut mark=|i:usize|if let Some(now)=clock{stamps[i]=now()};
@@ -458,7 +472,7 @@ impl Rules{
                 c.format_val(e)
             })?;
             mark(3);
-            let value=detached(c,reply,&mut (256*1024),0,"gameplay result exceeds 256 KiB")?;
+            let value=detached(c,reply,&mut result_cap.clone(),0,&result_msg)?;
             mark(4);
             Ok(value)
         }).map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;

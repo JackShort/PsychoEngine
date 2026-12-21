@@ -105,9 +105,10 @@ export function mount(container, options = {}) {
   let speed = playbackSpeed(options.speed ?? 1)
   const scale = options.scale ?? 1
   if (!Number.isFinite(scale) || scale <= 0 || scale > 1) throw new RangeError('Expected scale in (0, 1]')
-  const waitDetail = options.readyWhen === 'detail'
+  const strictDetail = options.readyWhen === 'detail-strict' || Boolean(options.strictDetail)
+  const waitDetail = options.readyWhen === 'detail' || options.readyWhen === 'detail-strict'
   if (options.readyWhen !== undefined && !waitDetail && options.readyWhen !== 'frame')
-    throw new TypeError('Expected frame or detail readiness')
+    throw new TypeError('Expected frame, detail or detail-strict readiness')
   const canvas = options.canvas ?? document.createElement('canvas')
   const abort = new AbortController()
   const pending = new Map()
@@ -197,8 +198,15 @@ export function mount(container, options = {}) {
       case 'frame':
         busy = false
         if (resolveReady && (!waitDetail || data.detail)) {
+          const failedDetail = Array.isArray(data.failedDetail) ? data.failedDetail : []
+          if (waitDetail && strictDetail && failedDetail.length > 0) {
+            return fail('Detail readiness failed: ' + failedDetail.map(item => item.name || item.url || String(item.id)).join(', '))
+          }
           clearTimeout(timeout)
-          resolveReady({build, device: info.device, quality, frame: data.frame, tick: data.tick})
+          resolveReady({
+            build, device: info.device, quality, frame: data.frame, tick: data.tick,
+            ...(failedDetail.length ? {failedDetail} : {})
+          })
           resolveReady = null
         }
         break
@@ -252,6 +260,7 @@ export function mount(container, options = {}) {
     canvas, ready, resize,
     get quality() { return quality },
     async setQuality(value) { return request('quality', {quality: profile(value)}) },
+    async retryDetail() { return request('retryDetail', {}) },
     setSpeed(value) {
       if (closed) throw closed
       speed = playbackSpeed(value)

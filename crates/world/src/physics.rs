@@ -744,6 +744,22 @@ impl Physics {
     pub fn events(&self) -> &[ContactEvent] {
         &self.0.events
     }
+    /// Count `(total, active_non_static, sleeping, static_bodies)` across enabled/authored bodies.
+    pub fn body_counts(&self) -> (usize, usize, usize, usize) {
+        let mut active = 0;
+        let mut sleeping = 0;
+        let mut static_bodies = 0;
+        for entry in self.0.bodies.values() {
+            if entry.body.kind == BodyKind::Static {
+                static_bodies += 1;
+            } else if !entry.pose.enabled || entry.pose.sleeping {
+                sleeping += 1;
+            } else {
+                active += 1;
+            }
+        }
+        (self.0.bodies.len(), active, sleeping, static_bodies)
+    }
     /// The solver and inspectors retain the last solved pair history, while
     /// step() and behavior hooks see each batch only on the next script tick.
     pub(crate) fn pending_contacts(&self) -> &[ContactEvent] {

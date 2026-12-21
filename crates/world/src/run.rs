@@ -266,6 +266,15 @@ impl Run{
     Ok(fresh)
  }
  pub fn template(&self)->&Project{&self.template}
+ pub fn budget_telemetry(&self)->Value{
+   let budgets=self.template.budgets();
+   let mut report=match &self.state.play{
+     Some(game)=>game.telemetry.report(budgets),
+     None=>crate::BudgetTelemetry::default().report(budgets),
+   };
+   report["scriptHeapBytes"]=json!(self.rules.heap_bytes());
+   report
+ }
  pub fn inspect(&self)->Value{
    let mut summary=self.state.summary();
    if let Some(level)=self.level_view(){summary["play"]["level"]=level}

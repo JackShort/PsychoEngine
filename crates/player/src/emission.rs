@@ -38,13 +38,19 @@ pub(super) struct Simulation {
     stats: Buffer,
     pub capacity: u32,
     pub count: u32,
+    limits: world::ResolvedParticleBudgets,
+    adapter_clamped: bool,
     seconds: f32,
     observed: Shared<Option<Value>>,
 }
 impl Simulation {
     pub fn new(d: &Device, p: &world::Project) -> Self {
-        let mut capacity = 0;
-        let mut rows = 0;
+        let limits = p.budgets().particles;
+        let max_storage = d.limits().max_storage_buffer_binding_size as usize;
+        let max_rows = (max_storage / std::mem::size_of::<Block>()).max(1);
+        let mut capacity = 0u32;
+        let mut rows = 0u32;
+        let mut adapter_clamped = false;
         let sites = p
             .scene
             .entities
@@ -52,11 +58,16 @@ impl Simulation {
             .filter_map(|entity| {
                 let src = entity.components.emitter.as_ref()?;
                 let config = src.simulation.as_ref()?;
+                let add_rows = config.capacity.div_ceil(64);
+                if (rows.saturating_add(add_rows) as usize) > max_rows {
+                    adapter_clamped = true;
+                    return None;
+                }
                 let mount = crate::lamps::Mount::new(p, entity);
                 let matrix = scene::entity_matrix(p, entity);
                 let position = matrix.w_axis.truncate();
-                capacity += config.capacity;
-                rows += config.capacity.div_ceil(64);
+                capacity = capacity.saturating_add(config.capacity);
+                rows = rows.saturating_add(add_rows);
                 Some(Site {
                     id: entity.id.clone(),
                     source: src.clone(),
@@ -91,6 +102,8 @@ impl Simulation {
             stats,
             capacity,
             count: 0,
+            limits,
+            adapter_clamped,
             seconds: 0.,
             observed: Shared::default(),
         }
@@ -273,7 +286,7 @@ impl Simulation {
                 v
             })
             .collect::<Vec<_>>();
-        json!({"enabled":true,"seconds":self.seconds,"capacity":self.capacity,"descriptorBytes":self.bytes(),
+        json!({"enabled":true,"seconds":self.seconds,"capacity":self.capacity,"emitters":self.sites.len(),"limits":self.limits,"adapterClamped":self.adapter_clamped,"descriptorBytes":self.bytes(),
      "modeled":{"submitted":self.count,"drops":self.drops(),"sources":sources},
      "observation":self.observed.borrow().clone().unwrap_or_else(||json!({"reason":"Awaiting a completed real-time readback"})),
      "timing":timing})

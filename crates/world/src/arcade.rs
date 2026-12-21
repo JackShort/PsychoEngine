@@ -13,6 +13,9 @@ pub use seats::{SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
 pub use xr::{ReferenceSpace,XrController,XrHand,XrPose,XrState};
 
+fn all_sections()->u32{u32::MAX}
+fn is_all_sections(v:&u32)->bool{*v==u32::MAX}
+
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct Presentation{
@@ -20,10 +23,11 @@ pub struct Presentation{
  #[serde(default,skip_serializing_if="Option::is_none")] pub emitter:Option<illumination::Emission>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub animation:Option<crate::visual::Animation>,
  pub translation:[f32;3],pub rotation:[f32;4],pub scale:[f32;3],pub visible:bool,
+ #[serde(default="all_sections",skip_serializing_if="is_all_sections")] pub section_mask:u32,
  pub clip:Option<String>,pub seconds:f32,pub tint:[f32;3],pub emission:f32,pub opacity:f32,
 }
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.}}
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
@@ -245,6 +249,7 @@ pub struct Stage{
     pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
     pub world_id:String,
     pub actor_tags:BTreeMap<String,Vec<String>>,
+    pub budgets:crate::ResolvedBudgets,
     /// Evaluable models of the actors linked to physics ragdolls.
     pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
 }
@@ -266,7 +271,7 @@ impl Stage{
         }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,ragdoll_models:crate::physics::animated::prepare(p)}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),ragdoll_models:crate::physics::animated::prepare(p)}
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -353,9 +358,22 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
     /// Presentation-only debug primitives from the last step. Never serialized, hashed or compared.
     #[serde(skip)]pub debug:crate::debug_draw::Layer,
+    /// Non-authoritative live simulation budget watermarks for F1 telemetry.
+    #[serde(skip)]pub telemetry:crate::BudgetTelemetry,
 }
 // Only finite validated numbers enter an authoritative frame.
 impl Eq for Arcade{}
+#[derive(Debug,Deserialize,Default)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+struct ActorBatch{
+    ids:Vec<String>,
+    translations:Option<Vec<[f32;3]>>,
+    rotations:Option<Vec<[f32;4]>>,
+    scales:Option<Vec<[f32;3]>>,
+    visibles:Option<Vec<bool>>,
+    section_masks:Option<Vec<u32>>,
+    snap:bool,
+}
 #[derive(Debug,Deserialize,Default)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Changes{
@@ -368,6 +386,7 @@ struct Changes{
     params:BTreeMap<String,Value>,
     triggers:Vec<Value>,
     actors:BTreeMap<String,Change>,
+    actor_batches:Vec<ActorBatch>,
     /// Named physics joint to the fields of its kind to change.
     joints:BTreeMap<String,Value>,
     events:Vec<Signal>,
@@ -424,7 +443,7 @@ struct Change{
     light:Option<illumination::LightEdit>,emitter:Option<illumination::EmitterEdit>,
     animation:Option<crate::visual::AnimationChange>,
     translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
-    visible:Option<bool>,#[serde(deserialize_with="deserialize_tint")]tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
+    visible:Option<bool>,section_mask:Option<u32>,#[serde(deserialize_with="deserialize_tint")]tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
     emission:Option<f32>,opacity:Option<f32>,enabled:Option<bool>,snap:bool,
     velocity:Option<[f32;3]>,angular_velocity:Option<[f32;3]>,
     impulse:Option<[f32;3]>,force:Option<[f32;3]>,torque:Option<[f32;3]>,
@@ -534,6 +553,7 @@ impl Arcade{
                 if let Some(b)=&c.body{physics.insert(&e.id,b,t,rotation)?;}
                 let animation=init_ragdoll(&e.id,c);
                 let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),animation,translation:t,rotation,scale,visible:!actor.hidden&&c.visual.as_ref().is_none_or(|v|v.visible),
+                    section_mask:c.visual.as_ref().map_or(u32::MAX,|v|v.section_mask),
                     clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
                 pose.validate()?;
                 poses.insert(e.id.clone(),pose);
@@ -578,6 +598,7 @@ impl Arcade{
                 if let Some(b)=&c.body{physics.insert(&e.id,b,t,rotation)?;}
                 let animation=init_ragdoll(&e.id,c);
                 let pose=Presentation{light:c.light.as_ref().map(|v|v.runtime()),emitter:c.emitter.as_ref().map(Into::into),animation,translation:t,rotation,scale,visible:!actor.hidden&&c.visual.as_ref().is_none_or(|v|v.visible),
+                    section_mask:c.visual.as_ref().map_or(u32::MAX,|v|v.section_mask),
                     clip:c.visual.as_ref().and_then(|v|v.clip.clone()),..Default::default()};
                 pose.validate()?;
                 poses.insert(e.id.clone(),pose);
@@ -587,8 +608,11 @@ impl Arcade{
         physics.validate()?;
         let state=if config.state.is_null(){json!({})}else{config.state.clone()};
         let params=crate::params::RuntimeParams::start(&config.params,&config.triggers)?;
+        let mut telemetry=crate::BudgetTelemetry::default();
+        let (total,active,sleeping,static_b)=physics.body_counts();
+        telemetry.record_physics(total,active,sleeping,static_b);
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,debug:Default::default()};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -627,6 +651,9 @@ impl Arcade{
         self.frame_with_xr(stage,tick,seed,previous,self.xr.as_ref())
     }
     pub(crate) fn frame_with_xr(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<Value>{
+        self.frame_with_xr_counted(stage,tick,seed,previous,previous_xr).map(|(frame,_)|frame)
+    }
+    pub(crate) fn frame_with_xr_counted(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<(Value,usize)>{
         let mut actors=serde_json::Map::new();
         let sdk_managed=stage.plan.is_some();
         let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
@@ -659,7 +686,13 @@ impl Arcade{
         }
         xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
         let contacts=self.physics.pending_contacts();
-        if contacts.len()>1024||receiving>512{return Err("gameplay input exceeds 512 active actors or 1024 contacts, filter layers or disable Driver.receive".into())}
+        let recv_limit=stage.budgets.simulation.receiving_actors;
+        if contacts.len()>1024{
+            return Err(format!("physics.contacts budget exceeded: observed {} contacts, limit 1024 (filter layers)",contacts.len()))
+        }
+        if receiving>recv_limit{
+            return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
+        }
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
             "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
         if !self.seat_controls.is_empty(){frame["seatInputs"]=crate::network_view::seat_inputs_json(&self.seat_controls)}
@@ -674,7 +707,7 @@ impl Arcade{
         if !stage.plugins.as_ref().map_err(Clone::clone)?.is_empty(){frame["plugins"]=json!(self.plugins)}
         if let (Some(npc),Some(plan))=(&self.npc,&stage.npc){frame["npc"]=npc.frame_with(plan,self,stage)?;}
         frame["weather"]=json!(self.weather(stage));
-        Ok(frame)
+        Ok((frame,receiving))
     }
     pub(crate) fn edit_actor(&mut self,id:&str,v:Value)->Result<()>{
         let mut c:Change=serde_json::from_value(v).map_err(|e|e.to_string())?;
@@ -872,6 +905,7 @@ impl Arcade{
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
         if let Some(v)=c.visible{pose.visible=v}
+        if let Some(v)=c.section_mask{pose.section_mask=v}
         if let Some(v)=c.emission{pose.emission=v}
         if let Some(v)=c.opacity{pose.opacity=v}
         pose.validate()?;
@@ -970,6 +1004,7 @@ impl Arcade{
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
         if let Some(v)=c.visible{pose.visible=v}
+        if let Some(v)=c.section_mask{pose.section_mask=v}
         if let Some(v)=c.emission{pose.emission=v}
         if let Some(v)=c.opacity{pose.opacity=v}
         pose.validate()?;
@@ -1057,7 +1092,8 @@ impl State{
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;
         temp.mark(crate::sdk::Cut::Perception);
-        let mut view=game.frame_with_xr(stage,tick,self.seed,&held,prev_xr.as_ref())?;
+        let (mut view,receiving)=game.frame_with_xr_counted(stage,tick,self.seed,&held,prev_xr.as_ref())?;
+        game.telemetry.record_receiving(receiving);
         view["seat"]=json!(self.player);
         let messages=commands.iter().filter(|c|c.action==Action::Input&&c.seat==self.player)
           .filter_map(|c|c.input["uiEvents"].as_array()).flatten().collect::<Vec<_>>();
@@ -1069,9 +1105,10 @@ impl State{
         if !fired_triggers.is_empty(){view["triggers"]=json!(fired_triggers);}
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
+        let vm_scale=stage.budgets.simulation.vm_scale();
         let data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
             crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?
-        }else{rules.frame(&view)?};
+        }else{rules.frame_with_scale(&view,vm_scale)?};
         temp.measure(2);
         if locks.has("physics")&&!locks.has("scripts"){
             game.physics.consume_paused_contacts();
@@ -1110,7 +1147,34 @@ impl State{
         game.call_plugins(stage,tick,self.seed,std::mem::take(&mut changes.plugins))?;
         game.record_effects(stage,&mut step,tick,self.seed,&mut changes)?;
         temp.mark(crate::sdk::Cut::Changes);
-        if changes.queries.len()>64||changes.actors.len()>512{return Err("tick budget is 64 queries and 512 actor changes".into())}
+        for batch in std::mem::take(&mut changes.actor_batches){
+            let n=batch.ids.len();
+            if batch.translations.as_ref().is_some_and(|v|v.len()!=n)
+                || batch.rotations.as_ref().is_some_and(|v|v.len()!=n)
+                || batch.scales.as_ref().is_some_and(|v|v.len()!=n)
+                || batch.visibles.as_ref().is_some_and(|v|v.len()!=n)
+                || batch.section_masks.as_ref().is_some_and(|v|v.len()!=n)
+            {
+                return Err(format!("actorBatches arrays must match ids length ({n})"));
+            }
+            for (i,id) in batch.ids.into_iter().enumerate(){
+                let entry=changes.actors.entry(id).or_default();
+                if let Some(v)=&batch.translations{entry.translation=Some(v[i]);}
+                if let Some(v)=&batch.rotations{entry.rotation=Some(v[i]);}
+                if let Some(v)=&batch.scales{entry.scale=Some(v[i]);}
+                if let Some(v)=&batch.visibles{entry.visible=Some(v[i]);}
+                if let Some(v)=&batch.section_masks{entry.section_mask=Some(v[i]);}
+                entry.snap|=batch.snap;
+            }
+        }
+        let change_limit=stage.budgets.simulation.actor_changes;
+        if changes.queries.len()>64{
+            return Err(format!("simulation.queries budget exceeded: observed {}, limit 64",changes.queries.len()))
+        }
+        if changes.actors.len()>change_limit{
+            return Err(format!("simulation.actorChanges budget exceeded: observed {} distinct actors, limit {change_limit} (raise game.budgets.simulation.actorChanges)",changes.actors.len()))
+        }
+        game.telemetry.record_changes(changes.actors.len());
         if changes.joints.len()>256{return Err("tick budget is 256 joint changes".into())}
         let mut hits=serde_json::Map::new();
         let mut results=0;
@@ -1227,6 +1291,8 @@ impl State{
         if posed{
             game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
         }
+        let (total,active,sleeping,static_b)=game.physics.body_counts();
+        game.telemetry.record_physics(total,active,sleeping,static_b);
         temp.measure(4);
         if let Some(directive)=changes.level{
             if changes.finish.is_some(){return Err("a tick cannot finish and request a level".into())}

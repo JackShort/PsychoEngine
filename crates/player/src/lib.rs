@@ -336,6 +336,9 @@ impl Game{
     }
     pub fn save(&self)->String{serde_json::to_string(&self.run.recording()).unwrap()}
     pub fn status(&self)->String{serde_json::to_string(&self.run.inspect()).unwrap()}
+    /// Configured simulation/geometry/particle budgets alongside live and peak usage for F1 telemetry.
+    #[wasm_bindgen(js_name=budgetTelemetry)]
+    pub fn budget_telemetry(&self)->String{self.run.budget_telemetry().to_string()}
     pub fn digest(&self)->String{self.run.state.digest()}
     pub fn events(&self,from:usize)->String{
         let events=&self.run.events;

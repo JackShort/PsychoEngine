@@ -58,13 +58,19 @@ impl Default for Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_max(MAX_SOURCE)
+    }
+    pub fn validate_with_max(&self, max_source: u32) -> Result<()> {
         let range = |v: f32, a: f32, b: f32| (a..=b).contains(&v);
         let vec = |v: [f32; 3], a: f32, b: f32| v.into_iter().all(|n| range(n, a, b));
-        if !(1..=MAX_SOURCE).contains(&self.capacity)
+        if !(1..=max_source).contains(&self.capacity)
             || !range(self.lifetime, 0.01, 30.)
             || !range(self.start, 0., 86400.)
         {
-            return Err("capacity must be 1..8192, lifetime 0.01..30 s and start 0..86400 s".into());
+            return Err(format!(
+                "capacity must be 1..{max_source} (got {}), lifetime 0.01..30 s and start 0..86400 s",
+                self.capacity
+            ));
         }
         if !vec(self.velocity, -100., 100.)
             || !vec(self.spread, 0., 100.)

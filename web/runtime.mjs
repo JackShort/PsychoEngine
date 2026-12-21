@@ -196,7 +196,7 @@ const virtualPages=new VirtualPages({
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let recoveryCount = 0, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
-const held = new Set(), failed = new Set(), complete = []
+const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
 const now = () => performance.now()
 const text = data => new TextDecoder().decode(data)
 const message = e => String(e?.message || e)
@@ -312,7 +312,7 @@ function publishLevel(bundle,game){
   discardArm()
   if(bundle){
     nextGeneration()
-    held.clear();held.add(0);failed.clear()
+    held.clear();held.add(0);failed.clear();if(typeof failedDetails!=='undefined')failedDetails.clear()
     selectLevel(game)
     // Keep the interface's named lens list in step with resident scenery.
     send('levelCameras',{cameras:source.scene.entities.filter(e=>e.components.Camera).map(e=>({
@@ -342,6 +342,7 @@ async function connect() {
   const generation = nextGeneration()
   held.clear()
   failed.clear()
+  if(typeof failedDetails!=='undefined')failedDetails.clear()
   const restoreUI=interfacePack&&renderer?.interface_snapshot()
   discardArm()
   renderer?.free()
@@ -508,7 +509,11 @@ async function start(data) {
        metrics:{load:loaded-start,wasm:boot-loaded,graphics:ready-boot,total:ready-start,memory:wasm.memory.buffer.byteLength}})
 }
 function backgroundError(e){
-  send('notice',{text:'Extra sky detail unavailable. Keeping the base sky.',reason:message(e)})
+  recordDetailFailure('sky', {kind:'sky', id:'sky', name:'background.sky', url:levelPrefix+'background.sky', reason:message(e)}, 'Extra sky detail unavailable. Keeping the base sky.')
+}
+function recordDetailFailure(key, entry, text) {
+  if (typeof failedDetails !== 'undefined') failedDetails.set(key, entry)
+  send('notice', {text, reason: entry.reason, kind: entry.kind, id: entry.id, name: entry.name, url: entry.url})
 }
 function stream() {
   if (complete.length) {
@@ -529,7 +534,10 @@ function stream() {
        if(item.background)backgroundError(e)
        else{
          failed.add(id)
-         send('notice',{text:'Detail unavailable. Keeping distant scenery.',reason:message(e)})
+         const file = id>=0 ? scenery.pages.find(p=>p.id===id) : null
+         const name = file ? file.name+'.mesh' : `material-${-1-id}-${edge}`
+         const url = file ? levelPrefix+'scenery/'+file.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+edge+'.mat'
+         recordDetailFailure(id>=0 ? `mesh:${id}` : `mat:${-1-id}-${edge}`, {kind: id>=0 ? 'mesh' : 'material', id, name, url, reason: message(e)}, 'Detail unavailable. Keeping distant scenery.')
        }
     }
   }
@@ -540,9 +548,10 @@ function stream() {
     const {slot,edge}=nextMaterial()
     const job=loadGeneration
     activeLoads++
-    asset(levelPrefix+'materials/'+slot+'-'+edge+'.mat',false,streamAbort.signal).then(prepare)
+    const url=levelPrefix+'materials/'+slot+'-'+edge+'.mat'
+    asset(url,false,streamAbort.signal).then(prepare)
       .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,bytes})})
-      .catch(e=>{if(job===loadGeneration)send('notice',{text:extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.',reason:message(e)})})
+      .catch(e=>{if(job===loadGeneration)recordDetailFailure(`mat:${slot}-${edge}`,{kind:'material',id:slot,name:`${slot}-${edge}.mat`,url,edge,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
       .finally(()=>activeLoads--)
   }
   if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!complete.length){
@@ -559,7 +568,7 @@ function stream() {
   if(renderer.virtualRequests&&!materialRequests.some(m=>!m.extra)){
     const page=virtualPages.take()
     if(page)try{renderer.virtualTiles(page.slot,page.packet)}catch(e){
-      send('notice',{text:'Virtual material tiles unavailable. Keeping the resident maps.',reason:message(e)})
+      recordDetailFailure(`virtual:${page.slot}`,{kind:'virtual',id:page.slot,name:`virtual-${page.slot}`,url:'',reason:message(e)},'Virtual material tiles unavailable. Keeping the resident maps.')
     }
     virtualPages.pump(renderer.virtualRequests(),renderer.virtualFormat())
   }
@@ -576,12 +585,13 @@ function stream() {
     held.add(id)
     activeLoads++
     const job = loadGeneration
-    asset(levelPrefix+'scenery/'+file.name+'.mesh',false,streamAbort.signal)
+    const url = levelPrefix+'scenery/'+file.name+'.mesh'
+    asset(url,false,streamAbort.signal)
      .then(bytes=>{ if (job===loadGeneration) complete.push({id,bytes}) })
      .catch(e=>{
        if (job!==loadGeneration) return
        failed.add(id)
-       send('notice',{text:'Detail unavailable. Keeping distant scenery.',reason:message(e)})
+       recordDetailFailure(`mesh:${id}`, {kind:'mesh', id, name:file.name+'.mesh', url, reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
      }).finally(()=>activeLoads--)
   }
 }
@@ -722,16 +732,21 @@ async function render(data) {
      // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(renderer.report())
      const cpu=g.timings(),gpu=renderer.timings()
+     const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
      send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
         internal:snapshot.internal,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
+        ...(budgets&&{budgets}),
         ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report()}})},[gpu.buffer,cpu.buffer])
   }
   const feedback=interfacePack?renderer.interface_feedback():null
+  const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
+  const settledNow=detail&&settled()
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
-      detail:detail&&settled(),complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
+      detail:settledNow,detailComplete:settledNow&&failedDetail.length===0,...(failedDetail.length&&{failedDetail}),
+      complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
 }
 function checkpoint(id) {
   if (!g) return
@@ -759,6 +774,38 @@ async function handle(data) {
       try{occlusion=new (await import('./audio-graphs.mjs')).Occlusion(SoundProbe,data.config)}
       catch{occlusion=null}
       return
+    case 'retryDetail': {
+      const entries = [...failedDetails.values()]
+      let retried = 0
+      const pages = []
+      for (const entry of entries) {
+        if (entry.kind === 'mesh') {
+          failed.delete(entry.id)
+          if (entry.id !== 0) held.delete(entry.id)
+          pages.push(entry.name)
+          retried++
+        } else if (entry.kind === 'material') {
+          failed.delete(-entry.id - 1)
+          const layer = (scenery?.materials || []).find(l => l.slot === entry.id)
+          materialRequests.push({slot: entry.id, edge: entry.edge || 512, extra: !!entry.extra, flags: layer?.flags ?? 0})
+          pages.push(entry.name)
+          retried++
+        } else if (entry.kind === 'sky') {
+          backgroundRequest = !!(skyMap?.length && !reduced() && scenery?.backgroundWidth)
+          pages.push(entry.name)
+          retried++
+        }
+      }
+      if (virtualPages?.failed?.size) {
+        retried += virtualPages.failed.size
+        virtualPages.failed.clear()
+      }
+      failed.clear()
+      failedDetails.clear()
+      if (retried > 0) mustRefresh = true
+      send('embedResult', {id, value: {retried, pages}})
+      return
+    }
     case 'embed': {
       try {
         const {gameControls}=await import('./embed.mjs')

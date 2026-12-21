@@ -29,7 +29,7 @@ impl Model {
                 .checked_add(self.vertex_count)
                 .is_none_or(|n| n as usize > stream.vertices.len())
             || self.detail.is_some() != (self.detail_vertex_count > 0)
-            || self.detail_vertex_count as usize > scene::MAX_VERTICES
+            || self.detail_vertex_count as usize > scene::MAX_CONFIGURED_VERTICES
         {
             return Err("invalid visual mesh ID or vertex range".into());
         }
@@ -66,7 +66,7 @@ impl Catalog {
             }
         }
         if next as usize != stream.vertices.len()
-            || vertices.saturating_add(next as usize) > scene::MAX_VERTICES
+            || vertices.saturating_add(next as usize) > scene::MAX_CONFIGURED_VERTICES
         {
             return Err("incomplete or excessive visual vertex ranges".into());
         }

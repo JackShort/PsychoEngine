@@ -287,6 +287,7 @@ struct Part {
     local: Mat4,
     casts: bool,
     gi: bool,
+    section_mask: u32,
     finish: Finish,
     emission: f32,
     override_layer: Option<u32>,
@@ -423,6 +424,7 @@ impl Root {
                 local,
                 casts,
                 gi,
+                section_mask: v.section_mask,
                 finish: material,
                 emission: v.emission,
                 override_layer: layer.map(|m| m.slot),
@@ -1026,6 +1028,7 @@ impl Planner {
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     part.high=binding.map_or(gpu.loaded.is_some()&&wanted,|s|s.high(gpu.loaded.is_some(),wanted));
                 }
+                let section_mask = if driven { state.section_mask } else { part.section_mask };
                 // Classify rigid driven parts dynamically while they move, fade or
                 // switch LOD so they do not thrash cached static village depth.
                 let part_rigged = !model.rig.is_empty() || part.deformation.is_some();
@@ -1037,6 +1040,7 @@ impl Planner {
                     h.write(bytemuck::bytes_of(&world));
                     h.write_u32(state.opacity.to_bits());
                     h.write_u8(part.high as u8);
+                    h.write_u32(section_mask);
                     let stamp = h.finish().max(1);
                     if reset {
                         part.last_shadow_stamp = stamp;
@@ -1076,6 +1080,9 @@ impl Planner {
                     let (matrix, b, offset) = current[i];
                     let old = if reset { matrix } else { part.previous[i] };
                     part.previous[i] = matrix;
+                    if i < 32 && (section_mask & (1u32 << i)) == 0 {
+                        continue;
+                    }
                     // Strands draw once they have begun to fade in, over
                     // their cards. The cards stay as the body of the hair
                     // and go on casting its shadow, so neither changes
@@ -1671,8 +1678,12 @@ impl Visuals {
             .iter()
             .try_fold(0usize, |sum, v| sum.checked_add(v.visual_indices as usize))
             .ok_or("model index overflow")?;
-        if max_v > scene::MAX_VERTICES || max_i > scene::MAX_INDICES {
-            return Err("scene exceeds model capacity".into());
+        let geom = p.budgets().geometry;
+        if max_v > geom.vertices || max_i > geom.indices {
+            return Err(format!(
+                "scene exceeds model capacity: observed {max_v} vertices (limit {}) and {max_i} indices (limit {})",
+                geom.vertices, geom.indices
+            ));
         }
         // Hierarchy pages move to a pool sized by the profile budget. Every
         // other model page keeps its permanent place in the fixed region.
@@ -1686,6 +1697,24 @@ impl Visuals {
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
         let max_v = fixed_vertices + pool_v as usize;
         let max_i = fixed_indices + pool_i as usize;
+        let vertex_bytes = max_v.saturating_mul(stride);
+        let index_bytes = max_i.saturating_mul(4);
+        let max_buf = d.limits().max_buffer_size as usize;
+        let max_storage = d.limits().max_storage_buffer_binding_size as usize;
+        if vertex_bytes > max_buf {
+            return Err(format!(
+                "resident model vertex buffer ({:.1} MiB for {max_v} vertices) exceeds adapter maxBufferSize ({:.1} MiB). Enable clustered streaming on dense models to keep resident geometry inside the tier pool.",
+                vertex_bytes as f64 / 1_048_576.,
+                max_buf as f64 / 1_048_576.
+            ));
+        }
+        if index_bytes > max_storage {
+            return Err(format!(
+                "resident model index buffer ({:.1} MiB for {max_i} indices) exceeds adapter maxStorageBufferBindingSize ({:.1} MiB). Enable clustered streaming on dense models.",
+                index_bytes as f64 / 1_048_576.,
+                max_storage as f64 / 1_048_576.
+            ));
+        }
         let mut pieces = 0;
         let mut bones = 0;
         for &slot in &manifest.visuals.slots {

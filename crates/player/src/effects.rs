@@ -50,7 +50,9 @@ impl Effects{
         }).collect();
         let capacity=if compact{1536}else{CAPACITY};
         let simulation=crate::emission::Simulation::new(d,p);
-        let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,(capacity+simulation.capacity as usize)*std::mem::size_of::<Instance>());
+        let max_slots=(d.limits().max_storage_buffer_binding_size as usize/std::mem::size_of::<Instance>()).max(capacity);
+        let total_slots=(capacity+simulation.capacity as usize).min(max_slots);
+        let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,total_slots*std::mem::size_of::<Instance>());
         Self{simulation,buffer,count:0,sources,mounts,data:Vec::with_capacity(capacity),recent:0,dropped:0,emitted:0,decals:0,capacity}
     }
     pub fn bytes(&self)->usize{self.buffer.size()as usize+self.simulation.bytes()}
