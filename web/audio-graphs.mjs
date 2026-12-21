@@ -35,15 +35,21 @@ async function bindFiles(bank,plan,build,linked,samples){
   const res=await fetch(new URL('manifest.json',import.meta.url),{mode:'same-origin',redirect:'error'})
   const manifest=await res.json()
   if(!res.ok||manifest.build!==build||manifest.schema!==1)throw Error('Graph sample manifest mismatch')
-  let remaining=Math.min(plan.samples.limits.bytes,8388608)
+  // The codec is known only after the file is read. Bound I/O by the
+  // combined allowances, then let the Wasm bank debit PCM and streams
+  // independently as it validates each file (including IRs).
+  const limits=plan.samples.limits
+  const streams=Math.min(limits.streamBytes??0,48*1024*1024)
+  let remaining=Math.min(limits.bytes,8388608)+streams
   const graphs=Object.values(JSON.parse(linked).graphs)
   const streaming=new Set(graphs.filter(g=>g.continuous).flatMap(g=>
     g.nodes.filter(n=>n.type==='sample').map(n=>n.file)))
   for(const id of Object.keys(plan.samples.files)){
     const source=samples?.get(id)
-    if(source?.byteLength>remaining)throw Error('Graph sample budget exceeded')
+    const limit=Math.min(remaining,Math.max(8388608,Math.min(streams,24*1024*1024)))
+    if(source?.byteLength>limit)throw Error('Graph sample budget exceeded')
     // Keep one owned transferable buffer per stream, even for shared views.
-    const bytes=source?new Uint8Array(source):new Uint8Array(await sealedSample(manifest,id,remaining))
+    const bytes=source?new Uint8Array(source):new Uint8Array(await sealedSample(manifest,id,remaining,limit))
     remaining-=bytes.byteLength
     bank.bindSample(id,bytes)
     if(streaming.has(id))files.push({id,bytes})
