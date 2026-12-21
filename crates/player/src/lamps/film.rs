@@ -133,7 +133,8 @@ mod tests {
                 "color": "#ffffff", "lumens": 60, "radius": 2
             }))
             .unwrap();
-            lamps.current.push(Radiance::local(&light, Mat4::IDENTITY));
+            let rest = Radiance::local(&light, Mat4::IDENTITY);
+            lamps.current.push(rest);
             lamps.sources.push(Source {
                 id: format!("lamp{i}"),
                 mount: Mount {
@@ -142,6 +143,7 @@ mod tests {
                     local: Mat4::IDENTITY,
                 },
                 light,
+                rest,
                 profile: None,
             });
         }

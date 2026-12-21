@@ -48,9 +48,13 @@ struct Source {
     id: String,
     mount: Mount,
     light: world::Light,
-    /// The light's profile layer and roll, and its matrix at rest for a
-    /// lamp that never moves.
-    profile: Option<(crate::light_profiles::Slot, f32, Mat4)>,
+    /// Precomputed world-space lamp at its authored rest pose (with any
+    /// profile already packed), so static lights stay authoritative to
+    /// `Project` without reading stale `Manifest.lights`.
+    rest: Radiance,
+    /// The light's profile layer and roll, applied whenever a driven pose
+    /// moves the lamp.
+    profile: Option<(crate::light_profiles::Slot, f32)>,
 }
 pub(crate) struct Lamps {
     sources: Vec<Source>,
@@ -68,11 +72,17 @@ impl Lamps {
             .iter()
             .filter_map(|e| {
                 let light = e.components.light.clone()?;
-                let profile = light.profile.as_ref().and_then(|q| Some((*slots.get(&q.asset)?, q.roll, entity_matrix(p, e))));
+                let rest_matrix = entity_matrix(p, e);
+                let profile = light.profile.as_ref().and_then(|q| Some((*slots.get(&q.asset)?, q.roll)));
+                let mut rest = Radiance::local(&light, rest_matrix);
+                if let Some((slot, roll)) = profile {
+                    rest.profile(rest_matrix, slot.layer, slot.projected, roll);
+                }
                 Some(Source {
                     id: e.id.clone(),
                     mount: Mount::new(p, e),
                     light,
+                    rest,
                     profile,
                 })
             })
@@ -85,9 +95,12 @@ impl Lamps {
             published: published::Published::new(p),
         }
     }
+    pub(crate) fn source_count(&self) -> usize {
+        self.sources.len()
+    }
     pub fn sample(
         &mut self,
-        manifest: &Manifest,
+        _manifest: &Manifest,
         state: &State,
         alpha: f32,
         overrides: Option<&[Radiance]>,
@@ -100,10 +113,9 @@ impl Lamps {
             self.current.extend_from_slice(lights);
             return &self.current;
         }
-        self.current.extend_from_slice(&manifest.lights);
-        for (index, (source, lamp)) in self.sources.iter().zip(self.current.iter_mut()).enumerate()
-        {
-            if let Some(pose) = state.presentation(&source.mount.root, alpha) {
+        self.current.reserve(self.sources.len());
+        for source in &self.sources {
+            let mut lamp = if let Some(pose) = state.presentation(&source.mount.root, alpha) {
                 let changed = if source.mount.direct {
                     pose.light.as_ref()
                 } else {
@@ -111,17 +123,18 @@ impl Lamps {
                 };
                 let light = changed.unwrap_or(&source.light);
                 let m = source.mount.model(&pose);
-                *lamp = Radiance::local(light, m);
-                if let Some((slot, roll, _)) = source.profile {
-                    lamp.profile(m, slot.layer, slot.projected, roll);
+                let mut l = Radiance::local(light, m);
+                if let Some((slot, roll)) = source.profile {
+                    l.profile(m, slot.layer, slot.projected, roll);
                 }
                 if !pose.visible {
-                    lamp.color_watts[3] = 0.;
+                    l.color_watts[3] = 0.;
                 }
-            } else if let Some((slot, roll, rest)) = source.profile {
-                lamp.profile(rest, slot.layer, slot.projected, roll);
-            }
-            if let Some(target) = manifest.switches.get(&index)
+                l
+            } else {
+                source.rest
+            };
+            if let Some(target) = &source.light.when_complete
                 && !state
                     .walker
                     .as_ref()
@@ -129,6 +142,7 @@ impl Lamps {
             {
                 lamp.color_watts[3] = 0.;
             }
+            self.current.push(lamp);
         }
         &self.current
     }
@@ -137,9 +151,14 @@ impl Lamps {
         for (i, l) in self.current.iter().enumerate() {
             let source = self.sources.get(i).filter(|_| !self.overridden);
             let spot = l.cone[0] > 0.;
+            let shadow = match source.and_then(|s| s.light.shadow).unwrap_or_default() {
+                world::illumination::Shadow::Proxy => "proxy",
+                world::illumination::Shadow::Map => "map",
+                world::illumination::Shadow::None => "none",
+            };
             let mut v = json!({"id":source.map(|s|&s.id),"index":i,"root":source.map(|s|&s.mount.root),
                 "position":&l.pos_radius[..3],"radius":l.pos_radius[3],"linearRgb":&l.color_watts[..3],
-                "scattering":l.cone[1],"intensity":l.color_watts[3],"kind":if spot{"spot"}else{"point"},"override":self.overridden});
+                "scattering":l.cone[1],"intensity":l.color_watts[3],"kind":if spot{"spot"}else{"point"},"shadow":shadow,"override":self.overridden});
             if spot {
                 v["direction"] = json!(&l.direction[..3]);
                 v["inner"] = json!(l.cone[0].clamp(-1., 1.).acos().to_degrees());
@@ -187,5 +206,18 @@ mod tests {
             json!({"pos_radius":[1.,2.,3.,4.],"color_watts":[1.,1.,1.,10.]})
         );
         assert_eq!(std::mem::size_of::<Radiance>(), 64);
+    }
+    #[test]
+    fn project_entities_are_authoritative_over_stale_manifest_lights() {
+        let mut project = world::fixtures::example();
+        project.scene.entities.retain(|e| e.components.light.is_none());
+        let nav = world::Navigation::cook(&project);
+        let state = State::start(&project, &nav, 1, 0).unwrap();
+        let mut lamps = Lamps::new(&project);
+        let mut stale = Manifest::default();
+        stale.lights.push(Radiance::point(vec3(1., 2., 3.), 6., Vec3::ONE, 500., 0.));
+        let sampled = lamps.sample(&stale, &state, 0., None);
+        assert!(sampled.is_empty(), "deleted entity lights must not remain active from scenery.lights");
+        assert_eq!(lamps.source_count(), 0);
     }
 }

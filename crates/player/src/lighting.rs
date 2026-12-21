@@ -133,11 +133,40 @@ fn cover(proxies:&[BoxProxy],covered:&std::collections::BTreeSet<u32>)->Vec<BoxP
 fn mid(a:&BoxProxy)->Vec3{(Vec4::from_array(a.min)+Vec4::from_array(a.max)).truncate()*0.5}
 /// Depth-first stackless traversal. A miss jumps to the next sibling, or exits the root.
 /// A leaf stores the material regardless of which visual page is resident.
+/// When a subtree contains only covered proxies (replaced by traced triangles),
+/// its interior root carries `albedo[3] = -1.` so traced rays skip the whole subtree
+/// in one step while box-only rays and probe relocation still descend normally.
 fn flatten(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize){
-    flatten_impl::<false>(out,primitives,plane_count);
+    flatten_impl::<true>(out,primitives,plane_count);
 }
 fn flatten_impl<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize){
     if primitives.is_empty(){return}
+    // Partition uncovered leaves left and covered leaves right at the tree root
+    // so traced rays skip every covered proxy with a single branch.
+    let mut uncovered=0usize;
+    for i in 0..primitives.len(){
+        if primitives[i].max[3]>=0.{
+            primitives.swap(i,uncovered);
+            uncovered+=1;
+        }
+    }
+    if uncovered>0&&uncovered<primitives.len(){
+        let start=out.len();
+        let mut lo=Vec3::splat(f32::MAX);let mut hi=-lo;
+        for b in primitives.iter(){
+            lo=lo.min(Vec4::from_array(b.min).truncate());hi=hi.max(Vec4::from_array(b.max).truncate());
+        }
+        out.push(BoxProxy::bounds(lo,hi,Vec3::ZERO,0,0.));
+        let (left,right)=primitives.split_at_mut(uncovered);
+        flatten_rec::<SURFACE>(out,left,plane_count,1);
+        flatten_rec::<SURFACE>(out,right,plane_count,1);
+        out[start].min[3]=out.len()as f32;
+        return;
+    }
+    flatten_rec::<SURFACE>(out,primitives,plane_count,0);
+}
+fn flatten_rec<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxProxy],plane_count:usize,depth:u32)->bool{
+    if primitives.is_empty(){return true}
     let start=out.len();
     if primitives.len()==1{
         let mut node=primitives[0];
@@ -146,11 +175,12 @@ fn flatten_impl<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxPr
         let coverage=if node.albedo[3]<0.{(-node.albedo[3]).clamp(1e-5,1.)}else{1.};
         // Dynamic leaves with a narrow phase carry a private row number
         // in place of a positive source tag. Emission remains independent.
+        let covered=node.max[3]<0.;
         node.albedo[3]=node.max[3];
         let tag = -node.min[3];
         node.max[3]=if tag>=2. && tag<=plane_count as f32+1. && tag.fract()==0. {tag}else{coverage};
         node.min[3]=(start+1)as f32;
-        out.push(node);return
+        out.push(node);return covered
     }
     let mut lo=Vec3::splat(f32::MAX);let mut hi=-lo;
     for b in primitives.iter(){
@@ -158,15 +188,18 @@ fn flatten_impl<const SURFACE:bool>(out:&mut Vec<BoxProxy>,primitives:&mut[BoxPr
     }
     let span=hi-lo;
     let axis=if span.x>span.y&&span.x>span.z{0}else if span.y>span.z{1}else{2};
-    let k=if SURFACE{partition::split(primitives,lo,hi)}else{None}.unwrap_or_else(||{
+    let k=if SURFACE&&depth<40{partition::split(primitives,lo,hi)}else{None}.unwrap_or_else(||{
         let k=primitives.len()/2;
         primitives.select_nth_unstable_by(k,|a,b|mid(a)[axis].total_cmp(&mid(b)[axis]));
         k
     });
     out.push(BoxProxy::bounds(lo,hi,Vec3::ZERO,0,0.));
     let (left,right)=primitives.split_at_mut(k);
-    flatten_impl::<SURFACE>(out,left,plane_count);flatten_impl::<SURFACE>(out,right,plane_count);
+    let a=flatten_rec::<SURFACE>(out,left,plane_count,depth+1);
+    let b=flatten_rec::<SURFACE>(out,right,plane_count,depth+1);
     out[start].min[3]=out.len()as f32;
+    if a&&b{out[start].albedo[3]=-1.;}
+    a&&b
 }
 pub fn shadow_matrix(center:Vec3,sun:Vec3,width:f32,res:u32)->Mat4{
     crate::cascades::matrix(center,sun,width,res,118.)
@@ -511,6 +544,9 @@ impl Transport{
     assert!(find(0.)<0.&&find(2.)<0.&&find(4.)>=0.);
     assert_eq!([glow(find(0.)),glow(find(2.)),glow(find(4.))],[2.5,0.,1.5]);
     assert!(leaves.iter().all(|n|n.max[3]==1.&&n.max[0]==n.min[0]+1.));
+    // Covered leaves are grouped under a single covered interior subtree so traced rays skip them in one jump.
+    let covered_interiors:Vec<_>=out.iter().filter(|n|n.max[3]==0.&&n.albedo[3]<0.).collect();
+    assert_eq!(covered_interiors.len(),1);
  }
  #[test]fn probe_inspection_preserves_all_coefficients_and_meta(){
     fn f32_to_f16(v:f32)->u16{

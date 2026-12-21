@@ -68,7 +68,7 @@ struct Frame {
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
     prev_eye:vec4f, // previous frame eye position and volumetric reach
     motion_ctrl:vec4f, // shutter fraction, max blur px, aperture blades, reserved
-    shading:vec4u,       // enabled lighting features, reserved
+    shading:vec4u,       // enabled lighting features, skin screen filter active, mesh lamp shadow visits, proxy lamp shadow visits
     occlusion:vec4f,     // ambient occlusion radius in metres, strength, slices, steps per side
     occlusion_range:vec4f, // fade start and end in metres, largest footprint in pixels, reserved
     cluster:vec4u,       // light cluster levels, lights per cell, lights assigned, list words

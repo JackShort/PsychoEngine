@@ -362,7 +362,7 @@ impl Renderer {
             "modelGeneration": self.steady.world.model_generation,
             "entities": game.project.scene.entities.len(),
             "materials": self.steady.world.manifest.materials.len(),
-            "lights": self.steady.world.manifest.lights.len(),
+            "lights": self.steady.lamps.source_count(),
             "invalidated": ["scene", "materials", "lights", "shadows", "depthHistory", "temporalAA", "indirectLighting"]
         })
         .to_string())

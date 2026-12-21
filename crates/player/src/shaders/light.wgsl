@@ -38,9 +38,10 @@ struct Incident{
 // 1 and 2 keep the sign of the cosine against `side`. Adding 8 asks for the
 // plain shadow comparison, for probe updates. A rectangle or tube returns
 // the direction and radiance that reproduce its irradiance.
-fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{
+fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)->Incident{
     let light=lights[index];
     var result:Incident;
+    if light.color_watts.w<=0.{return result;}
     let d=light.pos_radius.xyz-p;let dd=dot(d,d);
     let shape=(mode&3u);
     let plain=shape==0u;
@@ -58,12 +59,30 @@ fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{
         wi=d*inverseSqrt(dd);
         flux=source_power(light,wi,dd);
     }
-    if all(flux<=vec3f(0.)){return result;}
+    let ndl=sat(dot(wi,n));
+    let peak=max(flux.x,max(flux.y,flux.z));
+    let irrad=select(peak,peak*ndl,plain);
+    if irrad<=1e-4{return result;}
     let facing=dot(wi,side);
-    let transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u);
-    if transmittance<=0.{return result;}
-    return Incident(wi,flux*transmittance,select(facing,sat(dot(wi,n)),plain),kind);
+    let lamp_mode=oe_face_entries(index)>>24u;
+    var transmittance=1.;
+    if lamp_mode!=2u{
+        // Skip expensive proxy/triangle tracing for dim edge-of-radius
+        // contributions that cannot visibly change the shaded pixel, and
+        // engage triangle tracing (MESH_LAMPS) only when bright enough to
+        // matter over box proxies. Mapped lights always sample their atlas.
+        let proxy_path=lamp_mode==0u||lamp_mode==3u;
+        let trace_floor=max(.004,.025*floor_irrad);
+        if !(proxy_path&&irrad<trace_floor){
+            let mesh_floor=max(.02,.08*floor_irrad);
+            let allow_mesh=(mode&16u)==0u&&lamp_mode!=3u&&irrad>=mesh_floor;
+            transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u,allow_mesh);
+            if transmittance<=0.{return result;}
+        }
+    }
+    return Incident(wi,flux*transmittance,select(facing,ndl,plain),kind);
 }
+fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return lamp_sample_at(index,p,n,side,mode,0.);}
 fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}
 // Probe updates take the plain comparison: they average many directions.
 fn lamps(p:vec3f,n:vec3f)->vec3f{

@@ -718,7 +718,7 @@ fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f3
 // asks for it is compiled in again, which slows surfaces that never go there.
 // `family` 3 is skin, shaded through `s`, `tight` and `broad`. 4 is hair along
 // `axis`, which also fills `gloss` and `body`. Anything else is a plain surface.
-fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32)->Tress{
+fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32)->Tress{
    var lit:Tress;
    if f.counts.z==0u{return lit;}
    let list=lamp_list(p);
@@ -727,10 +727,19 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    let mode=select(select(0u,1u,hair),2u,flesh);
    // Only thin skin pays for a second look at each lamp, from its far side.
    let looks=select(1u,2u,flesh&&s.thin.x>.004);
+   var run_floor=floor_irrad;
+   let rough_scale=select(0.,sat(rough*2.),f.settings.z==0u);
    for(var i=0u;i<list.count*looks;i++){
       let behind=i>=list.count;
       let lamp=lamp_at(list,select(i,i-list.count,behind));
-      let sample=lamp_sample(lamp,select(p,p-s.back*s.depth,behind),n,select(gn,-gn,behind),mode);
+      let origin=select(p,p-s.back*s.depth,behind);
+      if behind{
+         // flesh_through is zero whenever dot(s.back, wi) >= 0.3.
+         let td=lights[lamp].pos_radius.xyz-origin;
+         let tdn=dot(td,s.back);
+         if tdn>0.&&tdn*tdn>=.09*dot(td,td){continue;}
+      }
+      let sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),mode,run_floor);
       if all(sample.radiance<=vec3f(0.)){continue;}
       if behind{
          lit.surface.diffuse+=sample.radiance*flesh_through(s,sample.wi);
@@ -739,12 +748,14 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
       if flesh{
          lit.surface.diffuse+=sample.radiance*flesh_diffuse(s,sample.wi);
          if dot(sample.wi,n)>0.{lit.surface.glossy+=mix(lamp_gloss(lamp,sample,p,n,v,f0,broad),lamp_gloss(lamp,sample,p,n,v,f0,tight),.85);}
+         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
          continue;
       }
       let facing=select(sample.cosine,dot(sample.wi,n),hair);
       if facing>0.{
          lit.surface.diffuse+=sample.radiance*facing;
          lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough);
+         run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
       }
       if hair{
          let strand=fibre(axis,v,sample.wi,pigment,layer.reflectance,layer.rough,thin);
@@ -1636,7 +1647,9 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        broad=sqrt(clamp(sq(1.3*rough)+spread,.0016,1.));
    }
    if deep{lobe_axis=detail.axis;}
-   let tress=lamp_light(v.p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),skin,tight,broad,strand,base,layer,thin);
+   let base_irrad=luma(sun*(shade*lambert+backlit))+luma(bounce*ao)*PI;
+   let lamp_floor=select(0.,base_irrad*sat(spec_rough*2.),f.settings.z==0u);
+   let tress=lamp_light(v.p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),skin,tight,broad,strand,base,layer,thin,lamp_floor);
    let local=tress.surface;
    let diffuse=base*(1.-metal*.698);
    var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
@@ -1716,7 +1729,8 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
        var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat.reflectance));
        if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat.reflectance));}
        let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat.reflectance),coat_r)*sun*shade;
-       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat.reflectance),coat_r,0u,skin,coat_r,coat_r,strand,base,coat,1.).surface;
+       let coat_floor=select(0.,base_irrad*sat(coat_r*2.),f.settings.z==0u);
+       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat.reflectance),coat_r,0u,skin,coat_r,coat_r,strand,base,coat,1.,coat_floor).surface;
        direct*=beneath;
        gi*=beneath;
        spec=spec*beneath+coat.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);

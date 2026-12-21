@@ -75,12 +75,12 @@ fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
     loop{
         if i>=f.counts.y{break;}
         let node=nodes[i];
+        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
         if entry>h.t||exit<max(.009,entry){i=u32(node.lo.w);continue;}
         if node.hi.w>0.{
-           if traced&&node.reflectance.w<0.{i++;continue;}
            if node.hi.w<1.&&reference_random()>=node.hi.w{i++;continue;}
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}

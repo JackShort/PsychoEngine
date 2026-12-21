@@ -33,7 +33,7 @@ fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
         visits++;
         let node=nodes[i];
         let s=mesh_slab(node,o,inv);
-        if s.x>h.t||s.y<max(s.x,0.){i=u32(node.lo.w);continue;}
+        if s.x>h.t||s.y<max(s.x,tmin){i=u32(node.lo.w);continue;}
         if node.hi.w==0.{i++;continue;}
         // An instance: its inverse world rows, then tint, emission and tree.
         let m=nodes[i+1u];
@@ -48,7 +48,7 @@ fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
             visits++;
             let n=nodes[j];
             let q=mesh_slab(n,lo,linv);
-            if q.x>h.t||q.y<max(q.x,0.){j=u32(n.lo.w);continue;}
+            if q.x>h.t||q.y<max(q.x,tmin){j=u32(n.lo.w);continue;}
             let count=u32(n.hi.w);
             if count==0u{j++;continue;}
             for(var k=1u;k<=count;k++){
@@ -88,27 +88,36 @@ fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
     return h;
 }
 // Lamp visibility along the segment from `a` to `a + delta` where traced
-// triangles stand in for the box proxies they cover: the proxy walk of
-// oe_proxy_visibility without those boxes, then a shadow ray from the lamp.
-// Like the walk, which skips a box around either end, the ray passes out
-// of a closed housing around the lamp.
-fn traced_proxy_visibility(a:vec3f,delta:vec3f)->f32{
+// triangles stand in for the box proxies they cover: when triangle tracing
+// is active, cast the bounded shadow ray from the lamp first (any static
+// hit immediately shadows the point without walking the proxy tree), then
+// walk the proxy hierarchy in a single unified loop so SIMD lanes never
+// serialize across two separate BVH traversals.
+fn traced_proxy_visibility(a:vec3f,delta:vec3f,allow_mesh:bool)->f32{
+    let lamp_limit=f.shading.z;
+    let trace_mesh=allow_mesh&&lamp_limit>0u&&mesh_enabled(MESH_LAMPS);
+    if trace_mesh{
+        let len=length(delta);
+        if len>.01&&mesh_trace(a+delta,-delta/len,.002,len-.002,lamp_limit,true).t<len-.002{return 0.;}
+    }
     let inv=oe_inverse_ray(delta);
-    if !mesh_enabled(MESH_LAMPS){return oe_proxy_visibility(a,delta,inv).value;}
     var transmission=1.;
     var i=0u;
     let count=oe_occluder_count();
-    for(var step=0u;step<oe_visit_limit;step++){
+    let proxy_limit=select(oe_visit_limit,f.shading.w,f.shading.w>0u);
+    for(var step=0u;step<proxy_limit;step++){
         if i>=count{break;}
         let node=oe_occluder(i);
+        // When tracing triangles, skip covered leaves and fully covered subtrees.
+        // lo.w is the escape index for both leaves (i + 1) and subtrees.
+        if trace_mesh&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
         let x=(node.lo.xyz-a)*inv;
         let y=(node.hi.xyz-a)*inv;
         let l=min(x,y);let u=max(x,y);
         let entry=max(l.x,max(l.y,l.z));let exit=min(u.x,min(u.y,u.z));
         if (entry>.997)|(exit<max(.005,entry)){i=u32(node.lo.w);continue;}
         i++;
-        // A covered leaf keeps a negative emission.
-        if node.hi.w>0.&&node.reflectance.w<0.{continue;}
+        if node.hi.w<=0.{continue;}
         if node.hi.w>=2.{
             let row=oe_occluder(count+u32(node.hi.w)-2u);
             let basis=mat3x3f(row.lo.xyz,row.hi.xyz,row.reflectance.xyz);
@@ -124,7 +133,5 @@ fn traced_proxy_visibility(a:vec3f,delta:vec3f)->f32{
             if transmission<=.001{return 0.;}
         }
     }
-    let len=length(delta);
-    if len>.01&&mesh_trace(a+delta,-delta/len,.002,len-.002,u32(f.mesh_reach.w),true).t<len-.002{return 0.;}
     return transmission;
 }

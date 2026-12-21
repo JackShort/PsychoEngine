@@ -107,6 +107,10 @@ pub struct Quality {
     pub mesh: [f32; 4],
     /// Nodes a probe ray may visit in the traced geometry.
     pub mesh_visits: u32,
+    /// Nodes a lamp shadow ray may visit in the traced geometry.
+    pub mesh_lamp_visits: u32,
+    /// Nodes a lamp shadow ray may visit in the box proxy hierarchy (0 uses `oe_visit_limit`).
+    pub proxy_lamp_visits: u32,
     /// Compact shadow maps take one hardware comparison per lookup.
     pub compact: bool,
 }
@@ -145,13 +149,14 @@ impl Quality {
         if request.mesh_tracing.unwrap_or(true) && !compact {
             features |= MESH_TRACING;
         }
-        let (mesh, mesh_visits) = if features & MESH_TRACING == 0 {
-            ([0.; 4], 0)
+        let (mesh, mesh_visits, mesh_lamp_visits) = if features & MESH_TRACING == 0 {
+            ([0.; 4], 0, 0)
         } else if offline {
-            ([96., 0.22, 0.45, 4096.], 8192)
+            ([96., 0.22, 0.45, 4096.], 8192, 512)
         } else {
-            ([48., 0.2, 0.42, 1024.], 4096)
+            ([48., 0.2, 0.42, 1024.], 4096, 128)
         };
+        let proxy_lamp_visits = if offline { 0 } else if compact { 192 } else { 256 };
         // Like the sun, the compact profiles keep a fixed comparison.
         if request.local_soft_shadows.unwrap_or(true) && !compact {
             features |= LOCAL_SOFT;
@@ -210,6 +215,8 @@ impl Quality {
             offline,
             mesh,
             mesh_visits,
+            mesh_lamp_visits,
+            proxy_lamp_visits,
             compact,
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
@@ -246,8 +253,8 @@ impl Quality {
             "shapeMm":art::visual::skin::SHAPE.map(|d|d*1e3),"startsAtPx":crate::skin::NEAR[0],"fullAtPx":crate::skin::NEAR[1],
             "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"},
             "meshTracing":{"requested":self.has(MESH_TRACING),"probeVisits":self.mesh_visits,"reflectionReachM":self.mesh[0],
-            "reflectionRoughness":[self.mesh[1],self.mesh[2]],"reflectionVisits":self.mesh[3],
-            "appliesTo":"irradiance probe rays and glossy reflections of static opaque models and scenery; box proxies elsewhere"},
+            "reflectionRoughness":[self.mesh[1],self.mesh[2]],"reflectionVisits":self.mesh[3],"lampVisits":self.mesh_lamp_visits,
+            "appliesTo":"irradiance probe rays, glossy reflections, and bright proxy-shadowed lamp rays against static opaque models and scenery; box proxies elsewhere"},
             "localSoftShadows":{"enabled":self.has(LOCAL_SOFT),"method":"blocker search and variable disk",
                 "blockerTaps":if self.has(LOCAL_SOFT){self.local_taps()[0]}else{0},"comparisonTaps":if self.has(LOCAL_SOFT){self.local_taps()[1]}else if self.compact{1}else{4},
                 "maxSearchTexels":16,"appliesTo":"mapped local lights with a source"},
@@ -338,10 +345,12 @@ mod tests {
         // compact, and a draw may switch it off but not on.
         assert!(standard.has(MESH_TRACING) && film.has(MESH_TRACING) && !compact.has(MESH_TRACING));
         assert_eq!((compact.mesh_visits, standard.mesh_visits, film.mesh_visits), (0, 4096, 8192));
+        assert_eq!((compact.mesh_lamp_visits, standard.mesh_lamp_visits, film.mesh_lamp_visits), (0, 128, 512));
+        assert_eq!((compact.proxy_lamp_visits, standard.proxy_lamp_visits, film.proxy_lamp_visits), (192, 256, 0));
         assert!(film.mesh[0] > standard.mesh[0] && standard.mesh[1] < standard.mesh[2]);
         let boxes: Overrides = serde_json::from_value(json!({"meshTracing":false})).unwrap();
         let q = Quality::new(false, false, &boxes, 720.);
-        assert!(!q.has(MESH_TRACING) && q.has(DECALS) && q.mesh == [0.; 4] && q.mesh_visits == 0);
+        assert!(!q.has(MESH_TRACING) && q.has(DECALS) && q.mesh == [0.; 4] && q.mesh_visits == 0 && q.mesh_lamp_visits == 0);
         assert_eq!(q.report()["meshTracing"]["requested"], false);
         let forced: Overrides = serde_json::from_value(json!({"meshTracing":true})).unwrap();
         assert!(!Quality::new(true, false, &forced, 480.).has(MESH_TRACING));

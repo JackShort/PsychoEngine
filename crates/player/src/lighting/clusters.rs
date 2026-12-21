@@ -87,6 +87,17 @@ impl Default for Clusters {
         }
     }
 }
+/// Maximum overlapping `mode == 0` proxy-shadowed lights per cluster cell that
+/// engage triangle-BVH tracing (`MESH_LAMPS`) in interactive draws. Crowded
+/// lower-power lights keep box-proxy shadows (`mode == 3`) instead of walking
+/// the full triangle hierarchy per pixel.
+pub const MAX_MESH_LAMPS_PER_CELL: usize = 2;
+
+fn light_rank(light: &art::scene::Radiance) -> f32 {
+    let lum = 0.2126 * light.color_watts[0] + 0.7152 * light.color_watts[1] + 0.0722 * light.color_watts[2];
+    lum * light.color_watts[3].max(0.) * light.pos_radius[3].max(0.)
+}
+
 impl Clusters {
     /// `lights` holds position and radius. A zero radius marks a dark row
     /// that keeps its index without entering any cell.
@@ -168,6 +179,203 @@ impl Clusters {
         let k = level * CELLS + column(z, [oz, cell, half]) * SIDE + column(x, [ox, cell, half]);
         let (start, count) = ((self.words[k] >> 8) as usize, (self.words[k] & 255) as usize);
         &self.words[start..start + count]
+    }
+    /// The finest cell index holding world position `(x, z)`, matching `lamp_list()` in `sources.wgsl`.
+    fn cell_index(&self, x: f32, z: f32) -> usize {
+        let mut level = 0;
+        while level + 1 < self.layout.levels {
+            let [ox, oz, _, half] = self.grids[level];
+            if (x - ox).abs() < half && (z - oz).abs() < half {
+                break;
+            }
+            level += 1;
+        }
+        let [ox, oz, cell, half] = self.grids[level];
+        level * CELLS + column(z, [oz, cell, half]) * SIDE + column(x, [ox, cell, half])
+    }
+    /// Budget `MESH_LAMPS` triangle tracing across crowded cluster cells.
+    /// In every cell with more than `limit` active `mode == 0` lights, only
+    /// the strongest `limit` lights (by power * radius) keep `mode == 0`.
+    /// Any `mode == 0` light that fails to place in the top `limit` of its
+    /// home cell (or of every cell it touches) is downgraded to `mode == 3`
+    /// (box-proxy shadows without triangle tracing).
+    pub fn budget_mesh_lamps(
+        &self,
+        modes: &mut [u8; MAX_LAMPS],
+        active_lights: &[art::scene::Radiance],
+        limit: usize,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let n_lights = self.layout.lamps.min(active_lights.len());
+        let mut home_cell = [usize::MAX; MAX_LAMPS];
+        for (i, l) in active_lights[..n_lights].iter().enumerate() {
+            if modes[i] == 0 && l.color_watts[3] > 0. && l.pos_radius[3] > 0. {
+                home_cell[i] = self.cell_index(l.pos_radius[0], l.pos_radius[2]);
+            }
+        }
+        let mut eligible = [false; MAX_LAMPS];
+        let mut has_crowded = [false; MAX_LAMPS];
+        let mut home_crowded = [false; MAX_LAMPS];
+        let cells = self.layout.levels * CELLS;
+        let mut cell_proxy = [0usize; CELL_LIMIT];
+        for k in 0..cells {
+            let n = self.counts[k] as usize;
+            let mut m = 0usize;
+            for &idx in &self.lists[k][..n] {
+                let i = idx as usize;
+                if i < n_lights && modes[i] == 0 && active_lights[i].color_watts[3] > 0. {
+                    cell_proxy[m] = i;
+                    m += 1;
+                }
+            }
+            if m == 0 {
+                continue;
+            }
+            if m <= limit {
+                for &i in &cell_proxy[..m] {
+                    eligible[i] = true;
+                }
+            } else {
+                cell_proxy[..m].sort_unstable_by(|&a, &b| {
+                    light_rank(&active_lights[b])
+                        .total_cmp(&light_rank(&active_lights[a]))
+                        .then_with(|| a.cmp(&b))
+                });
+                for &i in &cell_proxy[..limit] {
+                    eligible[i] = true;
+                }
+                for &i in &cell_proxy[limit..m] {
+                    has_crowded[i] = true;
+                    if home_cell[i] == k {
+                        home_crowded[i] = true;
+                    }
+                }
+            }
+        }
+        for i in 0..n_lights {
+            if modes[i] == 0 && (home_crowded[i] || (has_crowded[i] && !eligible[i])) {
+                modes[i] = 3;
+            }
+        }
+    }
+    /// Per-shadow-mode counts, traced-light overlap, and performance advisory
+    /// for `renderer.report().shading.lightClusters` (parallel to `clusterAdvice`).
+    pub fn shadow_telemetry(
+        &self,
+        modes: &[u8; MAX_LAMPS],
+        active_lights: &[art::scene::Radiance],
+        local_maps_enabled: bool,
+        mapped_fallback_lamps: &[bool],
+        proxy_nodes: usize,
+        traced_mesh_rows: usize,
+        traced_mesh_active: bool,
+    ) -> Value {
+        let limit = self.layout.lamps.min(active_lights.len());
+        let mut unshadowed = 0usize;
+        let mut proxy_traced = 0usize;
+        let mut mesh_traced = 0usize;
+        let mut proxy_budgeted = 0usize;
+        let mut mapped = 0usize;
+        let mut mapped_fallback = 0usize;
+        let mut is_traced = [false; MAX_LAMPS];
+        for (i, l) in active_lights[..limit].iter().enumerate() {
+            if l.color_watts[3] <= 0. || l.pos_radius[3] <= 0. {
+                continue;
+            }
+            match modes[i] {
+                2 => unshadowed += 1,
+                1 => {
+                    mapped += 1;
+                    let fallback = !local_maps_enabled || mapped_fallback_lamps.get(i).copied().unwrap_or(false);
+                    if fallback {
+                        mapped_fallback += 1;
+                        is_traced[i] = true;
+                    }
+                }
+                3 => {
+                    proxy_traced += 1;
+                    proxy_budgeted += 1;
+                    is_traced[i] = true;
+                }
+                _ => {
+                    proxy_traced += 1;
+                    if traced_mesh_active {
+                        mesh_traced += 1;
+                    }
+                    is_traced[i] = true;
+                }
+            }
+        }
+        let cells = self.layout.levels * CELLS;
+        let mut max_traced_per_cell = 0usize;
+        let mut traced_assignments = 0usize;
+        let mut cells_with_overlapping_traced = 0usize;
+        for k in 0..cells {
+            let n = self.counts[k] as usize;
+            let traced = self.lists[k][..n].iter().filter(|&&idx| is_traced[idx as usize]).count();
+            if traced > max_traced_per_cell {
+                max_traced_per_cell = traced;
+            }
+            traced_assignments += traced;
+            if traced >= 2 {
+                cells_with_overlapping_traced += 1;
+            }
+        }
+        const OVERLAP_THRESHOLD: usize = 2;
+        const DENSE_PROXY_NODES: usize = 1024;
+        const DENSE_MESH_ROWS: usize = 4096;
+        let dense_mesh = traced_mesh_active && traced_mesh_rows >= DENSE_MESH_ROWS;
+        let dense_proxy = proxy_nodes >= DENSE_PROXY_NODES;
+        let warn = max_traced_per_cell >= OVERLAP_THRESHOLD && (dense_mesh || dense_proxy || max_traced_per_cell >= 4);
+        let advice = if warn {
+            if dense_mesh {
+                format!(
+                    "{proxy_traced} proxy-traced lights ({mesh_traced} mesh-traced, {proxy_budgeted} cell-budgeted to proxy-only; up to {max_traced_per_cell} overlapping in one cluster cell, {traced_assignments} traced assignments) walk a {proxy_nodes}-node proxy hierarchy and a {traced_mesh_rows}-row mesh BVH per pixel; set shadow:'none' on small decorative/fill lights or shadow:'map' on key casters."
+                )
+            } else {
+                format!(
+                    "{proxy_traced} proxy-traced lights (up to {max_traced_per_cell} overlapping in one cluster cell, {traced_assignments} traced assignments) walk a {proxy_nodes}-node proxy hierarchy per pixel; set shadow:'none' on small decorative/fill lights or shadow:'map' on key casters."
+                )
+            }
+        } else if proxy_traced == 0 && mapped_fallback == 0 {
+            "No active lights trace the proxy or mesh shadow hierarchy.".into()
+        } else {
+            format!(
+                "{proxy_traced} proxy-traced lights (max {max_traced_per_cell} per cluster cell) within normal overlap and hierarchy bounds."
+            )
+        };
+        json!({
+            "shadowModes": {
+                "unshadowed": unshadowed,
+                "proxyTraced": proxy_traced,
+                "meshTraced": mesh_traced,
+                "proxyOnlyBudgeted": proxy_budgeted,
+                "mapped": mapped,
+                "mappedFallback": mapped_fallback,
+            },
+            "maxTracedLightsPerCell": max_traced_per_cell,
+            "tracedAssignments": traced_assignments,
+            "cellsWithOverlappingTraced": cells_with_overlapping_traced,
+            "shadowAdvice": {
+                "status": if warn { "warn" } else { "ok" },
+                "proxyTracedLights": proxy_traced,
+                "meshTracedLights": mesh_traced,
+                "maxTracedLightsPerCell": max_traced_per_cell,
+                "proxyNodes": proxy_nodes,
+                "tracedMeshRows": traced_mesh_rows,
+                "tracedMeshActive": traced_mesh_active,
+                "guidance": {
+                    "overlapThreshold": OVERLAP_THRESHOLD,
+                    "denseProxyNodes": DENSE_PROXY_NODES,
+                    "denseMeshRows": DENSE_MESH_ROWS,
+                    "maxMeshLightsPerCell": MAX_MESH_LAMPS_PER_CELL,
+                    "details": "docs/local-shadows.md",
+                },
+                "advice": advice,
+            },
+        })
     }
     pub fn report(&self) -> Value {
         let cells = self.layout.levels * CELLS;
@@ -263,5 +471,61 @@ mod tests {
         assert_eq!(layout.grids([70., 20.])[2], [128., 0., 128., 1024.]);
         let compact = Layout::new(true, true);
         assert_eq!(compact.grids([70., 20.])[2], compact.grids([70., 20.])[1]);
+    }
+    #[test]
+    fn shadow_telemetry_counts_modes_overlap_and_warns_on_dense_traced_cells() {
+        let mut lights = vec![];
+        let mut reach = vec![];
+        let mut modes = [0u8; MAX_LAMPS];
+        // 5 overlapping proxy-traced lights, 2 unshadowed, 1 mapped.
+        for i in 0..8 {
+            let l = art::scene::Radiance::point(art::vec3(i as f32 * 0.5, 2., 0.), 5., art::Vec3::ONE, 200., 0.);
+            reach.push(l.pos_radius);
+            lights.push(l);
+            modes[i] = if i < 5 { 0 } else if i < 7 { 2 } else { 1 };
+        }
+        let mut clusters = Clusters::default();
+        clusters.build(Layout::new(false, true), [0., 0.], &reach);
+        let t = clusters.shadow_telemetry(&modes, &lights, true, &[false; 8], 6381, 24972, true);
+        assert_eq!(t["shadowModes"]["proxyTraced"], 5);
+        assert_eq!(t["shadowModes"]["unshadowed"], 2);
+        assert_eq!(t["shadowModes"]["mapped"], 1);
+        assert_eq!(t["shadowModes"]["mappedFallback"], 0);
+        assert_eq!(t["maxTracedLightsPerCell"], 5);
+        assert_eq!(t["shadowAdvice"]["status"], "warn");
+        assert!(t["shadowAdvice"]["advice"].as_str().unwrap().contains("24972-row mesh BVH"));
+        // Switching those 5 to unshadowed clears the advisory.
+        for m in &mut modes[..5] {
+            *m = 2;
+        }
+        let clean = clusters.shadow_telemetry(&modes, &lights, true, &[false; 8], 6381, 24972, true);
+        assert_eq!(clean["shadowModes"]["unshadowed"], 7);
+        assert_eq!(clean["shadowModes"]["proxyTraced"], 0);
+        assert_eq!(clean["maxTracedLightsPerCell"], 0);
+        assert_eq!(clean["shadowAdvice"]["status"], "ok");
+    }
+    #[test]
+    fn mesh_lamp_budget_keeps_strongest_lights_per_cell_and_downgrades_crowded_fills() {
+        let mut lights = vec![];
+        let mut reach = vec![];
+        let mut modes = [0u8; MAX_LAMPS];
+        // Five overlapping proxy lights in one cell: two bright braziers (indices 2, 4)
+        // and three dim fills (indices 0, 1, 3), including one whose radius pokes into
+        // an adjacent quiet cell (x = 7.5, r = 4.0) — still downgraded because its home
+        // cell is crowded.
+        let xs = [0.0, 0.2, 0.4, 7.5, 0.8];
+        for (i, lumens) in [25., 40., 350., 30., 320.].into_iter().enumerate() {
+            let l = art::scene::Radiance::point(art::vec3(xs[i], 2., 0.), 4., art::Vec3::ONE, lumens, 0.);
+            reach.push(l.pos_radius);
+            lights.push(l);
+        }
+        let mut clusters = Clusters::default();
+        clusters.build(Layout::new(false, true), [0., 0.], &reach);
+        clusters.budget_mesh_lamps(&mut modes, &lights, MAX_MESH_LAMPS_PER_CELL);
+        assert_eq!(&modes[..5], &[3, 3, 0, 3, 0]);
+        let t = clusters.shadow_telemetry(&modes, &lights, true, &[false; 5], 2000, 10000, true);
+        assert_eq!(t["shadowModes"]["proxyTraced"], 5);
+        assert_eq!(t["shadowModes"]["meshTraced"], 2);
+        assert_eq!(t["shadowModes"]["proxyOnlyBudgeted"], 3);
     }
 }

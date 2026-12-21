@@ -14,7 +14,7 @@ As with the other [lighting depth](lighting-depth.md) features, the member can o
 | --- | --- |
 | `requested` | The profile and the draw allow tracing. |
 | `enabled` | The last draw traced meshes: tracing was requested and the level holds traced rows. |
-| `probeVisits`, `reflectionReachM`, `reflectionRoughness`, `reflectionVisits` | The profile values in the settings table below. |
+| `probeVisits`, `reflectionReachM`, `reflectionRoughness`, `reflectionVisits`, `lampVisits` | The profile values in the settings table below. |
 | `scene` | What the level holds: `instances`, `models`, `triangles`, `rows`, `capacityRows`, `bytes`, `buildMs`, `cookedTrees` (model trees fitted from a plan in the package), `coveredScenery`, `refusedTriangles` and `rowBudget`. `unavailable` says why there is nothing to trace. |
 | `timing` | `indirectMs` of the indirect pass, which holds every probe and box reflection update, and `forwardMs` of the forward pass, which holds the traced reflections, with the frame they were measured on. Neither is the tracing alone: compare a draw with `meshTracing: false`. |
 
@@ -78,7 +78,7 @@ The box proxies of a traced piece stay in the box hierarchy, marked by a flag in
 | Reflection reach | | 48 m | 96 m |
 | Reflection roughness | | full to 0.2, none from 0.42 | full to 0.22, none from 0.45 |
 | Steps of one reflection ray | | 1,024 | 4,096 |
-| Steps of one lamp shadow ray | | 1,024 | 4,096 |
+| Steps of one lamp shadow ray | | 128 | 512 |
 
 A step is one node or one triangle test. A ray that runs out keeps its nearest hit so far. A model that does not fit keeps its box proxies whole, and the report counts its triangles in `refusedTriangles`. The buffer holds 8,192 box rows and the level's traced rows, at most 12.4 MiB.
 
@@ -112,7 +112,9 @@ The screen-space reflection march in the composite runs as before. Where it miss
 
 ## Lamp shadows
 
-A lamp with proxy shadows, the default `shadow: "proxy"`, and a mapped lamp's face that has no atlas view both walk the box hierarchy. That walk now skips covered proxies, then casts one shadow ray through the traced hierarchy from the lamp toward the shaded point. The ray stops at the first surface it meets from outside and passes the back faces of closed models, so a lamp inside a closed housing still shines out of it, as the box walk allows. Forward shading, fog and the probe update all use this visibility. Lamps with shadow maps keep them; the maps already see the real triangles. The walk is in `trace_walk.wgsl`, linked with the native light sources.
+A lamp with proxy shadows, the default `shadow: "proxy"`, and a mapped lamp's face that has no atlas view both trace static geometry and box proxies through `traced_proxy_visibility` in `trace_walk.wgsl`, linked with the native light sources. When triangle tracing is active for the lamp, it casts the bounded triangle shadow ray from the lamp toward the shaded point first (`lampVisits` steps: 128 on standard, 512 on film); a front-face hit immediately shadows the point without walking the box hierarchy, while back faces of closed models are passed so a lamp inside a closed housing still shines out of it. If no static triangle blocks the ray, a single loop walks the box proxy hierarchy (up to `proxyLampVisits` steps on interactive profiles: 256 on standard, 192 on compact, uncapped on film), skipping covered leaves and fully covered subtrees.
+
+In crowded clusters of proxy-shadowed lights, interactive draws keep triangle tracing for at most two active proxy lights per light-cluster cell (ranked by power times radius; lights that miss the top two in their own home cell or every cell they touch drop to box-proxy visibility). Forward shading also skips triangle and proxy tracing when a lamp's unshadowed irradiance is visually negligible relative to the pixel's direct and bounce lighting (diagnostic views keep full tracing so `lampIrradiance` and the path-traced reference match). Forward shading, fog and the probe update all use this visibility. Lamps with shadow maps keep them; the maps already see the real triangles.
 
 ## Path-traced reference
 

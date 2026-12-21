@@ -46,12 +46,12 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
     loop{
         if i>=f.counts.y{break;}
         let node=nodes[i];
+        if traced&&node.reflectance.w<0.{i=u32(node.lo.w);continue;}
         let a=(node.lo.xyz-o)*inv;let b=(node.hi.xyz-o)*inv;
         let c=min(a,b);let e=max(a,b);
         let entry=max(c.x,max(c.y,c.z));let exit=min(e.x,min(e.y,e.z));
         if entry>h.d||exit<max(.009,entry){i=u32(node.lo.w);continue;}
         if node.hi.w>0.{
-           if traced&&node.reflectance.w<0.{i++;continue;}
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
            if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}

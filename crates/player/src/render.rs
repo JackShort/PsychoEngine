@@ -944,7 +944,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           exposure_ctrl:grade.auto_exposure_params(),
           prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
           motion_ctrl:if offline||stereo||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)},
-          shading:[quality.features,0,0,0],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
+          shading:[quality.features,0,quality.mesh_lamp_visits,quality.proxy_lamp_visits],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
           inv_clip:if camera.film_clip.is_some(){cinema::inverse_clip(view,proj,jitter,eye,near,far)}else{clip.inverse()},
           sun_near:shadow_matrix(center,sun_position,near_size,shadows),
@@ -1054,7 +1054,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let actors=r.cast.proxies.iter().map(|b|{let (lo,hi)=(Vec4::from_array(b.min).truncate(),Vec4::from_array(b.max).truncate());
           crate::shadows::Caster{center:(lo+hi)*0.5,radius:(hi-lo).length()*0.5,stamp:0}}).collect::<Vec<_>>();
       let wind=r.world.shadow_count>0&&f.weather.x!=0.;
-      r.local.prepare(&self.device,&self.queue,&mut f,lights,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights());
+      r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights(),offline);
       let shadow_state=r.world.shadow_state(&r.cast,&frustums,f.weather.x,camera.seconds);
       r.distant.prepare(&self.device,&self.queue,&mut f,&mut r.shadow,quality.cascades,&frustums,sun_position,&shadow_state,reset||offline,offline,skip_maps);
       r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
@@ -1148,6 +1148,24 @@ impl Renderer{
       };
       let mut clusters=self.steady.transport.clusters.report();
       clusters["enabled"]=json!(self.quality.has(quality::LIGHT_CLUSTERS));
+      clusters["proxyLampVisits"]=json!(self.quality.proxy_lamp_visits);
+      let mut fallback_lamps=[false;crate::lighting::clusters::MAX_LAMPS];
+      for e in &self.steady.local.plan.entries{
+          if !e.valid&&e.key.lamp<fallback_lamps.len(){fallback_lamps[e.key.lamp]=true;}
+      }
+      let traced_active=self.quality.has(quality::MESH_TRACING)&&self.steady.transport.traced.tree>0;
+      let telemetry=self.steady.transport.clusters.shadow_telemetry(
+          &self.steady.local.plan.modes,
+          &self.steady.transport.bright,
+          self.quality.has(quality::LOCAL_MAPS),
+          &fallback_lamps,
+          self.steady.transport.nodes.len(),
+          self.steady.transport.traced.rows,
+          traced_active,
+      );
+      if let (Some(dst),Some(src))=(clusters.as_object_mut(),telemetry.as_object()){
+          for (k,v) in src{dst.insert(k.clone(),v.clone());}
+      }
       // Lamps are evaluated inside these passes, so compare them between
       // a draw with clusters and one that requests the fixed grid.
       let recent=|i:usize|self.clock.as_ref().and_then(|c|c.recent_pass(i));

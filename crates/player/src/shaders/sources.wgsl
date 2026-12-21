@@ -96,7 +96,7 @@ fn lamp_profile(light:OESceneLamp,wi:vec3f)->vec3f{
 }
 fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd)*lamp_profile(light,wi);}
 fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
-    return lamp_visibility(index,light,p,n,false);
+    return lamp_visibility(index,light,p,n,false,true);
 }
 // Native local shadow maps: tiles of one depth atlas and a directory of
 // views, which shadows.rs fills each frame. The plugin ABI reads its own
@@ -218,7 +218,7 @@ fn lamp_soft(view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f
 // atlas; `soft` allows the contact-hardening filter, which fog and probe
 // updates skip. Everything else traces the proxy hierarchy, and the traced
 // triangles where they cover proxies.
-fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool)->f32{
+fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mesh:bool)->f32{
     let mode=oe_face_entries(index)>>24u;
     if mode==2u{return 1.;}
     let origin=light.pos_radius.xyz;
@@ -245,5 +245,5 @@ fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool)->f32{
         }
     }
     let start=p+n*.025;
-    return traced_proxy_visibility(start,origin-start);
+    return traced_proxy_visibility(start,origin-start,allow_mesh&&mode!=3u);
 }

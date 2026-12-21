@@ -1,7 +1,8 @@
-//! Score candidate cuts by surface area for scenes with many rotated pieces.
-//! This only reorders leaves. No simplified boxes replace the submitted ones.
+//! Score candidate cuts by surface area over centroid bounds so dense
+//! clusters and large outliers split cleanly. This only reorders leaves.
+//! No simplified boxes replace the submitted ones.
 use super::{BoxProxy, Vec3, mid};
-const N: usize = 8;
+const N: usize = 12;
 
 #[derive(Clone, Copy)]
 struct Bin {
@@ -17,38 +18,58 @@ impl Bin {
         count: 0,
     };
     fn union(&mut self, other: Self) {
+        if other.count == 0 {
+            return;
+        }
         self.lo = self.lo.min(other.lo);
         self.hi = self.hi.max(other.hi);
         self.count += other.count;
     }
     fn cost(self) -> f32 {
+        if self.count == 0 {
+            return 0.;
+        }
         let v = self.hi - self.lo;
         (v.x * v.y + v.y * v.z + v.z * v.x) * self.count as f32
     }
 }
 
-pub(super) fn split(leaves: &mut [BoxProxy], lo: Vec3, hi: Vec3) -> Option<usize> {
+pub(super) fn split(leaves: &mut [BoxProxy], _lo: Vec3, _hi: Vec3) -> Option<usize> {
     if leaves.len() < 4 {
         return None;
     }
-    let scale = Vec3::splat(N as f32) / (hi - lo).max(Vec3::splat(0.001));
+    let mut c_lo = Vec3::splat(f32::MAX);
+    let mut c_hi = -c_lo;
+    for b in leaves.iter() {
+        let c = mid(b);
+        c_lo = c_lo.min(c);
+        c_hi = c_hi.max(c);
+    }
+    let extent = c_hi - c_lo;
     let mut bins = [[Bin::EMPTY; N]; 3];
+    let scale = Vec3::from_array(std::array::from_fn(|a| {
+        if extent[a] > 1e-6 { N as f32 / extent[a] } else { 0. }
+    }));
     for b in leaves.iter() {
         let item = Bin {
             lo: Vec3::from_slice(&b.min),
             hi: Vec3::from_slice(&b.max),
             count: 1,
         };
-        let slot = (mid(b) - lo) * scale;
+        let slot = (mid(b) - c_lo) * scale;
         for a in 0..3 {
+            if scale[a] == 0. {
+                continue;
+            }
             bins[a][(slot[a] as usize).min(N - 1)].union(item);
         }
     }
     let mut best = f32::INFINITY;
     let mut chosen = None;
-    // Bound depth even for very large, thin or overlapping shapes.
-    let minimum = leaves.len().div_ceil(8);
     for (axis, mut row) in bins.into_iter().enumerate() {
+        if scale[axis] == 0. {
+            continue;
+        }
         let mut right = [Bin::EMPTY; N];
         right[N - 1] = row[N - 1];
         for k in (1..N - 1).rev() {
@@ -59,7 +80,7 @@ pub(super) fn split(leaves: &mut [BoxProxy], lo: Vec3, hi: Vec3) -> Option<usize
         for k in 1..N {
             let left = row[k - 1];
             row[k].union(left);
-            if left.count < minimum || right[k].count < minimum {
+            if left.count == 0 || right[k].count == 0 {
                 continue;
             }
             let cost = left.cost() + right[k].cost();
@@ -72,13 +93,13 @@ pub(super) fn split(leaves: &mut [BoxProxy], lo: Vec3, hi: Vec3) -> Option<usize
     let (axis, cut, expected) = chosen?;
     let mut left = 0;
     for i in 0..leaves.len() {
-        let slot = (mid(&leaves[i])[axis] - lo[axis]) * scale[axis];
-        if slot < cut as f32 {
+        let slot = (((mid(&leaves[i])[axis] - c_lo[axis]) * scale[axis]) as usize).min(N - 1);
+        if slot < cut {
             leaves.swap(i, left);
             left += 1;
         }
     }
-    if left != expected {
+    if left == 0 || left == leaves.len() || left != expected {
         return None;
     }
     Some(left)
