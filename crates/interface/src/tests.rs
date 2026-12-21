@@ -385,3 +385,40 @@ fn vm_cache_skip_keeps_model_fresh_for_snapshot_inspect_and_replace() {
     s.replace(&hot).unwrap();
     assert_eq!(s.tree.get("secret").unwrap().text, "1");
 }
+
+#[test]
+fn reconcile_re_resolves_when_hover_clears_without_focus_change() {
+    let pkg = build(&json!({
+        "jsx": r#"
+function view(u){
+    return <screen id="s">
+        <button id="keep" onPress="k">Keep</button>
+        <button id="target" disabled={u.game.off} onPress="t">Target</button>
+    </screen>
+}
+"#,
+        "initial": {},
+        "css": r#"
+screen{flex-direction:column;width:400px;height:200px;gap:10px}
+button{width:120px;height:40px;background:#111111;color:#ffffff}
+#target:hover{background:#ee2222}
+"#
+    }));
+    let mut s = Surface::load(&pkg).unwrap();
+    let vp = Viewport::default();
+    s.update(&json!({"off": false}), vp.clone(), 0., None).unwrap();
+    let c = s.tree.get("target").unwrap().bounds.center();
+    s.event(&json!({"type": "pointermove", "x": c.x, "y": c.y})).unwrap();
+    s.update(&json!({"off": false}), vp.clone(), 16., None).unwrap();
+    assert!(s.tree.get("target").unwrap().paint.bg[0] > 0.5);
+    assert_eq!(s.router.input.focus, "keep");
+
+    // Disabling #target clears hover while focus remains on #keep; :hover style must clear in the same frame.
+    s.update(&json!({"off": true}), vp, 32., None).unwrap();
+    assert_eq!(s.router.input.hover, "");
+    assert_eq!(s.router.input.focus, "keep");
+    assert!(
+        s.tree.get("target").unwrap().paint.bg[0] < 0.2,
+        "disabled target retained stale :hover paint"
+    );
+}

@@ -596,11 +596,11 @@ impl Surface {
                 self.last_resolve_input = Some(resolve_input);
             }
         }
-        let prior = self.router.input.focus.clone();
+        let prior = ResolveInputKey::of(&self.router.input);
         self.router.reconcile(&self.tree);
-        if prior != self.router.input.focus {
+        let reconciled = ResolveInputKey::of(&self.router.input);
+        if prior != reconciled {
             self.state_version = self.state_version.wrapping_add(1);
-            let resolve_input = ResolveInputKey::of(&self.router.input);
             self.tree.resolve_with_diegetic(
                 &mut self.package,
                 &self.root,
@@ -611,7 +611,7 @@ impl Surface {
                 matrix,
                 self.diegetic.as_ref(),
             )?;
-            self.last_resolve_input = Some(resolve_input);
+            self.last_resolve_input = Some(reconciled);
         }
         self.tree.time = time;
         self.last_ms = time;
