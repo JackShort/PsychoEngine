@@ -151,8 +151,12 @@ export class Resolution {
     const timed=this.gpu.length>=24
     const fallback=!timed&&this.intervals.length>=48&&
       (device?.timestampsAvailable===false||frame-this.seen>110)
+    const atFloor=this.scale<=this.floor+1e-6
     const memory=bytes>this.memoryBudget
-    if(!memory&&!timed&&!fallback)return
+    // Only trigger immediate memory-only backoff while scale can still drop.
+    // Once at floor, wait for a full timing window so memory pressure never
+    // wipes GPU samples before the relief ladder can evaluate them.
+    if(!(memory&&!atFloor)&&!timed&&!fallback)return
     const xs=this.gpu.sort((a,b)=>a-b)
     const p90=timed?xs[Math.ceil(.90*xs.length)-1]:null
     const drops=this.intervals.length?this.intervals.filter(t=>t>1.42*this.ms).length/this.intervals.length:null
@@ -174,7 +178,6 @@ export class Resolution {
     this.gpu=[]
     this.intervals=[]
     this.windows++
-    const atFloor=this.scale<=this.floor+1e-6
     if(this.relief.active){
       const reliefChange=this.relief.evaluate({frame,p90,samples:xs.length,drops,memory,timed,atFloor:true,gpuBudget:this.gpuBudget,interval})
       this.fast=this.slow=0

@@ -202,3 +202,20 @@ test('fixed scale, light load, missing timestamps and compact ladder obey invari
   assert.equal(qc.evaluate({frame:64,p90:80,samples:32,drops:0,memory:false,timed:true,atFloor:false,gpuBudget:12,interval:16.7}),undefined)
   assert.equal(qc.tier,0)
 })
+test('memory pressure at floor scale does not starve per-frame GPU relief windows',()=>{
+  const r=new Resolution('standard')
+  const overMem=r.memoryBudget+16*1048576
+  let frame=0,demoted=null
+  // Drive per-frame updates (1 GPU sample/frame) while simultaneously over memory budget.
+  for(let i=0;i<90;i++){
+    frame++
+    const gpu=new Float64Array(12)
+    gpu[0]=frame
+    gpu[1]=30
+    const ch=r.update({frame,bytes:overMem,gpu,renderer:'spatial',device:{timestampsAvailable:true}},60)
+    if(ch?.kind==='relief')demoted=ch
+  }
+  assert.equal(r.scale,r.floor)
+  assert.ok(demoted,'expected relief demotion despite sustained memory pressure at floor')
+  assert.equal(r.relief.tier,1)
+})
