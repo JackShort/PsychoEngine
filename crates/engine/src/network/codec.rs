@@ -203,12 +203,14 @@ impl BinaryEntityDelta {
             return None;
         }
         let pos = if mask & BIT_POS != 0 {
-            if let Some(p) = prev {
-                let d = [
-                    ent.pos[0].wrapping_sub(p.pos[0]),
-                    ent.pos[1].wrapping_sub(p.pos[1]),
-                    ent.pos[2].wrapping_sub(p.pos[2]),
-                ];
+            if let Some(p) = prev
+                && let (Some(dx), Some(dy), Some(dz)) = (
+                    ent.pos[0].checked_sub(p.pos[0]),
+                    ent.pos[1].checked_sub(p.pos[1]),
+                    ent.pos[2].checked_sub(p.pos[2]),
+                )
+            {
+                let d = [dx, dy, dz];
                 let delta_mag: i64 = d.iter().map(|&v| i64::from(v).abs()).sum();
                 let abs_mag: i64 = ent.pos.iter().map(|&v| i64::from(v).abs()).sum();
                 if delta_mag < abs_mag {
@@ -791,5 +793,41 @@ mod tests {
         .expect("clearing last component must emit a delta");
         assert_ne!(delta.field_mask & BIT_COMPONENTS, 0);
         assert_eq!(delta.components_json.as_deref(), Some(b"{}".as_slice()));
+    }
+
+    #[test]
+    fn wide_position_jump_falls_back_to_absolute_position() {
+        let base = QuantizedEntity {
+            net_id: 1,
+            id: "hero".into(),
+            pos: [0, 147_520_000, 147_480_000],
+            rot: 0,
+            scale: [1000, 1000, 1000],
+            visible: true,
+            clip: String::new(),
+            seconds_ms: 0,
+            tint: [255, 255, 255],
+            emission: 256,
+            opacity: 255,
+            parent_net_id: 0,
+            parent_id: None,
+            components: BTreeMap::new(),
+            state_hash: 1,
+            last_changed_tick: 1,
+            sleeping: false,
+            slab_offset: 0,
+            slab_len: 0,
+        };
+        let mut moved = base.clone();
+        moved.pos = [0, -2_000_000_000, 147_480_000];
+        let delta = BinaryEntityDelta::from_quantized(&moved, Some(&base), None, None)
+            .expect("wide jump must emit delta");
+        assert_ne!(delta.field_mask & BIT_POS, 0);
+        assert_eq!(
+            delta.field_mask & BIT_POS_DELTA,
+            0,
+            "overflowing i32 position diff must not use BIT_POS_DELTA"
+        );
+        assert_eq!(delta.pos, moved.pos);
     }
 }
