@@ -373,3 +373,12 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
 - Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
 - Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 
+
+## Local moving reference frames (`frame`)
+
+Attach dynamic or kinematic bodies to a moving, spinning, or tilted vehicle/ship/lift interior by setting `Body.frame` to the frame body's ID (or dynamically via `actors[id].frame = "ship"` / `BodyAction::Frame(Some("ship"))`, and `null` / `Frame(None)` to disembark back into world space while preserving momentum).
+
+- **Local SE(3) transport**: Kinematic characters (`moveAndSlide`) and dynamic rigid bodies inside a frame are rigidly transported with the frame's translation and rotation every tick — even while airborne mid-jump — eliminating centrifugal drift and bulkhead lag at high ship speeds.
+- **Frame-local gravity & sleep**: Dynamic bodies inside a frame integrate gravity in the frame's local basis (`frame.rotation * gravity`), damp velocities relative to the frame, and enter sleep cleanly while resting on a moving or banked deck.
+- **Character controller flags**: Set `localSpace: true` on `moveAndSlide` to interpret `displacement` in the frame's local axes (with deck up `frame.rotation * Y` used for walkability, stepping, and snapping), and `carryRotation: true` to rotate character facing alongside the frame (also applied automatically while inside a `frame`).
+- **Validation**: Static bodies cannot join a frame, self-references and chained frames (`A -> B -> C`) are rejected, and removing a frame body cleanly releases its passengers back to world space.

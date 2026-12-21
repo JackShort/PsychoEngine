@@ -79,3 +79,11 @@ The test inspects committed navigation through MCP, restores native checkpoints 
 In the 360-tick fixture the courier climbed 0.60 m with a short downhill section. It spent 57 ticks riding and missed support on zero ticks. The sensor fired at tick 225, the obstructed route appeared on tick 226, the route cleared on tick 252 and arrival was observed on tick 356.
 
 The behavior also probed 64 remote sensors' layer. Its 2,160 immediate items triggered 3,020 physical scans, including controller subqueries. A lazily built tree reduced candidate visits from a full-scan baseline of 211,400 to 4,661, with 40,792 bounds checks. These are counts of work in this fixture. Construction cost, shape complexity and the density of nearby candidates affect actual frame times.
+
+
+## Spatial Audits (`scene.audit`) and Causal Inspection (`play.why`)
+
+Outside gameplay scripts, agents and CLI/MCP callers can run higher-level semantic queries without writing ray loops or guessing from screenshots:
+
+- **`scene.audit`** (authored revision or live `run`): checks enabled solid bodies for `floating` gaps above support, collider `overlaps` (including static-static intersections), `clearance` sweeps along paths or doorways, `sightlines` between entities/points, and batch navigation `reachability`. Returns `ok: boolean`, per-check findings, summary counts, and plain-English `issues`.
+- **`play.why`** (live `run` + actor `id`): synthesizes one causal explanation for why an actor stopped, collided, failed to navigate, missed a target, or made an NPC decision — combining physics `grounded`/`support`/`frame`/`movement` blockers, active `contacts`, `navigation` follower status, `npc` perception `probes`/`facts`/`policy`/decision `traces`, and optional explicit `target`/`targets` sightline probes.

@@ -206,12 +206,16 @@ fn write_body_fields<'a>(
     let vel = vec3_val(cx, body.velocity);
     let ang = vec3_val(cx, body.angular_velocity);
     let support = opt_str_val(cx, body.support.as_deref());
+    let frame = opt_str_val(cx, body.frame.as_deref());
     set(cx, obj, "velocity", vel)?;
     set(cx, obj, "angularVelocity", ang)?;
     set(cx, obj, "enabled", Val::bool(body.enabled))?;
     set(cx, obj, "sleeping", Val::bool(body.sleeping))?;
     set(cx, obj, "grounded", Val::bool(body.grounded))?;
     set(cx, obj, "support", support)?;
+    if body.frame.is_some() {
+        set(cx, obj, "frame", frame)?;
+    }
     if let Some(mv) = &body.movement {
         let v = json_val(cx, &json!(mv))?;
         set(cx, obj, "movement", v)?;
@@ -531,7 +535,7 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
                             }
                         }
                         "velocity" | "angularVelocity" | "enabled" | "sleeping" | "grounded"
-                        | "support" | "movement" | "wheels" | "mass" | "inertia"
+                        | "support" | "frame" | "movement" | "wheels" | "mass" | "inertia"
                         | "inertiaOrientation" | "centerOfMass" | "worldCenterOfMass"
                         | "autoInertia" => {
                             if let Some(body) = scene.physics.pose(id) {
@@ -614,6 +618,10 @@ fn write_single_body_field<'a>(
         "support" => {
             let v = opt_str_val(cx, body.support.as_deref());
             set(cx, obj, "support", v)?;
+        }
+        "frame" => {
+            let v = opt_str_val(cx, body.frame.as_deref());
+            set(cx, obj, "frame", v)?;
         }
         "movement" => {
             if let Some(mv) = &body.movement {

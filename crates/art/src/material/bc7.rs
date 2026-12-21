@@ -166,12 +166,15 @@ fn encode_block(pixels: &[[u8; 4]; 16]) -> [u8; 16] {
     // Only evaluate Mode 5 when alpha varies alongside RGB (cutouts, metallic masks).
     let rgb_span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
     let alpha_span = hi[3] - lo[3];
+    #[cfg(not(fault = "bc7_skip_mode5_alpha"))]
     if alpha_span > 8 && rgb_span > 4 {
         let (m5, err5) = encode_mode5(pixels, lo, hi, sum);
         if err5 < err6 {
             return m5;
         }
     }
+    #[cfg(fault = "bc7_skip_mode5_alpha")]
+    let _ = (alpha_span, rgb_span);
     m6
 }
 

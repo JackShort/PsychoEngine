@@ -54,6 +54,11 @@ const NO_LAYER: u32 = material::MAX_LAYERS as u32;
 /// leaves `meta[0] == root.tag`.
 pub(crate) const TAG_MASK: u32 = 0x00ff_ffff;
 fn pack_tag_wetness(tag: u32, wetness: f32) -> u32 {
+    #[cfg(fault = "wetness_ignore_material")]
+    let wetness = {
+        let _ = wetness;
+        1.0_f32
+    };
     let dry = ((1. - wetness.clamp(0., 1.)) * 255.).round() as u32;
     (tag & TAG_MASK) | (dry << 24)
 }
@@ -1155,6 +1160,7 @@ impl Planner {
                     let (matrix, b, offset) = current[i];
                     let old = if reset { matrix } else { part.previous[i] };
                     part.previous[i] = matrix;
+                    #[cfg(not(fault = "section_mask_ignore_hide"))]
                     if i < 32 && (section_mask & (1u32 << i)) == 0 {
                         continue;
                     }
@@ -1360,6 +1366,9 @@ impl Planner {
                         // Foliage does not read roughness/IOR bits (18..32); reserve them for wind.
                         shading_bits &= 0x0003_ffff;
                     }
+                    #[cfg(fault = "foliage_wind_skip_pack")]
+                    let wind_bits = 0u32;
+                    #[cfg(not(fault = "foliage_wind_skip_pack"))]
                     let wind_bits = wind_cfg.map_or(0, |w| w.pack());
                     let object = Object {
                         current: rows(matrix),

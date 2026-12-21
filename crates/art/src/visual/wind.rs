@@ -91,6 +91,11 @@ impl Wind {
 
 /// Encode a bend weight in `0..=1` into the spare `normal[3]` signed byte (`0..=127`).
 pub fn encode_weight(weight: f32) -> i8 {
+    #[cfg(fault = "wind_weight_zero")]
+    {
+        let _ = weight;
+        return 0;
+    }
     if !weight.is_finite() || weight <= 0. {
         return 0;
     }
@@ -185,5 +190,14 @@ mod tests {
         let b = displace(Vec3::new(11., 5., 2.), Vec3::new(10., 0., 0.), 1., cfg, 1.5, 4.2);
         assert!(a.length() > 0.02, "expected visible foliage sway, got {a:?}");
         assert!(a.distance(b) > 0.01, "neighboring trees should vary spatially: {a:?} vs {b:?}");
+    }
+
+    #[test]
+    fn encode_weight_preserves_leaf_sway_range() {
+        assert_eq!(encode_weight(0.0), 0);
+        assert_eq!(encode_weight(-0.5), 0);
+        assert_eq!(encode_weight(1.0), 127);
+        let mid = decode_weight(encode_weight(0.5));
+        assert!((mid - 0.5).abs() < 0.01, "expected ~0.5 after round-trip, got {mid}");
     }
 }

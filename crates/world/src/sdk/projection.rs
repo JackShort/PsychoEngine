@@ -96,6 +96,7 @@ impl ActorView {
                         | "enabled"
                         | "movement"
                         | "support"
+                        | "frame"
                         | "sleeping"
                         | "wheels"
                         | "navigation"

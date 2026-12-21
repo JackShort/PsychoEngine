@@ -544,10 +544,16 @@ pub(super) fn solve(
         if sensor {
             continue;
         }
-        if b.body.kind == BodyKind::Kinematic && (b.v != V::ZERO || b.w != V::ZERO) {
+        if b.body.kind == BodyKind::Kinematic
+            && (b.v != V::ZERO || b.w != V::ZERO)
+            && a.frame != Some(j)
+        {
             a.wake();
         }
-        if a.body.kind == BodyKind::Kinematic && (a.v != V::ZERO || a.w != V::ZERO) {
+        if a.body.kind == BodyKind::Kinematic
+            && (a.v != V::ZERO || a.w != V::ZERO)
+            && b.frame != Some(i)
+        {
             b.wake();
         }
         let resting = (!a.dynamic() || a.sleeping) && (!b.dynamic() || b.sleeping);
@@ -571,8 +577,8 @@ pub(super) fn solve(
             if solve {
                 contacts.push(ContactRow::new(pair, a, b, contact, closing));
             } else {
-                a.mark_support(j, contact.n.y);
-                b.mark_support(i, -contact.n.y);
+                a.mark_support(j, contact.n.dot(a.up));
+                b.mark_support(i, (-contact.n).dot(b.up));
             }
         }
     }
@@ -650,9 +656,9 @@ pub(super) fn solve(
         let (i, j) = contact.pair;
         let (a, b) = pair_mut(bodies, contact.pair);
         if contact.normal.axis.speed(a, b) <= 0.10 {
-            let y = contact.normal.axis.n.y;
-            a.mark_support(j, y);
-            b.mark_support(i, -y);
+            let n = contact.normal.axis.n;
+            a.mark_support(j, n.dot(a.up));
+            b.mark_support(i, (-n).dot(b.up));
         }
         if let Some(obs) = seen.0.get_mut(&contact.pair) {
             obs.impulse += contact.normal.impulse;

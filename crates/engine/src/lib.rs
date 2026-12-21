@@ -12,6 +12,7 @@ pub mod error;
 pub mod source;
 pub mod store;
 pub mod author;
+pub mod audit;
 pub mod geometry;
 pub mod navigation;
 pub mod plugins;

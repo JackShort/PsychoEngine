@@ -216,6 +216,17 @@ pub(super) fn apply(entry: &mut Entry, action: BodyAction, plane: Option<Plane>)
             }
             controller = Some(request);
         }
+        Frame(frame) => {
+            if body.kind == BodyKind::Static {
+                return Err("Static bodies cannot ride a moving reference frame".into());
+            }
+            if let Some(fid) = &frame
+                && !valid_id(fid)
+            {
+                return Err(format!("Invalid reference frame identifier {fid:?}"));
+            }
+            pose.frame = frame;
+        }
         Enabled(enabled) => {
             pose.enabled = enabled;
             pose.movement = None;

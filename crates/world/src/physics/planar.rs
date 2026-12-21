@@ -131,7 +131,7 @@ impl Plane {
             }
             MoveAndSlide(m) => self.linear(m.displacement),
             Wheel(_) => Err("wheel suspension requires 3D physics".into()),
-            MassProperties(_) | Enabled(_) | Wake => Ok(()),
+            MassProperties(_) | Frame(_) | Enabled(_) | Wake => Ok(()),
         }
     }
     /// Polar moment about the normal for uniform areal density.

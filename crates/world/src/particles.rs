@@ -365,6 +365,10 @@ impl EmitterTrail {
             self.carry = 0.;
         }
 
+        #[cfg(fault = "emitter_ignore_world_space")]
+        for old in &mut self.samples {
+            old.position = position;
+        }
         let sample = TrailSample {
             tick,
             position,

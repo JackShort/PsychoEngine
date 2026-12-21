@@ -31,12 +31,20 @@ pub fn link_ray_query(src: &str) -> String {
 }
 
 pub fn image_formation() -> String {
+    let screen = include_str!("shaders/screen.wgsl");
+    #[cfg(fault = "lightning_solid_wash")]
+    let screen_owned = screen.replace(
+        "if f.storm.y>0. && !solid && !water_hit && air_limit>0. {",
+        "if f.storm.y>0. {",
+    );
+    #[cfg(fault = "lightning_solid_wash")]
+    let screen = screen_owned.as_str();
     [
         NATIVE_LOCAL,
         include_str!("shaders/air.wgsl"),
         world::water::WGSL,
         include_str!("shaders/water.wgsl"),
-        include_str!("shaders/screen.wgsl"),
+        screen,
     ]
     .join("\n")
 }

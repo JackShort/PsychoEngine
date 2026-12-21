@@ -939,6 +939,7 @@ pub fn import_subtree(state: &mut State, subtree: &WorldSubtree) -> Result<()> {
             sleeping: false,
             grounded: false,
             support: None,
+            frame: None,
             movement: None,
             wheels: Vec::new(),
         };

@@ -169,6 +169,13 @@ impl Service{
                 let p=store::read(&db.sql,&rev)?;
                 crate::ui::inspect(&db,&p,&rev,op,&a,Some(run))
             },
+            "scene.audit" if a.opt("run").is_some()=>{
+                s.require("execute")?;
+                let (rev,run)=runner::read_only_take(&db,&s,a.text("run")?)?;
+                ensure!(a.opt("revision").is_none_or(|r|r==rev),"requested revision does not match run");
+                let p=store::read(&db.sql,&rev)?;
+                crate::audit::scene_audit(&p,&rev,&a,Some(run))
+            },
             "npc.spots" if a.opt("run").is_some()=>{
                 s.require("execute")?;
                 let (rev,run)=runner::read_only_take(&db,&s,a.text("run")?)?;
@@ -205,7 +212,7 @@ impl Service{
             "qa.playtest"=>runner::qa_playtest(&db,&s,&a),
             "profile.triage"=>runner::profile_triage(&db,&s,&a),
             _ if cmd.effect=="run"=>runner::mutate(&db,&s,op,&a),
-            _ if op.starts_with("run.")||matches!(op,"journey.inspect"|"physics.query"|"navigation.query"|"water.query"|"play.inspect"|"play.actors"|"play.bindings")||op.starts_with("battle.")&&cmd.effect=="read"||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
+            _ if op.starts_with("run.")||matches!(op,"journey.inspect"|"physics.query"|"navigation.query"|"water.query"|"play.inspect"|"play.actors"|"play.bindings"|"play.why")||op.starts_with("battle.")&&cmd.effect=="read"||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
             _ if matches!(cmd.effect,"edit"|"preview")=>{
                 db.edit(&s,op,&a,|p|match op{
                     "ui.set"=>crate::ui::set(p,&a),
@@ -307,6 +314,7 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         }
         _ if op.starts_with("ui.")=>crate::ui::inspect(db,p,rev,op,a,None),
         "scene.query"=>author::query(p,rev,a),
+        "scene.audit"=>crate::audit::scene_audit(p,rev,a,None),
         "navigation.path"=>runner::path(crate::levels::scope(p,a)?.as_ref(),a),
         _ if op.starts_with("navigation.")=>crate::navigation::authored(p,rev,op,a),
         "terrain.sample"=>runner::terrain(crate::levels::scope(p,a)?.as_ref(),a),

@@ -37,10 +37,9 @@ interface WheelContact { hit:SceneHit|null, center:Vec3, compression:number, for
 interface MassProperties { mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, autoInertia?:boolean, keep?:"velocity"|"momentum" }
 type BodyAction = {type:"massProperties",value:MassProperties} | {type:"velocity"|"angularVelocity"|"impulse"|"angularImpulse"|"force"|"torque", value:Vec3}
   | {type:"rotation", value:Quat} | {type:"teleport"|"kinematicTarget", value:{translation:Vec3,rotation:Quat}}
-  | {type:"moveAndSlide", value:CharacterMove} | {type:"enabled", value:boolean} | {type:"wake"}
+  | {type:"moveAndSlide", value:CharacterMove} | {type:"frame", value:string|null} | {type:"enabled", value:boolean} | {type:"wake"}
   | {type:"impulseAt",value:{point:Vec3,impulse:Vec3}} | {type:"forceAt",value:{point:Vec3,force:Vec3}}
   | {type:"wheel",value:WheelAction}
-  | {type:"frame",value:string|null}
 interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, centerOfMass:Vec3, worldCenterOfMass?:Vec3, autoInertia:boolean, velocity:Vec3, angularVelocity:Vec3, grounded:boolean, enabled:boolean, sleeping:boolean, support:string|null, frame?:string|null, movement?:Movement, wheels?:WheelContact[], navigation?:NavigationTrack }
 interface RouteTicket { meshRevision:string, navigationRevision:string, profile:string, actor?:string, cells:number[], links:Record<string,number>, to:Vec3 }
 interface RouteLink { index:number, id:string, kind:"passage"|"door"|"platform", body:string|null, reverse:boolean, ride:{board:Vec3,exit:Vec3,tolerance:number}|null }

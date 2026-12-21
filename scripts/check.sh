@@ -5,6 +5,8 @@
 #   ./scripts/check.sh              # Tier 1: fast CPU checks (default)
 #   ./scripts/check.sh --fast       # Tier 1: clippy correctness, Rust tests, CPU Node + Python suites, privacy
 #   ./scripts/check.sh --verify     # Run isolated verify/ PBT + stateful MBT workspace (fmt, clippy -D warnings, tests)
+#   ./scripts/check.sh --faults     # Mutation-testing guard: verify every #[cfg(fault = "...")] breaks its test
+#   ./scripts/check.sh --tasks      # Hidden-test benchmark proof: confirm every tasks/* check fails before & passes after solution.psy
 #   ./scripts/check.sh --headless   # Tier 1 + verify/ + release build + core headless CLI/daemon/Wasm checks
 #   ./scripts/check.sh --gpu        # Tier 3: hardware WebGPU / Playwright browser checks
 #   ./scripts/check.sh --strict-lint # Full workspace cargo fmt --check + cargo clippy -D warnings report
@@ -100,17 +102,34 @@ run_strict_lint() {
   ./scripts/with-env cargo clippy --locked --workspace --all-targets -- -D warnings
 }
 
+run_faults() {
+  echo "==> [faults] planted fault mutation check"
+  shift_flag="${2:-}"
+  if [ "$shift_flag" = "--no-gpu" ]; then
+    python3 -B scripts/check-faults.py --no-gpu
+  else
+    python3 -B scripts/check-faults.py
+  fi
+}
+
+run_tasks() {
+  echo "==> [tasks] hidden-test benchmark proof"
+  python3 -B scripts/tasks.py prove all
+}
+
 case "$mode" in
   --fast) run_fast ;;
   --verify) run_verify ;;
+  --faults) run_faults "$@" ;;
+  --tasks) run_tasks ;;
   --headless) run_headless ;;
   --gpu) run_gpu ;;
   --strict-lint) run_strict_lint ;;
   -h|--help)
-    sed -n '2,10p' "$0"
+    sed -n '2,12p' "$0"
     ;;
   *)
-    echo "Unknown mode: $mode (use --fast, --verify, --headless, --gpu, or --strict-lint)" >&2
+    echo "Unknown mode: $mode (use --fast, --verify, --faults, --tasks, --headless, --gpu, or --strict-lint)" >&2
     exit 2
     ;;
 esac

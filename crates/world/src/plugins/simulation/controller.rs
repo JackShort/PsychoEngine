@@ -113,6 +113,7 @@ impl Call<'_> {
                 max_slides: u8::try_from(q.max_slides)
                     .map_err(|_| "move expects max_slides in 1..8")?,
                 carry: q.flags & w::MOVE_CARRY != 0,
+                ..Default::default()
             };
             motion.validate()?;
             self.effects

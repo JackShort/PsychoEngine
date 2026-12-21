@@ -89,7 +89,7 @@ pub fn component(name:&str)->Result<Value>{
             "linearDamping":range(0.,1000.,"per second"),"angularDamping":range(0.,1000.,"per second"),"friction":range(0.,8.,"coefficient"),"restitution":range(0.,1.,"coefficient"),"buoyancy":range(0.,100.,"multiplier"),
             "terrain":{"type":"boolean"},"enabled":{"type":"boolean"},"sensor":{"type":"boolean"},"layer":{"type":"integer","minimum":1,"maximum":u32::MAX},"mask":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "lockRotation":{"type":"boolean"},"canSleep":{"type":"boolean"},"ccd":{"type":"boolean"},
-            "frame":{"type":["string","null"],"description":"Optional moving reference frame entity ID (ship, lift, train). Dynamic and kinematic bodies inside a frame simulate in its local SE(3) basis and deck gravity."},
+            "frame":{"type":["string","null"],"description":"Optional moving reference frame entity ID (ship, lift, train). Dynamic and kinematic bodies inside a frame simulate in its local SE(3) basis and local gravity."},
             "surface":{"type":["string","null"],"minLength":1,"maxLength":64,"description":"Optional physical surface identifier (1–64 ASCII alphanumeric, '-', '_' or '.') reported on physics query hits unless overridden per part or triangle."},
             "partSurfaces":{"type":"array","maxItems":16,"items":{"type":["string","null"],"minLength":1,"maxLength":64},"description":"Optional per-part surface overrides for compound shapes (length must match shape.parts; null falls back to surface)."},
             "surfaces":{"type":"array","maxItems":65535,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Optional surface palette for mesh shapes indexed by triangleSurfaces."},

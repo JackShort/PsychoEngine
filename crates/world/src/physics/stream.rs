@@ -31,6 +31,9 @@ impl Physics {
                 pose.support = None;
                 pose.grounded = false;
             }
+            if pose.frame.as_deref() == Some(id) {
+                pose.frame = None;
+            }
             if let Some(m) = &mut pose.movement {
                 m.hits.retain(|h| h.id != id);
                 if m.support.as_deref() == Some(id) {

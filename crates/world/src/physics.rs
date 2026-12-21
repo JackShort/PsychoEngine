@@ -221,6 +221,10 @@ pub struct Body {
     /// Optional per-vertex UV coordinates for `Shape::Mesh` (length == `vertices.len()`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uvs: Vec<[f32; 2]>,
+    /// Optional ID of a moving reference frame body (ship, lift, train). Dynamic and
+    /// kinematic bodies inside a frame simulate in its local SE(3) basis and gravity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
 }
 
 impl Default for Body {
@@ -255,6 +259,7 @@ impl Default for Body {
             triangle_surfaces: vec![],
             triangle_sections: vec![],
             uvs: vec![],
+            frame: None,
         }
     }
 }
@@ -291,6 +296,14 @@ impl Body {
                 .all(|d| (0.0..=1000.).contains(d))
         {
             return Err("Expected nonzero layer, mass 0.001–1000000, friction 0–8, restitution 0–1, gravityScale ±100, buoyancy 0–100 and damping 0–1000".into());
+        }
+        if let Some(frame) = &self.frame {
+            if !valid_id(frame) {
+                return Err(format!("Invalid body reference frame identifier {frame:?}"));
+            }
+            if self.kind == BodyKind::Static {
+                return Err("Static bodies cannot ride a moving reference frame".into());
+            }
         }
         check_motion(self, self.velocity, self.angular_velocity)?;
         if let Some(h) = hull.as_ref().filter(|_| self.inertia.is_none() && self.kind==BodyKind::Dynamic) {
@@ -730,8 +743,21 @@ pub enum BodyAction {
     },
     MoveAndSlide(CharacterMove),
     Wheel(Wheel),
+    /// Attach this dynamic or kinematic body to a moving reference frame (`Some(id)`),
+    /// or return it to world space (`None`), preserving world velocity.
+    Frame(Option<String>),
     Enabled(bool),
     Wake,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlapPair {
+    pub a: String,
+    pub b: String,
+    pub penetration: f32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -745,6 +771,8 @@ pub struct Pose {
     pub sleeping: bool,
     pub grounded: bool,
     pub support: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movement: Option<Movement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -786,6 +814,10 @@ struct Entry {
     controller: Option<CharacterMove>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     wheels: Vec<Wheel>,
+    /// Previous tick's `(linear_velocity, angular_velocity)` of `pose.frame` so
+    /// framed dynamic bodies preserve frame-relative momentum across frame accelerations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame_motion: Option<([f32; 3], [f32; 3])>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -868,6 +900,70 @@ impl Physics {
             .bodies
             .iter()
             .map(|(id, entry)| (id.as_str(), &entry.pose))
+    }
+    /// World-space axis-aligned bounding box `(min, max)` of a body in metres.
+    pub fn bounds(&self, id: &str) -> Option<([f32; 3], [f32; 3])> {
+        let entry = self.0.bodies.get(id)?;
+        let b = geometry::Collider::from_entry(entry).bounds_in(self.0.config.plane);
+        Some((arr(b.min), arr(b.max)))
+    }
+    /// Report every pair of enabled bodies (including static-static pairs) whose
+    /// colliders penetrate deeper than `min_penetration` metres.
+    pub fn overlapping_pairs(
+        &self,
+        min_penetration: f32,
+        include_sensors: bool,
+    ) -> Result<Vec<OverlapPair>> {
+        let plane = self.0.config.plane;
+        let threshold = -f64::from(min_penetration.max(0.0));
+        let mut items: Vec<(&str, &Entry, geometry::Collider<'_>)> = Vec::new();
+        let mut intervals: Vec<broad::Interval> = Vec::new();
+        for (id, entry) in &self.0.bodies {
+            if !entry.pose.enabled || (!include_sensors && entry.body.sensor) {
+                continue;
+            }
+            let idx = items.len();
+            let col = geometry::Collider::from_entry(entry);
+            let b = col.bounds_in(plane);
+            items.push((id.as_str(), entry, col));
+            intervals.push((idx, b));
+        }
+        let mut out = Vec::new();
+        broad::overlaps(&intervals, &[], |(i, _), (j, _)| {
+            let (id_a, ea, ca) = items[i];
+            let (id_b, eb, cb) = items[j];
+            if (ea.body.layer & eb.body.mask) == 0 || (eb.body.layer & ea.body.mask) == 0 {
+                return Ok(());
+            }
+            if ea.body.group != 0 && ea.body.group == eb.body.group {
+                return Ok(());
+            }
+            let patch = geometry::contacts_in(ca, cb, 0.0, plane);
+            if let Some(c) = patch.deepest()
+                && c.gap < threshold
+            {
+                let (a, b, normal) = if id_a <= id_b {
+                    (id_a.to_owned(), id_b.to_owned(), arr(c.n))
+                } else {
+                    (id_b.to_owned(), id_a.to_owned(), arr(-c.n))
+                };
+                out.push(OverlapPair {
+                    a,
+                    b,
+                    penetration: zero((-c.gap) as f32),
+                    point: arr(c.p),
+                    normal,
+                });
+            }
+            Ok(())
+        })?;
+        out.sort_by(|x, y| {
+            y.penetration
+                .total_cmp(&x.penetration)
+                .then_with(|| x.a.cmp(&y.a))
+                .then_with(|| x.b.cmp(&y.b))
+        });
+        Ok(out)
     }
     /// Import durable motion into an already validated destination body.
     /// The new world determines support, wheel hits and contact history.
@@ -953,6 +1049,7 @@ impl Physics {
             sleeping: false,
             grounded: false,
             support: None,
+            frame: body.frame.clone(),
             movement: None,
             wheels: vec![],
         };
@@ -967,6 +1064,7 @@ impl Physics {
                 target: None,
                 controller: None,
                 wheels: vec![],
+                frame_motion: None,
             },
         );
         Ok(())
@@ -983,18 +1081,61 @@ impl Physics {
                 return Err("At least one end of a joint must be dynamic".into());
             }
         }
+        for (id, entry) in &self.0.bodies {
+            if let Some(fid) = &entry.pose.frame {
+                if fid == id {
+                    return Err(format!("Body {id} cannot use itself as a reference frame"));
+                }
+                if entry.body.kind == BodyKind::Static {
+                    return Err(format!("Static body {id} cannot ride reference frame {fid}"));
+                }
+                let target = self
+                    .0
+                    .bodies
+                    .get(fid)
+                    .ok_or_else(|| format!("Unknown reference frame body {fid} for {id}"))?;
+                if target.pose.frame.is_some() {
+                    return Err(format!(
+                        "Reference frame {fid} cannot itself ride another reference frame"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
     pub fn apply(&mut self, id: &str, action: BodyAction) -> Result<()> {
         if let Some(owner)=self.cell_owner(id){
             return Err(format!("{id}: immutable cell collision owned by {owner}"))
         }
+        let seed_motion = if let BodyAction::Frame(Some(ref fid)) = action {
+            if fid == id {
+                return Err(format!("Body {id} cannot use itself as a reference frame"));
+            }
+            let target = self
+                .0
+                .bodies
+                .get(fid)
+                .ok_or_else(|| format!("Unknown reference frame body {fid}"))?;
+            if target.pose.frame.is_some() {
+                return Err(format!(
+                    "Reference frame {fid} cannot itself ride another reference frame"
+                ));
+            }
+            Some((target.pose.velocity, target.pose.angular_velocity))
+        } else {
+            None
+        };
         let entry = self
             .0
             .bodies
             .get_mut(id)
             .ok_or_else(|| format!("Unknown body {id}"))?;
-        motion::apply(entry, action, self.0.config.plane)
+        let was_frame = entry.pose.frame.clone();
+        motion::apply(entry, action, self.0.config.plane)?;
+        if entry.pose.frame != was_frame {
+            entry.frame_motion = seed_motion;
+        }
+        Ok(())
     }
     pub fn step(&mut self, terrain: &Terrain, water_y: f32) -> Result<()> {
         let tick = self
@@ -1100,6 +1241,8 @@ fn check_motion(body: &Body, v: [f32; 3], w: [f32; 3]) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod frame_tests;
 // A locked body keeps its momentum for release. The solver sees an immovable
 // collision surface in the meantime. Do not publish temporary body definitions.
 impl Physics {

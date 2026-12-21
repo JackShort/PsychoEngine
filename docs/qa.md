@@ -78,3 +78,34 @@ Every finding includes a `reproducer` object containing:
   "requestKey": "qa-playtest-01"
 }'
 ```
+
+
+---
+
+## Planted Faults (`scripts/check-faults.py`)
+
+Core crates embed deliberate regressions behind `--cfg fault="<name>"` (never Cargo features, so release builds contain zero fault branches). Run:
+
+```sh
+python3 -B scripts/check-faults.py --list
+python3 -B scripts/check-faults.py --no-gpu   # CPU-only faults
+python3 -B scripts/check-faults.py            # All CPU + GPU faults
+```
+
+The runner scans `crates/` to ensure every `#[cfg(fault = "...")]` is registered, confirms each baseline test passes, and verifies that enabling each fault compiles cleanly and causes its mapped test to fail (`test result: FAILED.`).
+
+---
+
+## Hidden-Test Agent Benchmarks (`tasks/` + `scripts/tasks.py`)
+
+End-to-end agent tasks live under `tasks/<name>/` (`ask.md`, optional `setup.psy`, reference `solution.psy`, and hidden behavioral grader `check.py`).
+
+```sh
+# Free CI check: prove every hidden check fails before solution.psy and passes after
+python3 -B scripts/tasks.py prove all
+
+# Grade any headless CLI agent in an isolated temp workspace (tasks/ and .git stripped)
+python3 -B scripts/tasks.py try all 'claude -p --dangerously-skip-permissions'
+```
+
+Scorecards (`summary.json`, `summary.md`, and per-task logs) are written under `target/tasks/<timestamp>/` tracking first-try pass rate and false-done rate.

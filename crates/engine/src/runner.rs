@@ -379,10 +379,11 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         return Ok(out)
     }
     if op=="run.inspect"{return Ok(live.info(id))}
-    if matches!(op,"play.inspect"|"play.actors"|"physics.query"|"navigation.query"|"water.query"){
+    if matches!(op,"play.inspect"|"play.actors"|"play.why"|"physics.query"|"navigation.query"|"water.query"){
         let game=run.state.host().context("requires a scripted game or installed extension host")?;
         let tick=run.state.tick;
         let stage=run.nav.stage.as_ref().context("missing stage")?;
+        if op=="play.why"{return crate::audit::play_why(game,stage,tick,a)}
         if op=="navigation.query"{
             let mut view=crate::navigation::live(game,stage,tick,&a["query"])?;
             view["revision"]=json!(live.revision);view["run"]=json!(id);view["build"]=json!(live.build);

@@ -10,12 +10,19 @@ const MAX_HITS: usize = 16;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CharacterMove {
-    /// Requested world-space displacement for this tick, including jumps.
+    /// Requested displacement for this tick, including jumps. In world space by
+    /// default, or in the active reference frame's local basis when `localSpace` is true.
     pub displacement: [f32; 3],
     pub step_height: f32,
     pub snap_distance: f32,
     pub max_slope_degrees: f32,
     pub carry: bool,
+    /// Rotate the character's facing with its moving support or reference frame.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carry_rotation: bool,
+    /// Interpret `displacement` in the active `Body.frame` local coordinate basis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_space: bool,
     pub max_slides: u8,
 }
 impl Default for CharacterMove {
@@ -26,6 +33,8 @@ impl Default for CharacterMove {
             snap_distance: 0.08,
             max_slope_degrees: 50.,
             carry: true,
+            carry_rotation: false,
+            local_space: false,
             max_slides: 5,
         }
     }
@@ -48,6 +57,8 @@ impl CharacterMove {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Movement {
     pub translation: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 4]>,
     pub displacement: [f32; 3],
     pub grounded: bool,
     pub support: Option<String>,
@@ -59,6 +70,7 @@ pub struct Movement {
 impl Movement {
     pub(super) fn validate(&self) -> Result<()> {
         if !bounded(self.translation, MAX_POSITION)
+            || self.rotation.is_some_and(|r| !valid_rotation(r))
             || !bounded(self.displacement, MAX_SPEED / crate::HZ as f32 + 0.01)
             || self.grounded != self.support.is_some()
             || !bounded(self.normal, 1.001)
@@ -75,24 +87,40 @@ impl Movement {
     }
 }
 
+struct FrameStep {
+    now_p: V,
+    now_q: Q,
+    end_p: V,
+    end_q: Q,
+}
+
 struct Controller<'a> {
     physics: &'a Physics,
     cache: Option<&'a FrameQueries>,
     entry: &'a Entry,
     facing: Q,
+    up: V,
+    frame: Option<FrameStep>,
     terrain: &'a Terrain,
     request: &'a CharacterMove,
     filter: QueryFilter,
     floor_y: f64,
 }
 impl<'a> Controller<'a> {
-    fn first(&self, p: V, d: V, time: ScanTime, ignore: Option<&str>) -> Result<Option<Hit>> {
+    fn first_with(
+        &self,
+        p: V,
+        q: Q,
+        d: V,
+        time: ScanTime,
+        ignore: Option<&str>,
+    ) -> Result<Option<Hit>> {
         let shape = Collider {
             shape: &self.entry.body.shape,
             tree: self.entry.body.tree(),
             hull: self.entry.body.hull(),
             p,
-            q: self.facing,
+            q,
         };
         let time = self.cache.map_or(time, |cache| {
             ScanTime::Frame(cache, matches!(time, ScanTime::Target))
@@ -111,57 +139,63 @@ impl<'a> Controller<'a> {
         Ok(hits.into_iter().next())
     }
     fn walkable(&self, h: &Hit) -> bool {
-        f64::from(h.normal[1]) + 1e-6 >= self.floor_y
+        vec(h.normal).dot(self.up) + 1e-6 >= self.floor_y
     }
-    fn probe(&self, p: V, depth: f64, time: ScanTime) -> Result<Option<Hit>> {
-        self.first(p, -V::Y * depth, time, None)
+    fn probe_with(&self, p: V, q: Q, up: V, depth: f64, time: ScanTime) -> Result<Option<Hit>> {
+        self.first_with(p, q, -up * depth, time, None)
     }
-    fn carry(&self, p: V, ground: &Hit) -> Result<(V, Option<Hit>)> {
+    fn carry(&self, p: V, ground: &Hit) -> Result<(V, Q, Option<Hit>)> {
         let Some(e) = self.physics.0.bodies.get(&ground.id) else {
-            return Ok((p, None));
+            return Ok((p, self.facing, None));
         };
         if e.body.kind != BodyKind::Kinematic {
-            return Ok((p, None));
+            return Ok((p, self.facing, None));
         }
         let now = Collider::from_entry(e);
         let end = ScanTime::Target.collider(e);
-        let destination = end.p + end.q * (now.q.conjugate() * (p - now.p));
+        let dq = (end.q * now.q.conjugate()).normalize();
+        let next_q = if self.request.carry_rotation {
+            (dq * self.facing).normalize()
+        } else {
+            self.facing
+        };
+        let destination = end.p + dq * (p - now.p);
         let mut delta = destination - p;
         if let Some(plane) = self.physics.config().plane {
             delta = plane.project(delta);
         }
         if delta.length_squared() < 1e-14 {
-            return Ok((p, None));
+            return Ok((p, next_q, None));
         }
-        let hit = self.first(p, delta, ScanTime::Target, Some(&ground.id))?;
-        Ok((travel(p, delta, hit.as_ref()), hit))
+        let hit = self.first_with(p, next_q, delta, ScanTime::Target, Some(&ground.id))?;
+        Ok((travel(p, delta, hit.as_ref()), next_q, hit))
     }
     /// A valid step needs headroom, clear forward travel, then a walkable
     /// landing within budget. A rounded foot can reach the riser a radius
     /// before its centre reaches the tread, so inspect the tread separately.
-    fn stair(&self, p: V, d: V) -> Result<Option<(V, Hit)>> {
+    fn stair(&self, p: V, q: Q, d: V) -> Result<Option<(V, Hit)>> {
         let height = f64::from(self.request.step_height);
-        let forward = dvec3(d.x, 0., d.z);
+        let forward = d - self.up * d.dot(self.up);
         if height <= SKIN || forward.length_squared() < 1e-14 {
             return Ok(None);
         }
-        let lift = V::Y * (height + 2. * SKIN);
-        if self.first(p, lift, ScanTime::Target, None)?.is_some() {
+        let lift = self.up * (height + 2. * SKIN);
+        if self.first_with(p, q, lift, ScanTime::Target, None)?.is_some() {
             return Ok(None);
         }
         let raised = p + lift;
         if self
-            .first(raised, forward, ScanTime::Target, None)?
+            .first_with(raised, q, forward, ScanTime::Target, None)?
             .is_some()
         {
             return Ok(None);
         }
         let down = height + f64::from(self.request.snap_distance) + 4. * SKIN;
-        let Some(hit) = self.probe(raised + forward, down, ScanTime::Target)? else {
+        let Some(hit) = self.probe_with(raised + forward, q, self.up, down, ScanTime::Target)? else {
             return Ok(None);
         };
-        let end = travel(raised + forward, -V::Y * down, Some(&hit));
-        let rise = end.y - p.y;
+        let end = travel(raised + forward, -self.up * down, Some(&hit));
+        let rise = (end - p).dot(self.up);
         if rise < SKIN || rise > height + 3. * SKIN {
             return Ok(None);
         }
@@ -172,17 +206,18 @@ impl<'a> Controller<'a> {
             Shape::Sphere { radius } | Shape::Capsule { radius, .. } => f64::from(radius),
             _ => 0.,
         };
-        if reach == 0. || hit.normal[1] <= 0. {
+        if reach == 0. || vec(hit.normal).dot(self.up) <= 0. {
             return Ok(None);
         }
         let extra = forward.normalize() * reach;
         if self
-            .first(raised + forward, extra, ScanTime::Target, None)?
+            .first_with(raised + forward, q, extra, ScanTime::Target, None)?
             .is_some()
         {
             return Ok(None);
         }
-        if let Some(tread) = self.probe(raised + forward + extra, down, ScanTime::Target)?
+        if let Some(tread) =
+            self.probe_with(raised + forward + extra, q, self.up, down, ScanTime::Target)?
             && tread.id == hit.id
             && self.walkable(&tread)
         {
@@ -194,8 +229,16 @@ impl<'a> Controller<'a> {
     /// before the lower floor does. Keep the real edge contact only while
     /// moving off that same support toward a verified walkable landing.
     /// An isolated cliff and the face of an uphill ramp both fail this test.
-    fn descent(&self, p: V, edge: &Hit, prior: Option<&Hit>, snap: f64) -> Result<bool> {
-        if edge.normal[1] <= 0.
+    fn descent(
+        &self,
+        p: V,
+        q: Q,
+        requested: V,
+        edge: &Hit,
+        prior: Option<&Hit>,
+        snap: f64,
+    ) -> Result<bool> {
+        if vec(edge.normal).dot(self.up) <= 0.
             || self.request.step_height == 0.
             || prior.is_none_or(|h| h.id != edge.id)
         {
@@ -205,64 +248,96 @@ impl<'a> Controller<'a> {
             Shape::Sphere { radius } | Shape::Capsule { radius, .. } => f64::from(radius),
             _ => return Ok(false),
         };
-        let mut forward = vec(self.request.displacement);
-        forward.y = 0.;
+        let forward = requested - self.up * requested.dot(self.up);
         if forward.dot(vec(edge.normal)) <= 1e-9 {
             return Ok(false);
         }
         let ahead = forward.normalize() * reach;
-        if self.first(p, ahead, ScanTime::Target, None)?.is_some() {
+        if self.first_with(p, q, ahead, ScanTime::Target, None)?.is_some() {
             return Ok(false);
         }
         let down = snap.min(f64::from(self.request.step_height) + 4. * SKIN);
-        let landing = self.probe(p + ahead, down, ScanTime::Target)?;
+        let landing = self.probe_with(p + ahead, q, self.up, down, ScanTime::Target)?;
         Ok(landing.is_some_and(|h| self.walkable(&h) && h.distance + 0.0005 >= edge.distance))
     }
     fn plan(&self) -> Result<Movement> {
         let start = vec(self.entry.pose.translation);
         let mut p = start;
-        let mut remaining = vec(self.request.displacement);
+        let mut facing = self.facing;
+        let mut rotated = false;
+        let requested = if self.request.local_space
+            && let Some(fr) = &self.frame
+        {
+            fr.end_q * vec(self.request.displacement)
+        } else {
+            vec(self.request.displacement)
+        };
+        let mut remaining = requested;
         let snap = f64::from(self.request.snap_distance) + 3. * SKIN;
         let top_down = self.physics.config().plane == Some(Plane::Xz);
+        let start_up = self
+            .frame
+            .as_ref()
+            .map_or(V::Y, |fr| (fr.now_q * V::Y).normalize());
         let floor = if top_down {
             None
         } else {
-            self.probe(p, snap, ScanTime::Current)?
+            self.probe_with(p, facing, start_up, snap, ScanTime::Current)?
         };
         let prior = self.entry.pose.movement.as_ref();
         let standing = floor.as_ref().is_some_and(|h| {
-            self.walkable(h)
+            vec(h.normal).dot(start_up) + 1e-6 >= self.floor_y
                 || prior.is_some_and(|m| m.stepped && m.support.as_deref() == Some(h.id.as_str()))
         });
         let mut hits = vec![];
         let mut blocked = false;
         let mut step = None;
-        if standing
+        if let Some(fr) = &self.frame {
+            let dq = (fr.end_q * fr.now_q.conjugate()).normalize();
+            let carried_p = fr.end_p + dq * (p - fr.now_p);
+            let mut delta = carried_p - p;
+            if let Some(plane) = self.physics.config().plane {
+                delta = plane.project(delta);
+            }
+            p += delta;
+            #[cfg(not(fault = "frame_skip_rotation_carry"))]
+            {
+                let next_q = (dq * facing).normalize();
+                if next_q.dot(facing).abs() < 1. - 1e-12 {
+                    facing = next_q;
+                    rotated = true;
+                }
+            }
+        } else if standing
             && self.request.carry
             && let Some(h) = floor.as_ref()
         {
-            let (moved, barrier) = self.carry(p, h)?;
+            let (moved, next_q, barrier) = self.carry(p, h)?;
             p = moved;
+            if next_q.dot(facing).abs() < 1. - 1e-12 {
+                facing = next_q;
+                rotated = true;
+            }
             if let Some(hit) = barrier {
                 hits.push(hit);
                 blocked = true;
             }
         }
         for _ in 0..4 {
-            let Some(h) = self.first(p, V::ZERO, ScanTime::Target, None)? else {
+            let Some(h) = self.first_with(p, facing, V::ZERO, ScanTime::Target, None)? else {
                 break;
             };
             p += vec(h.normal) * (f64::from(h.penetration) + SKIN);
             hits.push(h);
         }
-        let allow_snap = standing && remaining.y <= 0.;
+        let allow_snap = standing && remaining.dot(self.up) <= 0.;
         let mut planes = Vec::<V>::new();
         let mut lifted = false;
         for _ in 0..self.request.max_slides {
             if remaining.length_squared() < 1e-14 {
                 break;
             }
-            let Some(h) = self.first(p, remaining, ScanTime::Target, None)? else {
+            let Some(h) = self.first_with(p, facing, remaining, ScanTime::Target, None)? else {
                 p += remaining;
                 remaining = V::ZERO;
                 break;
@@ -280,18 +355,19 @@ impl<'a> Controller<'a> {
                 && !lifted
                 && walkable
                 && h.id == GROUND_ID
-                && remaining.x * remaining.x + remaining.z * remaining.z > 1e-12
+                && (remaining - self.up * remaining.dot(self.up)).length_squared() > 1e-12
             {
-                let lift = V::Y * (2. * SKIN);
-                let ceiling = self.first(p, lift, ScanTime::Target, Some(GROUND_ID))?;
+                let lift = self.up * (2. * SKIN);
+                let ceiling =
+                    self.first_with(p, facing, lift, ScanTime::Target, Some(GROUND_ID))?;
                 p = travel(p, lift, ceiling.as_ref());
                 lifted = true;
             }
             hits.push(h);
             if !walkable
                 && allow_snap
-                && n.y > -1e-6
-                && let Some((landing, ground)) = self.stair(p, remaining)?
+                && n.dot(self.up) > -1e-6
+                && let Some((landing, ground)) = self.stair(p, facing, remaining)?
             {
                 p = landing;
                 step = Some(ground);
@@ -302,9 +378,9 @@ impl<'a> Controller<'a> {
                 blocked = true;
                 // Project onto the horizontal obstruction, otherwise pushing
                 // continuously into a steep slope would let a character climb.
-                if n.y > 0. {
-                    n.y = 0.;
-                    n = n.normalize_or_zero();
+                let ny = n.dot(self.up);
+                if ny > 0. {
+                    n = (n - self.up * ny).normalize_or_zero();
                 }
             }
             if n == V::ZERO {
@@ -324,13 +400,15 @@ impl<'a> Controller<'a> {
         }
         let mut stepped = step.is_some();
         let mut ground = step;
-        if !top_down && ground.is_none() && self.request.displacement[1] <= 0. {
+        if !top_down && ground.is_none() && requested.dot(self.up) <= 0. {
             let depth = if allow_snap { snap } else { 3. * SKIN };
-            if let Some(h) = self.probe(p, depth, ScanTime::Target)? {
+            if let Some(h) = self.probe_with(p, facing, self.up, depth, ScanTime::Target)? {
                 let walkable = self.walkable(&h);
-                stepped = !walkable && allow_snap && self.descent(p, &h, floor.as_ref(), depth)?;
+                stepped = !walkable
+                    && allow_snap
+                    && self.descent(p, facing, requested, &h, floor.as_ref(), depth)?;
                 if walkable || stepped {
-                    p = travel(p, -V::Y * depth, Some(&h));
+                    p = travel(p, -self.up * depth, Some(&h));
                     ground = Some(h);
                 }
             }
@@ -342,6 +420,7 @@ impl<'a> Controller<'a> {
         }
         let result = Movement {
             translation: arr(p),
+            rotation: rotated.then(|| facing.to_array().map(|x| zero(x as f32))),
             displacement: arr(p - start),
             grounded: support.is_some(),
             support,
@@ -400,11 +479,32 @@ impl Physics {
             terrain: e.body.terrain,
             limit: 1,
         };
+        let frame = e
+            .pose
+            .frame
+            .as_deref()
+            .and_then(|fid| self.0.bodies.get(fid))
+            .filter(|fe| fe.pose.enabled)
+            .map(|fe| {
+                let now = Collider::from_entry(fe);
+                let end = ScanTime::Target.collider(fe);
+                FrameStep {
+                    now_p: now.p,
+                    now_q: now.q,
+                    end_p: end.p,
+                    end_q: end.q,
+                }
+            });
+        let up = frame
+            .as_ref()
+            .map_or(V::Y, |fr| (fr.end_q * V::Y).normalize());
         Controller {
             physics: self,
             cache,
             entry: e,
             facing: quat(e.target.map_or(e.pose.rotation, |(_, r)| r)),
+            up,
+            frame,
             terrain,
             request,
             filter,

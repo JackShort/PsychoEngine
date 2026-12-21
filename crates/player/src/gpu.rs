@@ -17,6 +17,9 @@ pub(crate) fn tile_sampler() -> w::SamplerDescriptor<'static> {
         mipmap_filter: w::MipmapFilterMode::Linear,
         address_mode_u: w::AddressMode::Repeat,
         address_mode_v: w::AddressMode::Repeat,
+        #[cfg(fault = "cloud_z_clamp")]
+        address_mode_w: w::AddressMode::ClampToEdge,
+        #[cfg(not(fault = "cloud_z_clamp"))]
         address_mode_w: w::AddressMode::Repeat,
         ..Default::default()
     }

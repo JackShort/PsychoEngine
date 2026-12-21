@@ -594,6 +594,9 @@ fn deserialize_tint<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Op
     }
     d.deserialize_any(TintVisitor)
 }
+fn deserialize_opt_frame<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<Option<String>>,D::Error>{
+    Option::<String>::deserialize(d).map(Some)
+}
 #[derive(Debug,Deserialize,Default)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Change{
@@ -603,6 +606,8 @@ struct Change{
     translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
     visible:Option<bool>,section_mask:Option<u32>,#[serde(deserialize_with="deserialize_tint")]tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
     emission:Option<f32>,opacity:Option<f32>,enabled:Option<bool>,snap:bool,
+    #[serde(default,deserialize_with="deserialize_opt_frame")]
+    frame:Option<Option<String>>,
     velocity:Option<[f32;3]>,angular_velocity:Option<[f32;3]>,
     impulse:Option<[f32;3]>,force:Option<[f32;3]>,torque:Option<[f32;3]>,
     mass:Option<f32>,inertia:Option<[f32;3]>,inertia_orientation:Option<[f32;4]>,center_of_mass:Option<[f32;3]>,
@@ -1101,6 +1106,7 @@ impl Arcade{
         }
         if c.navigate.is_some(){return Err("navigate requires a held gameplay intent".into())}
         if let Some(patch)=c.take_mass()?{c.actions.insert(0,BodyAction::MassProperties(patch))}
+        if let Some(frame)=c.frame.take(){c.actions.insert(0,BodyAction::Frame(frame))}
         let local=self.locals.entry(id.to_string()).or_default();
         if let Some(v)=c.rotation{
             let q=Quat::from_array(v);if !q.is_finite()||q.length_squared()<0.000001{return Err("degenerate quaternion".into())}
@@ -1120,6 +1126,7 @@ impl Arcade{
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
         if let Some(v)=c.visible{pose.visible=v}
+        #[cfg(not(fault = "section_mask_ignore_write"))]
         if let Some(v)=c.section_mask{pose.section_mask=v}
         if let Some(v)=c.emission{pose.emission=v}
         if let Some(v)=c.opacity{pose.opacity=v}
@@ -1206,6 +1213,7 @@ impl Arcade{
     fn apply(&mut self,id:&str,mut c:Change)->Result<()>{
         if c.navigate.is_some(){return Err("navigate requires a held gameplay intent".into())}
         if let Some(patch)=c.take_mass()?{c.actions.insert(0,BodyAction::MassProperties(patch))}
+        if let Some(frame)=c.frame.take(){c.actions.insert(0,BodyAction::Frame(frame))}
         let pose=self.poses.get_mut(id).ok_or_else(||format!("unknown driver {id}"))?;
         if let Some(v)=c.rotation{
             let q=Quat::from_array(v);if !q.is_finite()||q.length_squared()<0.000001{return Err("degenerate quaternion".into())}
@@ -1218,6 +1226,7 @@ impl Arcade{
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
         if let Some(v)=c.visible{pose.visible=v}
+        #[cfg(not(fault = "section_mask_ignore_write"))]
         if let Some(v)=c.section_mask{pose.section_mask=v}
         if let Some(v)=c.emission{pose.emission=v}
         if let Some(v)=c.opacity{pose.opacity=v}

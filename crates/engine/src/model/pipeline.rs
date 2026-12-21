@@ -378,6 +378,8 @@ impl Source {
             Some(Value::Bool(v)) => *v,
             Some(_) => bail!("lockBorders must be true or false"),
         };
+        #[cfg(fault = "coarse_drop_lock_borders")]
+        let lock_borders = false;
         let max_coarse_error = match settings.get("maxCoarseError") {
             None | Some(Value::Null) => None,
             Some(v) => {

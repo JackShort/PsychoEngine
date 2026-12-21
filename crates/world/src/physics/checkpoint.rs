@@ -175,6 +175,10 @@ impl TryFrom<Snapshot> for Physics {
                 *t = t.map(zero);
                 *r = r.map(zero);
             }
+            if let Some((v, w)) = &mut e.frame_motion {
+                *v = v.map(zero);
+                *w = w.map(zero);
+            }
             if let Some(m) = &mut e.controller {
                 movement(m);
             }
@@ -183,6 +187,9 @@ impl TryFrom<Snapshot> for Physics {
             }
             if let Some(m) = &mut p.movement {
                 m.translation = m.translation.map(zero);
+                if let Some(r) = &mut m.rotation {
+                    *r = r.map(zero);
+                }
                 m.displacement = m.displacement.map(zero);
                 m.normal = m.normal.map(zero);
                 for h in &mut m.hits {
@@ -267,6 +274,17 @@ impl Physics {
                 || p.grounded != p.support.is_some()
                 || (p.grounded && (!p.enabled || b.sensor || b.kind == BodyKind::Static))
                 || p.support.as_deref().is_some_and(|s| !valid_other(s))
+                || e.frame_motion
+                    .is_some_and(|(v, w)| !bounded(v, MAX_SPEED) || !bounded(w, MAX_SPIN))
+                || p.frame.as_deref().is_some_and(|f| {
+                    f == id
+                        || b.kind == BodyKind::Static
+                        || self
+                            .0
+                            .bodies
+                            .get(f)
+                            .is_none_or(|t| t.pose.frame.is_some())
+                })
             {
                 return Err(format!("Invalid body state for {id}"));
             }
@@ -291,6 +309,7 @@ impl Physics {
                 if b.kind != BodyKind::Kinematic
                     || b.sensor
                     || m.translation != p.translation
+                    || m.rotation.is_some_and(|r| r != p.rotation)
                     || m.support != p.support
                     || m.hits.iter().any(|h| !valid_other(&h.id) || h.sensor)
                 {

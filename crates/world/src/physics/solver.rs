@@ -47,6 +47,8 @@ struct Rigid<'a> {
     quiet: u16,
     sleeping: bool,
     support: Option<(usize, f64)>,
+    frame: Option<usize>,
+    up: V,
     // A split position impulse changes the pose without adding kinetic energy.
     linear_bias: V,
     angular_bias: V,
@@ -100,6 +102,8 @@ impl<'a> Rigid<'a> {
             quiet: entry.quiet,
             sleeping: pose.sleeping,
             support: None,
+            frame: None,
+            up: V::Y,
             linear_bias: V::ZERO,
             angular_bias: V::ZERO,
         };
@@ -188,6 +192,35 @@ impl<'a> Rigid<'a> {
             / (1. + dt * (f64::from(self.body.angular_damping) + fraction * 1.5));
         self.check()
     }
+    fn kick_in_frame(
+        &mut self,
+        gravity: V,
+        frame_p: V,
+        frame_q: Q,
+        frame_v: V,
+        frame_w: V,
+        dt: f64,
+    ) -> Result<()> {
+        if !self.enabled || !self.dynamic() || self.sleeping {
+            return Ok(());
+        }
+        #[cfg(fault = "frame_skip_local_gravity")]
+        let local_gravity = gravity;
+        #[cfg(not(fault = "frame_skip_local_gravity"))]
+        let local_gravity = frame_q * gravity;
+        let v_f = frame_v + frame_w.cross(self.p - frame_p);
+        let mut v_rel = self.v - v_f;
+        let mut w_rel = self.w - frame_w;
+        let acceleration =
+            local_gravity * f64::from(self.body.gravity_scale) + self.force * self.mass_inv;
+        v_rel = (v_rel + acceleration * dt) / (1. + dt * f64::from(self.body.linear_damping));
+        w_rel =
+            (w_rel + (self.inverse * self.torque) * dt) / (1. + dt * f64::from(self.body.angular_damping));
+        self.v = v_f + v_rel;
+        self.w = frame_w + w_rel;
+        self.up = (frame_q * V::Y).normalize();
+        self.check()
+    }
     fn drift(&mut self, dt: f64) -> Result<()> {
         if !self.enabled || self.sleeping || self.body.kind == BodyKind::Static {
             return Ok(());
@@ -221,14 +254,20 @@ impl<'a> Rigid<'a> {
             _ => self.collider().angular_radius(),
         }
     }
-    fn quiet_ticks(&self, gravity: V, held: bool, jointed: bool) -> u16 {
+    fn quiet_ticks(&self, bodies: &[Self], gravity: V, held: bool, jointed: bool) -> u16 {
         let under_gravity = gravity != V::ZERO && self.body.gravity_scale != 0.;
+        let (v_check, w_check) = if let Some(fi) = self.frame {
+            let f = &bodies[fi];
+            (self.v - (f.v + f.w.cross(self.p - f.p)), self.w - f.w)
+        } else {
+            (self.v, self.w)
+        };
         // A light limb at rest between loaded joints keeps a residual spin
         // that moves its surface by micrometres. Judge a jointed body by how
         // fast its farthest point travels, as its linear motion is judged.
-        let spin = self.w.length_squared();
+        let spin = w_check.length_squared();
         let turning = spin < 0.0016 || (jointed && spin * self.reach().powi(2) < 0.000625);
-        let low_motion = self.v.length_squared() < 0.000625 && turning;
+        let low_motion = v_check.length_squared() < 0.000625 && turning;
         if self.enabled
             && self.body.can_sleep
             && self.dynamic()
@@ -265,6 +304,7 @@ impl<'a> Rigid<'a> {
             sleeping,
             grounded: supported,
             support,
+            frame: entry.pose.frame.clone(),
             movement: movement.cloned(),
             wheels: wheels.cloned().unwrap_or_default(),
         };
@@ -284,6 +324,9 @@ impl<'a> Rigid<'a> {
         }
         if let Some(m) = movement {
             pose.translation = m.translation;
+            if let Some(rot) = m.rotation {
+                pose.rotation = rot;
+            }
             pose.grounded = m.grounded;
             pose.support.clone_from(&m.support);
             pose.velocity = [0.; 3];
@@ -700,8 +743,56 @@ impl<'a> Scene<'a> {
                     }
                 }
             }
-            for r in bodies.iter_mut() {
-                r.drift(left * fraction)?;
+            let step_dt = left * fraction;
+            let any_frame = bodies.iter().any(|r| r.frame.is_some());
+            if !any_frame {
+                for r in bodies.iter_mut() {
+                    r.drift(step_dt)?;
+                }
+            } else {
+                let before: Vec<(V, Q, V, V)> =
+                    bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
+                for r in bodies.iter_mut() {
+                    if r.frame.is_none() || !r.dynamic() {
+                        r.drift(step_dt)?;
+                    }
+                }
+                let after: Vec<(V, Q, V, V)> =
+                    bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
+                for r in bodies.iter_mut() {
+                    let Some(fi) = r.frame else { continue };
+                    if !r.enabled || !r.dynamic() {
+                        continue;
+                    }
+                    let (p0, q0, v0, w0) = before[fi];
+                    let (p1, q1, v1, w1) = after[fi];
+                    let dq = (q1 * q0.conjugate()).normalize();
+                    r.up = (q1 * V::Y).normalize();
+                    if r.sleeping {
+                        r.p = p1 + dq * (r.p - p0);
+                        r.q = (dq * r.q).normalize();
+                        r.refresh();
+                        r.check()?;
+                        continue;
+                    }
+                    let p_loc = q0.conjugate() * (r.p - p0);
+                    let q_loc = (q0.conjugate() * r.q).normalize();
+                    let v_f0 = v0 + w0.cross(r.p - p0);
+                    let v_loc = q0.conjugate() * (r.v - v_f0);
+                    let w_loc = q0.conjugate() * (r.w - w0);
+                    let p_loc_next = p_loc + v_loc * step_dt;
+                    let (q_loc_next, w_loc_next) = if w_loc != V::ZERO {
+                        r.body.drift_rotation(q_loc, w_loc, r.moments, step_dt)
+                    } else {
+                        (q_loc, V::ZERO)
+                    };
+                    r.p = p1 + q1 * p_loc_next;
+                    r.q = (q1 * q_loc_next).normalize();
+                    r.refresh();
+                    r.v = v1 + w1.cross(r.p - p1) + q1 * v_loc;
+                    r.w = w1 + q1 * w_loc_next;
+                    r.check()?;
+                }
             }
             if fraction >= 1. {
                 return Ok(());
@@ -738,7 +829,14 @@ fn quiet_islands(
     let mut quiet = bodies
         .iter()
         .enumerate()
-        .map(|(i, r)| r.quiet_ticks(gravity, held.is_some_and(|h| h[i]), jointed.get(i) == Some(&true)))
+        .map(|(i, r)| {
+            r.quiet_ticks(
+                bodies,
+                gravity,
+                held.is_some_and(|h| h[i]),
+                jointed.get(i) == Some(&true),
+            )
+        })
         .collect::<Vec<_>>();
     let mut join = |(i, j): Pair| {
         if !bodies[i].dynamic() || !bodies[j].dynamic() || !bodies[i].enabled || !bodies[j].enabled
@@ -784,6 +882,45 @@ pub(super) fn step(
         .iter()
         .map(|(id, e)| Rigid::new(id, e, moves.get(id), config.plane))
         .collect::<Vec<_>>();
+    // Resolve local moving reference frames and preserve frame-relative velocity
+    // across kinematic frame accelerations or turns.
+    let frame_indices: Vec<Option<usize>> = world
+        .bodies
+        .values()
+        .map(|e| {
+            e.pose.frame.as_deref().and_then(|fid| {
+                bodies
+                    .binary_search_by(|r| r.id.cmp(fid))
+                    .ok()
+                    .filter(|&fi| bodies[fi].enabled)
+            })
+        })
+        .collect();
+    let frame_starts: Vec<(V, Q, V, V)> = bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
+    for ((r, e), fi) in bodies
+        .iter_mut()
+        .zip(world.bodies.values())
+        .zip(frame_indices)
+    {
+        if let Some(fi) = fi {
+            r.frame = Some(fi);
+            let (fp, fq, fv, fw) = frame_starts[fi];
+            r.up = (fq * V::Y).normalize();
+            if r.enabled && r.dynamic() {
+                let (v_rel, w_rel) = if r.sleeping {
+                    (V::ZERO, V::ZERO)
+                } else {
+                    let (prev_vf, prev_wf) = e
+                        .frame_motion
+                        .map_or((V::ZERO, V::ZERO), |(v, w)| (vec(v), vec(w)));
+                    (r.v - prev_vf, r.w - prev_wf)
+                };
+                let v_f_now = fv + fw.cross(r.p - fp);
+                r.v = v_f_now + v_rel;
+                r.w = fw + w_rel;
+            }
+        }
+    }
     for body in &mut bodies {
         if let Some((f, t)) = wheels.forces.get(body.id) {
             body.force += *f;
@@ -808,6 +945,7 @@ pub(super) fn step(
             sleeping: false,
             grounded: false,
             support: None,
+            frame: None,
             movement: None,
             wheels: vec![],
         },
@@ -817,6 +955,7 @@ pub(super) fn step(
         target: None,
         controller: None,
         wheels: vec![],
+        frame_motion: None,
     };
     bodies.push(Rigid::new(GROUND_ID, &ground, None, config.plane));
     let mut seen = Observations::default();
@@ -842,13 +981,20 @@ pub(super) fn step(
     };
     let mut kick = |bodies: &mut [Rigid], index: u8| -> Result<()> {
         let dt = 0.5 * scene.dt;
+        let frame_kin: Option<Vec<(V, Q, V, V)>> = bodies
+            .iter()
+            .any(|r| r.frame.is_some())
+            .then(|| bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect());
         if let Some(field) = &mut water {
             fluid::follow(field, &bodies[..world.bodies.len()]);
             let seconds = ((f64::from(end_tick - 1)
                 + f64::from(index) / f64::from(config.substeps))
                 / f64::from(crate::HZ)) as f32;
             for r in bodies {
-                if r.enabled && r.dynamic() && r.body.buoyancy > 0. {
+                if let (Some(fi), Some(kin)) = (r.frame, frame_kin.as_ref()) {
+                    let (fp, fq, fv, fw) = kin[fi];
+                    r.kick_in_frame(gravity, fp, fq, fv, fw, dt)?;
+                } else if r.enabled && r.dynamic() && r.body.buoyancy > 0. {
                     r.water_kick(gravity, field, provider, seconds, dt)?;
                 } else {
                     r.kick(gravity, terrain, f64::from(water_y), dt)?;
@@ -856,7 +1002,12 @@ pub(super) fn step(
             }
         } else {
             for r in bodies {
-                r.kick(gravity, terrain, f64::from(water_y), dt)?;
+                if let (Some(fi), Some(kin)) = (r.frame, frame_kin.as_ref()) {
+                    let (fp, fq, fv, fw) = kin[fi];
+                    r.kick_in_frame(gravity, fp, fq, fv, fw, dt)?;
+                } else {
+                    r.kick(gravity, terrain, f64::from(water_y), dt)?;
+                }
             }
         }
         Ok(())
@@ -895,8 +1046,25 @@ pub(super) fn step(
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    let next_frame_motions: Vec<Option<([f32; 3], [f32; 3])>> = bodies[..world.bodies.len()]
+        .iter()
+        .map(|r| {
+            let fi = r.frame?;
+            let f = &bodies[fi];
+            if !r.enabled || !r.dynamic() || r.sleeping {
+                return None;
+            }
+            let v_f = f.v + f.w.cross(r.p - f.p);
+            Some((vector(v_f), vector(f.w)))
+        })
+        .collect();
     let events = seen.events(&bodies, &world.events)?;
-    for (entry, (pose, quiet)) in world.bodies.values_mut().zip(outputs) {
+    for ((entry, (pose, quiet)), frame_motion) in world
+        .bodies
+        .values_mut()
+        .zip(outputs)
+        .zip(next_frame_motions)
+    {
         entry.pose = pose;
         entry.quiet = quiet;
         entry.force = [0.; 3];
@@ -904,6 +1072,7 @@ pub(super) fn step(
         entry.target = None;
         entry.controller = None;
         entry.wheels.clear();
+        entry.frame_motion = frame_motion;
     }
     world.events = events;
     world.joint_impulses = joint_impulses;

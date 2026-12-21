@@ -1,0 +1,102 @@
+const logic = `
+function step(f) {
+  const s = Object.assign({ score: 0, collected: [], won: false }, f.state || {});
+  const collected = new Set(s.collected || []);
+  const actors = {};
+  for (const pair of f.contacts || []) {
+    if (!pair.sensor) continue;
+    const other = pair.a === "player" ? pair.b : (pair.b === "player" ? pair.a : null);
+    if (!other || !other.startsWith("orb_") || collected.has(other)) continue;
+    collected.add(other);
+    actors[other] = { enabled: false, visible: false };
+  }
+  s.collected = Array.from(collected).sort();
+  s.score = s.collected.length;
+  s.won = s.score >= 3;
+  const x = f.actors.player.translation[0] + (f.input.moveX || 0) * 6 * f.dt;
+  actors.player = { translation: [x, 0, 0] };
+  return { state: s, actors };
+}
+return { step };
+`;
+const ops = [
+  { op: "terrain.configure", value: { form: "void", water: "dry" } },
+  {
+    op: "game.set",
+    field: "play",
+    value: {
+      state: { score: 0, collected: [], won: false },
+      controls: { move: true }
+    }
+  },
+  { op: "game.set", field: "rules", value: "game" },
+  { op: "script.set", id: "game", source: logic },
+  {
+    op: "create",
+    id: "player",
+    at: [0, 0, 0],
+    components: {
+      Driver: {},
+      Visual: { kind: "sphere", size: [0.6, 0.6, 0.6], color: "#4aa3ff" },
+      Body: { kind: "kinematic", terrain: false, shape: { type: "sphere", radius: 0.3 } }
+    }
+  },
+  {
+    op: "create",
+    id: "orb_1",
+    at: [1.5, 0, 0],
+    components: {
+      Driver: {},
+      Visual: { kind: "sphere", size: [0.5, 0.5, 0.5], color: "#ffd24a" },
+      Body: { kind: "static", terrain: false, sensor: true, shape: { type: "sphere", radius: 0.35 } }
+    }
+  },
+  {
+    op: "create",
+    id: "orb_2",
+    at: [3.0, 0, 0],
+    components: {
+      Driver: {},
+      Visual: { kind: "sphere", size: [0.5, 0.5, 0.5], color: "#ffd24a" },
+      Body: { kind: "static", terrain: false, sensor: true, shape: { type: "sphere", radius: 0.35 } }
+    }
+  },
+  {
+    op: "create",
+    id: "orb_3",
+    at: [4.5, 0, 0],
+    components: {
+      Driver: {},
+      Visual: { kind: "sphere", size: [0.5, 0.5, 0.5], color: "#ffd24a" },
+      Body: { kind: "static", terrain: false, sensor: true, shape: { type: "sphere", radius: 0.35 } }
+    }
+  }
+];
+const p1 = await call("scene.patch", { base: ctx.revision, ops, requestKey: ctx.task + "/scene" });
+const jsx = `
+function view(ui) {
+  const st = (ui.game && ui.game.state) || {};
+  const score = st.score || 0;
+  const won = Boolean(st.won);
+  return (
+    <screen id="hud">
+      <panel class="hud">
+        <text id="score" class="score">{"Score: " + score}</text>
+        {won ? <text id="victory" class="victory">Victory</text> : null}
+      </panel>
+    </screen>
+  );
+}
+function handle() {}
+`;
+const css = `
+screen { padding: 16px; flex-direction: column; gap: 8px; }
+.hud { flex-direction: column; gap: 8px; }
+.score { color: #ffffff; font-size: 20px; }
+.victory { color: #ffe066; font-size: 28px; }
+`;
+return await call("ui.set", {
+  base: p1.revision,
+  source: { version: 1, jsx, css },
+  requestKey: ctx.task + "/ui"
+});
