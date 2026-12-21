@@ -598,7 +598,7 @@ pub(super) fn project_for_seat(
             obj.insert("emission".into(), json!(dequantize_emission(ent.emission)));
             obj.insert("opacity".into(), json!(dequantize_opacity(ent.opacity)));
         }
-        if delta.field_mask & BIT_COMPONENTS != 0 && !filtered_comps.is_empty() {
+        if delta.field_mask & BIT_COMPONENTS != 0 {
             obj.insert("components".into(), json!(filtered_comps));
         }
         json_changed.insert(

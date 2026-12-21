@@ -191,7 +191,7 @@ impl BinaryEntityDelta {
     ) -> Option<Self> {
         let mut mask = ent.diff_mask(prev) & !BIT_COMPONENTS;
         let comp_changed = match (filtered_components, prev_components) {
-            (Some(cur), Some(old)) => !cur.is_empty() && cur != old,
+            (Some(cur), Some(old)) => cur != old,
             (Some(cur), None) => !cur.is_empty(),
             (None, Some(old)) => !old.is_empty(),
             (None, None) => false,
@@ -751,5 +751,45 @@ mod tests {
         let (seat, seq, tick, decoded) = decode_compact_seat_input(&bytes).unwrap();
         assert_eq!((seat, seq, tick), (47, 19, 120));
         assert_eq!(decoded, axes);
+    }
+
+    #[test]
+    fn clearing_last_component_emits_empty_components_delta() {
+        let mut prev_comps = BTreeMap::new();
+        prev_comps.insert("hp".into(), json!(100));
+        let empty = BTreeMap::new();
+        let ent = QuantizedEntity {
+            net_id: 1,
+            id: "hero".into(),
+            pos: [0, 0, 0],
+            rot: 0,
+            scale: [1000, 1000, 1000],
+            visible: true,
+            clip: String::new(),
+            seconds_ms: 0,
+            tint: [255, 255, 255],
+            emission: 256,
+            opacity: 255,
+            parent_net_id: 0,
+            parent_id: None,
+            components: empty.clone(),
+            state_hash: 1,
+            last_changed_tick: 2,
+            sleeping: false,
+            slab_offset: 0,
+            slab_len: 0,
+        };
+        let mut prev_ent = ent.clone();
+        prev_ent.components = prev_comps.clone();
+
+        let delta = BinaryEntityDelta::from_quantized(
+            &ent,
+            Some(&prev_ent),
+            Some(&empty),
+            Some(&prev_comps),
+        )
+        .expect("clearing last component must emit a delta");
+        assert_ne!(delta.field_mask & BIT_COMPONENTS, 0);
+        assert_eq!(delta.components_json.as_deref(), Some(b"{}".as_slice()));
     }
 }
