@@ -573,6 +573,7 @@ pub(super) fn ray(a: Motion, b: Motion) -> Option<Cast> {
                 gap: nearest,
                 p: a.collider.p - n * (0.5 * nearest),
             },
+            feature: super::Feature::NONE,
         });
     }
     if enter > exit + 1e-13 || entry_axis == V::ZERO {
@@ -586,5 +587,6 @@ pub(super) fn ray(a: Motion, b: Motion) -> Option<Cast> {
             gap: 0.,
             p: a.collider.p + a.travel * fraction,
         },
+        feature: super::Feature::NONE,
     })
 }

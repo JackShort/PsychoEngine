@@ -44,6 +44,9 @@ pub(super) fn body(b: &mut Body) {
         }
         _ => {}
     }
+    for uv in &mut b.uvs {
+        *uv = uv.map(zero);
+    }
 }
 pub(super) fn config(c: &mut PhysicsConfig) {
     c.gravity = c.gravity.map(zero);
@@ -151,6 +154,9 @@ fn hit(h: &mut Hit) {
     h.fraction = zero(h.fraction);
     h.distance = zero(h.distance);
     h.penetration = zero(h.penetration);
+    if let Some(uv) = &mut h.uv {
+        *uv = uv.map(zero);
+    }
 }
 
 impl TryFrom<Snapshot> for Physics {

@@ -6,6 +6,50 @@ use serde::Deserialize;
 pub(crate) const MAX_VIEWS:usize=4;
 pub(crate) const DEFAULT_NEAR:f32=world::DEFAULT_NEAR_METERS;
 pub(crate) const DEFAULT_FAR:f32=world::DEFAULT_FAR_METERS;
+pub(crate) const DEFAULT_VIEWMODEL_NEAR:f32=world::DEFAULT_VIEWMODEL_NEAR_METERS;
+pub(crate) const DEFAULT_VIEWMODEL_FAR:f32=world::DEFAULT_VIEWMODEL_FAR_METERS;
+
+/// Whether view `index` should render the first-person viewmodel layer.
+/// Primary view (`index == 0`) and stereo eyes default to `true` (respecting an
+/// explicit `false`); secondary split/mirror/scope views default to `false`
+/// unless they opt in with `viewmodel: true`.
+pub(crate) fn viewmodel_enabled(index:usize,view_opt:Option<bool>,camera_opt:Option<bool>,stereo:bool)->bool{
+    if index==0||stereo{
+        view_opt.or(camera_opt).unwrap_or(true)
+    }else{
+        view_opt.unwrap_or(false)
+    }
+}
+
+/// Build the dedicated Reverse-Z viewmodel projection `(proj, px, near, far)`.
+/// Uses `viewmodel_fov` when set, otherwise preserves off-axis `tangents` (e.g.
+/// stereo headsets) or inherits `world_fov_deg`. Always applies tight
+/// `viewmodel_near_meters` (default 0.01 m) and `DEFAULT_VIEWMODEL_FAR` (100 m).
+pub(crate) fn viewmodel_projection(
+    world_fov_deg:f32,
+    tangents:Option<[f32;4]>,
+    viewmodel_fov:Option<f32>,
+    viewmodel_near_meters:Option<f32>,
+    width:f32,
+    height:f32,
+)->(Mat4,f32,f32,f32){
+    let (vm_fov_opt,near)=world::validate_viewmodel(viewmodel_fov,viewmodel_near_meters)
+        .unwrap_or((None,DEFAULT_VIEWMODEL_NEAR));
+    let far=DEFAULT_VIEWMODEL_FAR;
+    match (vm_fov_opt,tangents){
+        (None,Some([l,r,b,t]))=>{
+            (off_axis_reverse_z([l,r,b,t],near,far),height/(t-b),near,far)
+        }
+        (Some(vfov),_)=>{
+            let rad=vfov.clamp(10.,120.).to_radians();
+            (perspective_reverse_z(rad,width/height,near,far),height/(2.*(rad*0.5).tan()),near,far)
+        }
+        (None,None)=>{
+            let rad=world_fov_deg.clamp(5.,155.).to_radians();
+            (perspective_reverse_z(rad,width/height,near,far),height/(2.*(rad*0.5).tan()),near,far)
+        }
+    }
+}
 
 /// Live and offline draws share one projection and depth reconstruction.
 /// Split and headset views retain their own (possibly off-axis) projections.
@@ -84,6 +128,12 @@ pub(crate) struct Lens{
     /// Optional near and far clip distances along the view axis in metres.
     pub near_meters:Option<f32>,
     pub far_meters:Option<f32>,
+    /// Optional independent vertical FOV in degrees (10–120) for first-person viewmodels.
+    pub viewmodel_fov:Option<f32>,
+    /// Optional near clip distance in metres (0.002–1.0, default 0.01) for first-person viewmodels.
+    pub viewmodel_near_meters:Option<f32>,
+    /// Whether this view draws first-person viewmodels (primary defaults true; secondary false).
+    pub viewmodel:Option<bool>,
     /// Camera rotation as a unit quaternion (x, y, z, w). Replaces the
     /// direction to `target` and `roll`. `target` still anchors focus.
     pub orientation:Option<[f32;4]>,
@@ -94,7 +144,7 @@ pub(crate) struct Lens{
     pub cut:bool,
 }
 impl Default for Lens{
-    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.;3],fov:49.,roll:0.,rect:[0.,0.,1.,1.],near_meters:None,far_meters:None,orientation:None,tangents:None,cut:false}}
+    fn default()->Self{Self{eye:[0.,52.,59.],target:[0.;3],fov:49.,roll:0.,rect:[0.,0.,1.,1.],near_meters:None,far_meters:None,viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,orientation:None,tangents:None,cut:false}}
 }
 pub(crate) struct Optic{pub view:Mat4,pub proj:Mat4,pub px:f32,pub near:f32,pub far:f32,pub directed:bool}
 impl Lens{
@@ -108,6 +158,7 @@ impl Lens{
             return Err("a view needs a finite eye, target, fov and roll".into())
         }
         world::validate_clip_planes(self.near_meters,self.far_meters)?;
+        world::validate_viewmodel(self.viewmodel_fov,self.viewmodel_near_meters)?;
         if let Some(q)=self.orientation&&!(finite(&q)&&(Quat::from_array(q).length_squared()-1.).abs()<1e-3){
             return Err("a view orientation is a unit quaternion".into())
         }
@@ -286,6 +337,36 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
         assert!(Lens{near_meters:Some(0.01),far_meters:Some(1000.1),..Default::default()}.check().is_err());
         assert!(Lens{near_meters:Some(0.07),far_meters:Some(2000.),..Default::default()}.check().is_ok());
         assert!(Lens{near_meters:Some(0.5),far_meters:Some(10000.),..Default::default()}.check().is_ok());
+        assert!(Lens{viewmodel_fov:Some(60.),viewmodel_near_meters:Some(0.01),viewmodel:Some(true),..Default::default()}.check().is_ok());
+        assert!(Lens{viewmodel_fov:Some(9.),..Default::default()}.check().is_err());
+        assert!(Lens{viewmodel_fov:Some(121.),..Default::default()}.check().is_err());
+        assert!(Lens{viewmodel_near_meters:Some(0.001),..Default::default()}.check().is_err());
+        assert!(Lens{viewmodel_near_meters:Some(1.1),..Default::default()}.check().is_err());
+    }
+    #[test]fn viewmodel_visibility_defaults_and_independent_projection(){
+        // Primary view defaults on, respects explicit false; secondary views default off, respect explicit true.
+        assert!(viewmodel_enabled(0,None,None,false));
+        assert!(!viewmodel_enabled(0,None,Some(false),false));
+        assert!(!viewmodel_enabled(0,Some(false),Some(true),false));
+        assert!(!viewmodel_enabled(1,None,None,false));
+        assert!(!viewmodel_enabled(1,None,Some(true),false));
+        assert!(viewmodel_enabled(1,Some(true),None,false));
+        // Stereo eyes inherit primary camera opt-in/out so both eyes match.
+        assert!(viewmodel_enabled(1,None,None,true));
+        assert!(!viewmodel_enabled(1,None,Some(false),true));
+
+        // Independent viewmodel FOV and tight 0.01 m near clip.
+        let (p_narrow,px_narrow,near,far)=viewmodel_projection(95.,None,Some(50.),Some(0.01),1280.,720.);
+        let (p_wide,px_wide,_,_)=viewmodel_projection(95.,None,Some(90.),Some(0.01),1280.,720.);
+        assert_eq!((near,far),(0.01,DEFAULT_VIEWMODEL_FAR));
+        assert!(px_narrow>px_wide*1.5);
+        // Point at 0.02 m (inside world 0.07 m near clip) stays cleanly inside viewmodel Reverse-Z [0, 1].
+        let tip=p_narrow.project_point3(vec3(0.,0.,-0.02));
+        assert!(tip.z>0.&&tip.z<1.,"tip z={}",tip.z);
+        // Narrower viewmodel FOV projects an off-axis point larger on screen than wider FOV.
+        let edge_narrow=p_narrow.project_point3(vec3(0.2,0.,-1.));
+        let edge_wide=p_wide.project_point3(vec3(0.2,0.,-1.));
+        assert!(edge_narrow.x>edge_wide.x*1.5);
     }
     #[test]fn reverse_z_endpoints_and_analytic_inverse_round_trip(){
         let cases=[

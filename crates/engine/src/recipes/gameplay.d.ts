@@ -1,5 +1,6 @@
 // Psychoscript contextual declarations. The gameplay host injects methods on
 // the hook argument. The authoring host exposes separate global call overloads.
+type Vec2 = [number,number]
 type Vec3 = [number,number,number]
 type Quat = [number,number,number,number]
 type Data = Record<string,unknown>
@@ -22,11 +23,11 @@ interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:bo
 interface SceneConvex {type:"convex",vertices:Vec3[],triangles:[number,number,number][]}
 interface SceneRevolved {type:"cylinder"|"cone", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
 type SceneShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | SceneRevolved | SceneConvex | {type:"compound", parts:(SceneConvex|SceneRevolved)[]}
-interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distance:number, fraction:number, penetration:number }
+interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distance:number, fraction:number, penetration:number, surface?:string, triangle?:number, part?:number, section?:number, uv?:Vec2 }
 interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolean }
 interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }
-interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, maxSlides?:number }
-interface Movement { translation:Vec3, displacement:Vec3, grounded:boolean, support:string|null, normal:Vec3, stepped:boolean, blocked:boolean, hits:SceneHit[] }
+interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, carryRotation?:boolean, localSpace?:boolean, maxSlides?:number }
+interface Movement { translation:Vec3, rotation?:Quat, displacement:Vec3, grounded:boolean, support:string|null, normal:Vec3, stepped:boolean, blocked:boolean, hits:SceneHit[] }
 interface NavigationGoal { to:Vec3, profile?:string, speed?:number, acceptance?:number, avoid?:boolean, priority?:number, toLevel?:string, exit?:Vec3 }
 interface Obstruction { reason:string, body?:string, link?:string }
 interface NavigationHandoff { level:string, exit:Vec3, remaining?:number }
@@ -39,7 +40,8 @@ type BodyAction = {type:"massProperties",value:MassProperties} | {type:"velocity
   | {type:"moveAndSlide", value:CharacterMove} | {type:"enabled", value:boolean} | {type:"wake"}
   | {type:"impulseAt",value:{point:Vec3,impulse:Vec3}} | {type:"forceAt",value:{point:Vec3,force:Vec3}}
   | {type:"wheel",value:WheelAction}
-interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, centerOfMass:Vec3, worldCenterOfMass?:Vec3, autoInertia:boolean, velocity:Vec3, angularVelocity:Vec3, grounded:boolean, enabled:boolean, sleeping:boolean, support:string|null, movement?:Movement, wheels?:WheelContact[], navigation?:NavigationTrack }
+  | {type:"frame",value:string|null}
+interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, centerOfMass:Vec3, worldCenterOfMass?:Vec3, autoInertia:boolean, velocity:Vec3, angularVelocity:Vec3, grounded:boolean, enabled:boolean, sleeping:boolean, support:string|null, frame?:string|null, movement?:Movement, wheels?:WheelContact[], navigation?:NavigationTrack }
 interface RouteTicket { meshRevision:string, navigationRevision:string, profile:string, actor?:string, cells:number[], links:Record<string,number>, to:Vec3 }
 interface RouteLink { index:number, id:string, kind:"passage"|"door"|"platform", body:string|null, reverse:boolean, ride:{board:Vec3,exit:Vec3,tolerance:number}|null }
 interface RouteInfo { from:Vec3, to:Vec3, budget:number, expansions:number, visited:number, blockers:Obstruction[], meshRevision:string, navigationRevision:string, profile:string, actor:string|null, units:"m", controllerVerified:false }
@@ -106,27 +108,99 @@ interface LightSnapshot {
   spot?:Required<LightSpot>, source?:LightSource, whenComplete?:string, emissive?:string
 }
 type EmitterSnapshot = Required<EmitterEdit>
-type ComponentValue<K extends string> = K extends "Body" ? BodySnapshot|null
+interface TransformSnapshot {
+  translation:Vec3, rotation:Quat, scale:Vec3,
+  local?:{translation:Vec3,rotation:Quat,scale:Vec3}
+}
+interface VisualSnapshot {
+  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number
+}
+interface DriverSnapshot { data:unknown }
+interface AnimationSnapshot { animation?:Data, markers?:string[], rootDelta?:Vec3 }
+/** Built-in components readable via c.read(target, key). Author Decal via scene.patch and animate it via ActorChange (translation, rotation, scale, visible, opacity). */
+type ComponentValue<K extends string> = K extends "Transform" ? TransformSnapshot|null
+  : K extends "Body" ? BodySnapshot|null
+  : K extends "Visual" ? VisualSnapshot|null
   : K extends "Light" ? LightSnapshot|null
   : K extends "Emitter" ? EmitterSnapshot|null
+  : K extends "Driver" ? DriverSnapshot|null
+  : K extends "Animation" ? AnimationSnapshot|null
   : unknown
+type TransitionMode = "blend"|"inertialize"
 interface LocomotionRequest {
   enabled?:boolean, mode?:"match"|"graph"|"manual", velocity?:Vec3, facing?:[number,number],
   path?:[[number,number],[number,number],[number,number]], action?:string, normal?:Vec3, grounded?:boolean,
-  plant?:number, toePlant?:number, interval?:number, fade?:number, minRate?:number, maxRate?:number,
-  stepHeight?:number, maxPin?:number, maxDrop?:number, slopeLimit?:number
+  plant?:number, toePlant?:number, interval?:number, fade?:number, transitionMode?:TransitionMode,
+  minRate?:number, maxRate?:number, stepHeight?:number, maxPin?:number, maxDrop?:number, slopeLimit?:number
+}
+interface AnimationGraphEnter { state:string, blend?:number, offset?:number, mode?:TransitionMode }
+interface AnimationGraphRequest {
+  enabled?:boolean, id?:string, set?:Record<string,boolean|number>, fire?:string[],
+  enter?:string|AnimationGraphEnter, reset?:boolean
+}
+interface FbikEffector {
+  node:string, chainRoot?:string, target:Vec3, rotation?:Quat, pole?:Vec3,
+  weight?:number, rotationWeight?:number, pull?:number, priority?:number
+}
+interface BoneLimit {
+  node:string, swing?:number, twistAxis?:Vec3, twist?:[number,number],
+  hingeAxis?:Vec3, hinge?:[number,number], stiffness?:number
+}
+type FbikRequest = { enabled:false } | {
+  enabled?:true, root:string, effectors:FbikEffector[], limits?:BoneLimit[],
+  iterations?:number, damping?:number, pelvisShift?:number, pelvisTwist?:number,
+  weight?:number, tolerance?:number
+}
+type RigConstraintTarget = Vec3 | { node:string, offset?:Vec3 }
+type RigConstraint =
+  | { type:"aim", node:string, target:RigConstraintTarget, axis?:Vec3, upAxis?:Vec3, worldUp?:Vec3, limit?:number, weight?:number }
+  | { type:"parentSpace", node:string, parent:string, offsetTranslation?:Vec3, offsetRotation?:Quat, translate?:boolean, rotate?:boolean, scale?:boolean, weight?:number }
+  | { type:"twist", node:string, source:string, axis?:Vec3, factor?:number, additive?:boolean, weight?:number }
+  | { type:"copyTransform", node:string, source:string, space?:"local"|"model", translate?:boolean, rotate?:boolean, scale?:boolean, additive?:boolean, weight?:number }
+  | { type:"clamp", node:string, minTranslation?:Vec3, maxTranslation?:Vec3, minScale?:Vec3, maxScale?:Vec3, maxSwing?:number, twistAxis?:Vec3, twist?:[number,number], weight?:number }
+interface ExpressionInput { source:string, from?:number, to?:number, curve?:"linear"|"smooth"|"square"|"cube" }
+interface MorphDrive { node?:string, target:string, weight?:number, additive?:boolean }
+interface JointDrive { node:string, translation?:Vec3, rotation?:Quat, scale?:Vec3 }
+interface ExpressionRule {
+  name:string, inputs:ExpressionInput[], combine?:"multiply"|"min"|"max"|"sum",
+  gain?:number, clamp?:[number,number], morphs?:MorphDrive[], joints?:JointDrive[]
+}
+interface ExpressionsRequest { enabled?:boolean, controls?:Record<string,number>, rules?:ExpressionRule[], useRig?:boolean }
+type RagdollRegion = "pelvis"|"spine"|"chest"|"head"|"upperArm"|"forearm"|"hand"|"thigh"|"shin"|"foot"
+interface RagdollBone { node:string, rotation:Quat, translation?:Vec3 }
+interface RagdollDriveParams { frequency?:number, dampingRatio?:number, maxAcceleration?:number }
+interface RagdollDriveProfile extends RagdollDriveParams {
+  regions?:Partial<Record<RagdollRegion,RagdollDriveParams>>, bones?:Record<string,RagdollDriveParams>
+}
+interface RagdollBlendWeights {
+  default?:number, regions?:Partial<Record<RagdollRegion,number>>, bones?:Record<string,number>
+}
+interface RagdollImpactTrigger {
+  impulse:number, regions?:RagdollRegion[], bones?:string[], blendIn?:number,
+  drive?:RagdollDriveProfile, weights?:RagdollBlendWeights, impulseScale?:number
+}
+interface RagdollGetUp { node:string, axis?:Vec3, spine?:Vec3, up?:string, down?:string }
+interface RagdollRequest {
+  active?:boolean, bones?:RagdollBone[], blendIn?:number, blendOut?:number, getUp?:RagdollGetUp,
+  drive?:RagdollDriveProfile|null, weights?:RagdollBlendWeights,
+  impactTrigger?:RagdollImpactTrigger|null, enabled?:boolean
 }
 interface AnimationChange {
-  fade?:number, rate?:number, locomotion?:LocomotionRequest,
+  fade?:number, fadeMode?:TransitionMode, rate?:number, locomotion?:LocomotionRequest,
+  graph?:AnimationGraphRequest,
   layers?:{clip:string,seconds?:number,speed?:number,looping?:boolean,weight?:number,additive?:boolean,mask?:string}[],
   look?:{node:string,axis?:Vec3,target?:Vec3,weight?:number,limit?:number}[],
   ik?:{root:string,joint:string,end:string,target?:Vec3,pole?:Vec3,weight?:number}[],
-  morphs?:{node:string,target:string,weight:number,mix?:number}[]
+  fbik?:FbikRequest,
+  constraints?:RigConstraint[],
+  morphs?:{node:string,target:string,weight:number,mix?:number}[],
+  expressions?:ExpressionsRequest,
+  ragdoll?:RagdollRequest
 }
 interface ActorChange {
   light?:LightEdit, emitter?:EmitterEdit,
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
-  navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean,
+  navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean, frame?:string|null,
   visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
 }
@@ -141,11 +215,25 @@ interface JointChange {
   motorSpeed?:number, maxTorque?:number, maxForce?:number, limits?:[number,number]|null, spring?:JointSpring|null,
   swing?:number, twist?:[number,number]|null, target?:Quat|null, distance?:number, length?:number
 }
+type SoundBus = "music"|"ambient"|"effects"|"dialogue"|"ui"
+interface SoundDistance { model?:"range"|"inverse"|"linear"|"exponential", min?:number, max?:number, rolloff?:number }
+interface SoundSpatial {
+  panning?:"binaural"|"pan", distance?:SoundDistance, air?:number, doppler?:number,
+  occlusion?:number, reverb?:number
+}
+interface SoundCue {
+  cue?:string, id?:string, event?:string, sample?:number, offsetSamples?:number,
+  instance?:string, stop?:string, move?:string, parameter?:string, value?:number,
+  action?:"play"|"stop"|"pause"|"resume"|"seek"|"rate", sourceSample?:number, loop?:boolean, rate?:number,
+  gain?:number, pitch?:number, range?:number, priority?:number, bus?:SoundBus,
+  at?:Vec3, velocity?:Vec3, spatial?:SoundSpatial,
+  [key:string]:unknown
+}
 interface SoundCursor {
   instance:string, cue:string, tick:number, sourceSample:number, sourceFraction:number, sampleRemainder:number,
   sourceRate:number, frames:number, rate:number, generation:number, revision:number, loop:boolean,
   status:"playing"|"paused"|"ended"|"stopped", playing:boolean, paused:boolean, ended:boolean, frozen:boolean,
-  gain:number, at?:Vec3, bus?:"music"|"ambient"|"effects"|"dialogue"|"ui"
+  gain:number, at?:Vec3, bus?:SoundBus
 }
 interface BatchFrame extends Pick<GameplayCalls,"span"|"gauge"|"counter"|"track"|"scene"|"query"|"soundCursor"|"soundClock"|"soundValue"> {
   tick:number, seat:number, dt:number, seed:number, input:Record<string,number>
@@ -213,7 +301,7 @@ interface XrFrame {
 interface RumbleRequest {
   seat?:number, hand?:"left"|"right"|"both", strong?:number, weak?:number, ticks:number
 }
-interface SeatView { eye:Vec3, target:Vec3, fov:number, roll?:number, cut?:boolean, nearMeters?:number, farMeters?:number }
+interface SeatView { eye:Vec3, target:Vec3, fov:number, roll?:number, cut?:boolean, nearMeters?:number, farMeters?:number, viewmodelFov?:number, viewmodelNearMeters?:number, viewmodel?:boolean }
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
   joints?:Record<string,JointReading>,
@@ -283,9 +371,9 @@ interface ActorBatch {
 }
 interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
-  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
+  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   views?:SeatView[], rumble?:RumbleRequest[],
-  sounds?:(string|Data)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
+  sounds?:(string|SoundCue)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
   level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,
   plugins?:Record<string,{plugin:string,args?:number[]}>, npc?:NpcChanges

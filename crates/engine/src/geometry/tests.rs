@@ -666,3 +666,112 @@ fn registry_and_sdk_types_expose_scene_graph_pcg_and_interior() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mesh_collision_fit_preserves_sections_surfaces_and_uvs_for_queries() -> Result<()> {
+    let mut p = crate::project::template("blank")?;
+    let entity = json!({
+        "id": "bench",
+        "name": "bench",
+        "components": {
+            "Transform": {"translation": [0, 0, 0]},
+            "Visual": {
+                "kind": "group",
+                "parts": [
+                    {"kind": "box", "size": [1, 1, 1], "translation": [-1, 0.5, 0]},
+                    {"kind": "box", "size": [1, 1, 1], "translation": [1, 0.5, 0]}
+                ]
+            }
+        }
+    });
+    p.scene.entities.push(decode(&entity)?);
+    checked(p.validate())?;
+
+    let recipe = json!({
+        "entity": "bench",
+        "settings": {"kind": "mesh"},
+        "sectionSurfaces": {"0": "wood", "1": "metal"}
+    });
+    let preview = inspect(
+        &p,
+        "test",
+        "geometry.collision",
+        &json!({"items": [recipe]}),
+    )?;
+    let row = &preview["rows"][0]["shapes"][0];
+    assert_eq!(row["sectionCount"], 2);
+    assert_eq!(row["surfaces"], json!(["wood", "metal"]));
+    assert!(row["uvCount"].as_u64().unwrap() > 0);
+
+    // Invalid sectionSurfaces on non-mesh fit or bad surface name is rejected.
+    let bad_kind = json!({
+        "entity": "bench",
+        "settings": {"kind": "hull"},
+        "sectionSurfaces": {"0": "wood"}
+    });
+    assert!(inspect(&p, "test", "geometry.collision", &json!({"items": [bad_kind]})).is_err());
+    let bad_name = json!({
+        "entity": "bench",
+        "settings": {"kind": "mesh"},
+        "sectionSurfaces": {"0": "invalid surface!"}
+    });
+    assert!(inspect(&p, "test", "geometry.collision", &json!({"items": [bad_name]})).is_err());
+
+    // Generate the fitted collider entity and raycast against both sections.
+    collision::generate(None, &mut p, &json!({"id": "benchCol", "recipe": recipe}))?;
+    checked(p.validate())?;
+    let col = p.by_id("benchCol--0").context("generated collider")?;
+    let body = col.components.body.as_ref().context("collider body")?;
+    assert_eq!(body.surfaces, vec!["wood", "metal"]);
+    assert!(!body.triangle_sections.is_empty());
+    assert!(!body.triangle_surfaces.is_empty());
+    assert!(!body.uvs.is_empty());
+
+    let mut physics = world::Physics::default();
+    physics
+        .insert(
+            "bench",
+            body,
+            col.components.transform.translation,
+            col.components.transform.rotation,
+        )
+        .map_err(anyhow::Error::msg)?;
+    let void = world::Terrain {
+        form: world::Landform::Void,
+        ..Default::default()
+    };
+    let left = physics
+        .query(
+            &void,
+            &world::physics::PhysicsQuery::Ray {
+                origin: [-1., 4., 0.],
+                direction: [0., -1., 0.],
+                distance: 10.,
+                filter: Default::default(),
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].surface.as_deref(), Some("wood"));
+    assert_eq!(left[0].section, Some(0));
+    assert!(left[0].triangle.is_some());
+    assert!(left[0].uv.is_some());
+
+    let right = physics
+        .query(
+            &void,
+            &world::physics::PhysicsQuery::Ray {
+                origin: [1., 4., 0.],
+                direction: [0., -1., 0.],
+                distance: 10.,
+                filter: Default::default(),
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(right.len(), 1);
+    assert_eq!(right[0].surface.as_deref(), Some("metal"));
+    assert_eq!(right[0].section, Some(1));
+    assert!(right[0].triangle.is_some());
+    assert!(right[0].uv.is_some());
+    Ok(())
+}

@@ -222,7 +222,11 @@ pub(super) fn cast(a: Motion, b: Motion, plane: Plane) -> Option<Cast> {
                 p: (left.p + right.p) * 0.5,
                 ..left
             };
-            return Some(Cast { fraction, contact });
+            return Some(Cast {
+                fraction,
+                contact,
+                feature: Feature::NONE,
+            });
         }
         let mut closing = -travel.dot(d.n) + spin_a + spin_b;
         if spin_a > 0. {

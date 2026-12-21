@@ -152,9 +152,17 @@ impl Recipe {
         checked(visual.validate(p))?;
         let body = if self.collision {
             let source = &product.levels[self.collision_lod.unwrap_or(self.lod)];
+            let uvs = if source.uv.len() == source.positions.len()
+                && source.uv.iter().flatten().all(|v| v.abs() <= 10_000.)
+            {
+                source.uv.clone()
+            } else {
+                vec![]
+            };
             Some(Body {
                 kind: BodyKind::Static,
                 shape: checked(source.collider(anchor))?,
+                uvs,
                 ..Default::default()
             })
         } else {
@@ -199,7 +207,15 @@ fn compact(value: &mut Value) {
         for (k, v) in map {
             if matches!(
                 k.as_str(),
-                "positions" | "indices" | "normals" | "uv" | "vertices" | "triangles"
+                "positions"
+                    | "indices"
+                    | "normals"
+                    | "uv"
+                    | "uvs"
+                    | "vertices"
+                    | "triangles"
+                    | "triangleSurfaces"
+                    | "triangleSections"
             ) && v.is_array()
             {
                 *v = json!(world::fingerprint(v));

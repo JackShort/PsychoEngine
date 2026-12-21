@@ -14,6 +14,7 @@ use crate::lens::{Lens,MAX_VIEWS,place};
 /// Everything a view after the first owns.
 pub(super) struct Sub{
     targets:Targets,frame:Frame,generation:u32,
+    viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
     exposure:Buffer,medium:medium::Grid,inject:[BindGroup;2],integrate:[BindGroup;2],
     /// Identifies the steady bindings these groups were built against.
     stamp:BindGroup,
@@ -28,11 +29,15 @@ impl Sub{
     pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
         self.targets.ensure_visbuffer(d,p,r);
     }
+    pub(super) fn ensure_viewmodel(&mut self,d:&Device){
+        self.targets.ensure_viewmodel(d);
+    }
+    pub(super) fn dimensions(&self)->[u32;4]{self.targets.dimensions()}
     pub(super) fn scalable_bytes(&self)->usize{self.targets.scalable_bytes()}
     /// Images, fog history and adaptation state this view adds.
     pub(super) fn bytes(&self)->usize{
         let t=&self.targets;
-        t.allocations().into_iter().chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+self.medium.bytes+self.exposure.size()as usize
+        t.allocations().into_iter().chain(t.viewmodel_depth.iter()).chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+self.medium.bytes+self.exposure.size()as usize
     }
 }
 pub(super) fn exposure_buffer(d:&Device)->Buffer{
@@ -43,7 +48,7 @@ pub(super) fn exposure_buffer(d:&Device)->Buffer{
 /// What the first view computed for the whole frame and later views reuse.
 pub(super) struct Shared{
     pub base:Frame,pub cut:bool,pub effects:bool,pub cluster_depth:bool,pub history:usize,
-    pub weather:Vec4,
+    pub weather:Vec4,pub stereo:bool,
 }
 impl Renderer{
     fn sub(&mut self,project:&world::Project,dim:[u32;4])->Sub{
@@ -59,7 +64,7 @@ impl Renderer{
         let integrate=r.medium.bind_integrate(d,&p.medium_integrate,&r.uniform);
         std::mem::swap(&mut self.steady.exposure,&mut exposure);
         std::mem::swap(&mut self.steady.medium,&mut medium);
-        Sub{targets,frame:Frame::default(),generation:0,exposure,medium,inject,integrate,stamp:self.bind.gi[0].clone()}
+        Sub{targets,frame:Frame::default(),generation:0,viewmodel_clip:None,viewmodel_active:false,exposure,medium,inject,integrate,stamp:self.bind.gi[0].clone()}
     }
     pub(super) fn rebind_subs(&mut self){
         if self.subs.is_empty(){return}
@@ -95,6 +100,7 @@ impl Renderer{
             self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.frame.uses_lens());
             self.extensions.targets_changed();
             self.generation=0;
+            self.viewmodel_clip=None;
         }
         self.subs.truncate(sizes.len()-1);
         for (k,&size) in sizes.iter().enumerate().skip(1){
@@ -180,6 +186,19 @@ impl Renderer{
             r.fx.simulation.prepare(&self.queue,&game.run.state,camera.seconds,alpha,shared.effects,r.fx.count);
             r.world.rewind(&self.queue);
             self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
+            let vm_enabled=crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,shared.stereo);
+            let has_vm_draws=r.world.visuals.as_ref().is_some_and(|v|v.has_viewmodel_draws());
+            if vm_enabled && has_vm_draws && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
+                sub.ensure_viewmodel(&self.device);
+                let (vm_proj,vm_px,vm_near,vm_far)=crate::lens::viewmodel_projection(lens.vertical(),lens.tangents,lens.viewmodel_fov,lens.viewmodel_near_meters,width,height);
+                let (vm_frame,vm_clip)=build_viewmodel_frame(&f,optic.view,vm_proj,vm_px,vm_near,vm_far,jitter,eye,reset,sub.viewmodel_clip);
+                self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));
+                sub.viewmodel_clip=Some(vm_clip);
+                sub.viewmodel_active=true;
+            }else{
+                sub.viewmodel_clip=None;
+                sub.viewmodel_active=false;
+            }
             if t.hydrology.is_some(){
                 let coefficients=world::water::pack(t,env.water_y,game.run.state.host().map(|g|&g.physics),camera.seconds,lens.eye);
                 self.queue.write_buffer(&r.hydrology,0,bytemuck::cast_slice(&coefficients));
@@ -201,6 +220,7 @@ impl Renderer{
         std::mem::swap(&mut self.bind.medium_integrate,&mut sub.integrate);
         std::mem::swap(&mut self.steady.medium,&mut sub.medium);
         std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
+        std::mem::swap(&mut self.viewmodel_active,&mut sub.viewmodel_active);
     }
     pub(super) fn view_targets(&self,k:usize)->JsResult<&Targets>{
         if k==0{Ok(&self.targets)}else{self.subs.get(k-1).map(|s|&s.targets).ok_or_else(||err("no such view"))}

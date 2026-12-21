@@ -600,6 +600,9 @@ impl SequencePlayer {
         let mut roll = 0.0_f64;
         let mut near_meters: Option<f32> = None;
         let mut far_meters: Option<f32> = None;
+        let mut viewmodel_fov: Option<f32> = None;
+        let mut viewmodel_near_meters: Option<f32> = None;
+        let mut viewmodel: Option<bool> = None;
         if let Some(cam_id) = shot.camera.as_deref() {
             if cam_id == "game"
                 && let Some(play) = &run.state.play
@@ -611,6 +614,9 @@ impl SequencePlayer {
                 roll = f64::from(lens.roll);
                 near_meters = lens.near_meters;
                 far_meters = lens.far_meters;
+                viewmodel_fov = lens.viewmodel_fov;
+                viewmodel_near_meters = lens.viewmodel_near_meters;
+                viewmodel = lens.viewmodel;
             } else if let Some(ent) = project.by_id(cam_id)
                 && let Some(cam) = &ent.components.camera
             {
@@ -619,6 +625,9 @@ impl SequencePlayer {
                 fov = f64::from(cam.fov);
                 near_meters = cam.near_meters;
                 far_meters = cam.far_meters;
+                viewmodel_fov = cam.viewmodel_fov;
+                viewmodel_near_meters = cam.viewmodel_near_meters;
+                viewmodel = cam.viewmodel;
             }
         }
         if shot.tracks.contains_key("eye") {
@@ -654,6 +663,9 @@ impl SequencePlayer {
             focus: focus as f32,
             near_meters,
             far_meters,
+            viewmodel_fov,
+            viewmodel_near_meters,
+            viewmodel,
             grade: None,
             optics: None,
             arm: None,

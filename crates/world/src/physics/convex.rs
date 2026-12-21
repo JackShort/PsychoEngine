@@ -5,6 +5,7 @@ use super::*;
 mod compound;
 mod inertia;
 pub use compound::{CompoundProperties, PartProperties};
+pub(super) use compound::MAX_PARTS;
 use inertia::Integral;
 pub use inertia::{ConvexProperties, MassFrame};
 

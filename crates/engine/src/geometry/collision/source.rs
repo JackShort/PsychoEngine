@@ -28,6 +28,10 @@ pub(super) struct Source {
     pub body: Option<Body>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional per-section surface map (`{"0": "wood", "1": "metal"}`)
+    /// applied when fitting an exact `mesh` collider.
+    #[serde(default)]
+    pub section_surfaces: BTreeMap<u16, String>,
 }
 
 fn static_body<'de, D: serde::Deserializer<'de>>(
@@ -85,7 +89,9 @@ struct Reader {
     stream: Stream,
     details: BTreeMap<u32, Stream>,
     ordinal: usize,
+    section: u16,
     mesh: Mesh,
+    triangle_sections: Vec<u16>,
     coarse: bool,
 }
 impl Reader {
@@ -108,6 +114,8 @@ impl Reader {
             let mut pose = Pose::default();
             m.rig.sample(&self.stream.keys, None, 0., false, &mut pose);
             for (i, part) in m.pieces.iter().enumerate() {
+                let section = self.section;
+                self.section = self.section.saturating_add(1);
                 let (g, [base, count]) = match &m.detail {
                     Some(detail) if !self.coarse => (&self.details[&detail.page], detail.ranges[i]),
                     _ => (&self.stream, [part.first, part.count]),
@@ -146,11 +154,14 @@ impl Reader {
                         self.mesh
                             .positions
                             .push(model.transform_point3(point).to_array());
+                        self.mesh.uv.push(vertex.uv);
                         mapped.insert(j, index as u32);
                         index as u32
                     };
                     self.mesh.indices.push(index);
                 }
+                self.triangle_sections
+                    .extend(std::iter::repeat_n(section, (count as usize) / 3));
             }
         }
         for part in &v.parts {
@@ -161,7 +172,7 @@ impl Reader {
 }
 
 impl Source {
-    pub fn build(&self, root: Option<&Path>, p: &Project) -> Result<(Mesh, Value)> {
+    pub fn build(&self, root: Option<&Path>, p: &Project) -> Result<(Mesh, Vec<u16>, Value)> {
         let origin = self
             .transform
             .as_ref()
@@ -174,7 +185,7 @@ impl Source {
                 for v in &mut out.positions {
                     *v = origin.transform_point3(Vec3::from_array(*v)).to_array()
                 }
-                return Ok((out, json!({"type":"mesh","assets":[]})));
+                return Ok((out, vec![], json!({"type":"mesh","assets":[]})));
             }
             (None, Some(visual), None, None) => (visual.clone(), origin),
             (None, None, Some(asset), None) => (
@@ -232,7 +243,9 @@ impl Source {
             stream: Default::default(),
             details: Default::default(),
             ordinal: 0,
+            section: 0,
             mesh: Default::default(),
+            triangle_sections: vec![],
             coarse: self.coarse,
         };
         let (models, prototypes) = if assets.is_empty() {
@@ -265,6 +278,6 @@ impl Source {
             &mut reader.stream,
         ))?;
         reader.visit(&visual, m)?;
-        Ok((reader.mesh, info))
+        Ok((reader.mesh, reader.triangle_sections, info))
     }
 }

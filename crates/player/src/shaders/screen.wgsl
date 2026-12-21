@@ -591,6 +591,16 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let half_in=px*.5;
     let uv=v.uv+f.lens.yz*vec2f(.5,-.5);
     let current=textureSampleLevel(image,interpolate_color,uv,0.);
+    // Exact texel depth avoids bilinear sign cancellation across viewmodel (w<0) / world (w>0) boundaries.
+    let img_max=vec2i(f.screen.xy)-vec2i(1);
+    let cur_px=clamp(vec2i(uv*f.screen.xy),vec2i(0),img_max);
+    let exact_w=textureLoad(image,cur_px,0).w;
+    let cur_vm=exact_w<0.;
+    var has_vm=cur_vm;
+    var vm_has_both=false;
+    var vm_min_d=abs(exact_w);
+    var vm_max_d=abs(exact_w);
+    var vm_best_uv=uv;
     // 3x3 neighborhood stats in tone-mapped YCoCg + closest-depth velocity dilation.
     let c_y=rgb_to_ycocg(taa_tonemap(current.rgb));
     var m1=c_y;var m2=c_y*c_y;
@@ -609,6 +619,15 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
             lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
             if s.w<min_d{min_d=s.w;best_uv=su;}
             if s.w>max_d{max_d=s.w;far_uv=su;}
+            let sw=textureLoad(image,clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max),0).w;
+            let s_vm=sw<0.;
+            if s_vm{has_vm=true;}
+            if s_vm!=cur_vm{vm_has_both=true;}
+            else{
+                let ad=abs(sw);
+                if ad<vm_min_d{vm_min_d=ad;vm_best_uv=su;}
+                vm_max_d=max(vm_max_d,ad);
+            }
             if oy==0||ox==0{
                 if oy==0{cross_x+=s.rgb;}
                 if ox==0{cross_y+=s.rgb;}
@@ -616,6 +635,8 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
             }
         }
     }
+    let out_w=select(current.w,exact_w,has_vm);
+    if has_vm{best_uv=vm_best_uv;}
     let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
     var movement_near=movement_center;
     if any(best_uv!=uv){
@@ -625,7 +646,7 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let reactive=max(movement_center.z,movement_near.z*.5);
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
     if any(abs(old-.5)>vec2f(.5))||f.settings.y>0u{
-        return current;
+        return vec4f(current.rgb,out_w);
     }
     // Precompute Catmull-Rom coordinates and reuse the center tap's depth channel.
     let dim=f.screen.zw;
@@ -646,16 +667,29 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let center_h=textureSampleLevel(history,interpolate_color,tc12,0.);
 
     let screen_motion=length((old-v.uv)*f.screen.xy);
-    let tolerance=max(.32,current.w*.046);
-    let stale=abs(current.w-center_h.w)>tolerance;
-    let edge=max_d-min_d>tolerance;
+    let hist_px=clamp(vec2i(old*dim),vec2i(0),vec2i(dim)-vec2i(1));
+    let exact_hw=textureLoad(history,hist_px,0).w;
+    let hist_vm=exact_hw<0.;
+    let vm_case=has_vm||hist_vm;
+    let tolerance=select(max(.32,current.w*.046),max(.05,abs(out_w)*.05),cur_vm);
+    var stale=abs(current.w-center_h.w)>tolerance;
+    var edge=max_d-min_d>tolerance;
     let margin=tolerance+(max_d-min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
-    let support=center_h.w>=min_d-margin&&center_h.w<=max_d+margin;
+    var support=center_h.w>=min_d-margin&&center_h.w<=max_d+margin;
+    if vm_case{
+        let layer_match=cur_vm==hist_vm;
+        let cur_d=abs(out_w);
+        let hist_d=abs(exact_hw);
+        stale=!layer_match||abs(cur_d-hist_d)>tolerance;
+        edge=vm_has_both||(vm_max_d-vm_min_d)>tolerance;
+        let vm_margin=tolerance+(vm_max_d-vm_min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
+        support=layer_match&&hist_d>=vm_min_d-vm_margin&&hist_d<=vm_max_d+vm_margin;
+    }
     let jittered=any(f.lens.yz!=vec2f(0.));
     // A pan can move both sides of a depth edge together. Distinguish it
     // from disocclusion by measuring relative motion in input pixels.
     var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
-    if edge&&(support||screen_motion<.20)&&jittered&&any(far_uv!=uv){
+    if edge&&(support||screen_motion<.20)&&jittered&&any(far_uv!=uv)&&!vm_case{
         let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
         mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
     }
@@ -668,8 +702,8 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale));
     let normal_weight=mix(select(mix(base,.885,stable),0.,stale),mix(.915-.14*reactive,.86,stable),adjacent);
     let weight=mix(normal_weight,.925,pan);
-    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64;
-    if weight<=0.&&!(parked&&(support||edge)){return current;}
+    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case;
+    if weight<=0.&&!(parked&&(support||edge)){return vec4f(current.rgb,out_w);}
 
     let north=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.);
     let west=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.);
@@ -725,7 +759,7 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
             (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive));
     }
     let k=mix(weight,.936,hold);
-    if k<=0.{return current;}
+    if k<=0.{return vec4f(current.rgb,out_w);}
     let clipped_y=mix(clip_aabb(box_lo,box_hi,hist_y),hist_y,hold);
 
     // Mild fractional-phase reconstruction compensation for sub-native upscaling.
@@ -739,7 +773,7 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
     let resolved=taa_untonemap(ycocg_to_rgb(mix(fresh_y,clipped_y,k)));
-    return vec4f(max(vec3f(0.),resolved),current.w);
+    return vec4f(max(vec3f(0.),resolved),out_w);
 }
 fn bloom_karis_weight(c:hp3)->hp{
     return hp(1.)/(hp(1.)+dot(c,hp3(.2126,.7152,.0722)));
@@ -995,8 +1029,10 @@ fn vel_neighbor_max(@builtin(global_invocation_id) gid:vec3u){
     textureStore(vel_out,vec2i(gid.xy),best);
 }
 fn mb_soft_depth(za:f32,zb:f32)->f32{
-    let ext=max(.08,.04*min(za,zb));
-    return sat(1.-(za-zb)/ext);
+    if (za<0.)!=(zb<0.){return select(0.,1.,za<0.);}
+    let a=abs(za);let b=abs(zb);
+    let ext=max(.08,.04*min(a,b));
+    return sat(1.-(a-b)/ext);
 }
 fn mb_cone(dist:f32,speed:f32)->f32{
     return sat(1.-dist/max(.5,speed));
@@ -1008,16 +1044,18 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
 @fragment fn motion_blur(v:Quad)->@location(0) vec4f{
     let uv=v.uv;
     let center=textureSampleLevel(image,interpolate_color,uv,0.);
+    let img_max=vec2i(textureDimensions(image))-vec2i(1);
+    let center_w=textureLoad(image,clamp(vec2i(v.pos.xy),vec2i(0),img_max),0).w;
     let shutter=f.motion_ctrl.x;
     let max_r=f.motion_ctrl.y;
-    if shutter<=.001||max_r<.5{return center;}
+    if shutter<=.001||max_r<.5{return vec4f(center.rgb,center_w);}
     let td=vec2i(textureDimensions(vel_tiles));
     let tile_xy=clamp(vec2i(v.pos.xy)/16,vec2i(0),td-1);
     let tile_v=textureLoad(vel_tiles,tile_xy,0).xy;
     let tile_len=length(tile_v);
     let center_v=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,uv,0.).xy*(.5*shutter)*f.screen.zw,max_r);
     let center_len=length(center_v);
-    if tile_len<.5&&center_len<.5{return center;}
+    if tile_len<.5&&center_len<.5{return vec4f(center.rgb,center_w);}
     let inv_res=1./f.screen.zw;
     let samples=select(15,9,f.settings.x!=0u);
     let jitter_seed=select(v.pos.xy,v.pos.xy+vec2f(f32(f.counts.w&31u)*13.7,f32(f.counts.w&15u)*7.3),any(f.lens.yz!=vec2f(0.)));
@@ -1037,10 +1075,11 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
         if dist_px<.15{continue;}
         let tc=clamp(uv+off_px*inv_res,inv_res*.5,vec2f(1.)-inv_res*.5);
         let sy=textureSampleLevel(image,interpolate_color,tc,0.);
+        let sy_w=textureLoad(image,clamp(vec2i(tc*f.screen.zw),vec2i(0),img_max),0).w;
         let vy=clamp_vel_px(textureSampleLevel(vectors,interpolate_color,tc,0.).xy*(.5*shutter)*f.screen.zw,max_r);
         let speed_y=length(vy);
-        let fg=mb_soft_depth(sy.w,center.w);
-        let bg=mb_soft_depth(center.w,sy.w);
+        let fg=mb_soft_depth(sy_w,center_w);
+        let bg=mb_soft_depth(center_w,sy_w);
         let a=fg*mb_cone(dist_px,speed_y);
         let b=bg*mb_cone(dist_px,center_len);
         let c_w=mb_cyl(dist_px,speed_y)*mb_cyl(dist_px,center_len);
@@ -1058,14 +1097,16 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
     if center_len<.5{
         let cov=sat(fg_cov/(f32(samples)*.52));
         let fg_rgb=select(center.rgb,fg_sum/max(1e-5,fg_cov),fg_cov>1e-4);
-        return vec4f(max(vec3f(0.),mix(center.rgb,fg_rgb,cov)),center.w);
+        return vec4f(max(vec3f(0.),mix(center.rgb,fg_rgb,cov)),center_w);
     }
     let w_center=1./max(.5,center_len);
     let total=bg_sum+center.rgb*w_center;
     let norm=bg_w+w_center;
-    return vec4f(max(vec3f(0.),total/max(1e-5,norm)),center.w);
+    return vec4f(max(vec3f(0.),total/max(1e-5,norm)),center_w);
 }
 // Half-resolution DoF prefilter: Karis-weighted HDR color + signed CoC (neg=near, pos=far).
+// Viewmodel pixels (negative distance tag) produce zero CoC so held equipment
+// never emits near-field bokeh blur onto the world or itself.
 @fragment fn dof_prefilter(v:Quad)->@location(0) vec4f{
     let uv=v.uv;
     let px=.5/f.screen.zw;
@@ -1073,10 +1114,16 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
     let s1=textureSampleLevel(image,interpolate_color,uv+vec2f(px.x,-px.y),0.);
     let s2=textureSampleLevel(image,interpolate_color,uv+vec2f(-px.x,px.y),0.);
     let s3=textureSampleLevel(image,interpolate_color,uv+vec2f(px.x,px.y),0.);
-    let c0=signed_confusion(axial_depth(uv+vec2f(-px.x,-px.y),s0.w));
-    let c1=signed_confusion(axial_depth(uv+vec2f(px.x,-px.y),s1.w));
-    let c2=signed_confusion(axial_depth(uv+vec2f(-px.x,px.y),s2.w));
-    let c3=signed_confusion(axial_depth(uv+vec2f(px.x,px.y),s3.w));
+    let dim=vec2i(textureDimensions(image))-vec2i(1);
+    let b=vec2i(v.pos.xy)*2;
+    let d0=textureLoad(image,clamp(b,vec2i(0),dim),0).w;
+    let d1=textureLoad(image,clamp(b+vec2i(1,0),vec2i(0),dim),0).w;
+    let d2=textureLoad(image,clamp(b+vec2i(0,1),vec2i(0),dim),0).w;
+    let d3=textureLoad(image,clamp(b+vec2i(1,1),vec2i(0),dim),0).w;
+    let c0=select(signed_confusion(axial_depth(uv+vec2f(-px.x,-px.y),s0.w)),0.,d0<0.);
+    let c1=select(signed_confusion(axial_depth(uv+vec2f(px.x,-px.y),s1.w)),0.,d1<0.);
+    let c2=select(signed_confusion(axial_depth(uv+vec2f(-px.x,px.y),s2.w)),0.,d2<0.);
+    let c3=select(signed_confusion(axial_depth(uv+vec2f(px.x,px.y),s3.w)),0.,d3<0.);
     let w0=1./(1.+luma(s0.rgb));
     let w1=1./(1.+luma(s1.rgb));
     let w2=1./(1.+luma(s2.rgb));
@@ -1208,6 +1255,8 @@ fn soft_bloom(uv:vec2f)->vec3f{
     if f.settings.z==4u{return vec4f(textureLoad(image,vec2i(uv*vec2f(textureDimensions(image))),0).rgb,1.);}
     if f.settings.z!=0u{return vec4f(transfer(sat3(source(uv)*f.grade.y)),1.);}
     let pixel=textureSampleLevel(image,interpolate_color,uv,0.);
+    let img_dim=textureDimensions(image);
+    let raw_w=textureLoad(image,clamp(vec2i(uv*vec2f(img_dim)),vec2i(0),vec2i(img_dim)-vec2i(1)),0).w;
     let c=pixel.rgb;
     let px=1./f.screen.zw;
     var sharp=c;
@@ -1221,20 +1270,24 @@ fn soft_bloom(uv:vec2f)->vec3f{
     let distance_to_focus=distance(f.eye.xyz,f.view.xyz);
     let blur=f.aux.x*smoothstep(.36,1.82,abs(pixel.w-distance_to_focus)/max(.1,distance_to_focus));
     var focused=sharp;
-    if f.optics.x>0.{
-       let coc=signed_confusion(axial_depth(uv,pixel.w));
-       let far_dof=textureSampleLevel(dof_far_tex,interpolate_color,uv,0.);
-       let near_dof=textureSampleLevel(dof_near_tex,interpolate_color,uv,0.);
-       focused=mix(sharp,far_dof.rgb,smoothstep(.35,1.8,coc)*far_dof.a);
-       focused=mix(focused,near_dof.rgb,near_dof.a);
-    }else if blur>.004{
-       var total=vec3f(0.);
-       for(var i=0;i<10;i++){
-           let angle=f32(i)*2.399963;
-           let d=px*vec2f(cos(angle),sin(angle))*(1.73+f32(i)*.64);
-           total+=source(uv+d*blur);
-       }
-       focused=mix(sharp,total*.1,min(.921,blur));
+    // Viewmodel pixels carry a negative distance tag and stay sharp even when
+    // the world camera focuses far away with shallow depth of field.
+    if raw_w>=0.{
+        if f.optics.x>0.{
+           let coc=signed_confusion(axial_depth(uv,pixel.w));
+           let far_dof=textureSampleLevel(dof_far_tex,interpolate_color,uv,0.);
+           let near_dof=textureSampleLevel(dof_near_tex,interpolate_color,uv,0.);
+           focused=mix(sharp,far_dof.rgb,smoothstep(.35,1.8,coc)*far_dof.a);
+           focused=mix(focused,near_dof.rgb,near_dof.a);
+        }else if blur>.004{
+           var total=vec3f(0.);
+           for(var i=0;i<10;i++){
+               let angle=f32(i)*2.399963;
+               let d=px*vec2f(cos(angle),sin(angle))*(1.73+f32(i)*.64);
+               total+=source(uv+d*blur);
+           }
+           focused=mix(sharp,total*.1,min(.921,blur));
+        }
     }
     var hdr=focused;
     if f.display[3].z>0.{hdr+=f.display[3].z*soft_bloom(uv);}

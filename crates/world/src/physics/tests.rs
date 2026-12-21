@@ -1877,3 +1877,5 @@ mod inertia_tests;
 mod joint_tests;
 #[path = "ragdoll_tests.rs"]
 mod ragdoll_tests;
+#[path = "hit_query_tests.rs"]
+mod hit_query_tests;

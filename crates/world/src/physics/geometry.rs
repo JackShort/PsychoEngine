@@ -276,6 +276,9 @@ impl<'a> Collider<'a> {
         })
     }
     fn triangles(self, filter: Bounds, mut visit: impl FnMut(Primitive)) {
+        self.triangles_indexed(filter, |_, tri| visit(tri));
+    }
+    fn triangles_indexed(self, filter: Bounds, mut visit: impl FnMut(usize, Primitive)) {
         if let Shape::Mesh {
             vertices,
             triangles,
@@ -287,7 +290,7 @@ impl<'a> Collider<'a> {
             tree.visit(local, &mut |index| {
                 let p = triangles[index].map(|i| self.p + self.q * vec(vertices[usize::from(i)]));
                 if Bounds::point(p[0]).with(p[1]).with(p[2]).intersects(filter) {
-                    visit(Primitive::Poly(Poly::Tri(p)));
+                    visit(index, Primitive::Poly(Poly::Tri(p)));
                 }
             });
         }
@@ -309,16 +312,53 @@ impl Contact {
     }
 }
 
+/// Target sub-feature hit by a query (mesh triangle and/or compound part).
+/// Uses `u32::MAX` as sentinel so `Feature` stays 8 bytes and `Copy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Feature {
+    part: u32,
+    triangle: u32,
+}
+impl Default for Feature {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+impl Feature {
+    pub const NONE: Self = Self {
+        part: u32::MAX,
+        triangle: u32::MAX,
+    };
+    pub fn with_triangle(mut self, index: usize) -> Self {
+        self.triangle = index as u32;
+        self
+    }
+    pub fn with_part(mut self, index: usize) -> Self {
+        self.part = index as u32;
+        self
+    }
+    pub fn triangle(self) -> Option<u32> {
+        (self.triangle != u32::MAX).then_some(self.triangle)
+    }
+    pub fn part(self) -> Option<u32> {
+        (self.part != u32::MAX).then_some(self.part)
+    }
+}
+
 /// Keep non-redundant witnesses spanning the contact patch. In particular two
 /// triangles sharing an edge must not apply the same constraint twice.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Patch {
     data: [Contact; 4],
+    features: [Feature; 4],
     count: usize,
 }
 impl Patch {
     pub fn contacts(&self) -> &[Contact] {
         &self.data[..self.count]
+    }
+    pub fn features(&self) -> &[Feature] {
+        &self.features[..self.count]
     }
     pub fn deepest(&self) -> Option<Contact> {
         self.contacts()
@@ -326,22 +366,38 @@ impl Patch {
             .copied()
             .min_by(|a, b| a.gap.total_cmp(&b.gap))
     }
+    pub fn deepest_feature(&self) -> Option<(Contact, Feature)> {
+        self.contacts()
+            .iter()
+            .copied()
+            .zip(self.features().iter().copied())
+            .min_by(|(a, _), (b, _)| a.gap.total_cmp(&b.gap))
+    }
     fn add(&mut self, c: Contact) {
-        for old in &mut self.data[..self.count] {
+        self.add_feature(c, Feature::NONE);
+    }
+    fn add_feature(&mut self, c: Contact, feature: Feature) {
+        for (old, old_f) in self.data[..self.count]
+            .iter_mut()
+            .zip(&mut self.features[..self.count])
+        {
             if old.p.distance_squared(c.p) < 1e-12 && old.n.dot(c.n) > 0.9999 {
                 if c.gap < old.gap {
                     *old = c;
+                    *old_f = feature;
                 }
                 return;
             }
         }
         if self.count < self.data.len() {
             self.data[self.count] = c;
+            self.features[self.count] = feature;
             self.count += 1;
             return;
         }
         // Preserve the deepest constraint, then maximize patch coverage.
         let mut best = self.data;
+        let mut best_features = self.features;
         let score = |pts: [Contact; 4]| {
             let p = pts.map(|c| c.p);
             let deepest = pts.iter().fold(f64::INFINITY, |d, c| d.min(c.gap));
@@ -361,10 +417,13 @@ impl Patch {
             let s = score(test);
             if s > best_score {
                 best = test;
+                best_features = self.features;
+                best_features[i] = feature;
                 best_score = s;
             }
         }
         self.data = best;
+        self.features = best_features;
     }
 }
 
@@ -613,16 +672,16 @@ fn separation(a: Primitive, b: Primitive) -> Contact {
     }
 }
 
-fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: bool) {
+fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: bool, feature: Feature) {
     if matches!((a,b), (Primitive::Hull(_), Primitive::Hull(_) | Primitive::Poly(_)) | (Primitive::Poly(_), Primitive::Hull(_))) {
         solid::poly(a,b,Some(&mut |c:Contact| {
-            if c.gap<=margin {out.add(if flip{c.flipped()}else{c})}
+            if c.gap<=margin {out.add_feature(if flip{c.flipped()}else{c}, feature)}
         }));
         return;
     }
     if matches!(a, Primitive::Curved(_)) || matches!(b, Primitive::Curved(_)) {
         support::manifold(a, b, margin, &mut |c: Contact| {
-            out.add(if flip { c.flipped() } else { c })
+            out.add_feature(if flip { c.flipped() } else { c }, feature)
         });
         return;
     }
@@ -632,7 +691,7 @@ fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: b
     }
     let mut add = |candidate: Contact| {
         if candidate.gap <= margin && candidate.n.dot(c.n) > 0.9999 {
-            out.add(if flip { candidate.flipped() } else { candidate });
+            out.add_feature(if flip { candidate.flipped() } else { candidate }, feature);
         }
     };
     if let (Primitive::Poly(a), Primitive::Poly(b)) = (a, b) {
@@ -678,16 +737,16 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
         (Shape::Mesh { .. }, _) => {
             let p = b.primitive();
             a.triangles(b.bounds().grow(margin), |t| {
-                gather_pair(p, t, margin, &mut patch, true)
+                gather_pair(p, t, margin, &mut patch, true, Feature::NONE)
             });
         }
         (_, Shape::Mesh { .. }) => {
             let p = a.primitive();
-            b.triangles(a.bounds().grow(margin), |t| {
-                gather_pair(p, t, margin, &mut patch, false)
+            b.triangles_indexed(a.bounds().grow(margin), |index, t| {
+                gather_pair(p, t, margin, &mut patch, false, Feature::NONE.with_triangle(index))
             });
         }
-        _ => gather_pair(a.primitive(), b.primitive(), margin, &mut patch, false),
+        _ => gather_pair(a.primitive(), b.primitive(), margin, &mut patch, false, Feature::NONE),
     }
     patch
 }
@@ -696,6 +755,7 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
 pub(super) struct Cast {
     pub fraction: f64,
     pub contact: Contact,
+    pub feature: Feature,
 }
 
 #[derive(Clone, Copy)]
@@ -819,6 +879,7 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
             return Some(Cast {
                 contact: c,
                 fraction,
+                feature: Feature::NONE,
             });
         }
         let mut approach = -c.n.dot(relative) + a.projected(spin_a, c.n) + b.projected(spin_b, c.n);
@@ -911,15 +972,12 @@ fn cast_turning_mesh(
         {
             return;
         }
-        if let Some(hit) = cast_carried(a, b, corners) {
-            let hit = if flip {
-                Cast {
-                    contact: hit.contact.flipped(),
-                    ..hit
-                }
+        if let Some(mut hit) = cast_carried(a, b, corners) {
+            if flip {
+                hit.contact = hit.contact.flipped();
             } else {
-                hit
-            };
+                hit.feature = hit.feature.with_triangle(index);
+            }
             if accept(hit) && better(hit, best) {
                 best = Some(hit);
             }
@@ -955,6 +1013,7 @@ fn cast_carried(a: Motion, b: Motion, corners: [V; 3]) -> Option<Cast> {
             return Some(Cast {
                 contact: c,
                 fraction,
+                feature: Feature::NONE,
             });
         }
         let mut approach = -c.n.dot(relative) + a.projected(spin_a, c.n) + b.spin.cross(c.n).length() * radius;
@@ -1013,15 +1072,12 @@ fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> b
         }
         #[cfg(test)]
         TESTED.with(|n| n.set(n.get() + 1));
-        if let Some(hit) = cast_convex(a, b, Some(Primitive::Poly(Poly::Tri(p)))) {
-            let hit = if flip {
-                Cast {
-                    contact: hit.contact.flipped(),
-                    ..hit
-                }
+        if let Some(mut hit) = cast_convex(a, b, Some(Primitive::Poly(Poly::Tri(p)))) {
+            if flip {
+                hit.contact = hit.contact.flipped();
             } else {
-                hit
-            };
+                hit.feature = hit.feature.with_triangle(index);
+            }
             if accept(hit) && better(hit, best) {
                 best = Some(hit);
                 reached.set(hit.fraction);
@@ -1050,12 +1106,12 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn cast_full_scan(a: Motion, b: Motion, accept: impl Fn(Cast) -> bool) -> Option<Cast> {
     let mut best: Option<Cast> = None;
-    b.collider.triangles(a.bounds().grow(CAST_EPS), |triangle| {
-        if let Some(hit) = cast_convex(a, b, Some(triangle))
-            && accept(hit)
-            && better(hit, best)
-        {
-            best = Some(hit);
+    b.collider.triangles_indexed(a.bounds().grow(CAST_EPS), |index, triangle| {
+        if let Some(mut hit) = cast_convex(a, b, Some(triangle)) {
+            hit.feature = hit.feature.with_triangle(index);
+            if accept(hit) && better(hit, best) {
+                best = Some(hit);
+            }
         }
     });
     best
@@ -1104,6 +1160,7 @@ fn ray_curved(a: Motion, b: Motion) -> Option<Cast> {
             gap,
             p: origin + a.travel * fraction - n * (0.5 * gap),
         },
+        feature: Feature::NONE,
     })
 }
 

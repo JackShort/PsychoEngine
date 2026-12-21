@@ -244,6 +244,10 @@ pub const TRACE_BASE:u32=rigid::ROWS as u32;
 pub const TRACE_PROBES:u32=1;
 pub const TRACE_REFLECTIONS:u32=2;
 pub const TRACE_LAMPS:u32=4;
+/// Bit 1 of `Frame::shading[1]`: marks the dedicated first-person viewmodel pass
+/// so `shade_surface` skips aerial fog and tags `color.a` with negative distance
+/// (`-dist`) for TAA silhouette disocclusion and world DoF exclusion.
+pub const VIEWMODEL_PASS:u32=2;
 /// Threads that share one probe's rays in update_probes (probes.wgsl).
 pub const PROBE_LANES:u32=16;
 pub struct Transport{

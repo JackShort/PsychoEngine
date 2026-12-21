@@ -828,6 +828,20 @@ pub struct Light {
 }
 pub const DEFAULT_NEAR_METERS:f32=0.07;
 pub const DEFAULT_FAR_METERS:f32=490.;
+pub const DEFAULT_VIEWMODEL_NEAR_METERS:f32=0.01;
+pub const DEFAULT_VIEWMODEL_FAR_METERS:f32=100.;
+/// Validate optional first-person viewmodel FOV (10–120 degrees) and near clip
+/// distance (0.002–1.0 metres).
+pub fn validate_viewmodel(viewmodel_fov:Option<f32>,viewmodel_near_meters:Option<f32>)->Result<(Option<f32>,f32)>{
+    if let Some(fov)=viewmodel_fov && (!fov.is_finite()||!(10.0..=120.).contains(&fov)){
+        return Err("viewmodelFov requires a finite field of view in 10–120 degrees".into())
+    }
+    let near=viewmodel_near_meters.unwrap_or(DEFAULT_VIEWMODEL_NEAR_METERS);
+    if !near.is_finite()||!(0.002..=1.0).contains(&near){
+        return Err("viewmodelNearMeters requires a finite distance in 0.002–1.0 metres".into())
+    }
+    Ok((viewmodel_fov,near))
+}
 /// Validate camera near/far clip planes in metres. Matches offline cinema rules:
 /// 0.01 <= near < far <= 10000, far >= near * 1.0001, and far / near <= 100000.
 pub fn validate_clip_planes(near:Option<f32>,far:Option<f32>)->Result<(f32,f32)>{
@@ -846,6 +860,9 @@ pub struct Camera {pub target:[f32;3],pub fov:f32,
     #[serde(default,skip_serializing_if="Option::is_none")] pub optics:Option<crate::grading::Optics>,
     #[serde(default,rename="nearMeters",skip_serializing_if="Option::is_none")] pub near_meters:Option<f32>,
     #[serde(default,rename="farMeters",skip_serializing_if="Option::is_none")] pub far_meters:Option<f32>,
+    #[serde(default,rename="viewmodelFov",skip_serializing_if="Option::is_none")] pub viewmodel_fov:Option<f32>,
+    #[serde(default,rename="viewmodelNearMeters",skip_serializing_if="Option::is_none")] pub viewmodel_near_meters:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub viewmodel:Option<bool>,
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1030,6 +1047,7 @@ impl Project {
                 if let Some(g)=d.grade{if let Err(msg)=g.validate(){check(false,"camera.grade",id,&msg)}}
                 if let Some(o)=d.optics{if let Err(msg)=o.compile(d.fov,1.){check(false,"camera.optics",id,&msg)}}
                 if let Err(msg)=validate_clip_planes(d.near_meters,d.far_meters){check(false,"camera.clip",id,&msg)}
+                if let Err(msg)=validate_viewmodel(d.viewmodel_fov,d.viewmodel_near_meters){check(false,"camera.viewmodel",id,&msg)}
                 check(d.fov>=10.&&d.fov<=100.&&d.target.iter().all(|v|v.abs()<500.),"camera.bounds",id,"Invalid camera target or field of view")}
             if let Some(v)=&c.visual{if let Err(message)=v.validate(self){check(false,"visual.invalid",id,&message)}}
             if let Some(driver)=&c.driver{

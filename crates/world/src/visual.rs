@@ -36,6 +36,14 @@ pub struct Visual {
     pub gi: bool,
     #[serde(skip_serializing_if = "yes")]
     pub visible: bool,
+    /// Render in the dedicated first-person viewmodel pass (independent FOV, tight near clip,
+    /// and isolated depth so held equipment never clips into world walls). Inherited by nested `parts`.
+    #[serde(skip_serializing_if = "no")]
+    pub viewmodel: bool,
+    /// Allow a `viewmodel` piece to cast world shadows. Disabled by default so first-person
+    /// arms and weapons do not cast severed-arm shadows unless explicitly opted in.
+    #[serde(skip_serializing_if = "no")]
+    pub viewmodel_shadow: bool,
     /// Per-instance 32-bit visibility bitmask over authored model pieces (bit `i` = piece `i`).
     #[serde(default = "all_sections", skip_serializing_if = "is_all_sections")]
     pub section_mask: u32,
@@ -86,6 +94,9 @@ fn one(x: &f32) -> bool {
 fn yes(x: &bool) -> bool {
     *x
 }
+fn no(x: &bool) -> bool {
+    !*x
+}
 fn all_sections() -> u32 {
     u32::MAX
 }
@@ -129,6 +140,8 @@ impl Default for Visual {
             casts_shadow: true,
             gi: true,
             visible: true,
+            viewmodel: false,
+            viewmodel_shadow: false,
             section_mask: u32::MAX,
             segments: 24,
             tube: 0.12,
@@ -158,13 +171,26 @@ impl Visual {
     }
 
     pub fn validate(&self, project: &Project) -> Result<()> {
-        self.validate_node(project, 0, &mut 0)
+        self.validate_node(project, 0, &mut 0, false)
     }
 
-    fn validate_node(&self, project: &Project, depth: usize, count: &mut usize) -> Result<()> {
+    fn validate_node(
+        &self,
+        project: &Project,
+        depth: usize,
+        count: &mut usize,
+        in_viewmodel: bool,
+    ) -> Result<()> {
         *count += 1;
         if depth > 16 || *count > 2048 {
             return Err("A Visual may nest 16 levels and contain up to 2048 parts".into());
+        }
+        let in_viewmodel = in_viewmodel || self.viewmodel;
+        if self.viewmodel_shadow && !in_viewmodel {
+            return Err(
+                "viewmodelShadow requires viewmodel: true on this Visual or an ancestor group"
+                    .into(),
+            );
         }
         if !self.translation.iter().all(|v| v.abs() <= 2000.)
             || !self
@@ -305,7 +331,7 @@ impl Visual {
             other => return Err(format!("Unknown Visual kind {other}")),
         }
         for (index, part) in self.parts.iter().enumerate() {
-            part.validate_node(project, depth + 1, count)
+            part.validate_node(project, depth + 1, count, in_viewmodel)
                 .map_err(|e| format!("parts[{index}]: {e}"))?;
         }
         Ok(())
@@ -391,6 +417,46 @@ mod tests {
             };
         }
         assert!(v.validate(&p).unwrap_err().contains("parts[0]"));
+    }
+
+    #[test]
+    fn viewmodel_flags_serialize_cleanly_and_validate_shadow_opt_in() {
+        let p = crate::fixtures::example();
+        // Omitting viewmodel serializes identically without extra keys.
+        let plain = visual(json!({"kind":"box"}));
+        assert!(!plain.viewmodel && !plain.viewmodel_shadow);
+        assert_eq!(serde_json::to_value(&plain).unwrap(), json!({"kind":"box"}));
+
+        // Direct geometry and nested group inheritance both validate.
+        let direct = visual(json!({"kind":"box","viewmodel":true}));
+        direct.validate(&p).unwrap();
+        assert_eq!(
+            serde_json::to_value(&direct).unwrap(),
+            json!({"kind":"box","viewmodel":true})
+        );
+
+        let group = visual(json!({
+            "kind":"group",
+            "viewmodel":true,
+            "parts":[
+                {"kind":"box"},
+                {"kind":"cylinder","viewmodelShadow":true}
+            ]
+        }));
+        group.validate(&p).unwrap();
+        assert_eq!(group, visual(serde_json::to_value(&group).unwrap()));
+
+        // viewmodelShadow without viewmodel on self or ancestor is rejected.
+        assert!(
+            visual(json!({"kind":"box","viewmodelShadow":true}))
+                .validate(&p)
+                .is_err()
+        );
+        assert!(
+            visual(json!({"parts":[{"kind":"box","viewmodelShadow":true}]}))
+                .validate(&p)
+                .is_err()
+        );
     }
 }
 

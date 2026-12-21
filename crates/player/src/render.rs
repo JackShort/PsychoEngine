@@ -53,6 +53,7 @@ struct Camera{
     cluster_error:Option<f32>,cluster_depth:bool,
     eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
     near_meters:Option<f32>,far_meters:Option<f32>,
+    viewmodel_fov:Option<f32>,viewmodel_near_meters:Option<f32>,viewmodel:Option<bool>,
     mask:[u32;4],selected:Vec<usize>,cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
     lights:Option<Vec<Radiance>>,boxes:Vec<BoxProxy>,film_lights:Vec<crate::lamps::Cue>,
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,clouds:Option<f32>,
@@ -67,6 +68,7 @@ struct Camera{
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
+      viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],
@@ -74,6 +76,9 @@ impl Default for Camera{
 }
 struct VisualPrograms{
     shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid_coverage:RenderPipeline,solid:RenderPipeline,blend:RenderPipeline,
+    /// Transparent first-person viewmodels: alpha-blends RGB over the composed
+    /// HDR target while preserving the alpha distance channel untouched.
+    viewmodel_blend:RenderPipeline,
     /// Opaque skin and hair. Their lighting is a large share of the surface
     /// shader, and a program that holds it runs slower on every surface, so
     /// `solid` is compiled without it and these take the rest.
@@ -82,6 +87,45 @@ struct VisualPrograms{
     deep:RenderPipeline,
     /// Full-screen Visibility Buffer material + depth resolve pass.
     vis_resolve:RenderPipeline,
+}
+fn viewmodel_blend_pipeline(d:&Device,module:&w::ShaderModule,formats:&[TextureFormat],features:ForwardFeatures)->RenderPipeline{
+    const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Uint32x2];
+    const INSTANCE_ID:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32];
+    let buffers=[
+        Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),
+        Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&INSTANCE_ID}),
+    ];
+    let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
+        let blend=slot<2;
+        Some(w::ColorTargetState{
+            format,
+            blend:blend.then_some(w::BlendState::ALPHA_BLENDING),
+            write_mask:if blend{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::empty()},
+        })
+    }).collect();
+    let constants=features.constants();
+    d.create_render_pipeline(&w::RenderPipelineDescriptor{
+        label:Some("viewmodel transparent"),
+        layout:None,
+        vertex:w::VertexState{module,entry_point:Some("visual"),compilation_options:Default::default(),buffers:&buffers},
+        primitive:w::PrimitiveState{topology:w::PrimitiveTopology::TriangleList,cull_mode:None,..Default::default()},
+        depth_stencil:Some(w::DepthStencilState{
+            format:DEPTH,
+            depth_write_enabled:Some(false),
+            depth_compare:Some(w::CompareFunction::GreaterEqual),
+            stencil:Default::default(),
+            bias:Default::default(),
+        }),
+        multisample:Default::default(),
+        fragment:Some(w::FragmentState{
+            module,
+            entry_point:Some("transparent"),
+            compilation_options:w::PipelineCompilationOptions{constants:&constants,..Default::default()},
+            targets:&targets,
+        }),
+        multiview_mask:None,
+        cache:None,
+    })
 }
 #[path = "extensions/scene.rs"]
 mod opaque;
@@ -110,6 +154,7 @@ impl SurfacePrograms{
            deep:forward_surface(d,&lighting,"visual","deep_surface",attachments,forward),
            vis_resolve:forward_surface(d,&lighting,"fullscreen","vis_resolve",attachments,forward),
            blend:forward_surface(d,&lighting,"visual","transparent",attachments,forward),
+           viewmodel_blend:viewmodel_blend_pipeline(d,&lighting,attachments,forward),
        }),
        fixed:[raster(d,&lighting,"terrain_near",Some("cutout"),&[],true),raster(d,&lighting,"terrain_far",Some("cutout"),&[],true)],animated:[shadow("figure_near"),shadow("figure_far")],
        coverage:std::array::from_fn(|i|raster(d,&lighting,["scenery","character"][i%2],Some(if i>=2{"id_coverage"}else{"coverage"}),attachments,true)),
@@ -172,8 +217,13 @@ struct Persistent{
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
+struct ViewmodelBindings{
+    pub(super) uniform:Buffer,
+    coverage:[BindGroup;2],solid_coverage:BindGroup,solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
+}
 struct VisualBindings{
     shadow:[BindGroup;2],coverage:[BindGroup;2],solid_coverage:BindGroup,solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
+    pub(super) viewmodel:Option<Box<ViewmodelBindings>>,
 }
 struct SteadyBindings{
     medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
@@ -215,7 +265,7 @@ impl SteadyBindings{
         if let Some(h)=&t.hardware{list.extend(h.entries())}
         group(d,&p.update,&list)
     });
-    let forward=|i:usize,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
+    let forward=|i:usize,u:&Buffer,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
             buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
@@ -238,24 +288,35 @@ impl SteadyBindings{
         material_group(d,p,maps,&p.coverage[i],&bindings)
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
-        let visibility=|pass:&RenderPipeline,feedback:bool|{
-            let mut list=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
+        let visibility=|uniform:&Buffer,pass:&RenderPipeline,feedback:bool|{
+            let mut list=vec![buf(0,uniform),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
             if feedback{list.extend(decals.clone())}
             material_group(d,p,maps,pass,&list)
         };
-        let solid_coverage={
-            let mut list=vec![buf(0,u),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
+        let make_solid_coverage=|uniform:&Buffer|{
+            let mut list=vec![buf(0,uniform),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
             if p.signals.feedback{list.extend([buf(29,&t.cluster_words),buf(42,&maps.tiles.table)]);}
             group(d,&programs.solid_coverage,&list)
         };
+        let viewmodel=models.has_any_viewmodel().then(||{
+            let vm_u=empty(d,"viewmodel view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
+            let coverage=std::array::from_fn(|i|visibility(&vm_u,&programs.coverage[i],i==0));
+            let solid_coverage=make_solid_coverage(&vm_u);
+            let solid=std::array::from_fn(|i|forward(i,&vm_u,&programs.solid,Some((14,&models.joints))));
+            let living=std::array::from_fn(|i|forward(i,&vm_u,&programs.living,Some((14,&models.joints))));
+            let deep=std::array::from_fn(|i|forward(i,&vm_u,&programs.deep,Some((14,&models.joints))));
+            let blend=std::array::from_fn(|i|forward(i,&vm_u,&programs.viewmodel_blend,Some((14,&models.joints))));
+            Box::new(ViewmodelBindings{uniform:vm_u,coverage,solid_coverage,solid,living,deep,blend})
+        });
         VisualBindings{
-            shadow:std::array::from_fn(|i|visibility(&programs.shadow[i],false)),
-            coverage:std::array::from_fn(|i|visibility(&programs.coverage[i],i==0)),
-            solid_coverage,
-            solid:std::array::from_fn(|i|forward(i,&programs.solid,Some((14,&models.joints)))),
-            living:std::array::from_fn(|i|forward(i,&programs.living,Some((14,&models.joints)))),
-            deep:std::array::from_fn(|i|forward(i,&programs.deep,Some((14,&models.joints)))),
-            blend:std::array::from_fn(|i|forward(i,&programs.blend,Some((14,&models.joints)))),
+            shadow:std::array::from_fn(|i|visibility(u,&programs.shadow[i],false)),
+            coverage:std::array::from_fn(|i|visibility(u,&programs.coverage[i],i==0)),
+            solid_coverage:make_solid_coverage(u),
+            solid:std::array::from_fn(|i|forward(i,u,&programs.solid,Some((14,&models.joints)))),
+            living:std::array::from_fn(|i|forward(i,u,&programs.living,Some((14,&models.joints)))),
+            deep:std::array::from_fn(|i|forward(i,u,&programs.deep,Some((14,&models.joints)))),
+            blend:std::array::from_fn(|i|forward(i,u,&programs.blend,Some((14,&models.joints)))),
+            viewmodel,
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
@@ -265,7 +326,7 @@ impl SteadyBindings{
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
          animated:std::array::from_fn(|i|group(d,&p.animated[i],&[buf(0,u),buf(7,&r.world.poses)])),
-         scenery:std::array::from_fn(|i|forward(i,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,&p.figures,Some((7,&r.world.poses))))}
+         scenery:std::array::from_fn(|i|forward(i,u,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,u,&p.figures,Some((7,&r.world.poses))))}
  }
 }
 // The optional lens passes need full-size scratch only on first use.
@@ -320,7 +381,10 @@ struct Targets{
     clouds:crate::clouds::CloudTargets,
     /// Copy of the opaque scene that glass refracts, and the transparent
     /// pipeline's second group: with that copy and scene depth, or without.
-    scene:Image,refract:Option<[BindGroup;2]>,
+    scene:Image,refract:Option<[BindGroup;2]>,viewmodel_refract:Option<BindGroup>,
+    /// Dedicated Reverse-Z depth target for first-person viewmodels, allocated
+    /// lazily on views that actually draw viewmodels (zero bytes when unused).
+    viewmodel_depth:Option<Image>,
     /// For each blurred level of `scene`: its view and the group that reads the level above.
     scene_levels:Vec<(w::TextureView,BindGroup)>,
     color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,contact_trace:Image,water:Image,history:[Image;2],post:PostTargets,
@@ -379,7 +443,7 @@ impl Targets{
     self.clouds.rebind(d,&p.clouds,&r.clouds,&r.dome,&r.uniform,&p.sampler,&p.tile,self.color.width,self.color.height,&self.depth);
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact,&self.clouds);
     self.dust=Self::dust_group(d,p,r,&self.depth);
-    self.refract=Self::refract_groups(d,p,&self.scene,&self.depth);
+    (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     if let Some(vis)=&mut self.vis{
         if let Some((models,cuts))=r.world.visuals.as_ref().filter(|m|m.vis_supported).and_then(|m|m.cuts.as_ref().map(|c|(m,c)))
             && let Some(resolve_bg)=Self::vis_resolve_groups(d,p,r,&vis.gbuf0,&vis.gbuf1)
@@ -393,18 +457,24 @@ impl Targets{
  /// The transparent pipeline's second group: the copy of the opaque scene
  /// with scene depth, or without. The group belongs to that pipeline, so a
  /// rebuilt pipeline needs it made again.
- fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->Option<[BindGroup;2]>{
-    p.visuals.as_ref().map(|programs|{
-        // Rough glass reads between levels.
-        let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
-        // The depth target cannot be bound while a pass writes it, so a
-        // frame without refraction binds a texel of its own instead.
-        let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
-        let layout=programs.blend.get_bind_group_layout(1);
-        let make=|z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some("refraction scene"),layout:&layout,
-            entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
-        [make(depth),make(&blank)]
-    })
+ fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(Option<[BindGroup;2]>,Option<BindGroup>){
+    match p.visuals.as_ref(){
+        Some(programs)=>{
+            // Rough glass reads between levels.
+            let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
+            // The depth target cannot be bound while a pass writes it, so a
+            // frame without refraction binds a texel of its own instead.
+            let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
+            let layout=programs.blend.get_bind_group_layout(1);
+            let make=|z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some("refraction scene"),layout:&layout,
+                entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
+            let vm_layout=programs.viewmodel_blend.get_bind_group_layout(1);
+            let vm_refract=d.create_bind_group(&w::BindGroupDescriptor{label:Some("viewmodel transparent scene"),layout:&vm_layout,
+                entries:&[tex(0,&scene.view),tex(1,&blank.view),sample(2,&smooth)]});
+            (Some([make(depth),make(&blank)]),Some(vm_refract))
+        }
+        None=>(None,None),
+    }
  }
  // Transparent surfaces without glass still need a valid binding, but
  // only visible glass needs a full-sized copy of the opaque scene.
@@ -422,8 +492,28 @@ impl Targets{
  fn ensure_glass(&mut self,d:&Device,p:&Programs){
     if self.scene.width!=self.color.width||self.scene.height!=self.color.height{
         (self.scene,self.scene_levels)=Self::scene_copy(d,p,self.color.width,self.color.height);
-        self.refract=Self::refract_groups(d,p,&self.scene,&self.depth);
+        (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     }
+ }
+ pub(super) fn ensure_viewmodel(&mut self,d:&Device){
+    if self.viewmodel_depth.as_ref().is_none_or(|z|z.width!=self.color.width||z.height!=self.color.height){
+        self.viewmodel_depth=Some(Image::new(d,"viewmodel depth",self.color.width,self.color.height,DEPTH));
+    }
+ }
+ fn viewmodel_attachments<'a>(&'a self,color:&'a w::TextureView)->[Option<w::RenderPassColorAttachment<'a>>;6]{
+    let mut out=[
+        attach(color,true),
+        attach(&self.motion.view,true),
+        None,None,None,None,
+    ];
+    for (slot,img) in out[2..].iter_mut().zip(self.signals.iter()){
+        let mut a=attach(&img.view,true).unwrap();
+        if self.signals.scatter.as_ref().is_some_and(|s|std::ptr::eq(s,img)){
+            a.ops=w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Discard};
+        }
+        *slot=Some(a);
+    }
+    out
  }
  fn ensure_lens(&mut self,d:&Device,p:&Programs,u:&Buffer,exposure:&Buffer){
     if self.post.blur.width!=self.history[0].width||self.post.blur.height!=self.history[0].height{
@@ -437,7 +527,8 @@ impl Targets{
     let motion=Image::new(d,"motion",w,h,HDR);
     let depth=Image::new(d,"depth",w,h,DEPTH);
     let (scene,scene_levels)=Self::scene_copy(d,p,1,1);
-    let refract=Self::refract_groups(d,p,&scene,&depth);
+    let (refract,viewmodel_refract)=Self::refract_groups(d,p,&scene,&depth);
+    let viewmodel_depth=None;
     let hiz=Image::new(d,"visibility depth",w.div_ceil(8),h.div_ceil(8),TextureFormat::R32Float);
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
@@ -473,7 +564,7 @@ impl Targets{
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals,skin,vis:None,custom,clouds,scene,refract,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa}
+    Self{signals,skin,vis:None,custom,clouds,scene,refract,viewmodel_refract,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -482,6 +573,7 @@ impl Targets{
  fn scalable_bytes(&self)->usize{
     [&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,
      &self.contact,&self.contact_trace,&self.water].into_iter()
+        .chain(self.viewmodel_depth.iter())
         .chain(self.signals.iter()).chain(&self.custom.images).map(|i|i.bytes).sum::<usize>()
         +self.vis.as_ref().map_or(0,|v|v.bytes)
  }
@@ -499,6 +591,8 @@ pub struct Renderer{
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
+   /// Previous viewmodel clip matrix for view 0 motion vectors, and whether the active view draws viewmodels.
+   viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
    #[cfg(target_arch="wasm32")]reference:std::cell::RefCell<Option<diagnostics::Reference>>,
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
@@ -733,7 +827,7 @@ impl Renderer{
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],cells:Default::default(),
+      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
@@ -843,6 +937,7 @@ impl Renderer{
        self.extensions.targets_changed();
        #[cfg(target_arch="wasm32")]{self.live=None;}
        self.generation=0;
+       self.viewmodel_clip=None;
    }
    // The live inspector is a browser diagnostic. The desktop player has none.
    #[cfg(not(target_arch="wasm32"))]
@@ -878,6 +973,10 @@ impl Renderer{
        ray_query_report(&self.device,&mut report["device"]);
        // A separate member keeps the literal above inside the macro's depth.
        report["shading"]=self.shading_report();
+       report["viewmodel"]=json!({
+           "active":self.viewmodel_active,
+           "depthBytes":self.targets.viewmodel_depth.as_ref().map_or(0,|d|d.bytes),
+       });
        report["tier"]=self.tier.report();
        report["virtualTexture"]=self.virtual_report();
        report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
@@ -926,9 +1025,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           let lenses=rig.place(&camera.stereo,camera.eye,camera.target).map_err(err)?;
           (Some(rig),lenses)
       }else{(None,std::mem::take(&mut camera.views))};
+      world::validate_viewmodel(camera.viewmodel_fov,camera.viewmodel_near_meters).map_err(err)?;
       for lens in &mut lenses{
           if lens.near_meters.is_none(){lens.near_meters=camera.near_meters;}
           if lens.far_meters.is_none(){lens.far_meters=camera.far_meters;}
+          if stereo{
+              if lens.viewmodel.is_none(){lens.viewmodel=camera.viewmodel;}
+              if lens.viewmodel_fov.is_none(){lens.viewmodel_fov=camera.viewmodel_fov;}
+              if lens.viewmodel_near_meters.is_none(){lens.viewmodel_near_meters=camera.viewmodel_near_meters;}
+          }
       }
       if let Some(first)=lenses.first(){
           camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
@@ -1096,6 +1201,23 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // World-anchored interface nodes follow one camera. With several views
       // none is projected, so no marker lands in another player's view.
       let interface_clip=if self.ports.is_empty(){proj*view}else{Mat4::ZERO};
+      let cam_view=view;
+      let vm_enabled_0=crate::lens::viewmodel_enabled(0,lenses.first().and_then(|l|l.viewmodel),camera.viewmodel,stereo);
+      let vm_fov_0=lenses.first().and_then(|l|l.viewmodel_fov).or(camera.viewmodel_fov);
+      let vm_near_opt_0=lenses.first().and_then(|l|l.viewmodel_near_meters).or(camera.viewmodel_near_meters);
+      let vm_tangents_0=lenses.first().and_then(|l|l.tangents);
+      let (vm_proj_0,vm_px_0,vm_near_0,vm_far_0)=crate::lens::viewmodel_projection(camera.fov,vm_tangents_0,vm_fov_0,vm_near_opt_0,width,height);
+      let mut vm_sights=[View{eye,clip:tr(jitter.x,jitter.y,0.)*vm_proj_0*cam_view,px:vm_px_0,compact:self.compact};crate::lens::MAX_VIEWS];
+      let mut vm_seen=usize::from(vm_enabled_0);
+      for (n,(lens,sub)) in lenses.iter().skip(1).zip(&self.subs).enumerate(){
+          if crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,stereo)&&vm_seen<vm_sights.len(){
+              let sub_size=sub.dimensions();
+              let optic=lens.optic(sub_size[0]as f32,sub_size[1]as f32);
+              let (vp,vpx,_,_)=crate::lens::viewmodel_projection(lens.vertical(),lens.tangents,lens.viewmodel_fov,lens.viewmodel_near_meters,sub_size[0]as f32,sub_size[1]as f32);
+              vm_sights[vm_seen]=View{eye:Vec3::from_array(lens.eye),clip:vp*optic.view,px:vpx,compact:self.compact};
+              vm_seen+=1;
+          }
+      }
       let view=View{eye,clip,px,compact:self.compact};
       let (sights,seen)=self.sights(view,&lenses);
       let r=&mut self.steady;
@@ -1114,7 +1236,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);}
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_viewmodel_views(&vm_sights[..vm_seen]);}
       r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
@@ -1138,6 +1260,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if quality.has(quality::REFRACTION)&&r.world.visuals.as_ref().is_some_and(|m|m.refractive()){
           self.targets.ensure_glass(&self.device,&self.program);
           for sub in &mut self.subs{sub.ensure_glass(&self.device,&self.program);}
+      }
+      let has_vm_draws=r.world.visuals.as_ref().is_some_and(|m|m.has_viewmodel_draws());
+      let vm_active_0=vm_enabled_0&&has_vm_draws;
+      if has_vm_draws{
+          if vm_active_0{self.targets.ensure_viewmodel(&self.device);}
+          for (n,(sub,lens)) in self.subs.iter_mut().zip(lenses.iter().skip(1)).enumerate(){
+              if crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,stereo){
+                  sub.ensure_viewmodel(&self.device);
+              }
+          }
       }
       if f.uses_lens(){
           self.targets.ensure_lens(&self.device,&self.program,&r.uniform,&r.exposure);
@@ -1219,12 +1351,21 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if settle_ray_queries(&self.device,&mut self.program,&mut self.steady.transport){
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       }
+      if vm_active_0 && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
+          let (vm_frame,vm_clip)=build_viewmodel_frame(&self.frame,cam_view,vm_proj_0,vm_px_0,vm_near_0,vm_far_0,jitter,eye,reset,self.viewmodel_clip);
+          self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));
+          self.viewmodel_clip=Some(vm_clip);
+          self.viewmodel_active=true;
+      }else{
+          self.viewmodel_clip=None;
+          self.viewmodel_active=false;
+      }
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
       let encoded=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       if lenses.len()>1&&let Some(display)=&display{
-          let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather};
+          let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
       }
       if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,self.surface_white(),interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
@@ -1304,11 +1445,14 @@ impl Renderer{
           if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"visBuffer","bytes":vis.bytes}));}
       }
       if let Some(capture)=self.film.as_ref(){bytes+=capture.bytes();}
-      for img in self.targets.allocations().into_iter().chain(self.targets.signals.iter()).chain(r.shadow.iter()).chain(&self.targets.custom.images){
+      for img in self.targets.allocations().into_iter().chain(self.targets.viewmodel_depth.iter()).chain(self.targets.signals.iter()).chain(r.shadow.iter()).chain(&self.targets.custom.images){
           bytes+=img.bytes;
           if let Some(a)=list.as_deref_mut(){
               a.push(json!({"id":img.name,"bytes":img.bytes,"width":img.width,"height":img.height,"format":format!("{:?}",img.texture.format())}))
           }
+      }
+      if let Some(vm)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
+          bytes+=vm.uniform.size() as usize;
       }
       for (k,size) in self.subs.iter().map(views::Sub::bytes).enumerate(){
           bytes+=size;
@@ -1744,6 +1888,7 @@ impl Renderer{
                 pass.set_pipeline(&p.dust);pass.set_bind_group(0,&v.dust,&[]);pass.draw(0..6,0..sprites);
             }
         }
+        self.record_viewmodel(e,i,&v.water.view,false);
         self.extensions.record(e,v,journal);
         if self.extensions.advancing_history(){return encoded}
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
@@ -1785,9 +1930,102 @@ impl Renderer{
         journal.add(Pass::Present);
         encoded|=1<<9;
         self.present(e,"color grade and transfer",&p.present,&v.post.out[src_idx],display,k,render(9));
-    }else if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.post.debug,display,k,None);}
+    }else{
+        self.record_viewmodel(e,i,&v.color.view,ids);
+        if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.post.debug,display,k,None);}
+    }
     encoded
   }
+  /// Dedicated first-person viewmodel pass rendered into `target` (`v.water` in normal
+  /// frames, `v.color` in debug views) with an isolated Reverse-Z depth buffer so held
+  /// equipment never clips into world walls while self-occluding accurately.
+  fn record_viewmodel(&self,e:&mut w::CommandEncoder,i:usize,target:&w::TextureView,ids:bool){
+    if !self.viewmodel_active{return}
+    let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
+    let Some(vm_depth)=&v.viewmodel_depth else{return};
+    let Some(((models,program),bind))=r.world.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref()) else{return};
+    let Some(vm_bind)=bind.viewmodel.as_deref() else{return};
+    if !models.has_viewmodel_draws(){return}
+    let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
+        label:Some("first-person viewmodel"),
+        timestamp_writes:None,
+        color_attachments:&v.viewmodel_attachments(target)[..p.signals.formats().len()],
+        depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{
+            view:&vm_depth.view,
+            depth_ops:Some(w::Operations{load:w::LoadOp::Clear(0.),store:w::StoreOp::Discard}),
+            stencil_ops:None,
+        }),
+        ..Default::default()
+    });
+    if ids{
+        pass.set_pipeline(&program.coverage[1]);pass.set_bind_group(0,&vm_bind.coverage[1],&[]);
+        models.draw_viewmodel_all(&mut pass);
+        return;
+    }
+    use crate::visual::Program;
+    // 1. Reverse-Z depth prepass into isolated viewmodel_depth (solid & masked).
+    let mut solid=None;
+    for kind in [Program::Plain,Program::Deep,Program::Living]{
+        if models.has_viewmodel_opaque(kind,false){
+            if solid!=Some(true){
+                pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&vm_bind.solid_coverage,&[]);
+                solid=Some(true);
+            }
+            models.draw_viewmodel_direct(&mut pass,kind,false);
+        }
+        if models.has_viewmodel_opaque(kind,true){
+            if solid!=Some(false){
+                pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&vm_bind.coverage[0],&[]);
+                solid=Some(false);
+            }
+            models.draw_viewmodel_direct(&mut pass,kind,true);
+        }
+    }
+    // 2. Opaque viewmodel PBR shading (CompareFunction::Equal against viewmodel_depth).
+    for (kind,pipeline,group) in [(Program::Plain,&program.solid,&vm_bind.solid),(Program::Deep,&program.deep,&vm_bind.deep),(Program::Living,&program.living,&vm_bind.living)]{
+        if !models.uses_viewmodel(kind){continue}
+        pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
+        models.draw_viewmodel_opaque(&mut pass,kind);
+    }
+    // 3. Transparent viewmodel shading (read-only GreaterEqual against viewmodel_depth).
+    if models.has_viewmodel_transparent()
+        && let Some(refract)=v.viewmodel_refract.as_ref()
+    {
+        pass.set_pipeline(&program.viewmodel_blend);
+        pass.set_bind_group(0,&vm_bind.blend[i],&[]);
+        pass.set_bind_group(1,refract,&[]);
+        models.draw_viewmodel_transparent(&mut pass);
+    }
+  }
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_viewmodel_frame(
+    base:&Frame,
+    view:Mat4,
+    vm_proj:Mat4,
+    vm_px:f32,
+    vm_near:f32,
+    vm_far:f32,
+    jitter:Vec2,
+    eye:Vec3,
+    reset:bool,
+    last_vm_clip:Option<Mat4>,
+)->(Frame,Mat4){
+    let vm_clip=tr(jitter.x,jitter.y,0.)*vm_proj*view;
+    let (vm_inv_clip,vm_camera_dir)=crate::lens::inverse_clip_reverse_z(view,vm_proj,jitter,eye,vm_near,vm_far);
+    let mut vf=*base;
+    vf.clip=vm_clip;
+    vf.previous=if reset{vm_clip}else{last_vm_clip.unwrap_or(vm_clip)};
+    vf.inv_clip=vm_inv_clip;
+    vf.lens.x=vm_px;
+    vf.clip_planes=vec4(vm_near,vm_far,vm_near.recip(),vm_far.recip());
+    vf.camera_dir=vm_camera_dir.extend(1.);
+    // Mark viewmodel pass (bit 1) and disable separate world skin-diffusion pass (bit 0 = 0).
+    vf.shading[1]=crate::lighting::VIEWMODEL_PASS;
+    vf.refraction=Vec4::ZERO;
+    // Skip world projected decals on held viewmodels while preserving decal[2] relief table offset.
+    vf.decal[3]=0;
+    (vf,vm_clip)
 }
 fn halton(n:u32)->Vec2{
     let radical=|base:u32|{

@@ -43,6 +43,10 @@ pub const MAX_JOINTS: usize = 4096;
 /// Every index of a mesh triangle is a u16.
 pub const MAX_MESH_VERTICES: usize = 65_536;
 pub const MAX_MESH_TRIANGLES: usize = 131_072;
+/// Sentinel entry in `Body.triangle_surfaces` meaning "no per-triangle override; fall back to `Body.surface`".
+pub const NO_SURFACE: u16 = u16::MAX;
+const MAX_SURFACE_LEN: usize = 64;
+const MAX_UV: f32 = 10_000.;
 const SLEEP_TICKS: u16 = 36;
 const MAX_SPEED: f32 = 10000.;
 const MAX_SPIN: f32 = 1000.;
@@ -195,6 +199,28 @@ pub struct Body {
     pub ccd: bool,
     pub can_sleep: bool,
     pub buoyancy: f32,
+    /// Optional physical surface identifier (e.g. "wood", "stone", "metal").
+    /// Applies to all shapes on this body unless overridden by a compound part
+    /// or mesh triangle surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// Optional per-part surface overrides for `Shape::Compound`.
+    /// When non-empty, length must equal `parts.len()`. `None` falls back to `surface`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub part_surfaces: Vec<Option<String>>,
+    /// Optional surface palette for `Shape::Mesh` (`triangleSurfaces` indexes into this).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<String>,
+    /// Optional per-triangle surface palette index for `Shape::Mesh` (length == `triangles.len()`).
+    /// `65535` (`NO_SURFACE`) means no override and falls back to `surface`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub triangle_surfaces: Vec<u16>,
+    /// Optional per-triangle piece/section index for `Shape::Mesh` (length == `triangles.len()`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub triangle_sections: Vec<u16>,
+    /// Optional per-vertex UV coordinates for `Shape::Mesh` (length == `vertices.len()`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uvs: Vec<[f32; 2]>,
 }
 
 impl Default for Body {
@@ -223,6 +249,12 @@ impl Default for Body {
             ccd: false,
             can_sleep: true,
             buoyancy: 0.,
+            surface: None,
+            part_surfaces: vec![],
+            surfaces: vec![],
+            triangle_surfaces: vec![],
+            triangle_sections: vec![],
+            uvs: vec![],
         }
     }
 }
@@ -247,6 +279,7 @@ impl Body {
         if matches!(self.shape, Shape::Mesh { .. }) && self.kind == BodyKind::Dynamic {
             return Err("Mesh collision shapes require a static or kinematic body".into());
         }
+        self.validate_surfaces()?;
         if self.layer == 0
             || !(0.001..=1.0e6).contains(&self.mass)
             || !(0.0..=8.).contains(&self.friction)
@@ -265,6 +298,102 @@ impl Body {
             MassProperties { inertia:Some(arr(moments)), ..Default::default() }.validate()?;
         }
         Ok(hull)
+    }
+    fn validate_surfaces(&self) -> Result<()> {
+        if let Some(s) = &self.surface
+            && !valid_surface(s)
+        {
+            return Err(format!("Invalid body surface identifier {s:?}"));
+        }
+        if !self.part_surfaces.is_empty() {
+            let Shape::Compound { parts } = &self.shape else {
+                return Err("Body partSurfaces requires a compound shape".into());
+            };
+            if self.part_surfaces.len() != parts.len() {
+                return Err(format!(
+                    "Body partSurfaces length ({}) must match compound parts ({})",
+                    self.part_surfaces.len(),
+                    parts.len()
+                ));
+            }
+            for (i, part_surface) in self.part_surfaces.iter().enumerate() {
+                if let Some(s) = part_surface
+                    && !valid_surface(s)
+                {
+                    return Err(format!("Invalid compound partSurfaces[{i}] identifier {s:?}"));
+                }
+            }
+        }
+        let has_mesh_meta = !self.surfaces.is_empty()
+            || !self.triangle_surfaces.is_empty()
+            || !self.triangle_sections.is_empty()
+            || !self.uvs.is_empty();
+        if has_mesh_meta {
+            let Shape::Mesh {
+                vertices,
+                triangles,
+            } = &self.shape
+            else {
+                return Err(
+                    "Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape"
+                        .into(),
+                );
+            };
+            if self.surfaces.len() >= usize::from(NO_SURFACE) {
+                return Err(format!(
+                    "Mesh surfaces palette may contain at most {} entries",
+                    usize::from(NO_SURFACE) - 1
+                ));
+            }
+            for (i, s) in self.surfaces.iter().enumerate() {
+                if !valid_surface(s) {
+                    return Err(format!("Invalid mesh surfaces[{i}] identifier {s:?}"));
+                }
+            }
+            if !self.surfaces.is_empty() && self.triangle_surfaces.is_empty() {
+                return Err("Mesh surfaces palette requires triangleSurfaces matching triangles".into());
+            }
+            if !self.triangle_surfaces.is_empty() {
+                if self.triangle_surfaces.len() != triangles.len() {
+                    return Err(format!(
+                        "Mesh triangleSurfaces length ({}) must match triangles ({})",
+                        self.triangle_surfaces.len(),
+                        triangles.len()
+                    ));
+                }
+                for (i, &idx) in self.triangle_surfaces.iter().enumerate() {
+                    if idx != NO_SURFACE && usize::from(idx) >= self.surfaces.len() {
+                        return Err(format!(
+                            "Mesh triangleSurfaces[{i}] index {idx} outside surfaces palette ({})",
+                            self.surfaces.len()
+                        ));
+                    }
+                }
+            }
+            if !self.triangle_sections.is_empty() && self.triangle_sections.len() != triangles.len()
+            {
+                return Err(format!(
+                    "Mesh triangleSections length ({}) must match triangles ({})",
+                    self.triangle_sections.len(),
+                    triangles.len()
+                ));
+            }
+            if !self.uvs.is_empty() {
+                if self.uvs.len() != vertices.len() {
+                    return Err(format!(
+                        "Mesh uvs length ({}) must match vertices ({})",
+                        self.uvs.len(),
+                        vertices.len()
+                    ));
+                }
+                if !self.uvs.iter().copied().all(valid_uv) {
+                    return Err(format!(
+                        "Mesh uvs must contain finite coordinates within ±{MAX_UV}"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -489,6 +618,10 @@ pub struct PhysicsConfig {
     pub terrain_layer: u32,
     pub terrain_friction: f32,
     pub terrain_restitution: f32,
+    /// Optional fallback surface identifier reported on `@terrain` hits when
+    /// `terrain.surfaces` is not configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain_surface: Option<String>,
     pub joints: Vec<Joint>,
     /// Actors whose animated ragdolls these bodies simulate.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -505,6 +638,7 @@ impl Default for PhysicsConfig {
             terrain_layer: 1,
             terrain_friction: 0.7,
             terrain_restitution: 0.,
+            terrain_surface: None,
             joints: vec![],
             ragdolls: vec![],
         }
@@ -530,6 +664,11 @@ impl PhysicsConfig {
             || self.joints.len() > MAX_JOINTS
         {
             return Err(format!("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most {MAX_JOINTS} joints"));
+        }
+        if let Some(s) = &self.terrain_surface
+            && !valid_surface(s)
+        {
+            return Err(format!("Invalid terrainSurface identifier {s:?}"));
         }
         let mut names = std::collections::BTreeSet::new();
         for joint in &self.joints {
@@ -905,6 +1044,16 @@ fn unit(a: [f32; 4]) -> [f32; 4] {
 }
 fn bounded(a: [f32; 3], limit: f32) -> bool {
     a.iter().all(|v| v.abs() <= limit)
+}
+pub fn valid_surface(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_SURFACE_LEN
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+pub(super) fn valid_uv(uv: [f32; 2]) -> bool {
+    uv.iter().all(|v| v.abs() <= MAX_UV)
 }
 fn valid_rotation(q: [f32; 4]) -> bool {
     (Q::from_array(q.map(f64::from)).length_squared() - 1.).abs() < 0.001

@@ -219,6 +219,9 @@ impl Game{
             let mut row=json!({"eye":v.eye,"target":v.target,"fov":v.fov,"roll":v.roll,"cut":v.cut,"rect":rect});
             if let Some(n)=v.near_meters{row["nearMeters"]=json!(n)}
             if let Some(f)=v.far_meters{row["farMeters"]=json!(f)}
+            if let Some(vf)=v.viewmodel_fov{row["viewmodelFov"]=json!(vf)}
+            if let Some(vn)=v.viewmodel_near_meters{row["viewmodelNearMeters"]=json!(vn)}
+            if let Some(vm)=v.viewmodel{row["viewmodel"]=json!(vm)}
             row
         }).collect::<Vec<_>>()).to_string()
     }

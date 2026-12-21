@@ -65,6 +65,21 @@ pub struct Hit {
     pub distance: f32,
     pub fraction: f32,
     pub penetration: f32,
+    /// Physical surface identifier resolved from triangle -> part -> body (or terrain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// Zero-based triangle index for `Shape::Mesh` hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triangle: Option<u32>,
+    /// Zero-based part index for `Shape::Compound` hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<u32>,
+    /// Zero-based piece/section index for multi-section `Shape::Mesh` hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<u32>,
+    /// Barycentric-interpolated UV coordinates for `Shape::Mesh` hits when UVs are present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv: Option<[f32; 2]>,
 }
 use super::geometry::{self, CAST_EPS, Cast, Collider, Motion, surface};
 
@@ -76,7 +91,137 @@ impl Hit {
             && (0.0..=MAX_POSITION * 2.).contains(&self.distance)
             && (0.0..=1.).contains(&self.fraction)
             && (0.0..=MAX_POSITION * 2.).contains(&self.penetration)
+            && self
+                .surface
+                .as_deref()
+                .is_none_or(|s| valid_surface(s) || (self.id == GROUND_ID && valid_id(s)))
+            && self.triangle.is_none_or(|t| (t as usize) < MAX_MESH_TRIANGLES)
+            && self.part.is_none_or(|p| (p as usize) < convex::MAX_PARTS)
+            && self.section.is_none_or(|s| s <= u32::from(u16::MAX))
+            && self.uv.is_none_or(valid_uv)
     }
+}
+
+/// Exact barycentric weights `(wa, wb, wc)` of the closest point on triangle
+/// `(a, b, c)` to `p`, with `wa, wb, wc >= 0` and `wa + wb + wc == 1`.
+fn triangle_barycentric(p: V, a: V, b: V, c: V) -> [f64; 3] {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0. && d2 <= 0. {
+        return [1., 0., 0.];
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0. && d4 <= d3 {
+        return [0., 1., 0.];
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0. && d1 >= 0. && d3 <= 0. {
+        let v = d1 / (d1 - d3);
+        return [1. - v, v, 0.];
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0. && d5 <= d6 {
+        return [0., 0., 1.];
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0. && d2 >= 0. && d6 <= 0. {
+        let w = d2 / (d2 - d6);
+        return [1. - w, 0., w];
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0. && (d4 - d3) >= 0. && (d5 - d6) >= 0. {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return [0., 1. - w, w];
+    }
+
+    let denom = va + vb + vc;
+    if denom <= 0. {
+        return [1. / 3., 1. / 3., 1. / 3.];
+    }
+    let inv = 1. / denom;
+    let v = vb * inv;
+    let w = vc * inv;
+    [1. - v - w, v, w]
+}
+
+fn mesh_uv(body: &Body, other: Collider, tri: u32, world_point: V) -> Option<[f32; 2]> {
+    if body.uvs.is_empty() {
+        return None;
+    }
+    let Shape::Mesh {
+        vertices,
+        triangles,
+    } = &body.shape
+    else {
+        return None;
+    };
+    let indices = *triangles.get(tri as usize)?;
+    let local_p = other.q.conjugate() * (world_point - other.p);
+    let [a, b, c] = indices.map(|i| vec(vertices[usize::from(i)]));
+    let [wa, wb, wc] = triangle_barycentric(local_p, a, b, c);
+    let [ua, ub, uc] = indices.map(|i| body.uvs[usize::from(i)]);
+    let u = zero((f64::from(ua[0]) * wa + f64::from(ub[0]) * wb + f64::from(uc[0]) * wc) as f32);
+    let v = zero((f64::from(ua[1]) * wa + f64::from(ub[1]) * wb + f64::from(uc[1]) * wc) as f32);
+    Some([u, v])
+}
+
+fn body_surface(body: &Body, triangle: Option<u32>, part: Option<u32>) -> Option<String> {
+    if let Some(t) = triangle {
+        if let Some(idx) = body.triangle_surfaces.get(t as usize).copied()
+            && idx != NO_SURFACE
+        {
+            return body.surfaces.get(usize::from(idx)).cloned();
+        }
+        return body.surface.clone();
+    }
+    if let Some(p) = part {
+        if let Some(Some(s)) = body.part_surfaces.get(p as usize) {
+            return Some(s.clone());
+        }
+        return body.surface.clone();
+    }
+    body.surface.clone()
+}
+
+fn terrain_surface(
+    terrain: &Terrain,
+    fallback: Option<&str>,
+    point: V,
+    normal: V,
+) -> Option<String> {
+    if let Some(s) = &terrain.surfaces {
+        let (x, z) = (point.x as f32, point.z as f32);
+        if let Some(rock) = &s.rock
+            && normal.y < 0.73
+        {
+            return Some(rock.material.clone());
+        }
+        if let Some(shore) = &s.shore
+            && (terrain.water != crate::Water::Dry || terrain.hydrology.is_some())
+            && terrain.bank(x, z, 0.) < 0.6
+        {
+            return Some(shore.material.clone());
+        }
+        if let Some(trail) = &s.trail
+            && terrain.road(x, z) < 1.0
+        {
+            return Some(trail.material.clone());
+        }
+        return Some(s.ground.material.clone());
+    }
+    fallback.map(str::to_owned)
 }
 #[derive(Clone, Copy)]
 pub(super) enum ScanTime<'a> {
@@ -231,16 +376,47 @@ impl Physics {
         let bounds = motion.bounds_in(plane).grow(CAST_EPS);
         let length = travel.length();
         let mut hits = vec![];
-        let as_hit = |id: &str, sensor: bool, hit: Cast| {
+        let as_body_hit = |id: &str, body: &Body, other: Collider, hit: Cast| {
             let c = hit.contact;
+            let on_b = c.on_b();
+            let triangle = hit.feature.triangle();
+            let part = hit.feature.part();
+            let section = triangle
+                .and_then(|t| body.triangle_sections.get(t as usize).copied())
+                .map(u32::from);
+            let uv = triangle.and_then(|t| mesh_uv(body, other, t, on_b));
             Hit {
                 id: id.to_owned(),
-                sensor,
-                point: arr(c.on_b()),
+                sensor: body.sensor,
+                point: arr(on_b),
                 normal: arr(c.n),
-                distance: (length * hit.fraction) as f32,
-                fraction: hit.fraction as f32,
+                distance: zero((length * hit.fraction) as f32),
+                fraction: zero(hit.fraction as f32),
                 penetration: zero((-c.gap).max(0.) as f32),
+                surface: body_surface(body, triangle, part),
+                triangle,
+                part,
+                section,
+                uv,
+            }
+        };
+        let terrain_fallback = self.config().terrain_surface.as_deref();
+        let as_terrain_hit = |hit: Cast| {
+            let c = hit.contact;
+            let on_b = c.on_b();
+            Hit {
+                id: GROUND_ID.to_owned(),
+                sensor: false,
+                point: arr(on_b),
+                normal: arr(c.n),
+                distance: zero((length * hit.fraction) as f32),
+                fraction: zero(hit.fraction as f32),
+                penetration: zero((-c.gap).max(0.) as f32),
+                surface: terrain_surface(terrain, terrain_fallback, on_b, c.n),
+                triangle: None,
+                part: None,
+                section: None,
+                uv: None,
             }
         };
         let mut candidate = |id: &str, e: &Entry| {
@@ -258,18 +434,19 @@ impl Physics {
             }
             let hit = if length == 0. {
                 geometry::contacts_in(collider, other, CAST_EPS, plane)
-                    .deepest()
-                    .map(|contact| Cast {
+                    .deepest_feature()
+                    .map(|(contact, feature)| Cast {
                         fraction: 0.,
                         contact,
+                        feature,
                     })
             } else {
                 geometry::cast_in(motion, Motion::still(other), plane, |h| {
-                    keep(&as_hit(id, e.body.sensor, h))
+                    keep(&as_body_hit(id, &e.body, other, h))
                 })
             };
             if let Some(h) = hit {
-                let candidate = as_hit(id, e.body.sensor, h);
+                let candidate = as_body_hit(id, &e.body, other, h);
                 if length > 0. || keep(&candidate) {
                     hits.push(candidate);
                 }
@@ -291,10 +468,8 @@ impl Physics {
             && filter.layer != 0
         {
             surface::check(terrain)?;
-            if let Some(h) =
-                surface::cast(motion, terrain, |hit| keep(&as_hit(GROUND_ID, false, hit)))
-            {
-                hits.push(as_hit(GROUND_ID, false, h));
+            if let Some(h) = surface::cast(motion, terrain, |hit| keep(&as_terrain_hit(hit))) {
+                hits.push(as_terrain_hit(h));
             }
         }
         hits.sort_unstable_by(|a, b| {

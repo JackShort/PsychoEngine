@@ -63,6 +63,7 @@ pub(super) fn vertical(c: Collider, bounds: Bounds, mut visit: impl FnMut(V, V))
 
 pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
     let mut patch = Patch::default();
+    let target_compound = matches!(b.shape, Shape::Compound { .. });
     let right = b.members().map(|v| (v, v.bounds())).collect::<Vec<_>>();
     let mut interior = None;
     for (i, x) in a.members().enumerate() {
@@ -71,20 +72,28 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
             if !bounds.intersects(bb) {
                 continue;
             }
-            for &c in super::contacts(x, y, margin).contacts() {
+            let sub = super::contacts(x, y, margin);
+            for (&c, &base) in sub.contacts().iter().zip(sub.features()) {
+                let feature = if target_compound {
+                    base.with_part(j)
+                } else {
+                    base
+                };
                 if a.exposes(i, c.flipped()) && b.exposes(j, c) {
-                    patch.add(c)
-                } else if c.gap <= EPS && interior.is_none_or(|h: Contact| c.gap < h.gap) {
-                    interior = Some(c);
+                    patch.add_feature(c, feature)
+                } else if c.gap <= EPS
+                    && interior.is_none_or(|(h, _): (Contact, Feature)| c.gap < h.gap)
+                {
+                    interior = Some((c, feature));
                 }
             }
         }
     }
     // Penetration or an initial overlap may be entirely internal.
     if patch.contacts().is_empty()
-        && let Some(c) = interior
+        && let Some((c, feature)) = interior
     {
-        patch.add(c);
+        patch.add_feature(c, feature);
     }
     patch
 }
@@ -92,6 +101,7 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
 pub(super) fn cast(a: Motion, b: Motion, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
     let mut best = None;
     let point_ray = matches!(a.collider.shape, Shape::Sphere { radius: 0. });
+    let target_compound = matches!(b.collider.shape, Shape::Compound { .. });
     let interior = Cell::new(None);
     let exposed_start = Cell::new(false);
     let right = b
@@ -106,7 +116,14 @@ pub(super) fn cast(a: Motion, b: Motion, accept: &impl Fn(Cast) -> bool) -> Opti
         let x = Motion { collider, ..a };
         let bounds = x.bounds().grow(CAST_EPS);
         for (j, &(y, bb)) in right.iter().enumerate() {
+            let tag = |mut hit: Cast| {
+                if target_compound {
+                    hit.feature = hit.feature.with_part(j);
+                }
+                hit
+            };
             let keep = |hit: Cast| {
+                let hit = tag(hit);
                 if a.at(hit.fraction).exposes(i, hit.contact.flipped())
                     && b.at(hit.fraction).exposes(j, hit.contact)
                 {
@@ -127,7 +144,7 @@ pub(super) fn cast(a: Motion, b: Motion, accept: &impl Fn(Cast) -> bool) -> Opti
                 false
             };
             if bounds.intersects(bb)
-                && let Some(hit) = super::cast_one(x, y, &keep)
+                && let Some(hit) = super::cast_one(x, y, &keep).map(tag)
                 && best.is_none_or(|old: Cast| {
                     hit.fraction < old.fraction
                         || hit.fraction == old.fraction && hit.contact.gap < old.contact.gap

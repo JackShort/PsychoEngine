@@ -7,18 +7,124 @@ use world::{Body, BodyKind, Components, Entity, Shape, Transform, Visual};
 mod source;
 use source::Source;
 
-fn cook(root: Option<&Path>, p: &Project, s: &Source) -> Result<(CollisionFit, Value)> {
-    let (mesh, provenance) = s.build(root, p)?;
+#[derive(Default)]
+struct MeshMeta {
+    surfaces: Vec<String>,
+    triangle_surfaces: Vec<u16>,
+    triangle_sections: Vec<u16>,
+    uvs: Vec<[f32; 2]>,
+}
+
+fn extract_mesh_meta(
+    source: &Source,
+    mesh: &Mesh,
+    source_sections: &[u16],
+    fit: &CollisionFit,
+) -> Result<MeshMeta> {
+    if !source.section_surfaces.is_empty() {
+        ensure!(
+            source.settings.kind == world::geometry::FitKind::Mesh,
+            "sectionSurfaces requires settings.kind \"mesh\""
+        );
+        for (&sec, name) in &source.section_surfaces {
+            ensure!(
+                world::physics::valid_surface(name),
+                "Invalid sectionSurfaces[{sec}] surface identifier {name:?}"
+            );
+        }
+    }
+    if fit.info.kind != world::geometry::FitKind::Mesh {
+        return Ok(MeshMeta::default());
+    }
+    let Some(Shape::Mesh {
+        vertices,
+        triangles,
+    }) = fit.shapes.first().map(|s| &s.shape)
+    else {
+        return Ok(MeshMeta::default());
+    };
+    let mut meta = MeshMeta::default();
+    if mesh.uv.len() == vertices.len() && mesh.uv.iter().flatten().all(|v| v.abs() <= 10_000.) {
+        meta.uvs = mesh.uv.clone();
+    }
+    if !source_sections.is_empty() {
+        let canonical = |x: f32| if x == 0. { 0. } else { x };
+        let pts: Vec<glam::DVec3> = mesh
+            .positions
+            .iter()
+            .map(|&v| glam::DVec3::from_array(v.map(|x| f64::from(canonical(x)))))
+            .collect();
+        let n = if mesh.indices.is_empty() {
+            pts.len()
+        } else {
+            mesh.indices.len()
+        };
+        let mut kept = Vec::with_capacity(triangles.len());
+        for (tri_idx, base) in (0..n).step_by(3).enumerate() {
+            let tri = [base, base + 1, base + 2].map(|i| {
+                if mesh.indices.is_empty() {
+                    i
+                } else {
+                    mesh.indices[i] as usize
+                }
+            });
+            let [a, b, c] = tri.map(|i| pts[i]);
+            if (b - a).cross(c - a).length_squared() >= 1e-16
+                && let Some(&sec) = source_sections.get(tri_idx)
+            {
+                kept.push(sec);
+            }
+        }
+        if kept.len() == triangles.len() {
+            meta.triangle_sections = kept;
+        }
+    }
+    if !source.section_surfaces.is_empty() {
+        let mut palette = Vec::new();
+        let mut lookup = std::collections::BTreeMap::<String, u16>::new();
+        let mut by_section = std::collections::BTreeMap::<u16, u16>::new();
+        for (&sec, name) in &source.section_surfaces {
+            let idx = if let Some(&existing) = lookup.get(name) {
+                existing
+            } else {
+                ensure!(
+                    palette.len() < usize::from(world::physics::NO_SURFACE),
+                    "Too many distinct surfaces in sectionSurfaces"
+                );
+                let next = palette.len() as u16;
+                palette.push(name.clone());
+                lookup.insert(name.clone(), next);
+                next
+            };
+            by_section.insert(sec, idx);
+        }
+        meta.triangle_surfaces = (0..triangles.len())
+            .map(|i| {
+                let sec = meta.triangle_sections.get(i).copied().unwrap_or(0);
+                by_section
+                    .get(&sec)
+                    .copied()
+                    .unwrap_or(world::physics::NO_SURFACE)
+            })
+            .collect();
+        meta.surfaces = palette;
+    }
+    Ok(meta)
+}
+
+fn cook(root: Option<&Path>, p: &Project, s: &Source) -> Result<(CollisionFit, MeshMeta, Value)> {
+    let (mesh, sections, provenance) = s.build(root, p)?;
     let fit = checked(s.settings.fit(&mesh))?;
+    let meta = extract_mesh_meta(s, &mesh, &sections, &fit)?;
     let mut info = json!(fit.info);
     info["source"] = provenance;
     info["digest"] = json!(world::fingerprint(&fit.shapes));
-    Ok((fit, info))
+    Ok((fit, meta, info))
 }
 
 pub(super) fn preview(root: Option<&Path>, p: &Project, item: &Value, a: &Value) -> Result<Value> {
     let source: Source = decode(item)?;
-    let (fit, mut info) = cook(root, p, &source)?;
+    let (fit, meta, mut info) = cook(root, p, &source)?;
     let index = a
         .get("slice")
         .map(|v| v.int("shape", 0))
@@ -30,21 +136,53 @@ pub(super) fn preview(root: Option<&Path>, p: &Project, item: &Value, a: &Value)
     );
     let mut result = vec![];
     for (i, s) in fit.shapes.iter().enumerate() {
+        let summary = index != Some(i) && (!a.flag("buffers") || index.is_some());
         let shape = match &s.shape {
-            Shape::Compound{parts} if index != Some(i) && (!a.flag("buffers") || index.is_some()) => {
+            Shape::Compound{parts} if summary => {
                 let (nv,nt)=s.shape.indexed_counts();
                 json!({"type":"compound","partCount":parts.len(),"vertexCount":nv,"triangleCount":nt})
             }
             Shape::Convex { vertices,triangles } | Shape::Mesh {
                 vertices,
                 triangles,
-            } if index != Some(i) && (!a.flag("buffers") || index.is_some()) => {
+            } if summary => {
                 let tag = if matches!(s.shape,Shape::Convex{..}) { "convex" } else { "mesh" };
                 json!({"type":tag,"vertexCount":vertices.len(),"triangleCount":triangles.len()})
             }
             shape => json!(shape),
         };
-        result.push(json!({"translation":s.translation,"rotation":s.rotation,"volume":s.volume,"shape":shape}));
+        let mut row = json!({"translation":s.translation,"rotation":s.rotation,"volume":s.volume,"shape":shape});
+        if i == 0 && fit.info.kind == world::geometry::FitKind::Mesh {
+            if summary {
+                if !meta.uvs.is_empty() {
+                    row["uvCount"] = json!(meta.uvs.len());
+                }
+                if !meta.triangle_sections.is_empty() {
+                    let sections = meta
+                        .triangle_sections
+                        .iter()
+                        .copied()
+                        .max()
+                        .map_or(0, |m| usize::from(m) + 1);
+                    row["sectionCount"] = json!(sections);
+                }
+                if !meta.surfaces.is_empty() {
+                    row["surfaces"] = json!(meta.surfaces);
+                }
+            } else {
+                if !meta.uvs.is_empty() {
+                    row["uvs"] = json!(meta.uvs);
+                }
+                if !meta.triangle_sections.is_empty() {
+                    row["triangleSections"] = json!(meta.triangle_sections);
+                }
+                if !meta.surfaces.is_empty() {
+                    row["surfaces"] = json!(meta.surfaces);
+                    row["triangleSurfaces"] = json!(meta.triangle_surfaces);
+                }
+            }
+        }
+        result.push(row);
     }
     info["shapes"] = json!(result);
     Ok(info)
@@ -67,7 +205,7 @@ pub(super) fn generate(root: Option<&Path>, p: &mut Project, a: &Value) -> Resul
         .context("Supply a new collision recipe")?
         .clone();
     let source: Source = decode(&spec)?;
-    let (fit, mut info) = cook(root, p, &source)?;
+    let (fit, meta, mut info) = cook(root, p, &source)?;
     let template = source.body.unwrap_or_else(|| Body {
         kind: BodyKind::Static,
         ..Default::default()
@@ -101,10 +239,22 @@ pub(super) fn generate(root: Option<&Path>, p: &mut Project, a: &Value) -> Resul
     let mut outputs = vec![];
     for (i, c) in fit.shapes.into_iter().enumerate() {
         let stable = format!("{name}--{i}");
-        let body = Body {
+        let mut body = Body {
             shape: c.shape,
             ..template.clone()
         };
+        if i == 0 && fit.info.kind == world::geometry::FitKind::Mesh {
+            if body.uvs.is_empty() {
+                body.uvs = meta.uvs.clone();
+            }
+            if body.triangle_sections.is_empty() {
+                body.triangle_sections = meta.triangle_sections.clone();
+            }
+            if body.surfaces.is_empty() && body.triangle_surfaces.is_empty() {
+                body.surfaces = meta.surfaces.clone();
+                body.triangle_surfaces = meta.triangle_surfaces.clone();
+            }
+        }
         checked(body.validate())?;
         let [x, y, z] = c.translation;
         offsets.push([x, y - grade, z]);

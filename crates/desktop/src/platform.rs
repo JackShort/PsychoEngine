@@ -746,7 +746,7 @@ impl Platform {
                     }
                     let mut camera = json!({"eye":lens["eye"],"target":lens["target"],"fov":lens["fov"],
                         "focus":lens.get("focus").cloned().unwrap_or(json!(0)),"roll":lens.get("roll").cloned().unwrap_or(json!(0))});
-                    for key in ["grade", "optics", "arm", "nearMeters", "farMeters"] {
+                    for key in ["grade", "optics", "arm", "nearMeters", "farMeters", "viewmodelFov", "viewmodelNearMeters", "viewmodel"] {
                         if let Some(v) = lens.get(key).filter(|v| key != "arm" || truthy(v)) {
                             camera[key] = v.clone();
                         }

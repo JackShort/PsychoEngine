@@ -155,6 +155,7 @@ pub(in crate::physics) fn cast(
         let start = Cast {
             fraction: 0.,
             contact: initial,
+            feature: Feature::NONE,
         };
         if accept(start) {
             return Some(start);
@@ -175,6 +176,7 @@ pub(in crate::physics) fn cast(
         let hit = Cast {
             fraction,
             contact: closest(m.at(fraction), t),
+            feature: Feature::NONE,
         };
         return accept(hit).then_some(hit);
     }
@@ -199,6 +201,7 @@ pub(in crate::physics) fn cast(
             let hit = Cast {
                 fraction: hi,
                 contact,
+                feature: Feature::NONE,
             };
             if accept(hit) {
                 return Some(hit);

@@ -1026,6 +1026,8 @@ const SHADE_LAYER_BLEND=2097152u;
 const SHADE_SKIN_MAPS=4194304u;
 const SHADE_VERTEX_TANGENTS=8388608u;
 const SHADE_WRINKLES=16777216u;
+// Bit 1 of f.shading.y marks the dedicated first-person viewmodel pass (lighting::VIEWMODEL_PASS).
+const SHADE_VIEWMODEL=2u;
 // Parallax search steps, fewest and most, then steps towards the sun, and
 // the least relief on screen worth a search. Match quality.rs.
 const PARALLAX_STEPS=vec3f(8.,32.,8.);
@@ -1889,7 +1891,9 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
    // Same blend as atmosphere(). The transmittance also scales the share
    // of the final pixel that screen-space ambient occlusion may darken.
-   let through=aerial_transmittance(f.eye.xyz,v.p,dist);
+   // Viewmodels draw after world composition and skip world aerial fog washout.
+   let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
+   let through=select(aerial_transmittance(f.eye.xyz,v.p,dist),1.,is_viewmodel);
    c=mix(horizon(-V),c,through);
    var ambient_share=1.;
    if f.settings.z==0u{ambient_share=sat(through*luma(gi+ambient_spec)/max(1e-6,luma(c)));}
@@ -1942,7 +1946,11 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),(u32(v.data.x)&1u)==1u));
    }
    let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
-   o.color=vec4f(min(c,vec3f(ceiling)),ambient_share);
+   // In the viewmodel pass, write negative camera distance into alpha so TAA
+   // velocity dilation, motion blur, and world DoF cleanly separate held
+   // equipment from world geometry without touching the world depth buffer.
+   let color_alpha=select(ambient_share,-max(.001,dist),is_viewmodel);
+   o.color=vec4f(min(c,vec3f(ceiling)),color_alpha);
    // Screen reflections are sharp. Rough models use the prefiltered sky.
    var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
    if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}

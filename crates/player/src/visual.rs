@@ -295,6 +295,7 @@ struct Part {
     local: Mat4,
     casts: bool,
     gi: bool,
+    viewmodel: bool,
     section_mask: u32,
     finish: Finish,
     wetness: Option<f32>,
@@ -354,6 +355,8 @@ impl Root {
         alpha: f32,
         casts: bool,
         gi: bool,
+        viewmodel: bool,
+        viewmodel_shadow: bool,
         root: bool,
         path: &str,
     ) -> Result<(), String> {
@@ -363,6 +366,8 @@ impl Root {
         } else {
             0.
         };
+        let viewmodel = viewmodel || v.viewmodel;
+        let viewmodel_shadow = viewmodel_shadow || v.viewmodel_shadow;
         let casts = casts && v.casts_shadow;
         let gi = gi && v.gi;
         if v.kind != "group" {
@@ -432,8 +437,9 @@ impl Root {
                 primary: root,
                 imported: v.kind == "model",
                 local,
-                casts,
-                gi,
+                casts: if viewmodel { viewmodel_shadow && casts } else { casts },
+                gi: if viewmodel { false } else { gi },
+                viewmodel,
                 section_mask: v.section_mask,
                 finish: material,
                 wetness: v.wetness,
@@ -456,7 +462,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, streams, manifest, slots, local, alpha, casts, gi, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, streams, manifest, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -618,6 +624,9 @@ struct Stats {
     shadow_triangles: usize,
     shadow: usize,
     transparent: usize,
+    viewmodel_opaque: usize,
+    viewmodel_transparent: usize,
+    viewmodel_triangles: usize,
     /// Visible glass pieces in the transparent batch.
     refractive: usize,
     /// Those with a rough layer, which read blurred levels of the scene.
@@ -645,6 +654,12 @@ struct Stats {
     plant_error: f32,
     unresolved: usize,
 }
+#[derive(Clone, Copy, Default)]
+enum ViewmodelSight {
+    #[default]
+    Inherit,
+    Explicit([crate::rig::View; crate::lens::MAX_VIEWS], usize),
+}
 struct Planner {
     demand: demand::Demand,
     jobs:Jobs,
@@ -653,6 +668,10 @@ struct Planner {
     models: Vec<SourceModel>,
     keys: Vec<Key>,
     opaque: Batch,
+    viewmodel_opaque: Batch,
+    viewmodel_transparent: Batch,
+    viewmodel_sight: ViewmodelSight,
+    has_viewmodels: bool,
     /// Local shadow map casters (or fallback shadow list in unit tests).
     shadow: Batch,
     /// Frustum-culled per-cascade sun shadow batches, split into static and
@@ -714,6 +733,8 @@ impl Planner {
                     1.,
                     true,
                     true,
+                    false,
+                    false,
                     true,
                     "Visual",
                 )?;
@@ -723,11 +744,15 @@ impl Planner {
         if slots.next().is_some() {
             return Err("unbound visual slot".into());
         }
+        let has_viewmodels = roots.iter().any(|r| r.parts.iter().any(|p| p.viewmodel));
         let mut jobs=Jobs::default();
         if !catalog.hierarchy.is_empty(){
             let lookup=catalog.hierarchy.iter().enumerate().map(|(i,g)|((g.slot as usize,g.piece as usize),i)).collect::<std::collections::BTreeMap<_,_>>();
             for root in &mut roots{
                 for part in &mut root.parts{
+                    if part.viewmodel {
+                        continue;
+                    }
                     if part.deformation.is_some()&&catalog.hierarchy.iter().any(|g|g.slot as usize==part.slot){
                         return Err("a bound deformation requires conventional model topology".into())
                     }
@@ -798,6 +823,10 @@ impl Planner {
             models,
             keys: std::mem::take(&mut stream.keys),
             opaque: Batch::default(),
+            viewmodel_opaque: Batch::default(),
+            viewmodel_transparent: Batch::default(),
+            viewmodel_sight: ViewmodelSight::Inherit,
+            has_viewmodels,
             shadow: Batch::default(),
             sun_frustums: None,
             sun_static: Default::default(),
@@ -861,6 +890,16 @@ impl Planner {
         self.has_wind = false;
         self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
+        self.viewmodel_opaque.pending.clear();
+        self.viewmodel_opaque.draws.clear();
+        self.viewmodel_transparent.pending.clear();
+        self.viewmodel_transparent.draws.clear();
+        let vm_sight_owned = self.viewmodel_sight;
+        let vm_sight: Option<Sight<'_>> = match &vm_sight_owned {
+            ViewmodelSight::Inherit => Some(sight),
+            ViewmodelSight::Explicit(views, n) if *n > 0 => Some(Sight::new(&views[..*n])),
+            ViewmodelSight::Explicit(_, _) => None,
+        };
         self.sun_static_hash = [0; crate::cascades::CASCADES];
         self.sun_static_count = [0; crate::cascades::CASCADES];
         self.sun_dynamic_hash = [0; crate::cascades::CASCADES];
@@ -1023,13 +1062,23 @@ impl Planner {
                 let binding=part.deformation.as_deref();
                 let travel=binding.map_or(0.,|s|s.travel);
                 // Refine, sort and estimate texel demand for the view that
-                // sees this part largest. Any view keeps it visible.
-                let view = sight.nearest(center, r + travel + 0.05);
-                if sight.views().len() > 1 { self.demand.aim(view.clip); }
-                let distance = center.distance(view.eye);
-                let visible = sight.visible_box(bounds.lo, bounds.hi, travel + 0.05);
+                // sees this part largest. Viewmodel parts cull and LOD against
+                // the dedicated viewmodel frustum (independent FOV and tight near clip).
+                let active_sight = if part.viewmodel { vm_sight } else { Some(sight) };
+                let (view, visible, px) = if let Some(s) = active_sight {
+                    let view = s.nearest(center, r + travel + 0.05);
+                    if self.has_viewmodels || s.views().len() > 1 {
+                        self.demand.aim(view.clip);
+                    }
+                    let distance = center.distance(view.eye);
+                    let visible = s.visible_box(bounds.lo, bounds.hi, travel + 0.05);
+                    let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
+                    let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
+                    (view, visible, px)
+                } else {
+                    (sight.first(), false, 0.)
+                };
                 let last_high=part.high;
-                let px = 2. * r * view.px / (distance - 0.3 * r).max(0.05);
                 let away = center.distance(self.focus);
                 let pad = travel + 0.02;
                 let mut part_cascades = [false; crate::cascades::CASCADES];
@@ -1240,7 +1289,7 @@ impl Planner {
                     }
                     let bc = b.center();
                     let br = b.radius();
-                    let piece_visible = show && visible && sight.visible_box(b.lo, b.hi, travel + 0.04);
+                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(b.lo, b.hi, travel + 0.04));
                     let piece_away = bc.distance(self.focus);
                     let piece_shadow = shadow
                         && casts
@@ -1354,13 +1403,27 @@ impl Planner {
                             self.stats.strand_parts += 1;
                             self.stats.strand_triangles += count as usize / 3;
                         }
-                        if shading.family as usize == 3 {
+                        if !part.viewmodel && shading.family as usize == 3 {
                             // The nearest the piece can be to the eye bounds
                             // how far its light spreads on screen.
                             let nearest = b.center().distance(view.eye) - b.radius();
                             self.stats.flesh = self.stats.flesh.max(crate::skin::reach(shading.weight, view.px, nearest.max(0.05)));
                         }
-                        if response.blend || opacity < 0.9999 || transmission > 0. {
+                        if part.viewmodel {
+                            if response.blend || opacity < 0.9999 || transmission > 0. {
+                                self.viewmodel_transparent.pending.push(item);
+                                self.stats.viewmodel_transparent += 1;
+                                self.stats.transparent += 1;
+                                self.stats.transparent_triangles += count as usize / 3;
+                                self.stats.viewmodel_triangles += count as usize / 3;
+                            } else {
+                                self.stats.programs[program as usize] += 1;
+                                self.stats.viewmodel_opaque += 1;
+                                self.stats.opaque_triangles += count as usize / 3;
+                                self.stats.viewmodel_triangles += count as usize / 3;
+                                self.viewmodel_opaque.pending.push(item);
+                            }
+                        } else if response.blend || opacity < 0.9999 || transmission > 0. {
                             self.transparent.pending.push(item);
                             self.stats.transparent += 1;
                             self.stats.transparent_triangles += count as usize / 3;
@@ -1546,6 +1609,8 @@ impl Planner {
         }
         self.opaque.compile(&mut self.instances, false);
         self.transparent.compile(&mut self.instances, true);
+        self.viewmodel_opaque.compile(&mut self.instances, false);
+        self.viewmodel_transparent.compile(&mut self.instances, true);
         if sun_frustums.is_none() || self.shadow_keys.is_some() {
             self.shadow.compile(&mut self.instances, false);
         } else {
@@ -2038,6 +2103,84 @@ impl Visuals {
         self.planner.wind = wind;
         self.planner.wind_clock = seconds;
     }
+    /// Configure the active first-person viewmodel frustums for the next `update`.
+    /// Passing an empty slice hides viewmodels across all views.
+    pub fn set_viewmodel_views(&mut self, views: &[crate::rig::View]) {
+        let mut storage = [crate::rig::View {
+            eye: Vec3::ZERO,
+            clip: Mat4::IDENTITY,
+            px: 1.,
+            compact: false,
+        }; crate::lens::MAX_VIEWS];
+        let n = views.len().min(crate::lens::MAX_VIEWS);
+        storage[..n].copy_from_slice(&views[..n]);
+        self.planner.viewmodel_sight = ViewmodelSight::Explicit(storage, n);
+    }
+    /// Whether the scene contains any `viewmodel: true` parts at all.
+    pub fn has_any_viewmodel(&self) -> bool {
+        self.planner.has_viewmodels
+    }
+    /// Whether the last `update` submitted any opaque or transparent viewmodel draws.
+    pub fn has_viewmodel_draws(&self) -> bool {
+        !self.planner.viewmodel_opaque.draws.is_empty()
+            || !self.planner.viewmodel_transparent.draws.is_empty()
+    }
+    pub fn has_viewmodel_opaque(&self, program: Program, masked: bool) -> bool {
+        !self.planner.viewmodel_opaque.slice(program, masked).is_empty()
+    }
+    pub fn uses_viewmodel(&self, program: Program) -> bool {
+        !self.planner.viewmodel_opaque.of(program).is_empty()
+    }
+    pub fn has_viewmodel_transparent(&self) -> bool {
+        !self.planner.viewmodel_transparent.draws.is_empty()
+    }
+    pub fn draw_viewmodel_direct(&self, p: &mut wgpu::RenderPass<'_>, program: Program, masked: bool) {
+        let draws = self.planner.viewmodel_opaque.slice(program, masked);
+        if draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instance_ids.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
+    pub fn draw_viewmodel_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
+        let draws = self.planner.viewmodel_opaque.of(program);
+        if draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instance_ids.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
+    pub fn draw_viewmodel_transparent(&self, p: &mut wgpu::RenderPass<'_>) {
+        if self.planner.viewmodel_transparent.draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instance_ids.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in &self.planner.viewmodel_transparent.draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
+    pub fn draw_viewmodel_all(&self, p: &mut wgpu::RenderPass<'_>) {
+        let draws = self.planner.viewmodel_opaque.draws.iter().chain(&self.planner.viewmodel_transparent.draws);
+        if self.planner.viewmodel_opaque.draws.is_empty() && self.planner.viewmodel_transparent.draws.is_empty() {
+            return;
+        }
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        p.set_vertex_buffer(1, self.instance_ids.slice(..));
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for item in draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
+        }
+    }
     pub fn has_wind(&self) -> bool {
         self.planner.has_wind
     }
@@ -2220,10 +2363,12 @@ impl Visuals {
         self.planner.stats.transparent_triangles
     }
     pub fn opaque_draws(&self) -> usize {
-        self.planner.opaque.draws.len() + self.planner.jobs.rows.iter().filter(|v| v.instance.is_some()).count()
+        self.planner.opaque.draws.len()
+            + self.planner.viewmodel_opaque.draws.len()
+            + self.planner.jobs.rows.iter().filter(|v| v.instance.is_some()).count()
     }
     pub fn transparent_draws(&self) -> usize {
-        self.planner.transparent.draws.len()
+        self.planner.transparent.draws.len() + self.planner.viewmodel_transparent.draws.len()
     }
     pub fn report(&self) -> Value {
         let p = &self.planner;
@@ -2255,6 +2400,14 @@ impl Visuals {
         report["shadowTriangles"]=json!(s.shadow_triangles);
         report["opaqueDraws"]=json!(opaque_draws);
         report["transparentDraws"]=json!(transparent_draws);
+        report["viewmodel"]=json!({
+            "present":p.has_viewmodels,
+            "opaqueParts":s.viewmodel_opaque,
+            "transparentParts":s.viewmodel_transparent,
+            "opaqueDraws":p.viewmodel_opaque.draws.len(),
+            "transparentDraws":p.viewmodel_transparent.draws.len(),
+            "triangles":s.viewmodel_triangles,
+        });
         report["residency"]=self.residency_report();
         report["clusterAdvice"]=self.advice.clone();
         // Opaque pieces by forward program, and those that draw clusters.
@@ -2287,6 +2440,10 @@ impl Visuals {
 #[cfg(test)]
 #[path = "visual_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "viewmodel_tests.rs"]
+mod viewmodel_tests;
 
 #[cfg(test)]
 mod strand_tests {

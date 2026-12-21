@@ -88,7 +88,14 @@ pub fn component(name:&str)->Result<Value>{
                 "description":"Dynamic mass center in body axes, independent of collision shape and inertia orientation."},
             "linearDamping":range(0.,1000.,"per second"),"angularDamping":range(0.,1000.,"per second"),"friction":range(0.,8.,"coefficient"),"restitution":range(0.,1.,"coefficient"),"buoyancy":range(0.,100.,"multiplier"),
             "terrain":{"type":"boolean"},"enabled":{"type":"boolean"},"sensor":{"type":"boolean"},"layer":{"type":"integer","minimum":1,"maximum":u32::MAX},"mask":{"type":"integer","minimum":0,"maximum":u32::MAX},
-            "lockRotation":{"type":"boolean"},"canSleep":{"type":"boolean"},"ccd":{"type":"boolean"}
+            "lockRotation":{"type":"boolean"},"canSleep":{"type":"boolean"},"ccd":{"type":"boolean"},
+            "frame":{"type":["string","null"],"description":"Optional moving reference frame entity ID (ship, lift, train). Dynamic and kinematic bodies inside a frame simulate in its local SE(3) basis and deck gravity."},
+            "surface":{"type":["string","null"],"minLength":1,"maxLength":64,"description":"Optional physical surface identifier (1–64 ASCII alphanumeric, '-', '_' or '.') reported on physics query hits unless overridden per part or triangle."},
+            "partSurfaces":{"type":"array","maxItems":16,"items":{"type":["string","null"],"minLength":1,"maxLength":64},"description":"Optional per-part surface overrides for compound shapes (length must match shape.parts; null falls back to surface)."},
+            "surfaces":{"type":"array","maxItems":65535,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Optional surface palette for mesh shapes indexed by triangleSurfaces."},
+            "triangleSurfaces":{"type":"array","maxItems":131072,"items":{"type":"integer","minimum":0,"maximum":65535},"description":"Optional per-triangle surface palette indices for mesh shapes (length must match shape.triangles; 65535 falls back to surface)."},
+            "triangleSections":{"type":"array","maxItems":131072,"items":{"type":"integer","minimum":0,"maximum":65535},"description":"Optional per-triangle piece/section indices for mesh shapes (length must match shape.triangles)."},
+            "uvs":{"type":"array","maxItems":65536,"items":{"type":"array","minItems":2,"maxItems":2,"items":range(-10000.,10000.,"UV coordinate")},"description":"Optional per-vertex UV coordinates for mesh shapes (length must match shape.vertices), interpolated via barycentric coordinates on hits."}
         }),json!([])),
         "Visual"=>("presentation",json!({
             "kind":{"enum":["group","box","sphere","capsule","cylinder","cone","torus","tube","plane","mesh","model"]},
@@ -108,7 +115,9 @@ pub fn component(name:&str)->Result<Value>{
             "uv":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},
             "speed":range(-32.,32.,"playback multiplier"),"looping":{"type":"boolean"},
             "segments":{"type":"integer","minimum":3,"maximum":128},"tube":{"type":"number","minimum":0.001,"exclusiveMaximum":0.5},
-            "bevel":range(0.,2048.,"metres"),"gi":{"type":"boolean"},"castsShadow":{"type":"boolean"},"visible":{"type":"boolean"}
+            "bevel":range(0.,2048.,"metres"),"gi":{"type":"boolean"},"castsShadow":{"type":"boolean"},"visible":{"type":"boolean"},
+            "viewmodel":{"type":"boolean","default":false,"description":"Render in the dedicated first-person viewmodel pass (independent FOV, tight near clip, isolated depth). Inherited by nested parts."},
+            "viewmodelShadow":{"type":"boolean","default":false,"description":"Allow a viewmodel piece to cast world shadows (requires viewmodel: true on this node or an ancestor group)."}
         }),json!([])),
         "battle.Formation"=>("simulation",json!({"owner":{"type":"string","description":"game.armies ID"},"kind":{"enum":["foot","cavalry","siege"]},
             "count":{"type":"integer","minimum":1,"maximum":64},"columns":{"type":"integer","minimum":1,"maximum":64},
@@ -119,6 +128,11 @@ pub fn component(name:&str)->Result<Value>{
             "variant":{"type":"integer","minimum":0},"castsShadow":{"type":"boolean"}}),json!([])),
         "Light"=>("presentation",json!({"shadow":{"type":"string","enum":["proxy","map","none"],"default":"proxy","description":"Map requests cached mesh shadows for important local light faces. The default traces bounding volumes."},"color":color,"lumens":range(0.,200000.,"lm"),"radius":range(0.1,100.,"m"),"scattering":range(0.,4.,"volumetric light gain, default 0"),"spot":{"type":"object","additionalProperties":false,"required":["inner","outer"],"properties":{"direction":point,"inner":range(0.,88.9,"degrees"),"outer":range(0.1,89.,"degrees")},"description":"Local axis defaults to [0,0,-1]. Specify half angles with at least 0.1 degrees of falloff."},"source":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["sphere","rect","tube"]},"radius":range(0.,2.,"m, sphere 0.001–2, tube 0–1"),"width":range(0.01,20.,"m along local X"),"height":range(0.01,20.,"m along local Y"),"length":range(0.01,20.,"m along local X")},"description":"Emitter size. A sphere softens mapped shadows. A rect (one-sided, towards local -Z) or tube is an area light and cannot be a spot. The radius must reach past it."},"whenComplete":{"type":"string","description":"Switch on when this interaction completes."},"emissive":{"type":"string","description":"ID of the torch whose emissive surface follows this light."}}),json!(["color","lumens","radius"])),
         "Camera"=>("presentation",json!({"target":point,"fov":range(10.,100.,"degrees"),
+            "nearMeters":range(0.01,10000.,"near clip plane in metres, default 0.07"),
+            "farMeters":range(0.01,10000.,"far clip plane in metres, default 490"),
+            "viewmodelFov":range(10.,120.,"vertical FOV in degrees for first-person viewmodels"),
+            "viewmodelNearMeters":range(0.002,1.0,"near clip distance in metres for first-person viewmodels, default 0.01"),
+            "viewmodel":{"type":"boolean","description":"Render first-person viewmodels in this camera (primary defaults true; secondary views default false)."},
             "grade":crate::grading::grade_schema(),"optics":crate::grading::optics_schema()}),json!(["target","fov"])),
         "Collider"=>("simulation",json!({"radius":{"type":"number","exclusiveMinimum":0,"maximum":40,"description":"metres"},"sensor":{"type":"boolean"}}),json!(["radius"])),
         "Decal"=>("presentation",json!({"size":{"type":"array","minItems":3,"maxItems":3,"items":range(0.01,64.,"metres: width, depth along the local -Y projection, length")},

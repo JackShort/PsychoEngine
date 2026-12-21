@@ -44,7 +44,15 @@ return {onTick}
 | `routeCheck` | `ticket`, optional `fromIndex` | `valid`, `changed`, `reason` and the affected body or link when known. A change elsewhere can leave this route valid. |
 | `spots` | `from` (`navRing`, `navGrid`, `spots`, `actors`), `criteria` (`reachable`, `pathCost`, `coverFrom`, `lineOfSight`, `exposure`, `distance`, `facing`/`dot`, `spacing`), optional `actor`, `origin`, `limit`, `maxCandidates`, `navBudget`, `eyeHeight`, `includeRejected` | Top-K deterministically ranked candidates with total `score`, per-criterion `breakdown`, `expansions`, `rays` and `budgetExhausted`. Works in `c.scene`, `c.request`/`f.request`, world `queries` and CLI/MCP `npc.spots`. See [NPC](npc.md#scored-spatial-queries-type-spots). |
 
-Use metres and XYZW unit quaternions. `actor` and `filter.ignore` accept an ID or a live SDK handle. The three physical casts accept `filter:{layer,mask,ignore,sensors,terrain,limit}`. Both collision masks must agree. Defaults include terrain, exclude sensors, match every layer and return up to 64 hits per item. A result records `id`, `sensor`, `point`, `normal`, `distance`, `fraction` and `penetration`. Ties sort by decreasing penetration then stable ID. Terrain hits use `@terrain`. Sphere radius, box half extents and the capsule radius and half-height follow the [Body shape convention](physics.md).
+Use metres and XYZW unit quaternions. `actor` and `filter.ignore` accept an ID or a live SDK handle. The three physical casts accept `filter:{layer,mask,ignore,sensors,terrain,limit}`. Both collision masks must agree. Defaults include terrain, exclude sensors, match every layer and return up to 64 hits per item. A result records `id`, `sensor`, `point`, `normal`, `distance`, `fraction`, `penetration` and optional surface/geometry metadata:
+
+- `surface`: physical surface identifier resolved from mesh triangle palette (`Body.triangleSurfaces` → `Body.surfaces`), compound part override (`Body.partSurfaces`), `Body.surface`, or terrain surface role (`terrain.surfaces` `rock`/`shore`/`trail`/`ground` material ID, or `game.play.physics.terrainSurface` fallback). Omitted when unset.
+- `triangle`: zero-based hit triangle index on `Shape::Mesh` targets.
+- `part`: zero-based hit part index on `Shape::Compound` targets.
+- `section`: zero-based piece/section index on `Shape::Mesh` targets when `Body.triangleSections` is present.
+- `uv`: barycentric-interpolated `[u, v]` coordinates on `Shape::Mesh` targets when `Body.uvs` is present (clamped to the hit triangle for sweeps and overlaps).
+
+Ties sort by decreasing penetration then stable ID. Terrain hits use `@terrain`. Sphere radius, box half extents and the capsule radius and half-height follow the [Body shape convention](physics.md).
 
 ## Tick and resource limits
 

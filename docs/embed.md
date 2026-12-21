@@ -39,6 +39,21 @@ const player = mount(document.querySelector('#game'))
 await player.ready
 ```
 
+## Architecture boundary
+
+`embed.mjs` is a **thin web page container** for mounting an exported PsychoEngine game inside a website, landing page, or interactive showcase — it is **not** an external JavaScript gameplay engine. Keep authoritative simulation (fixed-step game rules, state, timers, inventory, quests, UI state, input handling, and audio triggers) inside Psychoscript (`game.play` and `ui/game.jsx`), and use `embed.mjs` only for page lifecycle, viewport sizing, quality selection, host-declared parameter/trigger bridges, and sequence playback.
+
+If you build gameplay simulation in host browser JavaScript outside `game.play`, you forfeit the engine's deterministic 60 Hz runtime and built-in subsystems:
+
+- **Deterministic physics & scene queries** — rigid bodies, joints, capsule `moveAndSlide`, and synchronous `c.scene` rays/sweeps/overlaps ([physics](physics.md), [scene queries](scene-queries.md))
+- **3D navigation & crowd steering** — baked navmeshes, dynamic obstacles, jump/climb links, and cooperative avoidance ([navigation](navigation.md))
+- **Spatial audio & occlusion** — binaural HRTF, Doppler, air absorption, physics collider occlusion, diffraction, reverb zones, and portals ([spatial audio](spatial-audio.md))
+- **NPC perception & utility AI** — line-of-sight/hearing/proximity sensing, typed memory, declarative policies, and scored spots ([NPC](npc.md))
+- **Animation graphs, IK, FBIK & ragdolls** — state machines, blend trees, inertialization, two-bone IK, multi-effector FBIK, rig constraints, foot-planting, and active ragdolls ([animation graphs](animation-graph.md), [locomotion](locomotion.md))
+- **Projected PBR decals** — entity-attached, shadow-receiving surface decals ([lighting depth](lighting-depth.md#decals))
+- **Diegetic 3D world-space UI** — depth-tested, physics-occluded interactive `surface={...}` panels and `world={[x,y,z]}` markers ([portable UI](portable-ui.md#perspective-controls))
+- **Replay, headless QA, multiplayer & offline film** — deterministic verification, `qa.playtest`, authoritative rollback/projected multiplayer, and `film.direct`
+
 ## Lifecycle
 
 Each mount creates an independent module worker, transfers one canvas and allows one frame in flight. WebGPU and `transferControlToOffscreen` are required. The SDK leaves input mapping, menus, audio and fallback UI to the host.

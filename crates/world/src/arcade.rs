@@ -426,6 +426,9 @@ pub struct Lens{
     #[serde(default)] pub focus:f32,
     #[serde(default,skip_serializing_if="Option::is_none")] pub near_meters:Option<f32>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub far_meters:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub viewmodel_fov:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub viewmodel_near_meters:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub viewmodel:Option<bool>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub grade:Option<crate::grading::Grade>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub optics:Option<crate::grading::Optics>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub arm:Option<Box<CameraArm>>,
@@ -441,6 +444,7 @@ impl Lens{
         if let Some(g)=self.grade{g.validate()?}
         if let Some(o)=self.optics{o.compile(self.fov,1.)?;}
         crate::validate_clip_planes(self.near_meters,self.far_meters)?;
+        crate::validate_viewmodel(self.viewmodel_fov,self.viewmodel_near_meters)?;
         if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>10000.)||(Vec3::from_array(self.eye)-Vec3::from_array(self.target)).length_squared()<0.0001
             ||!(5.0..=155.).contains(&self.fov)||self.roll.abs()>100.||!(0.0..=10000.).contains(&self.focus){
             return Err("camera requires distinct eye and target, FOV 5–155 degrees and finite roll/focus".into())
@@ -456,10 +460,19 @@ impl Lens{
         let optics=match (old.optics,self.optics){(Some(a),Some(b))=>Some(a.blend(b,alpha)),_=>self.optics};
         let mut arm=self.arm.clone();
         if let (Some(now),Some(before))=(&mut arm,&old.arm){now.interpolate_subjects(before,alpha)}
+        let viewmodel_fov=match (old.viewmodel_fov,self.viewmodel_fov){
+            (None,None)=>None,
+            (Some(a),Some(b))=>Some(lerp(a,b)),
+            (Some(a),None)=>Some(lerp(a,self.fov.clamp(10.,120.))),
+            (None,Some(b))=>Some(lerp(old.fov.clamp(10.,120.),b)),
+        };
         let result=Self{grade,optics,arm,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
             roll:lerp(old.roll,self.roll),focus:lerp(old.focus,self.focus),
             near_meters:clip(old.near_meters,self.near_meters,crate::DEFAULT_NEAR_METERS),
-            far_meters:clip(old.far_meters,self.far_meters,crate::DEFAULT_FAR_METERS),cut:false};
+            far_meters:clip(old.far_meters,self.far_meters,crate::DEFAULT_FAR_METERS),
+            viewmodel_fov,
+            viewmodel_near_meters:clip(old.viewmodel_near_meters,self.viewmodel_near_meters,crate::DEFAULT_VIEWMODEL_NEAR_METERS),
+            viewmodel:self.viewmodel,cut:false};
         if result.validate().is_ok(){result}else{self.clone()}
     }
 }
@@ -654,9 +667,13 @@ impl Arcade{
         let extensions=stage.plugins.as_ref().map_err(Clone::clone)?.initialize(p)?;
         let navigation=stage.walk.as_ref().map_err(Clone::clone)?.as_ref().map(|_|crate::navigation::walk::Agents::default());
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
-            Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true}
+            Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,
+                viewmodel_fov:lens.viewmodel_fov,viewmodel_near_meters:lens.viewmodel_near_meters,viewmodel:lens.viewmodel,
+                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true}
         })).or_else(||p.game.passive.as_ref().map(|_|Lens{
-            eye:[0.,1.,0.],target:[0.,0.,0.],fov:60.,near_meters:None,far_meters:None,grade:None,optics:None,arm:None,roll:0.,focus:0.,cut:true
+            eye:[0.,1.,0.],target:[0.,0.,0.],fov:60.,near_meters:None,far_meters:None,
+            viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
+            grade:None,optics:None,arm:None,roll:0.,focus:0.,cut:true
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::new(config.physics.clone())?;

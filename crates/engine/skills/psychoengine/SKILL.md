@@ -23,7 +23,25 @@ For existing work use `pe session.list` and attach. Connect the `psychoengine` M
 
 ## Decide what to load
 
-Use `pe guide gameplay` to add mechanics, `pe guide ui` for JSX and portable styles, or `pe guide packages` to inspect available plugin capabilities and permissions. Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
+Use `pe guide gameplay` to add mechanics, `pe guide ui` for JSX and portable styles, `pe guide audio` for procedural and spatial audio, `pe guide animation` for graphs/IK/FBIK/ragdolls, `pe guide navigation` for navmesh/crowds, `pe guide npc` for perception/policies, `pe guide diagnostics` for live F1 and offline GPU inspection, or `pe guide packages` to inspect available plugin capabilities and permissions. Before acquiring Fab assets, inspect the listing, present its terms and obtain the user’s agreement for the project. Preserve license records through export.
+
+**Architecture rule:** Keep authoritative gameplay (physics, AI, navigation, audio cues, inventory, UI state) inside PsychoScript `game.play`, not external browser JS over `embed.mjs`.
+
+### Built-in capabilities (use before rolling custom code)
+
+| Capability | Built-in engine surface & docs |
+| --- | --- |
+| Projected PBR decals | `Decal` component (`size`, `color`, `shape: "box" \| "disc"`, `edge`, `opacity`, `roughness`, `metallic`, `texture`, `normal`, `emissive`, `emission`; up to 256/scene — `schema.describe Decal`, `docs/lighting-depth.md#decals`) |
+| Spatial audio & acoustics | `play.audio.graphMix.spatial`: binaural HRTF, Doppler, air absorption, physics collider occlusion, diffraction, reverb zones & multi-hop portals (`audio.set`, `audio.render`, `pe guide audio`, `docs/spatial-audio.md`) |
+| Animation graphs, IK, FBIK & ragdolls | State machines, 1D/2D blend trees, inertialization, layers, look targets, two-bone IK, multi-effector FBIK, post-pose rig constraints, facial expressions, locomotion foot-planting & active/partial-body ragdolls (`animation.set`, `geometry.ragdoll`, `pe guide animation`, `docs/animation-graph.md`, `docs/locomotion.md`) |
+| Navmesh, dynamic obstacles & crowd steering | Agent-profile 3D navmeshes, runtime blocker rebaking, jump/drop/climb & fly/swim links, and cooperative crowd avoidance (`navigation.configure`, `navigation.route`, `navigation.prove`, `pe guide navigation`, `docs/navigation.md`) |
+| NPC perception, memory & utility AI | Vision/hearing/proximity sensors, typed fact memory, declarative state/utility policies (`npc.policy.set`) & scored spatial spots (`npc.spots`, `Policy`/`Spot` components — `pe guide npc`, `docs/npc.md`) |
+| Capsule controllers & rich hit queries | `moveAndSlide` character sweeps plus synchronous ray, overlap, sweep, terrain, water, atmosphere, route & scored-spot queries returning physical `surface`, `triangle`, `part`, `section` & interpolated `uv` (`c.scene`, `docs/scene-queries.md`, `docs/physics.md`) |
+| First-person viewmodel layer | Dedicated post-compose viewmodel pass (`Visual.viewmodel`, `viewmodelShadow`, `Camera.viewmodelFov`, `viewmodelNearMeters`, `viewmodel`) with independent FOV, isolated Reverse-Z depth against wall clipping, world PBR lighting & per-view visibility (`docs/first-person.md`) |
+| Diegetic 3D world-space UI panels | Interactive perspective-projected 3D panels (`surface={...}` with GPU depth test & physics-occluded picking) and world billboards (`world={[x,y,z]}`) in portable JSX/CSS (`ui.set`, `pe guide ui`, `docs/portable-ui.md#perspective-controls`) |
+| 20-mode live F1 GPU debugger & offline diagnostics | `pe play --edit` / `runtime.open({editable:true})` + `F1` 60 fps 20-mode buffer inspector, 1-pixel GPU picker, entity isolation, X-ray overlays & Sun cache, plus offline `view.diagnose`/`view.buffer` (`pe guide diagnostics`, [diagnostics](references/diagnostics.md), `docs/live.md`, `docs/visual-diagnostics.md`) |
+| Incremental builds & live hot reload | `pe play --edit`, atomic `runtime.preflight`/`runtime.apply` multi-resource hot swaps with rollback, and warm `studio().render.capture` in-place reloads (`docs/live.md`) |
+| Inventory, quests, dialogue & saves kits | Deterministic built-in Psychoscript kits for item stacks/equipment, staged quests, branching dialogue & versioned save slots (`docs/inventory.md`, `docs/quests.md`, `docs/dialogue.md`, `docs/saves.md`) |
 
 ### Quick task-to-tool map
 

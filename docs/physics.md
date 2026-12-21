@@ -97,6 +97,11 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `ccd` | false | Sweep fast motion, including relative motion against other bodies. Enabling it on either body covers the pair. |
 | `canSleep` | true | A connected group of quiet dynamic bodies can sleep together after 36 ticks. |
 | `buoyancy` | 0 | Lift at full immersion as a multiple of effective gravity, 0–100 |
+| `surface` | None | Optional physical surface identifier (`1–64` ASCII alphanumeric/`-`/`_`/`.` characters, e.g. `"wood"`, `"stone"`, `"metal"`). Applies to all shapes on the body unless overridden per part or per triangle. |
+| `partSurfaces` | Empty | Optional per-part surface overrides (`(string \| null)[]`) for `compound` shapes. When nonempty, length must equal `parts.length`; `null` falls back to `surface`. |
+| `surfaces`, `triangleSurfaces` | Empty | Optional surface palette (`string[]`) and per-triangle palette indices (`u16[]`, matching `triangles.length`) for `mesh` shapes. Use `65535` (`NO_SURFACE`) for triangles that fall back to `surface`. |
+| `triangleSections` | Empty | Optional per-triangle piece/section index (`u16[]`, matching `triangles.length`) for `mesh` shapes. Preserved automatically by `geometry.fit` with `settings.kind: "mesh"`. |
+| `uvs` | Empty | Optional per-vertex UV coordinates (`[u, v][]`, finite within ±10,000, matching `vertices.length`) for `mesh` shapes. Interpolated via exact barycentric coordinates on hits. |
 
 | Shape | Example | Dimensions |
 | --- | --- | --- |
@@ -156,13 +161,13 @@ For repeated native queries against one snapshot, build a borrowed `Physics::que
 }
 ```
 
-A hit has `id`, `sensor`, `point` on the hit surface, outward `normal`, `distance`, `fraction` along the path and `penetration` at the start. Results contain one hit per collider, ordered by distance, then descending penetration and stable ID. `filter` accepts `layer` and `mask` (all bits), `ignore` (one ID), `terrain` (true), `sensors` (false) and `limit` (64, up to 4,097). Starting inside or touching a collider returns distance zero. A horizontal clearance test should ignore or clear the supporting surface.
+A hit has `id`, `sensor`, `point` on the hit surface, outward `normal`, `distance`, `fraction` along the path and `penetration` at the start, plus optional metadata omitted when absent: `surface` (resolved physical surface identifier), `triangle` (zero-based mesh triangle index), `part` (zero-based compound part index), `section` (zero-based mesh section/piece index) and `uv` (barycentric-interpolated `[u, v]` on meshes with `uvs`). Results contain one hit per collider, ordered by distance, then descending penetration and stable ID. `filter` accepts `layer` and `mask` (all bits), `ignore` (one ID), `terrain` (true), `sensors` (false) and `limit` (64, up to 4,097). Starting inside or touching a collider returns distance zero. A horizontal clearance test should ignore or clear the supporting surface.
 
 `moveAndSlide` uses world displacement for one tick. Its defaults are `stepHeight: 0.3` m, `snapDistance: 0.08` m, `maxSlopeDegrees: 50`, `carry: true` and `maxSlides: 5`. Supply vertical displacement for jumping or falling. Combining a kinematic `rotation` with `moveAndSlide` sets the facing for the entire sweep and lets the controller determine the position. The controller probes for support, inherits a moving platform’s translation and rotation, resolves initial overlap, checks step headroom and landing grade, slides along blocking planes and probes for ground again. The actor’s `movement` report includes the achieved displacement, hits, `normal`, `support`, `grounded`, `blocked` and `stepped`. Rust callers can preview the same request with `Physics::move_and_slide`. Simultaneous character requests read a shared pre-step state with pending platform targets.
 
 ## Joints, suspension and water
 
-Configure `game.play.physics` with `gravity` (default [0, −9.81, 0]), `substeps` (2, range 1–8), `iterations` (8, range 1–32), `terrainLayer` (1), `terrainFriction` (0.7), `terrainRestitution` (0) and `joints` (empty). Each joint references two body IDs, at least one dynamic. Its local `anchorA` and `anchorB` default to zero. The connected bodies ignore each other unless `contacts` is true. Disabling either endpoint suspends the constraint.
+Configure `game.play.physics` with `gravity` (default [0, −9.81, 0]), `substeps` (2, range 1–8), `iterations` (8, range 1–32), `terrainLayer` (1), `terrainFriction` (0.7), `terrainRestitution` (0), optional `terrainSurface` (fallback surface ID for `@terrain` hits when `terrain.surfaces` is unset) and `joints` (empty). Each joint references two body IDs, at least one dynamic. Its local `anchorA` and `anchorB` default to zero. The connected bodies ignore each other unless `contacts` is true. Disabling either endpoint suspends the constraint.
 
 ```json
 {
@@ -330,6 +335,31 @@ Active ragdolls, per-bone/per-region physics weights and deterministic impact tr
 - **Deterministic impact triggers (`impactTrigger`)**: When an entity carries `components.Ragdoll` or arms `animation.ragdoll.impactTrigger` (with `phase:"armed"`), the simulation inspects every contact after `step_bodies`. If a non-sensor contact on the actor (or any linked ragdoll part matching `regions`/`bones`) exceeds `impulse` N·s (`0.001..=1000000`), the simulation automatically activates the ragdoll from the actor's animated pose with inherited bone velocities, applies the impact impulse scaled by `impulseScale` (`0..=2`) to the nearest hit part, records `lastImpact` in actor state, and emits a deterministic `ragdoll.impact` event (`{actor, other, impulse, region, node, point, normal}`) visible in `run.events`. All active drive, weight and impact state is stored in actor snapshots for bit-for-bit seek, restore and native/Wasm replay.
 
 A hard landing can open a ragdoll joint by a few hundredths of a radian or about a centimetre for a tick or two before it closes again. The limits are met at rest.
+
+## Physical surfaces and rich hit metadata
+
+Ray, sweep, overlap, `moveAndSlide`, and `wheel` hits report optional surface and geometry metadata without altering snapshots or JSON for bodies that omit it:
+
+```json
+{
+  "kind": "static",
+  "shape": {
+    "type": "mesh",
+    "vertices": [[0,0,0],[2,0,0],[2,0,2],[0,0,2]],
+    "triangles": [[0,1,2],[0,2,3]]
+  },
+  "surface": "stone",
+  "surfaces": ["wood", "metal"],
+  "triangleSurfaces": [0, 65535],
+  "triangleSections": [0, 1],
+  "uvs": [[0,0],[1,0],[1,1],[0,1]]
+}
+```
+
+- **Surface precedence**: On `mesh` bodies, `triangleSurfaces[triangle]` indexes `surfaces` (`65535` falls back to `Body.surface`). On `compound` bodies, `partSurfaces[part]` overrides `Body.surface` (`null` falls back to `Body.surface`). Primitives report `Body.surface`.
+- **Terrain surfaces (`@terrain`)**: When `game.terrain.surfaces` is configured, terrain hits deterministically classify steep slopes (`normal.y < 0.73` → `rock`), water banks (`shore`), painted paths (`road < 1` → `trail`), and default ground (`ground`), returning the matching surface asset ID. When `terrain.surfaces` is absent, `game.play.physics.terrainSurface` is used if configured; otherwise `surface` is omitted.
+- **Mesh UV and section preservation**: `geometry.fit` and `geometry.collision` with `settings.kind: "mesh"` automatically carry vertex `uvs` and per-piece `triangleSections` from model/visual sources into the generated `Body`, and accept an optional `sectionSurfaces` map (e.g. `{"0": "wood", "1": "metal"}`) to populate `surfaces` and `triangleSurfaces`. Procedural `geometry.generate` recipes with `collision: true` also carry vertex `uvs`.
+- **Determinism**: Barycentric UV interpolation uses pure double-precision vector math in the collider's local frame (clamped to the hit triangle for sweeps and overlaps) and canonicalizes signed zeros so native and WebAssembly queries match bit for bit.
 
 ## Replays and limits
 
