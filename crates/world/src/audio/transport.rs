@@ -410,15 +410,15 @@ impl Transport {
         }) {
             return Err("sound instance or cue token collision".into());
         }
-        if self.voices.len() >= MAX_VOICES && !self.voices.contains_key(&input.instance) {
-            let stale = self
+        if self.voices.len() >= MAX_VOICES
+            && !self.voices.contains_key(&input.instance)
+            && let Some(stale) = self
                 .voices
                 .values()
                 .filter(|v| v.ended())
                 .min_by_key(|v| v.generation)
-                .ok_or("at most 32 concurrent sound instances")?
-                .instance
-                .clone();
+                .map(|v| v.instance.clone())
+        {
             self.voices.remove(&stale);
         }
         self.serial = self

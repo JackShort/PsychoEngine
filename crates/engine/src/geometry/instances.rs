@@ -462,9 +462,11 @@ pub(super) fn sync(p: &mut Project, a: &Value, batch: Batch) -> Result<Value> {
         next.insert(stable, original);
     }
     changed += remove.len();
+    let wb = p.budgets().world;
     ensure!(
-        p.scene.entities.len() + pending.len() <= 16384 + remove.len(),
-        "Entity capacity exceeded"
+        p.scene.entities.len() + pending.len() <= wb.entities + remove.len(),
+        "Entity capacity exceeded (limit {}; raise game.budgets.world.entities)",
+        wb.entities
     );
     p.scene.entities.retain(|e| !remove.contains(&e.id));
     p.scene.entities.extend(pending);
@@ -474,8 +476,9 @@ pub(super) fn sync(p: &mut Project, a: &Value, batch: Batch) -> Result<Value> {
             .iter()
             .filter(|e| e.components.body.is_some())
             .count()
-            <= world::physics::MAX_BODIES,
-        "Body capacity exceeded"
+            <= wb.bodies,
+        "Body capacity exceeded (limit {}; raise game.budgets.world.bodies)",
+        wb.bodies
     );
     let status = json!({"orphans":compact_ids(&orphans),"suppressed":compact_ids(&suppressed),"overrides":compact_ids(&overrides)});
     let record = json!({"kind":kind,"version":1,"spec":spec,"info":info,"status":status,

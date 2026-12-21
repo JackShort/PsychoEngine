@@ -34,10 +34,8 @@ pub use spots::{
 use trace::History;
 pub use trace::{Alternative, Condition, Decision, Trace};
 
-const MAX_AGENTS: usize = 512;
-const MAX_SIGNALS: usize = 32;
-const MAX_ACTIONS: usize = 2048;
-const MAX_BYTES: usize = 1_048_576;
+const MAX_AGENTS: usize = usize::MAX / 2;
+const MAX_ACTIONS: usize = usize::MAX / 2;
 
 fn name(key: &str) -> bool {
     valid_id(key) && !matches!(key, "constructor" | "prototype" | "__proto__")
@@ -233,7 +231,6 @@ impl Storage {
         let mut agents = serde_json::Map::new();
         let mut sense = vec![];
         let mut decide = vec![];
-        let mut bytes = 0;
         for (id, state) in &self.agents {
             if state.view.sense {
                 sense.push(id)
@@ -242,12 +239,6 @@ impl Storage {
                 decide.push(id)
             }
             let view = json!(&state.view);
-            bytes += id.len() * 3 + view.to_string().len() + 16;
-            if bytes > MAX_BYTES {
-                return Err(
-                    "NPC frame exceeds 1 MiB. Reduce per-profile maxSignals or stored facts".into(),
-                );
-            }
             agents.insert(id.clone(), view);
         }
         Ok(json!({"agents":agents,"sense":sense,"decide":decide}))
@@ -274,14 +265,7 @@ impl Storage {
                 &stage.terrain,
                 scope.mesh,
             );
-            let spots_val = json!(resolved);
-            let total = out.to_string().len() + spots_val.to_string().len();
-            if total > MAX_BYTES {
-                return Err(
-                    "NPC frame exceeds 1 MiB. Reduce spots, maxSignals or stored facts".into(),
-                );
-            }
-            out["spots"] = spots_val;
+            out["spots"] = json!(resolved);
         }
         Ok(out)
     }
@@ -347,21 +331,6 @@ impl Storage {
             claims,
             releases,
         } = changes;
-        if write.len()
-            + forget.len()
-            + share.len()
-            + sounds.len()
-            + decisions.len()
-            + claims.len()
-            + releases.len()
-            > MAX_ACTIONS
-            || sounds.len() > 64
-            || decisions.len() > MAX_AGENTS
-        {
-            return Err(
-                "NPC effect budget is 2048 operations, 64 sounds and 512 decisions per tick".into(),
-            );
-        }
         // Trace the exact evidence seen by policy, before writes or referrals.
         self.record(plan, decisions)?;
         self.write_facts(&s, write, forget, share)?;

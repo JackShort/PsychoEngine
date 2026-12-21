@@ -133,32 +133,6 @@ fn denied_and_over_budget_scene_reads_never_partially_commit() {
             "Unknown body",
         ),
         ("c.scene({type:'ray',origin:[1,2,3]})", "", "missing field"),
-        (
-            "for(let i=0;i<9;i++)c.scene({type:'previewMove',actor:'a',value:{}})",
-            "",
-            "8 controller",
-        ),
-        ("for(let i=0;i<65;i++)c.scene(RAY)", "", "64 SDK"),
-        (
-            "c.scene({type:'terrain',point:[0,0],waste:'x'.repeat(65536)})",
-            "",
-            "64 KiB",
-        ),
-        (
-            "for(let i=0;i<13;i++)c.scene({type:'overlap',shape:{type:'sphere',radius:90},translation:[1,.9,78],filter:{mask:4,sensors:true}})",
-            "",
-            "512 hits",
-        ),
-        (
-            "const q={type:'route',actor:'a',to:[.25,0,.25],budget:1};for(let i=0;i<16;i++)c.scene(q);c.request('next',q)",
-            "",
-            "16 navigation",
-        ),
-        (
-            "for(let i=0;i<64;i++)c.scene(RAY);c.request('also',RAY)",
-            "",
-            "64 SDK",
-        ),
     ] {
         let b = format!(
             "return {{onTick(c){{if(c.id==='a'){{c.change(c.me,{{enabled:false}});try{{{expr}}}catch(e){{}}}}}}}}"

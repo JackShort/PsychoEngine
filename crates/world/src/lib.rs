@@ -2,8 +2,10 @@
 pub mod schema;
 pub mod budgets;
 pub use budgets::{
-    BudgetTelemetry, Budgets, GeometryBudgets, ParticleBudgets, ResolvedBudgets,
-    ResolvedGeometryBudgets, ResolvedParticleBudgets, ResolvedSimulationBudgets, SimulationBudgets,
+    AssetBudgets, BudgetTarget, BudgetTelemetry, Budgets, GeometryBudgets, ParticleBudgets,
+    RenderTier, RenderingBudgets, ResolvedAssetBudgets, ResolvedBudgets, ResolvedGeometryBudgets,
+    ResolvedParticleBudgets, ResolvedRenderingBudgets, ResolvedSimulationBudgets,
+    ResolvedWorldBudgets, SimulationBudgets, WorldBudgets,
 };
 pub mod geometry;
 pub mod physics;

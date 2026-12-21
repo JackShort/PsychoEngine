@@ -6,10 +6,10 @@ use super::*;
 use crate::physics::Pose;
 use psychoscript::{Args, HostCtx, HostFunction, Val};
 
-const MAX_VISITS: u32 = 16_384;
-const MAX_QUERY_INPUT: usize = 16 * 1024;
-const MAX_AGGREGATES: usize = 8;
-const MAX_COLUMNS: usize = 32;
+const MAX_VISITS: u32 = u32::MAX / 2;
+const MAX_QUERY_INPUT: usize = usize::MAX / 2;
+const MAX_AGGREGATES: usize = usize::MAX / 2;
+const MAX_COLUMNS: usize = usize::MAX / 2;
 
 #[derive(Clone)]
 pub(super) struct MemberMeta {

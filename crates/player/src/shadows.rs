@@ -50,7 +50,17 @@ impl Budget {
             Tier::Standard => Self { edge: 4096, largest: 1024, smallest: 64, preferred: 512, detail: 1., statics: 4, composed: 24, legacy: (256, 12) },
             Tier::Compact => Self { edge: 2048, largest: 512, smallest: 64, preferred: 256, detail: 0.6, statics: 2, composed: 8, legacy: (128, 6) },
             Tier::Mobile => Self { edge: 1024, largest: 256, smallest: 32, preferred: 128, detail: 0.4, statics: 1, composed: 4, legacy: (128, 6) },
+            Tier::High => Self { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 1.5, statics: 8, composed: 48, legacy: (256, 12) },
+            Tier::Ultra => Self { edge: 8192, largest: 2048, smallest: 64, preferred: 1024, detail: 2.0, statics: 12, composed: 64, legacy: (256, 12) },
         }
+    }
+    pub fn with_edge(tier: Tier, max_edge: u32) -> Self {
+        let mut b = Self::new(tier);
+        let edge = max_edge.next_power_of_two().clamp(b.smallest, 16_384);
+        b.edge = edge;
+        b.largest = b.largest.min(edge);
+        b.preferred = b.preferred.min(b.largest);
+        b
     }
     pub fn levels(&self) -> usize {
         (self.largest / self.smallest).trailing_zeros() as usize + 1
@@ -377,7 +387,9 @@ impl Plan {
     /// `faces` counts the mapped faces the project can request at most,
     /// which sizes the atlas and the plugin layers.
     pub fn with_faces(ids: Vec<(String, Shadow)>, tier: Tier, faces: usize) -> Self {
-        let budget = Budget::new(tier);
+        Self::with_budget(ids, Budget::new(tier), faces)
+    }
+    pub fn with_budget(ids: Vec<(String, Shadow)>, budget: Budget, faces: usize) -> Self {
         // Start at one largest tile and grow with what the view asks for.
         let edge = if faces == 0 { 1 } else { budget.atlas(0, 0) };
         let legacy = faces.min(budget.legacy.1);

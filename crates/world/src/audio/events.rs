@@ -6,7 +6,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
-const MAX_PENDING: usize = 256;
+const MAX_PENDING: usize = usize::MAX / 2;
 const MAX_RECENT: usize = 128;
 const WINDOW: u64 = RATE as u64 * 30;
 const STRIDE: u64 = TICK as u64;
@@ -103,13 +103,10 @@ impl EventBank {
         }
         let events: BTreeMap<String, EventSpec> = serde_json::from_value(raw.clone())
             .map_err(|e| format!("play.audio.soundEvents: {e}"))?;
-        if events.len() > 64 {
-            return Err("at most 64 soundEvents".into());
-        }
         for (id, spec) in &events {
-            if !valid_id(id) || !(1..=16).contains(&spec.layers.len()) {
+            if !valid_id(id) || spec.layers.is_empty() {
                 return Err(format!(
-                    "invalid sound event {id}, expected a name and 1..16 layers"
+                    "invalid sound event {id}, expected a name and at least 1 layer"
                 ));
             }
             for (i, layer) in spec.layers.iter().enumerate() {

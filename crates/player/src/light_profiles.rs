@@ -52,7 +52,7 @@ pub fn gain(r: &Raster) -> f32 {
 }
 /// Texels a side by profile: 128 standard, 64 compact and mobile.
 pub fn edge(tier: crate::tier::Tier) -> u32 {
-    if tier == crate::tier::Tier::Standard { 128 } else { 64 }
+    if !tier.compact() { 128 } else { 64 }
 }
 
 pub struct Profiles {

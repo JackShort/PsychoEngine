@@ -94,7 +94,7 @@ fn invalid_controls_or_stale_pins_cannot_publish() {
         ("/dryRun", json!(false)),
         ("/settings/coarseTriangles", json!(0)),
         ("/settings/threshold", json!(8193)),
-        ("/settings/lodAdvice/maxStreamBytes", json!(25_165_825)),
+        ("/settings/lodAdvice/maxStreamBytes", json!(1_073_741_825)),
         ("/settings/lodAdvice/maxAddedStretch", json!(-1)),
         ("/settings/lodAdvice/maxSilhouetteError", json!(1.1)),
         ("/settings/lodAdvice/minMaterialContinuity", json!(1.2)),

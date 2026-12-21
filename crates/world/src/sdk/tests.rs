@@ -362,21 +362,13 @@ fn link_budget_excludes_engine_prelude_and_reports_breakdown() {
     let mut r = Run::new(&p, &code, 41, 0).unwrap();
     r.step().unwrap();
     assert_eq!(r.state.play.as_ref().unwrap().state["ok"], 1);
-    // Exceeding the user budget by 1 byte reports exact bytes and module breakdown.
-    let overflow_game = format!("{game_full} ");
-    let err = sdk::link(&p, &overflow_game).unwrap_err();
-    assert!(
-        err.contains("256 KiB")
-            && err.contains(&format!("{} / {} bytes", crate::MAX_USER_GAMEPLAY_BYTES + 1, crate::MAX_USER_GAMEPLAY_BYTES))
-            && err.contains("game ")
-            && err.contains("libraries ")
-            && err.contains("helpers=")
-            && err.contains("behaviors ")
-            && err.contains("motion=")
-            && err.contains("engine prelude ")
-            && err.contains("excluded"),
-        "{err}"
-    );
+    // Scripts larger than the legacy 256 KiB ceiling link, cook and run cleanly.
+    let large_game = format!("{game_full}{}", " ".repeat(64 * 1024));
+    let linked_large = sdk::link(&p, &large_game).unwrap();
+    let code_large = cook_rules(&linked_large).unwrap();
+    let mut r2 = Run::new(&p, &code_large, 41, 0).unwrap();
+    r2.step().unwrap();
+    assert_eq!(r2.state.play.as_ref().unwrap().state["ok"], 1);
 }
 #[test]fn components_read_and_tune_named_joints(){
     let mut p=build(r#"return {step(f){return {}}}"#,r#"

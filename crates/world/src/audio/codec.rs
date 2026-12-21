@@ -16,9 +16,9 @@ pub const ADPCM_HEADER: usize = 60;
 pub const FLAC_BLOCK: u64 = 2048;
 
 /// Maximum encoded size of one streamed asset.
-pub const MAX_BYTES: u64 = 24 * 1024 * 1024;
+pub const MAX_BYTES: u64 = crate::budgets::UNLIMITED_BYTES;
 /// Maximum duration of one streamed asset, in seconds.
-pub const MAX_SECONDS: u64 = 3600;
+pub const MAX_SECONDS: u64 = crate::budgets::UNLIMITED_SECONDS;
 /// Decoded audio window a player charges per stream, in seconds.
 pub const WINDOW: u64 = 3;
 

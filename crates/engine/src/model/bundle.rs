@@ -109,7 +109,15 @@ pub fn describe(file: &str, data: &[u8], settings: &Value) -> Result<Value> {
     Ok(convert(file, data, settings)?.report)
 }
 pub fn import_local(file: &str, bytes: &[u8], settings: &Value) -> Result<(Vec<u8>, Value)> {
-    let package = convert(file, bytes, settings)?;
+    import_local_with_limit(file, bytes, settings, world::budgets::UNLIMITED_BYTES)
+}
+pub fn import_local_with_limit(
+    file: &str,
+    bytes: &[u8],
+    settings: &Value,
+    max_file_bytes: u64,
+) -> Result<(Vec<u8>, Value)> {
+    let package = convert_with_limit(file, bytes, settings, max_file_bytes)?;
     Ok((package.encode()?, package.report))
 }
 pub fn from_fab(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
@@ -117,7 +125,12 @@ pub fn from_fab(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
     let (meta, raw) = surfaces::local_source(root, a.text("digest")?)?;
     let mut settings = a.get("settings").cloned().unwrap_or_else(|| json!({}));
     ensure!(settings.is_object(), "model settings must be an object");
-    let (content, mut report) = import_local(meta.text("file")?, &raw, &settings)?;
+    let (content, mut report) = import_local_with_limit(
+        meta.text("file")?,
+        &raw,
+        &settings,
+        p.budgets().assets.max_file_bytes,
+    )?;
     separate_motion(&mut settings, &mut report);
     settings["report"] = report.clone();
     settings["importer"] = json!(2);

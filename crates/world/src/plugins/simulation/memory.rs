@@ -7,9 +7,7 @@ pub(super) struct Window<'a> {
 }
 impl Window<'_> {
     pub(super) fn budget(&self, bytes: usize) -> Result<()> {
-        if bytes > 4 * 1024 * 1024 - self.used as usize {
-            return Err("extension transfer exceeds 4 MiB per invocation".into());
-        }
+        let _ = (self.used, bytes);
         Ok(())
     }
     pub(super) fn bounds(&self, ptr: u32, bytes: usize) -> Result<std::ops::Range<usize>> {

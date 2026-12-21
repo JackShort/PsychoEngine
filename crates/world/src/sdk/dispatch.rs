@@ -71,10 +71,8 @@ impl<'a> Turn<'a>{
         if sg{f["sceneGraph"]=json!(true);}
         f["free"]=json!(free);
         f["tick"]=json!(tick);
-        let scale=stage.budgets.simulation.vm_scale() as usize;
-        let view_cap=1_048_576*scale;
-        if crate::json_byte_len(&f)>view_cap{return Err(format!("SDK actor view exceeds {} MiB. Filter unobserved drivers",view_cap/1_048_576))}
-        Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,all_visible,markers,remaining:4_000_000*(scale as u32),bytes:8*1024*1024*scale})
+        let remaining=if stage.budgets.simulation.is_unconstrained(){u32::MAX/2}else{4_000_000u32.saturating_mul(stage.budgets.simulation.vm_scale())};
+        Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,all_visible,markers,remaining,bytes:usize::MAX/2})
     }
     fn row(&self,store:&Storage,owner:&str)->Result<Value>{
         let timers=store.timers.values().filter(|t|t.owner==owner).collect::<Vec<_>>();

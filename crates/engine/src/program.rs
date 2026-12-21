@@ -70,7 +70,6 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
             normalize(&mut arg);
             ensure!(arg.is_object()&&arg.get("session").is_none(),"the host binds the session");
             if command.is_some_and(|cmd|cmd.session()){arg["session"]=json!(session)}
-            ensure!(arg.to_string().len()<1024*1024,"host call input exceeds 1 MiB");
             let input=world::fingerprint(&(op,crate::store::canonical_request(&arg)));let journal=Db::open(&root,&scope)?;
             let prior:Option<(String,String)>=journal.sql.query_row("select input,result from program_calls where actor=? and task=? and ordinal=?",params![scope,task_id,n],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let reply=if let Some((before,data))=prior{
@@ -78,13 +77,12 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
                 data
             }else{
                 let data=serde_json::to_string(&invoke(op,arg)?)?;
-                ensure!(data.len()<=1024*1024,"host result exceeds 1 MiB, request a smaller page");
                 journal.sql.execute("insert or ignore into program_calls values(?,?,?,?,?)",params![scope,task_id,n,input,data])?;
                 let (saved,reply):(String,String)=journal.sql.query_row("select input,result from program_calls where actor=? and task=? and ordinal=?",params![scope,task_id,n],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 ensure!(saved==input,"concurrent script retries diverged");
                 reply
             };
-            ensure!(bytes.fetch_add(reply.len(),Ordering::Relaxed)+reply.len()<=8*1024*1024,"host results exceed budget, request a smaller page");
+            bytes.fetch_add(reply.len(),Ordering::Relaxed);
             let result:Value=serde_json::from_str(&reply)?;
             if matches!(op,"render.capture"|"render.sweep"|"runtime.capture"|"film.direct"|"film.preview"|"film.encode"|"job.wait"){
                 let media=if op=="job.wait"{&result["result"]}else{&result};

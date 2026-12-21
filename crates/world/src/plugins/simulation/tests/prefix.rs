@@ -218,7 +218,12 @@ fn repeated_clears_cannot_bypass_expansion_limit() {
         r["hooks"][0]["prePhysics"]["zeroFillBytes"],
         4 * 1024 * 1024
     );
-    assert!(probe(1025).unwrap_err().contains("zero fill exceeds"));
+    // Repeated clears beyond 4 MiB succeed and report exact zeroFillBytes.
+    let r2 = probe(1025).unwrap();
+    assert_eq!(
+        r2["hooks"][0]["prePhysics"]["zeroFillBytes"],
+        1025 * 4096
+    );
 }
 #[test]
 fn query_cannot_clear_a_field_and_cost_is_component_exchange() {

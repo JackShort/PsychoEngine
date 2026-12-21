@@ -175,11 +175,11 @@ pub(super) fn validate(plugin: &Plugin) -> Result<()> {
     let lim = &m.limits;
     if lim.fuel > MAX_FUEL
         || lim.memory_pages > MAX_PAGES
-        || lim.host_calls > MAX_CALLS
-        || lim.outputs > MAX_OUTPUTS
         || (hooks && (lim.fuel == 0 || lim.memory_pages == 0))
     {
-        return Err("simulation limits exceed 4000000 fuel, 64 pages, 16384 host calls or 4096 outputs. Hooks require fuel and private memory".into());
+        return Err(format!(
+            "simulation limits exceed {MAX_FUEL} fuel or {MAX_PAGES} pages. Hooks require fuel and private memory"
+        ));
     }
     if hooks && plugin.wasm.is_empty() {
         return Err("simulation systems and methods require WebAssembly code".into());

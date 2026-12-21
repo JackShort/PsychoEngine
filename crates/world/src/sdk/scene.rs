@@ -12,11 +12,11 @@ use crate::{
 use psychoscript::{Args, HostCtx, HostFunction, Val};
 use std::{cell::RefCell, sync::Arc};
 
-const ITEMS: usize = 64;
-const PREVIEWS: usize = 8;
-const HITS: usize = 512;
-const INPUT: usize = 64 * 1024;
-const TRANSFER: usize = 256 * 1024;
+const ITEMS: usize = usize::MAX / 2;
+const PREVIEWS: usize = usize::MAX / 2;
+const HITS: usize = usize::MAX / 2;
+const INPUT: usize = usize::MAX / 2;
+const TRANSFER: usize = usize::MAX / 2;
 
 thread_local! {
     static CURRENT:RefCell<Option<Scene>>=const{RefCell::new(None)};

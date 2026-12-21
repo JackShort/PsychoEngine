@@ -228,7 +228,9 @@ impl Physics {
         {
             return Err("Joint impulses must be finite and match the joint list".into());
         }
-        if self.len() > MAX_BODIES
+        let body_limit = self.max_bodies();
+        if body_limit == 0
+            || self.len() > body_limit
             || self.events().len() > MAX_CONTACTS * 2
             || self
                 .events()

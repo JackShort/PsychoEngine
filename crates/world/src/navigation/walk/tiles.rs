@@ -10,7 +10,7 @@ use bake::{Grid, Layer, LazyMerge, Span, Stats};
 use graph::Edge;
 
 /// Spans in an assembled region, across profiles.
-pub const MAX_TILED: usize = 262_144;
+pub const MAX_TILED: usize = usize::MAX / 2;
 /// Height tolerance when a seam edge resolves into the neighbouring tile.
 const SEAM: f32 = 0.02;
 

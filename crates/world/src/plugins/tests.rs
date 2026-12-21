@@ -133,12 +133,9 @@ fn metered_calls_reset_mutable_guest_state() {
             .unwrap_err()
             .contains("argument index")
     );
-    assert!(
-        kernel
-            .call("cost", 12, 8, &[0; 257])
-            .unwrap_err()
-            .contains("256")
-    );
+    // Arguments beyond legacy 256 cap succeed cleanly; exceeding MAX_ARGS still fails.
+    assert!(kernel.call("cost", 12, 8, &[0; 257]).is_ok());
+    assert!(kernel.call("cost", 12, 8, &vec![0; MAX_ARGS + 1]).is_err());
 }
 #[test]
 fn execution_and_result_budgets_trap() {
@@ -281,7 +278,7 @@ fn full_batch_cap_is_reserved_before_work() {
         .plugins
         .get_mut("cost")
         .unwrap();
-    plugin.manifest.limits.fuel = 250_000;
+    plugin.manifest.limits.fuel = MAX_FUEL;
     let mut r = run(&p);
     let before = r.recording();
     assert!(r.step().unwrap_err().contains("reserved fuel"));

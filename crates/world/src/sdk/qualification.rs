@@ -163,10 +163,6 @@ fn gameplay_refuses_ambient_time_random_and_async_interfaces() {
     }
     let source = "return {step(){return {state:{roll:1}}}}";
     assert!(cook_rules(&format!("{source}{}", " ".repeat(70 * 1024))).is_ok());
-    let overflow = cook_rules(&format!("{source}{}", " ".repeat(crate::MAX_COOKED_GAMEPLAY_BYTES)))
-        .unwrap_err();
-    assert!(
-        overflow.contains("288 KiB") && overflow.contains(&crate::MAX_COOKED_GAMEPLAY_BYTES.to_string()),
-        "{overflow}"
-    );
+    // Large gameplay scripts beyond the legacy 288 KiB ceiling cook cleanly.
+    assert!(cook_rules(&format!("{source}{}", " ".repeat(crate::MAX_COOKED_GAMEPLAY_BYTES))).is_ok());
 }

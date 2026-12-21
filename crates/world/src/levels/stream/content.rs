@@ -37,7 +37,7 @@ impl World {
                 exclude.insert(id);
             }
         }
-        let mut physics = crate::Physics::new(play.physics.clone())?;
+        let mut physics = crate::Physics::with_body_limit(play.physics.clone(), self.project.budgets().world.bodies)?;
         for dy in -1..=1 {
             for dz in -1..=1 {
                 for dx in -1..=1 {

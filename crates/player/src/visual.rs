@@ -1788,7 +1788,8 @@ impl Visuals {
         }
         let mut planner = Planner::new(p, manifest, &mut stream)?;
         let traced = planner.trace(&manifest.visuals, &manifest.traced, &stream, trace_rows);
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,tier.cut_indices())?;
+        let render_budgets = tier.resolve(p, d.limits().max_texture_dimension_2d);
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,render_budgets.cut_indices)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         let max_v = manifest
@@ -1815,7 +1816,7 @@ impl Visuals {
             .map(|p| (p.visual_vertices, p.visual_indices)).collect::<Vec<_>>()).unwrap_or_default();
         let fixed_vertices = max_v - clustered.iter().map(|p| p.0 as usize).sum::<usize>();
         let fixed_indices = max_i - clustered.iter().map(|p| p.1 as usize).sum::<usize>();
-        let residency = cuts.as_ref().map(|_| crate::residency::Residency::new(tier.geometry_budget(), stride, &clustered));
+        let residency = cuts.as_ref().map(|_| crate::residency::Residency::new(render_budgets.geometry_budget, stride, &clustered));
         let largest_page = clustered.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
         let max_v = fixed_vertices + pool_v as usize;

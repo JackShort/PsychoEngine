@@ -7,7 +7,7 @@ use world::{Project,Asset,digest};
 use std::{collections::{BTreeMap,BTreeSet},path::Path,fs};
 use serde_json::{Value,json};
 
-const MAX_FILE:usize=24*1024*1024;
+const MAX_FILE: u64 = world::budgets::DEFAULT_ASSET_MAX_FILE_BYTES;
 pub fn users(p:&Project,id:&str)->Vec<String>{
     let mut out=p.scene.entities.iter().filter(|e|e.components.prop.as_ref().and_then(|v|v.asset.as_deref())==Some(id)||e.components.visual.as_ref().is_some_and(|v|v.uses(id))).map(|e|e.id.clone()).collect::<Vec<_>>();
     // A spot light shaped by a photometric or projected profile.
@@ -54,11 +54,12 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
 }
 pub fn source_name(hash:&str,format:&str)->String{format!("assets/data/{hash}.{format}")}
 pub fn validate(p:&Project)->Result<()>{
-    ensure!(p.assets.len()<=1024,"asset count exceeds project budget");
-    let mut budget=0usize;let mut slots=BTreeSet::new();
+    let ab=p.budgets().assets;
+    ensure!(p.assets.len()<=ab.max_assets,"asset count ({}) exceeds project budget ({}) (raise game.budgets.assets.maxAssets)",p.assets.len(),ab.max_assets);
+    let mut budget=0u64;let mut slots=BTreeSet::new();
     for(k,asset)in &p.assets{
         id(k)?;
-        ensure!(asset.bytes>0&&asset.bytes<=MAX_FILE&&asset.digest.len()==64&&asset.digest.bytes().all(|b|b.is_ascii_hexdigit()),"invalid source metadata for {k}");
+        ensure!(asset.bytes>0&&(asset.bytes as u64)<=ab.max_file_bytes&&asset.digest.len()==64&&asset.digest.bytes().all(|b|b.is_ascii_hexdigit()),"invalid source metadata for {k}");
         ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"actor"|"prototype"|"model"|"profile"),"unsupported format {}",asset.format);
         ensure!(asset.source==source_name(&asset.digest,&asset.format),"asset {k} has a noncanonical source path");
         ensure!(!asset.license.trim().is_empty()&&asset.license.len()<=4096&&!asset.author.trim().is_empty()&&asset.author.len()<=256,"enter an author and license for {k}");
@@ -72,14 +73,14 @@ pub fn validate(p:&Project)->Result<()>{
         if asset.format=="surface"{
             let i=asset.settings.int("slot",255)?;ensure!(i<art::material::MAX_LAYERS as u32&&slots.insert(i),"missing, invalid or duplicate material slot {i}");
         }
-        budget+=asset.bytes;
+        budget=budget.saturating_add(asset.bytes as u64);
     }
     for e in &p.scene.entities{
         if let Some(prop)=e.components.prop.as_ref(){
             if let Some(key)=&prop.asset{ensure!(prop.kind=="mesh"&&p.assets.get(key).is_some_and(|v|matches!(v.format.as_str(),"png"|"glb"|"gltf"|"prototype")),"Prop.asset needs a mesh or PNG on a mesh prop")}
         }
     }
-    ensure!(budget<=256*1024*1024,"source assets exceed 256 MiB");
+    ensure!(budget<=ab.total_bytes,"source assets ({} bytes) exceed configured limit {} bytes (raise game.budgets.assets.totalBytes)",budget,ab.total_bytes);
     model::pipeline::prep::validate_preserved(p)
 }
 pub fn check_rights(p:&Project)->Result<()>{
@@ -90,12 +91,12 @@ pub fn check_rights(p:&Project)->Result<()>{
     }
     Ok(())
 }
-fn read(path:&Path)->Result<Vec<u8>>{
+fn read_bounded(path:&Path,limit:u64)->Result<Vec<u8>>{
     let meta=fs::symlink_metadata(path)?;
-    ensure!(meta.file_type().is_file()&&meta.len()<=MAX_FILE as u64,"source must be a regular file of at most 24 MiB");Ok(fs::read(path)?)
+    ensure!(meta.file_type().is_file()&&meta.len()<=limit,"source must be a regular file of at most {} MiB",limit/(1024*1024));Ok(fs::read(path)?)
 }
 fn store(blob:&Path,data:&[u8])->Result<()>{
-    if blob.exists(){ensure!(read(blob)?==data,"immutable source differs on disk")}
+    if blob.exists(){ensure!(read_bounded(blob,(data.len() as u64).max(MAX_FILE))?==data,"immutable source differs on disk")}
     else{project::atomic(blob,data)?}
     Ok(())
 }
@@ -104,10 +105,10 @@ pub fn persist(root:&Path,hash:&str,data:&[u8])->Result<()>{store(&blob(root,has
 pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
     let private=blob(root,&asset.digest)?;
     let path=if private.is_file(){private}else{project::local(root,&asset.source)?};
-    let b=read(&path)?;
+    let b=read_bounded(&path,(asset.bytes as u64).max(MAX_FILE))?;
     ensure!(asset.bytes==b.len()&&asset.digest==digest(&b),"source digest mismatch for {}",asset.source);
     if asset.format=="wav"&&let Some(info)=asset.settings.get("pcm"){
-        ensure!(crate::audio::budget::pcm(&b)?==*info,"WAV metadata differs from the immutable source");
+        ensure!(crate::audio::budget::pcm_metadata(&b)?==*info,"WAV metadata differs from the immutable source");
     }
     if asset.format=="wav"&&let Some(info)=asset.settings.get("stream"){
         ensure!(crate::audio::stream::parse(&b)?.is_some_and(|v|v.describe()==*info),"streamed audio metadata differs from the immutable source");
@@ -148,6 +149,7 @@ fn mesh(format:&str,b:&[u8],settings:&Value)->Result<Mesh>{
 }
 pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
     validate(p)?;
+    let vertex_limit=p.budgets().geometry.vertices;
     let mut out=BTreeMap::new();let mut vertices=0usize;
     for(k,v)in &p.assets{
         if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"actor"|"model"|"profile"){continue}
@@ -156,11 +158,11 @@ pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
         if v.format=="prototype"{
             let [low,high]=crate::prototype::decode(&b,&v.settings)?;
             vertices+=low.verts.len()+high.verts.len();
-            ensure!(vertices<=1_400_000,"imported mesh budget exceeded");
+            ensure!(vertices<=vertex_limit,"imported mesh budget exceeded");
             out.insert(format!("{k}~base"),low);out.insert(k.clone(),high);continue
         }
         let m=mesh(&v.format,&b,&v.settings)?;
-        vertices+=m.verts.len();ensure!(vertices<=1_400_000,"imported mesh budget exceeded");out.insert(k.clone(),m);
+        vertices+=m.verts.len();ensure!(vertices<=vertex_limit,"imported mesh budget exceeded");out.insert(k.clone(),m);
     }
     Ok(out)
 }
@@ -194,12 +196,15 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         if let Some(caption)=a["settings"].get("caption"){settings["caption"]=caption.clone()}
         return finish(root,p,a,key,"wav".into(),cooked,settings,report)
     }
-    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip"|"usd"|"usda"|"usdc"|"usdz")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>MAX_FILE as u64);
+    let ab=p.budgets().assets;
+    let max_file=ab.max_file_bytes;
+    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip"|"usd"|"usda"|"usdc"|"usdz")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>max_file);
     let raw=if convert||surface{
         let meta=fs::symlink_metadata(&path)?;
-        ensure!(meta.is_file()&&meta.len()<=384*1024*1024,"local model or surface source must be a regular file up to 384 MiB");
+        let raw_cap=max_file.max(384*1024*1024);
+        ensure!(meta.is_file()&&meta.len()<=raw_cap,"local model or surface source must be a regular file up to {} MiB",raw_cap/(1024*1024));
         fs::read(&path)?
-    }else{read(&path)?};
+    }else{read_bounded(&path,max_file)?};
     // Compressed or quantized glTF geometry is only readable by the model pipeline.
     let convert=convert||!surface&&matches!(format.as_str(),"glb"|"gltf")&&model::pipeline::compressed_gltf(&raw);
     let hash=digest(&raw);
@@ -221,12 +226,12 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         ("profile".to_string(),raw,report)
     }else if surface{
         let (packed,report)=crate::surfaces::import_local(p,key,&format,&raw,&settings)?;
-        within_limit(&packed,&report)?;
+        within_limit(&packed,&report,max_file)?;
         settings=json!({"slot":report["slot"],"flags":report["flags"],"sourceDigest":hash,"recipe":settings,"report":report,"importer":1});
         ("surface".to_string(),packed,report)
     }else if convert{
-        let (packed,mut report)=model::pipeline::import_local(file,&raw,&settings)?;
-        within_limit(&packed,&report)?;
+        let (packed,mut report)=model::pipeline::import_local_with_limit(file,&raw,&settings,max_file)?;
+        within_limit(&packed,&report,max_file)?;
         model::pipeline::separate_motion(&mut settings,&mut report);
         settings["sourceDigest"]=json!(hash);settings["report"]=report.clone();settings["importer"]=json!(2);
         ("model".to_string(),packed,report)
@@ -239,7 +244,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         let report=crate::ui::describe_asset(&format,&raw)?;
         (format,raw,report)
     }else if format=="wav"{
-        let pcm=crate::audio::budget::pcm(&raw).context("a longer recording imports with settings.stream:true")?;
+        let pcm=crate::audio::budget::pcm_with_budget(&raw,ab).context("a longer recording imports with settings.stream:true or higher game.budgets.assets")?;
         let rate=pcm["sampleRate"].as_u64().unwrap();
         let seconds=pcm["frames"].as_u64().unwrap() as f64/rate as f64;
         let report=json!({"rate":rate,"seconds":seconds,"channels":pcm["channels"],"frames":pcm["frames"]});
@@ -251,17 +256,18 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     };
     finish(root,p,a,key,format,raw,settings,report)
 }
-/// A cooked model or surface is stored like any source, at most 24 MiB.
+/// A cooked model or surface is stored within `game.budgets.assets.maxFileBytes` (default 24 MiB).
 /// Virtual material pages count toward it, so say what they take.
-fn within_limit(packed:&[u8],report:&Value)->Result<()>{
-    if packed.len()<=MAX_FILE{return Ok(())}
+fn within_limit(packed:&[u8],report:&Value,limit:u64)->Result<()>{
+    if (packed.len() as u64)<=limit{return Ok(())}
     let virt=&report["virtualTexture"];
     let pages=virt["bytes"].as_u64().unwrap_or(0)+virt["layers"].as_array().into_iter().flatten().filter_map(|l|l["bytes"].as_u64()).sum::<u64>();
     let mib=|n:f64|n/(1024.*1024.);
+    let lim_mib=mib(limit as f64);
     if pages>0{
-        anyhow::bail!("the cooked asset is {:.1} MiB, over the 24 MiB asset limit. Its virtual material pages take {:.1} MiB. Lower textureEdge to 2048 on some materials",mib(packed.len() as f64),mib(pages as f64))
+        anyhow::bail!("the cooked asset is {:.1} MiB, over the {:.0} MiB asset limit. Its virtual material pages take {:.1} MiB. Lower textureEdge to 2048 or raise game.budgets.assets.maxFileBytes",mib(packed.len() as f64),lim_mib,mib(pages as f64))
     }
-    anyhow::bail!("the cooked asset is {:.1} MiB, over the 24 MiB asset limit",mib(packed.len() as f64))
+    anyhow::bail!("the cooked asset is {:.1} MiB, over the {:.0} MiB asset limit (raise game.budgets.assets.maxFileBytes)",mib(packed.len() as f64),lim_mib)
 }
 #[allow(clippy::too_many_arguments)]
 fn finish(root:&Path,p:&mut Project,a:&Value,key:&str,format:String,raw:Vec<u8>,settings:Value,report:Value)->Result<Value>{
@@ -326,5 +332,52 @@ mod profile_tests {
         // A prefab no stamp places is not part of the sealed world.
         p.game.play.as_mut().unwrap().levels.as_mut().unwrap().cells.as_mut().unwrap().stream.as_mut().unwrap().stamps.clear();
         assert!(users(&p, "beam").is_empty());
+    }
+
+    #[test]
+    fn asset_validation_honors_project_budget_overrides() {
+        let mut p = world::fixtures::example();
+        let digest = "a".repeat(64);
+        p.assets.insert(
+            "hero".into(),
+            world::Asset {
+                digest: digest.clone(),
+                format: "model".into(),
+                source: source_name(&digest, "model"),
+                license: "CC0".into(),
+                author: "test".into(),
+                distribute: true,
+                bytes: 64 * 1024 * 1024, // 64 MiB — exceeds default 24 MiB web cap
+                settings: json!({}),
+            },
+        );
+        // Unconstrained default accepts a 64 MiB asset with no extra config.
+        assert!(validate(&p).is_ok());
+
+        // Opt-in web profile enforces the 24 MiB single-file browser cap.
+        p.game.budgets = Some(serde_json::from_value(json!({ "profile": "web" })).unwrap());
+        assert!(validate(&p).is_err());
+
+        // Switching to desktop profile or raising assets.maxFileBytes permits it cleanly.
+        p.game.budgets = Some(serde_json::from_value(json!({ "profile": "desktop" })).unwrap());
+        assert!(validate(&p).is_ok());
+
+        // Explicit custom per-file ceiling enforces exactly what the developer chose.
+        p.assets.get_mut("hero").unwrap().bytes = 400 * 1024 * 1024;
+        p.game.budgets = Some(
+            serde_json::from_value(json!({
+                "assets": { "maxFileBytes": 256 * 1024 * 1024u64 }
+            }))
+            .unwrap(),
+        );
+        assert!(validate(&p).is_err());
+        p.game.budgets = Some(
+            serde_json::from_value(json!({
+                "target": "native",
+                "assets": { "maxFileBytes": 512 * 1024 * 1024u64 }
+            }))
+            .unwrap(),
+        );
+        assert!(validate(&p).is_ok());
     }
 }

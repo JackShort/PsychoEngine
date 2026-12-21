@@ -14,9 +14,6 @@ pub struct SoundBank {
 impl SoundBank {
     #[wasm_bindgen(constructor)]
     pub fn new(config: &str) -> JsResult<SoundBank> {
-        if config.len() > 262144 {
-            return Err(err("audio config exceeds 256 KiB"));
-        }
         let audio = world::parse_json(config).map_err(err)?;
         let bank = Bank::compile(&audio).map_err(err)?;
         let stream = audio::Stream::new(&bank);
@@ -29,19 +26,11 @@ impl SoundBank {
     /// Resolve the validated, explicitly granted DSP node libraries before
     /// sending this description to another realm. No guest code is loaded.
     pub fn link(config: &str, libraries: &str) -> JsResult<String> {
-        if config.len() > 262144 || libraries.len() > 2097152 {
-            return Err(err(
-                "audio config exceeds 256 KiB or DSP libraries exceed 2 MiB",
-            ));
-        }
         let audio = world::parse_json(config).map_err(err)?;
         let libraries = world::parse_json(libraries).map_err(err)?;
         let raw = audio::link_libraries(&audio, &libraries)
             .map_err(err)?
             .to_string();
-        if raw.len() > 262144 {
-            return Err(err("expanded audio config exceeds 256 KiB"));
-        }
         Ok(raw)
     }
     #[wasm_bindgen(js_name=resetStream)]
@@ -91,9 +80,6 @@ impl SoundBank {
     }
     pub fn mix(&mut self, schedule: &str) -> JsResult<Vec<f32>> {
         self.last = None;
-        if schedule.len() > 2 * 1024 * 1024 {
-            return Err(err("mix input exceeds 2 MiB"));
-        }
         let request: Request = world::parse_json(schedule).map_err(err)?;
         let mix = audio::render(&mut self.bank, &request).map_err(err)?;
         let pcm = mix.interleaved().to_vec();
@@ -108,10 +94,8 @@ impl SoundBank {
 
 impl SoundBank {
     fn stream_packet(&mut self, events: &str, frames: usize, buses: bool) -> JsResult<Vec<f32>> {
-        if !(1..=audio::MAX_BLOCK).contains(&frames) || events.len() > 1048576 {
-            return Err(err(
-                "expected a 1–4096 frame packet with at most 1 MiB of stream commands",
-            ));
+        if !(1..=audio::MAX_BLOCK).contains(&frames) {
+            return Err(err("expected a 1–4096 frame packet"));
         }
         if !events.is_empty() {
             let packet: Vec<audio::StreamEvent> = world::parse_json(events).map_err(err)?;
@@ -135,9 +119,6 @@ pub struct SoundProbe {
 impl SoundProbe {
     /// Nothing unless the config has graphMix.spatial with occlusion enabled.
     pub fn open(config: &str) -> JsResult<Option<SoundProbe>> {
-        if config.len() > 262144 {
-            return Err(err("audio config exceeds 256 KiB"));
-        }
         let audio = world::parse_json(config).map_err(err)?;
         let bank = Bank::compile(&audio).map_err(err)?;
         Ok(audio::Probe::live(&bank).map(|probe| Self { bank, probe, tick: 0 }))
@@ -151,9 +132,6 @@ impl SoundProbe {
     /// network peer passes its confirmed tick, since its predicted game can
     /// rewind.
     pub fn measure(&mut self, game: &super::Game, x: f32, y: f32, z: f32, sounds: &str, clock: Option<u32>) -> JsResult<String> {
-        if sounds.len() > 262144 {
-            return Err(err("sound packets exceed 256 KiB"));
-        }
         let state = &game.run.state;
         let tick = clock.unwrap_or(state.tick);
         if tick < self.tick {

@@ -4,7 +4,7 @@
 use super::*;
 use dsp::{ReverbEngine, Room};
 
-pub(super) const MAX_ZONES: usize = 16;
+pub(super) const MAX_ZONES: usize = 128;
 pub(super) const IMPULSE_FRAMES: usize = RATE as usize * 2;
 const ZONE_IDLE: u32 = RATE * 4;
 fn fade() -> f32 {

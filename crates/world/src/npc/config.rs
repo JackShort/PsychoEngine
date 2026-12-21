@@ -202,17 +202,9 @@ impl Config {
         let needs_profile =
             !self.agents.is_empty() || (self.policies.is_empty() && self.spots.is_empty());
         if (needs_profile && self.profiles.is_empty())
-            || self.profiles.len() > 64
-            || self.agents.len() > MAX_AGENTS
-            || self.targets.len() > MAX_AGENTS
-            || self.facts.len() > 64
-            || self.lights.len() > 32
-            || self.policies.len() > policy::MAX_POLICIES
-            || self.spots.len() > claims::MAX_SPOTS
-            || self.trace_depth > 16
             || !(0.0..=64.).contains(&self.ambient)
         {
-            return Err("NPC capacity is 1–64 profiles, 512 agents, 512 targets, 64 fact keys, 64 policies, 512 spots, 32 lamps and 16 traces per actor. Ambient exposure must be 0–64".into());
+            return Err("NPC config requires at least one profile when agents are present and ambient exposure 0–64".into());
         }
         if !self
             .profiles
@@ -244,21 +236,19 @@ impl Config {
                 || !(0.0..=64.).contains(&p.min_exposure)
                 || !(0.0..=1.).contains(&p.obstruction)
                 || !(0.0..=1_000_000.).contains(&p.threshold)
-                || !(1..=MAX_TICKS).contains(&p.sense_every)
-                || !(1..=MAX_TICKS).contains(&p.decide_every)
-                || !(1..=MAX_SIGNALS).contains(&p.max_signals)
+                || p.sense_every == 0
+                || p.decide_every == 0
+                || p.max_signals == 0
                 || !valid_list(&p.targets)
                 || !valid_list(&p.categories)
-                || p.categories.len() > 64
             {
                 return Err(format!(
                     "npc.profiles.{k}: check sense distances, directions, exposure, intervals and signal limits"
                 ));
             }
         }
-        let mut pairs = 0;
         for (k, a) in &self.agents {
-            let p = self
+            let _p = self
                 .profiles
                 .get(&a.profile)
                 .ok_or_else(|| format!("npc.agents.{k}: unknown profile {}", a.profile))?;
@@ -273,16 +263,6 @@ impl Config {
             {
                 return Err(format!("npc.agents.{k}: unknown policy {pol}"));
             }
-            pairs += if !a.targets.is_empty() {
-                a.targets.len()
-            } else if !p.targets.is_empty() {
-                p.targets.len()
-            } else {
-                self.targets.len()
-            };
-        }
-        if pairs > 65_536 {
-            return Err("NPC plan exceeds 65,536 directed target pairs. Use shared profiles with explicit target lists".into());
         }
         for (k, t) in &self.targets {
             if !offset(t.offset) || !(0.0..=64.).contains(&t.exposure) {
@@ -444,12 +424,7 @@ pub fn validate_project_entities(p: &Project) -> Result<()> {
             }
         }
     }
-    if total_agents > MAX_AGENTS {
-        return Err(format!("NPC agent count exceeds {MAX_AGENTS}"));
-    }
-    if spot_ids.len() > claims::MAX_SPOTS {
-        return Err(format!("NPC spot count exceeds {}", claims::MAX_SPOTS));
-    }
+    let _ = (total_agents, spot_ids);
     Ok(())
 }
 

@@ -48,11 +48,15 @@ impl Resources{
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
     let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},tier)?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
-    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,tier.cut_indices())?;
+    let render_budgets=tier.resolve(p,d.limits().max_texture_dimension_2d);
+    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,render_budgets.cut_indices)?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
     let max_vertices=manifest.pages.iter().skip(1).try_fold(vertex_count,|s,t|s.checked_add(t.vertex_count as usize)).ok_or("vertex capacity")?;
     let max_indices=manifest.pages.iter().skip(1).try_fold(index_count,|s,t|s.checked_add(t.index_count as usize)).ok_or("index capacity")?;
-    if max_vertices>MAX_VERTICES||max_indices>MAX_INDICES||g.clusters.len()>MAX_CLUSTERS{return Err("scene exceeds GPU buffer budget".into())}
+    let geom=p.budgets().geometry;
+    let v_limit=geom.vertices.max(MAX_VERTICES);
+    let i_limit=geom.indices.max(MAX_INDICES);
+    if max_vertices>v_limit||max_indices>i_limit||g.clusters.len()>MAX_CLUSTERS{return Err("scene exceeds GPU buffer budget".into())}
     let fixed=empty(d,"resident scenery vertices",B::VERTEX|B::COPY_DST|B::COPY_SRC,max_vertices*VERTEX_BYTES);
     let source=empty(d,"source indices",B::STORAGE|B::COPY_DST|B::COPY_SRC|B::INDEX,max_indices*4);
     if vertex_count!=0{q.write_buffer(&fixed,0,bytemuck::cast_slice(&g.mesh.verts));}

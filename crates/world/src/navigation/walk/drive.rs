@@ -667,9 +667,6 @@ impl Agents {
         self.sync(mesh, t, physics)?;
         let live = self.current(mesh);
         let mesh = live.as_deref().unwrap_or(mesh);
-        if self.queries >= 16 {
-            return Err("at most 16 navigation queries per tick".into());
-        }
         self.queries += 1;
         let mut value = query.clone();
         let op = value
@@ -682,11 +679,6 @@ impl Agents {
                 let max = mesh.config.expansions_per_tick.saturating_sub(self.spent);
                 let result = mesh.route_in(t, physics, &request, max, frame)?;
                 self.spent += result["expansions"].as_u64().unwrap_or(0) as usize;
-                if result.to_string().len() > 32768 {
-                    return Err(
-                        "route query exceeds 32 KiB. Choose a closer goal or use navigate".into(),
-                    );
-                }
                 Ok(result)
             }
             Some("routeCheck") => {
@@ -802,9 +794,7 @@ impl Agents {
         self.sync(mesh, t, physics)?;
         let live = self.current(mesh);
         let mesh = live.as_deref().unwrap_or(mesh);
-        if goals.len() > MAX_FOLLOWERS {
-            return Err(format!("at most {MAX_FOLLOWERS} active navigation goals"));
-        }
+        let _ = MAX_FOLLOWERS;
         self.followers.retain(|key, _| goals.contains_key(key));
         self.long.retain(|key, _| goals.contains_key(key));
         let mut result = BTreeMap::new();

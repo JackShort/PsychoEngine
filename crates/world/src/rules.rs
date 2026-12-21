@@ -27,12 +27,11 @@ fn error(d:psychoscript::Diagnostic)->String{
 }
 pub const MAX_USER_GAMEPLAY_BYTES:usize=256*1024;
 pub const MAX_COOKED_GAMEPLAY_BYTES:usize=288*1024;
-fn limits()->Limits {Limits{max_output_bytes:Some(4096),max_result_bytes:Some(256*1024),max_heap_bytes:Some(8*1024*1024),max_steps:Some(100_000),max_source_bytes:Some(MAX_COOKED_GAMEPLAY_BYTES+16*1024),max_value_depth:Some(64),..Default::default()}}
+fn limits()->Limits {Limits{max_output_bytes:None,max_result_bytes:None,max_heap_bytes:None,max_steps:Some(100_000_000),max_source_bytes:Some(usize::MAX),max_value_depth:Some(256),..Default::default()}}
 fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host()),("__engineWorld",crate::sdk::world_view::host()),("__engineFreeze",crate::sdk::library::freeze_host()),("__engineUiRead",ui_read_host()),("__engineUiWrite",ui_write_host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
 
 #[cfg(any(feature="compiler",test))]
 pub fn cook_rules(text:&str)->Result<Vec<u8>>{
-    if text.len()>MAX_COOKED_GAMEPLAY_BYTES{return Err(format!("gameplay script exceeds {} KiB ({} / {} bytes)",MAX_COOKED_GAMEPLAY_BYTES/1024,text.len(),MAX_COOKED_GAMEPLAY_BYTES))}
     // One new lexical scope per call. No persistent private closure state across ticks.
     let forbidden=["Date","crypto","random","globalThis","eval","Function","constructor","prototype","__proto__","import","export","console","Promise","async","await","RegExp","Atomics","WebAssembly","SharedArrayBuffer","setTimeout"];
     for word in text.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_'){
@@ -182,8 +181,8 @@ fn marshal<'a>(c:&mut HostCtx<'a>,item:&Intent)->Result<Val<'a>>{
 impl OrderPolicy for Rules{
     fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,scale:u32)->Result<serde_json::Value>{
-        let s=scale.clamp(1,8);
-        self.transfer_scaled(frame,250_000*s,s,None,&mut None)
+        let s=scale.clamp(1,64);
+        self.transfer_scaled(frame,250_000u32.saturating_mul(s),s,None,&mut None)
     }
     fn retained(&self)->usize{self.heap_bytes()}
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
@@ -450,14 +449,9 @@ impl Rules{
     fn transfer(&mut self,frame:&serde_json::Value,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.transfer_scaled(frame,budget,1,clock,sample)
     }
-    fn transfer_scaled(&mut self,frame:&serde_json::Value,budget:u32,scale:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
-        let s=scale.clamp(1,8) as usize;
-        let result_cap=256*1024*s;
+    fn transfer_scaled(&mut self,frame:&serde_json::Value,budget:u32,_scale:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         let mut l=limits();
         l.max_steps=Some(budget as u64);
-        l.max_result_bytes=Some(result_cap);
-        l.max_heap_bytes=Some(8*1024*1024*(s as u64));
-        let result_msg=if s==1{"gameplay result exceeds 256 KiB".to_string()}else{format!("gameplay result exceeds {} KiB",result_cap/1024)};
         let mut hook=None;
         let mut stamps=[0.;6];
         let mut mark=|i:usize|if let Some(now)=clock{stamps[i]=now()};
@@ -472,7 +466,8 @@ impl Rules{
                 c.format_val(e)
             })?;
             mark(3);
-            let value=detached(c,reply,&mut result_cap.clone(),0,&result_msg)?;
+            let mut result_cap=usize::MAX;
+            let value=detached(c,reply,&mut result_cap,0,"gameplay result overflow")?;
             mark(4);
             Ok(value)
         }).map_err(|e|match hook{Some(site)=>format!("{site}: {e}"),None=>e})?;
@@ -500,7 +495,8 @@ impl Rules{
             let game_obj=build_tracked_game(c,&keys)?;
             set(c,arg,"game",game_obj)?;
             let reply=c.call(f,Val::undefined(),&[arg,Val::bool(true)]).map_err(|e|c.format_val(e))?;
-            detached(c,reply,&mut (256*1024),0,"gameplay result exceeds 256 KiB")
+            let mut result_cap=usize::MAX;
+            detached(c,reply,&mut result_cap,0,"gameplay result overflow")
         });
         let (fields,read_keys)=guard.finish();
         let value=answer?;

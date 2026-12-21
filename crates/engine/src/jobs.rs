@@ -27,10 +27,12 @@ fn plan(db:&Db,rev:&str)->Result<Value>{
     let rights=assets::check_rights(&p).err().map(|e|e.to_string());
     let sources=p.assets.iter().map(|(name,v)|(name,&v.digest)).collect::<BTreeMap<_,_>>();
     let bytes=p.assets.values().map(|v|v.bytes).sum::<usize>();
+    let budgets=p.budgets();
     let settings=json!({"engine":crate::VERSION,"api":world::ENGINE_API,"tree":world::fingerprint(&p),
         "module":world::digest(&code),"client":frontend(&web),"sources":sources,"target":"webgpu","wire":pack::WIRE_FORMAT});
     Ok(json!({"revision":rev,"inputs":settings,"fingerprint":world::fingerprint(&settings),"sourceBytes":bytes,
         "counts":p.counts(),"deliverable":rights.is_none(),"rightsError":rights,
+        "target":budgets.target.as_str(),"budgets":budgets,"webPortabilityWarnings":budgets.web_portability_warnings_for_project(&p),
         "limits":{"standardStartup":8_000_000,"compactStartup":6_000_000}}))
 }
 // Preflight offers a read-only snapshot of these same admission checks.
@@ -74,7 +76,7 @@ fn queue(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
 pub fn submit_script(db:&Db,s:&Session,a:&Value,service:&crate::service::Service)->Result<Value>{
     let op="script.submit";
     crate::program::budget(a,true)?;
-    ensure!(a.text("source")?.len()<=128*1024,"script exceeds 128 KiB");
+    let _=a.text("source")?;
     let args=json!({"request":a,"grants":s.grants,"state":service.state.canonicalize()?,
         "cacheNamespace":service.cache_namespace()?,"fingerprint":store::request_hash(a)});
     let result=store::once(&db.sql,&s.actor,op,a,|sql|{
@@ -360,10 +362,18 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let op="export.web";
     if let Some(old)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(old)}
     let revision=crate::runner::resolve(db,s,a)?;
-    if a.get("build").is_none(){crate::native_extensions::web(&store::read(&db.sql,&revision)?)?;}
+    if a.get("build").is_none(){
+        let p=store::read(&db.sql,&revision)?;
+        crate::native_extensions::web(&p)?;
+        ensure!(!p.budgets().is_native(),"project targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
+    }
     let build=if let Some(id)=a.opt("build"){id.to_string()}else{
         db.sql.query_row("select id from builds where revision=? order by created desc,rowid desc limit 1",[&revision],|r|r.get(0)).optional()?.context("build this revision with build.create first")?
     };
+    if a.get("build").is_some(){
+        let (built,_,_)=simulation(db,&build)?;
+        ensure!(!built.budgets().is_native(),"build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
+    }
     let dir=locate(db,&build)?;
     let proof=pack::verify(&dir)?;
     pack::require_notices(&project::json_file(dir.join("manifest.json"))?)?;
@@ -502,5 +512,98 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                 "rollback":"Keep the prior hashed folder and restore its manifest and index together."}))
         }
         _=>anyhow::bail!("unknown build operation")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Result<Self> {
+            let id = token(&rusqlite::Connection::open_in_memory()?, tag)?;
+            let dir = std::env::temp_dir().join(id);
+            fs::create_dir(&dir)?;
+            project::write(&dir, &world::fixtures::example())?;
+            Ok(Self(dir))
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_session(db: &Db) -> Result<Session> {
+        let grants = ["read", "stage", "commit", "execute"].map(String::from);
+        let opened = db.new_session("ada", &json!({"branch":"main","key":"open/main"}), &grants)?;
+        db.session("ada", opened.text("session")?)
+    }
+
+    #[test]
+    fn export_web_blocks_native_target_budgets_and_allows_web_overrides() -> Result<()> {
+        let dir = TempDir::new("jobs_native_guard")?;
+        let db = Db::open(&dir.0, "ada")?;
+        let s = open_session(&db)?;
+
+        // Desktop profile sets target = "native": export.web must refuse and point to export.native.
+        let edited = db.edit(
+            &s,
+            "game.set",
+            &json!({"base": s.head, "key": "set-desktop"}),
+            |p| {
+                p.game.budgets = Some(world::Budgets {
+                    profile: Some("desktop".into()),
+                    ..Default::default()
+                });
+                Ok(json!({}))
+            },
+        )?;
+        let rev_desktop = edited.text("revision")?.to_string();
+        let err = dispatch(
+            &db,
+            &db.session("ada", &s.id)?,
+            "export.web",
+            &json!({"revision": rev_desktop, "path": "dist/web", "requestKey": "export-desktop"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("export.native"), "unexpected error: {err}");
+
+        // Explicit target = "web" with raised limits passes the native-target guard
+        // (proceeding to require build.create first) while still surfacing web warnings.
+        let edited = db.edit(
+            &db.session("ada", &s.id)?,
+            "game.set",
+            &json!({"base": rev_desktop, "key": "set-web-high"}),
+            |p| {
+                p.game.budgets = Some(world::Budgets {
+                    target: Some(world::BudgetTarget::Web),
+                    world: Some(world::WorldBudgets {
+                        entities: Some(64_000),
+                        bodies: Some(32_000),
+                    }),
+                    ..Default::default()
+                });
+                Ok(json!({}))
+            },
+        )?;
+        let rev_web = edited.text("revision")?.to_string();
+        let err = dispatch(
+            &db,
+            &db.session("ada", &s.id)?,
+            "export.web",
+            &json!({"revision": rev_web, "path": "dist/web", "requestKey": "export-web-high"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("build.create"),
+            "expected web target to pass native guard and reach build lookup, got: {err}"
+        );
+        let loaded = store::read(&db.sql, &rev_web)?;
+        assert!(!loaded.budgets().web_portability_warnings().is_empty());
+        Ok(())
     }
 }

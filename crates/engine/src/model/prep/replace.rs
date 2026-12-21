@@ -368,9 +368,11 @@ fn proposal(root: &DiskPath, p: &Project, a: &Value, review: &mut Review) -> Res
         .validate_detail(&current.imported.detail)
         .map_err(anyhow::Error::msg)?;
     let bytes = current.encode()?;
+    let max_bytes = p.budgets().assets.max_file_bytes;
     ensure!(
-        bytes.len() <= 24 * 1024 * 1024,
-        "combined model exceeds 24 MiB"
+        (bytes.len() as u64) <= max_bytes,
+        "combined model exceeds {} MiB (raise game.budgets.assets.maxFileBytes)",
+        max_bytes / (1024 * 1024)
     );
     let digest = world::digest(&bytes);
     current.report["textureLayers"] = json!(current.maps.len());

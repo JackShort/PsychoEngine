@@ -72,9 +72,6 @@ impl Arcade {
                 .ok_or_else(|| format!("missing carry.state field {key}"))?
                 .clone();
         }
-        if self.state.to_string().len() > 65536 {
-            return Err("transferred state exceeds 64 KiB".into());
-        }
         for id in &carry.entities {
             if old
                 .sdk
@@ -207,9 +204,6 @@ impl crate::sdk::Storage {
                 .filter(|msg| owns(&msg.target) && owns(&msg.source))
                 .cloned(),
         );
-        if serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > 1_048_576 {
-            return Err("persistent SDK state exceeds 1 MiB".into());
-        }
         Ok(())
     }
 }

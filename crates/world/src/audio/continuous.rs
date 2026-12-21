@@ -8,10 +8,10 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-pub const MAX_STREAM_COST: u64 = 384;
+pub const MAX_STREAM_COST: u64 = u64::MAX / 2;
 pub const MAX_BLOCK: usize = 4096;
-const DELAY_LIMIT: u32 = RATE * 24;
-const QUEUE: usize = 4096;
+const DELAY_LIMIT: u32 = u32::MAX / 2;
+const QUEUE: usize = usize::MAX / 2;
 /// Processing units of a one-shot clip voice: a resampler and its renderer.
 const SHOT_COST: u64 = 2;
 /// A one-shot is resampled, so its Doppler range is fixed when it starts:

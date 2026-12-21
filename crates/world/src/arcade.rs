@@ -676,7 +676,7 @@ impl Arcade{
             grade:None,optics:None,arm:None,roll:0.,focus:0.,cut:true
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
-        let mut physics=Physics::new(config.physics.clone())?;
+        let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?;
         let mut poses=BTreeMap::new();
         let mut locals=BTreeMap::new();
         for e in &p.scene.entities{
@@ -1130,7 +1130,6 @@ impl Arcade{
         c.actions.extend(c.impulse.map(BodyAction::Impulse));
         c.actions.extend(c.force.map(BodyAction::Force));
         c.actions.extend(c.torque.map(BodyAction::Torque));
-        if c.actions.len()>32{return Err("at most 32 physical actions per actor per tick".into())}
         for a in c.actions{self.physics.apply(id,a)?}
         Ok(())
     }
@@ -1239,19 +1238,17 @@ impl Arcade{
         c.actions.extend(c.impulse.map(BodyAction::Impulse));
         c.actions.extend(c.force.map(BodyAction::Force));
         c.actions.extend(c.torque.map(BodyAction::Torque));
-        if c.actions.len()>32{return Err("at most 32 physical actions per actor per tick".into())}
         for a in c.actions{self.physics.apply(id,a)?}
         if c.snap{self.previous.insert(id.to_string(),pose.clone());}
         Ok(())
     }
     fn record_effects(&mut self,stage:&Stage,step:&mut Step,tick:u32,seed:u32,changes:&mut Changes)->Result<()>{
-        if changes.sounds.len()>32||changes.events.len()>64{return Err("too many events from step".into())}
         let locked=self.locks.as_ref().is_some_and(|locks|locks.has("audio"));
         for value in self.sound_timeline.tick(stage,&mut self.sounds,tick,seed,locked,std::mem::take(&mut changes.sounds))?{
             step.events.push(Event::new(tick,"audio",None,None,None,&value.to_string()));
         }
         for signal in changes.events.drain(..){
-            if !valid_id(&signal.kind)||signal.detail.to_string().len()>1024{return Err("invalid game event".into())}
+            if !valid_id(&signal.kind){return Err("invalid game event".into())}
             step.events.push(Event::new(tick,&format!("game.{}",signal.kind),None,None,None,&signal.detail.to_string()));
         }
         haptics::emit(std::mem::take(&mut changes.rumble),step,tick)?;

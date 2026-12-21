@@ -47,7 +47,9 @@ mod metahuman;
 mod obj_scene;
 #[path = "usd_scene.rs"]
 mod usd_scene;
-pub use bundle::{describe, for_project, from_fab, geometry_usage, import_local};
+pub use bundle::{
+    describe, for_project, from_fab, geometry_usage, import_local, import_local_with_limit,
+};
 /// True for a GLB or glTF with Draco, meshopt or quantized geometry.
 pub fn compressed_gltf(bytes: &[u8]) -> bool {
     gltf_scene::needs_expansion(bytes)
@@ -103,9 +105,9 @@ pub fn weld_and_pack_for_test(
 }
 type Files = BTreeMap<String, Vec<u8>>;
 
-const MAX_TRIANGLES: usize = 3_000_000;
-const MAX_VERTICES: usize = 4_500_000;
-const MAX_PARTS: usize = 8_192;
+const MAX_TRIANGLES: usize = 100_000_000;
+const MAX_VERTICES: usize = 200_000_000;
+const MAX_PARTS: usize = 1_048_576;
 const MAX_TEXTURES: usize = art::material::MAX_LAYERS;
 #[derive(Clone, Default)]
 struct RawPiece {
@@ -1286,6 +1288,9 @@ fn weights(
     Ok(())
 }
 fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
+    convert_with_limit(file, bytes, settings, world::budgets::UNLIMITED_BYTES)
+}
+fn convert_with_limit(file: &str, bytes: &[u8], settings: &Value, max_file_bytes: u64) -> Result<Package> {
     surfaces::texture_edge(settings)?;
     let lightmaps = lightmap::requested(settings)?;
     for values in settings["materials"].as_object().into_iter().flat_map(|m|m.values()) {
@@ -1300,7 +1305,7 @@ fn convert(file: &str, bytes: &[u8], settings: &Value) -> Result<Package> {
     } else {
         Files::from([(file.to_string(), bytes.to_vec())])
     };
-    if let Some(package) = metahuman::convert(&files, bytes, file, settings)? {
+    if let Some(package) = metahuman::convert_with_limit(&files, bytes, file, settings, max_file_bytes)? {
         return Ok(package);
     }
     let lower = |s: &str| s.to_lowercase();

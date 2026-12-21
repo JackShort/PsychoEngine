@@ -194,7 +194,7 @@ pub const MAX_VERTICES:usize=world::budgets::DEFAULT_GEOMETRY_VERTICES;
 pub const MAX_INDICES:usize=world::budgets::DEFAULT_GEOMETRY_INDICES;
 pub const MAX_CONFIGURED_VERTICES:usize=world::budgets::MAX_GEOMETRY_VERTICES;
 pub const MAX_CONFIGURED_INDICES:usize=world::budgets::MAX_GEOMETRY_INDICES;
-pub const MAX_CLUSTERS:usize=8192;
+pub const MAX_CLUSTERS:usize=usize::MAX/2;
 impl Geometry{
  pub fn add(&mut self,mesh:&Mesh,id:u32,page:u32,flags:u32,threshold:u32){
     if mesh.indices.is_empty(){return}
@@ -232,7 +232,7 @@ impl Geometry{
     if bytes.len()!=page.bytes||world::digest(bytes)!=page.digest{return Err(format!("invalid geometry page {}",page.id))}
     let mut cursor=bytes;
     let header=list::<u32>(&mut cursor,5)?;
-    if header!=[0x41525431,page.id,page.vertex_count,page.index_count,page.cluster_count]||header[2]as usize>MAX_VERTICES||header[3]as usize>MAX_INDICES||header[4]as usize>MAX_CLUSTERS{return Err("invalid art header".into())}
+    if header!=[0x41525431,page.id,page.vertex_count,page.index_count,page.cluster_count]{return Err("invalid art header".into())}
     let verts=list::<Vertex>(&mut cursor,header[2])?;
     let indices=list::<u32>(&mut cursor,header[3])?;
     let clusters=list::<Cluster>(&mut cursor,header[4])?;

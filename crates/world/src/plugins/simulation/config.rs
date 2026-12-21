@@ -2,8 +2,8 @@
 //! project revisions, never during a guest invocation. Guest validation and
 //! gameplay use exactly the same decoded bytes on native and WebAssembly.
 use super::*;
-pub const MAX_CONFIG: usize = 256 * 1024;
-pub const MAX_CONFIG_TOTAL: usize = 1024 * 1024;
+pub const MAX_CONFIG: usize = 64 * 1024 * 1024;
+pub const MAX_CONFIG_TOTAL: usize = 256 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Input {
@@ -55,8 +55,8 @@ impl Input {
         Ok(plain)
     }
 }
-pub const MAX_BUFFER: usize = 1025 * 1024;
-pub const MAX_BUFFERS_TOTAL: usize = 4 * 1024 * 1024;
+pub const MAX_BUFFER: usize = 256 * 1024 * 1024;
+pub const MAX_BUFFERS_TOTAL: usize = 1024 * 1024 * 1024;
 impl Input {
     /// Signed graph declarations and immutable cooked bytes are independent.
     /// The guest still sees only the CPU configuration. Renderer inputs are

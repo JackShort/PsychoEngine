@@ -580,10 +580,6 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
     )?;
     encoding["codec"] = encoding["video"].clone();
     let video_bytes = fs::read(&clip_dest)?;
-    ensure!(
-        video_bytes.len() <= 64 * 1024 * 1024,
-        "Live clip exceeds 64 MiB. Use fewer frames or a smaller viewport"
-    );
     let mime = if clip.format == "mp4" {
         "video/mp4"
     } else {

@@ -5,12 +5,12 @@ use glam::{Vec2,Vec3};
 pub struct Image{pub w:u32,pub h:u32,pub pixels:Vec<[u8;4]>}
 impl Image{
     pub fn decode(bytes:&[u8])->Result<Self>{
-        let mut decoder=png::Decoder::new_with_limits(Cursor::new(bytes),png::Limits{bytes:80*1024*1024});
+        let mut decoder=png::Decoder::new_with_limits(Cursor::new(bytes),png::Limits{bytes:1024*1024*1024});
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut data=decoder.read_info()?;
         let size=data.output_buffer_size().context("unsupported image size")?;
         let info=data.info();
-        ensure!(info.width<=8192&&info.height<=8192&&u64::from(info.width)*u64::from(info.height)<=16_777_216&&size<=64*1024*1024,"PNG exceeds decode budget");
+        ensure!(info.width<=16384&&info.height<=16384&&size<=1024*1024*1024,"PNG exceeds 16K / 1 GiB decode limit");
         let mut buf=vec![0;size];let out=data.next_frame(&mut buf)?;
         ensure!(out.bit_depth==png::BitDepth::Eight,"8-bit PNG conversion failed");
         let pixels=buf[..out.buffer_size()].chunks_exact(out.color_type.samples()).map(|b|match b{

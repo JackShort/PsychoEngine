@@ -5,9 +5,9 @@ use crate::visual::evaluator::{Key, MAX_KEYS, Rig};
 use base64::engine::general_purpose::STANDARD;
 
 pub const FIELD: &str = "poseBinding";
-pub const MAX_KEYS_BYTES: usize = 12 * 1024 * 1024;
-pub const MAX_RIG_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_KEYS_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_RIG_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
 
 pub(super) struct Data {
     pub rig: Rig,

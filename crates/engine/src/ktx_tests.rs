@@ -233,9 +233,9 @@ fn malformed_containers_are_rejected_with_a_reason() {
     };
     for (bytes, expected) in [
         (good.bytes()[..60].to_vec(), "truncated KTX2 file"),
-        (field(20, 0), "outside 1 to 8192"),
-        (field(20, 8193), "outside 1 to 8192"),
-        (field(24, 1 << 31), "outside 1 to 8192"),
+        (field(20, 0), "outside 1 to 16384"),
+        (field(20, 16385), "outside 1 to 16384"),
+        (field(24, 1 << 31), "outside 1 to 16384"),
         (field(24, 0), "two-dimensional"),
         (field(28, 2), "two-dimensional"),
         (field(32, 3), "array textures"),
@@ -279,10 +279,10 @@ fn malformed_containers_are_rejected_with_a_reason() {
         let text = message(&broken.bytes());
         assert!(text.contains("invalid") || text.contains("does not inflate"), "{text}");
     }
-    // Sixteen-bit RGBA at the largest size would pass the edge limit alone.
-    let mut huge = File::new(91, (8192, 8192), &[]);
-    huge.inflated = 8192 * 8192 * 8;
-    assert!(message(&huge.bytes()).contains("256 MiB decode budget"));
+    // Sixteen-bit RGBA at 16K would pass the edge limit alone (2 GiB > 1 GiB decode limit).
+    let mut huge = File::new(91, (16384, 16384), &[]);
+    huge.inflated = 16384 * 16384 * 8;
+    assert!(message(&huge.bytes()).contains("1024 MiB decode budget"));
     // Basis Universal data with the wrong container fields.
     let mut video = UASTC.to_vec();
     video[44..48].copy_from_slice(&3u32.to_le_bytes());

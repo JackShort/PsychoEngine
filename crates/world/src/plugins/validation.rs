@@ -34,12 +34,10 @@ pub(super) fn module(plugin: &Plugin) -> Result<Vec<u8>> {
     }
     version(m)?;
     let limits = &m.limits;
-    if !(1..=MAX_FUEL).contains(&limits.fuel)
-        || limits.host_calls > MAX_HOST_CALLS
-        || limits.memory_pages > MAX_PAGES
-        || limits.outputs > MAX_OUTPUTS
-    {
-        return Err("limits exceed 1–250000 fuel, 16 pages, 1024 host calls or 256 outputs".into());
+    if !(1..=MAX_FUEL).contains(&limits.fuel) || limits.memory_pages > MAX_PAGES {
+        return Err(format!(
+            "limits exceed 1–{MAX_FUEL} fuel or {MAX_PAGES} pages"
+        ));
     }
     for cap in m.capabilities.iter().chain(&plugin.grants) {
         if !IMPORTS.iter().any(|(_, c, _)| *c == cap) {

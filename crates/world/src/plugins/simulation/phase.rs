@@ -12,7 +12,7 @@ impl Budget {
         self.calls += 1;
         self.fuel += method.fuel;
         if self.calls > 64 || self.fuel > MAX_PHASE_FUEL {
-            return Err("extension methods exceed 64 calls or 16000000 reserved fuel".into());
+            return Err(format!("extension methods exceed 64 calls or {MAX_PHASE_FUEL} reserved fuel"));
         }
         Ok(())
     }

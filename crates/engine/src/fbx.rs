@@ -96,7 +96,7 @@ impl Weights{
     }
 }
 fn mesh(source:&f::Mesh,xf:Mat4,slot:u8,skin:Option<&Weights>,omit:&[[u32;2]])->Result<Mesh>{
-    ensure!(source.num_indices<4_500_000&&source.max_face_triangles<=4096,"FBX mesh exceeds the geometry budget");
+    ensure!(source.max_face_triangles<=65536,"FBX face triangulation exceeds safety bound");
     ensure!(source.vertex_uv.exists&&source.vertex_normal.exists&&xf.determinant().abs()>1e-14,"expected nondegenerate geometry with normals and UV0");
     ensure!(slot<32,"invalid material slot");
     let normal=xf.inverse().transpose();

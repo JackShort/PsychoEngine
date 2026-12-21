@@ -807,6 +807,10 @@ struct Snapshot {
     // replacing it with another solver step. Omit this in ordinary saves.
     #[serde(default, rename = "callbacksConsumed", skip_serializing_if = "std::ops::Not::not")]
     callbacks_consumed: bool,
+    /// Optional project-configured body limit (`game.budgets.world.bodies`).
+    /// Omitted when unconstrained (`UNLIMITED_COUNT`) to preserve v1 checkpoint byte parity.
+    #[serde(default, rename = "bodyLimit", skip_serializing_if = "Option::is_none")]
+    body_limit: Option<usize>,
 }
 
 /// A complete, ordered checkpoint. All scalar fields are finite by construction,
@@ -827,6 +831,22 @@ impl Physics {
             config,
             ..Default::default()
         }))
+    }
+    /// Construct a physics world with an explicit project-configured body cap.
+    pub fn with_body_limit(mut config: PhysicsConfig, max_bodies: usize) -> Result<Self> {
+        if max_bodies == 0 {
+            return Err("physics body limit must be at least 1".into());
+        }
+        config.validate()?;
+        checkpoint::config(&mut config);
+        Ok(Self(Snapshot {
+            config,
+            body_limit: (max_bodies < crate::budgets::UNLIMITED_COUNT).then_some(max_bodies),
+            ..Default::default()
+        }))
+    }
+    pub fn max_bodies(&self) -> usize {
+        self.0.body_limit.unwrap_or(crate::budgets::UNLIMITED_COUNT)
     }
     pub fn is_empty(&self) -> bool {
         self.0.bodies.is_empty()
@@ -914,9 +934,10 @@ impl Physics {
         translation: [f32; 3],
         rotation: [f32; 4],
     ) -> Result<()> {
-        if !valid_id(id) || self.0.bodies.contains_key(id) || self.len() >= MAX_BODIES {
+        let limit = self.max_bodies();
+        if !valid_id(id) || self.0.bodies.contains_key(id) || self.len() >= limit {
             return Err(format!(
-                "Expected a unique body ID and at most {MAX_BODIES} bodies, got {id:?}"
+                "Expected a unique body ID and at most {limit} bodies, got {id:?}"
             ));
         }
         check_transform(translation, rotation)?;

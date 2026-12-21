@@ -249,7 +249,7 @@ impl Mesh {
         let Some(config) = p.game.host().and_then(|a| a.navigation.as_ref()) else {
             return Ok(None);
         };
-        let mut physics = Physics::new(p.game.host().unwrap().physics.clone())?;
+        let mut physics = Physics::with_body_limit(p.game.host().unwrap().physics.clone(), p.budgets().world.bodies)?;
         let terrain = p.game.terrain();
         for e in &p.scene.entities {
             let Some(body) = &e.components.body else {

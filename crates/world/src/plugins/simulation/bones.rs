@@ -17,8 +17,8 @@ mod write;
 pub(super) use write::{Write, solve};
 #[cfg(test)]
 mod tests;
-pub const MAX_SAMPLED_NODES: usize = 16_384;
-pub const MAX_SAMPLE_WORK: usize = 1_048_576;
+pub const MAX_SAMPLED_NODES: usize = 1_048_576;
+pub const MAX_SAMPLE_WORK: usize = 64 * 1024 * 1024;
 
 pub fn required(p: &Project) -> bool {
     p.game

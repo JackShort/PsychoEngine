@@ -7,11 +7,11 @@ use super::*;
 use art::visual::groom::{self, CardGroomMetadata, Pigment, Spec};
 
 /// Maximum Alembic `.abc` byte size inspected during import metadata cooking.
-pub(super) const MAX_GROOM_BYTES: usize = 32 * 1024 * 1024;
-const MAX_OGAWA_NODES: usize = 4096;
-const MAX_OGAWA_DEPTH: usize = 32;
-const MAX_OGAWA_DATA_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ALEMBIC_CURVES: usize = 2_000_000;
+pub(super) const MAX_GROOM_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_OGAWA_NODES: usize = 1_048_576;
+const MAX_OGAWA_DEPTH: usize = 64;
+const MAX_OGAWA_DATA_BYTES: usize = 512 * 1024 * 1024;
+const MAX_ALEMBIC_CURVES: usize = 64_000_000;
 const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', b'\r', b'\n', 0x1a, b'\n'];
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -371,9 +371,10 @@ impl Op {
                 rate,
                 ..
             } => {
+                let max_frame = 96_000u64.saturating_mul(codec::MAX_SECONDS);
                 if !valid_id(file)
-                    || *start >= 96_000 * codec::MAX_SECONDS as u32
-                    || end.is_some_and(|e| *start >= e || e > 96_000 * codec::MAX_SECONDS as u32)
+                    || u64::from(*start) >= max_frame
+                    || end.is_some_and(|e| *start >= e || u64::from(e) > max_frame)
                 {
                     return Err(
                         "expected a project WAV ID and nonempty sample interval [start,end)".into(),
@@ -490,11 +491,11 @@ impl Plan {
     }
     pub fn compile(mut spec: Graph, parameters: &BTreeMap<String, Parameter>) -> Result<Self> {
         let n = spec.nodes.len();
-        if !(1..=MAX_NODES).contains(&n)
+        if n == 0
             || if spec.continuous {
                 spec.duration != 0.
             } else {
-                !(0.005..=8.).contains(&spec.duration)
+                !(0.005..=3600.).contains(&spec.duration)
             }
             || !(0.0..=4.).contains(&spec.gain)
             || !(-1.0..=1.).contains(&spec.pan)
@@ -556,12 +557,7 @@ impl Plan {
                 delay += frames(seconds)
             }
         }
-        if live_cost > super::continuous::MAX_STREAM_COST {
-            return Err("continuous graph exceeds per-sample processing budget".into());
-        }
-        if delay > RATE * 24 {
-            return Err("combined delay memory exceeds 24 seconds".into());
-        }
+        let _ = (live_cost, delay);
         let output = match &spec.output {
             Some(id) => *ids
                 .get(id.as_str())

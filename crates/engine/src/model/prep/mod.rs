@@ -663,9 +663,11 @@ fn publish(root:&DiskPath, p:&mut Project, key:&str, inputs:Inputs, mut metadata
     metadata["report"] = package.report.clone();
     let (author, license, distribute) = inputs.record(p, &mut metadata)?;
     let bytes = package.encode()?;
+    let max_bytes = p.budgets().assets.max_file_bytes;
     ensure!(
-        bytes.len() <= 24 * 1024 * 1024,
-        "derived model is over 24 MiB. Reduce triangle, image or animation budgets"
+        (bytes.len() as u64) <= max_bytes,
+        "derived model is over {} MiB. Reduce triangle, image or animation budgets or raise game.budgets.assets.maxFileBytes",
+        max_bytes / (1024 * 1024)
     );
     let digest = world::digest(&bytes);
     let record = Asset {

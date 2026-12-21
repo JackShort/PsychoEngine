@@ -9,7 +9,7 @@ pub const TOP: usize = 2048;
 pub const LUT_WIDTH: usize = 128;
 pub const LUT_BYTES: usize = LUT_WIDTH * LUT_WIDTH / 2;
 pub const SH_BYTES: usize = 9 * 3 * 4;
-pub const LIMIT: usize = 24 * 1024 * 1024;
+pub const LIMIT: usize = usize::MAX / 2;
 pub const GGX: &[u8; 4] = b"DME2";
 pub const BOX: &[u8; 4] = b"DME1";
 

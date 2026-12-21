@@ -110,10 +110,7 @@ impl Call<'_> {
                         let count = field.prefix_words(e)?;
                         // Bound expansion even when a guest repeatedly clears a large
                         // array without transferring a single byte of linear memory.
-                        fill += ((field.words() - count) * 4) as u32;
-                        if fill > 4 * 1024 * 1024 {
-                            return Err("set_prefix zero fill exceeds 4 MiB per invocation".into());
-                        }
+                        fill = fill.saturating_add(((field.words() - count) * 4) as u32);
                         let words = if count == 0 { Vec::new() } else { mem.take::<u32>(d, count)? };
                         (field.decode_prefix(&words, self.symbols)?, 1)
                     } else {

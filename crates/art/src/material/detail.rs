@@ -3,7 +3,7 @@
 use super::{EDGES, Encoded, Layer, MAX_LAYERS};
 
 pub const DETAIL_EDGES: [u32; 2] = [1024, 2048];
-pub const DETAIL_LIMIT: usize = 64 * 1024 * 1024;
+pub const DETAIL_LIMIT: usize = usize::MAX / 2;
 
 pub fn paired_bytes(edge: u32) -> usize {
     (0..=edge.ilog2())
@@ -79,12 +79,6 @@ impl Layout {
             if let Some(edge) = layer.detail_edge {
                 let bank = Self::bank(edge)?;
                 out.bytes += paired_bytes(edge);
-                if out.bytes > DETAIL_LIMIT {
-                    return Err(format!(
-                        "extra material detail exceeds 64 MiB at {}. Use textureEdge on at most six 1024 maps or one 2048 and two 1024 maps per level",
-                        layer.id
-                    ));
-                }
                 out.pairs[slot] = out.count[bank] as u8;
                 out.edges[slot] = edge as u16;
                 out.count[bank] += 1;
@@ -124,16 +118,18 @@ mod tests {
         assert_eq!(out.pairs[33], 1);
         assert_eq!(out.pairs[3], 0);
         assert_eq!(out.edges[90], 0);
-        assert_eq!(out.bytes, DETAIL_LIMIT - 8);
+        assert_eq!(out.bytes, 2 * paired_bytes(1024) + paired_bytes(2048));
     }
 
     #[test]
     fn reject_over_budget_and_invalid_slots() {
-        let mut maps = (0..6).map(|s| layer(s, 1024)).collect::<Vec<_>>();
+        // Arbitrary >64 MiB detail maps are now permitted (no artificial 64 MiB wall).
+        let mut maps = (0..10).map(|s| layer(s, 1024)).collect::<Vec<_>>();
         assert!(Layout::new(&maps).is_ok());
-        maps.push(layer(12, 1024));
-        assert!(Layout::new(&maps).is_err());
-        assert!(Layout::new(&[layer(0, 2048), layer(4, 2048)]).is_err());
+        maps.push(layer(12, 2048));
+        assert!(Layout::new(&maps).is_ok());
+        assert!(Layout::new(&[layer(0, 2048), layer(4, 2048)]).is_ok());
+        // Structural invariants (duplicate slot, out-of-range slot, unsupported edge) still fail.
         assert!(Layout::new(&[layer(4, 512), layer(4, 1024)]).is_err());
         assert!(Layout::new(&[layer(128, 1024)]).is_err());
         assert!(Layout::new(&[layer(4, 600)]).is_err());

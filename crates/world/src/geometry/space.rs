@@ -130,7 +130,7 @@ impl<'a> AuthoredSpace<'a> {
             .as_ref()
             .map(|v| v.physics.clone())
             .unwrap_or_default();
-        let mut physics = Physics::new(config)?;
+        let mut physics = Physics::with_body_limit(config, p.budgets().world.bodies)?;
         let map = p
             .scene
             .entities

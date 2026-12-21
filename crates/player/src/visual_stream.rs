@@ -104,7 +104,7 @@ impl Streams {
                 .ok_or("deformation history overflow")?;
         }
         if u64::from(at - self.start) > world::extension_gpu::deformation::MAX_HISTORY_BYTES {
-            return Err("deformation history exceeds 64 MiB".into());
+            return Err("deformation history exceeds limit".into());
         }
         rows.capacity = at as usize / 16;
         Ok(())

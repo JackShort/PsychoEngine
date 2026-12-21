@@ -24,17 +24,17 @@ pub use simulation::Simulation;
 pub const ABI: u32 = 1;
 pub const PROFILE: &str = "integer-v1";
 pub const HOST: &str = "psy_v1";
-pub const MAX_MODULE_BYTES: usize = 128 * 1024;
-pub const MAX_PLUGINS: usize = 16;
-/// Aggregate base64, including padding. Keep room for authored project data.
-pub const MAX_ENCODED: usize = 4 * 1024 * 1024;
-pub const MAX_CALLS: usize = 16;
-pub const MAX_ARGS: usize = 256;
-pub const MAX_FUEL: u64 = 250_000;
-pub const MAX_PAGES: u16 = 16;
-pub const MAX_HOST_CALLS: u16 = 1024;
-pub const MAX_OUTPUTS: u16 = 256;
-pub const MAX_FUEL_PER_BATCH: u64 = 1_000_000;
+pub const MAX_MODULE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PLUGINS: usize = 1024;
+/// Aggregate base64, including padding.
+pub const MAX_ENCODED: usize = 256 * 1024 * 1024;
+pub const MAX_CALLS: usize = 1024;
+pub const MAX_ARGS: usize = 65_536;
+pub const MAX_FUEL: u64 = 1_000_000_000;
+pub const MAX_PAGES: u16 = 16_384;
+pub const MAX_HOST_CALLS: u16 = u16::MAX;
+pub const MAX_OUTPUTS: u16 = u16::MAX;
+pub const MAX_FUEL_PER_BATCH: u64 = 4_000_000_000;
 /// Full import name, required capability and Wasm signature.
 pub const IMPORTS: [(&str, &str, &str); 4] = [
     ("psy_v1.arg", "request.read", "(i32) -> i32"),

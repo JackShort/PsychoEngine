@@ -341,7 +341,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        if super::assets::users(p,name).is_empty(){continue}
        if asset.format=="wav"{files.insert(format!("audio/{name}.wav"),super::assets::bytes(project_dir,asset)?);}
    }
-   let audio=crate::audio::preflight(&audio,&files)?;
+   let audio=crate::audio::preflight_with_budget(&audio,&files,p.budgets().assets)?;
    if !credit.is_empty(){files.insert("credits.txt".into(),credit.into_bytes());}
    for page in &index.pages{
       let name=format!("scenery/{}.mesh",page.name);

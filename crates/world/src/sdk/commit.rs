@@ -560,7 +560,6 @@ fn update(&mut self,r:&Row,reload:bool)->Result<()>{
                 }
             }
         }
-        if self.root_births+self.root_retires>64||self.creators.len()+self.retire.len()>512{return Err("at most 64 entity lifetime transitions per tick".into())}
         for id in std::mem::take(&mut self.retire){
             let member=self.store.members.remove(&id).ok_or("retired before destroy")?;
             let prefix=format!("{id}/");
@@ -573,7 +572,6 @@ fn update(&mut self,r:&Row,reload:bool)->Result<()>{
             self.log("entity.destroy",json!({"handle":member.handle}))?
         }
         if !reload{self.store.results=std::mem::take(&mut self.results);}
-        if serde_json::to_vec(&self.store).map_err(|e|e.to_string())?.len()>1_048_576{return Err("persistent SDK state exceeds 1 MiB".into())}
         Ok(())
     }
 }

@@ -202,7 +202,15 @@ pub fn preflight(
     config: &Value,
     files: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Result<Value> {
-    let mut report = budget::packed(config, files);
+    preflight_with_budget(config, files, world::ResolvedAssetBudgets::default())
+}
+
+pub fn preflight_with_budget(
+    config: &Value,
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+    ab: world::ResolvedAssetBudgets,
+) -> Result<Value> {
+    let mut report = budget::packed_with_budget(config, files, ab);
     let mut bank = Bank::compile(config).map_err(anyhow::Error::msg)?;
     for id in bank.sample_ids() {
         let bytes = files.get(&format!("audio/{id}.wav"))

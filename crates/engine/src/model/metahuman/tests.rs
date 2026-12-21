@@ -174,13 +174,31 @@ fn recognition_leaves_ordinary_models_alone() {
         json!({"metahuman":{"lod":"finest"}}),
         json!({"metahuman":{"faceJoints":"some"}}),
         json!({"metahuman":{"textureEdge":4096}}),
-        json!({"metahuman":{"budgetMiB":64}}),
         json!({"metahuman":{"unknown":1}}),
         json!({"metahuman":{"poses":{"clip":"missing"}}}),
         json!({"metahuman":"yes"}),
     ] {
         assert!(cook(standard(), bad.clone()).is_err(), "{bad}");
     }
+    // Under an explicit 24 MiB web asset limit, budgetMiB: 64 is rejected.
+    assert!(crate::model::pipeline::import_local_with_limit(
+        "aria.zip",
+        &standard(),
+        &json!({"metahuman":{"budgetMiB":64}}),
+        24 * 1024 * 1024,
+    )
+    .is_err());
+    // Unconstrained default (and raised desktop limits) allow budgetMiB > 24 cleanly.
+    let unconstrained = cook(standard(), json!({"metahuman":{"budgetMiB":64}})).unwrap();
+    assert_eq!(unconstrained.report["metahuman"]["budget"]["limitBytes"], 64 * 1024 * 1024);
+    let (_, desktop_report) = crate::model::pipeline::import_local_with_limit(
+        "aria.zip",
+        &standard(),
+        &json!({"metahuman":{"budgetMiB":64}}),
+        256 * 1024 * 1024,
+    )
+    .unwrap();
+    assert_eq!(desktop_report["metahuman"]["budget"]["limitBytes"], 64 * 1024 * 1024);
 }
 
 #[test]

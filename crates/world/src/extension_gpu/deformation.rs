@@ -4,9 +4,9 @@ use super::*;
 
 pub const VERSION: u32 = 1;
 pub const GRANT: &str = "gpu.deform";
-pub const LIMIT: usize = 32;
+pub const LIMIT: usize = 4096;
 pub const MAX_TRAVEL_MM: u32 = 1_000_000;
-pub const MAX_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Space {

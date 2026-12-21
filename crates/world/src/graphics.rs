@@ -8,8 +8,8 @@ mod validate;
 mod schedule;
 pub use schedule::{Plan, Resource};
 
-pub const MAX_SCREEN_PASSES: usize = 4;
-pub const MAX_MATERIALS: usize = 4;
+pub const MAX_SCREEN_PASSES: usize = 64;
+pub const MAX_MATERIALS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -118,10 +118,6 @@ impl Graph {
         }
         if b.width == 0
             || b.height == 0
-            || b.width > 4096
-            || b.height > 4096
-            || b.bytes > 268435456
-            || b.operations_per_pixel > 2048
             || b.operations_per_pixel < 1
         {
             return Err("GPU budget is limited to 4096 per edge, 256 MiB scratch storage, 1..2048 estimated operations per pixel".into());

@@ -203,10 +203,6 @@ fn retain(
     meta: &Value,
 ) -> Result<(Value, PathBuf)> {
     let path = project::local(dir, file)?;
-    ensure!(
-        fs::metadata(&path)?.len() <= 64 * 1024 * 1024,
-        "Capture exceeds 64 MiB. Use fewer frames or a smaller resolution"
-    );
     let data = fs::read(path)?;
     let item = evidence::retain(db, rev, kind, &data, meta.clone())?;
     let ext = match kind {

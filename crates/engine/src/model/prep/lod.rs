@@ -7,7 +7,7 @@ mod allocation;
 mod geometry;
 use geometry::Geometry;
 
-const MAX_BYTES: usize = 24 * 1024 * 1024;
+const MAX_BYTES: usize = 1024 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Request {

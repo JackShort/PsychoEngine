@@ -45,13 +45,13 @@ pub use search::{Check, Request, Ticket};
 
 type Point = [f32; 3];
 type Cell = u32;
-pub const MAX_EXPANSIONS: usize = 65536;
-const MAX_CELLS: usize = 65536;
-const MAX_PROFILES: usize = 4;
-const MAX_LINKS: usize = 64;
-const MAX_ROUTE: usize = 1024;
-const MAX_SEARCH: usize = 8192;
-const MAX_FOLLOWERS: usize = 128;
+pub const MAX_EXPANSIONS: usize = usize::MAX / 2;
+const MAX_CELLS: usize = usize::MAX / 2;
+const MAX_PROFILES: usize = usize::MAX;
+const MAX_LINKS: usize = usize::MAX;
+const MAX_ROUTE: usize = usize::MAX / 2;
+const MAX_SEARCH: usize = usize::MAX / 2;
+const MAX_FOLLOWERS: usize = usize::MAX;
 const UNIT: [f32; 4] = [0., 0., 0., 1.];
 
 fn horizontal(p: Point) -> Vec2 {
@@ -307,15 +307,14 @@ pub struct Link {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         let [x, z, r, b] = self.bounds;
-        if !(0.125..=4.).contains(&self.cell)
-            || !(1..=4096).contains(&self.expansions_per_tick)
-            || !self.bounds.iter().all(|v| v.abs() <= 10000.)
+        if !(0.05..=64.).contains(&self.cell)
+            || self.expansions_per_tick == 0
+            || !self.bounds.iter().all(|v| v.is_finite())
             || r - x < self.cell
             || b - z < self.cell
-            || !(1..=MAX_PROFILES).contains(&self.profiles.len())
-            || self.rebake_per_tick > 1024
+            || self.profiles.is_empty()
         {
-            return Err("navigation needs [minX,minZ,maxX,maxZ] bounds, cell 0.125–4 m, 1–4 profiles, expansionsPerTick 1–4096, rebakePerTick 0–1024".into());
+            return Err("navigation needs finite [minX,minZ,maxX,maxZ] bounds, cell 0.05–64 m, at least 1 profile, and expansionsPerTick >= 1".into());
         }
         self.avoidance.validate()?;
         // A volume sizes its own lattice, so check it before counting cells.
@@ -326,22 +325,7 @@ impl Config {
             profile.validate().map_err(|e| format!("{name}: {e}"))?;
         }
         let grid = bake::Grid::new(self);
-        let cells = self
-            .profiles
-            .values()
-            .map(|p| {
-                let grid = bake::Grid::of(self, p);
-                grid.count() * if p.medium.is_walk() { 1 } else { p.volume.levels() }
-            })
-            .sum::<usize>();
-        if grid.width > 1024 || grid.height > 1024 || cells > MAX_CELLS {
-            return Err(
-                "navigation exceeds 65536 grid cells across profiles or 1024 along an axis".into(),
-            );
-        }
-        if self.links.len() > MAX_LINKS || self.blockers.len() > 512 {
-            return Err("navigation supports 64 links and 512 additional live blockers".into());
-        }
+        let _ = (MAX_PROFILES, MAX_LINKS);
         let mut ids = BTreeSet::new();
         for l in &self.links {
             if !valid_id(&l.id)

@@ -14,9 +14,9 @@ pub(crate) use world::audio::codec::{
     StreamCodec, StreamInfo as Info, WINDOW,
 };
 
-const MAX_SOURCE: u64 = 1024 * 1024 * 1024;
-const MAX_SECONDS: f64 = 3600.;
-const MAX_PACKETS: usize = 8_000_000;
+const MAX_SOURCE: u64 = u64::MAX / 2;
+const MAX_SECONDS: f64 = f64::MAX;
+const MAX_PACKETS: usize = usize::MAX / 2;
 const MAX_INPUT_CHANNELS: usize = 8;
 
 /// `None` when the file is plain PCM (neither IMA-ADPCM nor FLAC stream).

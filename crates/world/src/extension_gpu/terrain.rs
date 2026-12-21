@@ -3,7 +3,7 @@
 use super::{Map, Resource, Result};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CELLS: u64 = 65_536;
+pub const MAX_CELLS: u64 = 16_777_216;
 pub const MAX_PROJECT_CELLS: u64 = 4 * MAX_CELLS;
 const MAX_OFFSET: i32 = 8_388_608;
 
@@ -102,7 +102,7 @@ impl Grid {
             );
         }
         if r.moving_cells() > MAX_CELLS {
-            return Err("moving terrain exceeds 65536 cells".into());
+            return Err(format!("moving terrain exceeds {MAX_CELLS} cells"));
         }
         Ok(Self {
             base: origin,

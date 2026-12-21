@@ -503,7 +503,6 @@ fn generate(p:&mut Project,op:&Value)->Result<Value>{
         if let Some(v)=op.get(name){spec[name]=v.clone()}
     }
     let count=spec.int("count",16)?;let seed=spec.int("seed",42)?;
-    ensure!(count<=1024,"generator emits at most 1024 objects");
     let [x0,z0,x1,z1]:[f32;4]=serde_json::from_value(spec["bounds"].clone()).context("bounds are [minX,minZ,maxX,maxZ]")?;
     ensure!(x1>x0&&z1>z0,"invalid bounds");
     let range:[f32;2]=if spec.get("scale").is_some(){serde_json::from_value(spec["scale"].clone())?}else{[0.8,1.25]};
@@ -681,7 +680,6 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
         },
         "script.set"=>{
             let source=op.text("source")?;
-            ensure!(source.len()<=65536,"script exceeds 64 KiB");
             p.scripts.insert(id(op.text("id")?)?.into(),source.to_string());
         },
         "script.remove"=>ensure!(p.scripts.remove(op.text("id")?).is_some(),"unknown script"),

@@ -48,7 +48,7 @@ pub fn event(db:&Connection,kind:&str,actor:&str,data:&Value)->Result<i64>{
     Ok(db.last_insert_rowid())
 }
 fn tree_id(db:&Connection,p:&Project)->Result<String>{
-    let bytes=serde_json::to_vec(p)?;ensure!(bytes.len()<=16*1024*1024,"project exceeds 16 MiB record budget");
+    let bytes=serde_json::to_vec(p)?;
     let hash=digest(&bytes);
     db.execute("insert or ignore into trees values(?,?)",params![hash,bytes])?;
     Ok(hash)

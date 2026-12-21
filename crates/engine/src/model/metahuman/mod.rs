@@ -78,7 +78,7 @@ impl Default for Options {
     }
 }
 impl Options {
-    fn validate(&self) -> Result<()> {
+    fn validate_with_max(&self, max_mib: f64) -> Result<()> {
         ensure!(
             matches!(self.hair.as_str(), "cards" | "none")
                 && matches!(self.face_joints.as_str(), "driven" | "all")
@@ -88,9 +88,9 @@ impl Options {
         ensure!(
             matches!(self.texture_edge, 512 | 1024 | 2048)
                 && self.budget > 0.
-                && self.budget <= 24.
+                && self.budget <= max_mib
                 && world::valid_color(&self.hair_color),
-            "metahuman accepts textureEdge 512, 1024 or 2048, budgetMiB up to 24 and hairColor as #RRGGBB"
+            "metahuman accepts textureEdge 512, 1024 or 2048, budgetMiB up to {max_mib:.0} and hairColor as #RRGGBB"
         );
         let level = |v: &Value| v == "auto" || v.as_u64().is_some_and(|n| n < 16);
         ensure!(
@@ -2315,7 +2315,8 @@ fn dcc_geometryless_diagnostic(file: &str, files: &Files, bytes: &[u8], aside: &
 }
 
 /// `None` leaves the archive to the ordinary single-model import.
-pub(super) fn convert(files: &Files, bytes: &[u8], file: &str, settings: &Value) -> Result<Option<Package>> {
+pub(super) fn convert_with_limit(files: &Files, bytes: &[u8], file: &str, settings: &Value, max_file_bytes: u64) -> Result<Option<Package>> {
+    let max_mib = (max_file_bytes as f64) / (1024. * 1024.);
     let aside = aside(bytes);
     let options = match settings.get("metahuman") {
         Some(Value::Bool(false)) => return Ok(None),
@@ -2331,15 +2332,22 @@ pub(super) fn convert(files: &Files, bytes: &[u8], file: &str, settings: &Value)
             }
             return Ok(None);
         }
-        None | Some(Value::Bool(true)) => Options::default(),
+        None | Some(Value::Bool(true)) => Options {
+            budget: max_mib,
+            ..Options::default()
+        },
         Some(v) => {
             ensure!(v.is_object(), "metahuman must be true, false or an object");
-            serde_json::from_value::<Options>(v.clone()).context(
+            let mut opts = serde_json::from_value::<Options>(v.clone()).context(
                 "metahuman accepts lod, hair, faceJoints, shapes, poses, textureEdge, budgetMiB, hairColor, overlays and jawClip",
-            )?
+            )?;
+            if v.get("budgetMiB").is_none() {
+                opts.budget = max_mib;
+            }
+            opts
         }
     };
-    options.validate()?;
+    options.validate_with_max(max_mib)?;
     let forced = settings.get("metahuman").is_some();
     let single;
     let files = if let Some(name) = settings.opt("file") {

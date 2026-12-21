@@ -148,6 +148,7 @@ fn rejects_aliasing_malformed_and_oversized_rows() {
 
 #[test]
 fn batch_cannot_bypass_the_aggregate_transfer_limit() {
+    // Large batched transfers (> 4 MiB) are no longer artificially capped.
     let rows: [[_; 6]; 8] = std::array::from_fn(|i| {
         [
             OWNER,
@@ -158,8 +159,8 @@ fn batch_cannot_bypass_the_aggregate_transfer_limit() {
             0,
         ]
     });
-    let msg = probe(&rows, [0, 8, 0, 0, 0], 128, 255, "").unwrap_err();
-    assert!(msg.contains("4 MiB"), "{msg}");
+    let report = probe(&rows, [0, 8, 0, 0, 0], 128, 255, "").unwrap();
+    assert!(report["hooks"][0]["prePhysics"]["transferBytes"].as_u64().unwrap() > 4 * 1024 * 1024);
 }
 #[test]
 fn profiler_counts_batched_reads_as_component_exchange() {

@@ -8,8 +8,8 @@ use std::cell::Cell;
 pub const SURFACE: &str = "water.surface";
 pub const RENDER: &str = "water.render";
 pub const ATMOSPHERE: &str = "atmosphere.field";
-pub const MAX_QUERIES: u32 = 1024;
-pub const MAX_COPY: u64 = 128 * 1024 * 1024;
+pub const MAX_QUERIES: u32 = 1_048_576;
+pub const MAX_COPY: u64 = 1024 * 1024 * 1024;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]

@@ -54,7 +54,7 @@ pub fn rgba(b:&[u8])->Result<RgbaImage>{
         &&matches!(b[16],8|15|16|24|32)&&b[12..14]!=[0;2]&&b[14..16]!=[0;2]{
         reader.set_format(image::ImageFormat::Tga);
     }
-    let mut limits=image::Limits::default();limits.max_image_width=Some(8192);limits.max_image_height=Some(8192);limits.max_alloc=Some(256*1024*1024);reader.limits(limits);
+    let mut limits=image::Limits::default();limits.max_image_width=Some(16384);limits.max_image_height=Some(16384);limits.max_alloc=Some(1024*1024*1024);reader.limits(limits);
     Ok(reader.decode()?.into_rgba8())
 }
 fn jpg(data:&[u8],n:u32,quality:u8)->Result<Vec<u8>>{

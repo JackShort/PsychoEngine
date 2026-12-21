@@ -229,9 +229,6 @@ impl Bank {
         };
         if let Some(ambient) = audio["ambient"].as_array() {
             for (i, entry) in ambient.iter().enumerate() {
-                if i >= 4 && entry.get("graph").is_some() {
-                    return Err("at most four ambient beds".into());
-                }
                 add(&format!("ambient-{i}"), entry, Bus::Ambient)?;
             }
         } else {

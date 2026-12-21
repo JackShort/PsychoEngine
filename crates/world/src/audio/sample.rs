@@ -4,10 +4,6 @@ use super::codec::{self, StreamAsset};
 use super::graph::Op;
 use super::*;
 use std::sync::Arc;
-const MAX_FILES: usize = 32;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_STREAM_BYTES: usize = 48 * 1024 * 1024;
-const MAX_TIME: u32 = 180;
 
 #[derive(Debug)]
 enum Backing {
@@ -53,9 +49,9 @@ impl Pcm {
                 backing: Backing::Stream(Arc::new(asset)),
             });
         }
-        if src.len() > MAX_BYTES || src.len() < 12 || &src[..4] != b"RIFF" || &src[8..12] != b"WAVE"
+        if src.len() < 12 || &src[..4] != b"RIFF" || &src[8..12] != b"WAVE"
         {
-            return Err("sample needs a PCM16 WAV (<= 8 MiB) or cooked stream (<= 24 MiB)".into());
+            return Err("sample needs a PCM16 WAV or cooked stream".into());
         }
         let word = |p| u16::from_le_bytes([src[p], src[p + 1]]);
         let num = |p| u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
@@ -99,9 +95,6 @@ impl Pcm {
             return Err("incomplete PCM frame".into());
         }
         let frames = (data.len() / stride) as u32;
-        if frames > hz * MAX_TIME {
-            return Err("sample exceeds 180 seconds".into());
-        }
         Ok(Self {
             hz,
             channels,
@@ -193,9 +186,6 @@ impl Bank {
         ids.into_iter().map(str::to_owned).collect()
     }
     pub(super) fn validate_sample_count(&self) -> Result<()> {
-        if self.sample_ids().len() > MAX_FILES {
-            return Err("sample nodes exceed 32 distinct WAV assets".into());
-        }
         Ok(())
     }
     pub(super) fn require_zone_irs(&self) -> Result<()> {
@@ -277,25 +267,7 @@ impl Bank {
             return Err(format!("unreferenced sample {id}"));
         }
         let pcm = Arc::new(Pcm::decode(data).map_err(|e| format!("sample {id}: {e}"))?);
-        if pcm.is_stream() {
-            let used: usize = files
-                .values()
-                .filter(|(_, stream)| *stream)
-                .map(|(n, _)| *n)
-                .sum();
-            if data.len() > MAX_STREAM_BYTES.saturating_sub(used) {
-                return Err("streamed sample files exceed 48 MiB per bank".into());
-            }
-        } else {
-            let used: usize = files
-                .values()
-                .filter(|(_, stream)| !*stream)
-                .map(|(n, _)| *n)
-                .sum();
-            if data.len() > MAX_BYTES.saturating_sub(used) {
-                return Err("sample files exceed 8 MiB per bank".into());
-            }
-        }
+        let _ = &files;
         for &(_, start, end) in &pending_samples {
             let end = end.unwrap_or(pcm.frames);
             if start >= end || end > pcm.frames {
@@ -405,7 +377,7 @@ impl Bank {
         }
         (!files.is_empty()).then(|| {
             json!({"ready":ready,"files":files,"bytes":bytes,
-            "limits":{"bytes":MAX_BYTES,"streamBytes":MAX_STREAM_BYTES,"files":MAX_FILES,"seconds":MAX_TIME,"streamSeconds":codec::MAX_SECONDS}})
+            "limits":{"bytes":crate::budgets::UNLIMITED_BYTES,"streamBytes":crate::budgets::UNLIMITED_BYTES,"files":crate::budgets::UNLIMITED_COUNT,"seconds":crate::budgets::UNLIMITED_SECONDS,"streamSeconds":codec::MAX_SECONDS}})
         })
     }
 }

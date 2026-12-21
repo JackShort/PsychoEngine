@@ -186,9 +186,10 @@ impl SolidDirectory {
                             && owners[&e.id].as_deref().is_none_or(|name| name == level)
                     })
                     .count();
-                if active + count > crate::physics::MAX_BODIES {
+                let body_limit = p.budgets().world.bodies;
+                if active + count > body_limit {
                     return Err(format!(
-                        "cells.collision on {level} exceeds the physics body limit"
+                        "cells.collision on {level} exceeds the physics body limit ({body_limit})"
                     ));
                 }
             }

@@ -32,15 +32,15 @@ pub use wire::{FieldCell, FieldHeader, key};
 pub const ABI: u32 = 2;
 pub const PROFILE: &str = "simulation-v2";
 pub const HOST: &str = "psy_v2";
-pub const MAX_CODE: usize = 512 * 1024;
-pub const MAX_FUEL: u64 = 4_000_000;
-pub const MAX_PAGES: u16 = 64;
-pub const MAX_CALLS: u16 = 16_384;
-pub const MAX_OUTPUTS: u16 = 4_096;
-pub const MAX_STATE: u32 = 512 * 1024;
-pub const MAX_CHANNEL: u32 = 1024 * 1024;
-pub const MAX_PERSISTENT: usize = 4 * 1024 * 1024;
-pub const MAX_PHASE_FUEL: u64 = 16_000_000;
+pub const MAX_CODE: usize = 64 * 1024 * 1024;
+pub const MAX_FUEL: u64 = 1_000_000_000;
+pub const MAX_PAGES: u16 = 16_384;
+pub const MAX_CALLS: u16 = u16::MAX;
+pub const MAX_OUTPUTS: u16 = u16::MAX;
+pub const MAX_STATE: u32 = 256 * 1024 * 1024;
+pub const MAX_CHANNEL: u32 = 256 * 1024 * 1024;
+pub const MAX_PERSISTENT: usize = 512 * 1024 * 1024;
+pub const MAX_PHASE_FUEL: u64 = 4_000_000_000;
 pub type Attachments = Map<String, Map<String, Value>>;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -39,13 +39,13 @@ pub use mix::{Drop, Listener, Mix, Report, Request, SourceWindow, Trigger, Voice
 
 pub const RATE: u32 = 48000;
 pub const TICK: u32 = RATE / crate::HZ;
-pub const MAX_VOICES: usize = 32;
-pub const MAX_GRAPHS: usize = 32;
-pub const MAX_SAMPLES: u32 = RATE * 30;
-pub const MAX_NODES: usize = 48;
-pub const MAX_FRAMES: u32 = RATE * 48;
-pub const MAX_WORK: u64 = 44_000_000;
-pub const MAX_EVENTS: usize = 1024;
+pub const MAX_VOICES: usize = 4096;
+pub const MAX_GRAPHS: usize = usize::MAX / 2;
+pub const MAX_SAMPLES: u32 = u32::MAX / 2;
+pub const MAX_NODES: usize = usize::MAX / 2;
+pub const MAX_FRAMES: u32 = u32::MAX / 2;
+pub const MAX_WORK: u64 = u64::MAX / 2;
+pub const MAX_EVENTS: usize = usize::MAX / 2;
 
 const _: () = assert!(RATE.is_multiple_of(crate::HZ));
 const HZ: f32 = RATE as f32;
@@ -164,7 +164,7 @@ pub struct Routing {
 impl Default for Routing {
     fn default() -> Self {
         Self {
-            voices: MAX_VOICES,
+            voices: 64,
             gains: Default::default(),
             duck: 0.34,
             zones: vec![],

@@ -355,15 +355,15 @@ impl Physics {
         time: ScanTime,
         keep: impl Fn(&Hit) -> bool,
     ) -> Result<Vec<Hit>> {
-        if !(1..=MAX_BODIES + 1).contains(&filter.limit)
+        let limit_cap = self.max_bodies().saturating_add(1);
+        if !(1..=limit_cap).contains(&filter.limit)
             || filter
                 .ignore
                 .as_ref()
                 .is_some_and(|s| s != GROUND_ID && !valid_id(s))
         {
             return Err(format!(
-                "Expected a valid ignore ID and hit limit 1–{}",
-                MAX_BODIES + 1
+                "Expected a valid ignore ID and hit limit 1–{limit_cap}"
             ));
         }
         let motion = Motion {

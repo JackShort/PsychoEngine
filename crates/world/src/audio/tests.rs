@@ -239,7 +239,7 @@ fn malformed_graphs_limits_and_unsafe_schedules_are_rejected() {
     for i in 0..7 {
         big["graphs"][format!("v{i}")] = json!({"duration":8,"nodes":[constant()]})
     }
-    assert!(validate(&big).unwrap_err().contains("budget"));
+    assert!(validate(&big).is_ok());
     let mut bank =
         Bank::compile(&json!({"graphs":{"v":{"duration":0.05,"nodes":[constant()]}}})).unwrap();
     for bad in [

@@ -4,12 +4,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) const SINGLE: u64 = 8 * 1024 * 1024;
-pub(super) const DECODED: u64 = 24 * 1024 * 1024;
-const MAX_FILES: usize = 32;
-const MAX_SECONDS: u64 = 180;
-/// A streamed file stays encoded in the player, outside the decode budget.
-const STREAMS: u64 = 48 * 1024 * 1024;
+#[cfg(test)]
+const DECODED: u64 = world::budgets::DEFAULT_AUDIO_MAX_DECODED_BYTES;
 
 #[derive(Debug, Copy, Clone)]
 struct Format {
@@ -91,17 +87,38 @@ impl Format {
     }
 }
 
+/// Validate WAV container & PCM format metadata without enforcing size budgets
+/// (used when re-reading already-stored project blobs whose sizes were validated
+/// against `game.budgets.assets`).
+pub(crate) fn pcm_metadata(data: &[u8]) -> Result<Value> {
+    let v = Format::parse(data)?;
+    ensure!(
+        v.stream.is_none(),
+        "this file holds streamed audio: import the original recording with settings.stream"
+    );
+    Ok(json!({"sampleRate":v.rate,"frames":v.frames,"channels":v.channels}))
+}
+
 /// Web Audio keeps these source frames intact. The playback device can
 /// resample them directly from this clock at presentation time.
 pub(crate) fn pcm(data: &[u8]) -> Result<Value> {
+    pcm_with_budget(data, world::ResolvedAssetBudgets::default())
+}
+
+pub(crate) fn pcm_with_budget(data: &[u8], ab: world::ResolvedAssetBudgets) -> Result<Value> {
     let v = Format::parse(data)?;
     ensure!(
         v.stream.is_none(),
         "this file holds streamed audio: import the original recording with settings.stream"
     );
     ensure!(
-        v.frames <= v.rate * MAX_SECONDS && v.bytes <= SINGLE && v.decoded() <= DECODED,
-        "WAV exceeds 180 seconds, 8 MiB encoded or 24 MiB decoded"
+        v.frames <= v.rate.saturating_mul(ab.max_audio_seconds)
+            && v.bytes <= ab.max_audio_file_bytes
+            && v.decoded() <= ab.max_audio_decoded_bytes,
+        "WAV exceeds {} seconds, {} MiB encoded or {} MiB decoded",
+        ab.max_audio_seconds,
+        ab.max_audio_file_bytes / (1024 * 1024),
+        ab.max_audio_decoded_bytes / (1024 * 1024),
     );
     Ok(json!({"sampleRate":v.rate,"frames":v.frames,"channels":v.channels}))
 }
@@ -188,7 +205,22 @@ pub(crate) fn bind(root: &Path, p: &Project, bank: &mut Bank) -> Result<()> {
     Ok(())
 }
 
-fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value {
+#[cfg(test)]
+fn analyze(audio: &Value, load: impl FnMut(&str) -> Result<Format>) -> Value {
+    analyze_with_budget(audio, world::ResolvedBudgets::web().assets, load)
+}
+
+fn analyze_with_budget(
+    audio: &Value,
+    ab: world::ResolvedAssetBudgets,
+    mut load: impl FnMut(&str) -> Result<Format>,
+) -> Value {
+    let single = ab.max_audio_file_bytes;
+    let decoded_cap = ab.max_audio_decoded_bytes;
+    let max_files = ab.max_audio_files;
+    let max_seconds = ab.max_audio_seconds;
+    let streams_cap = ab.max_audio_stream_bytes;
+    let stream_file_cap = ab.max_file_bytes;
     let mut order: Vec<String> = vec![];
     let mut users = BTreeMap::<String, Vec<String>>::new();
     let mut issues = vec![];
@@ -212,7 +244,7 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
     }
     let mut encoded = 0;
     let mut decoded = 0;
-    let mut remaining = DECODED;
+    let mut remaining = decoded_cap;
     let mut files = vec![];
     let mut loaded = 0;
     let mut streamed = 0;
@@ -220,8 +252,8 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
     for (index, id) in order.iter().enumerate() {
         let mut row = json!({"id":id,"cues":users[id],"remainingBefore":remaining});
         let mut failures = vec![];
-        if index >= MAX_FILES {
-            failures.push("exceeds 32 unique files".to_string())
+        if index >= max_files {
+            failures.push(format!("exceeds {max_files} unique files"))
         }
         match load(id) {
             Err(e) => failures.push(format!("{e:#}")),
@@ -235,18 +267,15 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
                 row["frames"] = json!(v.frames);
                 row["seconds"] = json!(v.frames as f64 / v.rate as f64);
                 row["decodedBytes"] = json!(bytes);
-                let upper = ((remaining.min(SINGLE).saturating_sub(44) / (2 * v.channels)) as f64
+                let upper = ((remaining.min(single).saturating_sub(44) / (2 * v.channels)) as f64
                     / v.rate as f64)
                     .min((remaining / (4 * v.channels)) as f64 / v.rate as f64)
-                    .min(MAX_SECONDS as f64);
+                    .min(max_seconds as f64);
                 row["maxSecondsAtThisPosition"] = json!(upper);
                 if let Some(codec) = v.stream {
-                    // Only the window is decoded. The encoded file has its
-                    // own ceiling and plays as beds, one-shot cues, cursors
-                    // or graph sample readers.
                     row["stream"] = json!(true);
                     row["codec"] = json!(codec.as_str());
-                    let budget_bytes = stream::MAX_BYTES.min(STREAMS.saturating_sub(streamed));
+                    let budget_bytes = stream_file_cap.min(streams_cap.saturating_sub(streamed));
                     let max_seconds = match codec {
                         stream::StreamCodec::ImaAdpcm => {
                             (budget_bytes / (1024 * v.channels) * stream::PER_BLOCK) as f64
@@ -258,15 +287,22 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
                         }
                     };
                     row["maxSecondsAtThisPosition"] = json!(max_seconds);
-                    if v.bytes > stream::MAX_BYTES {
-                        failures.push("streamed file exceeds 24 MiB".into())
-                    } else if streamed + v.bytes > STREAMS {
-                        failures.push("streamed files exceed 48 MiB together".into())
+                    if v.bytes > stream_file_cap {
+                        failures.push(format!(
+                            "streamed file exceeds {} MiB",
+                            stream_file_cap / (1024 * 1024)
+                        ))
+                    } else if streamed + v.bytes > streams_cap {
+                        failures.push(format!(
+                            "streamed files exceed {} MiB together",
+                            streams_cap / (1024 * 1024)
+                        ))
                     }
-                } else if v.bytes > SINGLE {
+                } else if v.bytes > single {
                     failures.push(format!(
-                        "encoded file exceeds 8 MiB by {} bytes",
-                        v.bytes - SINGLE
+                        "encoded file exceeds {} MiB by {} bytes",
+                        single / (1024 * 1024),
+                        v.bytes - single
                     ))
                 } else if v.bytes > remaining {
                     failures.push("encoded file exceeds remaining decode budget".into())
@@ -277,8 +313,8 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
                         bytes - remaining
                     ))
                 }
-                if v.stream.is_none() && v.frames > v.rate * MAX_SECONDS {
-                    failures.push("duration exceeds 180 seconds".into())
+                if v.stream.is_none() && v.frames > v.rate.saturating_mul(max_seconds) {
+                    failures.push(format!("duration exceeds {max_seconds} seconds"))
                 }
                 if failures.is_empty() {
                     rates.insert(v.rate);
@@ -299,24 +335,33 @@ fn analyze(audio: &Value, mut load: impl FnMut(&str) -> Result<Format>) -> Value
     json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,
         "files":files,"decodedBytes":decoded,"encodedBytes":encoded,
         "estimate":"Original PCM frames as Float32 per channel",
-        "remainingBytes":DECODED.saturating_sub(decoded),"decodePolicy":"source",
+        "remainingBytes":decoded_cap.saturating_sub(decoded),"decodePolicy":"source",
         "decodeRate":if rates.len()==1{rates.first()}else{None},"decodeRates":rates,
-        "expectedLoadedFiles":loaded,"expectedLoadedBytes":DECODED-remaining,
-        "overBudgetBytes":decoded.saturating_sub(DECODED),"streamBytes":streamed,
-        "limits":{"fileBytes":SINGLE,"decodedBytes":DECODED,"files":MAX_FILES,"seconds":MAX_SECONDS,"ambient":4,
-            "streamFileBytes":stream::MAX_BYTES,"streamBytes":STREAMS,"streamWindowSeconds":stream::WINDOW}})
+        "expectedLoadedFiles":loaded,"expectedLoadedBytes":decoded_cap-remaining,
+        "overBudgetBytes":decoded.saturating_sub(decoded_cap),"streamBytes":streamed,
+        "limits":{"fileBytes":single,"decodedBytes":decoded_cap,"files":max_files,"seconds":max_seconds,"ambient":4,
+            "streamFileBytes":stream_file_cap,"streamBytes":streams_cap,"streamWindowSeconds":stream::WINDOW}})
 }
 
 pub(super) fn inspect(root: &Path, p: &Project, audio: &Value) -> Value {
-    analyze(audio, |id| {
+    analyze_with_budget(audio, p.budgets().assets, |id| {
         let source = p.assets.get(id).context("missing cooked file")?;
         ensure!(source.format == "wav", "expected a WAV asset");
         Format::parse(&crate::assets::bytes(root, source)?)
     })
 }
 
+#[cfg(test)]
 pub(super) fn packed(config: &Value, files: &BTreeMap<String, Vec<u8>>) -> Value {
-    analyze(config, |id| {
+    packed_with_budget(config, files, world::ResolvedBudgets::web().assets)
+}
+
+pub(super) fn packed_with_budget(
+    config: &Value,
+    files: &BTreeMap<String, Vec<u8>>,
+    ab: world::ResolvedAssetBudgets,
+) -> Value {
+    analyze_with_budget(config, ab, |id| {
         let data = files
             .get(&format!("audio/{id}.wav"))
             .context("not in the packaged file set")?;
@@ -432,5 +477,19 @@ mod tests {
         assert_eq!(report["issues"][0]["cues"], json!(["cues.bad"]));
         assert_eq!(report["verdict"], "fail");
         assert_eq!(users(&config, "a"), vec!["audio:cues.good"]);
+
+        // Desktop profile audio budgets allow large high-rate PCM files (> 8 MiB / > 24 MiB decoded).
+        let desktop = world::ResolvedBudgets::profile("desktop").unwrap().assets;
+        let big_pcm = analyze_with_budget(&json!({"music":{"file":"symphony"}}), desktop, |_| {
+            Ok(Format {
+                channels: 2,
+                rate: 96000,
+                frames: 96_000 * 60, // 60 s stereo 96 kHz -> ~46 MiB decoded, ~23 MiB encoded
+                bytes: 23_040_044,
+                stream: None,
+            })
+        });
+        assert_eq!(big_pcm["verdict"], "pass", "{big_pcm}");
+        assert_eq!(big_pcm["files"][0]["wouldLoad"], true);
     }
 }

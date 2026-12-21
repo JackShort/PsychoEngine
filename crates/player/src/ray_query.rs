@@ -124,7 +124,13 @@ pub fn enabled(d: &w::Device) -> bool {
 pub async fn request_device(adapter: &w::Adapter, mut descriptor: w::DeviceDescriptor<'_>) -> Result<(w::Device, w::Queue), w::RequestDeviceError> {
     let offered = adapter.features().contains(RAY_QUERY);
     if !descriptor.required_features.contains(RAY_QUERY) {
-        let (d, q) = adapter.request_device(&descriptor).await?;
+        let (d, q) = match adapter.request_device(&descriptor).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                descriptor.required_limits = w::Limits::default();
+                adapter.request_device(&descriptor).await?
+            }
+        };
         set(&d, if offered { Path::SwitchedOff } else { Path::NotOffered });
         return Ok((d, q));
     }
@@ -145,7 +151,13 @@ pub async fn request_device(adapter: &w::Adapter, mut descriptor: w::DeviceDescr
         }
         Err(failure) => {
             descriptor.required_features.remove(RAY_QUERY);
-            let (d, q) = adapter.request_device(&descriptor).await?;
+            let (d, q) = match adapter.request_device(&descriptor).await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    descriptor.required_limits = w::Limits::default();
+                    adapter.request_device(&descriptor).await?
+                }
+            };
             set(&d, Path::DeviceFailed(failure.to_string()));
             Ok((d, q))
         }

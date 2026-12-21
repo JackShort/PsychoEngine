@@ -997,7 +997,14 @@ impl Project {
         if let Some(graph)=&self.game.gpu{
             if let Err(message)=graph.check_project(self){check(false,"gpu.program","game.gpu",&message)}
         }
-        check(self.scene.entities.len()<=16384,"scene.limit","scene","Too many entities");
+        let entity_limit = resolved_budgets.world.entities;
+        if self.scene.entities.len() > entity_limit {
+            let msg = format!(
+                "Too many entities: {} exceeds configured limit {entity_limit} (raise game.budgets.world.entities)",
+                self.scene.entities.len()
+            );
+            check(false, "scene.limit", "scene", &msg);
+        }
         ids.clear();
         let mut lights=0;
         let (mut emitters,mut slots)=(0usize,0u32);

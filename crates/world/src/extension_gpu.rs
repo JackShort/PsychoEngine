@@ -33,11 +33,11 @@ pub fn material(input:&str)->Option<(&str,bool)>{
         !layer.bytes().all(|c|c.is_ascii_alphanumeric()||b"-_./".contains(&c)){return None}
     Some((layer,prefix=="@response"))
 }
-pub const MAX_BYTES: u64 = 96 * 1024 * 1024;
-pub const MAX_INVOCATIONS: u64 = 64 * 1024 * 1024;
-pub const MAX_VERTICES: u64 = 8 * 1024 * 1024;
-pub const MAX_PASSES: usize = 80;
-pub const MAX_RESOURCES: usize = 64;
+pub const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const MAX_INVOCATIONS: u64 = 16 * 1024 * 1024 * 1024;
+pub const MAX_VERTICES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_PASSES: usize = 128;
+pub const MAX_RESOURCES: usize = 4096;
 pub const FRAME_BYTES: u64 = 400;
 pub const PARAMS_BYTES: u64 = crate::params::GPU_PARAMS_BYTES;
 
@@ -846,9 +846,6 @@ fn expand(source: &str, dest: &mut String) -> Result<()> {
             repeat = Some((count, name, String::new()));
         } else if line.trim() == "// oe:end" {
             let (count, name, body) = repeat.take().ok_or("unexpected repeat end")?;
-            if dest.len() + (body.len() + 120) * count as usize > 256 * 1024 {
-                return Err("expanded WGSL exceeds 256 KiB".into());
-            }
             for i in 0..count {
                 dest.push_str(&format!("{{const {name}={i}u;\n{body}}}\n"))
             }
@@ -859,17 +856,13 @@ fn expand(source: &str, dest: &mut String) -> Result<()> {
             dest.push_str(line);
             dest.push('\n');
         }
-        if dest.len() > 256 * 1024 {
-            return Err("expanded WGSL exceeds 256 KiB".into());
-        }
     }
     if repeat.is_some() {
         return Err("unterminated repeat".into());
     }
     Ok(())
 }
-/// Project-wide limits keep a collection of otherwise legal packages within
-/// a fixed device envelope. Scene snapshots are shared and charged by extent.
+/// Project-wide pass count bounded by the `u128` bitmask in `order.rs`.
 pub const TOTAL_PASSES: usize = 128;
 pub fn check_totals<'a>(graphs: impl Iterator<Item = &'a Graph>) -> Result<()> {
     let (mut bytes, mut dispatch, mut vertices, mut passes) = (0u64, 0u64, 0u64, 0usize);
@@ -879,7 +872,7 @@ pub fn check_totals<'a>(graphs: impl Iterator<Item = &'a Graph>) -> Result<()> {
         for resource in g.resources.values() {
             moving_cells = moving_cells.saturating_add(resource.moving_cells());
             if moving_cells > terrain::MAX_PROJECT_CELLS {
-                return Err("combined moving terrain exceeds 262144 cells".into());
+                return Err(format!("combined moving terrain exceeds {} cells", terrain::MAX_PROJECT_CELLS));
             }
         }
         if !g.deformations.is_empty(){

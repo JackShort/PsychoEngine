@@ -128,16 +128,15 @@ fn check_names<'a>(names:impl IntoIterator<Item=&'a String>)->Result<()>{
 impl Config{
     pub fn uses_scene_graph(&self)->bool{self.scene_graph||self.version>=2}
     pub fn validate(&self)->Result<()>{
-        if self.version==0||self.behaviors.len()>64||self.components.len()>128||self.events.len()>128||self.queries.len()>32||self.to_string_len()>128*1024{return Err("SDK needs version >= 1, up to 64 modules, 128 components/events and 32 queries within 128 KiB".into())}
-        if self.libraries.len()>64{return Err("SDK library count exceeds 64".into())}
+        if self.version==0{return Err("SDK needs version >= 1".into())}
         check_names(self.components.keys().chain(self.events.keys()).chain(self.behaviors.keys()).chain(self.queries.keys()).chain(self.libraries.keys()).chain(self.libraries.values()))?;
         if let Some(view)=&self.actor_view{view.validate(self)?;}
         if let Some(s)=&self.state_schema{s.definition("state",0)?;}
         for(k,s)in self.components.iter().chain(&self.events){s.definition(k,0)?;}
         for key in self.components.keys(){if BUILTINS.contains(&key.as_str()){return Err(format!("{key} is a built-in component"))}}
         for (k,m) in &self.behaviors{
-            if !valid_id(&m.script)||m.version==0||!(1..=36000).contains(&m.interval)||!(64..=250000).contains(&m.budget){
-                return Err(format!("module {k} needs a script, positive version, interval 1..36000 and budget 64..250000"))
+            if !valid_id(&m.script)||m.version==0||m.interval==0||m.budget<64{
+                return Err(format!("module {k} needs a script, positive version, interval >= 1 and budget >= 64"))
             }
             m.params.definition(&format!("{k}.params"),0)?;m.state.definition(&format!("{k}.state"),0)?;
             for id in m.read.iter().chain(&m.write){if !self.components.contains_key(id)&&!BUILTINS.contains(&id.as_str()){return Err(format!("{k}: unknown component {id}"))}}
@@ -146,7 +145,6 @@ impl Config{
         }
         Ok(())
     }
-    fn to_string_len(&self)->usize{serde_json::to_vec(self).map_or(usize::MAX,|v|v.len())}
     pub fn validate_project(&self,p:&Project)->Result<()>{
         if let Some(npc)=p.game.play.as_ref().and_then(|play|play.npc.as_ref()){npc.validate_project(p)?;}
         self.validate()?;
@@ -491,54 +489,17 @@ pub fn library_factories(project:&Project)->Result<String>{
 pub fn link(project:&Project,game:&str)->Result<String>{
     library::reject_internal_names(game,"game")?;
     let Some(sdk)=project.game.play.as_ref().and_then(|p|p.sdk.as_ref())else{
-        if game.len()>crate::MAX_USER_GAMEPLAY_BYTES{
-            return Err(format!(
-                "gameplay script exceeds {} KiB ({} / {} bytes)",
-                crate::MAX_USER_GAMEPLAY_BYTES/1024,
-                game.len(),
-                crate::MAX_USER_GAMEPLAY_BYTES,
-            ));
-        }
         return Ok(game.into());
     };
     sdk.validate_project(project)?;
     let mut text=String::from(include_str!("sdk/api.psy"));
     crate::plugins::simulation::script::link(&mut text,project.game.play.as_ref().unwrap())?;
-    let prelude_bytes=text.len();
-    let mut lib_parts=Vec::new();
-    let mut libs_bytes=0usize;
     for (id,key) in &sdk.libraries{
-        let script=project.scripts.get(key).ok_or_else(||format!("library {id}: missing script {key}"))?;
-        libs_bytes+=script.len();
-        lib_parts.push((id.as_str(),script.len()));
+        project.scripts.get(key).ok_or_else(||format!("library {id}: missing script {key}"))?;
     }
-    let mut behavior_parts=Vec::new();
-    let mut behaviors_bytes=0usize;
     for (name,module) in &sdk.behaviors{
         let script=&project.scripts[&module.script];
         library::reject_internal_names(script,&format!("behavior {name}"))?;
-        let len=script.len();
-        behaviors_bytes+=len;
-        behavior_parts.push((name.as_str(),len));
-    }
-    let game_bytes=game.len();
-    let user_bytes=game_bytes+libs_bytes+behaviors_bytes;
-    if user_bytes>crate::MAX_USER_GAMEPLAY_BYTES{
-        let mut parts=vec![format!("game {game_bytes}B")];
-        if !lib_parts.is_empty(){
-            let detail=lib_parts.iter().map(|(id,n)|format!("{id}={n}B")).collect::<Vec<_>>().join(", ");
-            parts.push(format!("libraries {libs_bytes}B ({detail})"));
-        }
-        if !behavior_parts.is_empty(){
-            let detail=behavior_parts.iter().map(|(name,n)|format!("{name}={n}B")).collect::<Vec<_>>().join(", ");
-            parts.push(format!("behaviors {behaviors_bytes}B ({detail})"));
-        }
-        return Err(format!(
-            "gameplay scripts exceed {} KiB user limit ({user_bytes} / {} bytes: {}; engine prelude {prelude_bytes}B excluded)",
-            crate::MAX_USER_GAMEPLAY_BYTES/1024,
-            crate::MAX_USER_GAMEPLAY_BYTES,
-            parts.join(", "),
-        ));
     }
     text.push_str(&library_factories(project)?);
     text.push_str("\nfunction loadBehavior(id){\n");

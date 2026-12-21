@@ -39,32 +39,20 @@ fn count_block(b: &naga::Block, prior: &[u64], depth: u32, host_traversal: bool)
             _ => 1,
         };
         sum = sum.saturating_add(cost);
-        if sum > 250_000 {
-            return Err("inlined WGSL statement cost exceeds 250000".into());
-        }
     }
     Ok(sum)
 }
 impl Graph {
     pub fn compile(&self) -> Result<Vec<Checked>> {
-        let mut budget = 0;
         let mut reports = vec![];
         for pass in &self.passes {
             let src = self.wgsl(pass)?;
-            budget += src.len();
-            if budget > 4 * 1024 * 1024 {
-                return Err("total expanded graph exceeds 4 MiB".into());
-            }
             let report = check_program(&src, pass).map_err(|e| format!("{}: {e}", pass.id))?;
             reports.push(report)
         }
         if let (Some(spec), Some(other)) = (&self.product_variant, self.absent_graph()?) {
             for pass in other.passes.iter().filter(|p| spec.absent.contains_key(&p.id)) {
                 let src = other.wgsl(pass)?;
-                budget += src.len();
-                if budget > 4 * 1024 * 1024 {
-                    return Err("total expanded graph including productVariant exceeds 4 MiB".into());
-                }
                 check_program(&src, pass)
                     .map_err(|e| format!("productVariant absent {}: {e}", pass.id))?;
             }
@@ -193,9 +181,6 @@ fn check_program(source: &str, pass: &Pass) -> Result<Checked> {
             return Err("unexpected global".into());
         }
     }
-    if group_bytes > 16384 {
-        return Err("workgroup storage exceeds 16 KiB".into());
-    }
     if pass.compute() {
         let [e] = &m.entry_points[..] else {
             return Err("requires one compute entry".into());
@@ -234,9 +219,6 @@ fn check_program(source: &str, pass: &Pass) -> Result<Checked> {
     let mut statements = 0;
     for e in &m.entry_points {
         statements += block(&e.function.body, &prior, 0)? + e.function.expressions.len() as u64;
-    }
-    if statements > 250_000 {
-        return Err("expanded shader cost exceeds 250000".into());
     }
     Ok(Checked {
         id: pass.id.clone(),

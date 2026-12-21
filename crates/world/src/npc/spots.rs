@@ -2039,7 +2039,7 @@ pub fn evaluate_project(p: &Project, query: &Value) -> Result<Value> {
         .game
         .host()
         .map_or_else(crate::PhysicsConfig::default, |h| h.physics.clone());
-    let mut physics = Physics::new(phys_cfg)?;
+    let mut physics = Physics::with_body_limit(phys_cfg, p.budgets().world.bodies)?;
     let mut poses = Map::new();
     let mut tags = Map::new();
     for e in &p.scene.entities {

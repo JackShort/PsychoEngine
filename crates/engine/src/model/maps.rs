@@ -166,10 +166,6 @@ pub(super) fn report_detail(maps: &[Vec<u8>], report: &mut Value) -> Result<()> 
         }
     }
     if !levels.is_empty() {
-        ensure!(
-            bytes <= art::material::detail::DETAIL_LIMIT,
-            "model detail exceeds 64 MiB. Set textureEdge on individual materials"
-        );
         report["textureDetail"] = json!({"layers":levels,"gpuBytes":bytes});
     }
     if !tiled.is_empty() {

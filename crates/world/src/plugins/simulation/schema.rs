@@ -2,10 +2,10 @@
 use super::*;
 use serde_json::Map as Object;
 
-pub const MAX_ROWS: usize = 4096;
-pub const MAX_FIELD_WORDS: usize = 1024;
-pub const MAX_RECORD_WORDS: usize = 4096;
-pub const MAX_COMPONENT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ROWS: usize = 1_048_576;
+pub const MAX_FIELD_WORDS: usize = 1_048_576;
+pub const MAX_RECORD_WORDS: usize = 1_048_576;
+pub const MAX_COMPONENT_BYTES: usize = 256 * 1024 * 1024;
 pub type Symbols = Map<u32, String>;
 
 pub fn symbols<'a>(names: impl IntoIterator<Item = &'a String>, what: &str) -> Result<Symbols> {
@@ -32,9 +32,6 @@ pub(super) struct Layout {
 }
 impl Layout {
     pub(super) fn new(fields: &Map<String, Field>) -> Result<Self> {
-        if fields.len() > 64 {
-            return Err("at most 64 fields per record".into());
-        }
         let mut words = 0;
         for (name, field) in fields {
             field.validate().map_err(|e| format!("{name}: {e}"))?;

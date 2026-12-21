@@ -7,7 +7,7 @@ use image::RgbaImage;
 use std::collections::HashMap;
 
 const MAX_LINE: usize = 1 << 20;
-const MAX_ELEMENTS: usize = 9_000_000;
+const MAX_ELEMENTS: usize = 200_000_000;
 const MAX_CORNERS: usize = 4096;
 pub(super) const MAX_EAR_CORNERS: usize = 32;
 const MAX_MATERIALS: usize = 1024;

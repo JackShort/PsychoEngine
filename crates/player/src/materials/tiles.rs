@@ -27,7 +27,8 @@ use wgpu as w;
 const DEPTH: usize = 3;
 /// Tile bytes uploaded per frame, the same allowance as a detail slice.
 pub const BUDGET: usize = 2 * 1024 * 1024;
-/// Cache slots along each side at most: 60 slots fill an 8192 texture.
+/// Cache slots along each side at most on a baseline 8192 WebGPU texture.
+#[cfg(test)]
 const MAX_SIDE: u32 = 8192 / tiled::SLOT;
 /// Pages offered to the loader at once.
 const OFFER: usize = 8;
@@ -372,16 +373,27 @@ fn array_view(t: &w::Texture) -> w::TextureView {
     t.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() })
 }
 
-/// Cache slots along each side for a byte budget.
+/// Cache slots along each side for a byte budget on a baseline 8192 texture.
 pub fn side_for(budget: usize, format: Format) -> u32 {
+    side_for_limit(budget, format, 8192)
+}
+
+/// Cache slots along each side for a byte budget, bounded by the active
+/// device's `max_texture_dimension_2d` (e.g., 16384 on native Metal/Vulkan/DX12).
+pub fn side_for_limit(budget: usize, format: Format, max_tex_2d: u32) -> u32 {
     let pair = 2 * tiled::tile_bytes(format);
-    ((budget / pair) as f64).sqrt().floor().min(MAX_SIDE as f64) as u32
+    let max_side = (max_tex_2d.max(tiled::SLOT) / tiled::SLOT).max(1);
+    ((budget / pair) as f64).sqrt().floor().min(max_side as f64) as u32
 }
 
 impl Tiles {
     /// `budget` is zero on profiles that keep the array path.
     pub fn new(d: &w::Device, layers: &[Layer], format: Format, budget: usize) -> Result<Self, String> {
-        let side = if budget > 0 { side_for(budget, format) } else { 0 };
+        let side = if budget > 0 {
+            side_for_limit(budget, format, d.limits().max_texture_dimension_2d)
+        } else {
+            0
+        };
         let state = Residency::new(layers, side)?;
         let format_gpu = super::texture_format(format);
         let empty = array_view(&texture(d, "virtual tiles (none)", w::Extent3d { width: 4, height: 4, depth_or_array_layers: 2 }, format_gpu));
@@ -676,6 +688,9 @@ mod tests {
         assert_eq!(side_for(64 << 20, Format::Bc7), 42);
         assert_eq!(side_for(64 << 20, Format::Rgba8), 21);
         assert_eq!(side_for(0, Format::Bc7), 0);
+        // Native 16K textures allow caches far beyond the baseline 8K 60x60 cap.
+        assert_eq!(side_for_limit(512 << 20, Format::Bc7, 8192), 60);
+        assert!(side_for_limit(512 << 20, Format::Bc7, 16384) > 100);
     }
 
     #[test]

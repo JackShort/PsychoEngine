@@ -205,7 +205,7 @@ fn draco_primitive(
         "Draco primitives must use triangle list mode"
     );
     let limits = DecodeLimits::default()
-        .with_max_points((MAX_VERTICES as u64).min(9_000_000))
+        .with_max_points(MAX_VERTICES as u64)
         .with_max_faces(MAX_TRIANGLES as u64)
         .with_max_decoded_bytes(out.room() as u64);
     let mut mesh = DracoMesh::new();
@@ -220,7 +220,7 @@ fn draco_primitive(
     let points = mesh.num_points();
     let faces = mesh.num_faces();
     ensure!(
-        points > 0 && faces > 0 && points <= 9_000_000 && faces <= MAX_TRIANGLES,
+        points > 0 && faces > 0 && points <= MAX_VERTICES && faces <= MAX_TRIANGLES,
         "Draco stream holds no triangles or exceeds the import budget"
     );
     let mut indices = Vec::with_capacity(faces * 12);

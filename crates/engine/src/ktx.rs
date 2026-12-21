@@ -10,15 +10,15 @@ use std::io::Read;
 const MAGIC: [u8; 12] = [
     0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
 ];
-/// Matches the edge limit of the other image decoders.
-const MAX_EDGE: u32 = 8192;
+/// Matches the edge limit of the other image decoders (16K textures).
+const MAX_EDGE: u32 = 16384;
 /// A full mip chain of the largest accepted texture.
-const MAX_LEVELS: usize = 14;
+const MAX_LEVELS: usize = 15;
 const HEADER: usize = 80;
 const LEVEL: usize = 24;
 const MAX_ENTRIES: usize = 4096;
-/// Matches the allocation limit of the other image decoders.
-const MAX_DECODED: usize = 256 * 1024 * 1024;
+/// Matches the allocation limit of the other image decoders (1 GiB = 16384×16384 RGBA8).
+const MAX_DECODED: usize = 1024 * 1024 * 1024;
 
 const NONE: u32 = 0;
 const BASIS_LZ: u32 = 1;
@@ -212,7 +212,8 @@ fn uncompressed(head: &Header, bytes: usize, slots: &[usize]) -> Result<Vec<u8>>
     let want = texels * bytes * slots.len();
     ensure!(
         want <= MAX_DECODED,
-        "KTX2 texture exceeds the 256 MiB decode budget"
+        "KTX2 texture exceeds the {} MiB decode budget",
+        MAX_DECODED / (1024 * 1024)
     );
     let stored;
     let data = match head.scheme {

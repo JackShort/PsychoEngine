@@ -68,6 +68,10 @@ pub(super) fn write_mip(
 }
 impl Materials{
     pub fn new(device:&w::Device,layers:&[Layer],compact:bool)->Result<Self,String>{
+        let budget=crate::tier::Tier::new(compact,None)?.virtual_budget();
+        Self::new_with_virtual_budget(device,layers,compact,budget)
+    }
+    pub fn new_with_virtual_budget(device:&w::Device,layers:&[Layer],compact:bool,virtual_budget:usize)->Result<Self,String>{
         let detail=detail::Detail::new(layers)?;
         let count=layers.iter().map(|f|f.slot.saturating_add(1)).max().unwrap_or(1);
         if count>MAX_LAYERS as u32{return Err("material layer capacity exceeded".into())}
@@ -87,8 +91,7 @@ impl Materials{
             2*format.bytes(s,s)*count as usize
         }).sum::<usize>()+std::mem::size_of_val(&parameters);
         let names=layers.iter().map(|v|(v.id.clone(),(v.slot,v.average.unwrap_or([0.18;3])))).collect();
-        let budget=crate::tier::Tier::new(compact,None)?.virtual_budget();
-        let tiles=tiles::Tiles::new(device,layers,format,if dim==512{budget}else{0})?;
+        let tiles=tiles::Tiles::new(device,layers,format,if dim==512{virtual_budget}else{0})?;
         let bytes=bytes+tiles.table_bytes();
         let mut links=[0;MAX_LAYERS];
         for layer in layers{

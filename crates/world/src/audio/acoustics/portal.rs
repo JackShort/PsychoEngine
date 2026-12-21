@@ -7,7 +7,7 @@ use super::*;
 use crate::audio::dsp::ReverbEngine;
 use std::sync::Arc;
 
-const MAX_PORTALS: usize = 32;
+const MAX_PORTALS: usize = usize::MAX / 2;
 pub(super) const MAX_HOPS: usize = 4;
 /// Metres over which a wall crossing next to an opening fades to the wall.
 const SOFT: f32 = 0.5;

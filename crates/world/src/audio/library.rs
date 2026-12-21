@@ -133,12 +133,9 @@ fn check(def: &Definition) -> Result<()> {
     Ok(())
 }
 fn parse(raw: &Value) -> Result<Library> {
-    if serde_json::to_vec(raw).map_err(|e| e.to_string())?.len() > 65536 {
-        return Err("DSP schema exceeds 64 KiB".into());
-    }
     let lib: Library = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
-    if lib.version != DSP_VERSION || !(1..=8).contains(&lib.nodes.len()) {
-        return Err("manifest.dsp requires version 1 and 1–8 node definitions".into());
+    if lib.version != DSP_VERSION || lib.nodes.is_empty() {
+        return Err("manifest.dsp requires version 1 and at least 1 node definition".into());
     }
     for (name, def) in &lib.nodes {
         if !valid_id(name) {
@@ -282,11 +279,6 @@ pub fn link_libraries(audio: &Value, libraries: &BTreeMap<String, Value>) -> Res
         for (name, graph) in graphs {
             expand(graph, &params, &libs).map_err(|e| format!("audio.graphs.{name}: {e}"))?;
         }
-    }
-    if out.get("graphs").is_some()
-        && serde_json::to_vec(&out).map_err(|e| e.to_string())?.len() > 262144
-    {
-        return Err("expanded audio config exceeds 256 KiB".into());
     }
     Ok(out)
 }

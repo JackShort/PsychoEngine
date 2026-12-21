@@ -531,8 +531,9 @@ pub(super) fn build(root: &DiskPath, p: &Project, name: &str, a: &Value) -> Resu
     let mut metadata = json!({"importer":2});
     keep_timing(&mut package, &mut metadata, inherited, &recipe)?;
     let bytes = package.encode()?;
-    if bytes.len() > 24 * 1024 * 1024 {
-        issues.push(json!({"code":"model_budget","bytes":bytes.len(),"limit":24*1024*1024}));
+    let max_bytes = p.budgets().assets.max_file_bytes;
+    if (bytes.len() as u64) > max_bytes {
+        issues.push(json!({"code":"model_budget","bytes":bytes.len(),"limit":max_bytes}));
     }
     let character = Character {
         version: 1,

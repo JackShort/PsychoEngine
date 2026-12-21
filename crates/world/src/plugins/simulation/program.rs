@@ -178,7 +178,7 @@ impl Portfolio {
             return Err("plugin channels and state exceed 4 MiB combined".into());
         }
         if fuel > MAX_PHASE_FUEL {
-            return Err("system hooks reserve more than 16000000 fuel per tick".into());
+            return Err(format!("system hooks reserve more than {MAX_PHASE_FUEL} fuel per tick"));
         }
         Ok(())
     }

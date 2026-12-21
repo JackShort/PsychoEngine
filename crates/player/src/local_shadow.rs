@@ -270,6 +270,10 @@ fn load(view: &w::TextureView) -> Option<w::RenderPassDepthStencilAttachment<'_>
 }
 impl Atlas {
     pub fn new(d: &Device, project: &world::Project, tier: crate::tier::Tier) -> Self {
+        let max_edge = tier.resolve(project, d.limits().max_texture_dimension_2d).local_shadow_atlas;
+        Self::new_with_edge(d, project, tier, max_edge)
+    }
+    pub fn new_with_edge(d: &Device, project: &world::Project, tier: crate::tier::Tier, max_edge: u32) -> Self {
         let lights = project.scene.entities.iter().filter_map(|e| e.components.light.as_ref().map(|l| (e.id.clone(), l)));
         let ids = lights.clone().map(|(id, l)| (id, l.shadow.unwrap_or_default())).collect();
         // A spot has one face, a rectangle five and every other light six.
@@ -277,7 +281,8 @@ impl Atlas {
             .filter(|(_, l)| l.shadow == Some(world::illumination::Shadow::Map))
             .map(|(_, l)| if l.spot.is_some() { 1 } else if matches!(l.source, Some(world::illumination::Source::Rect { .. })) { 5 } else { 6 })
             .sum();
-        let plan = Plan::with_faces(ids, tier, faces);
+        let budget = crate::shadows::Budget::with_edge(tier, max_edge.min(d.limits().max_texture_dimension_2d));
+        let plan = Plan::with_budget(ids, budget, faces);
         let (image, target) = atlas_image(d, plan.edge);
         let (edge, layers) = (plan.budget.legacy.0, plan.legacy.len().max(1) as u32);
         let legacy_name = "local shadow plugin layers";

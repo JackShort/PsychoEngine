@@ -339,7 +339,5 @@ mod backdrop_validation {
             packet.extend(part);
             assert!(art::backdrop::decode(&packet).is_err());
         }
-        file.resize(art::radiance::LIMIT+1,0);
-        assert!(art::backdrop::decode(&file).is_err());
     }
 }

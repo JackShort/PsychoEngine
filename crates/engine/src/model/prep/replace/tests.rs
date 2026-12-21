@@ -259,6 +259,7 @@ fn preserves_indirect_pins_on_later_writes_and_reports_stale_descendants() {
 #[test]
 fn never_overcommits_archive_slots() {
     let (root, mut p) = fixture();
+    p.game.budgets = Some(serde_json::from_value(json!({"profile": "web"})).unwrap());
     for n in p.assets.len()..1024 {
         p.assets
             .insert(format!("model.{n}"), p.assets["other"].clone());

@@ -587,7 +587,7 @@ pub struct Renderer{
    pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
-   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,fault:Arc<Mutex<Option<String>>>,
+   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
@@ -691,12 +691,24 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
          "astcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_ASTC),
          "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
          "textureCompression":texture_format.name(),"rayQueries":requested.contains(w::Features::EXPERIMENTAL_RAY_QUERY)});
+      #[cfg(target_arch="wasm32")]
       let descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()};
+      #[cfg(not(target_arch="wasm32"))]
+      let descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,required_limits:adapter.limits(),..Default::default()};
       #[cfg(target_arch="wasm32")]
       let (device,queue)=adapter.request_device(&descriptor).await.map_err(err)?;
       // A request with ray queries that fails is made again without them.
       #[cfg(not(target_arch="wasm32"))]
       let (device,queue)=crate::ray_query::request_device(&adapter,descriptor).await.map_err(err)?;
+      let granted=device.limits();
+      device_info["limits"]=json!({
+         "maxTextureDimension2d":granted.max_texture_dimension_2d,
+         "maxStorageBuffersPerShaderStage":granted.max_storage_buffers_per_shader_stage,
+         "maxSampledTexturesPerShaderStage":granted.max_sampled_textures_per_shader_stage,
+         "maxBufferSize":granted.max_buffer_size,
+         "maxStorageBufferBindingSize":granted.max_storage_buffer_binding_size,
+         "maxUniformBufferBindingSize":granted.max_uniform_buffer_binding_size,
+      });
       #[cfg(not(target_arch="wasm32"))]
       ray_query_report(&device,&mut device_info);
       let clock=crate::timing::Timer::new(&device,&queue);
@@ -773,10 +785,15 @@ impl Renderer{
    #[allow(clippy::too_many_arguments)]
    async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
       let options=ConnectOptions::parse(options)?;
-      let tier=crate::tier::Tier::new(compact,options.tier.as_deref()).map_err(err)?;
+      let tier=if options.tier.is_none()&&!compact&&game.project.game.budgets.is_some(){
+         crate::tier::Tier::from_render_tier(game.project.budgets().rendering.tier)
+      }else{
+         crate::tier::Tier::new(compact,options.tier.as_deref()).map_err(err)?
+      };
       let compact=tier.compact();
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
       let Context{device,queue,output,config,device_info,clock,fault,output_mode}=connect_surface(canvas,w,h,&options).await?;
+      let render_budgets=tier.resolve(&game.project,device.limits().max_texture_dimension_2d);
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier);
@@ -795,7 +812,7 @@ impl Renderer{
       let mut program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
-      let shadow_size=tier.sun_shadow();
+      let shadow_size=render_budgets.sun_shadow;
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
       let noise=grain_map(&device,&queue);
@@ -811,7 +828,7 @@ impl Renderer{
              if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
          }))
       }).collect::<Result<Vec<_>,String>>().map_err(err)?;
-      let materials=super::materials::Materials::new(&device,&manifest.materials,compact).map_err(err)?;
+      let materials=super::materials::Materials::new_with_virtual_budget(&device,&manifest.materials,compact,render_budgets.virtual_cache_bytes).map_err(err)?;
       let world=Resources::new(&device,&queue,&game.project,manifest,&base,tier,&actors).map_err(err)?;
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
       let mut transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
@@ -822,12 +839,12 @@ impl Renderer{
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
       let exposure=views::exposure_buffer(&device);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new(&device,&game.project,tier),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
@@ -977,7 +994,7 @@ impl Renderer{
            "active":self.viewmodel_active,
            "depthBytes":self.targets.viewmodel_depth.as_ref().map_or(0,|d|d.bytes),
        });
-       report["tier"]=self.tier.report();
+       report["tier"]=self.render_budgets.report();
        report["virtualTexture"]=self.virtual_report();
        report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
        let proxy_mesh_tracing=self.quality.has(quality::MESH_TRACING)&&r.transport.traced.tree>0;
@@ -1315,7 +1332,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let shadow_state=r.world.shadow_state(&r.cast,&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.
-      let shadow_budget=crate::shadow_cache::Budget::new(camera.shadow_cache_mib,camera.gpu_budget_mib,
+      let shadow_budget=crate::shadow_cache::Budget::new(camera.shadow_cache_mib,camera.gpu_budget_mib.or(Some(self.render_budgets.gpu_budget_mib)),
           self.compact,self.non_cache_bytes(None),self.steady.distant.image.width);
       let r=&mut self.steady;
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustums,sun_position,&shadow_state,reset||offline,offline,skip_maps);

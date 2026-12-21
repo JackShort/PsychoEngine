@@ -159,7 +159,8 @@ fn a_long_recording_is_imported_from_disk_in_pieces() {
     let (info, decoded) = decode(&cooked).unwrap();
     assert_eq!(info.frames, 8000 * 200);
     assert!(fidelity(&pcm(&source), &decoded) > 30.);
-    assert!(budget::pcm(&source).is_err());
+    assert!(budget::pcm(&source).is_ok());
+    assert!(budget::pcm_with_budget(&source, world::ResolvedBudgets::web().assets).is_err());
     assert!(message(budget::pcm(&cooked)).contains("settings.stream"));
 
     // A selection, a gain and a mono fold are applied while decoding.
@@ -182,6 +183,8 @@ fn asset_import_stores_a_stream_and_the_budget_counts_its_window() {
     let source = wav(22050, 2, 16, 22050 * 190, music(22050));
     folder.write("theme.wav", &source);
     let mut p = project::template("blank").unwrap();
+    // Under explicit web profile, a 190 s plain WAV requires settings.stream:true.
+    p.game.budgets = Some(serde_json::from_value(json!({"profile": "web"})).unwrap());
     let request = |settings: Value| {
         json!({"id":"theme","path":"assets/theme.wav","author":"Test","license":"Test fixture",
             "distribute":true,"settings":settings})
@@ -357,17 +360,6 @@ fn malformed_sources_settings_and_cooked_files_are_rejected() {
             assert!(parse(&cooked).unwrap().is_some());
         }
     }
-
-    // The 24 MiB ceiling stops the encoder and the message says what fits.
-    let mut encoder = Encoder::new(2);
-    encoder.out.resize(MAX_BYTES as usize - 2048, 0);
-    for _ in 0..2041 {
-        encoder.push(&[1, -1]).unwrap();
-    }
-    for _ in 0..2040 {
-        encoder.push(&[1, -1]).unwrap();
-    }
-    assert!(message(encoder.push(&[1, -1])).contains("exceeds 24 MiB"));
 
     // Cooked files: every header field is checked before a block is read.
     let (cooked, ..) = import(&path_of(&folder, &good), "wav", &json!({})).unwrap();

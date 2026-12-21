@@ -61,7 +61,7 @@ impl Renderer {
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
             self.tier,
         )?;
-        let mut materials = Materials::new(&self.device, &next.materials, self.compact)?;
+        let mut materials = Materials::new_with_virtual_budget(&self.device, &next.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
         materials.install(&self.queue, coarse)?;
         let bindings = SteadyBindings::for_visuals(
             &self.device,
@@ -171,7 +171,7 @@ impl Renderer {
             if !coarse.is_empty() {
                 material::check_initial(&manifest.materials, &coarse)?;
             }
-            let mut materials = Materials::new(&self.device, &manifest.materials, self.compact)?;
+            let mut materials = Materials::new_with_virtual_budget(&self.device, &manifest.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
             if !coarse.is_empty() {
                 materials.install(&self.queue, &coarse)?;
             }
@@ -264,7 +264,7 @@ impl Renderer {
             if !sky.is_empty() {
                 dome.install(q, &sky)?;
             }
-            let mut materials = Materials::new(d, &manifest.materials, self.compact)?;
+            let mut materials = Materials::new_with_virtual_budget(d, &manifest.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
             if !coarse.is_empty() {
                 material::check_initial(&manifest.materials, &coarse)?;
                 materials.install(q, &coarse)?;
@@ -289,7 +289,7 @@ impl Renderer {
             world.model_generation = next_gen;
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
             let steady = Persistent {
-                local: local_shadow::Atlas::new(d, &game.project, self.tier),
+                local: local_shadow::Atlas::new_with_edge(d, &game.project, self.tier, self.render_budgets.local_shadow_atlas),
                 // A new world has new casters, so its distant cascades start empty.
                 distant: distant_shadow::Distant::new(d, self.steady.distant.image.width),
                 lamps: crate::lamps::Lamps::new(&game.project),

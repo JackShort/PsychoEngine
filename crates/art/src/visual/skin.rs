@@ -279,8 +279,8 @@ pub const COMPACT_INFLUENCES: usize = 4;
 pub const SKIN8_MAGIC: [u8; 4] = *b"SKN8";
 /// Binary schema version for [`Skin8Sidecar`].
 pub const SKIN8_VERSION: u32 = 1;
-const MAX_SIDECAR_PIECES: usize = 1024;
-const MAX_SIDECAR_VERTICES: usize = 2_000_000;
+const MAX_SIDECAR_PIECES: usize = 1_048_576;
+const MAX_SIDECAR_VERTICES: usize = 256_000_000;
 const MAX_SIDECAR_NAME_LEN: usize = 256;
 
 /// Up to 8 normalized bone influences for a single vertex, ordered by descending

@@ -152,7 +152,6 @@ fn compare_sweep(l:&Value,r:&Value,mismatches:&mut Vec<&'static str>)->Value{
 }
 fn external_png(db:&Db,rel:&str)->Result<(Image,Value)>{
     let path=project::local(&db.root,rel)?;
-    ensure!(fs::metadata(&path)?.len()<=24*1024*1024,"reference PNG exceeds 24 MiB");
     let data=fs::read(&path)?;
     let image=Image::decode(&data)?;
     let meta=json!({"operation":"external.reference","path":rel,"sha256":world::digest(&data)});

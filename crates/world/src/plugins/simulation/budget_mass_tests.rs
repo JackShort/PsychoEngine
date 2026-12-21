@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn per_method_fuel_is_reserved_charged_and_enforced() {
     let mut p = counter();
-    p.manifest.limits.fuel = 2_500_000;
+    p.manifest.limits.fuel = MAX_FUEL;
     let calls = |n| json!({"calls":vec![json!({"tick":1,"method":"peek","args":{"delta":2}});n]});
     assert!(
-        p.test_simulation("meter", &calls(7))
+        p.test_simulation("meter", &calls(5))
             .unwrap_err()
             .contains("reserved fuel")
     );
@@ -31,7 +31,7 @@ fn per_method_fuel_is_reserved_charged_and_enforced() {
             .unwrap_err()
             .contains("64 calls")
     );
-    for cap in [0, 2_500_001] {
+    for cap in [0, MAX_FUEL + 1] {
         set(&mut p, cap);
         assert!(
             p.test_simulation("meter", &calls(1))
@@ -204,7 +204,7 @@ fn project_limits_compose_and_cannot_raise_releases() {
     for i in 0..9 {
         play.plugins.insert(format!("unit-{i}"), p.clone());
     }
-    assert!(Plan::compile(&play).unwrap_err().contains("16000000"));
+    assert!(Plan::compile(&play).unwrap_err().contains(&MAX_PHASE_FUEL.to_string()));
     for i in 0..9 {
         play.set_plugin_budget(
             &format!("unit-{i}"),
@@ -246,7 +246,7 @@ fn project_limits_compose_and_cannot_raise_releases() {
 #[test]
 fn project_method_fuel_applies_at_reservation_and_during_execution() {
     let mut p = counter();
-    p.manifest.limits.fuel = 4_000_000;
+    p.manifest.limits.fuel = MAX_FUEL;
     let policy = |n| FuelBudget {
         method_fuel: Map::from([("peek".to_owned(), n)]),
         ..Default::default()
@@ -263,13 +263,14 @@ fn project_method_fuel_applies_at_reservation_and_during_execution() {
             .unwrap_err()
             .contains("fuel")
     );
+    let per_call = MAX_PHASE_FUEL / 64;
     assert!(
-        p.test_simulation_with_budget("observe", &case, Some(&policy(251_000)))
+        p.test_simulation_with_budget("observe", &case, Some(&policy(per_call + 1)))
             .unwrap_err()
             .contains("reserved")
     );
     assert!(
-        p.test_simulation_with_budget("observe", &case, Some(&policy(250_000)))
+        p.test_simulation_with_budget("observe", &case, Some(&policy(per_call)))
             .is_ok()
     );
 }
@@ -290,5 +291,5 @@ fn encoded_capacity_is_checked_before_any_module_is_loaded() {
         .unwrap()
         .wasm
         .push_str("aaaa");
-    assert!(Plan::compile(&play).unwrap_err().contains("4194304"));
+    assert!(Plan::compile(&play).unwrap_err().contains(&MAX_ENCODED.to_string()));
 }
