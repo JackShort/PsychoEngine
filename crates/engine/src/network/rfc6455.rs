@@ -801,31 +801,72 @@ pub(crate) fn connect_ws(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<(ClientStream, Vec<u8>)> {
+    connect_ws_with_tls(url, extra_headers, timeout, None)
+}
+
+/// Connect to a `ws://` or `wss://` endpoint with an optional custom `rustls::ClientConfig`
+/// (for private/self-signed CA roots in tests or private deployments).
+pub(crate) fn connect_ws_with_tls(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+    custom_tls: Option<Arc<rustls::ClientConfig>>,
+) -> Result<(ClientStream, Vec<u8>)> {
     let parsed = WsUrl::parse(url)?;
-    let addr = (parsed.host.as_str(), parsed.port)
+    let addrs: Vec<std::net::SocketAddr> = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .with_context(|| format!("cannot resolve {}", parsed.host))?
-        .next()
-        .context("no address resolved for WebSocket host")?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout)
-        .with_context(|| format!("cannot connect to {}:{}", parsed.host, parsed.port))?;
+        .collect();
+    ensure!(
+        !addrs.is_empty(),
+        "no address resolved for WebSocket host"
+    );
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let tcp = match connected {
+        Some(stream) => stream,
+        None => {
+            let err = last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "cannot connect")
+            });
+            return Err(err)
+                .with_context(|| format!("cannot connect to {}:{}", parsed.host, parsed.port));
+        }
+    };
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
     let mut stream = if parsed.tls {
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .context("tls protocol versions")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = match custom_tls {
+            Some(cfg) => cfg,
+            None => {
+                let roots = rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                );
+                #[allow(deprecated)]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                Arc::new(
+                    rustls::ClientConfig::builder_with_provider(provider)
+                        .with_safe_default_protocol_versions()
+                        .context("tls protocol versions")?
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                )
+            }
+        };
         let server_name = rustls_pki_types::ServerName::try_from(parsed.host.clone())
             .map_err(|_| anyhow::anyhow!("invalid TLS server name {}", parsed.host))?;
-        let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
+        let conn = rustls::ClientConnection::new(config, server_name)
             .context("tls handshake setup failed")?;
         ClientStream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
     } else {

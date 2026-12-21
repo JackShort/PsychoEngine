@@ -26,10 +26,10 @@ use std::{
 };
 use wtransport::{Endpoint as Quic, Identity, ServerConfig, VarInt};
 
-/// Sessions with a completed handshake (scaled for 64+ seat rooms + spectators).
-pub(super) const MAX_SESSIONS: usize = 128;
+/// Sessions with a completed handshake (scaled for 254-seat rooms/proxies + spectators).
+pub(super) const MAX_SESSIONS: usize = 320;
 /// Sessions plus handshakes in progress.
-const MAX_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS: usize = 512;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session whose path went dead is dropped after this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);

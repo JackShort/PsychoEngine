@@ -13,15 +13,16 @@ PsychoEngine's networking is stacked in two compatible layers:
          ▼                                       ▼
   ┌──────────────────────────────────────────────────────┐
   │  ProxyServer (`pe proxy` / `mesh/proxy_server.rs`)   │
-  │  • RFC 6455 WS + HTTP /health & /status              │
+  │  • RFC 6455 WS/WSS + HTTP/HTTPS /health & /status    │
+  │  • WebTransport UDP datagrams (`0xB1`/`0xB2` fast)   │
   │  • Bijective GlobalNetId <-> u32 wire ID table       │
   │  • Epoch-fenced multi-shard SlabFrame merge          │
   │  • Unified visibility, hierarchy, budget & 0xB1 out  │
   │  • Transparent seat input routing across migrations  │
   └───────────────┬──────────────────────┬───────────────┘
-                  │ SlabFrames & Inputs  │
+                  │ SlabFrames & Inputs  │ (optional mTLS)
          ┌────────▼────────┐    ┌────────▼────────┐
-         │ Shard A         │◄──►│ Shard B         │  ◄── Framed TCP S2S (`mesh/transport.rs`)
+         │ Shard A         │◄──►│ Shard B         │  ◄── Framed TCP / mTLS S2S (`mesh/transport.rs`)
          │ `pe mesh shard` │    │ `pe mesh shard` │      1-cell kinematic border ghosts, atomic
          └────────┬────────┘    └────────┬────────┘      handoff, CrossShardIntents, split drains
                   └──────────┬───────────┘
@@ -35,15 +36,23 @@ PsychoEngine's networking is stacked in two compatible layers:
 Set `PSYCHO_MESH_TOKEN` (or pass `--token SECRET`) to authenticate all S2S links with constant-time `Hello`/`Welcome` verification.
 
 ```sh
-# 1. Start the topology coordinator & SQLite failover daemon
-pe mesh coordinator --bind 127.0.0.1:7000 --token "$PSYCHO_MESH_TOKEN" --db mesh.sqlite --cell-size 64
+# 1. Start the topology coordinator & SQLite failover daemon (add --s2s-tls-* for mTLS)
+pe mesh coordinator --bind 127.0.0.1:7000 --token "$PSYCHO_MESH_TOKEN" --db mesh.sqlite --cell-size 64 \
+  [--s2s-tls-cert coord.crt --s2s-tls-key coord.key --s2s-tls-ca ca.crt]
 
-# 2. Start two adjacent cell-partitioned shards
+# 2. Start adjacent cell-partitioned shards + an optional hot-standby shard
 pe mesh shard --project ./my-game --shard 0 --bounds -1,0,-1:-1,0,1 --bind 127.0.0.1:7100 --coordinator 127.0.0.1:7000
 pe mesh shard --project ./my-game --shard 1 --bounds  0,0,-1:0,0,1  --bind 127.0.0.1:7101 --coordinator 127.0.0.1:7000
+pe mesh shard --project ./my-game --shard 2 --standby               --bind 127.0.0.1:7102 --coordinator 127.0.0.1:7000
 
-# 3. Start the browser-facing Edge Replication Proxy (alias: `pe proxy`)
-pe proxy --bind 0.0.0.0:7777 --coordinator 127.0.0.1:7000 --radius 128 --byte-budget 4096
+# 3. Start the Edge Replication Proxy with native WSS TLS, S2S mTLS, and WebTransport UDP datagrams
+pe proxy --bind 0.0.0.0:7777 --coordinator 127.0.0.1:7000 --radius 128 --byte-budget 4096 \
+  [--tls-cert edge.crt --tls-key edge.key] \
+  [--s2s-tls-cert proxy.crt --s2s-tls-key proxy.key --s2s-tls-ca ca.crt] \
+  [--datagram --datagram-bind 0.0.0.0:7777]
+
+# 4. Run the multi-process 200+ seat soak benchmark (real OS processes + hot-split + crash failover)
+pe mesh soak --seats 204 --duration-seconds 5 --tick-hz 60
 ```
 
 ## Components
@@ -56,7 +65,8 @@ pe proxy --bind 0.0.0.0:7777 --coordinator 127.0.0.1:7000 --radius 128 --byte-bu
 | `crates/engine/src/network/mesh/shard.rs` & `shard_server.rs` | `MeshShard` + live `ShardServer`: `world::Run` + `TickSlab` simulation loop, 1-cell border halo ghosts mirrored into physics, `2.5 m` hysteresis handoffs with in-flight input buffering and rollback, active `RebalancePlan::Split` drains, `RecoverEntities` failover hydration, and periodic SQLite checkpoints. |
 | `crates/engine/src/network/mesh/proxy.rs` & `proxy_server.rs` | `MeshProxy` + live `ProxyServer`: RFC 6455 WebSocket + HTTP `/health` & `/status`, stable `GlobalNetId <-> u32` client wire IDs, `(authority_epoch DESC, authoritative DESC, owner_shard ASC)` conflict resolution, visibility redaction, starvation-fair byte budgets, `0xB1` output, and transparent seat input routing. |
 | `crates/engine/src/network/mesh/coordinator.rs` & `coordinator_server.rs` | `MeshCoordinator`, SQLite `MeshStore`, and live `CoordinatorServer`: disjoint topology enforcement, heatmap-balanced hot-cell splits & cold-cell merges, checkpoint storage, and automated heartbeat-timeout shard crash failover onto idle standbys or healthy neighbors. |
-| `crates/engine/src/network/mesh/transport.rs` & `cli.rs` | Framed TCP `MeshListener` / `MeshConnection` / `MeshWriter` with constant-time auth and bounded 4 MiB frames, plus `pe mesh` / `pe proxy` CLI parsing and signal-driven shutdown. |
+| `crates/engine/src/network/mesh/transport.rs`, `tls.rs` & `cli.rs` | Framed TCP & mutual TLS (`rustls`) `MeshListener` / `MeshConnection` / `MeshStream` with constant-time auth and bounded 4 MiB frames, plus `pe mesh` / `pe proxy` / `pe mesh soak` CLI entrypoints. |
+| `crates/engine/src/network/mesh/soak.rs` & `tests/mesh_soak.rs` | Multi-process 200+ seat soak benchmark harness spawning real `pe mesh` OS processes under sustained client load, live hot-splits, and shard process kills, reporting p50/p95 frame intervals and proxy Mbps bandwidth. |
 
 ## Verification
 
@@ -65,4 +75,5 @@ cargo test --locked -p world --lib network_view
 cargo test --locked -p engine --lib network::mesh
 cargo test --locked -p engine --lib network::relevancy
 cargo test --locked -p engine --lib network::room
+cargo test --locked -p engine --test mesh_soak -- --nocapture
 ```

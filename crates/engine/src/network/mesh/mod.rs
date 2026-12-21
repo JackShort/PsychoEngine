@@ -10,6 +10,8 @@ pub mod proxy;
 pub mod proxy_server;
 pub mod shard;
 pub mod shard_server;
+pub mod soak;
+pub mod tls;
 pub mod transport;
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use super::{
     protocol::{
         CellBounds, MeshMessage, MeshTopology, RebalancePlan, ShardAssignment, ShardHealth, ShardId,
     },
+    tls::MeshServerTls,
     transport::{MeshConnection, MeshListener},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -23,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(200);
+const ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ACCEPTS_PER_TICK: usize = 32;
 const MAX_MESSAGES_PER_PEER_PER_TICK: usize = 64;
 
@@ -37,6 +38,7 @@ pub struct CoordinatorServerConfig {
     pub rebalance_policy: RebalancePolicy,
     pub heartbeat_timeout: Duration,
     pub poll_interval: Duration,
+    pub s2s_tls: Option<MeshServerTls>,
 }
 
 impl Default for CoordinatorServerConfig {
@@ -53,6 +55,7 @@ impl Default for CoordinatorServerConfig {
             rebalance_policy: RebalancePolicy::default(),
             heartbeat_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(5),
+            s2s_tls: None,
         }
     }
 }
@@ -69,6 +72,8 @@ pub struct CoordinatorStatus {
     pub rebalances_applied: u64,
     pub failovers_completed: u64,
     pub checkpoints_stored: u64,
+    #[serde(default)]
+    pub s2s_tls_enabled: bool,
 }
 
 struct SharedCoordinatorState {
@@ -229,8 +234,13 @@ pub fn start_coordinator_server(config: CoordinatorServerConfig) -> Result<Coord
         store.save_topology(&topology, 0)?;
     }
 
-    let listener = MeshListener::bind(&config.bind_addr, &config.token, topology.clone())
-        .with_context(|| format!("bind mesh coordinator on {}", config.bind_addr))?;
+    let listener = MeshListener::bind_with_tls(
+        &config.bind_addr,
+        &config.token,
+        topology.clone(),
+        config.s2s_tls.clone(),
+    )
+    .with_context(|| format!("bind mesh coordinator on {}", config.bind_addr))?;
     let local_addr = listener.local_addr()?;
 
     let initial_status = CoordinatorStatus {
@@ -242,6 +252,7 @@ pub fn start_coordinator_server(config: CoordinatorServerConfig) -> Result<Coord
         rebalances_applied: 0,
         failovers_completed: 0,
         checkpoints_stored: 0,
+        s2s_tls_enabled: listener.is_tls(),
     };
 
     let shared = Arc::new(Mutex::new(SharedCoordinatorState {
@@ -1072,6 +1083,7 @@ impl CoordinatorRuntime {
             rebalances_applied: self.rebalances_applied,
             failovers_completed: self.failovers_completed,
             checkpoints_stored: self.checkpoints_stored,
+            s2s_tls_enabled: self.listener.is_tls(),
         };
 
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1325,6 +1337,7 @@ mod tests {
             rebalance_policy: RebalancePolicy::default(),
             heartbeat_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(2),
+            s2s_tls: None,
         }) {
             Ok(h) => h,
             Err(err) if !is_loopback_permitted(&err) => return,
@@ -1524,6 +1537,7 @@ mod tests {
             rebalance_policy: RebalancePolicy::default(),
             heartbeat_timeout: Duration::from_millis(350),
             poll_interval: Duration::from_millis(2),
+            s2s_tls: None,
         }) {
             Ok(h) => h,
             Err(err) if !is_loopback_permitted(&err) => return,
@@ -1703,6 +1717,7 @@ mod tests {
             rebalance_policy: RebalancePolicy::default(),
             heartbeat_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(2),
+            s2s_tls: None,
         }) {
             Ok(h) => h,
             Err(err) if !is_loopback_permitted(&err) => return,
@@ -1756,6 +1771,7 @@ mod tests {
             rebalance_policy: RebalancePolicy::default(),
             heartbeat_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(2),
+            s2s_tls: None,
         })
         .expect("start_coordinator_server #2");
         assert_eq!(handle2.topology(), persisted_topo);

@@ -22,6 +22,7 @@ use super::{
         DEFAULT_HALO_CELLS, DEFAULT_HYSTERESIS_M, EntityOwnership, MeshShard, MeshShardConfig,
     },
     snapshot_from_world_subtree,
+    tls::MeshS2sTls,
     transport::{MeshConnection, MeshListener},
     world_subtree_from_snapshot,
 };
@@ -54,9 +55,9 @@ use world::{
     valid_id,
 };
 
-const ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(50);
+const ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 const COORDINATOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const NEIGHBOR_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const NEIGHBOR_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
 const IDLE_POLL_SLEEP: Duration = Duration::from_millis(2);
 const MAX_ACCEPTS_PER_POLL: usize = 16;
@@ -84,6 +85,7 @@ pub struct ShardServerConfig {
     pub hysteresis_m: f32,
     pub halo_cells: i32,
     pub initial_actor_seats: BTreeMap<String, u8>,
+    pub s2s_tls: Option<MeshS2sTls>,
 }
 
 impl ShardServerConfig {
@@ -110,6 +112,7 @@ impl ShardServerConfig {
             hysteresis_m: DEFAULT_HYSTERESIS_M,
             halo_cells: DEFAULT_HALO_CELLS,
             initial_actor_seats: BTreeMap::new(),
+            s2s_tls: None,
         }
     }
 }
@@ -368,6 +371,7 @@ struct ShardRuntime {
     local_addr: SocketAddr,
     token: String,
     coordinator_addr: Option<String>,
+    s2s_tls: Option<MeshS2sTls>,
     project: Project,
     tick_interval: Duration,
     health_interval_ticks: u32,
@@ -423,13 +427,18 @@ pub fn start_shard_server(config: ShardServerConfig) -> Result<ShardHandle> {
         topology.cell_size = 64.0;
     }
 
-    let mut listener = MeshListener::bind(&config.bind_addr, &config.token, topology.clone())
-        .with_context(|| {
-            format!(
-                "bind mesh shard {:?} on {}",
-                config.shard_id, config.bind_addr
-            )
-        })?;
+    let mut listener = MeshListener::bind_with_tls(
+        &config.bind_addr,
+        &config.token,
+        topology.clone(),
+        config.s2s_tls.as_ref().map(|t| t.server.clone()),
+    )
+    .with_context(|| {
+        format!(
+            "bind mesh shard {:?} on {}",
+            config.shard_id, config.bind_addr
+        )
+    })?;
     let local_addr = listener.local_addr()?;
 
     if let Some(assign) = topology.shards.get_mut(&config.shard_id)
@@ -446,12 +455,13 @@ pub fn start_shard_server(config: ShardServerConfig) -> Result<ShardHandle> {
         .filter(|s| !s.is_empty())
     {
         let sender = format!("shard-{}@{}", config.shard_id.0, local_addr);
-        let (conn, welcome_topo) = MeshConnection::connect(
+        let (conn, welcome_topo) = MeshConnection::connect_with_tls(
             coord_addr,
             sender,
             Some(config.shard_id),
             &config.token,
             COORDINATOR_CONNECT_TIMEOUT,
+            config.s2s_tls.as_ref().map(|t| &t.client),
         )
         .with_context(|| {
             format!(
@@ -563,6 +573,7 @@ pub fn start_shard_server(config: ShardServerConfig) -> Result<ShardHandle> {
                 local_addr,
                 token: config.token,
                 coordinator_addr: config.coordinator_addr,
+                s2s_tls: config.s2s_tls,
                 project: config.project,
                 tick_interval: config.tick_interval,
                 health_interval_ticks: config.health_interval_ticks,
@@ -789,12 +800,13 @@ impl ShardRuntime {
             return;
         }
         let sender = format!("shard-{}@{}", self.shard_id.0, self.local_addr);
-        match MeshConnection::connect(
+        match MeshConnection::connect_with_tls(
             &coord_addr,
             sender,
             Some(self.shard_id),
             &self.token,
             NEIGHBOR_CONNECT_TIMEOUT,
+            self.s2s_tls.as_ref().map(|t| &t.client),
         ) {
             Ok((conn, welcome_topo)) => {
                 self.coordinator_conn = Some(conn);
@@ -2521,12 +2533,13 @@ impl ShardRuntime {
             .with_context(|| format!("no routable address for shard {target:?} in topology"))?;
 
         let sender = format!("shard-{}@{}", self.shard_id.0, self.local_addr);
-        let (mut conn, welcome_topo) = match MeshConnection::connect(
+        let (mut conn, welcome_topo) = match MeshConnection::connect_with_tls(
             &addr,
             sender,
             Some(self.shard_id),
             &self.token,
             NEIGHBOR_CONNECT_TIMEOUT,
+            self.s2s_tls.as_ref().map(|t| &t.client),
         ) {
             Ok(pair) => {
                 self.neighbor_retry_at.remove(&target);
@@ -3305,5 +3318,294 @@ return { step }
 
         shard0.shutdown();
         shard1.shutdown();
+    }
+
+    #[test]
+    fn live_coordinator_and_two_shards_full_mtls_border_ghost_and_handoff() {
+        use super::super::{
+            coordinator_server::{CoordinatorServerConfig, start_coordinator_server},
+            tls::{MeshClientTls, test_certs::generate_test_mtls_bundle},
+        };
+
+        let bundle = generate_test_mtls_bundle("mesh-e2e");
+        let coord_mtls = bundle.s2s_mtls();
+        let shard_mtls = bundle.s2s_mtls();
+        let proxy_client_tls = bundle.s2s_client_mtls();
+        let rogue_client_tls = MeshClientTls::from_pem_files(&bundle.rogue_client_files())
+            .expect("load rogue client TLS");
+
+        let (project, code) = build_seam_crossing_project();
+        let token = "live-mtls-mesh-secret";
+
+        // Shard 0 owns x in [-128, 0); Shard 1 owns x in [0, 128) (cell_size = 32 m).
+        let bounds0 = CellBounds::new([-4, -1, -4], [-1, 1, 4]);
+        let bounds1 = CellBounds::new([0, -1, -4], [3, 1, 4]);
+        let initial_topo = MeshTopology {
+            version: 1,
+            cell_size: 32.0,
+            shards: BTreeMap::from([
+                (
+                    ShardId(0),
+                    ShardAssignment {
+                        shard: ShardId(0),
+                        bounds: bounds0,
+                        address: "127.0.0.1:0".into(),
+                        epoch: 1,
+                    },
+                ),
+                (
+                    ShardId(1),
+                    ShardAssignment {
+                        shard: ShardId(1),
+                        bounds: bounds1,
+                        address: "127.0.0.1:0".into(),
+                        epoch: 1,
+                    },
+                ),
+            ]),
+        };
+
+        // 1. Start CoordinatorServer with mTLS required (disable cold-merge so both shards stay partitioned).
+        let mut policy = super::super::coordinator::RebalancePolicy::default();
+        policy.merge_seats = 0;
+        policy.merge_entities = 0;
+        policy.merge_tick_ms = 0.0;
+        let coord = match start_coordinator_server(CoordinatorServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            token: token.into(),
+            initial_topology: initial_topo.clone(),
+            rebalance_policy: policy,
+            poll_interval: Duration::from_millis(2),
+            s2s_tls: Some(coord_mtls.server),
+            ..CoordinatorServerConfig::default()
+        }) {
+            Ok(h) => h,
+            Err(err) if loopback_denied(&err) => return,
+            Err(err) => panic!("start mTLS coordinator failed: {err:#}"),
+        };
+        assert!(
+            coord.status().s2s_tls_enabled,
+            "coordinator status must report s2s_tls_enabled = true"
+        );
+        let coord_addr = coord.addr().to_string();
+
+        // Plaintext and rogue-cert peers must be rejected by the mTLS coordinator.
+        assert!(
+            MeshConnection::connect(
+                &coord_addr,
+                "plain-client",
+                None,
+                token,
+                Duration::from_secs(2),
+            )
+            .is_err(),
+            "mTLS coordinator must reject plaintext S2S peer"
+        );
+        assert!(
+            MeshConnection::connect_with_tls(
+                &coord_addr,
+                "rogue-client",
+                None,
+                token,
+                Duration::from_secs(2),
+                Some(&rogue_client_tls),
+            )
+            .is_err(),
+            "mTLS coordinator must reject rogue-CA client certificate"
+        );
+
+        // Connect an mTLS proxy observer to the coordinator to verify SeatOwnerChanged relay.
+        let (mut coord_proxy, _) = MeshConnection::connect_with_tls(
+            &coord_addr,
+            "mtls-coord-proxy",
+            None,
+            token,
+            Duration::from_secs(3),
+            Some(&proxy_client_tls),
+        )
+        .expect("connect mTLS proxy to coordinator");
+        assert!(coord_proxy.is_tls());
+
+        // 2. Start Shard 0 and Shard 1 with full mTLS enabled, discovering each other through the coordinator.
+        let mut cfg0 = ShardServerConfig::new(
+            ShardId(0),
+            "127.0.0.1:0",
+            token,
+            initial_topo.clone(),
+            project.clone(),
+        );
+        cfg0.coordinator_addr = Some(coord_addr.clone());
+        cfg0.compiled_rules = Some(code.clone());
+        cfg0.tick_interval = Duration::from_millis(8);
+        cfg0.health_interval_ticks = 8;
+        cfg0.checkpoint_interval_ticks = 12;
+        cfg0.hysteresis_m = 2.5;
+        cfg0.halo_cells = 1;
+        cfg0.initial_actor_seats.insert("hero".into(), 0);
+        cfg0.s2s_tls = Some(shard_mtls.clone());
+
+        let shard0 = match start_shard_server(cfg0) {
+            Ok(h) => h,
+            Err(err) if loopback_denied(&err) => {
+                coord.shutdown();
+                return;
+            }
+            Err(err) => panic!("start mTLS shard 0 failed: {err:#}"),
+        };
+
+        let mut cfg1 = ShardServerConfig::new(
+            ShardId(1),
+            "127.0.0.1:0",
+            token,
+            initial_topo,
+            project,
+        );
+        cfg1.coordinator_addr = Some(coord_addr);
+        cfg1.compiled_rules = Some(code);
+        cfg1.tick_interval = Duration::from_millis(8);
+        cfg1.health_interval_ticks = 8;
+        cfg1.checkpoint_interval_ticks = 12;
+        cfg1.hysteresis_m = 2.5;
+        cfg1.halo_cells = 1;
+        cfg1.s2s_tls = Some(shard_mtls);
+
+        let shard1 = match start_shard_server(cfg1) {
+            Ok(h) => h,
+            Err(err) if loopback_denied(&err) => {
+                shard0.shutdown();
+                coord.shutdown();
+                return;
+            }
+            Err(err) => panic!("start mTLS shard 1 failed: {err:#}"),
+        };
+
+        // Wait for both shards to register with the coordinator, receive each other's live addresses,
+        // and persist at least one checkpoint over mTLS.
+        let coord_synced = wait_until(Duration::from_secs(5), || {
+            let st = coord.status();
+            let topo = coord.topology();
+            st.s2s_tls_enabled
+                && st.connected_shards == vec![ShardId(0), ShardId(1)]
+                && st.checkpoints_stored >= 1
+                && topo
+                    .shards
+                    .get(&ShardId(0))
+                    .is_some_and(|a| a.address == shard0.addr().to_string())
+                && topo
+                    .shards
+                    .get(&ShardId(1))
+                    .is_some_and(|a| a.address == shard1.addr().to_string())
+        });
+        assert!(
+            coord_synced,
+            "expected both mTLS shards to register and checkpoint with coordinator: status={:?} topo={:?}",
+            coord.status(),
+            coord.topology()
+        );
+
+        // 3. Verify shard-to-shard mTLS border-ghost replication from Shard 0 to Shard 1.
+        let ghost_synced = wait_until(Duration::from_secs(5), || {
+            shard1.status().ghost_entities >= 1
+                && shard1.tracked_ghosts().is_ok_and(|g| g.contains("hero"))
+        });
+        assert!(
+            ghost_synced,
+            "expected Shard 1 to mirror hero border ghost over mTLS: s0={:?} s1={:?}",
+            shard0.status(),
+            shard1.status()
+        );
+        let ghost_pos = shard1.snapshot_actors().unwrap()["hero"];
+        assert!(
+            (ghost_pos[0] - (-2.0)).abs() < 0.25,
+            "unexpected mTLS border ghost position: {ghost_pos:?}"
+        );
+
+        // Verify Shard 0 rejects rogue-cert mTLS peer.
+        assert!(
+            MeshConnection::connect_with_tls(
+                &shard0.addr().to_string(),
+                "rogue-proxy",
+                None,
+                token,
+                Duration::from_secs(2),
+                Some(&rogue_client_tls),
+            )
+            .is_err(),
+            "mTLS shard listener must reject rogue-CA client certificate"
+        );
+
+        // 4. Drive hero across the x = 0 seam (+2.5 m hysteresis) over mTLS and verify atomic handoff.
+        let (mut shard0_proxy, _) = MeshConnection::connect_with_tls(
+            &shard0.addr().to_string(),
+            "mtls-shard0-proxy",
+            None,
+            token,
+            Duration::from_secs(3),
+            Some(&proxy_client_tls),
+        )
+        .expect("connect mTLS proxy to shard 0");
+        assert!(shard0_proxy.is_tls());
+        shard0_proxy
+            .send(&MeshMessage::ProxySubscribe {
+                proxy_id: "mtls-shard0-proxy".into(),
+                shards: vec![ShardId(0)],
+            })
+            .unwrap();
+        shard0_proxy
+            .send(&MeshMessage::SeatInput(ForwardedInput {
+                seat: 0,
+                sequence: 1,
+                tick: 1,
+                payload: json!({ "move": [1.0, 0.0, 0.0] }),
+            }))
+            .unwrap();
+
+        let handed_off = wait_until(Duration::from_secs(5), || {
+            shard0.status().handoffs_completed >= 1 && shard1.status().handoffs_received >= 1
+        });
+        assert!(
+            handed_off,
+            "expected live mTLS seam handoff from Shard 0 to Shard 1: s0={:?} s1={:?}",
+            shard0.status(),
+            shard1.status()
+        );
+
+        let s1_owned = shard1.owned_actor_ids().unwrap();
+        assert!(
+            s1_owned.contains("hero") && s1_owned.contains("pack"),
+            "Shard 1 must own hero + mounted child pack after mTLS handoff: {s1_owned:?}"
+        );
+        let s0_owned = shard0.owned_actor_ids().unwrap();
+        assert!(
+            !s0_owned.contains("hero") && !s0_owned.contains("pack"),
+            "Shard 0 must release hero + pack after mTLS handoff: {s0_owned:?}"
+        );
+
+        // Verify SeatOwnerChanged propagated over mTLS through Coordinator -> Proxy.
+        let mut saw_coord_seat_change = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_coord_seat_change {
+            match coord_proxy.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some(MeshMessage::SeatOwnerChanged {
+                    seat: 0,
+                    new_owner: ShardId(1),
+                    epoch,
+                    ..
+                })) => {
+                    assert!(epoch >= 2);
+                    saw_coord_seat_change = true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_coord_seat_change,
+            "expected Coordinator to relay SeatOwnerChanged(seat=0 -> Shard 1) over mTLS"
+        );
+
+        shard0.shutdown();
+        shard1.shutdown();
+        coord.shutdown();
     }
 }

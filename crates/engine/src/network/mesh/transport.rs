@@ -1,8 +1,11 @@
-//! Server-to-server framed mesh transport over TCP with auth handshake and bounded queues.
+//! Server-to-server framed mesh transport over TCP (or TLS/mTLS) with auth handshake and bounded queues.
 
-use super::protocol::{
-    MAX_MESH_FRAME_BYTES, MESH_PROTOCOL_VERSION, MeshMessage, MeshTopology, ShardId,
-    decode_mesh_frame, encode_mesh_frame,
+use super::{
+    protocol::{
+        MAX_MESH_FRAME_BYTES, MESH_PROTOCOL_VERSION, MeshMessage, MeshTopology, ShardId,
+        decode_mesh_frame, encode_mesh_frame,
+    },
+    tls::{MeshClientTls, MeshServerTls, MeshStream},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -36,11 +39,13 @@ impl Drop for NonblockingGuard<'_> {
     }
 }
 
-/// Framed S2S TCP listener performing protocol-version and constant-time token authentication.
+/// Framed S2S TCP/TLS listener performing optional TLS/mTLS upgrade plus protocol-version
+/// and constant-time token authentication.
 pub struct MeshListener {
     listener: TcpListener,
     expected_token: String,
     topology: MeshTopology,
+    tls: Option<MeshServerTls>,
 }
 
 impl MeshListener {
@@ -49,13 +54,27 @@ impl MeshListener {
         expected_token: impl Into<String>,
         topology: MeshTopology,
     ) -> Result<Self> {
+        Self::bind_with_tls(addr, expected_token, topology, None)
+    }
+
+    pub fn bind_with_tls(
+        addr: &str,
+        expected_token: impl Into<String>,
+        topology: MeshTopology,
+        tls: Option<MeshServerTls>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(addr)
             .with_context(|| format!("bind mesh TCP listener on {addr}"))?;
         Ok(Self {
             listener,
             expected_token: expected_token.into(),
             topology,
+            tls,
         })
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -70,8 +89,9 @@ impl MeshListener {
         self.topology = topology;
     }
 
-    /// Accept one incoming TCP peer, authenticate `MeshMessage::Hello`, send `MeshMessage::Welcome`,
-    /// and return `(connection, sender_name, optional_shard_id)`.
+    /// Accept one incoming TCP peer, perform optional TLS/mTLS upgrade, authenticate
+    /// `MeshMessage::Hello`, send `MeshMessage::Welcome`, and return
+    /// `(connection, sender_name, optional_shard_id)`.
     pub fn accept_handshake(
         &self,
         timeout: Duration,
@@ -100,7 +120,49 @@ impl MeshListener {
         };
         drop(_guard);
 
-        let mut conn = MeshConnection::from_stream(stream);
+        self.finish_accept_handshake(stream, deadline)
+    }
+
+    /// Non-blocking check for one incoming TCP peer: returns `Ok(None)` immediately if no
+    /// connection is queued, otherwise performs the optional TLS/mTLS upgrade and
+    /// `Hello`/`Welcome` handshake within `handshake_timeout`.
+    pub fn try_accept_handshake(
+        &self,
+        handshake_timeout: Duration,
+    ) -> Result<Option<(MeshConnection, String, Option<ShardId>)>> {
+        self.listener.set_nonblocking(true)?;
+        let _guard = NonblockingGuard(&self.listener);
+        let stream = match self.listener.accept() {
+            Ok((stream, _peer)) => {
+                stream.set_nonblocking(false)?;
+                let _ = stream.set_nodelay(true);
+                stream
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        drop(_guard);
+
+        let deadline = Instant::now() + handshake_timeout;
+        self.finish_accept_handshake(stream, deadline).map(Some)
+    }
+
+    fn finish_accept_handshake(
+        &self,
+        stream: TcpStream,
+        deadline: Instant,
+    ) -> Result<(MeshConnection, String, Option<ShardId>)> {
+        let mesh_stream = match &self.tls {
+            Some(tls) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(!remaining.is_zero(), "timed out awaiting mesh TLS handshake");
+                MeshStream::accept_tls(stream, tls, remaining)?
+            }
+            None => MeshStream::plain(stream),
+        };
+
+        let mut conn = MeshConnection::from_stream(mesh_stream);
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(hello) = conn.recv_timeout(remaining)? else {
             bail!("timed out awaiting MeshMessage::Hello handshake");
@@ -137,90 +199,24 @@ impl MeshListener {
 
         Ok((conn, sender, shard))
     }
-
-    /// Non-blocking check for one incoming TCP peer: returns `Ok(None)` immediately if no
-    /// connection is queued, otherwise performs the `Hello`/`Welcome` handshake within
-    /// `handshake_timeout`.
-    pub fn try_accept_handshake(
-        &self,
-        handshake_timeout: Duration,
-    ) -> Result<Option<(MeshConnection, String, Option<ShardId>)>> {
-        self.listener.set_nonblocking(true)?;
-        let _guard = NonblockingGuard(&self.listener);
-        let stream = match self.listener.accept() {
-            Ok((stream, _peer)) => {
-                stream.set_nonblocking(false)?;
-                let _ = stream.set_nodelay(true);
-                stream
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        drop(_guard);
-
-        let deadline = Instant::now() + handshake_timeout;
-        let mut conn = MeshConnection::from_stream(stream);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Some(hello) = conn.recv_timeout(remaining)? else {
-            bail!("timed out awaiting MeshMessage::Hello handshake");
-        };
-        let MeshMessage::Hello {
-            sender,
-            shard,
-            token,
-            protocol_version,
-        } = hello
-        else {
-            bail!("expected MeshMessage::Hello during handshake");
-        };
-        ensure!(
-            protocol_version == MESH_PROTOCOL_VERSION,
-            "mesh handshake protocol version mismatch: expected {MESH_PROTOCOL_VERSION}, got {protocol_version}"
-        );
-        ensure!(
-            ct_eq(token.as_bytes(), self.expected_token.as_bytes()),
-            "mesh handshake authentication failed: invalid token"
-        );
-        let write_remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        conn.stream.set_write_timeout(Some(write_remaining))?;
-        conn.send(&MeshMessage::Welcome {
-            topology: self.topology.clone(),
-        })?;
-        let _ = conn.stream.set_write_timeout(None);
-        let _ = conn.stream.set_read_timeout(None);
-        Ok(Some((conn, sender, shard)))
-    }
 }
 
-/// Write-half handle cloned from a `MeshConnection` for concurrent sending without blocking reads.
-pub struct MeshWriter {
-    stream: TcpStream,
-}
-
-impl MeshWriter {
-    pub fn send(&mut self, msg: &MeshMessage) -> Result<()> {
-        let frame = encode_mesh_frame(msg)?;
-        self.stream.write_all(&frame)?;
-        self.stream.flush()?;
-        Ok(())
-    }
-}
-
-/// Authenticated framed TCP link carrying length-prefixed `MeshMessage` envelopes.
+/// Authenticated framed TCP/TLS link carrying length-prefixed `MeshMessage` envelopes.
 pub struct MeshConnection {
-    stream: TcpStream,
+    stream: MeshStream,
     read_buf: Vec<u8>,
 }
 
 impl MeshConnection {
-    pub(crate) fn from_stream(stream: TcpStream) -> Self {
+    pub(crate) fn from_stream(stream: MeshStream) -> Self {
         Self {
             stream,
             read_buf: Vec::new(),
         }
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.stream.is_tls()
     }
 
     /// Connect to a `MeshListener`, exchange `Hello`/`Welcome`, and return `(connection, topology)`.
@@ -230,6 +226,19 @@ impl MeshConnection {
         shard: Option<ShardId>,
         token: impl Into<String>,
         timeout: Duration,
+    ) -> Result<(Self, MeshTopology)> {
+        Self::connect_with_tls(addr, sender, shard, token, timeout, None)
+    }
+
+    /// Connect to a `MeshListener` with optional client TLS/mTLS, exchange `Hello`/`Welcome`,
+    /// and return `(connection, topology)`.
+    pub fn connect_with_tls(
+        addr: &str,
+        sender: impl Into<String>,
+        shard: Option<ShardId>,
+        token: impl Into<String>,
+        timeout: Duration,
+        tls: Option<&MeshClientTls>,
     ) -> Result<(Self, MeshTopology)> {
         let deadline = Instant::now() + timeout;
         let addrs: Vec<SocketAddr> = addr
@@ -266,7 +275,16 @@ impl MeshConnection {
         };
 
         let _ = stream.set_nodelay(true);
-        let mut conn = Self::from_stream(stream);
+        let mesh_stream = match tls {
+            Some(client_tls) => {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                MeshStream::connect_tls(stream, client_tls, addr, remaining)?
+            }
+            None => MeshStream::plain(stream),
+        };
+        let mut conn = Self::from_stream(mesh_stream);
 
         let write_remaining = deadline
             .saturating_duration_since(Instant::now())
@@ -359,12 +377,6 @@ impl MeshConnection {
 
     pub fn try_recv(&mut self) -> Result<Option<MeshMessage>> {
         self.recv_timeout(Duration::ZERO)
-    }
-
-    pub fn try_clone_writer(&self) -> Result<MeshWriter> {
-        Ok(MeshWriter {
-            stream: self.stream.try_clone()?,
-        })
     }
 }
 
@@ -717,6 +729,7 @@ mod tests {
         let topology = sample_topology();
         let listener = MeshListener::bind("127.0.0.1:0", "cluster-secret-42", topology.clone())
             .expect("bind loopback MeshListener");
+        assert!(!listener.is_tls());
         let addr = listener.local_addr().unwrap().to_string();
         let timeout = Duration::from_secs(3);
 
@@ -754,7 +767,7 @@ mod tests {
             .unwrap();
             tcp.write_all(&bad_hello).unwrap();
             tcp.flush().unwrap();
-            let mut conn = MeshConnection::from_stream(tcp);
+            let mut conn = MeshConnection::from_stream(MeshStream::plain(tcp));
             conn.recv_timeout(timeout)
         });
         let ver_err = listener
@@ -783,6 +796,7 @@ mod tests {
             )
             .expect("valid client handshake");
             assert_eq!(welcome_topo, expected_topo);
+            assert!(!conn.is_tls());
             assert!(conn.peer_addr().is_ok());
 
             for msg in &messages_for_client {
@@ -806,6 +820,7 @@ mod tests {
             .expect("valid server handshake");
         assert_eq!(sender, "shard-1");
         assert_eq!(shard, Some(ShardId(1)));
+        assert!(!server_conn.is_tls());
         assert!(server_conn.peer_addr().is_ok());
 
         for expected in &messages {
@@ -855,7 +870,7 @@ mod tests {
             }
 
             // Read Welcome via MeshConnection wrapper so client stays in sync
-            let mut conn = MeshConnection::from_stream(tcp);
+            let mut conn = MeshConnection::from_stream(MeshStream::plain(tcp));
             let welcome = conn.recv_timeout(timeout).unwrap().unwrap();
             assert!(matches!(welcome, MeshMessage::Welcome { .. }));
 
@@ -879,5 +894,193 @@ mod tests {
         }
 
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_loopback_mtls_handshake_roundtrip_and_rogue_cert_rejection() {
+        let bundle = super::super::tls::test_certs::generate_test_mtls_bundle("transport");
+        let s2s = bundle.s2s_mtls();
+        let valid_client = bundle.s2s_client_mtls();
+        let rogue_client = MeshClientTls::from_pem_files(&bundle.rogue_client_files())
+            .expect("load rogue client TLS");
+
+        let topology = sample_topology();
+        let token = "mtls-cluster-secret-99";
+        let listener = match MeshListener::bind_with_tls(
+            "127.0.0.1:0",
+            token,
+            topology.clone(),
+            Some(s2s.server),
+        ) {
+            Ok(l) => l,
+            Err(err)
+                if err
+                    .chain()
+                    .any(|c| c.to_string().contains("PermissionDenied") || c.to_string().contains("Operation not permitted")) =>
+            {
+                return;
+            }
+            Err(err) => panic!("bind mTLS MeshListener failed: {err:#}"),
+        };
+        assert!(listener.is_tls());
+        let addr = listener.local_addr().unwrap().to_string();
+        let timeout = Duration::from_secs(3);
+
+        // Non-blocking try_accept_handshake returns Ok(None) when no peer is queued.
+        assert!(listener.try_accept_handshake(timeout).unwrap().is_none());
+
+        // 1. Rogue client certificate signed by an untrusted CA must be rejected even with the valid token.
+        let addr_rogue = addr.clone();
+        let rogue_tls_for_thread = rogue_client.clone();
+        let rogue_handle = std::thread::spawn(move || {
+            MeshConnection::connect_with_tls(
+                &addr_rogue,
+                "rogue-shard",
+                Some(ShardId(9)),
+                token,
+                timeout,
+                Some(&rogue_tls_for_thread),
+            )
+        });
+        assert!(
+            listener.accept_handshake(timeout).is_err(),
+            "server mTLS must reject rogue client certificate"
+        );
+        assert!(
+            rogue_handle.join().unwrap().is_err(),
+            "rogue client must fail mTLS handshake"
+        );
+
+        // 2. Valid client certificate with wrong token must still be rejected.
+        let addr_bad_tok = addr.clone();
+        let valid_tls_for_bad_tok = valid_client.clone();
+        let bad_tok_handle = std::thread::spawn(move || {
+            MeshConnection::connect_with_tls(
+                &addr_bad_tok,
+                "bad-token-shard",
+                Some(ShardId(8)),
+                "wrong-secret-token",
+                timeout,
+                Some(&valid_tls_for_bad_tok),
+            )
+        });
+        let tok_err = listener
+            .accept_handshake(timeout)
+            .err()
+            .expect("wrong token must be rejected even with a valid client cert");
+        assert!(
+            tok_err.to_string().contains("invalid token"),
+            "unexpected wrong-token error over mTLS: {tok_err:#}"
+        );
+        assert!(bad_tok_handle.join().unwrap().is_err());
+
+        // 3. Valid mTLS handshake (via try_accept_handshake) + non-blocking try_recv() + message roundtrip.
+        let messages = sample_messages();
+        let messages_for_client = messages.clone();
+        let expected_topo = topology.clone();
+        let addr_ok = addr.clone();
+
+        let client_handle = std::thread::spawn(move || {
+            let (mut conn, welcome_topo) = MeshConnection::connect_with_tls(
+                &addr_ok,
+                "shard-mtls-1",
+                Some(ShardId(1)),
+                token,
+                timeout,
+                Some(&valid_client),
+            )
+            .expect("valid mTLS connect");
+            assert!(conn.is_tls());
+            assert_eq!(welcome_topo, expected_topo);
+            assert!(conn.peer_addr().is_ok());
+
+            // Non-blocking try_recv() over idle TLS link returns Ok(None).
+            assert_eq!(conn.try_recv().unwrap(), None);
+
+            // Roundtrip every S2S message variant; read echoes via non-blocking try_recv() polling.
+            for msg in &messages_for_client {
+                conn.send(msg).unwrap();
+                let wait_deadline = Instant::now() + timeout;
+                let echoed = loop {
+                    if let Some(m) = conn.try_recv().unwrap() {
+                        break m;
+                    }
+                    assert!(
+                        Instant::now() < wait_deadline,
+                        "timed out awaiting echoed mTLS frame via try_recv"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert_eq!(&echoed, msg);
+            }
+
+            // Back-to-back multi-frame burst verifies buffered TLS plaintext draining.
+            conn.send(&messages_for_client[0]).unwrap();
+            conn.send(&messages_for_client[1]).unwrap();
+            for expected in &messages_for_client[..2] {
+                let echoed = conn
+                    .recv_timeout(timeout)
+                    .unwrap()
+                    .expect("expected burst echo over mTLS");
+                assert_eq!(&echoed, expected);
+            }
+
+            assert_eq!(conn.try_recv().unwrap(), None);
+            assert_eq!(
+                conn.recv_timeout(Duration::from_millis(30)).unwrap(),
+                None
+            );
+        });
+
+        let accept_deadline = Instant::now() + timeout;
+        let (mut server_conn, sender, shard) = loop {
+            if let Some(accepted) = listener.try_accept_handshake(timeout).unwrap() {
+                break accepted;
+            }
+            assert!(
+                Instant::now() < accept_deadline,
+                "timed out waiting for valid mTLS peer via try_accept_handshake"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(server_conn.is_tls());
+        assert_eq!(sender, "shard-mtls-1");
+        assert_eq!(shard, Some(ShardId(1)));
+        assert!(server_conn.peer_addr().is_ok());
+
+        for expected in &messages {
+            let wait_deadline = Instant::now() + timeout;
+            let received = loop {
+                if let Some(m) = server_conn.try_recv().unwrap() {
+                    break m;
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "timed out waiting for client mTLS frame via try_recv"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(&received, expected);
+            server_conn.send(&received).unwrap();
+        }
+
+        // Echo the 2-frame back-to-back burst.
+        for expected in &messages[..2] {
+            let wait_deadline = Instant::now() + timeout;
+            let received = loop {
+                if let Some(m) = server_conn.try_recv().unwrap() {
+                    break m;
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "timed out waiting for burst mTLS frame via try_recv"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(&received, expected);
+            server_conn.send(&received).unwrap();
+        }
+
+        client_handle.join().unwrap();
     }
 }

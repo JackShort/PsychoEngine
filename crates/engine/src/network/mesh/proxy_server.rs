@@ -1,16 +1,19 @@
 //! Live Phase 4 Edge Replication Proxy (`ProxyServer`):
-//! - Serves HTTP `/health` & `/status` plus RFC 6455 WebSocket upgrades on `/` and `/ws`.
-//! - Maintains authenticated S2S `MeshConnection` links to the `MeshCoordinator` (optional)
-//!   and every active simulation shard in the current `MeshTopology`.
+//! - Serves HTTP/HTTPS `/health` & `/status` plus RFC 6455 `ws://`/`wss://` WebSocket upgrades
+//!   on `/` and `/ws`, with optional WebTransport UDP datagrams on `/wt?token=<hex>`.
+//! - Maintains authenticated S2S `MeshConnection` links (plain TCP or mTLS) to the
+//!   `MeshCoordinator` (optional) and every active simulation shard in the current `MeshTopology`.
 //! - Merges multi-shard `SlabFrame` streams through `MeshProxy` and projects unified `0xB1`
 //!   binary delta frames (or optional JSON deltas) to each joined browser client without
-//!   ever stalling shard ingestion on slow peers.
-//! - Transparently reroutes client inputs across live `SeatOwnerChanged` handoffs with zero
-//!   WebSocket disconnects or wire NetID resets.
+//!   ever stalling shard ingestion on slow peers — delivering initial baselines over reliable
+//!   WebSocket and post-baseline deltas over unreliable WebTransport UDP datagrams when attached.
+//! - Transparently reroutes client inputs (JSON, binary `0xB2`, or datagram `0xB2`) across live
+//!   `SeatOwnerChanged` handoffs with zero WebSocket disconnects or wire NetID resets.
 
 use super::{
     protocol::{ForwardedInput, MeshMessage, MeshTopology, ShardId, SlabFrame},
     proxy::MeshProxy,
+    tls::{MeshClientTls, MeshServerTls, MeshStream},
     transport::MeshConnection,
 };
 use crate::network::{
@@ -18,9 +21,10 @@ use crate::network::{
         BinaryDeltaFrame, COMPACT_INPUT_MAGIC, FLAG_BASELINE, FLAG_PROJECTED,
         decode_compact_seat_input, decode_delta,
     },
+    datagram,
     rfc6455::{
-        FrameParser, HttpRequest, Opcode, admit, read_http_request, write_close, write_frame,
-        write_http_response, write_ws_upgrade,
+        FrameParser, HttpRequest, Opcode, admit, random_bytes, read_http_request, write_close,
+        write_frame, write_http_response, write_ws_upgrade,
     },
     slab::{
         BIT_ANIM, BIT_COMPONENTS, BIT_PARENT, BIT_POS, BIT_POS_DELTA, BIT_ROT, BIT_SCALE,
@@ -32,8 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     io::{self, BufReader, Read},
-    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -48,9 +53,11 @@ const MAX_SEAT_INDEX: u8 = 253;
 const MAX_WS_CLIENT_FRAME: usize = 65_536;
 const WS_OUTBOUND_CAP: usize = 64;
 const WS_CONGESTION_HEADROOM: usize = 4;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_READ_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_IDLE_SLEEP: Duration = Duration::from_millis(1);
+const MAX_WS_READS_PER_ITER: usize = 16;
 const S2S_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const S2S_RECONNECT_INITIAL: Duration = Duration::from_millis(100);
 const S2S_RECONNECT_MAX: Duration = Duration::from_secs(1);
@@ -68,6 +75,16 @@ pub struct ProxyServerConfig {
     pub relevancy: RelevancyConfig,
     pub max_clients: usize,
     pub poll_interval: Duration,
+    /// Optional server-side TLS configuration enabling `wss://` and `https://` for browser peers.
+    pub tls: Option<MeshServerTls>,
+    /// Optional outbound S2S TLS/mTLS client configuration for coordinator and shard links.
+    pub s2s_tls: Option<MeshClientTls>,
+    /// Enable the WebTransport UDP datagram listener alongside WebSocket.
+    pub datagram: bool,
+    /// Optional explicit UDP `ip:port` for WebTransport datagrams (defaults to the WS listener addr).
+    pub datagram_bind: Option<String>,
+    /// Diagnostic deterministic datagram loss percentage (`0..=90`).
+    pub datagram_loss: u32,
 }
 
 impl Default for ProxyServerConfig {
@@ -85,6 +102,11 @@ impl Default for ProxyServerConfig {
             },
             max_clients: 512,
             poll_interval: Duration::from_millis(2),
+            tls: None,
+            s2s_tls: None,
+            datagram: false,
+            datagram_bind: None,
+            datagram_loss: 0,
         }
     }
 }
@@ -100,13 +122,22 @@ pub struct ProxyStatus {
     pub slab_frames_ingested: u64,
     pub binary_frames_sent: u64,
     pub inputs_forwarded: u64,
+    pub tls_enabled: bool,
+    pub s2s_tls_enabled: bool,
+    pub datagram_port: Option<u16>,
+    pub datagram_certificate: Option<String>,
+    pub datagram_sessions: usize,
+    pub datagram_frames_sent: u64,
+    pub datagram_frames_received: u64,
 }
 
 /// Live handle to a running Edge Replication Proxy.
 pub struct ProxyHandle {
     ws_addr: SocketAddr,
+    datagram_info: Option<(u16, String)>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<ProxyStatus>>,
+    datagram_listener: Option<datagram::Listener>,
     accept_thread: Option<JoinHandle<()>>,
     core_thread: Option<JoinHandle<()>>,
 }
@@ -114,6 +145,10 @@ pub struct ProxyHandle {
 impl ProxyHandle {
     pub fn ws_addr(&self) -> SocketAddr {
         self.ws_addr
+    }
+
+    pub fn datagram_info(&self) -> Option<(u16, String)> {
+        self.datagram_info.clone()
     }
 
     pub fn status(&self) -> ProxyStatus {
@@ -125,6 +160,7 @@ impl ProxyHandle {
     }
 
     fn stop_and_join(&mut self) {
+        self.datagram_listener = None;
         if !self.stop.swap(true, Ordering::SeqCst) {
             let wake_ip = if self.ws_addr.ip().is_unspecified() {
                 IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -183,10 +219,153 @@ impl ClientOutbound {
 }
 
 enum ClientEvent {
-    Connected { conn_id: u64, out: ClientOutbound },
-    Text { conn_id: u64, text: String },
-    Binary { conn_id: u64, payload: Vec<u8> },
-    Disconnected { conn_id: u64 },
+    Connected {
+        conn_id: u64,
+        out: ClientOutbound,
+    },
+    Text {
+        conn_id: u64,
+        text: String,
+    },
+    Binary {
+        conn_id: u64,
+        payload: Vec<u8>,
+    },
+    DatagramAttached {
+        conn_id: u64,
+        dg_id: u64,
+        out: datagram::Outbound,
+    },
+    DatagramFrame {
+        conn_id: u64,
+        payload: Vec<u8>,
+    },
+    DatagramDetached {
+        conn_id: u64,
+        dg_id: u64,
+    },
+    Disconnected {
+        conn_id: u64,
+    },
+}
+
+struct DatagramState {
+    port: u16,
+    certificate: String,
+    advertise_host: String,
+    tickets: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+struct ProxyDatagramRoom {
+    tickets: Arc<Mutex<BTreeMap<String, u64>>>,
+    client_tx: Sender<ClientEvent>,
+    next_session_id: AtomicU64,
+}
+
+struct ProxyDatagramSession {
+    conn_id: u64,
+    dg_id: u64,
+    client_tx: Sender<ClientEvent>,
+}
+
+impl datagram::Room for ProxyDatagramRoom {
+    fn admits(&self, path: &str, _origin: Option<&str>, _authority: &str) -> bool {
+        let Some(token) = extract_wt_token(path) else {
+            return false;
+        };
+        self.tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(token)
+    }
+
+    fn open(&self, path: &str, out: datagram::Outbound) -> Option<Box<dyn datagram::Session>> {
+        let token = extract_wt_token(path)?;
+        let conn_id = self
+            .tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token)?;
+        let dg_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        if self
+            .client_tx
+            .send(ClientEvent::DatagramAttached {
+                conn_id,
+                dg_id,
+                out,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        Some(Box::new(ProxyDatagramSession {
+            conn_id,
+            dg_id,
+            client_tx: self.client_tx.clone(),
+        }))
+    }
+}
+
+impl datagram::Session for ProxyDatagramSession {
+    fn frame(&mut self, bytes: Vec<u8>) {
+        let _ = self.client_tx.send(ClientEvent::DatagramFrame {
+            conn_id: self.conn_id,
+            payload: bytes,
+        });
+    }
+
+    fn close(&mut self) {
+        let _ = self.client_tx.send(ClientEvent::DatagramDetached {
+            conn_id: self.conn_id,
+            dg_id: self.dg_id,
+        });
+    }
+}
+
+fn extract_wt_token(path: &str) -> Option<&str> {
+    let (route, query) = path.split_once('?')?;
+    if route != "/wt" {
+        return None;
+    }
+    for pair in query.split('&') {
+        if let Some(tok) = pair.strip_prefix("token=")
+            && !tok.is_empty()
+        {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn generate_datagram_ticket() -> String {
+    let raw = random_bytes::<16>();
+    let mut out = String::with_capacity(32);
+    for b in raw {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn resolve_datagram_bind(datagram_bind: Option<&str>, ws_addr: SocketAddr) -> Result<SocketAddr> {
+    let Some(raw) = datagram_bind.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ws_addr);
+    };
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    raw.to_socket_addrs()
+        .with_context(|| format!("resolve datagram bind address {raw:?}"))?
+        .next()
+        .with_context(|| format!("datagram bind address {raw:?} resolved to no socket addresses"))
+}
+
+fn datagram_advertise_host(addr: SocketAddr) -> String {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.to_string(),
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) if ip.is_unspecified() => format!("[{}]", Ipv6Addr::LOCALHOST),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -208,12 +387,15 @@ struct ShardLink {
 
 struct ClientSession {
     out: ClientOutbound,
+    datagram: Option<datagram::Outbound>,
+    datagram_id: Option<u64>,
     seat: Option<u8>,
     pos: [f32; 3],
     forward: [f32; 3],
     radius: f32,
     binary: bool,
     notices: bool,
+    baseline_sent: bool,
     next_auto_seq: u32,
 }
 
@@ -239,6 +421,40 @@ pub fn start_proxy_server(config: ProxyServerConfig) -> Result<ProxyHandle> {
         .with_context(|| format!("bind proxy server on {}", config.bind_addr))?;
     let ws_addr = listener.local_addr()?;
 
+    let (client_tx, client_rx) = mpsc::channel::<ClientEvent>();
+    let (datagram_listener, datagram_state, datagram_info) = if config.datagram {
+        let prefer_addr = resolve_datagram_bind(config.datagram_bind.as_deref(), ws_addr)?;
+        let mut names = vec!["localhost".to_owned(), "127.0.0.1".to_owned(), "::1".to_owned()];
+        for ip in [prefer_addr.ip(), ws_addr.ip()] {
+            if !ip.is_unspecified() {
+                let ip_str = ip.to_string();
+                if !names.contains(&ip_str) {
+                    names.push(ip_str);
+                }
+            }
+        }
+        let prepared = datagram::prepare(prefer_addr, &names)?;
+        let port = prepared.port;
+        let certificate = prepared.certificate.clone();
+        let advertise_host = datagram_advertise_host(prefer_addr);
+        let tickets = Arc::new(Mutex::new(BTreeMap::new()));
+        let room = Arc::new(ProxyDatagramRoom {
+            tickets: Arc::clone(&tickets),
+            client_tx: client_tx.clone(),
+            next_session_id: AtomicU64::new(1),
+        });
+        let dg_listener = prepared.start(config.datagram_loss, room)?;
+        let dg_state = DatagramState {
+            port,
+            certificate: certificate.clone(),
+            advertise_host,
+            tickets,
+        };
+        (Some(dg_listener), Some(dg_state), Some((port, certificate)))
+    } else {
+        (None, None, None)
+    };
+
     let stop = Arc::new(AtomicBool::new(false));
     let initial_status = ProxyStatus {
         proxy_id: config.proxy_id.clone(),
@@ -248,10 +464,16 @@ pub fn start_proxy_server(config: ProxyServerConfig) -> Result<ProxyHandle> {
         slab_frames_ingested: 0,
         binary_frames_sent: 0,
         inputs_forwarded: 0,
+        tls_enabled: config.tls.is_some(),
+        s2s_tls_enabled: config.s2s_tls.is_some(),
+        datagram_port: datagram_info.as_ref().map(|(p, _)| *p),
+        datagram_certificate: datagram_info.as_ref().map(|(_, c)| c.clone()),
+        datagram_sessions: 0,
+        datagram_frames_sent: 0,
+        datagram_frames_received: 0,
     };
     let status = Arc::new(Mutex::new(initial_status));
 
-    let (client_tx, client_rx) = mpsc::channel::<ClientEvent>();
     let next_conn_id = Arc::new(AtomicU64::new(1));
 
     let core_stop = Arc::clone(&stop);
@@ -260,7 +482,13 @@ pub fn start_proxy_server(config: ProxyServerConfig) -> Result<ProxyHandle> {
     let core_thread = thread::Builder::new()
         .name(format!("proxy-core-{}", config.proxy_id))
         .spawn(move || {
-            let mut core = ProxyCore::new(core_cfg, core_stop, core_status, client_rx);
+            let mut core = ProxyCore::new(
+                core_cfg,
+                core_stop,
+                core_status,
+                client_rx,
+                datagram_state,
+            );
             core.run();
         })
         .context("spawn proxy core thread")?;
@@ -268,6 +496,7 @@ pub fn start_proxy_server(config: ProxyServerConfig) -> Result<ProxyHandle> {
     let accept_stop = Arc::clone(&stop);
     let accept_status = Arc::clone(&status);
     let accept_proxy_id = config.proxy_id.clone();
+    let accept_tls = config.tls.clone();
     let max_clients = config.max_clients;
     let accept_thread = thread::Builder::new()
         .name(format!("proxy-accept-{}", config.proxy_id))
@@ -284,13 +513,20 @@ pub fn start_proxy_server(config: ProxyServerConfig) -> Result<ProxyHandle> {
                 let stop_flag = Arc::clone(&accept_stop);
                 let status_ref = Arc::clone(&accept_status);
                 let proxy_id = accept_proxy_id.clone();
+                let tls = accept_tls.clone();
                 let tx = client_tx.clone();
                 let _ = thread::Builder::new()
                     .name(format!("proxy-peer-{conn_id}"))
                     .spawn(move || {
                         let _slot = slot;
                         handle_incoming_connection(
-                            stream, conn_id, &proxy_id, stop_flag, status_ref, tx,
+                            stream,
+                            tls.as_ref(),
+                            conn_id,
+                            &proxy_id,
+                            stop_flag,
+                            status_ref,
+                            tx,
                         );
                     });
             }
@@ -299,22 +535,32 @@ pub fn start_proxy_server(config: ProxyServerConfig) -> Result<ProxyHandle> {
 
     Ok(ProxyHandle {
         ws_addr,
+        datagram_info,
         stop,
         status,
+        datagram_listener,
         accept_thread: Some(accept_thread),
         core_thread: Some(core_thread),
     })
 }
 
 fn handle_incoming_connection(
-    stream: TcpStream,
+    tcp: TcpStream,
+    tls: Option<&MeshServerTls>,
     conn_id: u64,
     proxy_id: &str,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<ProxyStatus>>,
     client_tx: Sender<ClientEvent>,
 ) {
-    let _ = stream.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
+    let stream = match tls {
+        Some(server_tls) => match MeshStream::accept_tls(tcp, server_tls, TLS_HANDSHAKE_TIMEOUT) {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+        None => MeshStream::plain(tcp),
+    };
     let _ = stream.set_read_timeout(Some(HTTP_HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_HANDSHAKE_TIMEOUT));
 
@@ -341,11 +587,11 @@ fn handle_incoming_connection(
             return;
         };
         let leftover = reader.buffer().to_vec();
-        let mut read_stream = reader.into_inner();
-        if write_ws_upgrade(&mut read_stream, &ws_key).is_err() {
+        let mut ws_stream = reader.into_inner();
+        if write_ws_upgrade(&mut ws_stream, &ws_key).is_err() {
             return;
         }
-        run_websocket_session(read_stream, leftover, conn_id, stop, client_tx);
+        run_websocket_session(ws_stream, leftover, conn_id, stop, client_tx);
         return;
     }
 
@@ -355,7 +601,7 @@ fn handle_incoming_connection(
 
 fn handle_http_request(
     req: &HttpRequest,
-    stream: &mut TcpStream,
+    stream: &mut MeshStream,
     proxy_id: &str,
     status: &Arc<Mutex<ProxyStatus>>,
 ) {
@@ -391,7 +637,20 @@ fn handle_http_request(
                 return;
             }
             let snapshot = status.lock().unwrap().clone();
-            let body = serde_json::to_vec(&snapshot).unwrap_or_else(|_| b"{}".to_vec());
+            let mut value = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
+            if let (Some(port), Some(cert)) = (snapshot.datagram_port, snapshot.datagram_certificate)
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.insert(
+                    "datagram".into(),
+                    json!({
+                        "port": port,
+                        "certificate": cert,
+                        "maxFrameBytes": datagram::MAX_FRAME,
+                    }),
+                );
+            }
+            let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http_response(stream, 200, "application/json", &headers, &body);
         }
         _ => {
@@ -406,60 +665,35 @@ fn handle_http_request(
     }
 }
 
+fn write_ws_out(stream: &mut MeshStream, msg: WsOut) -> bool {
+    match msg {
+        WsOut::Text(text) => write_frame(stream, Opcode::Text, text.as_bytes(), false).is_ok(),
+        WsOut::Binary(bytes) => write_frame(stream, Opcode::Binary, &bytes, false).is_ok(),
+        WsOut::Pong(payload) => write_frame(stream, Opcode::Pong, &payload, false).is_ok(),
+        WsOut::Close(code) => {
+            write_close(stream, code, false);
+            false
+        }
+    }
+}
+
 fn run_websocket_session(
-    mut read_stream: TcpStream,
+    mut stream: MeshStream,
     leftover: Vec<u8>,
     conn_id: u64,
     stop: Arc<AtomicBool>,
     client_tx: Sender<ClientEvent>,
 ) {
-    let Ok(mut write_stream) = read_stream.try_clone() else {
-        return;
-    };
-    let _ = read_stream.set_read_timeout(Some(WS_READ_POLL_TIMEOUT));
-    let _ = write_stream.set_write_timeout(Some(WS_WRITE_TIMEOUT));
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(WS_WRITE_TIMEOUT));
+    let _ = stream.set_nonblocking(true);
 
     let (out_tx, out_rx) = mpsc::sync_channel::<WsOut>(WS_OUTBOUND_CAP);
     let queued = Arc::new(AtomicUsize::new(0));
-    let writer_queued = Arc::clone(&queued);
-    let writer_stop = Arc::clone(&stop);
-
-    let writer_handle = thread::Builder::new()
-        .name(format!("proxy-ws-tx-{conn_id}"))
-        .spawn(move || {
-            while let Ok(msg) = out_rx.recv() {
-                writer_queued.fetch_sub(1, Ordering::AcqRel);
-                let ok = match msg {
-                    WsOut::Text(text) => {
-                        write_frame(&mut write_stream, Opcode::Text, text.as_bytes(), false).is_ok()
-                    }
-                    WsOut::Binary(bytes) => {
-                        write_frame(&mut write_stream, Opcode::Binary, &bytes, false).is_ok()
-                    }
-                    WsOut::Pong(payload) => {
-                        write_frame(&mut write_stream, Opcode::Pong, &payload, false).is_ok()
-                    }
-                    WsOut::Close(code) => {
-                        write_close(&mut write_stream, code, false);
-                        false
-                    }
-                };
-                if !ok || writer_stop.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-            let _ = write_stream.shutdown(Shutdown::Both);
-        });
-
-    let Ok(writer_handle) = writer_handle else {
-        return;
-    };
-
     let outbound_for_core = ClientOutbound {
-        tx: out_tx.clone(),
+        tx: out_tx,
         queued: Arc::clone(&queued),
     };
-    let outbound_local = ClientOutbound { tx: out_tx, queued };
 
     if client_tx
         .send(ClientEvent::Connected {
@@ -468,8 +702,7 @@ fn run_websocket_session(
         })
         .is_err()
     {
-        drop(outbound_local);
-        let _ = writer_handle.join();
+        stream.shutdown();
         return;
     }
 
@@ -479,70 +712,142 @@ fn run_websocket_session(
     }
 
     let mut buf = [0u8; 8192];
-    'read_loop: loop {
+    let mut local_out: Vec<WsOut> = Vec::new();
+
+    'pump: loop {
+        let mut did_work = false;
+
+        // 1. Drain all pending outbound frames queued by ProxyCore.
+        match out_rx.try_recv() {
+            Ok(first) => {
+                did_work = true;
+                let _ = stream.set_nonblocking(false);
+                let mut pending = Some(first);
+                while let Some(msg) = pending.take() {
+                    queued.fetch_sub(1, Ordering::AcqRel);
+                    if !write_ws_out(&mut stream, msg) {
+                        break 'pump;
+                    }
+                    if let Ok(next_msg) = out_rx.try_recv() {
+                        pending = Some(next_msg);
+                    }
+                }
+                let _ = stream.set_nonblocking(true);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break 'pump,
+        }
+
+        // 2. Non-blocking read into the incremental RFC 6455 parser.
+        for _ in 0..MAX_WS_READS_PER_ITER {
+            match stream.read(&mut buf) {
+                Ok(0) => break 'pump,
+                Ok(n) => {
+                    did_work = true;
+                    parser.push(&buf[..n]);
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break 'pump,
+            }
+        }
+
+        // 3. Parse and dispatch all complete client frames.
         loop {
             match parser.next_frame() {
-                Ok(Some(frame)) => match frame.opcode {
-                    Opcode::Text => {
-                        let Ok(text) = String::from_utf8(frame.payload) else {
-                            let _ = outbound_local.try_send(WsOut::Close(1007));
-                            break 'read_loop;
-                        };
-                        if client_tx.send(ClientEvent::Text { conn_id, text }).is_err() {
-                            break 'read_loop;
+                Ok(Some(frame)) => {
+                    did_work = true;
+                    match frame.opcode {
+                        Opcode::Text => {
+                            let Ok(text) = String::from_utf8(frame.payload) else {
+                                let _ = stream.set_nonblocking(false);
+                                write_close(&mut stream, 1007, false);
+                                break 'pump;
+                            };
+                            if client_tx.send(ClientEvent::Text { conn_id, text }).is_err() {
+                                break 'pump;
+                            }
+                        }
+                        Opcode::Binary => {
+                            if client_tx
+                                .send(ClientEvent::Binary {
+                                    conn_id,
+                                    payload: frame.payload,
+                                })
+                                .is_err()
+                            {
+                                break 'pump;
+                            }
+                        }
+                        Opcode::Ping => {
+                            local_out.push(WsOut::Pong(frame.payload));
+                        }
+                        Opcode::Pong => {}
+                        Opcode::Close => {
+                            let _ = stream.set_nonblocking(false);
+                            write_close(&mut stream, 1000, false);
+                            break 'pump;
                         }
                     }
-                    Opcode::Binary => {
-                        if client_tx
-                            .send(ClientEvent::Binary {
-                                conn_id,
-                                payload: frame.payload,
-                            })
-                            .is_err()
-                        {
-                            break 'read_loop;
-                        }
-                    }
-                    Opcode::Ping => {
-                        let _ = outbound_local.try_send(WsOut::Pong(frame.payload));
-                    }
-                    Opcode::Pong => {}
-                    Opcode::Close => {
-                        let _ = outbound_local.try_send(WsOut::Close(1000));
-                        break 'read_loop;
-                    }
-                },
+                }
                 Ok(None) => break,
                 Err(_) => {
-                    let _ = outbound_local.try_send(WsOut::Close(1002));
-                    break 'read_loop;
+                    let _ = stream.set_nonblocking(false);
+                    write_close(&mut stream, 1002, false);
+                    break 'pump;
                 }
             }
         }
 
-        if stop.load(Ordering::Acquire) {
-            let _ = outbound_local.try_send(WsOut::Close(1001));
-            break;
+        // 4. Flush immediate Pongs and any outbound frames produced in response.
+        if !local_out.is_empty() {
+            did_work = true;
+            let _ = stream.set_nonblocking(false);
+            for msg in local_out.drain(..) {
+                if !write_ws_out(&mut stream, msg) {
+                    break 'pump;
+                }
+            }
+            let _ = stream.set_nonblocking(true);
+        }
+        match out_rx.try_recv() {
+            Ok(first) => {
+                did_work = true;
+                let _ = stream.set_nonblocking(false);
+                let mut pending = Some(first);
+                while let Some(msg) = pending.take() {
+                    queued.fetch_sub(1, Ordering::AcqRel);
+                    if !write_ws_out(&mut stream, msg) {
+                        break 'pump;
+                    }
+                    if let Ok(next_msg) = out_rx.try_recv() {
+                        pending = Some(next_msg);
+                    }
+                }
+                let _ = stream.set_nonblocking(true);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break 'pump,
         }
 
-        match read_stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => parser.push(&buf[..n]),
-            Err(err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+        if stop.load(Ordering::Acquire) {
+            let _ = stream.set_nonblocking(false);
+            write_close(&mut stream, 1001, false);
+            break 'pump;
+        }
+
+        if !did_work {
+            thread::sleep(WS_IDLE_SLEEP);
         }
     }
 
     let _ = client_tx.send(ClientEvent::Disconnected { conn_id });
-    drop(outbound_local);
-    let _ = read_stream.shutdown(Shutdown::Both);
-    let _ = writer_handle.join();
+    stream.shutdown();
 }
 
 struct ProxyCore {
@@ -550,6 +855,7 @@ struct ProxyCore {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<ProxyStatus>>,
     client_rx: Receiver<ClientEvent>,
+    datagram: Option<DatagramState>,
     connect_tx: Sender<ConnectOutcome>,
     connect_rx: Receiver<ConnectOutcome>,
     topology: MeshTopology,
@@ -564,6 +870,8 @@ struct ProxyCore {
     slab_frames_ingested: u64,
     binary_frames_sent: u64,
     inputs_forwarded: u64,
+    datagram_frames_sent: u64,
+    datagram_frames_received: u64,
     status_dirty: bool,
 }
 
@@ -573,6 +881,7 @@ impl ProxyCore {
         stop: Arc<AtomicBool>,
         status: Arc<Mutex<ProxyStatus>>,
         client_rx: Receiver<ClientEvent>,
+        datagram: Option<DatagramState>,
     ) -> Self {
         let (connect_tx, connect_rx) = mpsc::channel();
         let topology = config.initial_topology.clone();
@@ -581,6 +890,7 @@ impl ProxyCore {
             stop,
             status,
             client_rx,
+            datagram,
             connect_tx,
             connect_rx,
             topology,
@@ -595,6 +905,8 @@ impl ProxyCore {
             slab_frames_ingested: 0,
             binary_frames_sent: 0,
             inputs_forwarded: 0,
+            datagram_frames_sent: 0,
+            datagram_frames_received: 0,
             status_dirty: true,
         }
     }
@@ -631,6 +943,15 @@ impl ProxyCore {
 
         for client in self.clients.values() {
             let _ = client.out.try_send(WsOut::Close(1001));
+            if let Some(dg) = &client.datagram {
+                dg.close();
+            }
+        }
+        if let Some(dg) = &self.datagram {
+            dg.tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         self.clients.clear();
         self.seat_to_conn.clear();
@@ -649,6 +970,17 @@ impl ProxyCore {
         guard.slab_frames_ingested = self.slab_frames_ingested;
         guard.binary_frames_sent = self.binary_frames_sent;
         guard.inputs_forwarded = self.inputs_forwarded;
+        guard.tls_enabled = self.config.tls.is_some();
+        guard.s2s_tls_enabled = self.config.s2s_tls.is_some();
+        guard.datagram_port = self.datagram.as_ref().map(|d| d.port);
+        guard.datagram_certificate = self.datagram.as_ref().map(|d| d.certificate.clone());
+        guard.datagram_sessions = self
+            .clients
+            .values()
+            .filter(|c| c.datagram.is_some())
+            .count();
+        guard.datagram_frames_sent = self.datagram_frames_sent;
+        guard.datagram_frames_received = self.datagram_frames_received;
         self.status_dirty = false;
     }
 
@@ -718,12 +1050,19 @@ impl ProxyCore {
 
         let sender_name = self.config.proxy_id.clone();
         let token = self.config.token.clone();
+        let s2s_tls = self.config.s2s_tls.clone();
         let tx = self.connect_tx.clone();
         let _ = thread::Builder::new()
             .name(format!("proxy-dial-{target:?}"))
             .spawn(move || {
-                let result =
-                    MeshConnection::connect(&addr, sender_name, None, token, S2S_CONNECT_TIMEOUT);
+                let result = MeshConnection::connect_with_tls(
+                    &addr,
+                    sender_name,
+                    None,
+                    token,
+                    S2S_CONNECT_TIMEOUT,
+                    s2s_tls.as_ref(),
+                );
                 let _ = tx.send(ConnectOutcome {
                     target,
                     addr,
@@ -908,8 +1247,27 @@ impl ProxyCore {
         }
 
         let did_work = !incoming.is_empty() || !broken_shards.is_empty();
+        // Coalesce queued SlabFrames per poll cycle: ingest every frame (preserving monotonic
+        // epochs, removals, and events) and project each interested client at most ONCE per cycle
+        // so burst queues cannot starve WebSocket joins or inputs at 200+ seats.
+        let mut dirty_shards: BTreeMap<ShardId, u32> = BTreeMap::new();
         for msg in incoming {
-            self.handle_s2s_message(msg);
+            if let MeshMessage::SlabFrame(frame) = msg {
+                let shard_id = frame.shard;
+                let tick = frame.tick;
+                self.mesh_proxy.ingest_slab(frame);
+                self.slab_frames_ingested = self.slab_frames_ingested.saturating_add(1);
+                self.status_dirty = true;
+                dirty_shards
+                    .entry(shard_id)
+                    .and_modify(|t| *t = (*t).max(tick))
+                    .or_insert(tick);
+            } else {
+                self.handle_s2s_message(msg);
+            }
+        }
+        if !dirty_shards.is_empty() {
+            self.project_dirty_shards(&dirty_shards);
         }
         did_work
     }
@@ -927,12 +1285,15 @@ impl ProxyCore {
                         conn_id,
                         ClientSession {
                             out,
+                            datagram: None,
+                            datagram_id: None,
                             seat: None,
                             pos: [0.0, 0.0, 0.0],
                             forward: [0.0, 0.0, -1.0],
                             radius: self.config.relevancy.radius,
                             binary: true,
                             notices: false,
+                            baseline_sent: false,
                             next_auto_seq: 1,
                         },
                     );
@@ -944,6 +1305,39 @@ impl ProxyCore {
                 ClientEvent::Binary { conn_id, payload } => {
                     self.handle_client_binary(conn_id, &payload);
                 }
+                ClientEvent::DatagramAttached {
+                    conn_id,
+                    dg_id,
+                    out,
+                } => {
+                    if let Some(session) = self.clients.get_mut(&conn_id) {
+                        if let Some(prev) = session.datagram.replace(out) {
+                            prev.close();
+                        }
+                        session.datagram_id = Some(dg_id);
+                        self.status_dirty = true;
+                    } else {
+                        out.close();
+                    }
+                }
+                ClientEvent::DatagramFrame { conn_id, payload } => {
+                    self.datagram_frames_received = self.datagram_frames_received.saturating_add(1);
+                    self.status_dirty = true;
+                    if payload.first() == Some(&COMPACT_INPUT_MAGIC) {
+                        self.handle_client_binary(conn_id, &payload);
+                    } else if let Ok(text) = std::str::from_utf8(&payload) {
+                        self.handle_client_text(conn_id, text);
+                    }
+                }
+                ClientEvent::DatagramDetached { conn_id, dg_id } => {
+                    if let Some(session) = self.clients.get_mut(&conn_id)
+                        && session.datagram_id == Some(dg_id)
+                    {
+                        session.datagram = None;
+                        session.datagram_id = None;
+                        self.status_dirty = true;
+                    }
+                }
                 ClientEvent::Disconnected { conn_id } => {
                     self.disconnect_client(conn_id);
                 }
@@ -953,7 +1347,16 @@ impl ProxyCore {
     }
 
     fn disconnect_client(&mut self, conn_id: u64) {
+        if let Some(dg) = &self.datagram {
+            dg.tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, &mut cid| cid != conn_id);
+        }
         if let Some(session) = self.clients.remove(&conn_id) {
+            if let Some(dg) = session.datagram {
+                dg.close();
+            }
             if let Some(seat) = session.seat {
                 if self.seat_to_conn.get(&seat) == Some(&conn_id) {
                     self.seat_to_conn.remove(&seat);
@@ -1147,6 +1550,7 @@ impl ProxyCore {
             session.radius = radius;
             session.binary = binary;
             session.notices = notices;
+            session.baseline_sent = false;
         }
 
         let spawn_msg = MeshMessage::RequestSpawn {
@@ -1179,16 +1583,31 @@ impl ProxyCore {
                 });
         }
 
-        self.send_client_json(
-            conn_id,
-            json!({
-                "op": "welcome",
-                "seat": seat,
-                "client": client_id,
-                "ownerShard": owner_shard.0,
-                "topologyVersion": self.topology.version,
-            }),
-        );
+        let mut welcome = json!({
+            "op": "welcome",
+            "seat": seat,
+            "client": client_id,
+            "ownerShard": owner_shard.0,
+            "topologyVersion": self.topology.version,
+        });
+        if let Some(dg) = &self.datagram {
+            let ticket = generate_datagram_ticket();
+            {
+                let mut tickets = dg.tickets.lock().unwrap_or_else(|e| e.into_inner());
+                tickets.retain(|_, &mut cid| cid != conn_id);
+                tickets.insert(ticket.clone(), conn_id);
+            }
+            let url = format!(
+                "https://{}:{}/wt?token={ticket}",
+                dg.advertise_host, dg.port
+            );
+            welcome["datagram"] = json!({
+                "url": url,
+                "certificateHashes": [dg.certificate],
+                "maxFrameBytes": datagram::MAX_FRAME,
+            });
+        }
+        self.send_client_json(conn_id, welcome);
     }
 
     fn handle_input(&mut self, conn_id: u64, msg: &Value) {
@@ -1364,19 +1783,29 @@ impl ProxyCore {
         self.mesh_proxy.ingest_slab(frame);
         self.slab_frames_ingested = self.slab_frames_ingested.saturating_add(1);
         self.status_dirty = true;
+        let mut dirty = BTreeMap::new();
+        dirty.insert(shard_id, tick);
+        self.project_dirty_shards(&dirty);
+    }
 
+    fn project_dirty_shards(&mut self, dirty_shards: &BTreeMap<ShardId, u32>) {
+        let max_tick = dirty_shards.values().copied().max().unwrap_or(0);
         let targets: Vec<(u64, u8, [f32; 3], [f32; 3], f32, bool)> = self
             .clients
             .iter()
             .filter_map(|(&conn_id, session)| {
                 let seat = session.seat?;
-                if session.out.is_congested() {
+                let can_use_datagram =
+                    session.binary && session.baseline_sent && session.datagram.is_some();
+                if !can_use_datagram && session.out.is_congested() {
                     return None;
                 }
                 let route = self.mesh_proxy.seat_route(seat)?;
-                let interested = route.owner_shard == shard_id
-                    || route.visible_shards.contains(&shard_id)
-                    || route.visible_shards.is_empty();
+                let interested = dirty_shards.keys().any(|shard_id| {
+                    route.owner_shard == *shard_id
+                        || route.visible_shards.contains(shard_id)
+                        || route.visible_shards.is_empty()
+                });
                 interested.then_some((
                     conn_id,
                     seat,
@@ -1390,37 +1819,75 @@ impl ProxyCore {
 
         let mut disconnected = Vec::new();
         for (conn_id, seat, pos, forward, radius, binary) in targets {
-            let mut relevancy = self.config.relevancy.clone();
-            relevancy.radius = radius;
-            let Ok(encoded) = self
-                .mesh_proxy
-                .project_seat_delta(seat, pos, forward, &relevancy, tick)
-            else {
-                continue;
-            };
-            let outbound = if binary {
-                WsOut::Binary(encoded)
-            } else {
-                match decode_delta(&encoded) {
-                    Ok(decoded) => WsOut::Text(decoded_frame_to_json(&decoded).to_string()),
-                    Err(_) => continue,
-                }
-            };
-            if let Some(session) = self.clients.get(&conn_id) {
-                match session.out.try_send(outbound) {
-                    Ok(()) => {
-                        self.binary_frames_sent = self.binary_frames_sent.saturating_add(1);
-                        self.status_dirty = true;
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        disconnected.push(conn_id);
-                    }
-                    Err(TrySendError::Full(_)) => {}
-                }
+            if !self.project_and_push_for_seat(conn_id, seat, pos, forward, radius, binary, max_tick) {
+                disconnected.push(conn_id);
             }
         }
         for conn_id in disconnected {
             self.disconnect_client(conn_id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_and_push_for_seat(
+        &mut self,
+        conn_id: u64,
+        seat: u8,
+        pos: [f32; 3],
+        forward: [f32; 3],
+        radius: f32,
+        binary: bool,
+        tick: u32,
+    ) -> bool {
+        let mut relevancy = self.config.relevancy.clone();
+        relevancy.radius = radius;
+        let Ok(encoded) = self
+            .mesh_proxy
+            .project_seat_delta(seat, pos, forward, &relevancy, tick)
+        else {
+            return true;
+        };
+        let Some(session) = self.clients.get_mut(&conn_id) else {
+            return true;
+        };
+        if binary {
+            if session.baseline_sent
+                && encoded.len() <= datagram::MAX_FRAME
+                && let Some(dg) = session.datagram.as_ref()
+                && dg.send(&encoded)
+            {
+                self.datagram_frames_sent = self.datagram_frames_sent.saturating_add(1);
+                self.binary_frames_sent = self.binary_frames_sent.saturating_add(1);
+                self.status_dirty = true;
+                return true;
+            }
+            match session.out.try_send(WsOut::Binary(encoded)) {
+                Ok(()) => {
+                    session.baseline_sent = true;
+                    self.binary_frames_sent = self.binary_frames_sent.saturating_add(1);
+                    self.status_dirty = true;
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+                Err(TrySendError::Full(_)) => true,
+            }
+        } else {
+            let Ok(decoded) = decode_delta(&encoded) else {
+                return true;
+            };
+            match session
+                .out
+                .try_send(WsOut::Text(decoded_frame_to_json(&decoded).to_string()))
+            {
+                Ok(()) => {
+                    session.baseline_sent = true;
+                    self.binary_frames_sent = self.binary_frames_sent.saturating_add(1);
+                    self.status_dirty = true;
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+                Err(TrySendError::Full(_)) => true,
+            }
         }
     }
 }
@@ -1526,13 +1993,16 @@ fn decoded_frame_to_json(frame: &BinaryDeltaFrame) -> Value {
 mod tests {
     use super::*;
     use crate::network::{
+        codec::encode_compact_seat_input,
         mesh::{
             protocol::{CellBounds, GlobalNetId, MeshEntity, ShardAssignment},
+            tls::test_certs::generate_test_mtls_bundle,
             transport::MeshListener,
         },
-        rfc6455::{ClientStream, Frame, connect_ws},
+        rfc6455::{ClientStream, Frame, connect_ws, connect_ws_with_tls},
         slab::{pack_quat_smallest_three, quantize_pos},
     };
+    use base64::Engine as _;
     use std::io::Write;
     use world::network_view::Visibility;
 
@@ -1546,6 +2016,21 @@ mod tests {
             let url = format!("ws://{addr}{path}");
             let (stream, leftover) =
                 connect_ws(&url, &[], Duration::from_secs(3)).expect("ws connect");
+            Self::from_parts(stream, leftover)
+        }
+
+        fn connect_tls(url: &str, client_tls: &MeshClientTls) -> Self {
+            let (stream, leftover) = connect_ws_with_tls(
+                url,
+                &[],
+                Duration::from_secs(3),
+                Some(client_tls.rustls_config()),
+            )
+            .expect("wss connect");
+            Self::from_parts(stream, leftover)
+        }
+
+        fn from_parts(stream: ClientStream, leftover: Vec<u8>) -> Self {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("set read timeout");
@@ -1595,6 +2080,113 @@ mod tests {
             .and_then(|s| s.parse::<u16>().ok())
             .expect("http status code");
         (status, body.to_owned())
+    }
+
+    fn https_get(addr: SocketAddr, path: &str, client_tls: &MeshClientTls) -> (u16, String) {
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("tcp");
+        let mut tls =
+            MeshStream::connect_tls(tcp, client_tls, &addr.to_string(), Duration::from_secs(3))
+                .expect("https tls connect");
+        tls.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            tls,
+            "GET {path} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && !bytes.is_empty() => {
+                    break;
+                }
+                Err(err) => panic!("https read failed: {err}"),
+            }
+        }
+        let raw = String::from_utf8(bytes).expect("utf-8 https response");
+        let (head, body) = raw.split_once("\r\n\r\n").expect("https header separator");
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("https status code");
+        (status, body.to_owned())
+    }
+
+    struct TestDatagramClient {
+        runtime: tokio::runtime::Runtime,
+        link: wtransport::Connection,
+        _endpoint: wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
+        inbox: datagram::Reassembly,
+        next_id: u32,
+    }
+
+    impl TestDatagramClient {
+        fn connect(url: &str, cert_b64: &str) -> Result<Self> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let hash: [u8; 32] = base64::engine::general_purpose::STANDARD
+                .decode(cert_b64)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("certificate hash must be 32 bytes"))?;
+            let (endpoint, link) = runtime.block_on(async {
+                let config = wtransport::ClientConfig::builder()
+                    .with_bind_default()
+                    .with_server_certificate_hashes([wtransport::tls::Sha256Digest::new(hash)])
+                    .build();
+                let endpoint = wtransport::Endpoint::client(config)?;
+                let options = wtransport::endpoint::ConnectOptions::builder(url).build();
+                let link = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(options))
+                    .await??;
+                anyhow::Ok((endpoint, link))
+            })?;
+            Ok(Self {
+                runtime,
+                link,
+                _endpoint: endpoint,
+                inbox: datagram::Reassembly::default(),
+                next_id: 1,
+            })
+        }
+
+        fn send_raw(&mut self, payload: &[u8]) {
+            self.next_id += 1;
+            let parts = datagram::split(self.next_id, payload, 1000).expect("split datagram");
+            for part in parts {
+                self.link.send_datagram(part).expect("send quic datagram");
+            }
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        }
+
+        fn recv_raw(&mut self, wait: Duration) -> Option<Vec<u8>> {
+            let Self {
+                runtime,
+                link,
+                inbox,
+                ..
+            } = self;
+            runtime.block_on(async {
+                tokio::time::timeout(wait, async {
+                    loop {
+                        let dgram = link.receive_datagram().await.ok()?;
+                        if let Some(frame) = inbox.accept(&dgram.payload()) {
+                            return Some(frame);
+                        }
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+        }
     }
 
     fn make_mesh_entity(
@@ -1680,6 +2272,7 @@ mod tests {
             },
             max_clients: 32,
             poll_interval: Duration::from_millis(2),
+            ..ProxyServerConfig::default()
         })
         .expect("start proxy server");
 
@@ -1955,6 +2548,7 @@ mod tests {
             relevancy: RelevancyConfig::default(),
             max_clients: 16,
             poll_interval: Duration::from_millis(2),
+            ..ProxyServerConfig::default()
         })
         .expect("start proxy with coordinator");
 
@@ -2086,6 +2680,361 @@ mod tests {
         assert_eq!(delta_json["seat"], json!(0));
         assert_eq!(delta_json["entities"].as_array().unwrap().len(), 1);
 
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn live_wss_tls_proxy_and_mtls_s2s_rejects_untrusted_ca() {
+        let bundle = generate_test_mtls_bundle("proxy-wss");
+        let token = "proxy-wss-mtls-secret";
+        let timeout = Duration::from_secs(3);
+
+        let shard0_listener = MeshListener::bind_with_tls(
+            "127.0.0.1:0",
+            token,
+            MeshTopology::default(),
+            Some(bundle.s2s_mtls().server),
+        )
+        .expect("bind mTLS shard listener");
+        let s0_addr = shard0_listener.local_addr().unwrap().to_string();
+
+        let mut shards = BTreeMap::new();
+        shards.insert(
+            ShardId(0),
+            ShardAssignment {
+                shard: ShardId(0),
+                bounds: CellBounds::new([0, 0, 0], [3, 0, 3]),
+                address: s0_addr,
+                epoch: 1,
+            },
+        );
+        let topology = MeshTopology {
+            version: 3,
+            cell_size: 64.0,
+            shards,
+        };
+
+        let proxy = start_proxy_server(ProxyServerConfig {
+            proxy_id: "edge-tls-0".into(),
+            bind_addr: "127.0.0.1:0".into(),
+            coordinator_addr: None,
+            token: token.into(),
+            initial_topology: topology,
+            relevancy: RelevancyConfig {
+                radius: 256.0,
+                byte_budget: 4096,
+                ..RelevancyConfig::default()
+            },
+            max_clients: 32,
+            poll_interval: Duration::from_millis(2),
+            tls: Some(bundle.proxy_server_tls()),
+            s2s_tls: Some(bundle.s2s_client_mtls()),
+            ..ProxyServerConfig::default()
+        })
+        .expect("start TLS proxy server");
+
+        // 1. Proxy connects to shard 0 over S2S mTLS.
+        let (mut shard0_conn, sender0, shard0_opt) = shard0_listener
+            .accept_handshake(timeout)
+            .expect("accept mTLS proxy on shard 0");
+        assert_eq!(sender0, "edge-tls-0");
+        assert_eq!(shard0_opt, None);
+        let sub0 = shard0_conn
+            .recv_timeout(timeout)
+            .unwrap()
+            .expect("mTLS proxy subscribe");
+        assert_eq!(
+            sub0,
+            MeshMessage::ProxySubscribe {
+                proxy_id: "edge-tls-0".into(),
+                shards: vec![ShardId(0)],
+            }
+        );
+
+        let wss_url = format!("wss://localhost:{}/ws", proxy.ws_addr().port());
+
+        // 2. Default webpki roots must reject our custom test CA.
+        assert!(
+            connect_ws(&wss_url, &[], timeout).is_err(),
+            "wss:// connect without custom CA must be rejected"
+        );
+
+        // 3. HTTPS /health and /status succeed with the trusted CA.
+        let browser_tls = bundle.browser_client_tls();
+        let (health_code, health_body) = https_get(proxy.ws_addr(), "/health", &browser_tls);
+        assert_eq!(health_code, 200);
+        let health_json: Value = serde_json::from_str(&health_body).unwrap();
+        assert_eq!(health_json["ok"], json!(true));
+        assert_eq!(health_json["proxyId"], json!("edge-tls-0"));
+
+        let (status_code, status_body) = https_get(proxy.ws_addr(), "/status", &browser_tls);
+        assert_eq!(status_code, 200);
+        let status: ProxyStatus = serde_json::from_str(&status_body).unwrap();
+        assert!(status.tls_enabled);
+        assert!(status.s2s_tls_enabled);
+        assert_eq!(status.connected_shards, vec![ShardId(0)]);
+
+        // 4. Trusted wss:// connection joins, forwards input over mTLS, and receives 0xB1 binary delta.
+        let mut ws = TestWsClient::connect_tls(&wss_url, &browser_tls);
+        ws.send_json(&json!({"op": "ping"}));
+        assert_eq!(ws.recv_json(), json!({"op": "pong"}));
+
+        ws.send_json(&json!({
+            "op": "join",
+            "client": "tls-hero",
+            "seat": 0,
+            "pos": [10.0, 0.0, 10.0],
+            "radius": 256.0,
+            "binary": true
+        }));
+        let welcome = ws.recv_json();
+        assert_eq!(welcome["op"], json!("welcome"));
+        assert_eq!(welcome["seat"], json!(0));
+        assert_eq!(welcome["ownerShard"], json!(0));
+
+        let spawn_req = shard0_conn
+            .recv_timeout(timeout)
+            .unwrap()
+            .expect("RequestSpawn over mTLS");
+        assert!(matches!(spawn_req, MeshMessage::RequestSpawn { seat: 0, .. }));
+
+        ws.send_json(&json!({
+            "op": "input",
+            "seq": 1,
+            "tick": 3,
+            "payload": {"moveX": 0.5}
+        }));
+        let forwarded = shard0_conn
+            .recv_timeout(timeout)
+            .unwrap()
+            .expect("SeatInput over mTLS");
+        assert_eq!(
+            forwarded,
+            MeshMessage::SeatInput(ForwardedInput {
+                seat: 0,
+                sequence: 1,
+                tick: 3,
+                payload: json!({"moveX": 0.5}),
+            })
+        );
+
+        let hero_gid = GlobalNetId::new(0, 77);
+        let hero = make_mesh_entity(hero_gid, "hero", ShardId(0), 1, [14.0, 0.0, 10.0], 3);
+        shard0_conn
+            .send(&MeshMessage::SlabFrame(SlabFrame {
+                shard: ShardId(0),
+                tick: 3,
+                topology_version: 3,
+                digest: "tls-t3".into(),
+                entities: vec![hero],
+                removed: vec![],
+                events: vec![],
+            }))
+            .unwrap();
+
+        let bin_frame = ws.recv_frame();
+        assert_eq!(bin_frame.opcode, Opcode::Binary);
+        assert_eq!(bin_frame.payload.first(), Some(&0xB1));
+        let decoded = decode_delta(&bin_frame.payload).expect("decode 0xB1 delta over wss://");
+        assert_eq!(decoded.to_tick, 3);
+        assert_eq!(decoded.entities.len(), 1);
+        assert_eq!(decoded.entities[0].pos, quantize_pos([14.0, 0.0, 10.0]));
+
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn live_webtransport_datagrams_carry_compact_inputs_and_binary_deltas() {
+        let token = "proxy-wt-secret";
+        let timeout = Duration::from_secs(3);
+
+        let shard0_listener =
+            MeshListener::bind("127.0.0.1:0", token, MeshTopology::default()).expect("bind s0");
+        let s0_addr = shard0_listener.local_addr().unwrap().to_string();
+
+        let mut shards = BTreeMap::new();
+        shards.insert(
+            ShardId(0),
+            ShardAssignment {
+                shard: ShardId(0),
+                bounds: CellBounds::new([0, 0, 0], [3, 0, 3]),
+                address: s0_addr,
+                epoch: 1,
+            },
+        );
+        let topology = MeshTopology {
+            version: 1,
+            cell_size: 64.0,
+            shards,
+        };
+
+        let proxy = start_proxy_server(ProxyServerConfig {
+            proxy_id: "edge-wt-0".into(),
+            bind_addr: "127.0.0.1:0".into(),
+            coordinator_addr: None,
+            token: token.into(),
+            initial_topology: topology,
+            relevancy: RelevancyConfig {
+                radius: 256.0,
+                byte_budget: 4096,
+                ..RelevancyConfig::default()
+            },
+            max_clients: 32,
+            poll_interval: Duration::from_millis(2),
+            datagram: true,
+            datagram_loss: 0,
+            ..ProxyServerConfig::default()
+        })
+        .expect("start datagram proxy server");
+
+        let (mut shard0_conn, _, _) = shard0_listener
+            .accept_handshake(timeout)
+            .expect("accept proxy on shard 0");
+        let _ = shard0_conn
+            .recv_timeout(timeout)
+            .unwrap()
+            .expect("proxy subscribe");
+
+        let (dg_port, dg_cert) = proxy
+            .datagram_info()
+            .expect("datagram_info should be present when datagram=true");
+        assert!(dg_port > 0);
+        assert!(!dg_cert.is_empty());
+
+        // Verify GET /status publishes both ProxyStatus fields and nested `datagram` object.
+        let (status_code, status_body) = http_get(proxy.ws_addr(), "/status");
+        assert_eq!(status_code, 200);
+        let status_json: Value = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(status_json["datagram"]["port"], json!(dg_port));
+        assert_eq!(status_json["datagram"]["certificate"], json!(dg_cert));
+        assert_eq!(
+            status_json["datagram"]["maxFrameBytes"],
+            json!(datagram::MAX_FRAME)
+        );
+        let parsed_status: ProxyStatus = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(parsed_status.datagram_port, Some(dg_port));
+        assert_eq!(parsed_status.datagram_certificate.as_deref(), Some(dg_cert.as_str()));
+
+        // Join over WebSocket and inspect the one-time WebTransport datagram ticket.
+        let mut ws = TestWsClient::connect(proxy.ws_addr(), "/ws");
+        ws.send_json(&json!({
+            "op": "join",
+            "client": "dg-player",
+            "seat": 0,
+            "pos": [10.0, 0.0, 10.0],
+            "radius": 256.0,
+            "binary": true
+        }));
+        let welcome = ws.recv_json();
+        assert_eq!(welcome["op"], json!("welcome"));
+        let dg_info = &welcome["datagram"];
+        let dg_url = dg_info["url"].as_str().expect("welcome datagram url");
+        assert!(dg_url.starts_with(&format!("https://127.0.0.1:{dg_port}/wt?token=")));
+        assert_eq!(dg_info["certificateHashes"][0], json!(dg_cert));
+        assert_eq!(dg_info["maxFrameBytes"], json!(datagram::MAX_FRAME));
+
+        let _ = shard0_conn
+            .recv_timeout(timeout)
+            .unwrap()
+            .expect("RequestSpawn on shard 0");
+
+        // Bogus WebTransport ticket must be refused.
+        let bogus_url = format!("https://127.0.0.1:{dg_port}/wt?token=invalidticket");
+        assert!(
+            TestDatagramClient::connect(&bogus_url, &dg_cert).is_err(),
+            "unregistered WebTransport ticket must be refused"
+        );
+
+        // Connect real WebTransport QUIC session with the issued ticket.
+        let mut wt = TestDatagramClient::connect(dg_url, &dg_cert)
+            .expect("connect WebTransport datagram session");
+
+        // Wait until ProxyCore attaches the datagram session.
+        let attach_deadline = Instant::now() + Duration::from_secs(3);
+        while proxy.status().datagram_sessions < 1 {
+            assert!(
+                Instant::now() < attach_deadline,
+                "timed out waiting for datagram session attachment"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Send a 0xB2 compact seat input over QUIC datagram -> verify shard receives SeatInput.
+        let mut axes = BTreeMap::new();
+        axes.insert("moveX".to_owned(), 750i16);
+        axes.insert("moveZ".to_owned(), -250i16);
+        let compact_in = encode_compact_seat_input(0, 7, 10, &axes);
+        wt.send_raw(&compact_in);
+
+        let forwarded = shard0_conn
+            .recv_timeout(timeout)
+            .unwrap()
+            .expect("SeatInput from 0xB2 WebTransport datagram");
+        assert_eq!(
+            forwarded,
+            MeshMessage::SeatInput(ForwardedInput {
+                seat: 0,
+                sequence: 7,
+                tick: 10,
+                payload: json!({"moveX": 0.75, "moveZ": -0.25}),
+            })
+        );
+
+        // Emit tick 1 SlabFrame -> initial baseline 0xB1 MUST arrive on reliable WebSocket.
+        let hero_gid = GlobalNetId::new(0, 99);
+        let hero_t1 = make_mesh_entity(hero_gid, "hero", ShardId(0), 1, [12.0, 0.0, 10.0], 1);
+        shard0_conn
+            .send(&MeshMessage::SlabFrame(SlabFrame {
+                shard: ShardId(0),
+                tick: 1,
+                topology_version: 1,
+                digest: "wt-t1".into(),
+                entities: vec![hero_t1],
+                removed: vec![],
+                events: vec![],
+            }))
+            .unwrap();
+
+        let baseline_ws = ws.recv_frame();
+        assert_eq!(baseline_ws.opcode, Opcode::Binary);
+        let baseline_dec = decode_delta(&baseline_ws.payload).expect("decode baseline 0xB1");
+        assert_ne!(baseline_dec.flags & FLAG_BASELINE, 0);
+        assert_eq!(baseline_dec.to_tick, 1);
+        assert_eq!(baseline_dec.entities.len(), 1);
+        let hero_wire_id = baseline_dec.entities[0].net_id;
+
+        // Emit tick 2 SlabFrame -> incremental 0xB1 delta takes the WebTransport QUIC datagram fast path!
+        let hero_t2 = make_mesh_entity(hero_gid, "hero", ShardId(0), 1, [18.0, 0.0, 10.0], 2);
+        shard0_conn
+            .send(&MeshMessage::SlabFrame(SlabFrame {
+                shard: ShardId(0),
+                tick: 2,
+                topology_version: 1,
+                digest: "wt-t2".into(),
+                entities: vec![hero_t2],
+                removed: vec![],
+                events: vec![],
+            }))
+            .unwrap();
+
+        let dg_bytes = wt
+            .recv_raw(Duration::from_secs(3))
+            .expect("expected 0xB1 binary delta over WebTransport datagram");
+        assert_eq!(dg_bytes.first(), Some(&0xB1));
+        let dg_dec = decode_delta(&dg_bytes).expect("decode datagram 0xB1 delta");
+        assert_eq!(dg_dec.flags & FLAG_BASELINE, 0);
+        assert_eq!(dg_dec.to_tick, 2);
+        assert_eq!(dg_dec.entities.len(), 1);
+        assert_eq!(dg_dec.entities[0].net_id, hero_wire_id);
+
+        let st = proxy.status();
+        assert_eq!(st.datagram_sessions, 1);
+        assert!(st.datagram_frames_sent >= 1);
+        assert!(st.datagram_frames_received >= 1);
+        assert!(st.binary_frames_sent >= 2);
+        assert!(st.inputs_forwarded >= 1);
+
+        drop(wt);
         proxy.shutdown();
     }
 }
