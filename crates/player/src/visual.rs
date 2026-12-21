@@ -49,6 +49,14 @@ struct Joint {
     previous: Mat4,
 }
 const NO_LAYER: u32 = material::MAX_LAYERS as u32;
+/// Lower 24 bits of `Object.meta[0]` carry `root.tag`; the upper 8 bits store
+/// inverted wetness response `round((1 - wetness) * 255)` so default `wetness = 1`
+/// leaves `meta[0] == root.tag`.
+pub(crate) const TAG_MASK: u32 = 0x00ff_ffff;
+fn pack_tag_wetness(tag: u32, wetness: f32) -> u32 {
+    let dry = ((1. - wetness.clamp(0., 1.)) * 255.).round() as u32;
+    (tag & TAG_MASK) | (dry << 24)
+}
 /// The least width a strand is drawn at, in pixels. A thinner one keeps
 /// this width and covers that much less of it. The model shader holds the
 /// same number.
@@ -289,6 +297,7 @@ struct Part {
     gi: bool,
     section_mask: u32,
     finish: Finish,
+    wetness: Option<f32>,
     emission: f32,
     override_layer: Option<u32>,
     speed: f32,
@@ -388,6 +397,7 @@ impl Root {
                 shading: v.shading,
                 texture: layer.map(|m| m.slot),
                 repeat: v.repeat,
+                wetness: v.wetness.unwrap_or(1.),
                 ..Default::default()
             };
             if let Some(surface) = layer {
@@ -426,6 +436,7 @@ impl Root {
                 gi,
                 section_mask: v.section_mask,
                 finish: material,
+                wetness: v.wetness,
                 emission: v.emission,
                 override_layer: layer.map(|m| m.slot),
                 speed: v.speed,
@@ -1119,6 +1130,9 @@ impl Planner {
                         response.metallic = 1.;
                         response.cutoff = part.finish.cutoff;
                     }
+                    if let Some(wetness) = part.wetness {
+                        response.wetness = wetness;
+                    }
                     let shading = part.finish.shading.or(response.shading).unwrap_or_default();
                     let transmission=shading.transmission();
                     let color = if part.imported {
@@ -1313,7 +1327,7 @@ impl Planner {
                             if response.blend { 1. } else { 0. } + thickness,
                         ),
                         meta: [
-                            root.tag,
+                            pack_tag_wetness(root.tag, response.wetness),
                             joints,
                             response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
                             response.emissive_map.unwrap_or(NO_LAYER) | meta,

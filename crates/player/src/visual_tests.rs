@@ -1515,3 +1515,562 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
     assert_eq!(root_diff, 0, "anchored root shadow should not move");
     assert!(crown_diff > 0, "swaying crown shadow must shift under wind");
 }
+
+#[test]
+fn per_material_and_instance_wetness_packs_cleanly_without_corrupting_tags() {
+    let p = project(json!([
+        {"id": "tree-default", "name": "tree-default", "components": {
+            "Transform": {"translation": [0, 0, 0]},
+            "Visual": {"kind": "model", "asset": "tree"}
+        }},
+        {"id": "tree-override", "name": "tree-override", "components": {
+            "Transform": {"translation": [0, 0, 0]},
+            "Visual": {"kind": "model", "asset": "tree", "wetness": 0.2}
+        }},
+        {"id": "dry-box", "name": "dry-box", "components": {
+            "Transform": {"translation": [0, 0, 0]},
+            "Visual": {"kind": "box", "wetness": 0.0}
+        }}
+    ]));
+    let mut g = Stream {
+        vertices: vec![
+            ModelVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO),
+            ModelVertex::new(Vec3::X, Vec3::Y, Vec2::X),
+            ModelVertex::new(Vec3::Z, Vec3::Y, Vec2::Y),
+        ],
+        indices: vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2],
+        ..Default::default()
+    };
+    let model = Model {
+        source: "tree".into(),
+        pieces: vec![
+            Piece {
+                first: 0,
+                count: 3,
+                min: [0.; 3],
+                max: [1., 1., 1.],
+                material: Finish { wetness: 0.0, ..Default::default() },
+                ..Default::default()
+            },
+            Piece {
+                first: 3,
+                count: 3,
+                min: [0.; 3],
+                max: [1., 1., 1.],
+                material: Finish { wetness: 0.35, ..Default::default() },
+                ..Default::default()
+            },
+            Piece {
+                first: 6,
+                count: 3,
+                min: [0.; 3],
+                max: [1., 1., 1.],
+                material: Finish { wetness: 1.0, ..Default::default() },
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let box_model = Model {
+        source: "box".into(),
+        pieces: vec![Piece {
+            first: 9,
+            count: 3,
+            min: [0.; 3],
+            max: [1., 1., 1.],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut m = Manifest::default();
+    m.visuals.models = vec![model, box_model];
+    m.visuals.slots = vec![0, 0, 1];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    plan.extract(&m.visuals, &camera(), 0.0, true, false, 16, None, |_| None);
+
+    let tag_default = plan.roots[0].tag;
+    let tag_override = plan.roots[1].tag;
+    let tag_box = plan.roots[2].tag;
+    let unpack_wet = |word: u32| 1.0 - (word >> 24) as f32 / 255.0;
+
+    let opaque_instances: Vec<&Object> = plan
+        .opaque
+        .draws
+        .iter()
+        .flat_map(|d| &plan.instances[d.instances.start as usize..d.instances.end as usize])
+        .collect();
+
+    // Default entity inherits each piece's authored material wetness (0.0, 0.35, 1.0) while preserving tag.
+    let mut inherited: Vec<(u32, f32)> = opaque_instances
+        .iter()
+        .filter(|o| (o.meta[0] & TAG_MASK) == tag_default)
+        .map(|o| (o.meta[0], unpack_wet(o.meta[0])))
+        .collect();
+    inherited.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(inherited.len(), 3);
+    assert_eq!(inherited[0].1, 0.0);
+    assert!((inherited[1].1 - 0.35).abs() <= 1.0 / 255.0);
+    assert_eq!(inherited[2].1, 1.0);
+    // Default wetness == 1.0 leaves upper byte 0, so meta[0] == tag bit-for-bit.
+    assert_eq!(inherited[2].0, tag_default);
+
+    // Instance override Visual.wetness = Some(0.2) overrides every piece on that entity.
+    let overridden: Vec<f32> = opaque_instances
+        .iter()
+        .filter(|o| (o.meta[0] & TAG_MASK) == tag_override)
+        .map(|o| unpack_wet(o.meta[0]))
+        .collect();
+    assert_eq!(overridden.len(), 3);
+    assert!(overridden.iter().all(|&w| (w - 0.2).abs() <= 1.0 / 255.0));
+
+    // Non-imported primitive Visual.wetness = Some(0.0) packs cleanly too.
+    let box_inst = opaque_instances
+        .iter()
+        .find(|o| (o.meta[0] & TAG_MASK) == tag_box)
+        .expect("box instance present");
+    assert_eq!(unpack_wet(box_inst.meta[0]), 0.0);
+
+    // Diagnostics observation still resolves every placement with clean uncorrupted tags.
+    let draws: Vec<_> = plan
+        .opaque
+        .draws
+        .iter()
+        .map(|d| (d.indices.clone(), d.instances.clone()))
+        .collect();
+    let batches = plan.measurements(tag_default, tag_box, &draws).unwrap();
+    let observed_tags: Vec<u32> = batches
+        .iter()
+        .flat_map(|b| b.placements.iter().map(|pl| pl.tag))
+        .collect();
+    assert_eq!(observed_tags.iter().filter(|&&t| t == tag_default).count(), 3);
+    assert_eq!(observed_tags.iter().filter(|&&t| t == tag_override).count(), 3);
+    assert_eq!(observed_tags.iter().filter(|&&t| t == tag_box).count(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
+    use crate::gpu::{buf, group, sample, tex, upload};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::Duration;
+    use wgpu as w;
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn wait<F: std::future::Future>(d: Option<&w::Device>, f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            if let Some(dev) = d {
+                let _ = dev.poll(w::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_millis(4)),
+                });
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    let instance = w::Instance::default();
+    let Ok(adapter) = wait(
+        None,
+        instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }),
+    ) else {
+        eprintln!("[visual_tests] skipping GPU wetness test: no adapter available");
+        return;
+    };
+    let Ok((d, q)) = wait(
+        None,
+        adapter.request_device(&w::DeviceDescriptor {
+            label: Some("material wetness GPU test"),
+            ..Default::default()
+        }),
+    ) else {
+        return;
+    };
+
+    // Compile the exact production `visual_depth`, `visual`, and `model_surface` (`shade_surface`) shaders.
+    let src = crate::materials::link_virtual(
+        crate::materials::link(include_str!("shaders/main.wgsl").to_owned(), false),
+        false,
+    );
+    let linked = crate::gpu::shader_source::link(&src, true);
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("main.wgsl wetness test"),
+        source: w::ShaderSource::Wgsl(linked.into()),
+    });
+    let formats = [w::TextureFormat::Rgba32Float, w::TextureFormat::Rgba16Float];
+    let depth_pipe = crate::gpu::raster(&d, &module, "visual_depth", Some("solid_depth"), &formats, true);
+    let color_pipe = crate::gpu::forward_surface(
+        &d,
+        &module,
+        "visual",
+        "model_surface",
+        &formats,
+        crate::gpu::ForwardFeatures::default(),
+    );
+
+    let size = 32u32;
+    let color_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("wetness color"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba32Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let motion_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("wetness motion"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba16Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("wetness depth"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: crate::gpu::DEPTH,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+
+    // Helper to build minimal 1x1 dummy textures for unused lighting/shadow tables.
+    let make_tex = |fmt: w::TextureFormat, layers: u32, fill: Option<&[u8]>| {
+        let t = d.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: fmt,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        if let Some(bytes) = fill {
+            for layer in 0..layers {
+                q.write_texture(
+                    w::TexelCopyTextureInfo {
+                        texture: &t,
+                        mip_level: 0,
+                        origin: w::Origin3d { x: 0, y: 0, z: layer },
+                        aspect: w::TextureAspect::All,
+                    },
+                    bytes,
+                    w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes.len() as u32), rows_per_image: Some(1) },
+                    w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+            }
+        }
+        let dim = if layers > 1 { w::TextureViewDimension::D2Array } else { w::TextureViewDimension::D2 };
+        t.create_view(&w::TextureViewDescriptor { dimension: Some(dim), ..Default::default() })
+    };
+
+    // Depth arrays initialized to 0.0 (Reverse-Z far / unoccluded sun).
+    let sun_pair = make_tex(w::TextureFormat::Depth32Float, 4, None);
+    let sun_distant = make_tex(w::TextureFormat::Depth32Float, 2, None);
+    let local_depth = make_tex(w::TextureFormat::Depth32Float, 2, None);
+    let white = [255u8, 255, 255, 255];
+    let noise_view = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&white));
+    let mat_rgb = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
+    let mat_orm = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
+    let sky_view = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&[64, 96, 140, 255]));
+    let local_rad = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&[0, 0, 0, 0]));
+    let light_profiles = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
+    let cloud_shadow = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&white));
+
+    let tile_sampler = d.create_sampler(&w::SamplerDescriptor {
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+    let shadow_sampler = d.create_sampler(&w::SamplerDescriptor {
+        compare: Some(w::CompareFunction::GreaterEqual),
+        mag_filter: w::FilterMode::Linear,
+        min_filter: w::FilterMode::Linear,
+        ..Default::default()
+    });
+
+    let storage_zero = |bytes: usize| empty(&d, "zero storage", B::STORAGE, bytes);
+    let uniform_zero = |bytes: usize| empty(&d, "zero uniform", B::UNIFORM, bytes);
+    let probes_buf = storage_zero(256);
+    let lights_buf = storage_zero(256);
+    let clusters_buf = storage_zero(256);
+    let nodes_buf = storage_zero(256);
+    let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
+    let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
+    let surfaces_buf = uniform_zero(128 * 16);
+    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
+    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
+
+    // Quad in XY plane facing +Z, covering the viewport cleanly.
+    let verts = [
+        ModelVertex::new(vec3(-2.0, -2.0, 0.0), Vec3::Z, vec2(0., 0.)),
+        ModelVertex::new(vec3(2.0, -2.0, 0.0), Vec3::Z, vec2(1., 0.)),
+        ModelVertex::new(vec3(2.0, 2.0, 0.0), Vec3::Z, vec2(1., 1.)),
+        ModelVertex::new(vec3(-2.0, -2.0, 0.0), Vec3::Z, vec2(0., 0.)),
+        ModelVertex::new(vec3(2.0, 2.0, 0.0), Vec3::Z, vec2(1., 1.)),
+        ModelVertex::new(vec3(-2.0, 2.0, 0.0), Vec3::Z, vec2(0., 1.)),
+    ];
+    let vbuf = upload(&d, "quad verts", B::VERTEX, &verts);
+    let ibuf = empty(&d, "inst", B::VERTEX | B::COPY_DST, std::mem::size_of::<Object>());
+
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(26, &deltas_buf)]);
+    let bind_color = group(
+        &d,
+        &color_pipe,
+        &[
+            buf(0, &frame_buf),
+            tex(39, &sun_pair),
+            sample(3, &shadow_sampler),
+            tex(37, &sun_distant),
+            buf(28, &lights_buf),
+            buf(29, &clusters_buf),
+            buf(6, &probes_buf),
+            tex(8, &noise_view),
+            sample(9, &tile_sampler),
+            tex(10, &mat_rgb),
+            tex(11, &mat_orm),
+            buf(12, &surfaces_buf),
+            buf(13, &nodes_buf),
+            tex(22, &sky_view),
+            sample(23, &tile_sampler),
+            tex(32, &local_rad),
+            tex(33, &local_depth),
+            buf(44, &lamp_book_buf),
+            tex(45, &light_profiles),
+            buf(46, &lamp_tables_buf),
+            tex(47, &cloud_shadow),
+            sample(34, &shadow_sampler),
+            buf(14, &joints_buf),
+            buf(26, &deltas_buf),
+        ],
+    );
+
+    let eye = vec3(0.0, 0.0, 4.0);
+    let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+    let proj = crate::lens::perspective_reverse_z(std::f32::consts::FRAC_PI_3, 1.0, 0.1, 100.0);
+    let clip = proj * view;
+
+    let render_center = |storm_wetness: f32, mat_wetness: f32, debug_mode: u32, tag: u32, shading: Option<world::shading::Shading>| -> [f32; 4] {
+        let mut fr = crate::lighting::Frame::default();
+        fr.clip = clip;
+        fr.previous = clip;
+        fr.eye = eye.extend(0.0);
+        fr.view = vec4(0., 0., -1., 0.);
+        fr.screen = vec4(size as f32, size as f32, 1.0, 0.0);
+        fr.lens = vec4(size as f32, 0.1, 100.0, 1.0);
+        // Sun aimed nearly along the viewing reflection direction so specular change is pronounced.
+        let sun_dir = vec3(0.15, 0.15, 0.977).normalize();
+        fr.sun = sun_dir.extend(1.0);
+        fr.direct = vec4(6.0, 6.0, 6.0, 1.0);
+        fr.zenith = vec4(0.25, 0.3, 0.4, 1.0);
+        fr.sky = vec4(1.0, 0.0, 0.0, 0.0);
+        fr.storm = vec4(0.0, 0.0, storm_wetness, 0.0);
+        // settings.z selects debug channel: 0 = final, 3 = spec, 7 = base, 12 = tag id.
+        fr.settings = [0, 0, debug_mode, 0];
+        // Place probe grid far away so outside >= 1 and environment_diffuse is used cleanly.
+        fr.grid0 = vec4(1000.0, 1000.0, 1000.0, 10.0);
+        fr.dims0 = [2, 2, 2, 0];
+        q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
+
+        let shading_bits = shading.map_or(0, |s| s.packed() << 8);
+        let inst = Object {
+            current: rows(Mat4::IDENTITY),
+            previous: rows(Mat4::IDENTITY),
+            tint: vec4(0.5, 0.5, 0.5, 1.0),
+            glow: Vec4::ZERO,
+            // High-roughness nonmetal (like porous bark or matte cloth).
+            response: vec4(0.92, 0.0, 1.0, 0.0),
+            meta: [pack_tag_wetness(tag, mat_wetness), 0, NO_LAYER | shading_bits, NO_LAYER],
+        };
+        q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
+
+        let color_view = color_tex.create_view(&Default::default());
+        let motion_view = motion_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("wetness depth prepass"),
+                color_attachments: &[
+                    Some(w::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store },
+                    }),
+                    Some(w::RenderPassColorAttachment {
+                        view: &motion_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(w::Operations { load: w::LoadOp::Clear(0.0), store: w::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&depth_pipe);
+            pass.set_bind_group(0, &bind_depth, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("wetness model_surface"),
+                color_attachments: &[
+                    Some(w::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store },
+                    }),
+                    Some(w::RenderPassColorAttachment {
+                        view: &motion_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(w::Operations { load: w::LoadOp::Load, store: w::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&color_pipe);
+            pass.set_bind_group(0, &bind_color, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_vertex_buffer(1, ibuf.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        let row_bytes = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = empty(&d, "readback", B::COPY_DST | B::MAP_READ, (row_bytes * size) as usize);
+        enc.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo { texture: &color_tex, mip_level: 0, origin: w::Origin3d::ZERO, aspect: w::TextureAspect::All },
+            w::TexelCopyBufferInfo { buffer: &staging, layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(size) } },
+            w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+        q.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let done = Arc::new(Mutex::new(None));
+        let slot = done.clone();
+        slice.map_async(w::MapMode::Read, move |r| *slot.lock().unwrap() = Some(r));
+        wait(
+            Some(&d),
+            std::future::poll_fn(|_| match done.lock().unwrap().take() {
+                Some(r) => Poll::Ready(r),
+                None => Poll::Pending,
+            }),
+        )
+        .unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mid = (size / 2) as usize;
+        let row: &[[f32; 4]] = bytemuck::cast_slice(&data[mid * row_bytes as usize..mid * row_bytes as usize + size as usize * 16]);
+        let px = row[mid];
+        drop(data);
+        staging.unmap();
+        px
+    };
+
+    // 1. Base albedo channel (mode 7): bark (wetness=0) in heavy rain matches dry weather identically;
+    //    wet surface (wetness=1) darkens by 1 - 0.19 * 0.9 = 0.829; intermediate (0.5) sits in between.
+    let dry_base = render_center(0.0, 1.0, 7, 2005, None);
+    let rain_bark_base = render_center(0.9, 0.0, 7, 2005, None);
+    let rain_mid_base = render_center(0.9, 0.5, 7, 2005, None);
+    let rain_wet_base = render_center(0.9, 1.0, 7, 2005, None);
+    assert!((dry_base[0] - 0.5).abs() < 1e-4, "dry base should be 0.5, got {dry_base:?}");
+    assert!(
+        (rain_bark_base[0] - dry_base[0]).abs() < 1e-5,
+        "wetness=0 bark in rain must match dry base: dry={dry_base:?} rain_bark={rain_bark_base:?}"
+    );
+    assert!(
+        rain_wet_base[0] < rain_mid_base[0] && rain_mid_base[0] < rain_bark_base[0],
+        "expected monotonic rain darkening: wet={} < mid={} < bark={}",
+        rain_wet_base[0], rain_mid_base[0], rain_bark_base[0]
+    );
+    assert!(
+        (rain_wet_base[0] - 0.5 * (1.0 - 0.19 * 0.9)).abs() < 2e-3,
+        "full rain wetness darkening mismatch: got {}", rain_wet_base[0]
+    );
+
+    // 2. Specular channel (mode 3): bark (wetness=0) stays completely matte (identical to dry);
+    //    wet surface (wetness=1) gets dramatically stronger specular highlight; 0.5 sits strictly between.
+    let dry_spec = render_center(0.0, 1.0, 3, 2005, None);
+    let rain_bark_spec = render_center(0.9, 0.0, 3, 2005, None);
+    let rain_mid_spec = render_center(0.9, 0.5, 3, 2005, None);
+    let rain_wet_spec = render_center(0.9, 1.0, 3, 2005, None);
+    assert!(
+        (rain_bark_spec[0] - dry_spec[0]).abs() < 1e-5,
+        "wetness=0 bark specular in rain must match dry: dry={dry_spec:?} rain_bark={rain_bark_spec:?}"
+    );
+    assert!(
+        rain_wet_spec[0] > rain_mid_spec[0] * 1.4 && rain_mid_spec[0] > rain_bark_spec[0] * 1.4,
+        "expected monotonic rain specular boost: bark={} < mid={} < wet={}",
+        rain_bark_spec[0], rain_mid_spec[0], rain_wet_spec[0]
+    );
+
+    // 3. Full lit channel (mode 0): bark (wetness=0) in heavy rain matches dry lighting identically,
+    //    while wet surface differs clearly.
+    let dry_lit = render_center(0.0, 1.0, 0, 2005, None);
+    let rain_bark_lit = render_center(0.9, 0.0, 0, 2005, None);
+    let rain_wet_lit = render_center(0.9, 1.0, 0, 2005, None);
+    assert!(
+        (rain_bark_lit[0] - dry_lit[0]).abs() < 1e-4,
+        "wetness=0 bark final shading must match dry: dry={dry_lit:?} rain_bark={rain_bark_lit:?}"
+    );
+    assert!(
+        (rain_wet_lit[0] - rain_bark_lit[0]).abs() > 0.05,
+        "wetness=1 surface must diverge visibly from dry bark: bark={rain_bark_lit:?} wet={rain_wet_lit:?}"
+    );
+
+    // 4. Foliage / organic shading family: wetness scales organic spec_scale + roughness too.
+    let foliage = Some(world::shading::Shading {
+        family: world::shading::Family::Foliage,
+        weight: 1.0,
+        ..Default::default()
+    });
+    let foliage_dry = render_center(0.0, 1.0, 3, 2006, foliage);
+    let foliage_rain_dry = render_center(0.9, 0.0, 3, 2006, foliage);
+    let foliage_rain_wet = render_center(0.9, 1.0, 3, 2006, foliage);
+    assert!(
+        (foliage_rain_dry[0] - foliage_dry[0]).abs() < 1e-5,
+        "wetness=0 foliage in rain must match dry foliage: dry={foliage_dry:?} rain_dry={foliage_rain_dry:?}"
+    );
+    assert!(
+        foliage_rain_wet[0] > foliage_rain_dry[0] * 4.0,
+        "wetness=1 foliage must show strong rain specular jump vs matte needles: dry={} wet={}",
+        foliage_rain_dry[0], foliage_rain_wet[0]
+    );
+}

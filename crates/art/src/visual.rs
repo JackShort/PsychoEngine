@@ -539,6 +539,10 @@ pub struct Finish {
     /// Opt-in procedural wind sway for imported plants (bend weights in `ModelVertex.normal[3]`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wind: Option<wind::Wind>,
+    /// Rain wetness response multiplier in `[0, 1]`. `1.0` (default) applies full scene wetness;
+    /// `0.0` keeps porous materials like dry bark matte in rain.
+    #[serde(skip_serializing_if = "is_one")]
+    pub wetness: f32,
 }
 impl Default for Finish {
     fn default() -> Self {
@@ -562,6 +566,7 @@ impl Default for Finish {
             repeat: 1.,
             average: [1.; 3],
             wind: None,
+            wetness: 1.,
         }
     }
 }
@@ -570,6 +575,9 @@ fn is_zero_pair(v: &[f32; 2]) -> bool {
 }
 fn is_zero(v: &f32) -> bool {
     *v == 0.
+}
+fn is_one(v: &f32) -> bool {
+    *v == 1.
 }
 impl Finish {
     fn is_default(&self) -> bool {

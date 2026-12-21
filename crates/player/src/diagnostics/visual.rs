@@ -86,7 +86,7 @@ pub(crate) struct PosedJoint {
 }
 
 impl Planner {
-    fn measurements(
+    pub(super) fn measurements(
         &self,
         low: u32,
         high: u32,
@@ -101,7 +101,7 @@ impl Planner {
             let mut placements = Vec::new();
             for instance in selected
                 .iter()
-                .filter(|v| (low..=high).contains(&v.meta[0]))
+                .filter(|v| (low..=high).contains(&(v.meta[0] & TAG_MASK)))
             {
                 let [a, b, c] = instance.current;
                 let joints = match instance.meta[1] {
@@ -116,7 +116,7 @@ impl Planner {
                     descriptors(&self.morphs.rows, instance.meta[3], self.streams.active > 0)?;
                 let layer = instance.meta[2] & 255;
                 placements.push(Placement {
-                    tag: instance.meta[0],
+                    tag: instance.meta[0] & TAG_MASK,
                     shapes,
                     stream,
                     joints,

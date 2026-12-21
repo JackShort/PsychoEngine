@@ -217,6 +217,7 @@ impl Source {
                 glow: (rgb * v.emission).to_array(),
                 repeat: v.repeat,
                 blend: alpha < 1.,
+                wetness: v.wetness.unwrap_or(1.),
                 ..Default::default()
             };
             let mut part = RawPiece {

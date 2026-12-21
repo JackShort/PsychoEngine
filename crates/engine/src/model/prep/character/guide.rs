@@ -22,6 +22,7 @@ pub fn schema(name: &str, root: &mut Value) -> bool {
         "properties":{"color":{"type":"string","pattern":"^#[a-fA-F0-9]{6}$"},
             "surface":{"type":"string"},"surfaceDigest":{"type":"string"},
             "roughness":{"type":"number","minimum":0,"maximum":1},"metallic":{"type":"number","minimum":0,"maximum":1},
+            "wetness":{"type":"number","minimum":0,"maximum":1},
             "repeat":{"type":"number","exclusiveMinimum":0,"maximum":4096},"glow":vector(3)}});
     let spec = json!({"type":"object","additionalProperties":false,"required":["asset"],"properties":{
         "asset":{"type":"string"},"reference":{"type":"string","description":"Optional required body skeleton fingerprint."},

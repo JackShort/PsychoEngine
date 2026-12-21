@@ -1896,3 +1896,115 @@ fn foliage_wind_weights_support_gltf_attribute_height_fallback_and_anchored_root
         &json!({"materials": {"bark": {"shading": {"family": "skin"}, "wind": true}}})
     ).is_err());
 }
+
+#[test]
+fn imported_material_wetness_supports_defaults_overrides_carried_extras_and_validation() {
+    let build_glb = |bark_extras: Option<Value>| {
+        let mut bin = Vec::new();
+        let mut push_f32 = |data: &[f32]| {
+            let offset = bin.len();
+            for &v in data {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+            (offset, bin.len() - offset)
+        };
+        let pos_a = push_f32(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
+        let pos_b = push_f32(&[2., 0., 0., 3., 0., 0., 2., 1., 0.]);
+        let norm = push_f32(&[0., 0., 1., 0., 0., 1., 0., 0., 1.]);
+        let uv = push_f32(&[0., 0., 1., 0., 0., 1.]);
+        let mut bark_mat = json!({
+            "name": "bark",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.4, 0.3, 0.2, 1.0], "roughnessFactor": 0.9, "metallicFactor": 0.0}
+        });
+        if let Some(ex) = bark_extras {
+            bark_mat["extras"] = ex;
+        }
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "prop", "mesh": 0}],
+            "meshes": [{"primitives": [
+                {"attributes": {"POSITION": 0, "NORMAL": 2, "TEXCOORD_0": 3}, "material": 0},
+                {"attributes": {"POSITION": 1, "NORMAL": 2, "TEXCOORD_0": 3}, "material": 1}
+            ]}],
+            "materials": [
+                bark_mat,
+                {"name": "metal", "pbrMetallicRoughness": {"baseColorFactor": [0.4, 0.3, 0.2, 1.0], "roughnessFactor": 0.9, "metallicFactor": 0.0}}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [2, 0, 0], "max": [3, 1, 0]},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC2"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": pos_a.0, "byteLength": pos_a.1},
+                {"buffer": 0, "byteOffset": pos_b.0, "byteLength": pos_b.1},
+                {"buffer": 0, "byteOffset": norm.0, "byteLength": norm.1},
+                {"buffer": 0, "byteOffset": uv.0, "byteLength": uv.1}
+            ],
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        glb((doc, bin))
+    };
+
+    // 1. Default wetness is 1.0 and omitted from serialized Finish JSON; identical materials still merge.
+    let plain = convert("prop.glb", &build_glb(None), &json!({})).unwrap();
+    assert_eq!(plain.imported.model.pieces.len(), 1);
+    assert_eq!(plain.imported.model.pieces[0].material.wetness, 1.0);
+    let json_text = serde_json::to_string(&plain.imported.model.pieces[0].material).unwrap();
+    assert!(!json_text.contains("wetness"), "default wetness must be omitted: {json_text}");
+
+    // 2. Per-material wetness overrides model-wide wetness and prevents merging disparate materials.
+    let split = convert(
+        "prop.glb",
+        &build_glb(None),
+        &json!({"wetness": 0.4, "materials": {"bark": {"wetness": 0.0}}}),
+    )
+    .unwrap();
+    assert_eq!(split.imported.model.pieces.len(), 2);
+    let mut values: Vec<f32> = split
+        .imported
+        .model
+        .pieces
+        .iter()
+        .map(|p| p.material.wetness)
+        .collect();
+    values.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(values, vec![0.0, 0.4]);
+
+    // 3. Carried extras.psychoengine.wetness works, is overridden by per-material setting, and resets with null.
+    let carried_glb = build_glb(Some(json!({"psychoengine": {"version": 1, "wetness": 0.25}})));
+    let carried = convert("prop.glb", &carried_glb, &json!({})).unwrap();
+    assert_eq!(carried.imported.model.pieces.len(), 2);
+    assert!(carried.imported.model.pieces.iter().any(|p| (p.material.wetness - 0.25).abs() < 1e-6));
+    assert!(carried.imported.model.pieces.iter().any(|p| (p.material.wetness - 1.0).abs() < 1e-6));
+
+    let reset = convert(
+        "prop.glb",
+        &carried_glb,
+        &json!({"materials": {"bark": {"wetness": null}}}),
+    )
+    .unwrap();
+    assert_eq!(reset.imported.model.pieces.len(), 1);
+    assert_eq!(reset.imported.model.pieces[0].material.wetness, 1.0);
+
+    // 4. Out-of-range and non-numeric wetness settings are rejected.
+    assert!(convert("prop.glb", &build_glb(None), &json!({"wetness": -0.1})).is_err());
+    assert!(convert("prop.glb", &build_glb(None), &json!({"wetness": 1.2})).is_err());
+    assert!(convert("prop.glb", &build_glb(None), &json!({"materials": {"bark": {"wetness": "dry"}}})).is_err());
+
+    // 5. world::Visual validation accepts [0,1] on geometry and rejects invalid values or groups.
+    let p = world::fixtures::example();
+    let ok = world::Visual { kind: "box".into(), wetness: Some(0.0), ..Default::default() };
+    ok.validate(&p).unwrap();
+    assert!(world::Visual { kind: "box".into(), wetness: Some(-0.01), ..Default::default() }.validate(&p).is_err());
+    assert!(world::Visual { kind: "box".into(), wetness: Some(1.01), ..Default::default() }.validate(&p).is_err());
+    assert!(world::Visual {
+        kind: "group".into(),
+        wetness: Some(0.5),
+        parts: vec![world::Visual { kind: "box".into(), ..Default::default() }],
+        ..Default::default()
+    }.validate(&p).is_err());
+}

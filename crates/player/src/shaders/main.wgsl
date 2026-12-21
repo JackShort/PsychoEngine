@@ -468,7 +468,8 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     o.albedo=instance.tint*vec4f(rgb(v.color.rgb),select(v.color.a,1.,mask));
     o.dye=instance.glow;
     o.props=vec4u(u32(round((1.-instance.response.x)*255.)),u32(round(instance.response.y*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
-    o.data=vec4f(f32(instance.refs.x),instance.response.w,1.,0.);
+    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
+    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
     // A negative test level marks a strand and holds how far it has faded in.
     if instance.glow.w<0.{
@@ -1220,7 +1221,7 @@ fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    var n=normalize(v.n+vec3f(.000001));
    var base=v.albedo.xyz;
    var ao=select(v.albedo.a,1.,model_slot);var rough=1.-f32(v.props.x)/255.;var metal=f32(v.props.y)/255.;
-   var wetness=f.storm.z;
+   var wetness=f.storm.z*select(1.,v.data.z,model_slot);
    let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
    let allow_light=kind!=17u&&v.data.x!=1001.;
    var layer=coating(select(0u,v.props.w,model_slot));

@@ -651,6 +651,16 @@ impl Textures {
         {
             finish.wind = Some(spec.config);
         }
+        if let Some(value) = option("wetness") {
+            finish.wetness = if value.is_null() {
+                1.
+            } else {
+                value
+                    .as_f64()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .context("wetness must be in 0..1 or null")? as f32
+            };
+        }
         if let Some(value) = option("cutoff") {
             let value = value
                 .as_f64()

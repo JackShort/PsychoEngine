@@ -95,6 +95,7 @@ pub fn component(name:&str)->Result<Value>{
             "asset":{"type":["string","null"]},"material":{"type":["string","null"]},"clip":{"type":["string","null"]},
             "size":point,"translation":point,"scale":point,"rotation":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
             "color":color,"tint":color,"opacity":range(0.,1.,"fraction"),"emission":range(0.,128.,"multiplier"),"roughness":range(0.,1.,"fraction"),"metallic":range(0.,1.,"fraction"),
+            "wetness":range(0.,1.,"rain wetness response multiplier, 0 keeps surface matte in rain, default 1"),
             "deformation":deformation_schema(),
             "shading":{"type":["object","null"],"required":["family"],"additionalProperties":false,"properties":{
                 "family":{"enum":world::shading::FAMILIES},"weight":range(0.,1.,"fraction"),"roughness":range(0.,1.,"layer roughness"),"ior":range(1.,2.5,"index of refraction"),

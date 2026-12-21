@@ -111,6 +111,7 @@ impl Finish {
         range("roughness", self.roughness, 0., 1.)?;
         range("metallic", self.metallic, 0., 1.)?;
         range("cutoff", self.cutoff, 0., 1.)?;
+        range("wetness", self.wetness, 0., 1.)?;
         if let Some(s) = self.shading
             && !s.valid()
         {

@@ -21,6 +21,9 @@ pub struct Visual {
     pub roughness: f32,
     #[serde(skip_serializing_if = "zero")]
     pub metallic: f32,
+    /// Optional rain wetness response multiplier in `[0, 1]`. Overrides imported piece materials when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wetness: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shading: Option<crate::shading::Shading>,
     #[serde(skip_serializing_if = "zero")]
@@ -119,6 +122,7 @@ impl Default for Visual {
             color: "#ffffff".into(),
             roughness: 0.55,
             metallic: 0.,
+            wetness: None,
             shading: None,
             emission: 0.,
             opacity: 1.,
@@ -189,6 +193,12 @@ impl Visual {
             return Err(
                 "Expected 3–128 segments, tube in [0.001,0.5) and a nonnegative bevel".into(),
             );
+        }
+        if self
+            .wetness
+            .is_some_and(|v| !(0.0..=1.).contains(&v) || self.kind == "group")
+        {
+            return Err("Expected wetness in [0,1] on geometry".into());
         }
         if self
             .shading

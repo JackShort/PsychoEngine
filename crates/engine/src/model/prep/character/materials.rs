@@ -10,6 +10,7 @@ pub(super) struct Paint {
     color: Option<String>,
     roughness: Option<f32>,
     metallic: Option<f32>,
+    wetness: Option<f32>,
     repeat: Option<f32>,
     glow: Option<[f32; 3]>,
 }
@@ -32,11 +33,11 @@ impl Paint {
             "region glow must be linear RGB in 0..4096"
         );
         ensure!(
-            [self.roughness, self.metallic]
+            [self.roughness, self.metallic, self.wetness]
                 .into_iter()
                 .flatten()
                 .all(|v| (0.0..=1.).contains(&v)),
-            "region roughness and metallic must be in 0..1"
+            "region roughness, metallic and wetness must be in 0..1"
         );
         ensure!(
             self.repeat.is_none_or(|s| s > 0. && s <= 4096.),
@@ -104,6 +105,9 @@ impl Paint {
             }
             if let Some(v) = self.metallic {
                 mat.metallic = v;
+            }
+            if let Some(v) = self.wetness {
+                mat.wetness = v;
             }
             if let Some(v) = self.repeat {
                 mat.repeat = v;
