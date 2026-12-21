@@ -118,13 +118,17 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     out.extend(survey("forward", &forward(false)));
     out.extend(survey("forward+tiles", &forward(true)));
     out.extend(survey("probes", &lit(include_str!("../src/shaders/probes.wgsl"))));
-    // Native probe updates trace through the adapter's ray queries
-    // (shader_source::link_ray_query), which add two bindings.
+    // Native probe updates and forward passes trace through the adapter's ray
+    // queries (shader_source::link_ray_query), which add two bindings (58, 59).
     let walk = "fn mesh_trace(o:vec3f";
     let probes = lit(include_str!("../src/shaders/probes.wgsl"));
     assert_eq!(probes.matches(walk).count(), 1);
     let traced = ["enable wgpu_ray_query;", &probes.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
     out.extend(survey("probes+rays", &traced));
+    let fwd_tiles = forward(true);
+    assert_eq!(fwd_tiles.matches(walk).count(), 1);
+    let fwd_traced = ["enable wgpu_ray_query;", &fwd_tiles.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
+    out.extend(survey("forward+tiles+rays", &fwd_traced));
     out.extend(survey("image", &image_formation()));
     out.extend(survey("clouds", &clouds()));
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
@@ -249,6 +253,14 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
     assert!(vr.sampled <= 15, "vis_resolve sampled: {vr:?}");
     assert!(vr.storage <= 6, "vis_resolve storage: {vr:?}");
     assert_eq!(vr.storage_textures, 0, "vis_resolve storage_textures: {vr:?}");
+    let (vr_rq, _) = &all["forward+tiles+rays/vis_resolve:Fragment"];
+    assert!(vr_rq.sampled <= 15 && vr_rq.storage <= 7 && vr_rq.storage_textures == 0, "vis_resolve+rays: {vr_rq:?}");
+    let (comp, _) = &all["image/compose:Fragment"];
+    assert!(comp.sampled <= 12 && comp.storage <= 5 && comp.storage_textures == 0, "compose: {comp:?}");
+    let (comp_lit, _) = &all["image/compose_lit:Fragment"];
+    assert!(comp_lit.sampled <= 14 && comp_lit.storage <= 5 && comp_lit.storage_textures == 0, "compose_lit: {comp_lit:?}");
+    let (ssgi, _) = &all["image/ssgi_half:Compute"];
+    assert!(ssgi.sampled <= 5 && ssgi.storage == 0 && ssgi.storage_textures == 1, "ssgi_half: {ssgi:?}");
     for (name, (c, _)) in &all {
         if name.starts_with("vis_raster/") {
             assert!(c.storage <= 7, "{name}: {c:?}");

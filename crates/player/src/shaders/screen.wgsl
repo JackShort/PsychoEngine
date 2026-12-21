@@ -28,12 +28,27 @@ struct SSRProbe { pos:vec4u, sh0:vec4u, sh1:vec4u, vis:vec4u }
 @group(0) @binding(35) var vel_out:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(48) var cloud_color:texture_2d<f32>;
 @group(0) @binding(49) var cloud_meta:texture_2d<f32>;
+@group(0) @binding(50) var ssgi_in:texture_2d<f32>;
+@group(0) @binding(51) var ssgi_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(52) var ssgi_gbuf:texture_2d<u32>;
+@group(1) @binding(0) var indirect_gbuf:texture_2d<u32>;
+@group(1) @binding(1) var ssgi_map:texture_2d<f32>;
 var<workgroup> hist_local:array<atomic<u32>,64>;
 var<workgroup> hist_bins:array<u32,64>;
 var<workgroup> tile_vel:array<vec4f,256>;
 var<workgroup> bloom_even:array<hp3,324>;
 var<workgroup> bloom_odd:array<hp3,289>;
 
+fn load_ssgi_gbuf(ipx:vec2i)->vec4u{
+   let dim=vec2i(textureDimensions(ssgi_gbuf));
+   if dim.x<=1&&dim.y<=1{return vec4u(0u);}
+   return textureLoad(ssgi_gbuf,clamp(ipx,vec2i(0),dim-vec2i(1)),0);
+}
+fn load_indirect_gbuf(ipx:vec2i)->vec4u{
+   let dim=vec2i(textureDimensions(indirect_gbuf));
+   if dim.x<=1&&dim.y<=1{return vec4u(0u);}
+   return textureLoad(indirect_gbuf,clamp(ipx,vec2i(0),dim-vec2i(1)),0);
+}
 fn source(uv:vec2f)->vec3f{return textureSampleLevel(image,interpolate_color,uv,0.).rgb;}
 fn z_at(uv:vec2f)->f32{
     let p=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
@@ -392,6 +407,229 @@ fn contact_terms(uv:vec2f,p:vec3f,d:f32,z:f32,px_pos:vec2f)->vec2f{
 fn occlude(c:vec3f,share:f32,terms:vec2f)->vec3f{
    return c*(terms.y*(1.-sat(share)*(1.-terms.x)));
 }
+// Short-range screen-space near-field final gather (SSGI): marches cosine-
+// weighted hemisphere rays through the depth buffer against the previous
+// frame's resolved HDR history (falling back to current opaque radiance on
+// disocclusion, resets, or offline film). Stores (coverage * mean_hit_rgb, coverage)
+// so bilateral filtering and the DDGI blend preserve uniform-furnace energy.
+@compute @workgroup_size(8,8)
+fn ssgi_half(@builtin(global_invocation_id) gid:vec3u){
+   let sdim=textureDimensions(ssgi_out);
+   if gid.x>=sdim.x||gid.y>=sdim.y{return;}
+   let at=vec2i(gid.xy);
+   if f.settings.x!=0u||f.settings.w==3u||f.settings.z!=0u{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let fdim=vec2i(f.screen.xy);
+   let px_i=min(vec2i(gid.xy*2u),fdim-vec2i(1));
+   let z=textureLoad(depth_map,px_i,0);
+   if z<=0.{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let ind=unpack_indirect_gbuf(load_ssgi_gbuf(px_i));
+   if !ind.valid||!ind.gi_ok{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let uv=(vec2f(px_i)+.5)/f.screen.xy;
+   let p=point(uv,z);
+   let d=max(.001,length(p-f.eye.xyz));
+   if d>=42.{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let gn=depth_normal(uv,p);
+   if dot(gn,gn)<.5{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let up=select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(gn.y)>.9);
+   let t=normalize(cross(up,gn));
+   let b=cross(gn,t);
+   let film=f.aux.x<0.;
+   let rays=select(4u,8u,film);
+   let steps=select(6u,10u,film);
+   let reach=clamp(2.8+d*.08,2.8,7.5);
+   let use_hist=!film&&f.settings.y==0u;
+   let near_z=camera_near();let far_z=camera_far();
+   let temporal_phase=select(0.,f32(f.counts.w&63u)*.6180339887,!film&&any(f.lens.yz!=vec2f(0.)));
+   let p_xy=vec2f(gid.xy);
+   let h0=fract(52.9829189*fract(dot(p_xy,vec2f(.06711056,.00583715)))+temporal_phase);
+   let h1=fract(52.9829189*fract(dot(p_xy+vec2f(31.,19.),vec2f(.00583715,.06711056)))+temporal_phase*1.32471796);
+   let rad_lim=select(12.,24.,film);
+   var rad_sum=vec3f(0.);
+   var cov_sum=0.;
+   for(var r=0u;r<rays;r++){
+      let u1=fract((f32(r)+h0)/f32(rays));
+      let u2=fract(f32(r)*.6180339887+h1);
+      let phi=TAU*u2;
+      let rad_xy=sqrt(u1);
+      let wi=normalize(t*(rad_xy*cos(phi))+b*(rad_xy*sin(phi))+gn*sqrt(max(.01,1.-u1)));
+      let step_jitter=fract(h1+f32(r)*.38196601);
+      let origin=p+gn*.035;
+      for(var k=0u;k<steps;k++){
+         let s=(f32(k)+.35+.65*step_jitter)/f32(steps);
+         let off=reach*(.04+.96*s*s);
+         let q=origin+wi*off;
+         let u=f.clip*vec4f(q,1.);
+         let suv=uv_for(u);
+         if u.w<=max(.12,near_z)||u.w>far_z||any(abs(suv-.5)>vec2f(.496)){break;}
+         let sz=z_at(suv);
+         if sz<=0.{continue;}
+         let gap=u.w-camera_axial(sz);
+         let thick=clamp(.14+off*.24,.14,1.4);
+         if gap>=.015&&gap<thick{
+            // Horizon / thickness / backface rejection prevents thin-wall leaks.
+            let hit_p=point(suv,sz);
+            let hit_n=depth_normal(suv,hit_p);
+            if dot(hit_n,hit_n)>.5&&dot(hit_n,wi)>.35{continue;}
+            let edge_fade=sat((.5-max(abs(suv.x-.5),abs(suv.y-.5)))*10.);
+            let thick_fade=1.-smoothstep(thick*.5,thick,gap);
+            let range_fade=1.-smoothstep(reach*.65,reach,off);
+            let w=edge_fade*thick_fade*range_fade;
+            if w<=1e-3{continue;}
+            var sample_rgb=vec3f(0.);
+            if use_hist{
+               let vel=textureSampleLevel(vectors,interpolate_color,suv,0.).xy;
+               let prev_uv=suv-vel-f.aux.zw*vec2f(.5,-.5);
+               if all(abs(prev_uv-.5)<vec2f(.498)){
+                  sample_rgb=textureSampleLevel(history,interpolate_color,prev_uv,0.).rgb;
+               }else{
+                  sample_rgb=source(suv);
+               }
+            }else{
+               sample_rgb=source(suv);
+            }
+            sample_rgb=max(vec3f(0.),sample_rgb);
+            let lm=luma(sample_rgb);
+            if lm>rad_lim{sample_rgb*=rad_lim/lm;}
+            rad_sum+=sample_rgb*w;
+            cov_sum+=w;
+            break;
+         }
+      }
+   }
+   let inv_r=1./f32(rays);
+   textureStore(ssgi_out,at,vec4f(rad_sum*inv_r,sat(cov_sum*inv_r)));
+}
+// Slope-aware 3x3 depth-plane bilateral filter over half-resolution SSGI.
+// Filtering (cov * mean_hit_rgb, cov) with the same normalized kernel keeps
+// uniform radiance exact while minimizing register pressure on tiled GPUs.
+fn ssgi_depth(at:vec2i,o:vec2i,smax:vec2i,fmax:vec2i)->f32{
+   let z=textureLoad(depth_map,min(clamp(at+o,vec2i(0),smax)*2,fmax),0);
+   return select(camera_far(),camera_axial(z),z>0.);
+}
+@compute @workgroup_size(8,8)
+fn ssgi_filter(@builtin(global_invocation_id) gid:vec3u){
+   let sdim=textureDimensions(ssgi_out);
+   if gid.x>=sdim.x||gid.y>=sdim.y{return;}
+   let at=vec2i(gid.xy);
+   let smax=vec2i(sdim)-vec2i(1);
+   let fmax=vec2i(f.screen.xy)-vec2i(1);
+   let cz=textureLoad(depth_map,min(at*2,fmax),0);
+   if cz<=0.{
+      textureStore(ssgi_out,at,vec4f(0.));
+      return;
+   }
+   let mid_d=camera_axial(cz);
+   let east=ssgi_depth(at,vec2i(1,0),smax,fmax)-mid_d;
+   let west=mid_d-ssgi_depth(at,vec2i(-1,0),smax,fmax);
+   let south=ssgi_depth(at,vec2i(0,1),smax,fmax)-mid_d;
+   let north=mid_d-ssgi_depth(at,vec2i(0,-1),smax,fmax);
+   let slope=vec2f(select(west,east,abs(east)<abs(west)),select(north,south,abs(south)<abs(north)));
+   let inv_d=18./max(mid_d,.35);
+   var sum=vec4f(0.);var weight=0.;
+   for(var oy=-1;oy<=1;oy++){
+      for(var ox=-1;ox<=1;ox++){
+         let o=vec2i(ox,oy);
+         let c=clamp(at+o,vec2i(0),smax);
+         let sd=ssgi_depth(at,o,smax,fmax);
+         let plane=mid_d+dot(slope,vec2f(o));
+         let kw=f32((2-abs(ox))*(2-abs(oy)));
+         let w=kw/(1.+abs(sd-plane)*inv_d);
+         sum+=textureLoad(ssgi_in,c,0)*w;weight+=w;
+      }
+   }
+   textureStore(ssgi_out,at,sum/max(weight,1e-5));
+}
+fn sample_ssgi_bilateral(uv:vec2f,d:f32)->vec4f{
+   let smax=vec2i(textureDimensions(ssgi_map))-vec2i(1);
+   let fmax=vec2i(f.screen.xy)-vec2i(1);
+   let pos=uv*f.screen.xy*.5-vec2f(.25);
+   let base=vec2i(floor(pos));
+   let frac=fract(pos);
+   var ws=array<f32,4>((1.-frac.x)*(1.-frac.y),frac.x*(1.-frac.y),(1.-frac.x)*frac.y,frac.x*frac.y);
+   var offs=array<vec2i,4>(vec2i(0,0),vec2i(1,0),vec2i(0,1),vec2i(1,1));
+   let inv_d=6./max(d,.35);
+   var sum=vec4f(0.);var wsum=0.;
+   for(var k=0;k<4;k++){
+      let c=clamp(base+offs[k],vec2i(0),smax);
+      let s=textureLoad(ssgi_map,c,0);
+      let z=textureLoad(depth_map,min(c*2,fmax),0);
+      let sd=select(camera_far(),camera_axial(z),z>0.);
+      let bw=ws[k]/(1.+abs(d-sd)*inv_d);
+      sum+=s*bw;wsum+=bw;
+   }
+   return sum/max(1e-5,wsum);
+}
+// Compose opaque surfaces: separated specular SSR replacement (subtracting
+// forward env_spec and adding spec_weight * hit_rgb so diffuse is never
+// darkened and traced reflections are never double-added), horizon AO +
+// sun contact shadow, and energy-preserving near-field SSGI blend.
+fn compose_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:f32,z:f32,px_pos:vec2f,occ_limit:f32)->vec3f{
+   var c=c_in;
+   let ind=unpack_indirect_gbuf(load_indirect_gbuf(ipx));
+   var spec_delta=vec3f(0.);
+   if d<72.{
+      let data=textureLoad(vectors,ipx,0);
+      if data.w>.16{
+         let n=depth_normal(uv,p);
+         if dot(n,n)>.5{
+            let r=reflect(ray,n);
+            let dist_fade=1.-smoothstep(50.,72.,d);
+            let hit=reflected_hit(p+n*.048,r,select(22,10,f.settings.x!=0u),px_pos);
+            if ind.valid{
+               if hit.a>0.{
+                  let ssr_spec=ind.spec_weight*hit.rgb;
+                  let swap=hit.a*smoothstep(.16,.30,data.w)*dist_fade;
+                  spec_delta=(ssr_spec-ind.env_spec)*swap;
+                  c=max(vec3f(0.),c+spec_delta);
+               }
+            }else{
+               let nv=sat(dot(-ray,n));
+               let fres=.16+.84*pow(1.-nv,4.);
+               var fallback=c;
+               if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
+               let refl_rgb=mix(fallback,hit.rgb,hit.a);
+               let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
+               c=mix(c,refl_rgb,strength);
+            }
+         }
+      }
+   }
+   var share=opaque_a;
+   if ind.valid{
+      let spec_now=max(vec3f(0.),ind.env_spec+spec_delta);
+      share=sat((luma(ind.gi_fwd)+luma(spec_now))/max(1e-6,luma(c)));
+   }
+   var terms=vec2f(1.,1.);
+   if d<occ_limit{
+      terms=contact_terms(uv,p,d,z,px_pos);
+      c=occlude(c,share,terms);
+   }
+   if f.settings.x==0u&&ind.valid&&ind.gi_ok&&d<42.{
+      let ssgi=sample_ssgi_bilateral(uv,d);
+      let cov=sat(ssgi.a);
+      if cov>1e-3{
+         let ssgi_fade=(1.-smoothstep(28.,42.,d))*.82;
+         let gi_delta=ssgi_fade*(ind.diffuse_tint*ssgi.rgb-ind.gi_fwd*terms.x*cov);
+         c=max(vec3f(0.),c+gi_delta);
+      }
+   }
+   return c;
+}
 fn shafts(uv:vec2f)->vec3f{
    let sun_ndc=f.clip*vec4f(f.eye.xyz+f.sun.xyz*252.,1.);
    if sun_ndc.w<=0.{return vec3f(0.);}
@@ -455,7 +693,102 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
    }
    return best_c;
 }
+// Legacy @group(0)-only opaque composition used by standalone `compose` callers
+// without a forward indirect G-buffer or SSGI pass.
+fn compose_legacy_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:vec3f,d:f32,z:f32,px_pos:vec2f,occ_limit:f32)->vec3f{
+   var c=c_in;
+   if d<72.{
+      let data=textureLoad(vectors,ipx,0);
+      if data.w>.16{
+         let n=depth_normal(uv,p);
+         if dot(n,n)>.5{
+            let r=reflect(ray,n);
+            let dist_fade=1.-smoothstep(50.,72.,d);
+            let hit=reflected_hit(p+n*.048,r,select(22,10,f.settings.x!=0u),px_pos);
+            let nv=sat(dot(-ray,n));
+            let fres=.16+.84*pow(1.-nv,4.);
+            var fallback=c;
+            if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
+            let refl_rgb=mix(fallback,hit.rgb,hit.a);
+            let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
+            c=mix(c,refl_rgb,strength);
+         }
+      }
+   }
+   if d<occ_limit{
+      c=occlude(c,opaque_a,contact_terms(uv,p,d,z,px_pos));
+   }
+   return c;
+}
+fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,air_limit:f32,solid:bool,water_hit:bool,px_pos:vec2f)->vec4f{
+   var c=c_in;
+   // The flash behind the clouds belongs to the sky. Lit surfaces and
+   // participating media already receive the storm in their own passes.
+   // Compose it before extinction so walls, water and clouds can occlude it.
+   if f.storm.y>0. && !solid && !water_hit && air_limit>0. {
+      c+=vec3f(.41,.69,1.31)*f.storm.y;
+   }
+   if f.cloud_ctrl.x!=0u&&(!water_hit||planet_altitude(f.eye.xyz)>=f.cloud_shell.y-f.aerial.z){
+      let cl=sample_clouds_bilateral(uv,solid||water_hit,air_limit);
+      c=c*cl.a+cl.rgb;
+   }
+   let shaft_mu=dot(ray,f.sun.xyz);
+   if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
+   if f.air_counts.w!=0u{
+      c=resolve_medium(c,uv,air_limit);
+   }else if f.air_counts.x>0u{
+      c=integrate_air(c,ray,air_limit,px_pos);
+   }
+   return vec4f(max(vec3f(0.),c),select(d,air_limit,air_limit>.0&&hydro_enabled()));
+}
+// Standalone @group(0)-only compose entry point (no indirect G-buffer / SSGI).
 @fragment fn compose(v:Quad)->@location(0) vec4f{
+   let uv=v.uv;
+   let ipx=vec2i(v.pos.xy);
+   let z=textureLoad(depth_map,ipx,0);
+   let direction=camera_ray(uv)*camera_axial(z);
+   let p=f.eye.xyz+direction;
+   let d=max(.001,length(direction));
+   let ray=direction/d;
+   let opaque=textureLoad(image,ipx,0);
+   var c=max(opaque.rgb,vec3f(0.));
+   if f.settings.z!=0u{return vec4f(c,d);}
+   var air_limit=d;
+   var water_hit=false;
+   let first=near_along(ray);
+   let solid=z>0.;
+   let under=f.lake.w>.5&&p.y<f.weather.w&&ray.y<-.001;
+   if hydro_enabled(){
+      let hit=hydro_trace_window(f.eye.xyz,ray,d,1./max(1.,f.lens.x),first);
+      let immersed=hydro_underwater();
+      if hit.kind!=0u{
+          c=shade_water(hit,ray,d,c,uv,immersed);
+          air_limit=hit.distance;
+          water_hit=true;
+      }else if solid {
+          c=compose_legacy_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,105.);
+      }
+      if immersed>0. {
+          c=submerged_medium(c,ray,air_limit,immersed);
+          air_limit=0.;
+      }
+   }else if under&&f.eye.y+first*ray.y>f.weather.w{
+      let surface_p=f.eye.xyz+(f.weather.w-f.eye.y)/ray.y*ray;
+      let channel=47.7+2.71*sin(surface_p.z*.093)+1.18*cos(surface_p.z*.15);
+      if f.lake.w>1.5||(abs(surface_p.x-channel)<4.67&&abs(surface_p.z)<68.){
+         c=water(p,ray,surface_p,c,uv);
+         air_limit=distance(f.eye.xyz,surface_p);
+         water_hit=true;
+      }
+   }else if solid{
+      c=compose_legacy_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.);
+   }
+   return compose_atmosphere(c,uv,ray,d,air_limit,solid,water_hit,v.pos.xy);
+}
+// Main renderer compose entry point: binds @group(0) (identical to `compose`)
+// plus @group(1) (`indirect_gbuf` + `ssgi_map`) for clean separated specular
+// SSR replacement and energy-preserving short-range SSGI.
+@fragment fn compose_lit(v:Quad)->@location(0) vec4f{
    let uv=v.uv;
    let ipx=vec2i(v.pos.xy);
    let z=textureLoad(depth_map,ipx,0);
@@ -480,8 +813,8 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
           c=shade_water(hit,ray,d,c,uv,immersed);
           air_limit=hit.distance;
           water_hit=true;
-      }else if solid && d<105. {
-          c=occlude(c,opaque.a,contact_terms(uv,p,d,z,v.pos.xy));
+      }else if solid {
+          c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,105.);
       }
       if immersed>0. {
           c=submerged_medium(c,ray,air_limit,immersed);
@@ -496,56 +829,9 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
          water_hit=true;
       }
    }else if solid{
-      if d<112.{c=occlude(c,opaque.a,contact_terms(uv,p,d,z,v.pos.xy));}
-      if d<72. {
-         let data=textureLoad(vectors,ipx,0);
-         if data.w>.16 {
-            // 4-neighbor depth-discontinuity-safe geometric normal prevents silhouette spikes.
-            let px=1./f.screen.xy;
-            let p_r=point(uv+vec2f(px.x,0.),z_at(uv+vec2f(px.x,0.)));
-            let p_l=point(uv-vec2f(px.x,0.),z_at(uv-vec2f(px.x,0.)));
-            let p_u=point(uv+vec2f(0.,px.y),z_at(uv+vec2f(0.,px.y)));
-            let p_d=point(uv-vec2f(0.,px.y),z_at(uv-vec2f(0.,px.y)));
-            let dx=select(p-p_l,p_r-p,dot(p_r-p,p_r-p)<dot(p-p_l,p-p_l));
-            let dy=select(p-p_d,p_u-p,dot(p_u-p,p_u-p)<dot(p-p_d,p-p_d));
-            let raw_n=cross(dy,dx);
-            let nn=dot(raw_n,raw_n);
-            if nn>1e-12{
-               let n=raw_n*inverseSqrt(nn);
-               let r=reflect(ray,n);
-               let nv=sat(dot(-ray,n));
-               let fres=.16+.84*pow(1.-nv,4.);
-               let dist_fade=1.-smoothstep(50.,72.,d);
-               let hit=reflected_hit(p+n*.048,r,select(22,10,f.settings.x!=0u),v.pos.xy);
-               // Traced reflections already reached the forward image, so
-               // a missed march keeps it instead of the probe estimate.
-               var fallback=c;
-               if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
-               let refl_rgb=mix(fallback,hit.rgb,hit.a);
-               let strength=data.w*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a);
-               c=mix(c,refl_rgb,strength);
-            }
-         }
-      }
+      c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.);
    }
-   // The flash behind the clouds belongs to the sky. Lit surfaces and
-   // participating media already receive the storm in their own passes.
-   // Compose it before extinction so walls, water and clouds can occlude it.
-   if f.storm.y>0. && !solid && !water_hit && air_limit>0. {
-      c+=vec3f(.41,.69,1.31)*f.storm.y;
-   }
-   if f.cloud_ctrl.x!=0u&&(!water_hit||planet_altitude(f.eye.xyz)>=f.cloud_shell.y-f.aerial.z){
-      let cl=sample_clouds_bilateral(uv,solid||water_hit,air_limit);
-      c=c*cl.a+cl.rgb;
-   }
-   let shaft_mu=dot(ray,f.sun.xyz);
-   if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
-   if f.air_counts.w!=0u{
-      c=resolve_medium(c,uv,air_limit);
-   }else if f.air_counts.x>0u{
-      c=integrate_air(c,ray,air_limit,v.pos.xy);
-   }
-   return vec4f(max(vec3f(0.),c),select(d,air_limit,air_limit>.0&&hydro_enabled()));
+   return compose_atmosphere(c,uv,ray,d,air_limit,solid,water_hit,v.pos.xy);
 }
 fn rgb_to_ycocg(c:vec3f)->vec3f{
     return vec3f(.25*c.r+.5*c.g+.25*c.b, .5*c.r-.5*c.b, -.25*c.r+.5*c.g-.25*c.b);

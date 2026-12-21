@@ -366,15 +366,34 @@ struct Part {
     tress: f32,
     /// Pieces whose triangles the traced scene holds.
     traced: Vec<bool>,
+    /// Slot index in `Visuals::traced.instances` for dynamic TLAS refit.
+    traced_slot: Option<usize>,
     /// Rigid shadow fingerprint from the previous frame for driven parts, and
     /// frames remaining in the dynamic shadow bucket after a change.
     last_shadow_stamp: u64,
     dynamic_ttl: u8,
 }
+fn is_movable_controller(p: &Project, entity: &world::Entity) -> bool {
+    let mut current = Some(entity);
+    for _ in 0..=32 {
+        let Some(e) = current else { return false };
+        if e.components.driver.is_some() {
+            return true;
+        }
+        if let Some(body) = &e.components.body
+            && body.kind != world::physics::BodyKind::Static
+        {
+            return true;
+        }
+        current = e.parent.as_deref().and_then(|id| p.by_id(id));
+    }
+    true
+}
 struct Root {
     id: String,
     tag: u32,
     controller: Option<String>,
+    movable: bool,
     relative: Mat4,
     fallback: Mat4,
     visible: bool,
@@ -384,10 +403,12 @@ impl Root {
     fn new(p: &Project, index: usize) -> Result<Self, String> {
         let entity = &p.scene.entities[index];
         let placement::Anchor{controller,relative,fallback,visible}=placement::Anchor::new(p,entity)?;
+        let movable = controller.is_some() && is_movable_controller(p, entity);
         Ok(Self {
             id: entity.id.clone(),
             tag: 2000 + index as u32,
             controller,
+            movable,
             relative,
             fallback,
             visible,
@@ -520,6 +541,7 @@ impl Root {
                 high: false,
                 tress: 0.,
                 traced: vec![],
+                traced_slot: None,
                 last_shadow_stamp: 0,
                 dynamic_ttl: 0,
             });
@@ -763,6 +785,7 @@ struct Planner {
     stats: Stats,
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
+    traced_updates: Vec<crate::traced::DynamicUpdate>,
     planes: planes::Rigid,
     shadow_keys: Option<Vec<crate::shadows::Caster>>,
     requests: BTreeSet<u32>,
@@ -927,6 +950,7 @@ impl Planner {
             stats: Stats::default(),
             marks: vec![],
             proxies: vec![],
+            traced_updates: vec![],
             planes: planes::Rigid::default(),
             shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
             requests: BTreeSet::new(),
@@ -959,6 +983,7 @@ impl Planner {
         for model in &mut self.models{model.samples.reset();}
         self.morphs.rows.clear();
         self.proxies.clear();
+        self.traced_updates.clear();
         self.planes.0.clear();
         if let Some(keys)=&mut self.shadow_keys{keys.clear()}
         self.marks.clear();
@@ -1011,6 +1036,17 @@ impl Planner {
                     part.drawn = false;
                     part.last_shadow_stamp = 0;
                     part.dynamic_ttl = 0;
+                    if let Some(slot) = part.traced_slot
+                        && root.controller.is_some()
+                    {
+                        self.traced_updates.push(crate::traced::DynamicUpdate {
+                            slot,
+                            world: Mat4::IDENTITY,
+                            tint: Vec3::ONE,
+                            emission: 0.,
+                            active: false,
+                        });
+                    }
                 }
                 if audit {
                     self.marks
@@ -1227,6 +1263,22 @@ impl Planner {
                     part.tress = 0.;
                 }
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
+                let part_traced_active = part.traced_slot.is_some()
+                    && state.opacity >= 0.9999
+                    && world.is_finite()
+                    && world.determinant().abs() >= 1e-12
+                    && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
+                if let Some(slot) = part.traced_slot
+                    && root.controller.is_some()
+                {
+                    self.traced_updates.push(crate::traced::DynamicUpdate {
+                        slot,
+                        world,
+                        tint: traced::instance_tint(part, Vec3::from_array(state.tint)),
+                        emission: part.emission * state.emission,
+                        active: part_traced_active,
+                    });
+                }
                 for (i, piece) in model.pieces.iter().enumerate() {
                     let (matrix, b, offset) = current[i];
                     let old = if reset { matrix } else { part.previous[i] };
@@ -1411,8 +1463,8 @@ impl Planner {
                             && self.proxies.len() + proxies <= proxy_limit;
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
                             && offset.is_none() && binding.is_none() && piece.material.wind.is_none();
-                        // Traced probe rays skip these boxes. See traced.rs.
-                        let covered = part.traced.get(i).copied().unwrap_or(false);
+                        // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
+                        let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
                         let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
@@ -2423,6 +2475,9 @@ impl Visuals {
     pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
+    }
+    pub fn traced_updates(&self) -> &[crate::traced::DynamicUpdate] {
+        &self.planner.traced_updates
     }
     /// Whether the last update put glass in view, which is when the
     /// transparent pass needs a copy of the opaque scene to refract.

@@ -803,13 +803,78 @@ fn lamp_gloss(lamp:u32,sample:Incident,p:vec3f,n:vec3f,v:vec3f,f0:vec3f,rough:f3
 // asks for it is compiled in again, which slows surfaces that never go there.
 // `family` 3 is skin, shaded through `s`, `tight` and `broad`. 4 is hair along
 // `axis`, which also fills `gloss` and `body`. Anything else is a plain surface.
-fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32)->Tress{
+fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:Flesh,tight:f32,broad:f32,axis:vec3f,pigment:vec3f,layer:Coating,thin:f32,floor_irrad:f32,px:vec2f)->Tress{
    var lit:Tress;
    if f.counts.z==0u{return lit;}
    let list=lamp_list(p);
    let flesh=family==3u;
    let hair=family==4u;
    let mode=select(select(0u,1u,hair),2u,flesh);
+   // Stochastic 2-reservoir RIS for crowded proxy-shadowed cells (>2 active
+   // proxy lights) on interactive Standard non-diagnostic surfaces. Evaluates
+   // unshadowed and atlas-mapped lights deterministically, and keeps diagnostic
+   // views (lampIrradiance), offline film, Compact, skin, and hair exact.
+   let ris_eligible=f.settings.z==0u&&f.settings.x==0u&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u;
+   if ris_eligible{
+      var run_floor=floor_irrad;
+      let rough_scale=sat(rough*2.);
+      var proxy_count=0u;
+      var first0=0u;var first1=0u;
+      var res0=0u;var w0=0.;
+      var res1=0u;var w1=0.;
+      var w_sum=0.;
+      for(var i=0u;i<list.count;i++){
+         let lamp=lamp_at(list,i);
+         let lamp_mode=oe_face_entries(lamp)>>24u;
+         if lamp_mode==0u||lamp_mode==3u{
+            let w=lamp_unshadowed_weight(lamp,p,n);
+            if w>0.{
+               if proxy_count==0u{first0=lamp;}
+               else if proxy_count==1u{first1=lamp;}
+               proxy_count+=1u;
+               w_sum+=w;
+               let u=ris_pair(px,f.counts.w,i);
+               if u.x*w_sum<w{res0=lamp;w0=w;}
+               if u.y*w_sum<w{res1=lamp;w1=w;}
+            }
+            continue;
+         }
+         let sample=lamp_sample_at(lamp,p,n,gn,0u,run_floor);
+         if all(sample.radiance<=vec3f(0.)){continue;}
+         if sample.cosine>0.{
+            lit.surface.diffuse+=sample.radiance*sample.cosine;
+            lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough);
+            run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
+         }
+      }
+      if proxy_count>0u{
+         var picks=1u;
+         var l0=first0;var l1=first1;
+         var s0=1.;var s1=1.;
+         if proxy_count==2u{
+            picks=2u;
+         }else if proxy_count>2u{
+            if res0==res1{
+               picks=1u;l0=res0;s0=w_sum/max(w0,1e-6);
+            }else{
+               picks=2u;l0=res0;l1=res1;
+               s0=.5*w_sum/max(w0,1e-6);
+               s1=.5*w_sum/max(w1,1e-6);
+            }
+         }
+         for(var k=0u;k<picks;k++){
+            let lamp=select(l0,l1,k==1u);
+            let inv_pdf=select(s0,s1,k==1u);
+            let sample=lamp_sample_at(lamp,p,n,gn,32u,0.);
+            if all(sample.radiance<=vec3f(0.)){continue;}
+            if sample.cosine>0.{
+               lit.surface.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
+               lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough)*inv_pdf;
+            }
+         }
+      }
+      return lit;
+   }
    // Only thin skin pays for a second look at each lamp, from its far side.
    let looks=select(1u,2u,flesh&&s.thin.x>.004);
    var run_floor=floor_irrad;
@@ -1756,12 +1821,13 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    if deep{lobe_axis=detail.axis;}
    let base_irrad=luma(sun*(shade*lambert+backlit))+luma(bounce*ao)*PI;
    let lamp_floor=select(0.,base_irrad*sat(spec_rough*2.),f.settings.z==0u);
-   let tress=lamp_light(v.p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),skin,tight,broad,strand,base,layer,thin,lamp_floor);
+   let tress=lamp_light(v.p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),skin,tight,broad,strand,base,layer,thin,lamp_floor,v.pos.xy);
    let local=tress.surface;
    let diffuse=base*(1.-metal*.698);
    var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
    var gi=select(diffuse*bounce*ao,baked_indirect,lightmapped);
-   if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);}
+   var diffuse_tint=diffuse*ao;
+   if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);diffuse_tint*=vec3f(1.)+vec3f(.52,.56,.43);}
    // A fibre mirrors the view into a cone around itself, not across a surface.
    // The cone's direction nearest the normal stands for the part a card sees.
    let slope=dot(V,strand);
@@ -1797,9 +1863,11 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    if flesh{sunlit_gloss=gloss_pair(n,V,f.sun.xyz,f0,tight,broad);}
    let brdf=local.glossy+sunlit_gloss*sun*shade;
    let spec_scale=select(1.,.244+wetness*.648,kind==1u||organic);
-   // Reflected sky and probe light, kept apart from lamp and sun highlights
-   // so the composition pass can occlude ambient light alone.
-   var ambient_spec=split*env_ref*ao*spec_scale;
+   // Reflected sky, probe, and traced environment light, kept apart from
+   // lamp and sun highlights so the composite can cleanly replace specular
+   // on SSR hits without darkening diffuse or double-adding traced light.
+   var spec_weight=split*ao*spec_scale;
+   var ambient_spec=spec_weight*env_ref;
    var spec=brdf*spec_scale+ambient_spec;
    // Thin layers are evaluated in the lighting pass. Their contributions
    // stay separate in the direct, indirect and specular diagnostics.
@@ -1819,6 +1887,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        coat_mirror=reflect(-V,gn);
        spec*=1.-detail.iris;
        ambient_spec*=1.-detail.iris;
+       spec_weight*=1.-detail.iris;
    }
    if model_slot&&coat.family==1u {
        lobe_axis.w=0.;
@@ -1837,25 +1906,30 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat.reflectance));}
        let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat.reflectance),coat_r)*sun*shade;
        let coat_floor=select(0.,base_irrad*sat(coat_r*2.),f.settings.z==0u);
-       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat.reflectance),coat_r,0u,skin,coat_r,coat_r,strand,base,coat,1.,coat_floor).surface;
+       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat.reflectance),coat_r,0u,skin,coat_r,coat_r,strand,base,coat,1.,coat_floor,v.pos.xy).surface;
        direct*=beneath;
        gi*=beneath;
+       diffuse_tint*=beneath;
        spec=spec*beneath+coat.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);
        ambient_spec=ambient_spec*beneath+coat.weight*sky_coat*coat_weight*ao;
+       spec_weight=spec_weight*beneath+coat.weight*coat_weight*ao;
    }else if model_slot&&layer.family==2u{
        // The transparent pipeline uses straight alpha. Preserve the
        // reflected lobe as the destination shows through at grazing angles.
        let pane=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),V)));
        direct*=1.-.86*layer.weight;
        gi*=1.-.76*layer.weight;
+       diffuse_tint*=1.-.76*layer.weight;
        spec/=max(.035,pane);
        ambient_spec/=max(.035,pane);
+       spec_weight/=max(.035,pane);
    }else if flesh{
        // Skin uses the surface roughness for both lobes. The layer's width
        // slot holds their strength, including the sky and local probes.
        let reflection=cavity*layer.rough;
        spec*=reflection;
        ambient_spec*=reflection;
+       spec_weight*=reflection;
    }
    if hair{
        // Every light gets its own highlights, shadow and falloff. The share
@@ -1868,15 +1942,18 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        let across=sqrt(max(0.,1.-sq(dot(V,strand))));
        let grazing=layer.reflectance+(1.-layer.reflectance)*pow(1.-across,5.);
        let inner=.065*pow(max(base,vec3f(.0001)),vec3f(.8));
-       let around=env_ref*ao*(vec3f(grazing)+inner);
+       let around_weight=ao*(vec3f(grazing)+inner);
+       let around=env_ref*around_weight;
        direct=mix(direct,body,layer.weight);
        spec=mix(spec,sunlit*(lit.front*fibre_side(ndl)+lit.through)+tress.gloss+around,layer.weight);
        ambient_spec=mix(ambient_spec,around,layer.weight);
+       spec_weight=mix(spec_weight,around_weight,layer.weight);
    }else if layer.family==5u{
        // Grazing-angle fabric sheen and a soft diffuse terminator.
        let sheen=sqrt(max(vec3f(0.),base))*pow(1.-nv,3.)*(.12+.31*layer.rough);
        spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
        ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
+       spec_weight=spec_weight*(1.-.5*layer.weight);
        direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
    }
    var glow=vec3f(0.);
@@ -1975,6 +2052,9 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    o.motion=vec4f(velocity,reactive,reflection);
    /*OE_NORMAL_OUT*/
    /*OE_SCATTER_OUT*/
+   let gi_ok=allow_light&&!lightmapped&&f.settings.w!=3u&&layer.family!=2u&&kind!=15u;
+   let indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
+   /*OE_INDIRECT_OUT*/
    return o;
 }
 fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{

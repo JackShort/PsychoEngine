@@ -295,6 +295,9 @@ pub(super) struct RttSlot {
     /// `compose[probe_idx][cloud_idx]` decouples DDGI probe ping-pong
     /// (`self.frames % 2`) from per-slot cloud history ping-pong (`history_idx`).
     pub compose: [[BindGroup; 2]; 2],
+    pub indirect_fallback: Option<Image>,
+    pub ssgi_dummy: Image,
+    pub compose_indirect: BindGroup,
     pub dust: BindGroup,
     pub history: Option<[Image; 2]>,
     pub taa: Option<[BindGroup; 2]>,
@@ -440,6 +443,18 @@ impl RttSlot {
             &depth,
         );
         let compose = Self::compose_matrix(d, p, r, &color, &motion, &depth, &contact, &clouds);
+        let indirect_fallback = signals
+            .indirect
+            .is_none()
+            .then(|| Image::new(d, "rtt indirect fallback", 1, 1, TextureFormat::Rgba16Uint));
+        let ssgi_dummy = Image::new(d, "rtt ssgi dummy", 1, 1, HDR);
+        let indirect_view = &signals
+            .indirect
+            .as_ref()
+            .or(indirect_fallback.as_ref())
+            .expect("rtt indirect gbuf or fallback")
+            .view;
+        let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy);
         let dust = Targets::dust_group(d, p, r, &depth);
         let blit_water = group(
             d,
@@ -499,6 +514,9 @@ impl RttSlot {
             clouds,
             water,
             compose,
+            indirect_fallback,
+            ssgi_dummy,
+            compose_indirect,
             dust,
             history,
             taa,
@@ -552,6 +570,14 @@ impl RttSlot {
             &self.contact,
             &self.clouds,
         );
+        let indirect_view = &self
+            .signals
+            .indirect
+            .as_ref()
+            .or(self.indirect_fallback.as_ref())
+            .expect("rtt indirect gbuf or fallback")
+            .view;
+        self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy);
         self.dust = Targets::dust_group(d, p, r, &self.depth);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.select = p.select.bind(d, u, &r.world, &self.hiz.view);
@@ -1006,6 +1032,7 @@ impl Renderer {
                     &slot.signals,
                     false,
                     false,
+                    false,
                 )[..p.signals.formats().len()],
                 depth_stencil_attachment: z_attach_scene(&slot.depth.view),
                 ..Default::default()
@@ -1063,6 +1090,7 @@ impl Renderer {
                     &slot.signals,
                     depth_cut,
                     f.shading[1] & 1 != 0,
+                    true,
                 )[..p.signals.formats().len()],
                 depth_stencil_attachment: depth,
                 ..Default::default()
@@ -1210,6 +1238,7 @@ impl Renderer {
             });
             pass.set_pipeline(&p.compose);
             pass.set_bind_group(0, &slot.compose[probe_idx][cloud_idx], &[]);
+            pass.set_bind_group(1, &slot.compose_indirect, &[]);
             pass.draw(0..3, 0..1);
             let sprites = r.fx.count + r.fx.simulation.count;
             if sprites > 0 {

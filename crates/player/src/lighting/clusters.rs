@@ -1,11 +1,14 @@
-//! World-space light clusters. Match lamp_list() in sources.wgsl.
+//! World-space 3D height-stratified froxel light clusters. Match lamp_list() in sources.wgsl.
 //!
-//! Each level is a 16 x 16 grid of vertical columns around the camera
-//! focus, four times wider than the one before. A point reads the finest
-//! level that contains it. The widest level saturates to its edge cells,
-//! so a light beyond every level is still found by a point beside it.
-//! A cell that lies wholly inside the next finer level is never read and
-//! stays empty, so a crowd near the camera cannot fill the wide cells.
+//! Each level is a 16 x Y_SLICES x 16 grid of froxel cells around the camera
+//! focus, four times wider than the one before. Standard profiles stratify
+//! vertical height into `Y_SLICES = 4` bands per level (4 m, 16 m, 64 m) so
+//! multi-storey interiors do not steal each other's light slots; compact and
+//! disabled cluster layouts, plus 2D callers such as decals, use `y_slices = 1`.
+//! A point reads the finest level that contains it. The widest level saturates
+//! to its edge cells in XZ and Y, so a light beyond every level is still found
+//! by a point beside it. A cell wholly inside the next finer level is never
+//! read and stays empty, so a crowd near the camera cannot fill the wide cells.
 use serde_json::{Value, json};
 
 /// Rows in the native light buffer. Mesh emitters refer to a lamp by 8 bits.
@@ -13,11 +16,14 @@ pub const MAX_LAMPS: usize = 256;
 /// Lamps and tile slots of the fixed grid that GPU extensions read.
 pub const TILE_LAMPS: usize = 64;
 pub const LEVELS: usize = 3;
+/// Vertical height slices per level on 3D froxel light clusters.
+pub const Y_SLICES: usize = 4;
 const SIDE: usize = 16;
 const CELLS: usize = SIDE * SIDE;
+const MAX_CELLS: usize = LEVELS * Y_SLICES * CELLS;
 const CELL_LIMIT: usize = 32;
 /// One header word per cell, then every list at its full length.
-pub const WORDS: usize = LEVELS * CELLS * (1 + CELL_LIMIT);
+pub const WORDS: usize = MAX_CELLS * (1 + CELL_LIMIT);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
@@ -40,6 +46,23 @@ impl Layout {
     pub fn cell(level: usize) -> f32 {
         8. * 4f32.powi(level as i32)
     }
+    /// Vertical slice height of one level (4 m, 16 m, 64 m).
+    pub fn y_cell(level: usize) -> f32 {
+        Self::cell(level) * 0.5
+    }
+    /// Snapped vertical origin for one level around `focus_y`.
+    pub fn y_origin(level: usize, focus_y: f32) -> f32 {
+        let yc = Self::y_cell(level);
+        (focus_y / yc).round() * yc
+    }
+    /// Snapped vertical origins for every level (`[0.; LEVELS]` when 2D).
+    pub fn y_origins(&self, focus_y: f32, y_slices: usize) -> [f32; LEVELS] {
+        if y_slices <= 1 {
+            [0.; LEVELS]
+        } else {
+            std::array::from_fn(|level| Self::y_origin(level.min(self.levels - 1), focus_y))
+        }
+    }
     /// Origin x and z, cell size and half extent of one level.
     pub fn grid(level: usize, [x, z]: [f32; 2]) -> [f32; 4] {
         let cell = Self::cell(level);
@@ -56,10 +79,22 @@ impl Layout {
 fn column(position: f32, [origin, cell, half]: [f32; 3]) -> usize {
     ((position - origin + half) / cell).floor().clamp(0., 15.) as usize
 }
+fn y_slice_index(y: f32, origin: f32, y_cell: f32, y_half: f32, y_slices: usize) -> usize {
+    if y_slices <= 1 {
+        return 0;
+    }
+    ((y - origin + y_half) / y_cell)
+        .floor()
+        .clamp(0., (y_slices - 1) as f32) as usize
+}
 
 pub struct Clusters {
     pub layout: Layout,
     pub grids: [[f32; 4]; LEVELS],
+    /// Vertical height slices per level (1 for 2D columns, `Y_SLICES` for 3D froxels).
+    pub y_slices: usize,
+    /// Snapped vertical origin per level.
+    pub y_origins: [f32; LEVELS],
     /// Cell headers (`offset << 8 | count`) followed by the packed lists.
     pub words: Vec<u32>,
     /// Cell insertions refused because the cell was full.
@@ -77,13 +112,15 @@ impl Default for Clusters {
         Self {
             layout,
             grids: layout.grids([0.; 2]),
+            y_slices: 1,
+            y_origins: [0.; LEVELS],
             words: vec![0; LEVELS * CELLS],
             overflow: 0,
             partial: vec![],
             omitted: vec![],
             assigned: 0,
-            lists: vec![[0; CELL_LIMIT]; LEVELS * CELLS],
-            counts: vec![0; LEVELS * CELLS],
+            lists: vec![[0; CELL_LIMIT]; MAX_CELLS],
+            counts: vec![0; MAX_CELLS],
         }
     }
 }
@@ -99,47 +136,88 @@ fn light_rank(light: &art::scene::Radiance) -> f32 {
 }
 
 impl Clusters {
-    /// `lights` holds position and radius. A zero radius marks a dark row
-    /// that keeps its index without entering any cell.
+    /// 2D column build (`y_slices = 1`), kept for backward compatibility with
+    /// compact/disabled layouts and 2D callers such as `decals.rs`.
     pub fn build(&mut self, layout: Layout, focus: [f32; 2], lights: &[[f32; 4]]) {
+        self.build_3d(layout, [focus[0], 0., focus[1]], 1, lights);
+    }
+    /// 3D height-stratified froxel build. `lights` holds `[x, y, z, radius]`.
+    /// A zero radius marks a dark row that keeps its index without entering
+    /// any cell. Passing `y_slices = 1` reduces identically to 2D columns.
+    pub fn build_3d(&mut self, layout: Layout, focus: [f32; 3], y_slices: usize, lights: &[[f32; 4]]) {
+        let ys = y_slices.clamp(1, Y_SLICES);
         self.layout = layout;
-        self.grids = layout.grids(focus);
-        self.counts.fill(0);
+        self.y_slices = ys;
+        self.grids = layout.grids([focus[0], focus[2]]);
+        self.y_origins = layout.y_origins(focus[1], ys);
+        let active_cells = layout.levels * ys * CELLS;
+        self.counts[..active_cells].fill(0);
         self.overflow = 0;
         self.partial.clear();
         self.omitted.clear();
-        for (index, &[x, _, z, r]) in lights.iter().take(layout.lamps).enumerate() {
+        for (index, &[x, y, z, r]) in lights.iter().take(layout.lamps).enumerate() {
             if r <= 0. {
                 continue;
             }
             let (mut accepted, mut refused) = (false, false);
             for level in 0..layout.levels {
                 let [ox, oz, cell, half] = self.grids[level];
-                let outside = (x - ox).abs() - r >= half || (z - oz).abs() - r >= half;
-                if outside && level + 1 < layout.levels {
+                let oy = self.y_origins[level];
+                let y_cell = cell * 0.5;
+                let y_half = y_cell * (ys as f32 * 0.5);
+                let outside_xz = (x - ox).abs() - r >= half || (z - oz).abs() - r >= half;
+                let outside_y = ys > 1 && (y - oy).abs() - r >= y_half;
+                if (outside_xz || outside_y) && level + 1 < layout.levels {
                     continue;
                 }
                 let (gx, gz) = ([ox, cell, half], [oz, cell, half]);
-                let finer = level.checked_sub(1).map(|l| self.grids[l]);
-                // Open at the low edge like the shader's containment test.
-                let hidden = |i: usize, o: f32, f: f32, h: f32| {
-                    let low = o - half + i as f32 * cell;
-                    low > f - h && low + cell <= f + h
+                let finer = level.checked_sub(1).map(|l| (self.grids[l], self.y_origins[l]));
+                // A cell C at `level` only needs light L = [p-r, p+r] if (L ∩ C)
+                // extends outside the finer level's strict containment box (f - fh, f + fh).
+                let hidden_span = |i: usize, last: usize, o: f32, c: f32, h: f32, p: f32, f: f32, fh: f32| {
+                    let lo = if i == 0 { p - r } else { (o - h + i as f32 * c).max(p - r) };
+                    let hi = if i == last { p + r } else { (o - h + (i + 1) as f32 * c).min(p + r) };
+                    lo > f - fh && hi < f + fh
                 };
-                for b in column(z - r, gz)..=column(z + r, gz) {
-                    for a in column(x - r, gx)..=column(x + r, gx) {
-                        if finer.is_some_and(|[fx, fz, _, h]| hidden(a, ox, fx, h) && hidden(b, oz, fz, h)) {
-                            continue;
-                        }
-                        let k = level * CELLS + b * SIDE + a;
-                        let n = self.counts[k] as usize;
-                        if n < layout.limit {
-                            self.lists[k][n] = index as u16;
-                            self.counts[k] += 1;
-                            accepted = true;
-                        } else {
-                            refused = true;
-                            self.overflow += 1;
+                if let Some(([fx, fz, fc, fh], foy)) = finer {
+                    let inside_xz = (x - fx).abs() + r < fh && (z - fz).abs() + r < fh;
+                    let inside_y = ys <= 1 || (y - foy).abs() + r < fc * 0.25 * ys as f32;
+                    if inside_xz && inside_y {
+                        continue;
+                    }
+                }
+                let (sy_lo, sy_hi) = if ys > 1 {
+                    (
+                        y_slice_index(y - r, oy, y_cell, y_half, ys),
+                        y_slice_index(y + r, oy, y_cell, y_half, ys),
+                    )
+                } else {
+                    (0, 0)
+                };
+                for sy in sy_lo..=sy_hi {
+                    let y_hidden = finer.is_some_and(|([_, _, fc, _], foy)| {
+                        ys <= 1 || hidden_span(sy, ys - 1, oy, y_cell, y_half, y, foy, fc * 0.25 * ys as f32)
+                    });
+                    for b in column(z - r, gz)..=column(z + r, gz) {
+                        for a in column(x - r, gx)..=column(x + r, gx) {
+                            if y_hidden
+                                && finer.is_some_and(|([fx, fz, _, fh], _)| {
+                                    hidden_span(a, SIDE - 1, ox, cell, half, x, fx, fh)
+                                        && hidden_span(b, SIDE - 1, oz, cell, half, z, fz, fh)
+                                })
+                            {
+                                continue;
+                            }
+                            let k = (level * ys + sy) * CELLS + b * SIDE + a;
+                            let n = self.counts[k] as usize;
+                            if n < layout.limit {
+                                self.lists[k][n] = index as u16;
+                                self.counts[k] += 1;
+                                accepted = true;
+                            } else {
+                                refused = true;
+                                self.overflow += 1;
+                            }
                         }
                     }
                 }
@@ -150,48 +228,60 @@ impl Clusters {
                 _ => {}
             }
         }
-        let cells = layout.levels * CELLS;
+        let header_cells = LEVELS * ys * CELLS;
         self.words.clear();
-        self.words.resize(LEVELS * CELLS, 0);
-        for k in 0..cells {
+        self.words.resize(header_cells, 0);
+        for k in 0..active_cells {
             let n = self.counts[k] as usize;
             self.words[k] = (self.words.len() as u32) << 8 | n as u32;
             self.words.extend(self.lists[k][..n].iter().map(|&v| v as u32));
         }
-        self.assigned = self.words.len() - LEVELS * CELLS;
+        self.assigned = self.words.len() - header_cells;
     }
     /// The frame uniform's cluster header.
     pub fn header(&self) -> [u32; 4] {
         [self.layout.levels as u32, self.layout.limit as u32, self.layout.lamps as u32, self.assigned as u32]
     }
-    /// The same lookup as the shader, for tests and inspection.
+    /// The frame uniform's 3D vertical stratification parameters:
+    /// `[y_origin_0, y_origin_1, y_origin_2, y_slices]`.
+    pub fn y_header(&self) -> [f32; 4] {
+        [self.y_origins[0], self.y_origins[1], self.y_origins[2], self.y_slices as f32]
+    }
+    /// The same 2D lookup as `lamp_list()` when `y_slices == 1`, for tests and decals.
     #[cfg(any(test, feature = "verification"))]
     pub fn lookup(&self, x: f32, z: f32) -> &[u32] {
-        let mut level = 0;
-        while level + 1 < self.layout.levels {
-            let [ox, oz, _, half] = self.grids[level];
-            if (x - ox).abs() < half && (z - oz).abs() < half {
-                break;
-            }
-            level += 1;
-        }
-        let [ox, oz, cell, half] = self.grids[level];
-        let k = level * CELLS + column(z, [oz, cell, half]) * SIDE + column(x, [ox, cell, half]);
+        self.lookup_3d(x, 0., z)
+    }
+    /// The same 3D froxel lookup as `lamp_list()` in `sources.wgsl`.
+    #[cfg(any(test, feature = "verification"))]
+    pub fn lookup_3d(&self, x: f32, y: f32, z: f32) -> &[u32] {
+        let k = self.cell_index_3d(x, y, z);
         let (start, count) = ((self.words[k] >> 8) as usize, (self.words[k] & 255) as usize);
         &self.words[start..start + count]
     }
-    /// The finest cell index holding world position `(x, z)`, matching `lamp_list()` in `sources.wgsl`.
-    fn cell_index(&self, x: f32, z: f32) -> usize {
+    /// The finest 3D froxel cell index holding world position `(x, y, z)`,
+    /// matching `lamp_list()` in `sources.wgsl`.
+    fn cell_index_3d(&self, x: f32, y: f32, z: f32) -> usize {
+        let ys = self.y_slices;
         let mut level = 0;
         while level + 1 < self.layout.levels {
-            let [ox, oz, _, half] = self.grids[level];
-            if (x - ox).abs() < half && (z - oz).abs() < half {
+            let [ox, oz, cell, half] = self.grids[level];
+            let in_xz = (x - ox).abs() < half && (z - oz).abs() < half;
+            let in_y = ys <= 1 || (y - self.y_origins[level]).abs() < cell * 0.25 * ys as f32;
+            if in_xz && in_y {
                 break;
             }
             level += 1;
         }
         let [ox, oz, cell, half] = self.grids[level];
-        level * CELLS + column(z, [oz, cell, half]) * SIDE + column(x, [ox, cell, half])
+        let sy = if ys > 1 {
+            let y_cell = cell * 0.5;
+            let y_half = y_cell * (ys as f32 * 0.5);
+            y_slice_index(y, self.y_origins[level], y_cell, y_half, ys)
+        } else {
+            0
+        };
+        (level * ys + sy) * CELLS + column(z, [oz, cell, half]) * SIDE + column(x, [ox, cell, half])
     }
     /// Budget `MESH_LAMPS` triangle tracing across crowded cluster cells.
     /// In every cell with more than `limit` active `mode == 0` lights, only
@@ -212,13 +302,13 @@ impl Clusters {
         let mut home_cell = [usize::MAX; MAX_LAMPS];
         for (i, l) in active_lights[..n_lights].iter().enumerate() {
             if modes[i] == 0 && l.color_watts[3] > 0. && l.pos_radius[3] > 0. {
-                home_cell[i] = self.cell_index(l.pos_radius[0], l.pos_radius[2]);
+                home_cell[i] = self.cell_index_3d(l.pos_radius[0], l.pos_radius[1], l.pos_radius[2]);
             }
         }
         let mut eligible = [false; MAX_LAMPS];
         let mut has_crowded = [false; MAX_LAMPS];
         let mut home_crowded = [false; MAX_LAMPS];
-        let cells = self.layout.levels * CELLS;
+        let cells = self.layout.levels * self.y_slices * CELLS;
         let mut cell_proxy = [0usize; CELL_LIMIT];
         for k in 0..cells {
             let n = self.counts[k] as usize;
@@ -308,7 +398,7 @@ impl Clusters {
                 }
             }
         }
-        let cells = self.layout.levels * CELLS;
+        let cells = self.layout.levels * self.y_slices * CELLS;
         let mut max_traced_per_cell = 0usize;
         let mut traced_assignments = 0usize;
         let mut cells_with_overlapping_traced = 0usize;
@@ -378,11 +468,14 @@ impl Clusters {
         })
     }
     pub fn report(&self) -> Value {
-        let cells = self.layout.levels * CELLS;
+        let cells = self.layout.levels * self.y_slices * CELLS;
         let mut report = json!({"levels":self.layout.levels,"cellsPerLevel":[SIDE,SIDE],
+            "heightSlices":self.y_slices,
+            "heightSliceSizesM":(0..self.layout.levels).map(Layout::y_cell).collect::<Vec<_>>(),
             "cellSizesM":(0..self.layout.levels).map(Layout::cell).collect::<Vec<_>>(),
             "extentM":self.layout.extent(),"lightLimit":self.layout.lamps,"cellLimit":self.layout.limit,
             "assignments":self.assigned,"largestCell":self.counts[..cells].iter().max(),
+            "stochasticManyLightRis":self.y_slices > 1,
             "bytes":WORDS*4,"overflow":self.overflow});
         if self.overflow > 0 {
             report["partialLightSlots"] = json!(self.partial);
@@ -527,5 +620,115 @@ mod tests {
         assert_eq!(t["shadowModes"]["proxyTraced"], 5);
         assert_eq!(t["shadowModes"]["meshTraced"], 2);
         assert_eq!(t["shadowModes"]["proxyOnlyBudgeted"], 3);
+    }
+
+    #[test]
+    fn froxel_3d_covers_every_light_in_3d_and_isolates_multi_storey_floors() {
+        let mut dice = Dice::new(19);
+        let layout = Layout::new(false, true);
+        let reaches_3d = |l: [f32; 4], x: f32, y: f32, z: f32| {
+            (l[0] - x).abs() < l[3] && (l[1] - y).abs() < l[3] && (l[2] - z).abs() < l[3]
+        };
+        for focus in [[0., 2., 0.], [130.3, 19.4, -77.9], [-512.5, -14.2, 220.]] {
+            let lights: Vec<[f32; 4]> = (0..MAX_LAMPS)
+                .map(|_| {
+                    [
+                        focus[0] + dice.f(-600., 600.),
+                        focus[1] + dice.f(-120., 120.),
+                        focus[2] + dice.f(-600., 600.),
+                        dice.f(1.5, 16.),
+                    ]
+                })
+                .collect();
+            let mut clusters = Clusters::default();
+            clusters.build_3d(layout, focus, Y_SLICES, &lights);
+            assert_eq!((clusters.overflow, clusters.omitted.len()), (0, 0));
+            assert!(clusters.words.len() <= WORDS);
+            for _ in 0..6000 {
+                let x = focus[0] + dice.f(-700., 700.);
+                let y = focus[1] + dice.f(-140., 140.);
+                let z = focus[2] + dice.f(-700., 700.);
+                let found = clusters.lookup_3d(x, y, z);
+                let mut sorted = found.to_vec();
+                sorted.dedup();
+                assert_eq!(sorted.len(), found.len(), "a 3D froxel lists a light twice");
+                for (i, &light) in lights.iter().enumerate() {
+                    if reaches_3d(light, x, y, z) {
+                        assert!(found.contains(&(i as u32)), "light {i} missing at ({x}, {y}, {z})");
+                    }
+                }
+            }
+        }
+        // Multi-storey interior isolation: 3 storeys stacked at the exact same XZ
+        // (y = -2m, +2m, +6m, each with 24 lamps of radius 1.5m -> 72 lights total).
+        // 2D columns overflow badly (72 > 32); 3D height-stratified froxels isolate
+        // each storey into its own 4 m slice with ZERO overflow!
+        let mut storey_lights = Vec::new();
+        for floor in 0..3 {
+            let y = -2. + floor as f32 * 4.;
+            for i in 0..24 {
+                storey_lights.push([1. + (i % 4) as f32 * 0.2, y, 1. + (i / 4) as f32 * 0.2, 1.5]);
+            }
+        }
+        let mut flat = Clusters::default();
+        flat.build(layout, [0., 0.], &storey_lights);
+        assert!(flat.overflow > 0 && !flat.omitted.is_empty(), "2D columns must overflow 72 stacked lights");
+
+        let mut froxel = Clusters::default();
+        froxel.build_3d(layout, [0., 2., 0.], Y_SLICES, &storey_lights);
+        assert_eq!((froxel.overflow, froxel.omitted.len()), (0, 0), "3D froxels must isolate storeys with zero overflow");
+        assert_eq!(froxel.lookup_3d(1., -2., 1.).len(), 24);
+        assert_eq!(froxel.lookup_3d(1., 2., 1.).len(), 24);
+        assert_eq!(froxel.lookup_3d(1., 6., 1.).len(), 24);
+        // Each storey sees only its own 24 lamps.
+        assert!(froxel.lookup_3d(1., -2., 1.).iter().all(|&i| i < 24));
+        assert!(froxel.lookup_3d(1., 2., 1.).iter().all(|&i| (24..48).contains(&i)));
+        assert!(froxel.lookup_3d(1., 6., 1.).iter().all(|&i| (48..72).contains(&i)));
+    }
+
+    #[test]
+    fn ris_two_reservoir_many_light_estimator_is_unbiased() {
+        // Mirror the exact streaming 2-reservoir RIS algorithm in main.wgsl::lamp_light
+        // over 12 overlapping proxy lights with heterogeneous intensities and visibilities.
+        fn pcg(v: u32) -> u32 {
+            let s = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+            let w = ((s >> ((s >> 28).wrapping_add(4))) ^ s).wrapping_mul(277_803_737);
+            (w >> 22) ^ w
+        }
+        let weights = [120.0f64, 45., 8., 220., 15., 60., 3., 95., 18., 35., 5., 72.];
+        let vis = [1.0f64, 0.0, 1.0, 0.5, 1.0, 0.0, 1.0, 1.0, 0.25, 1.0, 0.0, 0.75];
+        let exact: f64 = weights.iter().zip(&vis).map(|(w, v)| w * v).sum();
+        let samples = 200_000u32;
+        let mut mean = 0.0f64;
+        for frame in 0..samples {
+            let mut w_sum = 0.0f64;
+            let (mut r0, mut w0) = (0usize, 0.0f64);
+            let (mut r1, mut w1) = (0usize, 0.0f64);
+            for (i, &w) in weights.iter().enumerate() {
+                w_sum += w;
+                let h0 = pcg(frame.wrapping_mul(374_761_393) ^ (i as u32).wrapping_mul(668_265_263));
+                let h1 = pcg(h0 ^ 0x9e37_79b9);
+                let u0 = (h0 & 0x00ff_ffff) as f64 / 16_777_216.0;
+                let u1 = (h1 & 0x00ff_ffff) as f64 / 16_777_216.0;
+                if u0 * w_sum < w {
+                    r0 = i;
+                    w0 = w;
+                }
+                if u1 * w_sum < w {
+                    r1 = i;
+                    w1 = w;
+                }
+            }
+            let est = if r0 == r1 {
+                (weights[r0] * vis[r0]) * (w_sum / w0)
+            } else {
+                0.5 * (weights[r0] * vis[r0]) * (w_sum / w0)
+                    + 0.5 * (weights[r1] * vis[r1]) * (w_sum / w1)
+            };
+            mean += est;
+        }
+        mean /= samples as f64;
+        let rel_err = (mean - exact).abs() / exact;
+        assert!(rel_err < 0.005, "2-reservoir RIS estimator must be unbiased: exact={exact:.3} mean={mean:.3} rel_err={rel_err:.5}");
     }
 }

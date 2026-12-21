@@ -1,15 +1,16 @@
-// Traced static geometry through the adapter's ray queries, for the probe
-// and reflection rays of the desktop player where the adapter offers them
-// (ray_query.rs). It stands in for the walk of trace_walk.wgsl, which the
-// linker renames mesh_trace_walk: same arguments, same hit, same rules,
-// with `limit` unused. One instance per placement, whose row in
-// traced_rows holds its tint and emission; one triangle geometry per model,
-// whose triangles keep their walk rows in traced_rows from the model's
-// first, which is the instance's custom data.
+// Traced geometry through the adapter's hardware ray queries, for probe
+// updates, glossy reflections, and proxy lamp shadow rays on the desktop
+// player where the adapter offers them (ray_query.rs). It stands in for the
+// walk of trace_walk.wgsl, which the linker renames mesh_trace_walk: same
+// arguments, same hit, same rules, with `limit` unused. One instance per
+// active placement, whose row in traced_rows holds its tint and emission;
+// one triangle geometry per model, whose triangles keep their walk rows in
+// traced_rows from the model's first, which is the instance's custom data.
 @group(0) @binding(58) var traced_scene:acceleration_structure;
 @group(0) @binding(59) var<storage,read> traced_rows:array<OESceneNode>;
 fn mesh_trace(o:vec3f,d:vec3f,tmin:f32,tmax:f32,limit:u32,shadow:bool)->MeshHit{
     var h=MeshHit(tmax,vec3f(0.,1.,0.),vec3f(0.),0.,true);
+    if f.mesh.y==0u{return h;}
     var q:ray_query;
     // A shadow ray weighs each candidate, as the walk does, to pass through
     // the back of a closed surface; any other ray takes the nearest.

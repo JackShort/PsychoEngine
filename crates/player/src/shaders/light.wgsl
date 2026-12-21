@@ -65,22 +65,62 @@ fn lamp_sample_at(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32,floor_irrad:f32)
     if irrad<=1e-4{return result;}
     let facing=dot(wi,side);
     let lamp_mode=oe_face_entries(index)>>24u;
+    let force_mesh=(mode&32u)!=0u;
     var transmittance=1.;
     if lamp_mode!=2u{
         // Skip expensive proxy/triangle tracing for dim edge-of-radius
         // contributions that cannot visibly change the shaded pixel, and
         // engage triangle tracing (MESH_LAMPS) only when bright enough to
-        // matter over box proxies. Mapped lights always sample their atlas.
+        // matter over box proxies. RIS-selected lights set force_mesh (32u)
+        // to trace unbiased full mesh shadows without floor culling.
         let proxy_path=lamp_mode==0u||lamp_mode==3u;
-        let trace_floor=max(.004,.025*floor_irrad);
+        let trace_floor=select(max(.004,.025*floor_irrad),0.,force_mesh);
         if !(proxy_path&&irrad<trace_floor){
-            let mesh_floor=max(.02,.08*floor_irrad);
-            let allow_mesh=(mode&16u)==0u&&lamp_mode!=3u&&irrad>=mesh_floor;
+            let mesh_floor=select(max(.02,.08*floor_irrad),0.,force_mesh);
+            let allow_mesh=(mode&16u)==0u&&(force_mesh||lamp_mode!=3u)&&irrad>=mesh_floor;
             transmittance=lamp_visibility(index,light,p,select(side,-side,shape==1u&&facing<0.),(mode&8u)==0u,allow_mesh);
             if transmittance<=0.{return result;}
         }
     }
     return Incident(wi,flux*transmittance,select(facing,ndl,plain),kind);
+}
+fn ris_pcg(v:u32)->u32{
+    let s=v*747796405u+2891336453u;
+    let w=((s>>((s>>28u)+4u))^s)*277803737u;
+    return (w>>22u)^w;
+}
+// Spatio-temporal blue-noise-seeded uniform random pair in [0, 1) for RIS.
+fn ris_pair(px:vec2f,frame:u32,salt:u32)->vec2f{
+    let q=vec2u(max(vec2f(0.),floor(px)));
+    let ign=fract(52.9829189*fract(dot(vec2f(q),vec2f(.06711056,.00583715)))+f32(frame&1023u)*.6180339887);
+    let h0=ris_pcg((q.x*1664525u)^(q.y*1013904223u)^(frame*374761393u)^(salt*668265263u));
+    let h1=ris_pcg(h0^0x9e3779b9u);
+    return vec2f(fract(ign+f32(h0&0x00ffffffu)*(1./16777216.)),fract(ign+.5+f32(h1&0x00ffffffu)*(1./16777216.)));
+}
+// Unshadowed target weight (proportional to power * attenuation * NdotL)
+// matching lamp_sample_at's cutoff so RIS selects active visible-side lights.
+fn lamp_unshadowed_weight(index:u32,p:vec3f,n:vec3f)->f32{
+    let light=lights[index];
+    if light.color_watts.w<=0.{return 0.;}
+    let d=light.pos_radius.xyz-p;let dd=dot(d,d);
+    if dd>=sq(light.pos_radius.w)||dd<.000001{return 0.;}
+    let kind=select(0u,lamp_kind(light),(f.shading.x&AREA_BIT)!=0u);
+    var wi=vec3f(0.);
+    var flux=vec3f(0.);
+    if kind==1u||kind==2u{
+        let area=area_light(lamp_area(light),p,n,true);
+        if area.w<=0.{return 0.;}
+        wi=area.xyz;
+        flux=min(vec3f(60000.),light.color_watts.w*light.color_watts.xyz*sq(sat(1.-dd/sq(light.pos_radius.w)))*area.w);
+    }else{
+        if dot(d,n)<=0.{return 0.;}
+        wi=d*inverseSqrt(dd);
+        flux=source_power(light,wi,dd);
+    }
+    let ndl=sat(dot(wi,n));
+    let peak=max(flux.x,max(flux.y,flux.z))*ndl;
+    if peak<=1e-4{return 0.;}
+    return max(1e-4,luma(flux)*ndl);
 }
 fn lamp_sample(index:u32,p:vec3f,n:vec3f,side:vec3f,mode:u32)->Incident{return lamp_sample_at(index,p,n,side,mode,0.);}
 fn local_light(index:u32,p:vec3f,n:vec3f,gn:vec3f)->Incident{return lamp_sample(index,p,n,gn,0u);}

@@ -14,10 +14,11 @@ impl Renderer {
     fn admit_skin(&mut self, project: &world::Project) -> bool {
         let p = &mut self.program;
         let held = !self.compact && opaque::holds_skin(&self.steady.world.manifest.visuals, project);
-        if p.signals.scatter || !p.signals.with_skin(held).scatter {
+        let next = p.signals.with_indirect(false).with_skin(held).with_indirect(!self.compact);
+        if p.signals.scatter || !next.scatter {
             return false;
         }
-        p.signals.scatter = true;
+        p.signals = next;
         p.skin = Some(crate::skin::pipeline(&self.device));
         p.surface = SurfacePrograms::new(&self.device, p.visuals.is_some(), p.graph.spec.as_ref(), p.signals, p.forward, p.detail, p.rtt);
         self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);

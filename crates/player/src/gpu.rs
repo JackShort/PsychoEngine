@@ -41,7 +41,8 @@ impl Image{
       size:w::Extent3d{width,height,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,
       format,usage:T::TEXTURE_BINDING|T::STORAGE_BINDING,view_formats:&[],texture_binding_view_dimension:None});
    let view=texture.create_view(&Default::default());
-   Self{texture,view,bytes:(width*height*if format==HDR{8}else{4})as usize,name,width,height}
+   let bpp=match format{F::Rgba32Uint|F::Rgba32Float=>16,HDR|F::Rgba16Uint=>8,_=>4};
+   Self{texture,view,bytes:(width*height*bpp)as usize,name,width,height}
  }
  pub fn with_usage(d:&Device,name:&'static str,width:u32,height:u32,format:F,extra:T)->Self{
    let usage=extra|if format==F::R32Float{T::STORAGE_BINDING|T::TEXTURE_BINDING}else{T::TEXTURE_BINDING|T::RENDER_ATTACHMENT|T::COPY_SRC};
@@ -49,7 +50,8 @@ impl Image{
       size:w::Extent3d{width,height,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,
       format,usage,view_formats:&[],texture_binding_view_dimension:None});
    let view=texture.create_view(&Default::default());
-   Self{texture,view,bytes:(width*height*if format==HDR{8}else{4})as usize,name,width,height}
+   let bpp=match format{F::Rgba32Uint|F::Rgba32Float=>16,HDR|F::Rgba16Uint=>8,_=>4};
+   Self{texture,view,bytes:(width*height*bpp)as usize,name,width,height}
  }
 }
 pub fn grain_map(d:&Device,queue:&w::Queue)->TextureView{

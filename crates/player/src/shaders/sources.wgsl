@@ -26,18 +26,28 @@ fn oe_sample_lamp(uv:vec2f,layer:i32,z:f32)->f32{
     let e=textureSampleCompareLevel(local_depth,local_filter,clamp(uv-d1,lo,hi),layer,z);
     return (a+b+c+e)*.25;
 }
-// World-space light clusters. A point reads the finest level that holds
-// it. The last level saturates to its edge cells. See lighting/clusters.rs.
+// World-space 3D height-stratified froxel light clusters. A point reads the
+// finest level that holds it (in XZ and, when stratified, Y). The last level
+// saturates to its edge cells. See lighting/clusters.rs.
 struct LampList{start:u32,count:u32}
 fn lamp_list(p:vec3f)->LampList{
+    let ys=u32(max(1.,f.cluster_y.w));
     var level=0u;
     for(;level+1u<f.cluster.x;level++){
         let g=f.cluster_grid[level];
-        if all(abs(p.xz-g.xy)<vec2f(g.w)){break;}
+        let in_xz=all(abs(p.xz-g.xy)<vec2f(g.w));
+        let in_y=ys<=1u||abs(p.y-f.cluster_y[level])<(g.z*.25*f32(ys));
+        if in_xz&&in_y{break;}
     }
     let g=f.cluster_grid[level];
     let c=vec2u(clamp(floor((p.xz-g.xy+g.w)/g.z),vec2f(0.),vec2f(15.)));
-    let cell=clusters[level*256u+c.y*16u+c.x];
+    var sy=0u;
+    if ys>1u{
+        let yc=g.z*.5;
+        let yh=yc*.5*f32(ys);
+        sy=u32(clamp(floor((p.y-f.cluster_y[level]+yh)/yc),0.,f32(ys-1u)));
+    }
+    let cell=clusters[(level*ys+sy)*256u+c.y*16u+c.x];
     return LampList(cell>>8u,cell&255u);
 }
 fn lamp_at(list:LampList,i:u32)->u32{return clusters[list.start+i];}
@@ -96,7 +106,8 @@ fn lamp_profile(light:OESceneLamp,wi:vec3f)->vec3f{
 }
 fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd)*lamp_profile(light,wi);}
 fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
-    return lamp_visibility(index,light,p,n,false,true);
+    let mode=oe_face_entries(index)>>24u;
+    return lamp_visibility(index,light,p,n,false,mode!=3u);
 }
 // Native local shadow maps: tiles of one depth atlas and a directory of
 // views, which shadows.rs fills each frame. The plugin ABI reads its own
@@ -245,5 +256,5 @@ fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_m
         }
     }
     let start=p+n*.025;
-    return traced_proxy_visibility(start,origin-start,allow_mesh&&mode!=3u);
+    return traced_proxy_visibility(start,origin-start,allow_mesh);
 }

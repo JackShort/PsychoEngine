@@ -587,34 +587,106 @@ fn skinned_proxy_coverage_tracks_detail_without_losing_coarse_culling_bounds() {
 fn static_opaque_parts_are_traced_and_flag_their_proxies() {
     let p = project(json!([
         {"id":"still","name":"Still","components":{"Visual":{"kind":"model","asset":"shape","color":"#ff0000"}}},
+        {"id":"staticBody","name":"StaticBody","components":{"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,1,1]}},"Visual":{"kind":"model","asset":"shape","color":"#00ff00"}}},
         {"id":"driven","name":"Driven","components":{"Driver":{},"Visual":{"kind":"model","asset":"shape"}}},
         {"id":"glass","name":"Glass","components":{"Visual":{"kind":"model","asset":"shape","opacity":0.5}}}
     ]));
     let mut m = Manifest::default();
     let mut g = Stream::default();
     triangle(&mut m, &mut g, "shape");
-    m.visuals.slots = vec![0, 0, 0];
+    m.visuals.slots = vec![0, 0, 0, 0];
     let mut plan = Planner::new(&p, &m, &mut g).unwrap();
     let none = art::trace::Cooked::default();
     let library = plan.trace(&m.visuals, &none, &g, crate::traced::VISUAL_ROWS);
-    // One instance of one model: the driven and the half-opaque parts keep
-    // their box proxies alone.
-    assert_eq!((library.instances.len(), library.models.len(), library.cooked), (1, 1, 0));
+    // Three instances sharing ONE resident model BLAS: pure static, static-body, and rigid driven.
+    // Only glass (opacity < 1) stays box-proxy-only.
+    assert_eq!((library.instances.len(), library.models.len(), library.cooked), (3, 1, 0));
+    assert!(!library.instances[0].dynamic && !library.instances[1].dynamic && library.instances[2].dynamic);
     let flags: Vec<_> = plan.roots.iter().map(|r| r.parts[0].traced.clone()).collect();
-    assert_eq!(flags, [vec![true], vec![false], vec![false]]);
+    assert_eq!(flags, [vec![true], vec![true], vec![true], vec![false]]);
     assert_eq!(plan.trace(&m.visuals, &none, &g, 0).instances.len(), 0);
-    // The cooker ships the shape of the still part's tree alone, and the
-    // planner fits it to the same rows.
+    // The cooker ships the shape of the fixed part's tree, and the planner
+    // fits it once and shares it across static, static-body, and driven instances.
     let base = scene::Geometry { visuals: std::mem::take(&mut g), ..Default::default() };
     let cooked = art::trace::cook(&p, &m.visuals, &base);
     assert_eq!(cooked.models.iter().map(|c| (c.slot, c.imported, c.pieces.clone())).collect::<Vec<_>>(), [(0, true, vec![true])]);
     let g = base.visuals;
     let fitted = plan.trace(&m.visuals, &cooked, &g, crate::traced::VISUAL_ROWS);
-    assert_eq!((fitted.cooked, fitted.models[0].rows.clone()), (1, library.models[0].rows.clone()));
+    assert_eq!((fitted.cooked, fitted.models.len(), fitted.instances.len(), fitted.models[0].rows.clone()), (1, 1, 3, library.models[0].rows.clone()));
     plan.extract(&m.visuals, &camera(), 0., true, true, 128, None, |_| None);
-    let still = plan.roots.iter().find(|r| r.id == "still").unwrap().tag as f32;
-    let glows: Vec<_> = plan.proxies.iter().map(|b| (b.min[3] == still, b.max[3] < 0.)).collect();
-    assert!(!glows.is_empty() && glows.iter().all(|&(mine, flagged)| mine == flagged));
+    let glass = plan.roots.iter().find(|r| r.id == "glass").unwrap().tag as f32;
+    let glows: Vec<_> = plan.proxies.iter().map(|b| (b.min[3] != glass, b.max[3] < 0.)).collect();
+    assert!(!glows.is_empty() && glows.iter().all(|&(traced, flagged)| traced == flagged));
+    // Static-body and driven parts both emit dynamic updates so moves/hides/fades refit TLAS.
+    assert_eq!(plan.traced_updates.len(), 2);
+
+    // Moving, fading, and hiding the driven part updates TLAS and unmasks its box proxy cleanly.
+    let mut mesh = crate::traced::assemble(&[&fitted], 64);
+    let moved = Presentation { translation: [4., 0., 0.], ..Default::default() };
+    plan.extract(&m.visuals, &camera(), 0.1, false, false, 128, None, |id| (id == "driven").then(|| moved.clone()));
+    assert!(mesh.refit_instances(64, &plan.traced_updates).is_some());
+    assert!(mesh.placed[2].active && (mesh.placed[2].world.w_axis.x - 4.).abs() < 1e-4);
+
+    // Fading semi-transparent deactivates the opaque traced instance and unmasks its box proxy!
+    let faded = Presentation { translation: [4., 0., 0.], opacity: 0.6, ..Default::default() };
+    plan.extract(&m.visuals, &camera(), 0.2, false, false, 128, None, |id| (id == "driven").then(|| faded.clone()));
+    let driven_tag = plan.roots.iter().find(|r| r.id == "driven").unwrap().tag as f32;
+    let driven_proxy = plan.proxies.iter().find(|b| b.min[3] == driven_tag).unwrap();
+    assert!(driven_proxy.max[3] >= 0., "fading rigid prop must unmask its box proxy");
+    assert!(mesh.refit_instances(64, &plan.traced_updates).is_some());
+    assert!(!mesh.placed[2].active, "fading rigid prop must deactivate its traced TLAS instance");
+
+    // Hiding completely also emits an inactive DynamicUpdate without dropping slot alignment.
+    let hidden = Presentation { visible: false, ..Default::default() };
+    plan.extract(&m.visuals, &camera(), 0.3, false, false, 128, None, |id| (id == "driven").then(|| hidden.clone()));
+    assert!(plan.traced_updates.iter().any(|u| u.slot == 2 && !u.active));
+}
+
+#[test]
+fn textured_traced_models_enrich_triangle_albedo_per_uv_region() {
+    let p = project(json!([
+        {"id":"wall","name":"Wall","components":{"Visual":{"kind":"model","asset":"wall"}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    // Two triangles in one piece: left half UV=(0.25,0.5), right half UV=(0.75,0.5).
+    for (x0, x1, u0, u1) in [(-1f32, 0., 0.1, 0.4), (0., 1., 0.6, 0.9)] {
+        for (pos, uv) in [
+            (vec3(x0, 0., 0.), vec2(u0, 0.2)),
+            (vec3(x1, 0., 0.), vec2(u1, 0.2)),
+            (vec3((x0 + x1) * 0.5, 1., 0.), vec2((u0 + u1) * 0.5, 0.8)),
+        ] {
+            g.indices.push(g.vertices.len() as u32);
+            g.vertices.push(ModelVertex::new(pos, Vec3::Z, uv));
+        }
+    }
+    let mut piece = Piece::measure(&g, 0).unwrap();
+    piece.material.texture = Some(7);
+    piece.material.average = [0.5, 0.5, 0.5];
+    m.visuals.models.push(Model { source: "wall".into(), pieces: vec![piece], ..Default::default() });
+    m.materials.push(material::Layer { id: "split".into(), slot: 7, flags: material::MODEL, average: Some([0.5, 0.5, 0.5]), ..Default::default() });
+    m.visuals.slots = vec![0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let lib = plan.trace(&m.visuals, &art::trace::Cooked::default(), &g, crate::traced::VISUAL_ROWS);
+    let mut mesh = crate::traced::assemble(&[&lib], 0);
+    assert_eq!(mesh.surfaces.len(), 2);
+    // Feed a 4x4 texture: left columns pure red, right columns pure blue.
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4;
+            if x < 2 { rgba[i] = 255; } else { rgba[i + 2] = 255; }
+            rgba[i + 3] = 255;
+        }
+    }
+    let mut cache = crate::traced::SurfaceAlbedoCache::default();
+    assert!(cache.insert_rgba(7, 4, &rgba));
+    assert_eq!(mesh.apply_albedo_cache(&cache), 2);
+    assert_eq!(mesh.textured_triangles, 2);
+    let left_hit = art::trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(-0.5, 0.3, 2.), Vec3::NEG_Z, 1e-3, 10.).unwrap();
+    let right_hit = art::trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(0.5, 0.3, 2.), Vec3::NEG_Z, 1e-3, 10.).unwrap();
+    assert!(left_hit.albedo.x > 0.7 && left_hit.albedo.z < 0.1, "left UV triangle should bounce red: {:?}", left_hit.albedo);
+    assert!(right_hit.albedo.z > 0.7 && right_hit.albedo.x < 0.1, "right UV triangle should bounce blue: {:?}", right_hit.albedo);
 }
 
 #[test]

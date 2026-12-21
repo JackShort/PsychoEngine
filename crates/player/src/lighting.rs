@@ -53,6 +53,8 @@ pub struct Frame {
     /// Render-to-texture pass state: x = 0 display / (r+1) during RTT pass r,
     /// y = populated layer mask, z/w = optional hidden entity tags.
     pub rtt:[u32;4],
+    /// 3D froxel light cluster vertical origins per level (xyz) and height slice count (w).
+    pub cluster_y:Vec4,
 }
 impl Default for Frame{
     fn default()->Self{Self::zeroed()}
@@ -243,6 +245,8 @@ fn dirty_lamps(pending:&mut [u32],frame:&Frame,old:&[Radiance],now:&[Radiance]){
 #[derive(Default)]
 pub struct Traced{
  pub capacity:usize,pub rows:usize,pub tree:u32,pub summary:crate::traced::Mesh,
+ pub albedo_cache:crate::traced::SurfaceAlbedoCache,
+ pub tlas_refits:u64,
  /// Whether the last update traced it, and why it cannot.
  pub active:bool,pub reason:Option<String>,dirty:bool,
 }
@@ -261,7 +265,7 @@ pub const PROBE_LANES:u32=16;
 pub struct Transport{
  rigid:rigid::Records,pub traced:Traced,
  pub count:usize,pub dims:[[u32;4];2],pub buffers:[Buffer;2],pub acceleration:Buffer,
- pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;2],pub heights:Buffer,pub changes:Buffer,
+ pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
@@ -329,7 +333,7 @@ impl Transport{
    };
    #[cfg(not(target_arch="wasm32"))]
    let hardware=crate::ray_query::enabled(d).then(||crate::ray_query::Scene::new(d,mesh.rows.len(),&mesh));
-   let traced=Traced{capacity:mesh.rows.len(),rows:mesh.rows.len(),tree:mesh.tree,reason:None,active:false,dirty:false,summary:{mesh.rows=vec![];mesh}};
+   let traced=Traced{capacity:mesh.rows.len(),rows:mesh.rows.len(),tree:mesh.tree,albedo_cache:Default::default(),tlas_refits:0,reason:None,active:false,dirty:false,summary:{mesh.rows=vec![];mesh}};
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
    // Decals keep their grid and rows after the light clusters.
    let cluster_words=empty(d,"light clusters",common,(clusters::WORDS+crate::decals::WORDS)*4);
@@ -338,7 +342,7 @@ impl Transport{
    let changes=empty(d,"GI dirty cells",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
-   Self{rigid:rigid::Records::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;2],heights,changes,statics,
+   Self{rigid:rigid::Records::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -349,7 +353,11 @@ impl Transport{
     if mesh.rows.len()>self.traced.capacity{
         self.traced.reason=Some(format!("{} traced rows exceed the level's {} rows; load the level again",mesh.rows.len(),self.traced.capacity));
         self.traced.tree=0;self.traced.rows=0;
+        mesh.placed.clear();mesh.model_rows.clear();mesh.surfaces.clear();
+        #[cfg(not(target_arch="wasm32"))]
+        if let Some(h)=&mut self.hardware{h.install(&mesh)}
     }else{
+        mesh.apply_albedo_cache(&self.traced.albedo_cache);
         if !mesh.rows.is_empty(){q.write_buffer(&self.acceleration,(rigid::ROWS*48)as u64,bytemuck::cast_slice(&mesh.rows));}
         #[cfg(not(target_arch="wasm32"))]
         if let Some(h)=&mut self.hardware{h.install(&mesh)}
@@ -358,6 +366,39 @@ impl Transport{
     mesh.rows=vec![];
     self.traced.summary=mesh;
     self.traced.dirty=true;
+ }
+ /// Per-frame TLAS-only refit for moving/dynamic rigid traced instances.
+ /// Updates ONLY the top-level instance rows in `acceleration` and hardware
+ /// TLAS without rebuilding model BLASes or clearing GI probe history.
+ pub fn refit_traced(&mut self,q:&w::Queue,updates:&[crate::traced::DynamicUpdate]){
+    if updates.is_empty()||self.traced.rows==0||self.traced.reason.is_some(){return}
+    let Some(top)=self.traced.summary.refit_instances(TRACE_BASE,updates) else {return};
+    if !top.is_empty()&&(top.len()<=self.traced.capacity){
+        q.write_buffer(&self.acceleration,(rigid::ROWS*48)as u64,bytemuck::cast_slice(&top));
+    }
+    #[cfg(not(target_arch="wasm32"))]
+    if let Some(h)=&mut self.hardware{h.update_instances(q,&self.traced.summary);}
+    self.traced.tree=self.traced.summary.tree;
+    self.traced.tlas_refits+=1;
+ }
+ /// Ingest a coarse `MAT1`/`MLV1` material stream into the CPU surface-albedo
+ /// cache and repack textured traced triangle rows in place (zero BVH/BLAS rebuild).
+ pub fn ingest_material_albedo(&mut self,q:&w::Queue,stream:&[u8])->bool{
+    if self.compact||stream.is_empty(){return false}
+    let updated_slots=self.traced.albedo_cache.ingest_stream(stream);
+    if updated_slots.is_empty()||self.traced.rows==0||self.traced.reason.is_some(){return false}
+    let changed=self.traced.summary.apply_albedo_cache(&self.traced.albedo_cache);
+    if changed==0{return false}
+    let offset=rigid::ROWS+self.traced.summary.tree_capacity as usize;
+    if !self.traced.summary.model_rows.is_empty()
+        && self.traced.summary.tree_capacity as usize + self.traced.summary.model_rows.len() <= self.traced.capacity
+    {
+        q.write_buffer(&self.acceleration,(offset*48)as u64,bytemuck::cast_slice(&self.traced.summary.model_rows));
+    }
+    #[cfg(not(target_arch="wasm32"))]
+    if let Some(h)=&self.hardware{h.update_triangle_rows(q,&self.traced.summary);}
+    self.traced.dirty=true;
+    true
  }
  pub fn assign(&mut self,q:&w::Queue,lights:&[Radiance]){
     let lights=&lights[..lights.len().min(clusters::MAX_LAMPS)];
@@ -369,7 +410,8 @@ impl Transport{
     }
     q.write_buffer(&self.tiles,0,bytemuck::cast_slice(&cells));
     let reach:Vec<[f32;4]>=lights.iter().map(|l|{let [x,y,z,r]=l.pos_radius;[x,y,z,if l.color_watts[3]!=0.{r}else{0.}]}).collect();
-    self.clusters.build(self.layout,self.cluster_focus,&reach);
+    let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
+    self.clusters.build_3d(self.layout,self.cluster_focus,y_slices,&reach);
     q.write_buffer(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
     // Clear stale records when the list shrinks. A gpu.scene reader is
     // authorized for this presentation, not a tail from an earlier frame.
@@ -401,9 +443,11 @@ impl Transport{
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
     let focus_xz=[focus.x,focus.z];
-    let tiles_shifted=tile_origin!=self.tile_origin||self.layout!=self.clusters.layout||self.layout.grids(focus_xz)!=self.clusters.grids;
+    let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
+    let tiles_shifted=tile_origin!=self.tile_origin||self.layout!=self.clusters.layout||self.layout.grids(focus_xz)!=self.clusters.grids
+        ||self.clusters.y_slices!=y_slices||self.layout.y_origins(focus.y,y_slices)!=self.clusters.y_origins;
     self.tile_origin=tile_origin;
-    self.cluster_focus=focus_xz;
+    self.cluster_focus=[focus.x,focus.y,focus.z];
     f.domain=vec4(tile_origin[0],tile_origin[1],self.terrain_origin[0],self.terrain_origin[1]);
     f.grid0=vec4(coarse_origin[0]-0.5*(self.dims[0][0]-1)as f32*size,-0.23,coarse_origin[1]-0.5*(self.dims[0][2]-1)as f32*size,size);
     f.grid1=org.extend(step);
@@ -437,7 +481,7 @@ impl Transport{
         dirty_lamps(&mut self.pending,f,&self.bright,lights)
     }
     if relight||changed||tiles_shifted{self.assign(q,lights)}
-    f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;
+    f.cluster=self.clusters.header();f.cluster_grid=self.clusters.grids;f.cluster_y=Vec4::from_array(self.clusters.y_header());
     let previous_nodes=self.nodes.len()+self.rigid.rows.len();
     self.rigid.prepare(self.statics.len(),&mut dynamic,offset,planes);
     self.nodes.clear();self.nodes.extend_from_slice(&self.statics);
@@ -794,5 +838,135 @@ impl Transport{
     let data=slice.get_mapped_range().unwrap();
     let rgba:&[f32]=bytemuck::cast_slice(&data);
     assert!((rgba[0]-0.25).abs()<1e-2&&(rgba[1]-0.5).abs()<1e-2&&(rgba[2]-0.75).abs()<1e-2&&(rgba[3]-1.0).abs()<1e-2,"unexpected cubemap array sample: {rgba:?}");
+ }
+ /// Exact CPU mirror of `pack_hdr20` / `unpack_hdr20` and `pack_indirect_gbuf` in `global.wgsl`.
+ fn pack_hdr20(c_in: Vec3) -> u32 {
+    let c = c_in.clamp(Vec3::ZERO, Vec3::splat(65504.));
+    let m = c.max_element();
+    if m <= 1e-5 { return 0; }
+    let ef = (m.log2().floor() + 1.).clamp(-15., 16.);
+    let scale = (-ef).exp2();
+    let r = (c.x * scale * 31.).round().min(31.) as u32;
+    let g = (c.y * scale * 31.).round().min(31.) as u32;
+    let b = (c.z * scale * 31.).round().min(31.) as u32;
+    let e = (ef + 15.) as u32;
+    r | (g << 5) | (b << 10) | (e << 15)
+ }
+ fn unpack_hdr20(bits: u32) -> Vec3 {
+    if bits == 0 { return Vec3::ZERO; }
+    let r = (bits & 31) as f32 / 31.;
+    let g = ((bits >> 5) & 31) as f32 / 31.;
+    let b = ((bits >> 10) & 31) as f32 / 31.;
+    let e = ((bits >> 15) & 31) as f32 - 15.;
+    vec3(r, g, b) * e.exp2()
+ }
+ fn pack_rgb11(c_in: Vec3) -> u32 {
+    let s = c_in.clamp(Vec3::ZERO, Vec3::ONE);
+    let r = (s.x.sqrt() * 15.).round().min(15.) as u32;
+    let g = (s.y.sqrt() * 15.).round().min(15.) as u32;
+    let b = (s.z.sqrt() * 7.).round().min(7.) as u32;
+    r | (g << 4) | (b << 8)
+ }
+ fn unpack_rgb11(bits: u32) -> Vec3 {
+    let s = vec3((bits & 15) as f32 / 15., ((bits >> 4) & 15) as f32 / 15., ((bits >> 8) & 7) as f32 / 7.);
+    s * s
+ }
+ fn pack_indirect_gbuf(env_spec: Vec3, gi_fwd: Vec3, spec_weight: Vec3, diffuse_tint: Vec3, gi_ok: bool) -> [u16; 4] {
+    let e0 = pack_hdr20(env_spec);
+    let g0 = pack_hdr20(gi_fwd);
+    let sw = pack_rgb11(spec_weight);
+    let dt = pack_rgb11(diffuse_tint);
+    let w0 = (e0 & 0xffff) as u16;
+    let w1 = (g0 & 0xffff) as u16;
+    let w2 = (((e0 >> 16) & 15) | (((g0 >> 16) & 15) << 4) | ((sw & 255) << 8)) as u16;
+    let w3 = (((sw >> 8) & 7) | ((dt & 2047) << 3) | ((u32::from(gi_ok)) << 14) | 0x8000) as u16;
+    [w0, w1, w2, w3]
+ }
+ fn unpack_indirect_gbuf(raw: [u16; 4]) -> (Vec3, Vec3, Vec3, Vec3, bool, bool) {
+    let [x, y, z, w] = raw.map(u32::from);
+    let valid = (w & 0x8000) != 0;
+    let e0 = (x & 0xffff) | ((z & 15) << 16);
+    let g0 = (y & 0xffff) | (((z >> 4) & 15) << 16);
+    let sw = ((z >> 8) & 255) | ((w & 7) << 8);
+    let dt = (w >> 3) & 2047;
+    (unpack_hdr20(e0), unpack_hdr20(g0), unpack_rgb11(sw), unpack_rgb11(dt), (w & 0x4000) != 0, valid)
+ }
+ #[test]fn separated_specular_ssr_replaces_env_spec_without_darkening_diffuse_or_double_adding(){
+    // Verify 20-bit shared-exponent HDR (R5G5B5E5) round-trip precision across 6 orders of magnitude.
+    for sample in [vec3(0.,0.,0.), vec3(0.002, 0.005, 0.001), vec3(0.42, 0.18, 0.87), vec3(14.5, 3.2, 48.0), vec3(1200., 450., 80.)] {
+        let rt = unpack_hdr20(pack_hdr20(sample));
+        let scale = sample.max_element().max(1e-6);
+        assert!((rt - sample).abs().max_element() / scale < 0.025, "HDR20 roundtrip failed for {sample:?} -> {rt:?}");
+    }
+    // Verify zero-initialized Rgba16Uint texels (sky / cleared MRT) decode as invalid.
+    let (_, _, _, _, _, sky_valid) = unpack_indirect_gbuf([0, 0, 0, 0]);
+    assert!(!sky_valid);
+
+    // Forward pixel = direct + gi + brdf_spec + env_spec (where env_spec already
+    // holds traced reflection + box probes + sky).
+    let direct = vec3(1.2, 0.9, 0.6);
+    let gi_fwd = vec3(0.25, 0.30, 0.35);
+    let brdf_spec = vec3(0.4, 0.4, 0.4);
+    let spec_weight = vec3(0.08, 0.08, 0.08); // smooth dielectric
+    let diffuse_tint = vec3(0.75, 0.55, 0.35);
+    let traced_env_ref = vec3(3.0, 0.5, 0.2); // traced reflection already in forward
+    let env_spec = spec_weight * traced_env_ref;
+    let c_fwd = direct + gi_fwd + brdf_spec + env_spec;
+
+    let packed = pack_indirect_gbuf(env_spec, gi_fwd, spec_weight, diffuse_tint, true);
+    let (env_unpacked, gi_unpacked, sw_unpacked, dt_unpacked, gi_ok, valid) = unpack_indirect_gbuf(packed);
+    assert!(valid && gi_ok);
+    assert!((gi_unpacked - gi_fwd).abs().max_element() < 0.01);
+    assert!((sw_unpacked - spec_weight).abs().max_element() < 0.02);
+    assert!((dt_unpacked - diffuse_tint).abs().max_element() < 0.07);
+    let hit_rgb = vec3(0.2, 0.6, 2.5); // SSR hit radiance
+
+    // On full SSR hit (swap = 1.0): env_spec is cleanly replaced by spec_weight * hit_rgb.
+    // Diffuse (direct + gi_fwd) and direct highlight (brdf_spec) stay 100% intact, and
+    // traced_env_ref is subtracted out rather than double-added!
+    let ssr_spec = spec_weight * hit_rgb;
+    let c_ssr = (c_fwd + (ssr_spec - env_unpacked) * 1.0).max(Vec3::ZERO);
+    let expected = direct + gi_fwd + brdf_spec + ssr_spec;
+    assert!((c_ssr - expected).abs().max_element() < 0.01, "expected {expected:?}, got {c_ssr:?}");
+
+    // Even when SSR hits a completely black surface (hit_rgb = 0), diffuse is NEVER darkened!
+    let c_black_ssr = (c_fwd + (Vec3::ZERO - env_unpacked) * 1.0).max(Vec3::ZERO);
+    let expected_diffuse_intact = direct + gi_fwd + brdf_spec;
+    assert!((c_black_ssr - expected_diffuse_intact).abs().max_element() < 0.01);
+
+    // On SSR miss (swap = 0.0): forward traced reflection is preserved bit-for-bit.
+    let c_miss = c_fwd + (ssr_spec - env_unpacked) * 0.0;
+    assert_eq!(c_miss, c_fwd);
+ }
+ #[test]fn ssgi_bilateral_filter_and_ddgi_blend_conserve_energy_in_uniform_furnace(){
+    // Uniform radiance furnace: every surface receives and emits L0.
+    let l0 = vec3(1.8, 1.4, 0.9);
+    let diffuse_tint = vec3(0.75, 0.55, 0.35);
+    let gi_fwd = diffuse_tint * l0; // exact DDGI value in uniform furnace
+    let gi_unpacked = unpack_hdr20(pack_hdr20(gi_fwd));
+
+    // Simulate 9 half-res texels (3x3 depth-plane bilateral) with heterogeneous coverages.
+    let coverages: Vec<f32> = (0..9).map(|i| (i as f32 * 0.137).fract()).collect();
+    let weights: Vec<f32> = (0..9).map(|i| 1.0 / (1.0 + (i % 4) as f32 * 0.4)).collect();
+    let w_total: f32 = weights.iter().sum();
+    let mut filt_rad = Vec3::ZERO;
+    let mut filt_cov = 0.0f32;
+    for (&cov, &w) in coverages.iter().zip(&weights) {
+        // ssgi_half stores (cov * mean_hit_rgb, cov) = (cov * L0, cov).
+        filt_rad += (l0 * cov) * (w / w_total);
+        filt_cov += cov * (w / w_total);
+    }
+    // Compose blends ssgi_fade * (diffuse_tint * filt_rad - gi_fwd * ao * filt_cov).
+    // With unoccluded ao = 1.0 (open furnace), delta must be ~0 (within HDR20 quantization)!
+    let ssgi_fade = 0.82;
+    let gi_delta = ssgi_fade * (diffuse_tint * filt_rad - gi_unpacked * 1.0 * filt_cov);
+    let rel_err = gi_delta.abs().max_element() / gi_fwd.max_element();
+    assert!(rel_err < 0.02, "SSGI uniform furnace must conserve energy: delta={gi_delta:?}, rel_err={rel_err:.5}");
+
+    // Near a bright local emitter missed by DDGI (hit_rad = 10x L0, cov = 0.4),
+    // SSGI adds positive near-field bounce energy cleanly.
+    let emitter_rad = vec3(10., 1., 0.5) * 0.4;
+    let emitter_delta = ssgi_fade * (diffuse_tint * emitter_rad - gi_unpacked * 0.4);
+    assert!(emitter_delta.x > 1.5, "near-field emitter must brighten bounce: {emitter_delta:?}");
  }
 }

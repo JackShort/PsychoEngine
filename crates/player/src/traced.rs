@@ -1,23 +1,278 @@
-//! Static opaque geometry for traced probe and reflection rays.
+//! Opaque geometry for traced probe, reflection, and proxy lamp rays.
 //!
 //! The resident coarse geometry of a level becomes model triangle trees
-//! (`art::trace`) placed by an instance tree. Model parts that never move,
-//! deform or blend contribute one instance each. Legacy scenery is already
+//! (`art::trace`) placed by an instance tree. Both static (including
+//! static-body) and moving rigid opaque model parts contribute instances
+//! sharing each model's resident BLAS triangle tree, with fast per-frame
+//! TLAS-only refit when moving placements update. Legacy scenery is already
 //! in world space and becomes one more model. Everything else keeps its box
-//! proxies. The rows go into the occluder buffer after the box rows. See
-//! docs/mesh-tracing.md.
+//! proxies. Textured models also keep per-triangle UV/material metadata so
+//! coarse diffuse colour maps enrich traced triangle albedos beyond a flat
+//! piece average. See docs/mesh-tracing.md.
 use art::{
     scene::Geometry,
-    trace::{self, Cooked, Model, Placement, Plan, Row, Triangle, INSTANCE_ROWS},
+    trace::{self, Bounds, Cooked, Model, Placement, Plan, Row, Triangle, INSTANCE_ROWS},
     Mat4, Vec3,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Rows the standard profile may spend on model parts and on scenery.
 /// Together with the box rows they make about 12.4 MiB at most.
 pub const VISUAL_ROWS: usize = 196_608;
 pub use art::trace::{MODEL_TRIANGLES, SCENERY_ROWS};
+
+/// Maximum edge of CPU coarse diffuse thumbnails kept for traced triangle
+/// colour sampling. 32x32 linear RGB = 12 KiB per textured slot.
+const MAX_ALBEDO_EDGE: u32 = 32;
+
+/// Coarse linear-RGB thumbnail of one material slot's diffuse colour map,
+/// sampled in repeat-wrap mode to enrich traced triangle albedos.
+#[derive(Clone, Debug)]
+pub struct SurfaceAlbedoMap {
+    pub edge: u32,
+    texels: Vec<[f32; 3]>,
+}
+impl SurfaceAlbedoMap {
+    /// Build a coarse linear-RGB map from RGBA8 texels (`rgb(c) = (c/255)^2`,
+    /// matching `main.wgsl`). Larger maps are box-averaged down to `MAX_ALBEDO_EDGE`.
+    pub fn from_rgba(edge: u32, rgba: &[u8]) -> Option<Self> {
+        if edge == 0 || rgba.len() < (edge as usize) * (edge as usize) * 4 {
+            return None;
+        }
+        let n = edge as usize;
+        let to_lin = |b: u8| {
+            let v = b as f32 * (1. / 255.);
+            v * v
+        };
+        if edge <= MAX_ALBEDO_EDGE {
+            let mut texels = Vec::with_capacity(n * n);
+            for px in rgba[..n * n * 4].chunks_exact(4) {
+                texels.push([to_lin(px[0]), to_lin(px[1]), to_lin(px[2])]);
+            }
+            return Some(Self { edge, texels });
+        }
+        let out_edge = MAX_ALBEDO_EDGE as usize;
+        let stride = (n / out_edge).max(1);
+        let mut texels = Vec::with_capacity(out_edge * out_edge);
+        let inv = 1. / (stride * stride) as f32;
+        for oy in 0..out_edge {
+            for ox in 0..out_edge {
+                let mut sum = [0f32; 3];
+                for dy in 0..stride {
+                    let sy = (oy * stride + dy).min(n - 1);
+                    for dx in 0..stride {
+                        let sx = (ox * stride + dx).min(n - 1);
+                        let i = (sy * n + sx) * 4;
+                        sum[0] += to_lin(rgba[i]);
+                        sum[1] += to_lin(rgba[i + 1]);
+                        sum[2] += to_lin(rgba[i + 2]);
+                    }
+                }
+                texels.push([sum[0] * inv, sum[1] * inv, sum[2] * inv]);
+            }
+        }
+        Some(Self { edge: MAX_ALBEDO_EDGE, texels })
+    }
+    /// Repeating bilinear sample matching `tile_sampler`.
+    pub fn sample_uv(&self, uv: [f32; 2]) -> Vec3 {
+        let e = self.edge as i32;
+        let ef = self.edge as f32;
+        let u = uv[0].rem_euclid(1.) * ef - 0.5;
+        let v = uv[1].rem_euclid(1.) * ef - 0.5;
+        let x0 = u.floor() as i32;
+        let y0 = v.floor() as i32;
+        let fx = u - x0 as f32;
+        let fy = v - y0 as f32;
+        let at = |x: i32, y: i32| {
+            let rx = x.rem_euclid(e) as usize;
+            let ry = y.rem_euclid(e) as usize;
+            Vec3::from_array(self.texels[ry * (self.edge as usize) + rx])
+        };
+        let a = at(x0, y0).lerp(at(x0 + 1, y0), fx);
+        let b = at(x0, y0 + 1).lerp(at(x0 + 1, y0 + 1), fx);
+        a.lerp(b, fy)
+    }
+    /// 4-tap area-weighted diffuse colour across a triangle's UV footprint
+    /// (centroid + 3 centroid-to-vertex midpoints).
+    pub fn sample_triangle(&self, uvs: [[f32; 2]; 3]) -> Vec3 {
+        let c = [(uvs[0][0] + uvs[1][0] + uvs[2][0]) / 3., (uvs[0][1] + uvs[1][1] + uvs[2][1]) / 3.];
+        let mut sum = self.sample_uv(c);
+        for uv in uvs {
+            sum += self.sample_uv([(c[0] + uv[0]) * 0.5, (c[1] + uv[1]) * 0.5]);
+        }
+        sum * 0.25
+    }
+}
+
+/// CPU-side coarse diffuse/emissive colour map cache keyed by material slot.
+/// Feeds per-triangle traced albedo enrichment as coarse materials arrive.
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceAlbedoCache {
+    maps: BTreeMap<u32, SurfaceAlbedoMap>,
+}
+impl SurfaceAlbedoCache {
+    pub fn is_empty(&self) -> bool {
+        self.maps.is_empty()
+    }
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.maps.len()
+    }
+    #[allow(dead_code)]
+    pub fn get(&self, slot: u32) -> Option<&SurfaceAlbedoMap> {
+        self.maps.get(&slot)
+    }
+    pub fn insert_rgba(&mut self, slot: u32, edge: u32, rgba: &[u8]) -> bool {
+        let Some(map) = SurfaceAlbedoMap::from_rgba(edge, rgba) else {
+            return false;
+        };
+        self.maps.insert(slot, map);
+        true
+    }
+    /// Decode coarse diffuse thumbnails from a `MAT1` or `MLV1` material stream
+    /// (matching `materials.rs::Materials::install`). Returns updated slot IDs.
+    pub fn ingest_stream(&mut self, stream: &[u8]) -> Vec<u32> {
+        let mut updated = Vec::new();
+        if stream.starts_with(b"MLV1") {
+            if let Ok((slot, edge, _flags, data)) = art::material::pyramid(stream) {
+                // Walk down the colour mip chain directly to <= MAX_ALBEDO_EDGE.
+                let mut offset = 0usize;
+                let mut side = edge;
+                while side > MAX_ALBEDO_EDGE {
+                    offset += (side as usize) * (side as usize) * 4;
+                    side >>= 1;
+                }
+                let bytes = (side as usize) * (side as usize) * 4;
+                if let Some(slice) = data.get(offset..offset + bytes)
+                    && self.insert_rgba(slot, side, slice)
+                {
+                    updated.push(slot);
+                }
+            }
+            return updated;
+        }
+        let Ok(layers) = art::material::parse(stream) else {
+            return updated;
+        };
+        for layer in layers {
+            if self.maps.contains_key(&layer.slot) && layer.edge > MAX_ALBEDO_EDGE {
+                continue;
+            }
+            if let Ok(tile) = layer.decode()
+                && self.insert_rgba(tile.slot, tile.edge, &tile.color)
+            {
+                updated.push(tile.slot);
+            }
+        }
+        updated
+    }
+    pub fn sample_triangle(&self, slot: u32, uvs: [[f32; 2]; 3]) -> Option<Vec3> {
+        self.maps.get(&slot).map(|m| m.sample_triangle(uvs))
+    }
+}
+
+/// Per-triangle surface metadata kept on CPU so coarse material textures or
+/// runtime surface-radiance updates can repack traced triangle rows in place
+/// without rebuilding model BVH topology or hardware BLASes.
+#[derive(Clone, Copy, Debug)]
+pub struct TriangleSurface {
+    /// Row index relative to the start of the model (in `Library`) or relative
+    /// to `Mesh.model_rows` (after `assemble`).
+    pub row: usize,
+    pub material_slot: Option<u32>,
+    pub emissive_slot: Option<u32>,
+    pub uvs: [[f32; 2]; 3],
+    /// Vertex colour * material colour * (1 - 0.25 * metallic), without texture average.
+    pub base_albedo: Vec3,
+    pub fallback_average: Vec3,
+    /// Emitted radiance without emissive texture average.
+    pub base_glow: Vec3,
+    pub fallback_emissive: Vec3,
+    pub two_sided: bool,
+}
+impl TriangleSurface {
+    /// Evaluate linear albedo and packed emission multiplier using `cache`
+    /// where a material slot is resident, else falling back to the cooked average.
+    pub fn resolve(&self, cache: &SurfaceAlbedoCache) -> (Vec3, f32, bool) {
+        let mut textured = false;
+        let tex_color = match self.material_slot.and_then(|s| cache.sample_triangle(s, self.uvs)) {
+            Some(c) => {
+                textured = true;
+                c
+            }
+            None => self.fallback_average,
+        };
+        let albedo = self.base_albedo * tex_color;
+        let glow_tex = self
+            .emissive_slot
+            .and_then(|s| cache.sample_triangle(s, self.uvs))
+            .unwrap_or(self.fallback_emissive);
+        let glow = self.base_glow * glow_tex;
+        let emission = if glow.max_element() > 0. {
+            glow.max_element() / albedo.max_element().max(0.02)
+        } else {
+            0.
+        };
+        (albedo, emission, textured)
+    }
+}
+
+/// Repack a triangle row's albedo, emission, and two-sided flag in place,
+/// matching `art::trace::Triangle::row()` bit-for-bit.
+pub fn repack_triangle_row(row: &mut Row, albedo: Vec3, emission: f32, two_sided: bool) {
+    let k = albedo.clamp(Vec3::ZERO, Vec3::splat(0.999));
+    let glow = (emission.max(0.) * 16.).round().min(16383.);
+    row[3] = glow + k.x;
+    row[7] = k.y + if two_sided { 1. } else { 0. };
+    row[11] = k.z;
+}
+
+/// Geometry key matching `art::trace::Triangle::row()` positions/edges so
+/// per-triangle surface metadata maps onto reordered BVH leaf rows in O(N).
+fn tri_geom_key(a: Vec3, e1: Vec3, e2: Vec3) -> [u32; 9] {
+    [
+        a.x.to_bits(), a.y.to_bits(), a.z.to_bits(),
+        e1.x.to_bits(), e1.y.to_bits(), e1.z.to_bits(),
+        e2.x.to_bits(), e2.y.to_bits(), e2.z.to_bits(),
+    ]
+}
+
+fn map_surfaces_to_model_rows(model: &Model, triangles: &[Triangle], surfaces: &[TriangleSurface]) -> Vec<TriangleSurface> {
+    if surfaces.is_empty() || surfaces.len() != triangles.len() {
+        return vec![];
+    }
+    let mut lookup: HashMap<[u32; 9], Vec<usize>> = HashMap::with_capacity(triangles.len());
+    for (idx, t) in triangles.iter().enumerate() {
+        let [a, b, c] = t.points;
+        lookup.entry(tri_geom_key(a, b - a, c - a)).or_default().push(idx);
+    }
+    let mut out = Vec::with_capacity(surfaces.len());
+    let mut j = 0usize;
+    while j < model.rows.len() {
+        let count = model.rows[j][7] as usize;
+        for k in 1..=count {
+            let row_idx = j + k;
+            let r = &model.rows[row_idx];
+            let key = [
+                r[0].to_bits(), r[1].to_bits(), r[2].to_bits(),
+                r[4].to_bits(), r[5].to_bits(), r[6].to_bits(),
+                r[8].to_bits(), r[9].to_bits(), r[10].to_bits(),
+            ];
+            if let Some(list) = lookup.get_mut(&key)
+                && let Some(src_idx) = list.pop()
+            {
+                let mut s = surfaces[src_idx];
+                if s.material_slot.is_some() || s.emissive_slot.is_some() {
+                    s.row = row_idx;
+                    out.push(s);
+                }
+            }
+        }
+        j += 1 + count;
+    }
+    out
+}
 
 pub struct Instance {
     pub model: usize,
@@ -25,11 +280,27 @@ pub struct Instance {
     pub tint: Vec3,
     pub emission: f32,
     pub tag: u32,
+    /// True for instances attached to a controller/body that may move, hide,
+    /// or re-tint at runtime via fast TLAS-only refit.
+    pub dynamic: bool,
+    pub active: bool,
+}
+/// Per-frame update for one dynamic traced instance in `Visuals`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicUpdate {
+    pub slot: usize,
+    pub world: Mat4,
+    pub tint: Vec3,
+    pub emission: f32,
+    pub active: bool,
 }
 /// Model trees and their placements, within a row budget.
 #[derive(Default)]
 pub struct Library {
     pub models: Vec<Model>,
+    /// Per-model triangle surface metadata (textured triangles only) indexed
+    /// parallel to `models`.
+    pub model_surfaces: Vec<Vec<TriangleSurface>>,
     pub instances: Vec<Instance>,
     pub rows: usize,
     pub budget: usize,
@@ -47,10 +318,27 @@ impl Library {
     }
     /// Keep a model tree if it and one placement fit: fitted to a cooked
     /// shape when one matches, else built.
+    #[allow(dead_code)]
     pub fn model(&mut self, triangles: &[Triangle], plan: Option<&Plan>) -> Option<usize> {
-        self.model_within(triangles, MODEL_TRIANGLES, plan)
+        self.model_with_surfaces(triangles, &[], plan)
     }
-    fn model_within(&mut self, triangles: &[Triangle], limit: usize, plan: Option<&Plan>) -> Option<usize> {
+    /// Keep a model tree together with optional per-triangle UV/material
+    /// surface metadata for textured albedo enrichment.
+    pub fn model_with_surfaces(
+        &mut self,
+        triangles: &[Triangle],
+        surfaces: &[TriangleSurface],
+        plan: Option<&Plan>,
+    ) -> Option<usize> {
+        self.model_within(triangles, surfaces, MODEL_TRIANGLES, plan)
+    }
+    fn model_within(
+        &mut self,
+        triangles: &[Triangle],
+        surfaces: &[TriangleSurface],
+        limit: usize,
+        plan: Option<&Plan>,
+    ) -> Option<usize> {
         if triangles.is_empty() {
             return None;
         }
@@ -67,18 +355,36 @@ impl Library {
             self.refused += triangles.len();
             return None;
         }
+        let mapped = map_surfaces_to_model_rows(&model, triangles, surfaces);
         self.rows += model.rows.len();
         self.models.push(model);
+        self.model_surfaces.push(mapped);
         Some(self.models.len() - 1)
     }
     pub fn place(&mut self, model: usize, world: Mat4, tint: Vec3, emission: f32, tag: u32) -> bool {
+        self.place_instance(model, world, tint, emission, tag, false, true).is_some()
+    }
+    /// Place a static or dynamic rigid instance of `model`, returning its
+    /// stable slot index inside `self.instances`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_instance(
+        &mut self,
+        model: usize,
+        world: Mat4,
+        tint: Vec3,
+        emission: f32,
+        tag: u32,
+        dynamic: bool,
+        active: bool,
+    ) -> Option<usize> {
         if self.rows + INSTANCE_ROWS > self.budget || !world.is_finite() || world.determinant().abs() < 1e-12 {
             self.refused += self.models[model].triangles;
-            return false;
+            return None;
         }
         self.rows += INSTANCE_ROWS;
-        self.instances.push(Instance { model, world, tint, emission, tag });
-        true
+        let slot = self.instances.len();
+        self.instances.push(Instance { model, world, tint, emission, tag, dynamic, active });
+        Some(slot)
     }
 }
 
@@ -86,36 +392,214 @@ impl Library {
 #[derive(Default)]
 pub struct Mesh {
     pub rows: Vec<Row>,
-    /// Rows of the instance tree, which a ray walks from the first row.
+    /// Resident CPU copy of the model BLAS rows (from offset `tree_capacity`),
+    /// retained so textured albedo cache updates can repack colour words in
+    /// place without rebuilding BVH geometry.
+    pub model_rows: Vec<Row>,
+    /// Active rows of the instance tree, which a ray walks from `base`.
     pub tree: u32,
+    /// Reserved capacity of the instance tree (`4 * placed.len() - 1` when non-empty).
+    /// Model BLAS rows always begin at `base + tree_capacity`, so TLAS refits
+    /// never shift model offsets.
+    pub tree_capacity: u32,
+    /// Index into `placed` where the last part (`Visuals`) begins, so dynamic
+    /// visual slot indices address `placed[visual_offset + slot]` directly.
+    pub visual_offset: usize,
     pub instances: usize,
+    pub dynamic_instances: usize,
     pub models: usize,
     pub triangles: usize,
+    pub textured_triangles: usize,
     pub refused: usize,
     pub millis: f64,
     pub cooked: usize,
     pub covered: BTreeSet<u32>,
-    /// Each model's rows within `rows`, and each placement in the order of
-    /// the instance tree's input: what hardware ray queries rebuild the
-    /// same scene from (ray_query.rs).
+    /// Each model's rows within `rows` (or `model_rows` shifted by `tree_capacity`),
+    /// its model-space bounds, its absolute row range `(start, end)` in the
+    /// occluder buffer, and each placement in the order of the instance tree's
+    /// input: what hardware ray queries and TLAS refits use (ray_query.rs).
     pub shapes: Vec<(usize, usize)>,
+    pub shape_bounds: Vec<Bounds>,
+    pub shape_ranges: Vec<(u32, u32)>,
     pub placed: Vec<Placed>,
+    /// Textured triangle metadata with `row` indexed into `model_rows`.
+    pub surfaces: Vec<TriangleSurface>,
 }
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
 pub struct Placed {
     pub shape: usize,
     pub world: Mat4,
     pub tint: Vec3,
     pub emission: f32,
+    pub tag: u32,
+    pub dynamic: bool,
+    pub active: bool,
 }
+
+fn mat4_changed(a: Mat4, b: Mat4) -> bool {
+    a.to_cols_array()
+        .iter()
+        .zip(b.to_cols_array().iter())
+        .any(|(x, y)| (x - y).abs() > 1e-5)
+}
+
+impl Mesh {
+    /// Rebuild ONLY the top-level instance tree (TLAS) when dynamic placements
+    /// move, hide, show, or re-tint. Model BLAS rows are untouched and keep
+    /// their exact buffer offsets. Returns `Some(top_rows)` when the TLAS
+    /// changed and must be uploaded to the occluder buffer at `base`.
+    pub fn refit_instances(&mut self, base: u32, updates: &[DynamicUpdate]) -> Option<Vec<Row>> {
+        if updates.is_empty() || self.placed.is_empty() {
+            return None;
+        }
+        let mut changed = false;
+        for u in updates {
+            let Some(p) = self.placed.get_mut(self.visual_offset.saturating_add(u.slot)) else {
+                continue;
+            };
+            let valid = u.active && u.world.is_finite() && u.world.determinant().abs() >= 1e-12;
+            let same = p.active == valid
+                && (!valid
+                    || (!mat4_changed(p.world, u.world)
+                        && (p.tint - u.tint).abs().max_element() <= 1e-4
+                        && (p.emission - u.emission).abs() <= 1e-4));
+            if same {
+                continue;
+            }
+            p.active = valid;
+            if valid {
+                p.world = u.world;
+                p.tint = u.tint;
+                p.emission = u.emission;
+            }
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        let placements: Vec<Placement> = self
+            .placed
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| {
+                let (model, end) = self.shape_ranges[p.shape];
+                Placement {
+                    world: p.world,
+                    bounds: self.shape_bounds[p.shape].transform(p.world),
+                    model,
+                    end,
+                    tint: p.tint,
+                    emission: p.emission,
+                    tag: p.tag,
+                }
+            })
+            .collect();
+        let top = if placements.is_empty() {
+            vec![]
+        } else {
+            trace::instances(&placements, base)
+        };
+        debug_assert!(top.len() <= self.tree_capacity as usize);
+        self.tree = top.len() as u32;
+        if !self.rows.is_empty() {
+            self.rows[..top.len()].copy_from_slice(&top);
+        }
+        Some(top)
+    }
+
+    /// Enrich traced triangle albedos/emissions in place from `cache` (or a
+    /// surface-cache radiance update). Returns the count of textured triangles
+    /// updated when `model_rows` changed.
+    pub fn apply_albedo_cache(&mut self, cache: &SurfaceAlbedoCache) -> usize {
+        if self.surfaces.is_empty() || self.model_rows.is_empty() || cache.is_empty() {
+            return 0;
+        }
+        let mut updated = 0usize;
+        let mut textured_total = 0usize;
+        for surface in &self.surfaces {
+            let (albedo, emission, textured) = surface.resolve(cache);
+            if textured {
+                textured_total += 1;
+            }
+            let Some(row) = self.model_rows.get_mut(surface.row) else {
+                continue;
+            };
+            let before = (row[3], row[7], row[11]);
+            repack_triangle_row(row, albedo, emission, surface.two_sided);
+            if (row[3], row[7], row[11]) != before {
+                updated += 1;
+                if let Some(full) = self.rows.get_mut(self.tree_capacity as usize + surface.row) {
+                    *full = *row;
+                }
+            }
+        }
+        self.textured_triangles = textured_total;
+        updated
+    }
+
+    /// Apply a custom surface-cache radiance/albedo hook over textured
+    /// triangles (e.g., runtime dynamic emissive or decal/surface-cache feedback).
+    /// Returns the count of triangle rows modified.
+    #[allow(dead_code)]
+    pub fn update_surface_radiance(
+        &mut self,
+        mut hook: impl FnMut(&TriangleSurface) -> Option<(Vec3, f32)>,
+    ) -> usize {
+        let mut updated = 0usize;
+        for surface in &self.surfaces {
+            let Some((albedo, emission)) = hook(surface) else {
+                continue;
+            };
+            let Some(row) = self.model_rows.get_mut(surface.row) else {
+                continue;
+            };
+            let before = (row[3], row[7], row[11]);
+            repack_triangle_row(row, albedo, emission, surface.two_sided);
+            if (row[3], row[7], row[11]) != before {
+                updated += 1;
+                if let Some(full) = self.rows.get_mut(self.tree_capacity as usize + surface.row) {
+                    *full = *row;
+                }
+            }
+        }
+        updated
+    }
+
+    /// Iterate over all triangle rows of `shape` (index into `self.shapes`),
+    /// reading from `rows` if retained or `model_rows` after upload.
+    #[allow(dead_code)]
+    pub fn shape_slice(&self, shape: usize) -> &[Row] {
+        let (start, end) = self.shapes[shape];
+        if !self.rows.is_empty() {
+            &self.rows[start..end]
+        } else {
+            let base = self.tree_capacity as usize;
+            &self.model_rows[start - base..end - base]
+        }
+    }
+}
+
 /// Lay out `parts` from absolute row `base`: the instance tree, then
 /// every model tree with its escapes rebased.
 pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
     let count: usize = parts.iter().map(|p| p.instances.len()).sum();
     let tree = if count == 0 { 0 } else { 4 * count - 1 };
+    let visual_offset = if parts.len() >= 2 {
+        parts[..parts.len() - 1].iter().map(|p| p.instances.len()).sum()
+    } else {
+        0
+    };
+    let dynamic_instances = parts
+        .iter()
+        .flat_map(|p| p.instances.iter())
+        .filter(|i| i.dynamic)
+        .count();
     let mut mesh = Mesh {
         tree: tree as u32,
+        tree_capacity: tree as u32,
+        visual_offset,
         instances: count,
+        dynamic_instances,
         refused: parts.iter().map(|p| p.refused).sum(),
         millis: parts.iter().map(|p| p.millis).sum(),
         cooked: parts.iter().map(|p| p.cooked).sum(),
@@ -130,12 +614,24 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
     let mut body = Vec::new();
     for part in parts {
         let mut first = Vec::with_capacity(part.models.len());
-        for m in &part.models {
+        for (mi, m) in part.models.iter().enumerate() {
+            let model_offset_in_body = body.len();
             let mut rows = m.rows.clone();
             trace::rebase(&mut rows, at);
-            first.push((at, at + rows.len() as u32, m.bounds(), mesh.shapes.len()));
-            mesh.shapes.push(((at - base) as usize, (at - base) as usize + rows.len()));
-            at += rows.len() as u32;
+            let abs_end = at + rows.len() as u32;
+            let bounds = m.bounds();
+            first.push((at, abs_end, bounds, mesh.shapes.len()));
+            mesh.shapes.push(((at - base) as usize, (abs_end - base) as usize));
+            mesh.shape_bounds.push(bounds);
+            mesh.shape_ranges.push((at, abs_end));
+            if let Some(surfs) = part.model_surfaces.get(mi) {
+                for s in surfs {
+                    let mut shifted = *s;
+                    shifted.row += model_offset_in_body;
+                    mesh.surfaces.push(shifted);
+                }
+            }
+            at = abs_end;
             body.extend(rows);
             mesh.models += 1;
             mesh.triangles += m.triangles;
@@ -146,20 +642,47 @@ pub fn assemble(parts: &[&Library], base: u32) -> Mesh {
         .iter()
         .zip(&models)
         .flat_map(|(part, first)| {
-            part.instances.iter().map(move |i| {
+            part.instances.iter().filter(|i| i.active).map(move |i| {
                 let (model, end, bounds, _) = first[i.model];
-                Placement { world: i.world, bounds: bounds.transform(i.world), model, end, tint: i.tint, emission: i.emission, tag: i.tag }
+                Placement {
+                    world: i.world,
+                    bounds: bounds.transform(i.world),
+                    model,
+                    end,
+                    tint: i.tint,
+                    emission: i.emission,
+                    tag: i.tag,
+                }
             })
         })
         .collect();
     mesh.placed = parts
         .iter()
         .zip(&models)
-        .flat_map(|(part, first)| part.instances.iter().map(move |i| Placed { shape: first[i.model].3, world: i.world, tint: i.tint, emission: i.emission }))
+        .flat_map(|(part, first)| {
+            part.instances.iter().map(move |i| Placed {
+                shape: first[i.model].3,
+                world: i.world,
+                tint: i.tint,
+                emission: i.emission,
+                tag: i.tag,
+                dynamic: i.dynamic,
+                active: i.active,
+            })
+        })
         .collect();
-    let top = trace::instances(&placements, base);
-    debug_assert_eq!(top.len(), tree);
+    let top = if placements.is_empty() {
+        vec![]
+    } else {
+        trace::instances(&placements, base)
+    };
+    debug_assert!(top.len() <= tree);
+    mesh.tree = top.len() as u32;
     mesh.rows = top;
+    if mesh.rows.len() < tree {
+        mesh.rows.resize(tree, [0.; 12]);
+    }
+    mesh.model_rows = body.clone();
     mesh.rows.extend(body);
     mesh
 }
@@ -173,7 +696,7 @@ pub fn scenery(g: &Geometry, cooked: &Cooked, budget: usize) -> Library {
     }
     let found = trace::scenery(g, budget);
     library.refused = found.refused;
-    if let Some(model) = library.model_within(&found.triangles, usize::MAX, cooked.scenery.as_ref()) {
+    if let Some(model) = library.model_within(&found.triangles, &[], usize::MAX, cooked.scenery.as_ref()) {
         if library.place(model, Mat4::IDENTITY, Vec3::ONE, 0., 0) {
             library.covered.extend(found.tags);
         }
@@ -183,17 +706,34 @@ pub fn scenery(g: &Geometry, cooked: &Cooked, budget: usize) -> Library {
 
 /// Report of the rows written to the occluder buffer.
 /// `mesh` without its rows, which went to the GPU, and how many there were.
+#[allow(dead_code)]
 pub fn summary(mesh: &Mesh, rows: usize, capacity: usize, compact: bool, reason: Option<&str>) -> Value {
+    summary_with_refits(mesh, rows, capacity, compact, reason, 0)
+}
+
+pub fn summary_with_refits(
+    mesh: &Mesh,
+    rows: usize,
+    capacity: usize,
+    compact: bool,
+    reason: Option<&str>,
+    tlas_refits: u64,
+) -> Value {
+    let dynamic_instances = mesh.placed.iter().filter(|p| p.dynamic).count();
     let mut v = json!({
         "available": rows > 0 && mesh.tree > 0,
-        "representation": "two-level triangle hierarchy in compute",
-        "instances": mesh.instances, "models": mesh.models, "triangles": mesh.triangles,
+        "representation": "two-level triangle hierarchy with dynamic TLAS refit",
+        "dynamicInstances": dynamic_instances,
+        "instances": mesh.instances, "dynamicInstances": mesh.dynamic_instances,
+        "models": mesh.models, "triangles": mesh.triangles,
+        "texturedTriangles": mesh.textured_triangles,
+        "tlasRefits": tlas_refits,
         "rows": rows, "capacityRows": capacity, "bytes": rows * trace::ROW_BYTES,
         "buildMs": (mesh.millis * 100.).round() / 100.,
         "cookedTrees": mesh.cooked,
         "coveredScenery": mesh.covered.len(), "refusedTriangles": mesh.refused,
         "rowBudget": if compact { 0 } else { VISUAL_ROWS + SCENERY_ROWS },
-        "source": "resident coarse geometry of static opaque model parts and scenery",
+        "source": "resident coarse geometry of static, static-body, and rigid moving opaque model parts and scenery",
     });
     if let Some(r) = reason {
         v["unavailable"] = json!(r);
@@ -249,6 +789,140 @@ mod tests {
         assert!(side.tag == 2002 && side.emission == 2. && (side.albedo.x - 0.4).abs() < 2e-3);
         assert!(trace::trace(&rows, first, end, vec3(0., 0.5, 0.), Vec3::Y, 1e-3, 50.).is_none());
         assert_eq!(summary(&mesh, mesh.rows.len(), mesh.rows.len(), false, None)["bytes"], mesh.rows.len() * 48);
+    }
+
+    #[test]
+    fn dynamic_tlas_refit_moves_hides_and_re_tints_without_rebuilding_blas() {
+        let mut lib = Library::new(1000);
+        let box_model = lib.model(&cube(vec3(0.8, 0.8, 0.8)), None).unwrap();
+        let static_slot = lib.place_instance(box_model, Mat4::from_translation(vec3(-6., 0.5, -4.)), vec3(1., 0.2, 0.2), 0., 2001, false, true).unwrap();
+        let dyn_slot = lib.place_instance(box_model, Mat4::from_translation(vec3(0., 0.5, -4.)), vec3(0.2, 0.8, 0.2), 0., 2002, true, true).unwrap();
+        assert_eq!((static_slot, dyn_slot), (0, 1));
+        let base = 8192u32;
+        let mut mesh = assemble(&[&lib], base);
+        let blas_before = mesh.model_rows.clone();
+        assert_eq!(mesh.dynamic_instances, 1);
+
+        // No-op update returns None (zero upload).
+        let noop = [DynamicUpdate {
+            slot: dyn_slot,
+            world: Mat4::from_translation(vec3(0., 0.5, -4.)),
+            tint: vec3(0.2, 0.8, 0.2),
+            emission: 0.,
+            active: true,
+        }];
+        assert!(mesh.refit_instances(base, &noop).is_none());
+
+        // Move the dynamic cube to (0, 0.5, -10) and boost its emission.
+        let moved = [DynamicUpdate {
+            slot: dyn_slot,
+            world: Mat4::from_translation(vec3(0., 0.5, -10.)),
+            tint: vec3(0.1, 0.3, 0.9),
+            emission: 3.5,
+            active: true,
+        }];
+        let top = mesh.refit_instances(base, &moved).expect("TLAS must refit");
+        assert_eq!(mesh.model_rows, blas_before, "model BLAS rows must never be rebuilt on TLAS refit");
+        let mut buf = vec![[0.; 12]; base as usize];
+        buf.extend(mesh.rows.iter().copied());
+        buf[base as usize..base as usize + top.len()].copy_from_slice(&top);
+        let hit = trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(0., 0.5, 0.), -Vec3::Z, 1e-3, 50.).unwrap();
+        assert!((hit.t - 9.5).abs() < 1e-4 && hit.tag == 2002 && (hit.emission - 3.5).abs() < 1e-4);
+        assert!(hit.albedo.z > hit.albedo.x);
+
+        // Hide the dynamic instance: ray straight ahead now misses, static cube still hits.
+        let hidden = [DynamicUpdate {
+            slot: dyn_slot,
+            world: Mat4::IDENTITY,
+            tint: Vec3::ONE,
+            emission: 0.,
+            active: false,
+        }];
+        let top2 = mesh.refit_instances(base, &hidden).expect("hiding must refit TLAS");
+        buf[base as usize..base as usize + top2.len()].copy_from_slice(&top2);
+        assert!(trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(0., 0.5, 0.), -Vec3::Z, 1e-3, 50.).is_none());
+        let still = trace::trace(&buf, base as usize, base as usize + mesh.tree as usize, vec3(-6., 0.5, 0.), -Vec3::Z, 1e-3, 50.).unwrap();
+        assert_eq!(still.tag, 2001);
+    }
+
+    #[test]
+    fn surface_albedo_cache_enriches_textured_triangles_per_uv_region() {
+        // Build a two-triangle quad split into left (u in [0, 0.5]) and right (u in [0.5, 1.0]).
+        let left_tri = Triangle {
+            points: [vec3(-1., 0., -2.), vec3(0., 0., -2.), vec3(-1., 1., -2.)],
+            albedo: vec3(0.5, 0.5, 0.5),
+            emission: 0.,
+            two_sided: true,
+        };
+        let right_tri = Triangle {
+            points: [vec3(0., 0., -2.), vec3(1., 0., -2.), vec3(1., 1., -2.)],
+            albedo: vec3(0.5, 0.5, 0.5),
+            emission: 0.,
+            two_sided: true,
+        };
+        let surfs = [
+            TriangleSurface {
+                row: 0,
+                material_slot: Some(3),
+                emissive_slot: None,
+                uvs: [[0.05, 0.2], [0.45, 0.2], [0.05, 0.8]],
+                base_albedo: Vec3::ONE,
+                fallback_average: vec3(0.5, 0.5, 0.5),
+                base_glow: Vec3::ZERO,
+                fallback_emissive: Vec3::ONE,
+                two_sided: true,
+            },
+            TriangleSurface {
+                row: 0,
+                material_slot: Some(3),
+                emissive_slot: None,
+                uvs: [[0.55, 0.2], [0.95, 0.2], [0.95, 0.8]],
+                base_albedo: Vec3::ONE,
+                fallback_average: vec3(0.5, 0.5, 0.5),
+                base_glow: Vec3::ZERO,
+                fallback_emissive: Vec3::ONE,
+                two_sided: true,
+            },
+        ];
+        let mut lib = Library::new(500);
+        let m = lib.model_with_surfaces(&[left_tri, right_tri], &surfs, None).unwrap();
+        assert!(lib.place(m, Mat4::IDENTITY, Vec3::ONE, 0., 2010));
+        let mut mesh = assemble(&[&lib], 0);
+
+        // Before texture upload both triangles trace as their flat fallback grey.
+        let hit_l0 = trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(-0.7, 0.2, 0.), -Vec3::Z, 1e-3, 10.).unwrap();
+        let hit_r0 = trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(0.7, 0.2, 0.), -Vec3::Z, 1e-3, 10.).unwrap();
+        assert!((hit_l0.albedo - hit_r0.albedo).length() < 1e-3);
+
+        // Populate slot 3 with a texture that is red on the left half and blue on the right half.
+        let edge = 16u32;
+        let mut rgba = vec![0u8; (edge * edge * 4) as usize];
+        for y in 0..edge {
+            for x in 0..edge {
+                let i = ((y * edge + x) * 4) as usize;
+                if x < edge / 2 {
+                    rgba[i..i + 4].copy_from_slice(&[240, 20, 20, 255]);
+                } else {
+                    rgba[i..i + 4].copy_from_slice(&[20, 20, 240, 255]);
+                }
+            }
+        }
+        let mut cache = SurfaceAlbedoCache::default();
+        assert!(cache.insert_rgba(3, edge, &rgba));
+        let changed = mesh.apply_albedo_cache(&cache);
+        assert_eq!(changed, 2);
+        assert_eq!(mesh.textured_triangles, 2);
+
+        let hit_l = trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(-0.7, 0.2, 0.), -Vec3::Z, 1e-3, 10.).unwrap();
+        let hit_r = trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(0.7, 0.2, 0.), -Vec3::Z, 1e-3, 10.).unwrap();
+        assert!(hit_l.albedo.x > 0.7 && hit_l.albedo.z < 0.1, "left half must bounce red: {:?}", hit_l.albedo);
+        assert!(hit_r.albedo.z > 0.7 && hit_r.albedo.x < 0.1, "right half must bounce blue: {:?}", hit_r.albedo);
+
+        // Surface-cache radiance hook updates emission in place without rebuilding BVH.
+        let hooked = mesh.update_surface_radiance(|s| (s.uvs[0][0] < 0.5).then_some((vec3(0.9, 0.4, 0.1), 4.0)));
+        assert_eq!(hooked, 1);
+        let hit_glow = trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(-0.7, 0.2, 0.), -Vec3::Z, 1e-3, 10.).unwrap();
+        assert!((hit_glow.emission - 4.0).abs() < 1e-3);
     }
 
     #[test]

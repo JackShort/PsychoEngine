@@ -363,6 +363,9 @@ impl Renderer {
                         if let Some(light) = &t.signals.scatter {
                             outputs.push(light.name);
                         }
+                        if let Some(indirect) = &t.signals.indirect {
+                            outputs.push(indirect.name);
+                        }
                         if !prepass {
                             for tags in t.signals.coverage() {
                                 outputs.push(tags.name);
@@ -439,6 +442,9 @@ impl Renderer {
                 ),
                 Pass::Compose => {
                     let mut reads = vec!["opaque", "motion", "depth", "contact"];
+                    if let Some(indirect) = &t.signals.indirect {
+                        reads.push(indirect.name);
+                    }
                     if mapped {
                         reads.push("localShadows");
                     }

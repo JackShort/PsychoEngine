@@ -97,6 +97,7 @@ struct Frame {
     material_params:array<vec4f,4>, // per-tick runtime game.gpu.materials[].params
     pass_params:array<vec4f,4>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
+    cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
@@ -316,6 +317,77 @@ fn aerial_transmittance(origin:vec3f,target_p:vec3f,d:f32)->f32{
 fn atmosphere(p:vec3f,c:vec3f,dir:vec3f,d:f32)->vec3f{
     let through=aerial_transmittance(f.eye.xyz,p,d);
     return mix(horizon(dir),c,through);
+}
+// Shared-exponent HDR linear RGB packing (9-bit R, 9-bit G, 8-bit B, 6-bit
+// exponent biased by 32 -> [2^-32, 2^31], ~0.2-0.4% precision) used to carry
+// separated forward environment specular and DDGI diffuse into screen.wgsl.
+// 20-bit shared-exponent HDR RGB (R5G5B5E5, exponent biased by 15 -> [2^-15, 2^16])
+// and 11-bit perceptual sqrt-encoded RGB (R4G4B3) packed into a 64-bit Rgba16Uint MRT
+// so forward shaders preserve TBDR Early-Z/HSR and keep writes in on-chip tile memory.
+fn pack_hdr20(c_in:vec3f)->u32{
+    let c=clamp(c_in,vec3f(0.),vec3f(65504.));
+    let m=max(c.r,max(c.g,c.b));
+    if m<=1e-5{return 0u;}
+    let ef=clamp(floor(log2(m))+1.,-15.,16.);
+    let scale=exp2(-ef);
+    let r=min(31u,u32(round(c.r*scale*31.)));
+    let g=min(31u,u32(round(c.g*scale*31.)));
+    let b=min(31u,u32(round(c.b*scale*31.)));
+    let e=u32(ef+15.);
+    return r|(g<<5u)|(b<<10u)|(e<<15u);
+}
+fn unpack_hdr20(bits:u32)->vec3f{
+    if bits==0u{return vec3f(0.);}
+    let r=f32(bits&31u)*(1./31.);
+    let g=f32((bits>>5u)&31u)*(1./31.);
+    let b=f32((bits>>10u)&31u)*(1./31.);
+    let e=f32((bits>>15u)&31u)-15.;
+    return vec3f(r,g,b)*exp2(e);
+}
+fn pack_rgb11(c_in:vec3f)->u32{
+    let s=sqrt(clamp(c_in,vec3f(0.),vec3f(1.)));
+    let r=min(15u,u32(round(s.r*15.)));
+    let g=min(15u,u32(round(s.g*15.)));
+    let b=min(7u,u32(round(s.b*7.)));
+    return r|(g<<4u)|(b<<8u);
+}
+fn unpack_rgb11(bits:u32)->vec3f{
+    let s=vec3f(f32(bits&15u)*(1./15.),f32((bits>>4u)&15u)*(1./15.),f32((bits>>8u)&7u)*(1./7.));
+    return s*s;
+}
+struct IndirectSample{
+    env_spec:vec3f,
+    gi_fwd:vec3f,
+    spec_weight:vec3f,
+    diffuse_tint:vec3f,
+    gi_ok:bool,
+    valid:bool,
+}
+fn pack_indirect_gbuf(env_spec:vec3f,gi_fwd:vec3f,spec_weight:vec3f,diffuse_tint:vec3f,gi_ok:bool)->vec4u{
+    let e0=pack_hdr20(env_spec);
+    let g0=pack_hdr20(gi_fwd);
+    let sw=pack_rgb11(spec_weight);
+    let dt=pack_rgb11(diffuse_tint);
+    let w0=e0&0xffffu;
+    let w1=g0&0xffffu;
+    let w2=((e0>>16u)&15u)|(((g0>>16u)&15u)<<4u)|((sw&255u)<<8u);
+    let w3=((sw>>8u)&7u)|((dt&2047u)<<3u)|(select(0u,1u,gi_ok)<<14u)|0x8000u;
+    return vec4u(w0,w1,w2,w3);
+}
+fn unpack_indirect_gbuf(raw:vec4u)->IndirectSample{
+    let valid=(raw.w&0x8000u)!=0u;
+    let e0=(raw.x&0xffffu)|((raw.z&15u)<<16u);
+    let g0=(raw.y&0xffffu)|(((raw.z>>4u)&15u)<<16u);
+    let sw=((raw.z>>8u)&255u)|((raw.w&7u)<<8u);
+    let dt=(raw.w>>3u)&2047u;
+    return IndirectSample(
+        unpack_hdr20(e0),
+        unpack_hdr20(g0),
+        unpack_rgb11(sw),
+        unpack_rgb11(dt),
+        (raw.w&0x4000u)!=0u,
+        valid,
+    );
 }
 struct Quad {
   @builtin(position) pos:vec4f,

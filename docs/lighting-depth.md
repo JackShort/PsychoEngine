@@ -57,27 +57,36 @@ Occlusion sees only what the depth buffer holds. Geometry behind the camera, out
 
 ## Light clusters
 
-A scene may hold 256 local lights, up from 64. Lights are found through three nested grids of vertical columns around the camera focus. Each grid has 16 × 16 cells and is four times wider than the one before.
+A scene may hold 256 local lights, up from 64. Lights are found through three nested grids around the camera focus. On the standard and film profiles, each level is a **3D height-stratified froxel grid** of `16 × 4 × 16` cells (four vertical height bands per level) so lamps on different floors of a multi-storey interior no longer share a single column or steal each other's light slots. The compact profile and draws with `lightClusters: false` keep 2D vertical columns (`heightSlices = 1`) for backward compatibility.
 
-| Level | Cell | Extent | Profiles |
-| --- | --- | --- | --- |
-| 0 | 8 m | 128 m | compact, standard, film |
-| 1 | 32 m | 512 m | compact, standard, film |
-| 2 | 128 m | 2,048 m | standard, film |
+| Level | XZ cell | Y slice (3D) | XZ extent | Y span (3D) | Profiles |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 8 m | 4 m | 128 m | 16 m | compact (2D), standard (3D), film (3D) |
+| 1 | 32 m | 16 m | 512 m | 64 m | compact (2D), standard (3D), film (3D) |
+| 2 | 128 m | 64 m | 2,048 m | 256 m | standard (3D), film (3D) |
 
-A shaded point reads the finest level that contains it, then loops over that cell's list. Surface shading, indirect probe updates, local reflections and lamp scattering in air all use the same lists, so a lamp is not required to be on screen. Each level's origin snaps to its own cell size. The lists change only when the focus crosses a cell boundary or a light changes.
+A shaded point reads the finest level that contains it (in XZ and, when stratified, Y), then loops over that froxel's list. Surface shading, indirect probe updates, local reflections and lamp scattering in air all use the same lists, so a lamp is not required to be on screen. Each level's XZ and Y origins snap to its own cell sizes, and lights wholly contained in a finer level skip coarser levels completely. The lists rebuild only when the focus crosses a cell boundary or a light changes.
 
-A cell keeps the first 32 lights that overlap it in the standard and film profiles and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells, so a light beyond every level reaches the points beside it.
+A froxel keeps the first 32 lights that overlap it in the standard and film profiles and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells in XZ and Y, so a light beyond every level reaches the points beside it.
 
-`renderer.report().lighting.lightClusters` gives levels, cell sizes, the number of list entries, the largest cell and `overflow`, the count of cell insertions refused by the limit. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The cluster lists take 99 KiB of GPU memory and the light buffer 16 KiB.
+In crowded froxels with more than two active proxy-shadowed lights on interactive standard opaque surfaces, `main.wgsl::lamp_light` upgrades proxy shadow evaluation to **stochastic two-reservoir importance sampling (RIS)**: lights are ranked by unshadowed contribution (`power × attenuation × NdotL`) using spatio-temporal blue-noise/PCG jitter and at most two candidates trace full triangle-BVH / hardware ray-query shadows per pixel with unbiased `1 / pdf` weighting. Unshadowed and shadow-mapped lights in the same cell evaluate deterministically, and diagnostic views (`lampIrradiance`), offline film, compact, skin, and hair stay deterministic.
 
-Clusters add no pass. Their cost is the extra lamps that each pixel evaluates inside the forward, indirect and composite passes. To measure it, draw the same frame with `shading: {lightClusters: false}`, which restores the earlier grid: one level, eight lights per cell and the first 64 lights. Compare `forwardMs` in `shading.lightClusters.timing`, or the forward pass in the public trace.
+`renderer.report().lighting.lightClusters` gives levels, `heightSlices`, `heightSliceSizesM`, `cellSizesM`, `stochasticManyLightRis`, the number of list entries, the largest cell and `overflow`. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The 3D froxel cluster buffer takes 396 KiB of GPU memory and the light buffer 16 KiB.
 
-On an integrated Radeon 890M at 1280 × 720 in the standard profile, the level lookup itself added no measurable forward time where both paths held the same single lamp (2.38 ms either way). Twelve lamps over one spot took 3.41 ms against 2.97 ms for the eight that the fixed grid kept. On a street lit by light 113 the forward pass took 1.70 ms, against 1.52 ms for the fixed grid, which left that street dark.
+Clusters add no pass. Their cost is the extra lamps that each pixel evaluates inside the forward, indirect and composite passes. To measure it, draw the same frame with `shading: {lightClusters: false}`, which restores the earlier 2D fixed grid: one level, eight lights per cell and the first 64 lights. Compare `forwardMs` in `shading.lightClusters.timing`, or the forward pass in the public trace.
+
+Prior 2D-column baseline measurements on an integrated Radeon 890M at 1280 × 720 in the standard profile: the level lookup itself added no measurable forward time where both paths held the same single lamp (2.38 ms either way); twelve lamps over one spot took 3.41 ms against 2.97 ms for eight; a street lit by light 113 took 1.70 ms against 1.52 ms. GPU frame timings for 3D height-stratified froxels and 2-reservoir stochastic RIS have not yet been re-measured on hardware.
 
 ### Limits
 
-Cells are columns, so lamps on different floors of one building share a cell and its limit. Mesh emitters name their lamp in eight bits: a light that drives an emissive mesh must be among the first 255. [GPU extensions](extension-gpu.md#read-scene-lighting) keep the fixed 64-light tile grid. Film shots and diagnostic camera light overrides sent through the engine remain limited to 64 lights, and each staged level to 64.
+Vertical stratification covers 4 bands per level (16 m at level 0, 64 m at level 1, 256 m at level 2); lamps stacked further apart vertically fall into the coarser levels or saturate at the outer Y slices. Mesh emitters name their lamp in eight bits: a light that drives an emissive mesh must be among the first 255. [GPU extensions](extension-gpu.md#read-scene-lighting) keep the fixed 64-light tile grid. Film shots and diagnostic camera light overrides sent through the engine remain limited to 64 lights, and each staged level to 64.
+
+## Separated specular SSR & screen-space near-field GI (SSGI)
+
+Opaque forward passes pack separated environment specular radiance (`ambient_spec × through`), forward DDGI diffuse (`gi × through`), GGX specular albedo (`spec_weight × through`), `diffuse_tint × through`, roughness, GI flag, and a 7-bit frame stamp into a 16-byte-per-pixel `array<vec4u>` storage buffer (`indirect_gbuf`, bound at `@group(1) @binding(3)` on opaque forward and visibility-resolve pipelines; 16-byte dummy buffer on Compact so Compact pays zero VRAM or bandwidth). In `screen.wgsl::compose_lit` (`@group(1)` bindings 0–1; standalone `@group(0)`-only callers keep `screen.wgsl::compose`):
+
+- **Separated specular SSR**: on a depth-buffer reflection hit, `compose_lit` subtracts the forward `env_spec` and adds `spec_weight × hit_rgb` weighted by hit confidence, replacing traced/probe specular cleanly without darkening diffuse or double-adding over traced reflections.
+- **Short-range SSGI**: on Standard and Film profiles (`!compact` and GI enabled), two half-resolution compute passes (`ssgi_half` and slope-aware 5 × 5 depth-plane `ssgi_filter`) march short cosine-weighted depth rays (2.8–7.5 m; 4 × 6 on Standard, 8 × 10 on Film) against reprojected previous-frame HDR history (or current opaque radiance on resets/disocclusion/Film) with horizon/thickness/backface rejection and blend into DDGI via an energy-preserving uniform-furnace formula. On the Compact profile, both SSGI compute dispatches are skipped completely (1 × 1 dummy targets, zero GPU cost). `renderer.report().shading.screenSpaceGi` reports enablement, half-resolution dimensions, and memory bytes. GPU pass timings for SSGI and separated specular SSR have not yet been measured on hardware.
 
 ## Sun shadow cascades
 

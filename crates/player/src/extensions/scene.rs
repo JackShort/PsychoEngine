@@ -18,15 +18,19 @@ pub(super) struct Demand {
     /// test. Present when the level holds virtual materials and it fits.
     /// The forward shader then also reads the tile cache.
     pub feedback: bool,
+    /// Separated forward environment specular + DDGI diffuse metadata
+    /// (`Rgba16Uint`, 8 B/sample) for clean SSR replacement & near-field SSGI
+    /// in tile memory without disabling TBDR Early-Z/HSR.
+    pub indirect: bool,
 }
 
 /// Attachment formats for every combination of the optional signals, in the
-/// order normals, IDs, material IDs, tile feedback, skin light.
-const fn layout(bits: usize) -> ([TextureFormat; 7], usize) {
-    use TextureFormat::{R32Uint, Rgba8Unorm};
-    let mut out = [HDR; 7];
+/// order normals, IDs, material IDs, tile feedback, skin light, indirect G-buffer.
+const fn layout(bits: usize) -> ([TextureFormat; 8], usize) {
+    use TextureFormat::{R32Uint, Rgba16Uint, Rgba8Unorm};
+    let mut out = [HDR; 8];
     let mut n = 2;
-    let kinds = [Rgba8Unorm, R32Uint, R32Uint, R32Uint, HDR];
+    let kinds = [Rgba8Unorm, R32Uint, R32Uint, R32Uint, HDR, Rgba16Uint];
     let mut i = 0;
     while i < kinds.len() {
         if bits & (1 << i) != 0 {
@@ -37,10 +41,10 @@ const fn layout(bits: usize) -> ([TextureFormat; 7], usize) {
     }
     (out, n)
 }
-static LAYOUTS: [([TextureFormat; 7], usize); 32] = {
-    let mut table = [([HDR; 7], 0); 32];
+static LAYOUTS: [([TextureFormat; 8], usize); 64] = {
+    let mut table = [([HDR; 8], 0); 64];
     let mut i = 0;
-    while i < 32 {
+    while i < 64 {
         table[i] = layout(i);
         i += 1;
     }
@@ -93,25 +97,34 @@ impl Demand {
         self.feedback = held && self.bytes() + 8 * self.scatter as usize + 4 <= SAMPLE_BYTES;
         self
     }
+    /// Adds the 64-bit `Rgba16Uint` indirect metadata MRT when the 32 B
+    /// portable sample budget still has 8 bytes free after signals, skin, and
+    /// virtual-texture tile feedback.
+    pub fn with_indirect(mut self, held: bool) -> Self {
+        self.indirect = held
+            && self.bytes() + 8 * self.scatter as usize + 4 * self.feedback as usize + 8 <= SAMPLE_BYTES;
+        self
+    }
     /// Colour, motion and the plugin signals.
     fn bytes(&self) -> usize {
         16 + 4 * (self.normals as usize + self.ids as usize + self.material_ids as usize)
     }
 
     pub fn formats(&self) -> &'static [TextureFormat] {
-        // Skin light comes last, so the plugin signals keep their places.
+        // Skin light and indirect G-buffer come last so plugin signals keep their places.
         let bits = self.normals as usize
             | (self.ids as usize) << 1
             | (self.material_ids as usize) << 2
             | (self.feedback as usize) << 3
-            | (self.scatter as usize) << 4;
+            | (self.scatter as usize) << 4
+            | (self.indirect as usize) << 5;
         let (formats, n) = &LAYOUTS[bits];
         &formats[..*n]
     }
 
     pub fn link(&self, source: String) -> String {
         let source=if self.deformation{world::extension_gpu::deformation::link(source)}else{source};
-        if !self.normals && !self.ids && !self.material_ids && !self.scatter && !self.feedback {
+        if !self.normals && !self.ids && !self.material_ids && !self.scatter && !self.feedback && !self.indirect {
             return source;
         }
         let mut fields = String::new();
@@ -130,13 +143,13 @@ impl Demand {
                 "@location(2) objectTag:u32,"
             });
             id.push_str("o.objectTag=u32(v.data.x);");
-            vis.push_str("out.objectTag=u32(v.data.x);");
+            vis.push_str("out.objectTag=shaded.objectTag;");
         }
         if self.material_ids {
             let index = 2 + self.normals as usize + self.ids as usize;
             fields.push_str(&format!("@location({index}) materialId:u32,"));
             id.push_str("o.materialId=v.props.z+1u;");
-            vis.push_str("out.materialId=v.props.z+1u;");
+            vis.push_str("out.materialId=shaded.materialId;");
         }
         if self.feedback {
             let index = 2 + self.normals as usize + self.ids as usize + self.material_ids as usize;
@@ -146,10 +159,17 @@ impl Demand {
         }
         let mut skin = "";
         if self.scatter {
-            let index = self.formats().len() - 1;
+            let index = 2 + self.normals as usize + self.ids as usize + self.material_ids as usize + self.feedback as usize;
             fields.push_str(&format!("@location({index}) scatter:vec4f,"));
             skin = "o.scatter=scatter;";
             vis.push_str("out.scatter=shaded.scatter;");
+        }
+        let mut indirect = "";
+        if self.indirect {
+            let index = self.formats().len() - 1;
+            fields.push_str(&format!("@location({index}) indirect:vec4u,"));
+            indirect = "o.indirect=indirect_packed;";
+            vis.push_str("out.indirect=shaded.indirect;");
         }
 
         source
@@ -157,6 +177,7 @@ impl Demand {
             .replace("/*OE_COVERAGE_ID*/", &id)
             .replace("/*OE_NORMAL_OUT*/", normal)
             .replace("/*OE_SCATTER_OUT*/", skin)
+            .replace("/*OE_INDIRECT_OUT*/", indirect)
             .replace("/*OE_VIS_SIGNALS*/", &vis)
     }
 
@@ -179,6 +200,9 @@ impl Demand {
             feedback: self.feedback
                 .then(|| Image::new(d, "virtual.feedback", width, height, TextureFormat::R32Uint)),
             scatter: self.scatter.then(|| Image::new(d, "skin.scatter", width, height, HDR)),
+            indirect: self
+                .indirect
+                .then(|| Image::new(d, "indirect.gbuf", width, height, TextureFormat::Rgba16Uint)),
         }
     }
 }
@@ -189,11 +213,16 @@ pub(super) struct Maps {
     pub material_ids: Option<Image>,
     pub feedback: Option<Image>,
     pub scatter: Option<Image>,
+    pub indirect: Option<Image>,
 }
 impl Maps {
     /// In attachment order, as `Demand::formats` lists them.
     pub fn iter(&self) -> impl Iterator<Item = &Image> {
-        self.normals.iter().chain(self.coverage()).chain(self.scatter.iter())
+        self.normals
+            .iter()
+            .chain(self.coverage())
+            .chain(self.scatter.iter())
+            .chain(self.indirect.iter())
     }
     /// Tags the coverage test writes, tile feedback included.
     pub fn coverage(&self) -> impl Iterator<Item = &Image> {
@@ -201,6 +230,9 @@ impl Maps {
     }
     fn holds_scatter(&self, image: &Image) -> bool {
         self.scatter.as_ref().is_some_and(|s| std::ptr::eq(s, image))
+    }
+    pub(super) fn holds_indirect(&self, image: &Image) -> bool {
+        self.indirect.as_ref().is_some_and(|s| std::ptr::eq(s, image))
     }
 }
 
@@ -210,10 +242,12 @@ pub(super) fn forward_attachments<'a>(
     signals: &'a Maps,
     preserve_ids: bool,
     scatter: bool,
-) -> [Option<w::RenderPassColorAttachment<'a>>; 6] {
+    keep_indirect: bool,
+) -> [Option<w::RenderPassColorAttachment<'a>>; 7] {
     let mut out = [
         attach(&color.view, false),
         attach(&motion.view, false),
+        None,
         None,
         None,
         None,
@@ -228,7 +262,9 @@ pub(super) fn forward_attachments<'a>(
         if !matches!(a.ops.load, w::LoadOp::Load) {
             a.ops.load = w::LoadOp::Clear(w::Color::TRANSPARENT);
         }
-        if !scatter && signals.holds_scatter(img) {
+        if (!scatter && signals.holds_scatter(img))
+            || (!keep_indirect && signals.holds_indirect(img))
+        {
             a.ops.store = w::StoreOp::Discard;
         }
         *slot = Some(a);
@@ -240,10 +276,11 @@ pub(super) fn transparent_attachments<'a>(
     color: &'a Image,
     motion: &'a Image,
     signals: &'a Maps,
-) -> [Option<w::RenderPassColorAttachment<'a>>; 6] {
+) -> [Option<w::RenderPassColorAttachment<'a>>; 7] {
     let mut out = [
         attach(&color.view, true),
         attach(&motion.view, true),
+        None,
         None,
         None,
         None,
@@ -270,8 +307,9 @@ impl Targets {
         &self,
         preserve_ids: bool,
         scatter: bool,
-    ) -> [Option<w::RenderPassColorAttachment<'_>>; 6] {
-        forward_attachments(&self.color, &self.motion, &self.signals, preserve_ids, scatter)
+        keep_indirect: bool,
+    ) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
+        forward_attachments(&self.color, &self.motion, &self.signals, preserve_ids, scatter, keep_indirect)
     }
     /// Preserve every forward color, motion, and signal attachment across the
     /// split refractive/transparent pass so opaque shading is never cleared.
@@ -279,7 +317,7 @@ impl Targets {
     /// reads it again, so it is neither read back nor kept.
     pub(super) fn transparent_attachments(
         &self,
-    ) -> [Option<w::RenderPassColorAttachment<'_>>; 6] {
+    ) -> [Option<w::RenderPassColorAttachment<'_>>; 7] {
         transparent_attachments(&self.color, &self.motion, &self.signals)
     }
 }
@@ -346,6 +384,35 @@ mod tests {
             assert_eq!(linked.contains(&format!("@location({at}) tileRequest:u32,")), wide.feedback, "{mask}");
             if wide.feedback {
                 assert_eq!(wide.formats()[at], TextureFormat::R32Uint);
+            }
+            valid(&crate::gpu::shader_source::link(&linked, true));
+        }
+    }
+
+    #[test]
+    fn indirect_gbuf_fits_within_32_byte_sample_budget_and_links_valid_shader() {
+        let source = super::super::graphics::forward(None, true, true, false);
+        let bytes = |formats: &[TextureFormat]| {
+            formats
+                .iter()
+                .map(|f| if matches!(f, TextureFormat::Rgba16Float | TextureFormat::Rgba16Uint) { 8 } else { 4 })
+                .sum::<usize>()
+        };
+        for mask in 0..32 {
+            let base = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() }
+                .with_skin(mask & 8 != 0)
+                .with_feedback(mask & 16 != 0);
+            let wide = base.with_indirect(true);
+            let expected = bytes(base.formats()) + 8 <= SAMPLE_BYTES;
+            assert_eq!(wide.indirect, expected, "mask={mask}");
+            assert!(!base.with_indirect(false).indirect);
+            assert!(bytes(wide.formats()) <= SAMPLE_BYTES, "mask={mask}");
+            let linked = wide.link(source.clone());
+            assert_eq!(linked.contains("o.indirect=indirect_packed;"), expected, "mask={mask}");
+            if expected {
+                let last = wide.formats().len() - 1;
+                assert_eq!(wide.formats()[last], TextureFormat::Rgba16Uint);
+                assert!(linked.contains(&format!("@location({last}) indirect:vec4u,")), "mask={mask}");
             }
             valid(&crate::gpu::shader_source::link(&linked, true));
         }
@@ -442,8 +509,9 @@ mod tests {
 
         let cases = [
             Demand::default(),
-            Demand { deformation: true, scatter: true, ..Demand::default() },
-            Demand { ids: true, material_ids: true, deformation: true, ..Demand::default() },
+            Demand::default().with_indirect(true),
+            Demand { deformation: true, scatter: true, ..Demand::default() }.with_indirect(true),
+            Demand { ids: true, material_ids: true, deformation: true, ..Demand::default() }.with_indirect(true),
             Demand { feedback: true, scatter: true, deformation: true, ..Demand::default() },
             Demand { normals: true, ids: true, material_ids: true, feedback: true, deformation: true, ..Demand::default() },
         ];

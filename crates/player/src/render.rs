@@ -137,36 +137,44 @@ mod opaque;
 struct SurfacePrograms{
     detail:bool,
     rtt:bool,
+    #[cfg_attr(target_arch="wasm32",allow(dead_code))]
+    ray_queries:bool,
     visuals:Option<VisualPrograms>,
     fixed:[RenderPipeline;2],animated:[RenderPipeline;2],
     coverage:[RenderPipeline;4],sky:RenderPipeline,scenery:RenderPipeline,figures:RenderPipeline,
 }
 impl SurfacePrograms{
  fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
-    let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail,signals.feedback,rtt)),true);
+    let src=signals.link(graphics::forward(spec,detail,signals.feedback,rtt));
     let attachments=signals.formats();
     let coverage_writes=signals.ids||signals.material_ids||signals.feedback;
-    let shadow=|vs:&str|raster(d,&lighting,vs,None,&[],true);
-    Self{
-       detail,
-       rtt,
-       visuals:models.then(||VisualPrograms{
-           shadow:std::array::from_fn(|i|raster(d,&lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
-           coverage:std::array::from_fn(|i|raster(d,&lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
-           solid_coverage:if coverage_writes{raster(d,&lighting,"visual",Some("solid_coverage"),attachments,true)}else{raster(d,&lighting,"visual_depth",Some("solid_depth"),attachments,true)},
-           solid:forward_surface(d,&lighting,"visual","model_surface",attachments,forward),
-           living:forward_surface(d,&lighting,"visual","living_surface",attachments,forward),
-           deep:forward_surface(d,&lighting,"visual","deep_surface",attachments,forward),
-           vis_resolve:forward_surface(d,&lighting,"fullscreen","vis_resolve",attachments,forward),
-           blend:forward_surface(d,&lighting,"visual","transparent",attachments,forward),
-           viewmodel_blend:viewmodel_blend_pipeline(d,&lighting,attachments,forward),
-       }),
-       fixed:[raster(d,&lighting,"terrain_near",Some("cutout"),&[],true),raster(d,&lighting,"terrain_far",Some("cutout"),&[],true)],animated:[shadow("figure_near"),shadow("figure_far")],
-       coverage:std::array::from_fn(|i|raster(d,&lighting,["scenery","character"][i%2],Some(if i>=2{"id_coverage"}else{"coverage"}),attachments,true)),
-       sky:raster(d,&lighting,"fullscreen",Some("sky"),attachments,true),
-       scenery:forward_surface(d,&lighting,"scenery","surface",attachments,forward),
-       figures:forward_surface(d,&lighting,"character","surface",attachments,forward),
-    }
+    let build=|lighting:&w::ShaderModule|{
+       let shadow=|vs:&str|raster(d,lighting,vs,None,&[],true);
+       (
+          models.then(||VisualPrograms{
+              shadow:std::array::from_fn(|i|raster(d,lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
+              coverage:std::array::from_fn(|i|raster(d,lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
+              solid_coverage:if coverage_writes{raster(d,lighting,"visual",Some("solid_coverage"),attachments,true)}else{raster(d,lighting,"visual_depth",Some("solid_depth"),attachments,true)},
+              solid:forward_surface(d,lighting,"visual","model_surface",attachments,forward),
+              living:forward_surface(d,lighting,"visual","living_surface",attachments,forward),
+              deep:forward_surface(d,lighting,"visual","deep_surface",attachments,forward),
+              vis_resolve:forward_surface(d,lighting,"fullscreen","vis_resolve",attachments,forward),
+              blend:forward_surface(d,lighting,"visual","transparent",attachments,forward),
+              viewmodel_blend:viewmodel_blend_pipeline(d,lighting,attachments,forward),
+          }),
+          [raster(d,lighting,"terrain_near",Some("cutout"),&[],true),raster(d,lighting,"terrain_far",Some("cutout"),&[],true)],
+          [shadow("figure_near"),shadow("figure_far")],
+          std::array::from_fn(|i|raster(d,lighting,["scenery","character"][i%2],Some(if i>=2{"id_coverage"}else{"coverage"}),attachments,true)),
+          raster(d,lighting,"fullscreen",Some("sky"),attachments,true),
+          forward_surface(d,lighting,"scenery","surface",attachments,forward),
+          forward_surface(d,lighting,"character","surface",attachments,forward),
+       )
+    };
+    #[cfg(not(target_arch="wasm32"))]
+    let ((visuals,fixed,animated,coverage,sky,scenery,figures),ray_queries)=crate::ray_query::forward_module_and_build(d,&src,build);
+    #[cfg(target_arch="wasm32")]
+    let ((visuals,fixed,animated,coverage,sky,scenery,figures),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
+    Self{detail,rtt,ray_queries,visuals,fixed,animated,coverage,sky,scenery,figures}
  }
 }
 impl std::ops::Deref for Programs{
@@ -181,7 +189,7 @@ struct Programs{
     clouds:crate::clouds::CloudPrograms,
     vis:crate::visbuffer::VisPrograms,
     medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
-    contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
+    contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
     dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
@@ -203,12 +211,12 @@ impl Programs{
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
-       contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
+       contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
-       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
+       compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
@@ -282,6 +290,8 @@ impl SteadyBindings{
             }
         }
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
+        #[cfg(not(target_arch="wasm32"))]
+        if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
         material_group(d,p,maps,program,&list)
     };
     // Tile feedback reads textured decals from the cluster words. The ID
@@ -393,10 +403,11 @@ struct Targets{
     viewmodel_depth:Option<Image>,
     /// For each blurred level of `scene`: its view and the group that reads the level above.
     scene_levels:Vec<(w::TextureView,BindGroup)>,
-    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,contact_trace:Image,water:Image,history:[Image;2],post:PostTargets,
+    color:Image,motion:Image,depth:Image,hiz:Image,wide:Image,reduce:BindGroup,contact:Image,contact_trace:Image,indirect_fallback:Option<Image>,ssgi_trace:Image,ssgi:Image,water:Image,history:[Image;2],post:PostTargets,
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
-    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,compose:[BindGroup;2],dust:BindGroup,taa:[BindGroup;2],
+    select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,ssgi_pass:[BindGroup;2],ssgi_filter:BindGroup,
+    compose:[BindGroup;2],compose_indirect:BindGroup,dust:BindGroup,taa:[BindGroup;2],
     /// The skin filter's inputs: light on skin and scene depth.
     skin:Option<BindGroup>,
     /// Lazy Visibility Buffer targets for compute-rasterized small clusters.
@@ -433,6 +444,8 @@ impl Targets{
             tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),
             tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter),tex(50,&gbuf0.view),tex(51,&gbuf1.view)];
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
+        #[cfg(not(target_arch="wasm32"))]
+        if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
         material_group(d,p,maps,&programs.vis_resolve,&list)
     }))
  }
@@ -449,6 +462,10 @@ impl Targets{
  pub(super) fn rebind_steady(&mut self,d:&Device,p:&Programs,r:&Persistent){
     self.clouds.rebind(d,&p.clouds,&r.clouds,&r.dome,&r.uniform,&p.sampler,&p.tile,self.color.width,self.color.height,&self.depth);
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact,&self.clouds);
+    let indirect_view=&self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
+    self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi);
+    self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace);
+    self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
     self.dust=Self::dust_group(d,p,r,&self.depth);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     if let Some(vis)=&mut self.vis{
@@ -460,6 +477,20 @@ impl Targets{
             self.vis=None;
         }
     }
+ }
+ fn compose_indirect_group(d:&Device,p:&Programs,indirect_view:&w::TextureView,ssgi:&Image)->BindGroup{
+    d.create_bind_group(&w::BindGroupDescriptor{
+        label:Some("compose indirect and ssgi"),
+        layout:&p.compose.get_bind_group_layout(1),
+        entries:&[tex(0,indirect_view),tex(1,&ssgi.view)],
+    })
+ }
+ #[allow(clippy::too_many_arguments)]
+ fn ssgi_groups(d:&Device,p:&Programs,u:&Buffer,color:&Image,motion:&Image,depth:&Image,history:&[Image;2],indirect_view:&w::TextureView,ssgi_trace:&Image)->[BindGroup;2]{
+    std::array::from_fn(|i|group(d,&p.ssgi_half,&[
+        buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),
+        sample(4,&p.sampler),tex(5,&history[1-i].view),tex(51,&ssgi_trace.view),tex(52,indirect_view)
+    ]))
  }
  /// The transparent pipeline's second group: the copy of the opaque scene
  /// with scene depth, or without. The group belongs to that pipeline, so a
@@ -507,15 +538,17 @@ impl Targets{
         self.viewmodel_depth=Some(Image::new(d,"viewmodel depth",self.color.width,self.color.height,DEPTH));
     }
  }
- fn viewmodel_attachments<'a>(&'a self,color:&'a w::TextureView)->[Option<w::RenderPassColorAttachment<'a>>;6]{
+ fn viewmodel_attachments<'a>(&'a self,color:&'a w::TextureView)->[Option<w::RenderPassColorAttachment<'a>>;7]{
     let mut out=[
         attach(color,true),
         attach(&self.motion.view,true),
-        None,None,None,None,
+        None,None,None,None,None,
     ];
     for (slot,img) in out[2..].iter_mut().zip(self.signals.iter()){
         let mut a=attach(&img.view,true).unwrap();
-        if self.signals.scatter.as_ref().is_some_and(|s|std::ptr::eq(s,img)){
+        if self.signals.scatter.as_ref().is_some_and(|s|std::ptr::eq(s,img))
+            ||self.signals.holds_indirect(img)
+        {
             a.ops=w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Discard};
         }
         *slot=Some(a);
@@ -541,6 +574,11 @@ impl Targets{
     let reduce=group(d,&p.reduce,&[tex(5,&hiz.view),tex(7,&wide.view)]);
     let contact=Image::storage(d,"contact",w.div_ceil(2).max(1),h.div_ceil(2).max(1),TextureFormat::R32Uint);
     let contact_trace=Image::storage(d,"contact trace",contact.width,contact.height,TextureFormat::R32Uint);
+    let signals=p.signals.allocate(d,w,h);
+    let indirect_fallback=signals.indirect.is_none().then(||Image::new(d,"indirect fallback",1,1,TextureFormat::Rgba16Uint));
+    let (sw,sh)=if signals.indirect.is_some(){(contact.width,contact.height)}else{(1,1)};
+    let ssgi_trace=Image::storage(d,"ssgi trace",sw,sh,HDR);
+    let ssgi=Image::storage(d,"ssgi",sw,sh,HDR);
     let water=Image::new(d,"water and particles",w,h,HDR);
     let custom=graphics::Scratch::new(d,&p.graph,&r.uniform,&water);
     let history=[Image::new(d,"history A",full_w,full_h,HDR),Image::new(d,"history B",full_w,full_h,HDR)];
@@ -559,19 +597,22 @@ impl Targets{
     let bloom_down=group(d,&p.bloom_down,&[sample(4,&p.sampler),tex(6,&bloom_m1.view),tex(12,&bloom_m2.view),tex(16,&bloom_m3.view),tex(17,&bloom_m4.view)]);
     let bloom_up=group(d,&p.bloom_up,&[tex(1,&bloom_m1.view),sample(4,&p.sampler),tex(6,&bloom_m4.view),tex(10,&bloom_m3.view),tex(11,&bloom_m2.view),tex(12,&bloom_up1.view)]);
     let u=&r.uniform;let s=&r.world;
-    let signals=p.signals.allocate(d,w,h);
     let skin=p.skin.as_ref().zip(signals.scatter.as_ref()).map(|(filter,light)|crate::skin::bind(d,filter,u,&light.view,&depth.view));
     let select=p.select.bind(d,u,s,&hiz.view);
     let pyramid=group(d,&p.pyramid,&[tex(6,&depth.view),tex(7,&hiz.view)]);
     let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(3,&depth.view),tex(8,&r.shadow.view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
     let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
+    let indirect_view=&signals.indirect.as_ref().or(indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
+    let ssgi_pass=Self::ssgi_groups(d,p,u,&color,&motion,&depth,&history,indirect_view,&ssgi_trace);
+    let ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,u),tex(3,&depth.view),tex(50,&ssgi_trace.view),tex(51,&ssgi.view)]);
     let clouds=crate::clouds::CloudTargets::new(d,&p.clouds,&r.clouds,&r.dome,u,&p.sampler,&p.tile,w,h,&depth);
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact,&clouds);
+    let compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&ssgi);
     let dust=Self::dust_group(d,p,r,&depth);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals,skin,vis:None,custom,clouds,scene,refract,viewmodel_refract,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,compose,dust,taa}
+    Self{signals,skin,vis:None,custom,clouds,scene,refract,viewmodel_refract,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,taa}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -579,12 +620,12 @@ impl Targets{
  // bloom, UI and world data are independent of the internal pixel count.
  fn scalable_bytes(&self)->usize{
     [&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,
-     &self.contact,&self.contact_trace,&self.water].into_iter()
+     &self.contact,&self.contact_trace,&self.ssgi_trace,&self.ssgi,&self.water].into_iter()
         .chain(self.viewmodel_depth.iter())
         .chain(self.signals.iter()).chain(&self.custom.images).map(|i|i.bytes).sum::<usize>()
         +self.vis.as_ref().map_or(0,|v|v.bytes)
  }
- fn allocations(&self)->[&Image;19]{[&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.water,&self.history[0],&self.history[1],&self.post.blur,&self.post.vel_tile,&self.post.vel_max,&self.post.dof_coc,&self.post.dof_near_tile,&self.post.dof_near,&self.post.dof_far,&self.bloom]}
+ fn allocations(&self)->[&Image;21]{[&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.ssgi_trace,&self.ssgi,&self.water,&self.history[0],&self.history[1],&self.post.blur,&self.post.vel_tile,&self.post.vel_max,&self.post.dof_coc,&self.post.dof_near_tile,&self.post.dof_near,&self.post.dof_far,&self.bloom]}
 }
 
 #[wasm_bindgen]
@@ -751,16 +792,19 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
 #[cfg(not(target_arch="wasm32"))]
 fn ray_query_report(device:&Device,info:&mut Value){
       info["rayQueries"]=json!(crate::ray_query::enabled(device));
-      info["rayQueryPath"]=crate::ray_query::path(device).report();
+      info["rayQueryPath"]=crate::ray_query::device_report(device);
 }
-/// Once the traced structures fail, the probe rays take the walk for the
-/// session: drop the structures and rebuild the probe pipeline without
-/// ray queries. Whether it did, so the probe bindings follow.
+/// Once the traced structures fail, both probes and forward rays take the walk
+/// for the session: drop the structures and rebuild probe + forward pipelines
+/// without ray queries. Returns whether it rebuilt, so bindings follow.
 #[cfg(not(target_arch="wasm32"))]
 fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transport)->bool{
       if !transport.hardware.as_ref().is_some_and(|h|h.failed()){return false}
       transport.hardware=None;
       program.update=crate::ray_query::probe_pipeline(device);
+      if program.surface.ray_queries{
+          program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),program.signals,program.forward,program.detail,program.rtt);
+      }
       true
 }
 fn acquire(output:&w::Surface<'static>,device:&Device,config:&w::SurfaceConfiguration)->JsResult<Option<w::SurfaceTexture>>{
@@ -817,7 +861,8 @@ impl Renderer{
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
-         .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()));
+         .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
+         .with_indirect(!compact);
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
       let mut program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail,rtt);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
@@ -893,6 +938,7 @@ impl Renderer{
    pub fn resident_materials(&self)->Vec<u32>{self.steady.materials.parameters.iter().map(|p|p[0] as u32).collect()}
    pub fn materials(&mut self,data:&[u8])->JsResult<()>{
       let rebind=self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)?;
+      self.steady.transport.ingest_material_albedo(&self.queue,data);
       self.material_ready(rebind);
       Ok(())
    }
@@ -908,8 +954,9 @@ impl Renderer{
    pub(crate) fn admit_tiles(&mut self)->bool{
       let p=&mut self.program;
       let held=!self.compact&&self.steady.materials.tiles.active();
-      if p.signals.feedback||!p.signals.with_feedback(held).feedback{return false}
-      p.signals.feedback=true;
+      let next=p.signals.with_indirect(false).with_feedback(held).with_indirect(!self.compact);
+      if p.signals.feedback||!next.feedback{return false}
+      p.signals=next;
       p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
@@ -1363,6 +1410,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           dynamic.as_slice()
       }else{r.cast.proxies.as_slice()};
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
+      if let Some(models)=&r.world.visuals{
+          r.transport.refit_traced(&self.queue,models.traced_updates());
+      }
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
@@ -1409,8 +1459,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.grade=grade;self.optics=lens;self.quality=quality;
       if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       #[cfg(not(target_arch="wasm32"))]
-      if settle_ray_queries(&self.device,&mut self.program,&mut self.steady.transport){
-         self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      {
+         if let Some(h)=&self.steady.transport.hardware{let _=h.build(&self.queue);}
+         if settle_ray_queries(&self.device,&mut self.program,&mut self.steady.transport){
+            self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+            self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+            self.rebind_subs();
+         }
       }
       if !due_rtt.is_empty(){
          self.prepare_rtt_slots(&due_rtt,refractive);
@@ -1626,7 +1681,7 @@ impl Renderer{
       let traced=&self.steady.transport.traced;
       let mesh=&mut report["meshTracing"];
       mesh["enabled"]=json!(self.quality.has(quality::MESH_TRACING)&&traced.tree>0);
-      mesh["scene"]=crate::traced::summary(&traced.summary,traced.rows,traced.capacity,self.compact,traced.reason.as_deref());
+      mesh["scene"]=crate::traced::summary_with_refits(&traced.summary,traced.rows,traced.capacity,self.compact,traced.reason.as_deref(),traced.tlas_refits);
       #[cfg(not(target_arch="wasm32"))]
       {mesh["rayQueries"]=self.steady.transport.hardware.as_ref().map_or(Value::Null,|h|h.summary());}
       mesh["timing"]=match (recent(3),recent(4)){
@@ -1634,6 +1689,12 @@ impl Renderer{
               "includes":"indirectMs: every probe and local reflection update; forwardMs: all shading in the forward pass, traced reflections included"}),
           _=>json!({"unavailable":"No undrained timestamp batch for an interactive frame."}),
       };
+      report["screenSpaceGi"]=json!({
+          "enabled":!self.compact&&self.targets.signals.indirect.is_some()&&self.frame.settings[2]==0&&self.frame.settings[3]!=3,
+          "separatedSpecularSsr":self.targets.signals.indirect.is_some(),
+          "halfResolution":[self.targets.ssgi.width,self.targets.ssgi.height],
+          "bytes":self.targets.signals.indirect.as_ref().map_or(0,|i|i.bytes)+self.targets.ssgi_trace.bytes+self.targets.ssgi.bytes,
+      });
       report["sunShadows"]=self.steady.distant.report(self.frame.grade.z*self.steady.shadow[0].width as f32,self.steady.shadow[0].width,self.clock.as_ref());
       let (sw_clusters,sw_indices,hw_clusters,foliage_dense)=self.steady.world.visuals.as_ref()
           .and_then(|m|m.cuts.as_ref())
@@ -1856,7 +1917,7 @@ impl Renderer{
         journal.add(Pass::Depth);
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("cluster visibility prepass"),
             timestamp_writes:render(17),
-            color_attachments:&v.forward_attachments(false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
+            color_attachments:&v.forward_attachments(false,false,false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
         self.record_coverage(&mut pass,false);
         drop(pass);
         for (cut,_) in geo.cuts(){
@@ -1890,7 +1951,7 @@ impl Renderer{
         journal.add(Pass::Forward);
         encoded|=1<<4;
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
-            color_attachments:&v.forward_attachments(depth_cut,self.frame.shading[1]&1!=0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
+            color_attachments:&v.forward_attachments(depth_cut,self.frame.shading[1]&1!=0,!ids&&self.frame.settings[2]==0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
         if !depth_cut{self.record_coverage(&mut pass,ids);}
         if !ids{
         pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
@@ -1898,12 +1959,12 @@ impl Renderer{
         pass.draw_indexed_indirect(&geo.commands,0);
         geo.instances.draw(&mut pass,&geo.source,false);
         pass.set_pipeline(&p.figures);pass.set_bind_group(0,&b.figures[i],&[]);geo.draw_actors(&mut pass,&r.cast);
-        if let Some(((v,program),bind))=models{
+        if let Some(((m_vis,program),bind))=models{
             use crate::visual::Program;
             for (kind,pipeline,group) in [(Program::Plain,&program.solid,&bind.solid),(Program::Deep,&program.deep,&bind.deep),(Program::Living,&program.living,&bind.living)]{
-                if !v.uses(kind){continue}
+                if !m_vis.uses(kind){continue}
                 pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
-                v.draw_opaque(&mut pass,kind);
+                m_vis.draw_opaque(&mut pass,kind);
             }
         }
         if vis_active
@@ -1977,6 +2038,11 @@ impl Renderer{
             dispatch(e,"contact shadow and ambient occlusion",&p.contact_half,&v.contact_pass,x,y,compute(crate::timing::Timer::lighting_pair(0)));
             dispatch(e,"occlusion filter",&p.contact_filter,&v.contact_filter,x,y,compute(crate::timing::Timer::lighting_pair(1)));
         }
+        if !r.transport.compact && v.signals.indirect.is_some() && self.frame.settings[3]!=3 {
+            let (sx,sy)=(v.ssgi.width.div_ceil(8),v.ssgi.height.div_ceil(8));
+            dispatch(e,"screen-space near-field GI",&p.ssgi_half,&v.ssgi_pass[i],sx,sy,None);
+            dispatch(e,"SSGI bilateral filter",&p.ssgi_filter,&v.ssgi_filter,sx,sy,None);
+        }
         if self.frame.cloud_ctrl[0]!=0{
             journal.add(Pass::Clouds);
             v.clouds.record(e,&p.clouds,i,timer);
@@ -1988,7 +2054,7 @@ impl Renderer{
             // retain the scene distance channel for temporal reconstruction.
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("contact, atmosphere, water and particles"),timestamp_writes:render(6),
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
-            pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.draw(0..3,0..1);
+            pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.set_bind_group(1,&v.compose_indirect,&[]);pass.draw(0..3,0..1);
             let sprites=r.fx.count+r.fx.simulation.count;
             if sprites>0{
                 pass.set_pipeline(&p.dust);pass.set_bind_group(0,&v.dust,&[]);pass.draw(0..6,0..sprites);

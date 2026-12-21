@@ -532,9 +532,9 @@ impl Runtime {
                 .filter_map(|v| v.manifest.gpu.as_ref()),
         )?;
         state.schedule = abi::order::resolve(play)?;
-        // Skin light is the renderer's own attachment. A scene that gains
-        // skin gains it through `Renderer::admit_skin`.
-        let wanted = opaque::Demand { scatter: p.signals.scatter, feedback: p.signals.feedback, ..opaque::Demand::new(project,p.signals.fixed_products)? };
+        // Skin light, tile feedback and the indirect G-buffer are the renderer's
+        // own attachments. Scenes gain skin or feedback through `admit_skin` / `admit_tiles`.
+        let wanted = opaque::Demand { scatter: p.signals.scatter, feedback: p.signals.feedback, indirect: p.signals.indirect, ..opaque::Demand::new(project,p.signals.fixed_products)? };
         if wanted != p.signals {
             return Err("level changes required opaque GPU inputs".into());
         }

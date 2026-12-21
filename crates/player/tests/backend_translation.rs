@@ -52,11 +52,18 @@ fn modules() -> Vec<Module> {
         hlsl: &[M::V6_2],
         spirv: (1, 0),
     });
-    // Ray queries need shader model 6.5 and SPIR-V 1.4.
+    // Ray queries need shader model 6.5 and SPIR-V 1.4 (probes + forward reflections/shadows).
     list.push(Module {
         name: "probes (ray queries)".into(),
         code: shader_source::link_ray_query(&shader("probes")),
         capabilities: Capabilities::RAY_QUERY,
+        hlsl: &[M::V6_5],
+        spirv: (1, 4),
+    });
+    list.push(Module {
+        name: "main (detail, virtual tiles, ray queries)".into(),
+        code: shader_source::link_ray_query(&main),
+        capabilities: Capabilities::RAY_QUERY | Capabilities::CUBE_ARRAY_TEXTURES,
         hlsl: &[M::V6_5],
         spirv: (1, 4),
     });

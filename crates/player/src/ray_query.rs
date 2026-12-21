@@ -1,18 +1,20 @@
-//! Hardware ray queries for the traced probe and reflection-probe rays of
-//! the desktop player. Where the adapter offers `EXPERIMENTAL_RAY_QUERY`,
-//! the traced rows of traced.rs also become one bottom-level structure per
-//! model and a top-level structure of their placements, and the probe
-//! update pass traces through them (shaders/trace_native.wgsl). Screen
-//! reflections and lamp shadows in the forward pass, and the browser, keep
-//! the software walk.
+//! Hardware ray queries for traced probes, reflection-probe rays, forward
+//! glossy reflections, and proxy lamp shadow rays of the desktop player.
+//! Where the adapter offers `EXPERIMENTAL_RAY_QUERY`, the traced rows of
+//! traced.rs also become one bottom-level structure per model and a top-level
+//! structure of their active placements (supporting fast per-frame TLAS-only
+//! refit without rebuilding static BLASes), and both `probes.wgsl` and
+//! `main.wgsl` trace through `shaders/trace_native.wgsl`. The browser Wasm
+//! build stays strictly on the portable `trace_walk.wgsl` software walk.
 //!
 //! A device that cannot trace in hardware takes the walk for the session:
 //! one whose request with ray queries fails is requested again without
 //! them, and one whose probe pipeline or structures fail keeps its device
-//! and drops the structures. `path` says which, and why.
-//! `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison;
-//! `fail-device`, `fail-pipeline` and `fail-build` make that step fail on
-//! purpose, for tests.
+//! and drops the structures. If only fragment-stage ray queries fail on an
+//! adapter, probes keep hardware ray queries while forward falls back to the
+//! software walk. `path` says which, and why. `PSYCHOENGINE_RAY_QUERY=off`
+//! keeps the walk everywhere, for comparison; `fail-device`, `fail-pipeline`
+//! and `fail-build` make that step fail on purpose, for tests.
 use crate::traced::Mesh;
 use art::trace::{Row, ROW_BYTES};
 use serde_json::{json, Value};
@@ -88,8 +90,8 @@ impl Path {
     }
 }
 
-/// The path of each device this process created, by the device's identity.
-static PATHS: Mutex<Vec<(u64, Path)>> = Mutex::new(Vec::new());
+/// Per-device ray query state: `(device_key, path, forward_enabled)`.
+static PATHS: Mutex<Vec<(u64, Path, bool)>> = Mutex::new(Vec::new());
 fn key(d: &w::Device) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
@@ -98,14 +100,25 @@ fn key(d: &w::Device) -> u64 {
 }
 fn set(d: &w::Device, path: Path) {
     let k = key(d);
+    let forward = path.hardware();
     let mut paths = PATHS.lock().unwrap();
-    paths.retain(|(other, _)| *other != k);
-    paths.push((k, path));
+    paths.retain(|(other, _, _)| *other != k);
+    paths.push((k, path, forward));
+}
+fn set_forward(d: &w::Device, forward: bool) {
+    let k = key(d);
+    let mut paths = PATHS.lock().unwrap();
+    if let Some(entry) = paths.iter_mut().find(|(other, _, _)| *other == k) {
+        entry.2 = forward && entry.1.hardware();
+    } else {
+        let p = if d.features().contains(RAY_QUERY) { Path::Hardware } else { Path::NotOffered };
+        paths.push((k, p.clone(), forward && p.hardware()));
+    }
 }
 /// Why the device's probe rays trace as they do. A device requested
 /// elsewhere goes by its features.
 pub fn path(d: &w::Device) -> Path {
-    let known = PATHS.lock().unwrap().iter().find(|(k, _)| *k == key(d)).map(|(_, p)| p.clone());
+    let known = PATHS.lock().unwrap().iter().find(|(k, _, _)| *k == key(d)).map(|(_, p, _)| p.clone());
     known.unwrap_or(if d.features().contains(RAY_QUERY) { Path::Hardware } else { Path::NotOffered })
 }
 
@@ -116,6 +129,32 @@ pub fn wanted(adapter: w::Features) -> bool {
 /// Whether the device traces probe rays in hardware.
 pub fn enabled(d: &w::Device) -> bool {
     d.features().contains(RAY_QUERY) && path(d).hardware()
+}
+/// Whether the device also traces forward reflections & proxy lamp shadows in hardware.
+pub fn forward_enabled(d: &w::Device) -> bool {
+    if !enabled(d) {
+        return false;
+    }
+    PATHS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _, _)| *k == key(d))
+        .map_or(true, |(_, _, fwd)| *fwd)
+}
+/// Full per-device report for `report().device.rayQueryPath`, including which
+/// stages currently execute through hardware ray queries.
+pub fn device_report(d: &w::Device) -> Value {
+    let mut rep = path(d).report();
+    let stages = if forward_enabled(d) {
+        json!(["probes", "reflections", "lampShadows"])
+    } else if enabled(d) {
+        json!(["probes"])
+    } else {
+        json!([])
+    };
+    rep["stages"] = stages;
+    rep
 }
 
 /// Request the device, with ray queries where `descriptor` asks for them.
@@ -213,6 +252,35 @@ pub fn probe_pipeline(d: &w::Device) -> w::ComputePipeline {
     }
 }
 
+/// Compile the forward lighting shader and build its pipelines with hardware
+/// ray queries (for glossy reflections and proxy lamp shadow rays) where the
+/// device supports them, falling back cleanly to the software walk inside an
+/// error scope if fragment-stage ray queries fail on an adapter.
+pub fn forward_module_and_build<T>(d: &w::Device, src: &str, build: impl Fn(&w::ShaderModule) -> T) -> (T, bool) {
+    let walk = || {
+        let module = crate::gpu::shader(d, "forward lighting", src, true);
+        (build(&module), false)
+    };
+    if !forward_enabled(d) || forced(Step::Pipeline) {
+        return walk();
+    }
+    let linked = crate::gpu::shader_source::link_ray_query(src);
+    let (result, failure) = caught(d, || {
+        let module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("forward lighting with ray queries"),
+            source: w::ShaderSource::Wgsl(linked.into()),
+        });
+        build(&module)
+    });
+    match failure {
+        None => (result, true),
+        Some(_) => {
+            set_forward(d, false);
+            walk()
+        }
+    }
+}
+
 /// What a build reads and the structures do not keep.
 struct Staged {
     vertices: Option<w::Buffer>,
@@ -222,19 +290,27 @@ struct Staged {
 pub struct Scene {
     device: w::Device,
     tlas: w::Tlas,
-    /// One row per placement slot, with its tint and emission, then every
-    /// model's triangle rows in the order of its geometry.
+    slots: usize,
+    /// One row per dense active placement slot, with its tint and emission, then
+    /// every model's triangle rows in the order of its geometry.
     rows: w::Buffer,
     blas: Vec<(w::Blas, w::BlasTriangleGeometrySizeDescriptor)>,
+    firsts: Vec<u32>,
+    fits: bool,
     staged: RefCell<Option<Staged>>,
+    pending_instance_rows: RefCell<Option<Vec<Row>>>,
+    pending_triangle_rows: RefCell<Option<Vec<Row>>>,
     pending: Cell<bool>,
+    tlas_dirty: Cell<bool>,
+    blas_builds: Cell<u64>,
+    tlas_refits: Cell<u64>,
     pub models: usize,
     pub instances: usize,
     pub triangles: usize,
     pub bytes: usize,
     pub reason: Option<String>,
     /// Why creating or building the structures failed. The renderer then
-    /// drops the scene and the probe rays take the walk.
+    /// drops the scene and the probe/forward rays take the walk.
     failed: RefCell<Option<String>>,
 }
 
@@ -255,11 +331,19 @@ impl Scene {
         let mut scene = Self {
             device: d.clone(),
             tlas,
+            slots: slots as usize,
             bytes: buffer.size() as usize,
             rows: buffer,
             blas: vec![],
+            firsts: vec![],
+            fits: false,
             staged: RefCell::new(None),
+            pending_instance_rows: RefCell::new(None),
+            pending_triangle_rows: RefCell::new(None),
             pending: Cell::new(false),
+            tlas_dirty: Cell::new(false),
+            blas_builds: Cell::new(0),
+            tlas_refits: Cell::new(0),
             models: 0,
             instances: 0,
             triangles: 0,
@@ -272,20 +356,56 @@ impl Scene {
         }
         scene
     }
+    /// Pack active instances densely into `tlas[0..active_count]` so
+    /// `hit.instance_index` matches `traced_rows[0..active_count]` 1-to-1.
+    fn pack_active_instances(&mut self, mesh: &Mesh) -> Vec<Row> {
+        let mut active_rows: Vec<Row> = Vec::with_capacity(self.slots);
+        let mut active_idx = 0usize;
+        let instances = self.tlas.get_mut_slice(0..self.slots).expect("placement slots");
+        for entry in instances.iter_mut() {
+            *entry = None;
+        }
+        if self.fits {
+            for p in mesh.placed.iter().filter(|p| p.active) {
+                if active_idx >= self.slots || p.shape >= self.blas.len() {
+                    break;
+                }
+                let m = p.world.transpose().to_cols_array();
+                instances[active_idx] = Some(w::TlasInstance::new(
+                    &self.blas[p.shape].0,
+                    m[..12].try_into().unwrap(),
+                    self.firsts[p.shape],
+                    0xff,
+                    0,
+                    w::AccelerationStructureInstanceFlags::empty(),
+                ));
+                active_rows.push([p.tint.x, p.tint.y, p.tint.z, p.emission, 0., 0., 0., 0., 0., 0., 0., 0.]);
+                active_idx += 1;
+            }
+        }
+        self.instances = active_idx;
+        active_rows
+    }
     /// Stage the models and placements of `mesh` for `build` to build.
     pub fn install(&mut self, mesh: &Mesh) {
-        let slots = self.tlas.get().len();
+        let slots = self.slots;
         let mut rows: Vec<Row> = Vec::with_capacity(slots + mesh.triangles);
-        rows.extend(mesh.placed.iter().map(|p| [p.tint.x, p.tint.y, p.tint.z, p.emission, 0., 0., 0., 0., 0., 0., 0., 0.]));
+        rows.extend(
+            mesh.placed
+                .iter()
+                .filter(|p| p.active)
+                .map(|p| [p.tint.x, p.tint.y, p.tint.z, p.emission, 0., 0., 0., 0., 0., 0., 0., 0.]),
+        );
         rows.resize(slots.max(rows.len()), [0.; 12]);
         let mut vertices: Vec<[f32; 3]> = Vec::with_capacity(mesh.triangles * 3);
         let mut firsts = Vec::with_capacity(mesh.shapes.len() + 1);
-        for &(start, end) in &mesh.shapes {
+        for shape in 0..mesh.shapes.len() {
             firsts.push(rows.len() as u32);
-            let mut j = start;
-            while j < end {
-                let count = mesh.rows[j][7] as usize;
-                for t in &mesh.rows[j + 1..j + 1 + count] {
+            let slice = mesh.shape_slice(shape);
+            let mut j = 0usize;
+            while j < slice.len() {
+                let count = slice[j][7] as usize;
+                for t in &slice[j + 1..j + 1 + count] {
                     let v = [t[0], t[1], t[2]];
                     vertices.extend([v, [v[0] + t[4], v[1] + t[5], v[2] + t[6]], [v[0] + t[8], v[1] + t[9], v[2] + t[10]]]);
                     rows.push(*t);
@@ -310,19 +430,57 @@ impl Scene {
             return;
         }
         self.blas = blas;
-        let instances = self.tlas.get_mut_slice(0..slots).expect("placement slots");
-        for (slot, entry) in instances.iter_mut().enumerate() {
-            *entry = mesh.placed.get(slot).filter(|_| fits).map(|p| {
-                // The rows of the placement, as the structure takes them.
-                let m = p.world.transpose().to_cols_array();
-                w::TlasInstance::new(&self.blas[p.shape].0, m[..12].try_into().unwrap(), firsts[p.shape], 0xff, 0, w::AccelerationStructureInstanceFlags::empty())
-            });
-        }
+        self.firsts = firsts;
+        self.fits = fits;
+        let _ = self.pack_active_instances(mesh);
         self.models = self.blas.len();
-        self.instances = if fits { mesh.placed.len() } else { 0 };
         self.triangles = if fits { vertices.len() / 3 } else { 0 };
         *self.staged.borrow_mut() = staged;
+        *self.pending_instance_rows.borrow_mut() = None;
+        *self.pending_triangle_rows.borrow_mut() = None;
         self.pending.set(true);
+        self.tlas_dirty.set(false);
+    }
+    /// Fast per-frame TLAS-only update when dynamic instances move, hide, show,
+    /// or re-tint. Reuses all resident model BLASes with zero BLAS rebuilds.
+    pub fn update_instances(&mut self, q: &w::Queue, mesh: &Mesh) {
+        if self.failed() || !self.fits || self.blas.is_empty() {
+            return;
+        }
+        let active_rows = self.pack_active_instances(mesh);
+        if self.pending.get() {
+            *self.pending_instance_rows.borrow_mut() = Some(active_rows);
+        } else {
+            if !active_rows.is_empty() {
+                q.write_buffer(&self.rows, 0, bytemuck::cast_slice(&active_rows));
+            }
+            self.tlas_dirty.set(true);
+        }
+    }
+    /// Update packed triangle albedo/emission rows in place (e.g. after coarse
+    /// diffuse texture arrival) with zero BLAS or TLAS rebuilds.
+    pub fn update_triangle_rows(&self, q: &w::Queue, mesh: &Mesh) {
+        if self.failed() || !self.fits || self.blas.is_empty() {
+            return;
+        }
+        let mut tri_rows: Vec<Row> = Vec::with_capacity(self.triangles);
+        for shape in 0..mesh.shapes.len() {
+            let slice = mesh.shape_slice(shape);
+            let mut j = 0usize;
+            while j < slice.len() {
+                let count = slice[j][7] as usize;
+                tri_rows.extend_from_slice(&slice[j + 1..j + 1 + count]);
+                j += 1 + count;
+            }
+        }
+        if tri_rows.is_empty() || (self.slots + tri_rows.len()) * ROW_BYTES > self.rows.size() as usize {
+            return;
+        }
+        if self.pending.get() {
+            *self.pending_triangle_rows.borrow_mut() = Some(tri_rows);
+        } else {
+            q.write_buffer(&self.rows, (self.slots * ROW_BYTES) as u64, bytemuck::cast_slice(&tri_rows));
+        }
     }
     /// Give up on the structures: the device takes the walk for the session.
     fn fail(&self, reason: String) {
@@ -353,24 +511,50 @@ impl Scene {
         );
         (blas, size)
     }
-    /// Build what `install` staged, in a submission of its own ahead of the
-    /// pass that traces it, so that a failure costs neither that pass's
-    /// frame nor the session. Whether the structures are ready to trace.
+    /// Build what `install` staged (full BLAS + TLAS) or refit ONLY the TLAS
+    /// when dynamic instances moved, in a submission of its own ahead of the
+    /// pass that traces it, so that a failure costs neither that pass's frame
+    /// nor the session. Whether the structures are ready to trace.
     pub fn build(&self, q: &w::Queue) -> bool {
         if self.failed() {
             return false;
         }
-        if !self.pending.replace(false) {
+        let full = self.pending.replace(false);
+        let tlas_only = !full && self.tlas_dirty.replace(false);
+        if !full && !tlas_only {
             return true;
         }
-        let staged = self.staged.take();
+        let staged = if full { self.staged.take() } else { None };
         let ((), failure) = caught(&self.device, || {
-            let mut e = self.device.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("traced structures") });
-            self.record(&mut e, staged.as_ref());
+            let mut e = self.device.create_command_encoder(&w::CommandEncoderDescriptor {
+                label: Some(if full { "traced structures" } else { "traced tlas refit" }),
+            });
+            if full {
+                self.record(&mut e, staged.as_ref());
+            } else {
+                e.build_acceleration_structures(std::iter::empty(), std::iter::once(&self.tlas));
+            }
             q.submit([e.finish()]);
         });
         match failure {
-            None => true,
+            None => {
+                if full {
+                    self.blas_builds.set(self.blas_builds.get() + 1);
+                    if let Some(inst) = self.pending_instance_rows.take()
+                        && !inst.is_empty()
+                    {
+                        q.write_buffer(&self.rows, 0, bytemuck::cast_slice(&inst));
+                    }
+                    if let Some(tris) = self.pending_triangle_rows.take()
+                        && !tris.is_empty()
+                    {
+                        q.write_buffer(&self.rows, (self.slots * ROW_BYTES) as u64, bytemuck::cast_slice(&tris));
+                    }
+                } else {
+                    self.tlas_refits.set(self.tlas_refits.get() + 1);
+                }
+                true
+            }
             Some(reason) => {
                 self.fail(reason);
                 false
@@ -414,7 +598,16 @@ impl Scene {
         [w::BindGroupEntry { binding: 58, resource: self.tlas.as_binding() }, crate::gpu::buf(59, &self.rows)]
     }
     pub fn summary(&self) -> Value {
-        json!({"models":self.models,"instances":self.instances,"triangles":self.triangles,"bytes":self.bytes,"reason":self.reason,"failed":*self.failed.borrow()})
+        json!({
+            "models": self.models,
+            "instances": self.instances,
+            "triangles": self.triangles,
+            "bytes": self.bytes,
+            "blasBuilds": self.blas_builds.get(),
+            "tlasRefits": self.tlas_refits.get(),
+            "reason": self.reason,
+            "failed": *self.failed.borrow(),
+        })
     }
 }
 
@@ -444,5 +637,87 @@ mod tests {
         assert_eq!(Path::SwitchedOff.report()["state"], "switched off");
         assert_eq!(Path::PipelineFailed(String::new()).report()["state"], "pipeline failed");
         assert_eq!(Path::BuildFailed(String::new()).report()["state"], "build failed");
+    }
+
+    #[test]
+    fn forward_and_probe_ray_query_shaders_and_tlas_refit_validate_on_gpu_when_offered() {
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    return out;
+                }
+                std::thread::yield_now();
+            }
+        }
+        // Static WGSL validation of forward ray queries (works even on headless machines without GPU).
+        let fwd_src = crate::gpu::shader_source::link_ray_query(include_str!("shaders/main.wgsl"));
+        assert!(fwd_src.contains("enable wgpu_ray_query;") && fwd_src.contains("rayQueryInitialize"));
+
+        let instance = w::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&w::RequestAdapterOptions::default())) else {
+            return;
+        };
+        if !adapter.features().contains(RAY_QUERY) {
+            return;
+        }
+        let desc = w::DeviceDescriptor {
+            label: Some("ray query unit test"),
+            required_features: RAY_QUERY,
+            ..Default::default()
+        };
+        let Ok((device, queue)) = block_on(request_device(&adapter, desc)) else {
+            return;
+        };
+        assert!(enabled(&device));
+        // Build both probe (compute) and forward (fragment) ray-query pipelines.
+        let _probe = probe_pipeline(&device);
+        let (_fwd_module, fwd_ok) = forward_module_and_build(&device, include_str!("shaders/main.wgsl"), |m| {
+            crate::gpu::forward_surface(&device, m, "scenery", "surface", &[crate::gpu::HDR, crate::gpu::HDR], Default::default())
+        });
+        // Build BLAS + TLAS from a dynamic traced mesh, then perform TLAS-only refit.
+        let mut lib = crate::traced::Library::new(1024);
+        let m = lib.model(&crate::traced::cube(art::vec3(0.8, 0.2, 0.2)), None).unwrap();
+        let slot = lib.place_instance(m, art::Mat4::from_translation(art::vec3(0., 0.5, -4.)), art::Vec3::ONE, 0., 2001, true, true).unwrap();
+        let mut mesh = crate::traced::assemble(&[&lib], 0);
+        let mut scene = Scene::new(&device, mesh.rows.len(), &mesh);
+        assert!(scene.build(&queue), "initial BLAS+TLAS build failed: {:?}", scene.summary());
+        assert_eq!(scene.summary()["blasBuilds"], 1);
+        assert_eq!(scene.summary()["tlasRefits"], 0);
+        // Move the dynamic instance -> TLAS-only refit with ZERO additional BLAS builds!
+        let updates = [crate::traced::DynamicUpdate {
+            slot,
+            world: art::Mat4::from_translation(art::vec3(3., 0.5, -4.)),
+            tint: art::vec3(0.2, 0.9, 0.2),
+            emission: 1.,
+            active: true,
+        }];
+        assert!(mesh.refit_instances(0, &updates).is_some());
+        scene.update_instances(&queue, &mesh);
+        assert!(scene.build(&queue), "TLAS-only refit failed: {:?}", scene.summary());
+        assert_eq!(scene.summary()["blasBuilds"], 1, "TLAS refit must NOT rebuild BLASes");
+        assert_eq!(scene.summary()["tlasRefits"], 1);
+        // Hide the dynamic instance -> dense active instance count drops to 0 cleanly.
+        let hide = [crate::traced::DynamicUpdate {
+            slot,
+            world: art::Mat4::IDENTITY,
+            tint: art::Vec3::ONE,
+            emission: 0.,
+            active: false,
+        }];
+        assert!(mesh.refit_instances(0, &hide).is_some());
+        scene.update_instances(&queue, &mesh);
+        assert!(scene.build(&queue));
+        assert_eq!(scene.instances, 0);
+        assert_eq!(scene.summary()["blasBuilds"], 1);
+        assert_eq!(scene.summary()["tlasRefits"], 2);
+        let rep = device_report(&device);
+        assert_eq!(rep["path"], "ray queries");
+        if fwd_ok {
+            assert_eq!(rep["stages"], json!(["probes", "reflections", "lampShadows"]));
+        } else {
+            assert_eq!(rep["stages"], json!(["probes"]));
+        }
     }
 }
