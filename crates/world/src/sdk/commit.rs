@@ -92,7 +92,7 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
             let component=match k.as_str(){
                 "translation"|"rotation"|"scale"|"snap"=>"Transform",
                 "clip"|"seconds"|"animation"=>"Animation",
-                "visible"|"opacity"|"tint"|"emission"=>"Visual",
+                "visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"=>"Visual",
                 "light"=>"Light","emitter"=>"Emitter",
                 "enabled"|"velocity"|"angularVelocity"|"impulse"|"force"|"torque"|"actions"|"navigate"|"mass"|"inertia"|"inertiaOrientation"|"centerOfMass"|"massProperties"=>"Body",
                 _=>return Err(format!("unknown property {k}")),
@@ -152,7 +152,7 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
                     }
                 }
                 "at"=>{change.insert("translation".into(),v.clone());}
-                "translation"|"rotation"|"scale"|"visible"|"opacity"|"tint"|"emission"|"clip"|"seconds"=>{
+                "translation"|"rotation"|"scale"|"visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"clip"|"seconds"=>{
                     change.insert(k.clone(),v.clone());
                 }
                 "Visual"|"Body"|"Animation"=>{

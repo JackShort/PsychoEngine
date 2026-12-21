@@ -6,15 +6,95 @@ use std::collections::BTreeMap;
 #[path="camera_arm.rs"]
 mod camera_arm;
 pub use camera_arm::CameraArm;
+mod decals;
 mod haptics;
 mod seats;
 pub mod xr;
+pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeDecals};
 pub use seats::{SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
 pub use xr::{ReferenceSpace,XrController,XrHand,XrPose,XrState};
 
 fn all_sections()->u32{u32::MAX}
 fn is_all_sections(v:&u32)->bool{*v==u32::MAX}
+fn rtt_default_active()->bool{true}
+fn rtt_default_exposure()->f32{1.}
+fn rtt_default_every()->u32{1}
+
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct RenderTargetState{
+    pub eye:[f32;3],
+    pub target:[f32;3],
+    pub fov:f32,
+    #[serde(default)]
+    pub roll:f32,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub near_meters:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub far_meters:Option<f32>,
+    #[serde(default="rtt_default_active")]
+    pub active:bool,
+    #[serde(default)]
+    pub cut:bool,
+    #[serde(default="rtt_default_exposure")]
+    pub exposure:f32,
+    #[serde(default="rtt_default_every")]
+    pub every:u32,
+    #[serde(default)]
+    pub refresh_serial:u32,
+}
+impl RenderTargetState{
+    pub fn validate(&self)->Result<()>{
+        crate::validate_clip_planes(self.near_meters,self.far_meters)?;
+        let (eye,target)=(Vec3::from_array(self.eye),Vec3::from_array(self.target));
+        if self.eye.iter().chain(&self.target).any(|x|!x.is_finite()||x.abs()>10000.)
+            ||(eye-target).length_squared()<0.0001
+            ||!self.fov.is_finite()||!(5.0..=155.).contains(&self.fov)
+            ||!self.roll.is_finite()||self.roll.abs()>100.
+            ||!self.exposure.is_finite()||!(0.05..=16.).contains(&self.exposure)
+            ||self.every>60
+        {
+            return Err("renderTarget requires distinct eye and target, FOV 5-155, finite roll, exposure 0.05-16 and every 0-60".into());
+        }
+        Ok(())
+    }
+    pub fn interpolated(&self,old:&Self,alpha:f32)->Self{
+        if self.cut||!self.active||!old.active||alpha>=1.{return self.clone()}
+        let blend=|a,b|Vec3::from_array(a).lerp(Vec3::from_array(b),alpha).to_array();
+        let lerp=|a:f32,b:f32|a+(b-a)*alpha;
+        let clip=|a:Option<f32>,b:Option<f32>,d:f32|match (a,b){(None,None)=>None,_=>Some(lerp(a.unwrap_or(d),b.unwrap_or(d)))};
+        let result=Self{
+            eye:blend(old.eye,self.eye),
+            target:blend(old.target,self.target),
+            fov:lerp(old.fov,self.fov),
+            roll:lerp(old.roll,self.roll),
+            near_meters:clip(old.near_meters,self.near_meters,crate::DEFAULT_NEAR_METERS),
+            far_meters:clip(old.far_meters,self.far_meters,crate::DEFAULT_FAR_METERS),
+            active:self.active,
+            cut:false,
+            exposure:lerp(old.exposure,self.exposure),
+            every:self.every,
+            refresh_serial:self.refresh_serial,
+        };
+        if result.validate().is_ok(){result}else{self.clone()}
+    }
+}
+#[derive(Debug,Clone,Deserialize,Default,PartialEq)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+pub struct RenderTargetChange{
+    pub active:Option<bool>,
+    pub eye:Option<[f32;3]>,
+    pub target:Option<[f32;3]>,
+    pub fov:Option<f32>,
+    pub roll:Option<f32>,
+    pub cut:Option<bool>,
+    pub near_meters:Option<f32>,
+    pub far_meters:Option<f32>,
+    pub exposure:Option<f32>,
+    pub every:Option<u32>,
+    pub refresh:bool,
+}
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
@@ -25,9 +105,15 @@ pub struct Presentation{
  pub translation:[f32;3],pub rotation:[f32;4],pub scale:[f32;3],pub visible:bool,
  #[serde(default="all_sections",skip_serializing_if="is_all_sections")] pub section_mask:u32,
  pub clip:Option<String>,pub seconds:f32,pub tint:[f32;3],pub emission:f32,pub opacity:f32,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub roughness:Option<f32>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub metallic:Option<f32>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub wetness:Option<f32>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub wetness_direct:Option<bool>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend:Option<f32>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend_offset:Option<f32>,
 }
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None}}
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
@@ -36,6 +122,12 @@ impl State {
     let mut pose=current.sample(frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.));
     pose.visible&=frame.physics.pose(id).is_none_or(|b|b.enabled);
     Some(pose)
+ }
+ pub fn material_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
+    self.host().map_or(default,|g|g.material_param(id,default,alpha))
+ }
+ pub fn pass_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
+    self.host().map_or(default,|g|g.pass_param(id,default,alpha))
  }
 }
 use glam::{Quat,Vec3};
@@ -350,6 +442,9 @@ pub struct Stage{
     pub actor_tags:BTreeMap<String,Vec<String>>,
     pub budgets:crate::ResolvedBudgets,
     pub world_emitters:Vec<WorldEmitterSpec>,
+    pub has_gpu:bool,
+    pub gpu_materials:std::collections::BTreeSet<String>,
+    pub gpu_passes:std::collections::BTreeSet<String>,
     /// Evaluable models of the actors linked to physics ragdolls.
     pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
 }
@@ -372,7 +467,10 @@ impl Stage{
         }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),world_emitters,ragdoll_models:crate::physics::animated::prepare(p)}
+        let has_gpu=p.game.gpu.is_some();
+        let gpu_materials=p.game.gpu.as_ref().map(|g|g.materials.iter().map(|m|m.id.clone()).collect()).unwrap_or_default();
+        let gpu_passes=p.game.gpu.as_ref().map(|g|g.passes.iter().map(|p|p.id.clone()).collect()).unwrap_or_default();
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),world_emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -496,6 +594,8 @@ pub struct Arcade{
     pub camera:Lens,pub previous_camera:Lens,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub views:Vec<SeatView>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]pub previous_views:Vec<SeatView>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub render_targets:BTreeMap<String,RenderTargetState>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_render_targets:BTreeMap<String,RenderTargetState>,
     pub controls:BTreeMap<String,i16>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub seat_controls:BTreeMap<u8,BTreeMap<String,i16>>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
@@ -514,6 +614,13 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
     /// Bounded world-space particle emission history (only populated for `space: "world"` emitters).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub emitter_trails:BTreeMap<String,crate::particles::EmitterTrail>,
+    /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub material_params:BTreeMap<String,[f32;4]>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_material_params:BTreeMap<String,[f32;4]>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub pass_params:BTreeMap<String,[f32;4]>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_pass_params:BTreeMap<String,[f32;4]>,
+    /// Deterministic dynamically spawned projected decals.
+    #[serde(default,skip_serializing_if="RuntimeDecals::is_empty")]pub decals:RuntimeDecals,
     /// Presentation-only debug primitives from the last step. Never serialized, hashed or compared.
     #[serde(skip)]pub debug:crate::debug_draw::Layer,
     /// Non-authoritative live simulation budget watermarks for F1 telemetry.
@@ -551,7 +658,11 @@ struct Changes{
     sounds:Vec<Value>,
     rumble:Vec<haptics::Rumble>,
     views:Option<Vec<SeatView>>,
+    render_targets:BTreeMap<String,RenderTargetChange>,
     queries:BTreeMap<String,Value>,
+    materials:BTreeMap<String,Option<[f32;4]>>,
+    passes:BTreeMap<String,Option<[f32;4]>>,
+    decals:Option<decals::DecalChanges>,
     finish:Option<Finish>,
     debug:Option<Value>,
 }
@@ -567,7 +678,7 @@ fn parse_hex_tint(s:&str)->Result<[f32;3]>{
     let linear=|shift:u32|{let c=((hex>>shift)&0xff) as f32/255.;c*c};
     Ok([linear(16),linear(8),linear(0)])
 }
-fn deserialize_tint<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<[f32;3]>,D::Error>{
+pub(super) fn deserialize_tint<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<[f32;3]>,D::Error>{
     struct TintVisitor;
     impl<'de> serde::de::Visitor<'de> for TintVisitor{
         type Value=Option<[f32;3]>;
@@ -597,6 +708,9 @@ fn deserialize_tint<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Op
 fn deserialize_opt_frame<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<Option<String>>,D::Error>{
     Option::<String>::deserialize(d).map(Some)
 }
+pub(super) fn deserialize_nullable<'de,T:Deserialize<'de>,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<Option<T>>,D::Error>{
+    Option::<T>::deserialize(d).map(Some)
+}
 #[derive(Debug,Deserialize,Default)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Change{
@@ -605,7 +719,14 @@ struct Change{
     animation:Option<crate::visual::AnimationChange>,
     translation:Option<[f32;3]>,rotation:Option<[f32;4]>,scale:Option<[f32;3]>,
     visible:Option<bool>,section_mask:Option<u32>,#[serde(deserialize_with="deserialize_tint")]tint:Option<[f32;3]>,clip:Option<String>,seconds:Option<f32>,
-    emission:Option<f32>,opacity:Option<f32>,enabled:Option<bool>,snap:bool,
+    emission:Option<f32>,opacity:Option<f32>,
+    #[serde(default,deserialize_with="deserialize_nullable")]roughness:Option<Option<f32>>,
+    #[serde(default,deserialize_with="deserialize_nullable")]metallic:Option<Option<f32>>,
+    #[serde(default,deserialize_with="deserialize_nullable")]wetness:Option<Option<f32>>,
+    #[serde(default,deserialize_with="deserialize_nullable")]wetness_direct:Option<Option<bool>>,
+    #[serde(default,deserialize_with="deserialize_nullable")]layer_blend:Option<Option<f32>>,
+    #[serde(default,deserialize_with="deserialize_nullable")]layer_blend_offset:Option<Option<f32>>,
+    enabled:Option<bool>,snap:bool,
     #[serde(default,deserialize_with="deserialize_opt_frame")]
     frame:Option<Option<String>>,
     velocity:Option<[f32;3]>,angular_velocity:Option<[f32;3]>,
@@ -649,22 +770,56 @@ impl Presentation{
     pub fn sample(&self,old:&Self,t:f32)->Self{
         if t>=1.||self.visible!=old.visible{return self.clone()}
         let mix=|a,b|Vec3::from_array(a).lerp(Vec3::from_array(b),t).to_array();
+        let opt_lerp=|a:Option<f32>,b:Option<f32>|match (a,b){
+            (Some(a),Some(b))=>Some(a+(b-a)*t),
+            (_,b)=>b,
+        };
         let q=Quat::from_array(old.rotation).slerp(Quat::from_array(self.rotation),t);
         let jumped=self.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|g|g.jumped);
         let sec=if !jumped&&self.clip==old.clip&&self.seconds>=old.seconds{old.seconds+(self.seconds-old.seconds)*t}else{self.seconds};
         Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation:q.to_array(),scale:mix(old.scale,self.scale),
             seconds:sec,tint:mix(old.tint,self.tint),emission:old.emission+(self.emission-old.emission)*t,
-            opacity:old.opacity+(self.opacity-old.opacity)*t,..self.clone()}
+            opacity:old.opacity+(self.opacity-old.opacity)*t,
+            roughness:opt_lerp(old.roughness,self.roughness),
+            metallic:opt_lerp(old.metallic,self.metallic),
+            wetness:opt_lerp(old.wetness,self.wetness),
+            layer_blend:opt_lerp(old.layer_blend,self.layer_blend),
+            layer_blend_offset:opt_lerp(old.layer_blend_offset,self.layer_blend_offset),
+            ..self.clone()}
     }
     fn validate(&self)->Result<()>{
         let ok=|a:&[f32],lo,hi|a.iter().all(|v| (lo..=hi).contains(v));
         if !ok(&self.translation,-10000.,10000.)||!ok(&self.scale,0.0001,1000.)||!ok(&self.tint,0.,64.)||
             !ok(&[self.emission],0.,1e4)||!ok(&[self.opacity],0.,1.)||!ok(&[self.seconds],0.,1e6)||
+            self.roughness.is_some_and(|v|!(0.0..=1.0).contains(&v))||
+            self.metallic.is_some_and(|v|!(0.0..=1.0).contains(&v))||
+            self.wetness.is_some_and(|v|!(0.0..=1.0).contains(&v))||
+            self.layer_blend.is_some_and(|v|!(0.0..=1.0).contains(&v))||
+            self.layer_blend_offset.is_some_and(|v|!(-1.0..=1.0).contains(&v))||
+            (self.layer_blend.is_some()&&self.layer_blend_offset.is_some())||
             !(0.999..=1.001).contains(&Quat::from_array(self.rotation).length_squared())||self.clip.as_ref().is_some_and(|s| s.len()>160){
             return Err("invalid dynamic transform, material or animation value".into())
         }
         Ok(())
     }
+}
+fn apply_visual_material(pose:&mut Presentation,c:&Change)->Result<()>{
+    if c.layer_blend.flatten().is_some()&&c.layer_blend_offset.flatten().is_some(){
+        return Err("cannot set both layerBlend and layerBlendOffset in the same change".into());
+    }
+    if let Some(v)=c.roughness{pose.roughness=v;}
+    if let Some(v)=c.metallic{pose.metallic=v;}
+    if let Some(v)=c.wetness{pose.wetness=v;}
+    if let Some(v)=c.wetness_direct{pose.wetness_direct=v;}
+    if let Some(v)=c.layer_blend{
+        pose.layer_blend=v;
+        if v.is_some(){pose.layer_blend_offset=None;}
+    }
+    if let Some(v)=c.layer_blend_offset{
+        pose.layer_blend_offset=v;
+        if v.is_some(){pose.layer_blend=None;}
+    }
+    Ok(())
 }
 impl Arcade{
     pub fn start(p:&Project,stage:&Stage,config:&Play)->Result<Self>{
@@ -778,8 +933,32 @@ impl Arcade{
         let mut telemetry=crate::BudgetTelemetry::default();
         let (total,active,sleeping,static_b)=physics.body_counts();
         telemetry.record_physics(total,active,sleeping,static_b);
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),debug:Default::default(),telemetry};
+        let mut render_targets=BTreeMap::new();
+        for e in &p.scene.entities{
+            if let Some(rt)=&e.components.render_target{
+                if render_targets.len()>=crate::MAX_RENDER_TARGETS{
+                    return Err(format!("at most {} render targets",crate::MAX_RENDER_TARGETS));
+                }
+                let state=RenderTargetState{
+                    eye:p.position(e),
+                    target:rt.target,
+                    fov:rt.fov,
+                    roll:rt.roll,
+                    near_meters:rt.near_meters,
+                    far_meters:rt.far_meters,
+                    active:rt.active,
+                    cut:true,
+                    exposure:rt.exposure,
+                    every:rt.every,
+                    refresh_serial:0,
+                };
+                state.validate().map_err(|err|format!("{}.RenderTarget: {err}",e.id))?;
+                render_targets.insert(e.id.clone(),state);
+            }
+        }
+        let previous_render_targets=render_targets.clone();
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -1122,6 +1301,7 @@ impl Arcade{
         }
         let pose=self.poses.get_mut(id).ok_or_else(||format!("unknown driver {id}"))?;
         if let Some(v)=c.tint{pose.tint=v}
+        apply_visual_material(pose,&c)?;
         if let Some(v)=c.light{pose.light.as_mut().ok_or("missing Light component")?.edit(v)?}
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
@@ -1222,6 +1402,7 @@ impl Arcade{
         if let Some(v)=c.translation{pose.translation=v}
         if let Some(v)=c.scale{pose.scale=v}
         if let Some(v)=c.tint{pose.tint=v}
+        apply_visual_material(pose,&c)?;
         if let Some(v)=c.light{pose.light.as_mut().ok_or("missing Light component")?.edit(v)?}
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
@@ -1250,6 +1431,123 @@ impl Arcade{
         for a in c.actions{self.physics.apply(id,a)?}
         if c.snap{self.previous.insert(id.to_string(),pose.clone());}
         Ok(())
+    }
+    pub fn material_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
+        let a=alpha.clamp(0.,1.);
+        let cur=self.material_params.get(id).copied().unwrap_or(default);
+        if a>=1.{return cur}
+        let prev=self.previous_material_params.get(id).copied().unwrap_or(default);
+        std::array::from_fn(|k|prev[k]+(cur[k]-prev[k])*a)
+    }
+    pub fn pass_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
+        let a=alpha.clamp(0.,1.);
+        let cur=self.pass_params.get(id).copied().unwrap_or(default);
+        if a>=1.{return cur}
+        let prev=self.previous_pass_params.get(id).copied().unwrap_or(default);
+        std::array::from_fn(|k|prev[k]+(cur[k]-prev[k])*a)
+    }
+    pub(crate) fn validate_gpu_params(&self)->Result<()>{
+        for (kind,limit,map) in [
+            ("materials",crate::graphics::MAX_MATERIALS,&self.material_params),
+            ("materials",crate::graphics::MAX_MATERIALS,&self.previous_material_params),
+            ("passes",crate::graphics::MAX_SCREEN_PASSES,&self.pass_params),
+            ("passes",crate::graphics::MAX_SCREEN_PASSES,&self.previous_pass_params),
+        ]{
+            if map.len()>limit{return Err(format!("{kind}: at most {limit} entries"))}
+            for (k,vals) in map{
+                if !valid_id(k)||vals.iter().any(|x|!x.is_finite()||x.abs()>1.0e6){
+                    return Err(format!("{kind}.{k}: requires a valid ID and four finite parameters within ±1e6"))
+                }
+            }
+        }
+        Ok(())
+    }
+    fn commit_gpu_params(&mut self,stage:&Stage,materials:BTreeMap<String,Option<[f32;4]>>,passes:BTreeMap<String,Option<[f32;4]>>)->Result<()>{
+        self.previous_material_params.clone_from(&self.material_params);
+        for (id,val) in materials{
+            if !valid_id(&id){return Err(format!("materials.{id}: invalid GPU material ID"))}
+            if stage.has_gpu&&!stage.gpu_materials.contains(&id){
+                return Err(format!("materials.{id}: unknown GPU material"));
+            }
+            match val{
+                Some(vals)=>{
+                    if vals.iter().any(|x|!x.is_finite()||x.abs()>1.0e6){
+                        return Err(format!("materials.{id}: parameters must be finite within ±1e6"));
+                    }
+                    self.material_params.insert(id,vals);
+                }
+                None=>{self.material_params.remove(&id);}
+            }
+        }
+        if self.material_params.len()>crate::graphics::MAX_MATERIALS{
+            return Err(format!("materials: at most {} GPU material entries",crate::graphics::MAX_MATERIALS));
+        }
+        self.previous_pass_params.clone_from(&self.pass_params);
+        for (id,val) in passes{
+            if !valid_id(&id){return Err(format!("passes.{id}: invalid GPU pass ID"))}
+            if stage.has_gpu&&!stage.gpu_passes.contains(&id){
+                return Err(format!("passes.{id}: unknown GPU pass"));
+            }
+            match val{
+                Some(vals)=>{
+                    if vals.iter().any(|x|!x.is_finite()||x.abs()>1.0e6){
+                        return Err(format!("passes.{id}: parameters must be finite within ±1e6"));
+                    }
+                    self.pass_params.insert(id,vals);
+                }
+                None=>{self.pass_params.remove(&id);}
+            }
+        }
+        if self.pass_params.len()>crate::graphics::MAX_SCREEN_PASSES{
+            return Err(format!("passes: at most {} GPU pass entries",crate::graphics::MAX_SCREEN_PASSES));
+        }
+        Ok(())
+    }
+    fn commit_render_targets(&mut self,edits:BTreeMap<String,RenderTargetChange>,locked:bool)->Result<()>{
+        if self.render_targets.is_empty()&&edits.is_empty(){
+            self.previous_render_targets.clear();
+            return Ok(());
+        }
+        let mut staged=Vec::with_capacity(edits.len());
+        for (id,change) in edits{
+            let mut next=self.render_targets.get(&id)
+                .ok_or_else(||format!("renderTargets.{id}: unknown RenderTarget entity"))?
+                .clone();
+            next.cut=false;
+            if let Some(v)=change.active{next.active=v}
+            if let Some(v)=change.eye{next.eye=v}
+            if let Some(v)=change.target{next.target=v}
+            if let Some(v)=change.fov{next.fov=v}
+            if let Some(v)=change.roll{next.roll=v}
+            if let Some(v)=change.cut{next.cut=v}
+            if let Some(v)=change.near_meters{next.near_meters=Some(v)}
+            if let Some(v)=change.far_meters{next.far_meters=Some(v)}
+            if let Some(v)=change.exposure{next.exposure=v}
+            if let Some(v)=change.every{next.every=v}
+            if change.refresh{next.refresh_serial=next.refresh_serial.wrapping_add(1)}
+            next.validate().map_err(|e|format!("renderTargets.{id}: {e}"))?;
+            staged.push((id,next));
+        }
+        self.previous_render_targets.clone_from(&self.render_targets);
+        for rt in self.render_targets.values_mut(){rt.cut=false}
+        if !locked{
+            for (id,next) in staged{
+                self.render_targets.insert(id,next);
+            }
+        }
+        Ok(())
+    }
+    /// Interpolated render-to-texture cameras for a display frame `alpha` of the
+    /// way from the previous tick.
+    pub fn render_targets(&self,alpha:f32)->BTreeMap<String,RenderTargetState>{
+        let alpha=alpha.clamp(0.,1.);
+        self.render_targets.iter().map(|(id,cur)|{
+            let state=match self.previous_render_targets.get(id){
+                Some(prev)=>cur.interpolated(prev,alpha),
+                None=>RenderTargetState{cut:true,..cur.clone()},
+            };
+            (id.clone(),state)
+        }).collect()
     }
     fn record_effects(&mut self,stage:&Stage,step:&mut Step,tick:u32,seed:u32,changes:&mut Changes)->Result<()>{
         let locked=self.locks.as_ref().is_some_and(|locks|locks.has("audio"));
@@ -1360,11 +1658,18 @@ impl State{
         game.camera.cut=false;
         if let Some(cam)=changes.camera.take(){cam.validate()?;if !locks.has("camera"){game.camera=cam;}}
         game.commit_views(changes.views.take(),locks.has("camera"))?;
+        game.commit_render_targets(std::mem::take(&mut changes.render_targets),locks.has("camera"))?;
         // A weather lock holds both the current value and any active blend.
         // Explicit run.intervene patches still use the checked setter directly.
         if let Some(w)=changes.weather.take() && !locks.has("weather"){game.set_weather(stage,w)?;}
         if locks.has("audio"){changes.sounds.clear()}
         game.commit_npc(stage,changes.npc.take())?;
+        game.commit_gpu_params(stage,std::mem::take(&mut changes.materials),std::mem::take(&mut changes.passes))?;
+        game.decals.expire(tick);
+        if let Some(dc)=changes.decals.take(){
+            let poses=&game.poses;
+            game.decals.apply(dc,tick,|id|poses.contains_key(id))?;
+        }
         game.call_plugins(stage,tick,self.seed,std::mem::take(&mut changes.plugins))?;
         game.record_effects(stage,&mut step,tick,self.seed,&mut changes)?;
         temp.mark(crate::sdk::Cut::Changes);
@@ -1812,6 +2117,376 @@ mod tests{
         let mut bad=door(&format!("return {{step(f){{return {{joints:{src}}}}}}}"));
         let error=bad.advance(1).unwrap_err();
         assert!(error.contains(expect),"{error}");
+    }
+ }
+ #[test]fn runtime_actor_material_overrides_interpolate_reset_and_keep_digest_stable(){
+    // Unused overrides must not appear in serialized state (preserves State::digest).
+    let mut plain=start("return {step(f){return {actors:{mover:{translation:[f.tick,0,0]}}}}}");
+    plain.advance(3).unwrap();
+    let plain_json=serde_json::to_string(&plain.state).unwrap();
+    for field in ["roughness","metallic","wetness","wetnessDirect","layerBlend","layerBlendOffset","materialParams","passParams","decals","renderTargets"]{
+        assert!(!plain_json.contains(field),"unused field {field} leaked into state JSON");
+    }
+
+    let mut r=start(r#"return {step(f){
+        if(f.tick===1)return {actors:{mover:{roughness:0.2,metallic:0.8,wetness:0.4,wetnessDirect:true,layerBlend:0.2}}}
+        if(f.tick===2)return {actors:{mover:{roughness:0.8,metallic:0.4,wetness:1.0,layerBlend:0.8}}}
+        if(f.tick===3)return {actors:{mover:{layerBlendOffset:-0.5}}}
+        if(f.tick===4)return {actors:{mover:{layerBlendOffset:0.5}}}
+        if(f.tick===5)return {actors:{mover:{roughness:null,metallic:null,wetness:null,wetnessDirect:null,layerBlendOffset:null}}}
+        return {}
+    }}"#);
+    r.step().unwrap();
+    let p1=r.state.presentation("mover",1.).unwrap();
+    assert_eq!(p1.roughness,Some(0.2));
+    assert_eq!(p1.metallic,Some(0.8));
+    assert_eq!(p1.wetness,Some(0.4));
+    assert_eq!(p1.wetness_direct,Some(true));
+    assert_eq!(p1.layer_blend,Some(0.2));
+    assert_eq!(p1.layer_blend_offset,None);
+
+    r.step().unwrap();
+    let mid=r.state.presentation("mover",0.5).unwrap();
+    assert!((mid.roughness.unwrap()-0.5).abs()<1e-5);
+    assert!((mid.metallic.unwrap()-0.6).abs()<1e-5);
+    assert!((mid.wetness.unwrap()-0.7).abs()<1e-5);
+    assert!((mid.layer_blend.unwrap()-0.5).abs()<1e-5);
+    assert_eq!(mid.wetness_direct,Some(true));
+
+    // Setting layerBlendOffset mutually clears layerBlend.
+    r.step().unwrap();
+    let p3=r.state.presentation("mover",1.).unwrap();
+    assert_eq!(p3.layer_blend,None);
+    assert_eq!(p3.layer_blend_offset,Some(-0.5));
+
+    r.step().unwrap();
+    let mid4=r.state.presentation("mover",0.5).unwrap();
+    assert!(mid4.layer_blend_offset.unwrap().abs()<1e-5);
+
+    // Passing null clears overrides back to authored material.
+    let saved=r.recording();
+    r.step().unwrap();
+    let p5=r.state.presentation("mover",1.).unwrap();
+    assert_eq!((p5.roughness,p5.metallic,p5.wetness,p5.wetness_direct,p5.layer_blend,p5.layer_blend_offset),(None,None,None,None,None,None));
+
+    // Replay & restore parity.
+    let end=r.state.digest();
+    r.seek(2).unwrap();r.advance(3).unwrap();assert_eq!(end,r.state.digest());
+    r.restore(&saved).unwrap();r.step().unwrap();assert_eq!(end,r.state.digest());
+
+    // Atomic validation errors leave state untouched.
+    for bad in [
+        "{actors:{mover:{roughness:-0.1}}}",
+        "{actors:{mover:{roughness:1.1}}}",
+        "{actors:{mover:{metallic:1.2}}}",
+        "{actors:{mover:{wetness:-0.2}}}",
+        "{actors:{mover:{layerBlend:1.5}}}",
+        "{actors:{mover:{layerBlendOffset:-1.5}}}",
+        "{actors:{mover:{layerBlendOffset:1.5}}}",
+        "{actors:{mover:{layerBlend:0.5,layerBlendOffset:0.2}}}",
+    ]{
+        let mut t=start(&format!("return {{step(f){{return f.tick===1?{{state:{{ok:1}}}}:{bad}}}}}"));
+        t.step().unwrap();
+        let d=t.state.digest();
+        assert!(t.step().is_err(),"expected error for {bad}");
+        assert_eq!(t.state.digest(),d);
+    }
+ }
+ #[test]fn sdk_visual_material_overrides_and_projection(){
+    let mut p=fixtures::example();
+    p.game.armies.clear();p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.game.play=Some(serde_json::from_value(json!({
+        "sdk":{
+            "version":1,
+            "actorView":{"fields":["translation","roughness","metallic","wetness","wetnessDirect","layerBlend","layerBlendOffset"]},
+            "behaviors":{
+                "mat":{
+                    "script":"mat.psy",
+                    "read":["Visual"],
+                    "write":["Visual"],
+                    "hooks":["onTick"],
+                    "state":{"type":"object","properties":{
+                        "seenR":{"type":"number"},
+                        "seenWd":{"type":"boolean"},
+                        "seenLbo":{"type":"number"}
+                    }}
+                }
+            }
+        }
+    })).unwrap());
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
+      "entities":[
+        {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"mover","name":"Actor","components":{"Driver":{"bindings":{"m":{"module":"mat"}}}}}
+      ]})).unwrap();
+    let world_src=r#"return {step(f){
+        const a=f.actors.mover
+        return {state:{tick:f.tick,r:a.roughness??null,m:a.metallic??null,wd:a.wetnessDirect??null,lb:a.layerBlend??null,lbo:a.layerBlendOffset??null}}
+    }}"#;
+    let beh_src=r#"return {onTick(c){
+        if(c.tick===1){c.change(c.me,{roughness:0.25,metallic:0.9,wetness:0.75,wetnessDirect:true,layerBlendOffset:0.4})}
+        if(c.tick===2){
+            const v=c.read(c.me,"Visual")
+            c.state={seenR:v.roughness,seenWd:v.wetnessDirect,seenLbo:v.layerBlendOffset}
+            c.change(c.me,{roughness:null,layerBlend:0.6})
+        }
+    }}"#;
+    p.scripts.insert(p.game.rules.clone(),world_src.into());
+    p.scripts.insert("mat.psy".into(),beh_src.into());
+    let code=cook_rules(&crate::sdk::link(&p,&p.scripts[&p.game.rules]).unwrap()).unwrap();
+    let mut r=Run::new(&p,&code,119,0).unwrap();
+    r.step().unwrap();
+    let pose1=r.state.presentation("mover",1.).unwrap();
+    assert_eq!(pose1.roughness,Some(0.25));
+    assert_eq!(pose1.metallic,Some(0.9));
+    assert_eq!(pose1.wetness,Some(0.75));
+    assert_eq!(pose1.wetness_direct,Some(true));
+    assert_eq!(pose1.layer_blend_offset,Some(0.4));
+    r.step().unwrap();
+    let st=&r.state.host().unwrap().state;
+    assert_eq!(st["r"],json!(0.25));
+    assert_eq!(st["wd"],json!(true));
+    assert!((st["lbo"].as_f64().unwrap()-0.4).abs()<1e-6,"{st}");
+    let pose2=r.state.presentation("mover",1.).unwrap();
+    assert_eq!(pose2.roughness,None);
+    assert_eq!(pose2.layer_blend,Some(0.6));
+    assert_eq!(pose2.layer_blend_offset,None);
+    r.step().unwrap();
+    let st3=&r.state.host().unwrap().state;
+    assert_eq!(st3["r"],Value::Null);
+    assert!((st3["lb"].as_f64().unwrap()-0.6).abs()<1e-6,"{st3}");
+    assert_eq!(st3["lbo"],Value::Null);
+    let saved=r.recording();
+    let d=r.state.digest();
+    r.seek(0).unwrap();r.advance(3).unwrap();assert_eq!(r.state.digest(),d);
+    r.restore(&saved).unwrap();assert_eq!(r.state.digest(),d);
+ }
+ #[test]fn dynamic_gpu_material_and_pass_params_validate_interpolate_and_emit_uniforms(){
+    let mut p=fixtures::example();
+    p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
+      "entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"mover","name":"Actor","components":{"Driver":{},"Visual":{"kind":"box"}}}
+      ]})).unwrap();
+    let no_gpu_sim=p.simulation_id();
+    let graph:crate::graphics::Graph=serde_json::from_value(json!({
+        "version":1,
+        "budget":{"width":512,"height":512,"bytes":16777216,"operationsPerPixel":256},
+        "materials":[{
+            "id":"pulse",
+            "entities":["mover"],
+            "params":[0.25,0.5,0.75,1.0],
+            "source":"return SurfaceOutput(p.params.rgb, p.params.w, p.metallic, vec3f(0.));"
+        }],
+        "passes":[{
+            "id":"tint",
+            "stage":"post",
+            "inputs":["scene"],
+            "output":"tinted",
+            "params":[1.0,1.0,1.0,0.0],
+            "source":"return p.color * p.params.rgb;"
+        }]
+    })).unwrap();
+    graph.check_project(&p).unwrap();
+    let mat_src=graph.apply_materials("// authored surface evaluation");
+    assert!(mat_src.contains("f.material_params[0]"),"{mat_src}");
+    assert!(!mat_src.contains("0.25"),"params must come from Frame uniform, not baked literals");
+    let pass_src=graph.passes[0].wgsl(0);
+    assert!(pass_src.contains("f.pass_params[0]"),"{pass_src}");
+    assert!(!pass_src.contains("vec4f(1.0"),"pass params must come from Frame uniform");
+
+    p.game.gpu=Some(graph.clone());
+    assert_ne!(p.simulation_id(),no_gpu_sim);
+    let mut p2=p.clone();
+    p2.game.gpu.as_mut().unwrap().materials[0].id="pulse2".into();
+    assert_ne!(p2.simulation_id(),p.simulation_id());
+
+    let src=r#"return {step(f){
+        if(f.tick===1)return {materials:{pulse:[1,2,3,4]},passes:{tint:[0.5,0.25,0,1]}}
+        if(f.tick===2)return {materials:{pulse:[3,4,5,6]},passes:{tint:[1.5,0.75,0,1]}}
+        if(f.tick===3)return {materials:{pulse:null}}
+        return {}
+    }}"#;
+    p.scripts.insert(p.game.rules.clone(),src.into());
+    let mut r=Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap();
+    r.step().unwrap();
+    assert_eq!(r.state.material_param("pulse",[0.25,0.5,0.75,1.0],1.),[1.,2.,3.,4.]);
+    assert_eq!(r.state.pass_param("tint",[1.,1.,1.,0.],1.),[0.5,0.25,0.,1.]);
+    r.step().unwrap();
+    assert_eq!(r.state.material_param("pulse",[0.25,0.5,0.75,1.0],0.5),[2.,3.,4.,5.]);
+    assert_eq!(r.state.pass_param("tint",[1.,1.,1.,0.],0.5),[1.,0.5,0.,1.]);
+    let saved=r.recording();
+    r.step().unwrap();
+    assert_eq!(r.state.material_param("pulse",[0.25,0.5,0.75,1.0],1.),[0.25,0.5,0.75,1.0]);
+    let end=r.state.digest();
+    r.seek(0).unwrap();r.advance(3).unwrap();assert_eq!(r.state.digest(),end);
+    r.restore(&saved).unwrap();r.step().unwrap();assert_eq!(r.state.digest(),end);
+
+    // Unknown GPU IDs and out-of-range values fail atomically.
+    for bad in [
+        "{materials:{unknown:[1,2,3,4]}}",
+        "{passes:{unknown:[1,2,3,4]}}",
+        "{materials:{pulse:[2000000,0,0,0]}}",
+    ]{
+        let mut bp=p.clone();
+        let bsrc=format!("return {{step(){{return {bad}}}}}");
+        bp.scripts.insert(bp.game.rules.clone(),bsrc.clone());
+        let mut br=Run::new(&bp,&cook_rules(&bsrc).unwrap(),119,0).unwrap();
+        let d=br.state.digest();
+        assert!(br.step().is_err(),"expected error for {bad}");
+        assert_eq!(br.state.digest(),d);
+    }
+ }
+ #[test]fn runtime_decals_spawn_update_expire_attach_evict_and_replay(){
+    let mut r=start(r##"return {step(f){
+        if(f.tick===1)return {decals:{spawn:[
+            {translation:[1,0,2],size:[2,1,2],color:"#ff8000",ttlTicks:4,fadeTicks:2,shape:"disc"},
+            {id:"scorch",translation:[0,0.5,0],size:[1,0.5,1],color:[0.1,0.2,0.3],attach:"mover",roughness:0.8}
+        ]}}
+        if(f.tick===2)return {decals:{set:{scorch:{opacity:0.6,roughness:null,translation:[0.5,0.5,0]}}}}
+        if(f.tick===6)return {decals:{remove:["scorch"]}}
+        if(f.tick===7)return {decals:{spawn:[{id:"temp",size:[1,1,1]}]}}
+        if(f.tick===8)return {decals:{clear:true}}
+        return {}
+    }}"##);
+    r.step().unwrap();
+    {
+        let dec=&r.state.host().unwrap().decals;
+        assert_eq!(dec.items.len(),2);
+        assert!(dec.items.contains_key("_d0"));
+        assert!(dec.items.contains_key("scorch"));
+        assert_eq!(dec.items["_d0"].born_tick,1);
+        assert_eq!(dec.items["_d0"].shape,"disc");
+        assert_eq!(dec.items["scorch"].attach.as_deref(),Some("mover"));
+    }
+    r.step().unwrap();
+    {
+        let s=&r.state.host().unwrap().decals.items["scorch"];
+        assert_eq!(s.opacity,0.6);
+        assert_eq!(s.roughness,None);
+        assert_eq!(s.translation,[0.5,0.5,0.]);
+    }
+    // At tick 4 (born_tick=1, ttl=4 => expires at tick 5), _d0 is still alive.
+    r.advance(2).unwrap();
+    assert!(r.state.host().unwrap().decals.items.contains_key("_d0"));
+    // At tick 5, _d0 expires deterministically.
+    r.step().unwrap();
+    assert!(!r.state.host().unwrap().decals.items.contains_key("_d0"));
+    assert!(r.state.host().unwrap().decals.items.contains_key("scorch"));
+    // Tick 6 removes scorch; tick 7 spawns temp; tick 8 clears while keeping monotonic serial.
+    r.step().unwrap();
+    assert!(r.state.host().unwrap().decals.items.is_empty());
+    let saved=r.recording();
+    r.advance(2).unwrap();
+    assert!(r.state.host().unwrap().decals.items.is_empty());
+    assert!(r.state.host().unwrap().decals.serial>=3);
+    let end=r.state.digest();
+    r.seek(0).unwrap();r.advance(8).unwrap();assert_eq!(r.state.digest(),end);
+    r.restore(&saved).unwrap();r.advance(2).unwrap();assert_eq!(r.state.digest(),end);
+
+    // Ring eviction past MAX_RUNTIME_DECALS (256) evicts oldest deterministically.
+    let mut ring=start(r#"return {step(f){
+        const batch=[]
+        for(let i=0;i<30;i++){batch.push({translation:[f.tick,0,i],size:[1,1,1]})}
+        return {decals:{spawn:batch}}
+    }}"#);
+    ring.advance(9).unwrap(); // 270 spawned -> 256 retained, oldest 14 (_d0.._d13) evicted!
+    let dec=&ring.state.host().unwrap().decals;
+    assert_eq!(dec.items.len(),MAX_RUNTIME_DECALS);
+    assert_eq!(dec.serial,270);
+    assert!(!dec.items.contains_key("_d0"));
+    assert!(!dec.items.contains_key("_d13"));
+    assert!(dec.items.contains_key("_d14"));
+    assert!(dec.items.contains_key("_d269"));
+    let ring_digest=ring.state.digest();
+    ring.seek(0).unwrap();ring.advance(9).unwrap();
+    assert_eq!(ring.state.digest(),ring_digest);
+
+    // Atomic validation errors.
+    for bad in [
+        "{decals:{spawn:[{size:[0,1,1]}]}}",
+        "{decals:{spawn:[{size:[1,1,1],shape:'star'}]}}",
+        "{decals:{spawn:[{size:[1,1,1],attach:'nobody'}]}}",
+        "{decals:{spawn:[{size:[1,1,1],ttlTicks:0}]}}",
+        "{decals:{set:{missing:{opacity:0.5}}}}",
+        "{decals:{spawn:Array.from({length:65},()=>({size:[1,1,1]}))}}",
+    ]{
+        let mut t=start(&format!("return {{step(){{return {bad}}}}}"));
+        let d=t.state.digest();
+        assert!(t.step().is_err(),"expected error for {bad}");
+        assert_eq!(t.state.digest(),d);
+    }
+ }
+ #[test]fn render_targets_runtime_interpolation_refresh_and_replay(){
+    let src=r#"return {step(f){
+        if(f.tick===1)return {renderTargets:{cctv:{eye:[10,4,0],target:[0,2,0],fov:40,roll:0.2,exposure:2.0,every:0,refresh:true}}}
+        if(f.tick===2)return {renderTargets:{cctv:{eye:[20,6,0],target:[0,4,0],fov:20,roll:0.4,cut:false}}}
+        if(f.tick===3)return {renderTargets:{cctv:{eye:[0,1,0],cut:true,active:false}}}
+        return {}
+    }}"#;
+    let mut p=crate::fixtures::example();
+    p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+    p.kits.clear();p.game.requirements.clear();
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"cctv","name":"CCTV","components":{
+            "Transform":{"translation":[0,4,0]},
+            "RenderTarget":{"target":[0,0,0],"fov":60,"roll":0,"exposure":1.0,"every":1}
+        }}
+    ]})).unwrap();
+    p.scripts.insert(p.game.rules.clone(),src.into());
+    let mut r=Run::new(&p,&cook_rules(src).unwrap(),42,0).unwrap();
+    // Initialized from scene Transform + RenderTarget defaults.
+    let init=r.state.host().unwrap().render_targets(1.0);
+    assert_eq!(init["cctv"].eye,[0.,4.,0.]);
+    assert_eq!(init["cctv"].fov,60.);
+    assert_eq!(init["cctv"].refresh_serial,0);
+
+    // Tick 1 updates eye/target/fov/roll/exposure/every and increments refresh_serial.
+    r.advance(1).unwrap();
+    let mid1=r.state.host().unwrap().render_targets(0.5);
+    assert!((mid1["cctv"].eye[0]-5.).abs()<1e-5);
+    assert!((mid1["cctv"].fov-50.).abs()<1e-5);
+    assert_eq!(mid1["cctv"].refresh_serial,1);
+    assert_eq!(mid1["cctv"].every,0);
+
+    // Tick 2 smoothly interpolates from tick 1 to tick 2 at alpha=0.5.
+    r.advance(1).unwrap();
+    let mid2=r.state.host().unwrap().render_targets(0.5);
+    assert!((mid2["cctv"].eye[0]-15.).abs()<1e-5);
+    assert!((mid2["cctv"].eye[1]-5.).abs()<1e-5);
+    assert!((mid2["cctv"].target[1]-3.).abs()<1e-5);
+    assert!((mid2["cctv"].fov-30.).abs()<1e-5);
+    assert!((mid2["cctv"].roll-0.3).abs()<1e-5);
+    assert!((mid2["cctv"].exposure-2.0).abs()<1e-5);
+    assert_eq!(mid2["cctv"].refresh_serial,1);
+
+    // Tick 3 with cut=true snaps without interpolation and sets active=false.
+    let saved=r.recording();
+    r.advance(1).unwrap();
+    let mid3=r.state.host().unwrap().render_targets(0.25);
+    assert_eq!(mid3["cctv"].eye,[0.,1.,0.]);
+    assert!(mid3["cctv"].cut);
+    assert!(!mid3["cctv"].active);
+    let end_digest=r.state.digest();
+    r.restore(&saved).unwrap();
+    r.advance(1).unwrap();
+    assert_eq!(r.state.digest(),end_digest);
+
+    // Bad renderTargets edits fail atomically with clear paths.
+    for bad_src in [
+        "return {step(){return {renderTargets:{missing:{fov:30}}}}}",
+        "return {step(){return {renderTargets:{cctv:{fov:2}}}}}",
+        "return {step(){return {renderTargets:{cctv:{exposure:0}}}}}",
+        "return {step(){return {renderTargets:{cctv:{every:99}}}}}",
+    ]{
+        let mut bad_p=p.clone();
+        bad_p.scripts.insert(bad_p.game.rules.clone(),bad_src.into());
+        let mut bad_r=Run::new(&bad_p,&cook_rules(bad_src).unwrap(),42,0).unwrap();
+        assert!(bad_r.advance(1).is_err(),"expected error for {bad_src}");
     }
  }
 }

@@ -115,12 +115,13 @@ impl Graph {
         let common = include_str!("../../../player/src/shaders/global.wgsl");
         if !self.materials.is_empty() {
             use crate::extension_gpu::illumination::{NATIVE_LOCAL,NATIVE_SUN};
+            let trace = include_str!("../../../player/src/shaders/trace.wgsl");
             let material =
                 self.apply_materials(include_str!("../../../player/src/shaders/main.wgsl"));
-            compile(&[common, NATIVE_LOCAL, NATIVE_SUN, &material].join("\n"))?;
+            compile(&[common, NATIVE_LOCAL, NATIVE_SUN, trace, &material].join("\n"))?;
         }
-        for p in &self.passes {
-            compile(&[common, &p.wgsl()].join("\n")).map_err(|e| format!("{}: {e}", p.id))?;
+        for (i, p) in self.passes.iter().enumerate() {
+            compile(&[common, &p.wgsl(i)].join("\n")).map_err(|e| format!("{}: {e}", p.id))?;
         }
         Ok(
             json!({"valid":true,"version":1,"stages":stages,"budget":b,"scratchBytes":self.storage_bytes(b.width,b.height),"allocationPlan":self.schedule(b.width,b.height),

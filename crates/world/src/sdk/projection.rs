@@ -83,6 +83,12 @@ impl ActorView {
                         | "tint"
                         | "emission"
                         | "opacity"
+                        | "roughness"
+                        | "metallic"
+                        | "wetness"
+                        | "wetnessDirect"
+                        | "layerBlend"
+                        | "layerBlendOffset"
                         | "data"
                         | "velocity"
                         | "angularVelocity"
@@ -171,6 +177,12 @@ impl ActorView {
                                 | "tint"
                                 | "emission"
                                 | "opacity"
+                                | "roughness"
+                                | "metallic"
+                                | "wetness"
+                                | "wetnessDirect"
+                                | "layerBlend"
+                                | "layerBlendOffset"
                                 | "data"
                         )
                     })
@@ -192,6 +204,42 @@ impl ActorView {
                     "tint" => json!(pose.tint),
                     "emission" => json!(pose.emission),
                     "opacity" => json!(pose.opacity),
+                    "roughness" => {
+                        if let Some(v) = pose.roughness {
+                            value[field] = json!(v);
+                        }
+                        continue;
+                    }
+                    "metallic" => {
+                        if let Some(v) = pose.metallic {
+                            value[field] = json!(v);
+                        }
+                        continue;
+                    }
+                    "wetness" => {
+                        if let Some(v) = pose.wetness {
+                            value[field] = json!(v);
+                        }
+                        continue;
+                    }
+                    "wetnessDirect" => {
+                        if let Some(v) = pose.wetness_direct {
+                            value[field] = json!(v);
+                        }
+                        continue;
+                    }
+                    "layerBlend" => {
+                        if let Some(v) = pose.layer_blend {
+                            value[field] = json!(v);
+                        }
+                        continue;
+                    }
+                    "layerBlendOffset" => {
+                        if let Some(v) = pose.layer_blend_offset {
+                            value[field] = json!(v);
+                        }
+                        continue;
+                    }
                     "data" => spec.data.clone(),
                     _ => unreachable!("only called for validated pose fields"),
                 }

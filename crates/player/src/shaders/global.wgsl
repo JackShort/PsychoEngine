@@ -94,6 +94,9 @@ struct Frame {
     cloud_shadow_v:vec4f,// orthographic sun-aligned shadow projection V row
     clip_planes:vec4f,   // near, far, 1/near, 1/far (metres, Reverse-Z)
     camera_dir:vec4f,    // unit-axial view center ray xyz, directed clip flag w
+    material_params:array<vec4f,4>, // per-tick runtime game.gpu.materials[].params
+    pass_params:array<vec4f,4>,     // per-tick runtime game.gpu.passes[].params
+    rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

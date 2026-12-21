@@ -2063,3 +2063,1045 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
         foliage_rain_dry[0], foliage_rain_wet[0]
     );
 }
+
+#[test]
+fn runtime_material_overrides_pack_meta1_without_corrupting_joints_and_update_gi_albedo() {
+    let p = project(
+        json!([{"id":"rig","name":"Rig","components":{"Driver":{},"Visual":{"kind":"model","asset":"rig"}}}]),
+    );
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "rig");
+    m.visuals.slots = vec![0];
+    let model = &mut m.visuals.models[0];
+    model.pieces[0].skin = Some(0);
+    model.pieces[0].material.roughness = 0.7;
+    model.pieces[0].material.metallic = 0.1;
+    model.pieces[0].material.color = [0.8, 0.8, 0.8, 1.0];
+    model.pieces[0].material.average = [1.0, 1.0, 1.0];
+    model.rig.nodes.push(Node::default());
+    model.rig.skins.push(Skin {
+        joints: vec![0],
+        inverse: vec![Mat4::IDENTITY.to_cols_array()],
+    });
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+
+    // 1. Default presentation keeps upper 12 bits of meta[1] strictly zero (bit-identical to legacy).
+    plan.extract(&m.visuals, &camera(), 0., true, false, 32, None, |_| {
+        Some(Presentation::default())
+    });
+    assert_eq!(plan.instances[0].meta[1], 1);
+    let base_gi_albedo = plan.proxies[0].albedo[0];
+
+    // 2. Full override in direct weight mode packs all 12 upper bits without corrupting joint base 1,
+    //    and applies metallic before GI proxy albedo computation.
+    let weight_state = Presentation {
+        roughness: Some(0.25),
+        metallic: Some(1.0),
+        wetness: Some(0.5),
+        wetness_direct: Some(true),
+        layer_blend: Some(0.5),
+        ..Default::default()
+    };
+    plan.extract(&m.visuals, &camera(), 0., true, false, 32, None, |_| {
+        Some(weight_state.clone())
+    });
+    let inst = plan.instances[0];
+    assert_eq!(inst.meta[1] & JOINT_MASK, 1, "joint base must stay intact");
+    let flags = inst.meta[1] >> 20;
+    assert_eq!(flags & 0xff, 128, "layer_blend=0.5 encodes 1 + round(0.5*254) = 128");
+    assert_ne!(flags & MAT_ROUGH_OVERRIDE, 0);
+    assert_ne!(flags & MAT_METAL_OVERRIDE, 0);
+    assert_ne!(flags & MAT_WETNESS_DIRECT, 0);
+    assert_ne!(flags & MAT_LAYER_BLEND_WEIGHT, 0);
+    assert!((inst.response.x - 0.25).abs() < 1e-6);
+    assert!((inst.response.y - 1.0).abs() < 1e-6);
+    assert_eq!(inst.meta[0] >> 24, 128);
+    // Metallic 1.0 dims GI diffuse proxy albedo by (1 - 1.0 * 0.25) vs 0.1 -> (1 - 0.1 * 0.25).
+    assert!(
+        plan.proxies[0].albedo[0] < base_gi_albedo * 0.82,
+        "expected metallic override to reduce GI proxy albedo: base={base_gi_albedo} now={}",
+        plan.proxies[0].albedo[0]
+    );
+
+    // 3. Offset mode clears bit 31 and encodes signed [-1, +1] around 128.
+    let offset_state = Presentation {
+        layer_blend_offset: Some(-0.5),
+        ..Default::default()
+    };
+    plan.extract(&m.visuals, &camera(), 0., true, false, 32, None, |_| {
+        Some(offset_state.clone())
+    });
+    let off_flags = plan.instances[0].meta[1] >> 20;
+    assert_eq!(plan.instances[0].meta[1] & JOINT_MASK, 1);
+    assert_eq!(off_flags & MAT_LAYER_BLEND_WEIGHT, 0);
+    assert_eq!(off_flags & 0xff, 65, "offset -0.5 encodes round(-0.5*127 + 128) = 65");
+
+    // 4. High 20-bit joint indices survive bit packing intact.
+    let high_packed = pack_joints_material(0x000a_bcde, 0x0fff);
+    assert_eq!(high_packed & JOINT_MASK, 0x000a_bcde);
+    assert_eq!(high_packed >> 20, 0x0fff);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
+    use crate::gpu::{buf, group, sample, tex, upload};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::Duration;
+    use wgpu as w;
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn wait<F: std::future::Future>(d: Option<&w::Device>, f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            if let Some(dev) = d {
+                let _ = dev.poll(w::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_millis(4)),
+                });
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    let instance = w::Instance::default();
+    let Ok(adapter) = wait(
+        None,
+        instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }),
+    ) else {
+        eprintln!("[visual_tests] skipping GPU runtime material test: no adapter available");
+        return;
+    };
+    let Ok((d, q)) = wait(
+        None,
+        adapter.request_device(&w::DeviceDescriptor {
+            label: Some("runtime material overrides GPU test"),
+            ..Default::default()
+        }),
+    ) else {
+        return;
+    };
+
+    // Compile production shaders with custom material #0 reading f.material_params[0].
+    let custom_graph: world::graphics::Graph = serde_json::from_value(json!({
+        "version": 1,
+        "budget": {"width": 64, "height": 64, "bytes": 1048576, "operationsPerPixel": 128},
+        "materials": [{
+            "id": "dyn_mat",
+            "entities": ["quad"],
+            "params": [0.1, 0.2, 0.3, 0.4],
+            "source": "return SurfaceOutput(p.params.rgb, p.params.w, p.metallic, vec3f(0.));"
+        }]
+    }))
+    .unwrap();
+    let src = crate::materials::link_virtual(
+        crate::materials::link(custom_graph.apply_materials(include_str!("shaders/main.wgsl")), false),
+        false,
+    );
+    let linked = crate::gpu::shader_source::link(&src, true);
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("main.wgsl runtime materials test"),
+        source: w::ShaderSource::Wgsl(linked.into()),
+    });
+    let formats = [w::TextureFormat::Rgba32Float, w::TextureFormat::Rgba16Float];
+    let depth_pipe = crate::gpu::raster(&d, &module, "visual_depth", Some("solid_depth"), &formats, true);
+    let model_pipe = crate::gpu::forward_surface(&d, &module, "visual", "model_surface", &formats, crate::gpu::ForwardFeatures::default());
+    let deep_pipe = crate::gpu::forward_surface(&d, &module, "visual", "deep_surface", &formats, crate::gpu::ForwardFeatures::default());
+
+    let size = 32u32;
+    let color_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("rt mat color"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba32Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let motion_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("rt mat motion"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba16Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("rt mat depth"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: crate::gpu::DEPTH,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+
+    let make_tex = |fmt: w::TextureFormat, layers: &[[u8; 4]]| {
+        let count = layers.len() as u32;
+        let t = d.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: count },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: fmt,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        if fmt != w::TextureFormat::Depth32Float {
+            for (layer, bytes) in layers.iter().enumerate() {
+                q.write_texture(
+                    w::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: w::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: w::TextureAspect::All },
+                    bytes,
+                    w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                    w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+            }
+        }
+        let dim = if count > 1 { w::TextureViewDimension::D2Array } else { w::TextureViewDimension::D2 };
+        t.create_view(&w::TextureViewDescriptor { dimension: Some(dim), ..Default::default() })
+    };
+
+    let sun_pair = make_tex(w::TextureFormat::Depth32Float, &[[0; 4]; 4]);
+    let sun_distant = make_tex(w::TextureFormat::Depth32Float, &[[0; 4]; 2]);
+    let local_depth = make_tex(w::TextureFormat::Depth32Float, &[[0; 4]; 2]);
+    let white = [255u8, 255, 255, 255];
+    let noise_view = make_tex(w::TextureFormat::Rgba8Unorm, &[white]);
+    // Layer 0: base red surface (rough=0.8, metal=0.2 in ORM).
+    // Layer 1: relief map (occ=1.0, mask g=181 -> 0.504 linear, height a=51 -> 0.2).
+    // Layer 2: second layer blue surface (rough=0.5, metal=0.0).
+    let mat_rgb = make_tex(w::TextureFormat::Rgba8Unorm, &[[255, 0, 0, 255], [255, 181, 255, 51], [0, 0, 255, 255]]);
+    let mat_orm = make_tex(w::TextureFormat::Rgba8Unorm, &[[128, 128, 204, 51], [128, 128, 0, 0], [128, 128, 128, 0]]);
+    let sky_view = make_tex(w::TextureFormat::Rgba8Unorm, &[[64, 96, 140, 255]]);
+    let local_rad = make_tex(w::TextureFormat::Rgba8Unorm, &[[0; 4]; 2]);
+    let light_profiles = make_tex(w::TextureFormat::Rgba8Unorm, &[white, white]);
+    let cloud_shadow = make_tex(w::TextureFormat::Rgba8Unorm, &[white]);
+
+    let tile_sampler = d.create_sampler(&w::SamplerDescriptor { mag_filter: w::FilterMode::Linear, min_filter: w::FilterMode::Linear, ..Default::default() });
+    let shadow_sampler = d.create_sampler(&w::SamplerDescriptor { compare: Some(w::CompareFunction::GreaterEqual), mag_filter: w::FilterMode::Linear, min_filter: w::FilterMode::Linear, ..Default::default() });
+
+    let storage_zero = |bytes: usize| empty(&d, "zero storage", B::STORAGE, bytes);
+    let uniform_zero = |bytes: usize| empty(&d, "zero uniform", B::UNIFORM, bytes);
+    let probes_buf = storage_zero(256);
+    let lights_buf = storage_zero(256);
+    let nodes_buf = storage_zero(256);
+    // Cluster buffer holding relief link table for slot 0 -> relief slot 1, second layer slot 2.
+    let mut cluster_words = vec![0u32; crate::lighting::clusters::WORDS + crate::decals::WORDS];
+    let link_base = crate::lighting::clusters::WORDS + crate::decals::GRID_WORDS + crate::decals::MAX * crate::decals::ROW_WORDS;
+    // relief=slot1(+1=2), height=0, second=slot2(+1=3), follow=15, sharpness=0.
+    cluster_words[link_base] = 2u32 | (3u32 << 16) | (15u32 << 24);
+    let clusters_buf = upload(&d, "clusters", B::STORAGE, &cluster_words);
+
+    let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
+    let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
+    let mut surfaces_data = [[0f32; 4]; 128];
+    for slot in 0..3 {
+        surfaces_data[slot] = [1.0, 0.0, 0.0, 1.0];
+    }
+    let surfaces_buf = upload(&d, "surfaces", B::UNIFORM, &surfaces_data);
+    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
+    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
+
+    let verts = [
+        ModelVertex::new(vec3(-2.0, -2.0, 0.0), Vec3::Z, vec2(0., 0.)),
+        ModelVertex::new(vec3(2.0, -2.0, 0.0), Vec3::Z, vec2(1., 0.)),
+        ModelVertex::new(vec3(2.0, 2.0, 0.0), Vec3::Z, vec2(1., 1.)),
+        ModelVertex::new(vec3(-2.0, -2.0, 0.0), Vec3::Z, vec2(0., 0.)),
+        ModelVertex::new(vec3(2.0, 2.0, 0.0), Vec3::Z, vec2(1., 1.)),
+        ModelVertex::new(vec3(-2.0, 2.0, 0.0), Vec3::Z, vec2(0., 1.)),
+    ];
+    let vbuf = upload(&d, "quad verts", B::VERTEX, &verts);
+    let id_buf = upload(&d, "inst ids", B::VERTEX, &[0u32]);
+    let ibuf = empty(&d, "inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>());
+
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
+    let make_color_bg = |pipe: &w::RenderPipeline| {
+        group(
+            &d,
+            pipe,
+            &[
+                buf(0, &frame_buf),
+                tex(39, &sun_pair),
+                sample(3, &shadow_sampler),
+                tex(37, &sun_distant),
+                buf(28, &lights_buf),
+                buf(29, &clusters_buf),
+                buf(6, &probes_buf),
+                tex(8, &noise_view),
+                sample(9, &tile_sampler),
+                tex(10, &mat_rgb),
+                tex(11, &mat_orm),
+                buf(12, &surfaces_buf),
+                buf(13, &nodes_buf),
+                tex(22, &sky_view),
+                sample(23, &tile_sampler),
+                tex(32, &local_rad),
+                tex(33, &local_depth),
+                buf(44, &lamp_book_buf),
+                tex(45, &light_profiles),
+                buf(46, &lamp_tables_buf),
+                tex(47, &cloud_shadow),
+                sample(34, &shadow_sampler),
+                buf(14, &joints_buf),
+                buf(15, &ibuf),
+                buf(26, &deltas_buf),
+            ],
+        )
+    };
+    let bind_model = make_color_bg(&model_pipe);
+    let bind_deep = make_color_bg(&deep_pipe);
+
+    let eye = vec3(0.0, 0.0, 4.0);
+    let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+    let proj = crate::lens::perspective_reverse_z(std::f32::consts::FRAC_PI_3, 1.0, 0.1, 100.0);
+    let clip = proj * view;
+
+    let render = |use_deep: bool, debug_mode: u32, inst: Object, mat_param0: Vec4, custom_tag: u32| -> [f32; 4] {
+        let mut fr = crate::lighting::Frame::default();
+        fr.clip = clip;
+        fr.previous = clip;
+        fr.eye = eye.extend(0.0);
+        fr.view = vec4(0., 0., -1., 0.);
+        fr.screen = vec4(size as f32, size as f32, 1.0, 0.0);
+        fr.lens = vec4(size as f32, 0.1, 100.0, 1.0);
+        fr.sun = vec3(0.15, 0.15, 0.977).normalize().extend(1.0);
+        fr.direct = vec4(6.0, 6.0, 6.0, 1.0);
+        fr.zenith = vec4(0.25, 0.3, 0.4, 1.0);
+        fr.sky = vec4(1.0, 0.0, 0.0, 0.0);
+        fr.storm = Vec4::ZERO; // Dry weather (storm.z == 0)
+        fr.shading = [crate::quality::LAYER_BLEND, 0, 0, 0];
+        fr.decal = [
+            crate::decals::LEVELS as u32,
+            crate::lighting::clusters::WORDS as u32,
+            (crate::lighting::clusters::WORDS + crate::decals::GRID_WORDS) as u32,
+            0,
+        ];
+        fr.material_ids = [[u32::MAX; 4]; 4];
+        fr.material_ids[0][0] = custom_tag;
+        fr.material_params[0] = mat_param0;
+        fr.settings = [0, 0, debug_mode, 0];
+        fr.grid0 = vec4(1000.0, 1000.0, 1000.0, 10.0);
+        fr.dims0 = [2, 2, 2, 0];
+        q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
+        q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
+
+        let color_view = color_tex.create_view(&Default::default());
+        let motion_view = motion_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("rt mat depth"),
+                color_attachments: &[
+                    Some(w::RenderPassColorAttachment { view: &color_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                    Some(w::RenderPassColorAttachment { view: &motion_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                ],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment { view: &depth_view, depth_ops: Some(w::Operations { load: w::LoadOp::Clear(0.0), store: w::StoreOp::Store }), stencil_ops: None }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&depth_pipe);
+            pass.set_bind_group(0, &bind_depth, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("rt mat surface"),
+                color_attachments: &[
+                    Some(w::RenderPassColorAttachment { view: &color_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                    Some(w::RenderPassColorAttachment { view: &motion_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                ],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment { view: &depth_view, depth_ops: Some(w::Operations { load: w::LoadOp::Load, store: w::StoreOp::Store }), stencil_ops: None }),
+                ..Default::default()
+            });
+            pass.set_pipeline(if use_deep { &deep_pipe } else { &model_pipe });
+            pass.set_bind_group(0, if use_deep { &bind_deep } else { &bind_model }, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_vertex_buffer(1, id_buf.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        let row_bytes = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = empty(&d, "readback", B::COPY_DST | B::MAP_READ, (row_bytes * size) as usize);
+        enc.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo { texture: &color_tex, mip_level: 0, origin: w::Origin3d::ZERO, aspect: w::TextureAspect::All },
+            w::TexelCopyBufferInfo { buffer: &staging, layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(size) } },
+            w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+        q.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let done = Arc::new(Mutex::new(None));
+        let slot = done.clone();
+        slice.map_async(w::MapMode::Read, move |r| *slot.lock().unwrap() = Some(r));
+        wait(Some(&d), std::future::poll_fn(|_| match done.lock().unwrap().take() { Some(r) => Poll::Ready(r), None => Poll::Pending })).unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mid = (size / 2) as usize;
+        let row: &[[f32; 4]] = bytemuck::cast_slice(&data[mid * row_bytes as usize..mid * row_bytes as usize + size as usize * 16]);
+        let px = row[mid];
+        drop(data);
+        staging.unmap();
+        px
+    };
+
+    let make_inst = |tag: u32, rough: f32, metal: f32, wet: f32, mat_flags: u32, layer: u32| Object {
+        current: rows(Mat4::IDENTITY),
+        previous: rows(Mat4::IDENTITY),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        glow: Vec4::ZERO,
+        response: vec4(rough, metal, 1.0, 0.0),
+        meta: [pack_tag_wetness(tag, wet), pack_joints_material(0, mat_flags), layer, NO_LAYER],
+    };
+
+    // 1. Roughness & metallic override replace ORM map (0.8 rough, 0.2 metal) instead of multiplying.
+    let legacy_rm = render(false, 15, make_inst(2001, 0.5, 0.5, 1.0, 0, 0), Vec4::ZERO, 9999);
+    assert!((legacy_rm[0] - 0.4).abs() < 0.02, "legacy rough=0.5*0.8=0.4, got {legacy_rm:?}");
+    assert!((legacy_rm[1] - 0.1).abs() < 0.02, "legacy metal=0.5*0.2=0.1, got {legacy_rm:?}");
+
+    let ov_flags = pack_material_flags(Some(0.15), Some(0.9), None, None, None);
+    let override_rm = render(false, 15, make_inst(2001, 0.15, 0.9, 1.0, ov_flags, 0), Vec4::ZERO, 9999);
+    assert!((override_rm[0] - 0.15).abs() < 0.02, "roughness override must replace ORM: got {override_rm:?}");
+    assert!((override_rm[1] - 0.9).abs() < 0.02, "metallic override must replace ORM: got {override_rm:?}");
+
+    // 2. wetnessDirect in dry weather (f.storm.z == 0) darkens albedo and lowers roughness directly.
+    let dry_base = render(false, 7, make_inst(2001, 0.9, 0.0, 1.0, 0, NO_LAYER), Vec4::ZERO, 9999);
+    let wd_flags = pack_material_flags(None, None, Some(true), None, None);
+    let wet_direct_base = render(false, 7, make_inst(2001, 0.9, 0.0, 1.0, wd_flags, NO_LAYER), Vec4::ZERO, 9999);
+    assert!((dry_base[0] - 1.0).abs() < 1e-3, "dry base expected 1.0, got {dry_base:?}");
+    assert!((wet_direct_base[0] - 0.81).abs() < 0.02, "wetnessDirect=true in dry weather must darken by 0.81: got {wet_direct_base:?}");
+
+    // 3. Layer blend weight mode and offset mode on deep_surface (layer 0 red -> layer 2 blue).
+    let w0 = pack_material_flags(None, None, None, Some(0.0), None);
+    let w1 = pack_material_flags(None, None, None, Some(1.0), None);
+    let w_half = pack_material_flags(None, None, None, Some(0.5), None);
+    let base_w0 = render(true, 7, make_inst(2001, 0.5, 0.0, 0.0, w0, 0), Vec4::ZERO, 9999);
+    let base_w1 = render(true, 7, make_inst(2001, 0.5, 0.0, 0.0, w1, 0), Vec4::ZERO, 9999);
+    let base_wh = render(true, 7, make_inst(2001, 0.5, 0.0, 0.0, w_half, 0), Vec4::ZERO, 9999);
+    assert!(base_w0[0] > 0.95 && base_w0[2] < 0.05, "layerBlend=0 must show pure red: {base_w0:?}");
+    assert!(base_w1[0] < 0.05 && base_w1[2] > 0.95, "layerBlend=1 must show pure blue: {base_w1:?}");
+    assert!((base_wh[0] - 0.5).abs() < 0.04 && (base_wh[2] - 0.5).abs() < 0.04, "layerBlend=0.5 must mix 50/50: {base_wh:?}");
+
+    let off_neg = pack_material_flags(None, None, None, None, Some(-1.0));
+    let off_pos = pack_material_flags(None, None, None, None, Some(1.0));
+    let base_off_neg = render(true, 7, make_inst(2001, 0.5, 0.0, 0.0, off_neg, 0), Vec4::ZERO, 9999);
+    let base_off_pos = render(true, 7, make_inst(2001, 0.5, 0.0, 0.0, off_pos, 0), Vec4::ZERO, 9999);
+    assert!(base_off_neg[0] > 0.95 && base_off_neg[2] < 0.05, "layerBlendOffset=-1 must clear second layer: {base_off_neg:?}");
+    assert!(base_off_pos[0] < 0.05 && base_off_pos[2] > 0.95, "layerBlendOffset=+1 must fill second layer: {base_off_pos:?}");
+
+    // 4. Dynamic f.material_params[0] updates custom WGSL material without recompiling shaders.
+    let dyn_a = render(false, 7, make_inst(2000, 0.5, 0.0, 0.0, 0, NO_LAYER), vec4(0.1, 0.8, 0.2, 0.3), 2000);
+    let dyn_a_rm = render(false, 15, make_inst(2000, 0.5, 0.0, 0.0, 0, NO_LAYER), vec4(0.1, 0.8, 0.2, 0.3), 2000);
+    let dyn_b = render(false, 7, make_inst(2000, 0.5, 0.0, 0.0, 0, NO_LAYER), vec4(0.9, 0.2, 0.1, 0.7), 2000);
+    let dyn_b_rm = render(false, 15, make_inst(2000, 0.5, 0.0, 0.0, 0, NO_LAYER), vec4(0.9, 0.2, 0.1, 0.7), 2000);
+    assert!((dyn_a[0] - 0.1).abs() < 0.02 && (dyn_a[1] - 0.8).abs() < 0.02 && (dyn_a[2] - 0.2).abs() < 0.02, "dyn_a base: {dyn_a:?}");
+    assert!((dyn_a_rm[0] - 0.3).abs() < 0.02, "dyn_a rough: {dyn_a_rm:?}");
+    assert!((dyn_b[0] - 0.9).abs() < 0.02 && (dyn_b[1] - 0.2).abs() < 0.02 && (dyn_b[2] - 0.1).abs() < 0.02, "dyn_b base: {dyn_b:?}");
+    assert!((dyn_b_rm[0] - 0.7).abs() < 0.02, "dyn_b rough: {dyn_b_rm:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
+    use crate::gpu::{buf, group, sample, tex, upload};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::Duration;
+    use wgpu as w;
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn wait<F: std::future::Future>(d: Option<&w::Device>, f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            if let Some(dev) = d {
+                let _ = dev.poll(w::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_millis(4)),
+                });
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    let instance = w::Instance::default();
+    let Ok(adapter) = wait(
+        None,
+        instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }),
+    ) else {
+        eprintln!("[visual_tests] skipping GPU runtime decal test: no adapter available");
+        return;
+    };
+    let Ok((d, q)) = wait(
+        None,
+        adapter.request_device(&w::DeviceDescriptor {
+            label: Some("runtime decal GPU test"),
+            ..Default::default()
+        }),
+    ) else {
+        return;
+    };
+
+    let src = crate::materials::link_virtual(
+        crate::materials::link(include_str!("shaders/main.wgsl").to_owned(), false),
+        false,
+    );
+    let linked = crate::gpu::shader_source::link(&src, true);
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("main.wgsl runtime decal test"),
+        source: w::ShaderSource::Wgsl(linked.into()),
+    });
+    let formats = [w::TextureFormat::Rgba32Float, w::TextureFormat::Rgba16Float];
+    let depth_pipe = crate::gpu::raster(&d, &module, "visual_depth", Some("solid_depth"), &formats, true);
+    let color_pipe = crate::gpu::forward_surface(&d, &module, "visual", "model_surface", &formats, crate::gpu::ForwardFeatures::default());
+
+    let size = 32u32;
+    let color_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("decal color"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba32Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let motion_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("decal motion"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba16Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth_tex = d.create_texture(&w::TextureDescriptor {
+        label: Some("decal depth"),
+        size: w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: crate::gpu::DEPTH,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+
+    let make_tex = |fmt: w::TextureFormat, layers: u32, fill: Option<&[u8]>| {
+        let t = d.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: fmt,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        if let Some(bytes) = fill {
+            for layer in 0..layers {
+                q.write_texture(
+                    w::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: w::Origin3d { x: 0, y: 0, z: layer }, aspect: w::TextureAspect::All },
+                    bytes,
+                    w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes.len() as u32), rows_per_image: Some(1) },
+                    w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+            }
+        }
+        let dim = if layers > 1 { w::TextureViewDimension::D2Array } else { w::TextureViewDimension::D2 };
+        t.create_view(&w::TextureViewDescriptor { dimension: Some(dim), ..Default::default() })
+    };
+
+    let sun_pair = make_tex(w::TextureFormat::Depth32Float, 4, None);
+    let sun_distant = make_tex(w::TextureFormat::Depth32Float, 2, None);
+    let local_depth = make_tex(w::TextureFormat::Depth32Float, 2, None);
+    let white = [255u8, 255, 255, 255];
+    let noise_view = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&white));
+    let mat_rgb = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
+    let mat_orm = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
+    let sky_view = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&[64, 96, 140, 255]));
+    let local_rad = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&[0; 4]));
+    let light_profiles = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
+    let cloud_shadow = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&white));
+
+    let tile_sampler = d.create_sampler(&w::SamplerDescriptor { mag_filter: w::FilterMode::Linear, min_filter: w::FilterMode::Linear, ..Default::default() });
+    let shadow_sampler = d.create_sampler(&w::SamplerDescriptor { compare: Some(w::CompareFunction::GreaterEqual), mag_filter: w::FilterMode::Linear, min_filter: w::FilterMode::Linear, ..Default::default() });
+
+    let storage_zero = |bytes: usize| empty(&d, "zero storage", B::STORAGE, bytes);
+    let uniform_zero = |bytes: usize| empty(&d, "zero uniform", B::UNIFORM, bytes);
+    let probes_buf = storage_zero(256);
+    let lights_buf = storage_zero(256);
+    let clusters_buf = empty(&d, "decal clusters", B::STORAGE | B::COPY_DST, (crate::lighting::clusters::WORDS + crate::decals::WORDS) * 4);
+    let nodes_buf = storage_zero(256);
+    let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
+    let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
+    let surfaces_buf = uniform_zero(128 * 16);
+    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
+    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
+
+    // Floor quad in XZ plane facing +Y so decals projecting along local -Y hit dead-on.
+    let verts = [
+        ModelVertex::new(vec3(-2.0, 0.0, -2.0), Vec3::Y, vec2(0., 0.)),
+        ModelVertex::new(vec3(-2.0, 0.0, 2.0), Vec3::Y, vec2(0., 1.)),
+        ModelVertex::new(vec3(2.0, 0.0, 2.0), Vec3::Y, vec2(1., 1.)),
+        ModelVertex::new(vec3(-2.0, 0.0, -2.0), Vec3::Y, vec2(0., 0.)),
+        ModelVertex::new(vec3(2.0, 0.0, 2.0), Vec3::Y, vec2(1., 1.)),
+        ModelVertex::new(vec3(2.0, 0.0, -2.0), Vec3::Y, vec2(1., 0.)),
+    ];
+    let vbuf = upload(&d, "floor verts", B::VERTEX, &verts);
+    let id_buf = upload(&d, "floor inst ids", B::VERTEX, &[0u32]);
+    let inst = Object {
+        current: rows(Mat4::IDENTITY),
+        previous: rows(Mat4::IDENTITY),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        glow: Vec4::ZERO,
+        response: vec4(0.9, 0.0, 1.0, 0.0),
+        meta: [pack_tag_wetness(2000, 0.0), 0, NO_LAYER, NO_LAYER],
+    };
+    let ibuf = upload(&d, "inst", B::STORAGE, &[inst]);
+
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
+    let bind_color = group(
+        &d,
+        &color_pipe,
+        &[
+            buf(0, &frame_buf),
+            tex(39, &sun_pair),
+            sample(3, &shadow_sampler),
+            tex(37, &sun_distant),
+            buf(28, &lights_buf),
+            buf(29, &clusters_buf),
+            buf(6, &probes_buf),
+            tex(8, &noise_view),
+            sample(9, &tile_sampler),
+            tex(10, &mat_rgb),
+            tex(11, &mat_orm),
+            buf(12, &surfaces_buf),
+            buf(13, &nodes_buf),
+            tex(22, &sky_view),
+            sample(23, &tile_sampler),
+            tex(32, &local_rad),
+            tex(33, &local_depth),
+            buf(44, &lamp_book_buf),
+            tex(45, &light_profiles),
+            buf(46, &lamp_tables_buf),
+            tex(47, &cloud_shadow),
+            sample(34, &shadow_sampler),
+            buf(14, &joints_buf),
+            buf(15, &ibuf),
+            buf(26, &deltas_buf),
+        ],
+    );
+
+    let eye = vec3(0.0, 4.0, 0.01);
+    let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::NEG_Z);
+    let proj = crate::lens::perspective_reverse_z(std::f32::consts::FRAC_PI_3, 1.0, 0.1, 100.0);
+    let clip = proj * view;
+
+    let render_with_decals = |decals: &crate::decals::Decals, debug_mode: u32| -> [f32; 4] {
+        q.write_buffer(
+            &clusters_buf,
+            (crate::lighting::clusters::WORDS * 4) as u64,
+            bytemuck::cast_slice(&decals.words()),
+        );
+        let mut fr = crate::lighting::Frame::default();
+        fr.clip = clip;
+        fr.previous = clip;
+        fr.eye = eye.extend(0.0);
+        fr.view = vec4(0., -1., 0., 0.);
+        fr.screen = vec4(size as f32, size as f32, 1.0, 0.0);
+        fr.lens = vec4(size as f32, 0.1, 100.0, 1.0);
+        fr.sun = Vec3::Y.extend(1.0);
+        fr.direct = vec4(4.0, 4.0, 4.0, 1.0);
+        fr.zenith = vec4(0.25, 0.3, 0.4, 1.0);
+        fr.sky = vec4(1.0, 0.0, 0.0, 0.0);
+        fr.decal = decals.header();
+        fr.decal_grid = decals.grids();
+        fr.settings = [0, 0, debug_mode, 0];
+        fr.grid0 = vec4(1000.0, 1000.0, 1000.0, 10.0);
+        fr.dims0 = [2, 2, 2, 0];
+        q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
+
+        let color_view = color_tex.create_view(&Default::default());
+        let motion_view = motion_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("decal depth"),
+                color_attachments: &[
+                    Some(w::RenderPassColorAttachment { view: &color_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                    Some(w::RenderPassColorAttachment { view: &motion_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                ],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment { view: &depth_view, depth_ops: Some(w::Operations { load: w::LoadOp::Clear(0.0), store: w::StoreOp::Store }), stencil_ops: None }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&depth_pipe);
+            pass.set_bind_group(0, &bind_depth, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        {
+            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("decal forward"),
+                color_attachments: &[
+                    Some(w::RenderPassColorAttachment { view: &color_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                    Some(w::RenderPassColorAttachment { view: &motion_view, depth_slice: None, resolve_target: None, ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store } }),
+                ],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment { view: &depth_view, depth_ops: Some(w::Operations { load: w::LoadOp::Load, store: w::StoreOp::Store }), stencil_ops: None }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&color_pipe);
+            pass.set_bind_group(0, &bind_color, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_vertex_buffer(1, id_buf.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        let row_bytes = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = empty(&d, "readback", B::COPY_DST | B::MAP_READ, (row_bytes * size) as usize);
+        enc.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo { texture: &color_tex, mip_level: 0, origin: w::Origin3d::ZERO, aspect: w::TextureAspect::All },
+            w::TexelCopyBufferInfo { buffer: &staging, layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(size) } },
+            w::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        );
+        q.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let done = Arc::new(Mutex::new(None));
+        let slot = done.clone();
+        slice.map_async(w::MapMode::Read, move |r| *slot.lock().unwrap() = Some(r));
+        wait(Some(&d), std::future::poll_fn(|_| match done.lock().unwrap().take() { Some(r) => Poll::Ready(r), None => Poll::Pending })).unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mid = (size / 2) as usize;
+        let row: &[[f32; 4]] = bytemuck::cast_slice(&data[mid * row_bytes as usize..mid * row_bytes as usize + size as usize * 16]);
+        let px = row[mid];
+        drop(data);
+        staging.unmap();
+        px
+    };
+
+    // Scenario A: 0 static decals + 1 runtime decal painting vivid green + roughness 0.2.
+    let empty_p = project(json!([]));
+    let mut dec_zero = crate::decals::Decals::new(&empty_p, false);
+    let mut rt_one = world::RuntimeDecals::default();
+    rt_one.items.insert(
+        "splat".into(),
+        world::RuntimeDecal {
+            translation: [0., 0., 0.],
+            rotation: [0., 0., 0., 1.],
+            size: [2., 2., 2.],
+            color: [0., 1., 0.],
+            opacity: 1.,
+            shape: "box".into(),
+            edge: 0.05,
+            roughness: Some(0.2),
+            metallic: None,
+            normal: 1.,
+            emission: 0.,
+            texture: None,
+            emissive: None,
+            attach: None,
+            born_tick: 1,
+            ttl_ticks: None,
+            fade_ticks: None,
+            serial: 0,
+        },
+    );
+    assert!(dec_zero.update(true, true, [0., 0.], Some(&rt_one), 1., |_| None, |_| None));
+    assert_eq!(dec_zero.header()[3], 1);
+    let green_base = render_with_decals(&dec_zero, 7);
+    let green_rm = render_with_decals(&dec_zero, 15);
+    assert!(green_base[0] < 0.05 && green_base[1] > 0.95 && green_base[2] < 0.05, "0 static + 1 runtime green decal failed: {green_base:?}");
+    assert!((green_rm[0] - 0.2).abs() < 0.02, "runtime decal roughness override failed: {green_rm:?}");
+
+    // Scenario B: 256 static decals far away + runtime decal at global index 300 (> 256!) painting blue + roughness 0.35.
+    let far_static: Vec<Value> = (0..256)
+        .map(|i| json!({"id":format!("s{i}"),"name":"S","components":{"Transform":{"translation":[120.,0.,120.]},"Decal":{"size":[1.,1.,1.],"color":"#808080"}}}))
+        .collect();
+    let big_p = project(Value::Array(far_static));
+    let mut dec_big = crate::decals::Decals::new(&big_p, false);
+    let mut rt_many = world::RuntimeDecals::default();
+    for i in 0..60u32 {
+        let is_target = i == 44; // global row 256 + 44 = 300
+        rt_many.items.insert(
+            format!("d{i}"),
+            world::RuntimeDecal {
+                translation: if is_target { [0., 0., 0.] } else { [-120., 0., -120.] },
+                rotation: [0., 0., 0., 1.],
+                size: [2., 2., 2.],
+                color: if is_target { [0., 0., 1.] } else { [1., 0., 0.] },
+                opacity: 1.,
+                shape: "box".into(),
+                edge: 0.05,
+                roughness: if is_target { Some(0.35) } else { None },
+                metallic: None,
+                normal: 1.,
+                emission: 0.,
+                texture: None,
+                emissive: None,
+                attach: None,
+                born_tick: 1,
+                ttl_ticks: None,
+                fade_ticks: None,
+                serial: i,
+            },
+        );
+    }
+    assert!(dec_big.update(true, true, [0., 0.], Some(&rt_many), 1., |_| None, |_| None));
+    assert_eq!(dec_big.header()[3], 316);
+    let blue_base = render_with_decals(&dec_big, 7);
+    let blue_rm = render_with_decals(&dec_big, 15);
+    assert!(blue_base[0] < 0.05 && blue_base[1] < 0.05 && blue_base[2] > 0.95, "decal index 300 (>256) failed: {blue_base:?}");
+    assert!((blue_rm[0] - 0.35).abs() < 0.02, "decal index 300 roughness failed: {blue_rm:?}");
+}
+
+#[test]
+fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row() {
+    let mut p = world::fixtures::example();
+    p.scene.entities = vec![
+        serde_json::from_value(json!({
+            "id": "cam_a",
+            "name": "Cam A",
+            "components": {
+                "Transform": { "translation": [0., 2., 5.] },
+                "RenderTarget": { "target": [0., 0., 0.] }
+            }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "id": "cam_b",
+            "name": "Cam B",
+            "components": {
+                "Transform": { "translation": [4., 2., 5.] },
+                "RenderTarget": { "target": [0., 0., 0.], "mode": "monitor" }
+            }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "id": "screen_b",
+            "name": "Screen B",
+            "components": {
+                "Transform": { "translation": [0., 0., 0.] },
+                "Driver": {},
+                "Visual": { "kind": "model", "asset": "morph_monitor", "renderTarget": "cam_b" }
+            }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "id": "emissive_prop",
+            "name": "Emissive Prop",
+            "components": {
+                "Transform": { "translation": [2., 0., 0.] },
+                "Visual": { "kind": "model", "asset": "morph_monitor" }
+            }
+        }))
+        .unwrap(),
+    ];
+    let mut g = Stream {
+        vertices: vec![
+            ModelVertex::new(vec3(0., 0., 0.), Vec3::Y, vec2(0., 0.)),
+            ModelVertex::new(vec3(1., 0., 0.), Vec3::Y, vec2(1., 0.)),
+            ModelVertex::new(vec3(0., 1., 0.), Vec3::Y, vec2(0., 1.)),
+        ],
+        indices: vec![0, 1, 2],
+        deltas: vec![MorphDelta::pack(Vec3::Y * 2., Vec3::ZERO, 2.); 3],
+        ..Default::default()
+    };
+    let mut rig = Rig::default();
+    rig.nodes.push(Node {
+        name: "screen".into(),
+        ..Default::default()
+    });
+    rig.morphs.insert(
+        0,
+        vec![MorphTarget {
+            name: "flex".into(),
+            weight: 0.,
+            wrinkle: [0.; 4],
+        }],
+    );
+    let model = Model {
+        source: "morph_monitor".into(),
+        rig,
+        pieces: vec![Piece {
+            first: 0,
+            count: 3,
+            min: [0.; 3],
+            max: [1., 1., 1.],
+            node: Some(0),
+            morph: Some(MorphSpan {
+                vertex: 0,
+                vertices: 3,
+                first: 0,
+                scales: vec![2.],
+            }),
+            material: Finish {
+                emissive_map: Some(5),
+                glow: [0.5, 0.5, 0.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut m = Manifest::default();
+    m.materials.push(material::Layer {
+        id: "emissive".into(),
+        slot: 5,
+        flags: material::MODEL,
+        ..Default::default()
+    });
+    m.visuals.models = vec![model];
+    m.visuals.slots = vec![0, 0];
+
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    plan.extract(&m.visuals, &camera(), 0.0, true, false, 16, None, |id| {
+        if id == "screen_b" {
+            Some(world::Presentation {
+                animation: Some(
+                    serde_json::from_value(
+                        json!({"morphs":[{"node":"screen","target":"flex","weight":0.5}]}),
+                    )
+                    .unwrap(),
+                ),
+                tint: [0.2, 1.0, 0.4],
+                emission: 0.75,
+                ..Default::default()
+            })
+        } else {
+            None
+        }
+    });
+
+    let tag_screen = plan.roots.iter().find(|r| r.id == "screen_b").unwrap().tag;
+    let tag_emissive = plan.roots.iter().find(|r| r.id == "emissive_prop").unwrap().tag;
+    let screen_obj = plan
+        .instances
+        .iter()
+        .find(|o| (o.meta[0] & TAG_MASK) == tag_screen)
+        .expect("screen_b instance extracted");
+    let emissive_obj = plan
+        .instances
+        .iter()
+        .find(|o| (o.meta[0] & TAG_MASK) == tag_emissive)
+        .expect("emissive_prop instance extracted");
+
+    // cam_b is slot 1 => low byte of meta[3] must be RTT_SLOT_BASE + 1 == 130.
+    assert_eq!(screen_obj.meta[3] & 0xff, RTT_SLOT_BASE + 1);
+    // Morph row occupies upper 24 bits without touching low byte!
+    assert_ne!(screen_obj.meta[3] >> 8, 0, "morph row must be preserved in upper 24 bits");
+    // Default emission on RTT part is 1.0 * tint * state.emission.
+    assert!((screen_obj.glow.x - 0.15).abs() < 1e-5);
+    assert!((screen_obj.glow.y - 0.75).abs() < 1e-5);
+    assert!((screen_obj.glow.z - 0.30).abs() < 1e-5);
+    // Regular emissive prop keeps its emissive_map (5) untouched.
+    assert_eq!(emissive_obj.meta[3] & 0xff, 5);
+}
+
+#[test]
+fn viewmodel_rtt_scope_and_runtime_material_overrides_coexist_without_collision() {
+    let p = project(json!([
+        {
+            "id": "scope_cam",
+            "name": "Scope Cam",
+            "components": {
+                "Transform": { "translation": [0., 1.6, 0.] },
+                "RenderTarget": { "target": [0., 1.6, -10.], "fov": 12.0, "mode": "optical" }
+            }
+        },
+        {
+            "id": "fp_rifle",
+            "name": "First-Person Rifle",
+            "components": {
+                "Transform": { "translation": [0., 0., 0.] },
+                "Driver": {},
+                "Visual": {
+                    "kind": "group",
+                    "viewmodel": true,
+                    "parts": [
+                        { "kind": "box", "translation": [0., 0., 0.] },
+                        { "kind": "box", "translation": [0., 0.1, 0.], "renderTarget": "scope_cam" }
+                    ]
+                }
+            }
+        }
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "box");
+    m.visuals.slots = vec![0, 0];
+
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    assert!(plan.has_viewmodels);
+    plan.extract(&m.visuals, &camera(), 0.0, true, false, 16, None, |id| {
+        (id == "fp_rifle").then(|| Presentation {
+            roughness: Some(0.3),
+            metallic: Some(0.9),
+            wetness: Some(0.5),
+            wetness_direct: Some(true),
+            layer_blend: Some(0.6),
+            ..Default::default()
+        })
+    });
+
+    // Both rifle body and scope lens route strictly into viewmodel_opaque (never world opaque).
+    assert!(plan.opaque.draws.is_empty());
+    assert_eq!(plan.stats.viewmodel_opaque, 2);
+    assert_eq!(plan.instances.len(), 2);
+
+    let body = plan.instances[0];
+    let lens = plan.instances[1];
+    // Body has NO_LAYER in meta[3]; lens has RTT_SLOT_BASE + 0 in meta[3].
+    assert_eq!(body.meta[3] & 0xff, NO_LAYER);
+    assert_eq!(lens.meta[3] & 0xff, RTT_SLOT_BASE);
+    // Both carry runtime material override bits in meta[1] upper 12 bits AND wetness in meta[0] upper byte.
+    for inst in [body, lens] {
+        let flags = inst.meta[1] >> 20;
+        assert_ne!(flags & MAT_ROUGH_OVERRIDE, 0);
+        assert_ne!(flags & MAT_METAL_OVERRIDE, 0);
+        assert_ne!(flags & MAT_WETNESS_DIRECT, 0);
+        assert_ne!(flags & MAT_LAYER_BLEND_WEIGHT, 0);
+        assert_eq!(inst.meta[0] >> 24, 128);
+        assert!((inst.response.x - 0.3).abs() < 1e-6);
+        assert!((inst.response.y - 0.9).abs() < 1e-6);
+    }
+}

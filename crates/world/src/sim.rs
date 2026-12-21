@@ -212,7 +212,13 @@ impl State{
  }
  pub fn invariant(&self)->Result<()>{
     if self.play.is_some() && self.passive.is_some(){return Err("conflicting simulation hosts".into())}
-    if let Some(game)=self.host(){game.camera.validate()?;game.physics.validate()?;}
+    if let Some(game)=self.host(){
+        game.camera.validate()?;
+        for rt in game.render_targets.values(){rt.validate()?;}
+        game.physics.validate()?;
+        game.decals.validate()?;
+        game.validate_gpu_params()?;
+    }
     if let Some(w)=&self.walker{if self.sides!=0||!w.p.inside()||!w.prev.inside()||!self.units.is_empty(){return Err("invalid player state".into())}}
     let mut first=0;
     for (id,g) in self.groups.iter().enumerate(){

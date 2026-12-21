@@ -225,6 +225,13 @@ impl Game{
             row
         }).collect::<Vec<_>>()).to_string()
     }
+    /// Interpolated render-to-texture cameras for the current frame. Empty JSON
+    /// object when the scene has no RenderTarget components.
+    pub fn game_render_targets(&self,alpha:f32)->String{
+        let Some(g)=self.run.state.play.as_ref()else{return "{}".into()};
+        if g.render_targets.is_empty(){return "{}".into()}
+        json!(g.render_targets(alpha.clamp(0.,1.))).to_string()
+    }
     /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
     pub fn load_sequence(&mut self,text:&str)->JsResult<String>{
         let seq:world::sequence::Sequence=world::parse_json(text).map_err(err)?;

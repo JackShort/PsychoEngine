@@ -19,7 +19,7 @@ impl Renderer {
         }
         p.signals.scatter = true;
         p.skin = Some(crate::skin::pipeline(&self.device));
-        p.surface = SurfacePrograms::new(&self.device, p.visuals.is_some(), p.graph.spec.as_ref(), p.signals, p.forward, p.detail);
+        p.surface = SurfacePrograms::new(&self.device, p.visuals.is_some(), p.graph.spec.as_ref(), p.signals, p.forward, p.detail, p.rtt);
         self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
         self.targets = Targets::new(&self.device, &self.program, &self.steady, self.targets.dimensions(), self.frame.uses_lens());
         self.extensions.targets_changed();
@@ -294,6 +294,7 @@ impl Renderer {
                 distant: distant_shadow::Distant::new(d, self.steady.distant.image.width),
                 lamps: crate::lamps::Lamps::new(&game.project),
                 decals: crate::decals::Decals::new(&game.project, self.compact),
+                rtt: rtt::RttAtlas::new(d, p, &game.project, self.compact, p.rtt),
                 medium: medium::Grid::new(d, &game.project, self.tier.froxels()),
                 clouds: crate::clouds::CloudSystem::new(d, q, self.tier),
                 dome,
@@ -332,8 +333,10 @@ impl Renderer {
         let need_detail = !self.compact
             && !self.program.detail
             && steady.world.manifest.materials.iter().any(|m| m.detail_edge.is_some());
+        let need_rtt = !self.program.rtt && steady.rtt.has_targets();
         self.steady = steady;
-        if need_visuals || need_detail {
+        self.rtt_slots = Default::default();
+        if need_visuals || need_detail || need_rtt {
             let p = &mut self.program;
             p.surface = SurfacePrograms::new(
                 &self.device,
@@ -342,6 +345,7 @@ impl Renderer {
                 p.signals,
                 p.forward,
                 p.detail || need_detail,
+                p.rtt || need_rtt,
             );
             self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
         } else {

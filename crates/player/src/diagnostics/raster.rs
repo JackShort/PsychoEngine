@@ -235,6 +235,9 @@ impl Stages {
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
+                if p.rtt {
+                    list.extend([tex(52, s.rtt.view()), sample(53, s.rtt.sampler())]);
+                }
             }
             Step::Wire | Step::Cost => {
                 list.push(tex(24, &depth.view));
@@ -392,7 +395,7 @@ pub(super) async fn pixels(r: &Renderer, image: &Image, bpp: u32) -> JsResult<Ve
 fn observation(r: &Renderer) -> w::ShaderModule {
     // Match vertex displacement in the main pass without adding its
     // optional G-buffer outputs to the diagnostic fragment targets.
-    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback);
+    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback, r.program.rtt);
     if r.program.signals.deformation {
         forward = world::extension_gpu::deformation::link(forward);
     }

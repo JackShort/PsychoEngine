@@ -43,3 +43,30 @@ pub fn link_virtual(source: String, tiles: bool) -> String {
         .replace("/*OE_VIRTUAL_PAIR*/", "if virtual_layer(slot){return virtual_baked(slot,p,vec2f(span,0.),vec2f(0.,span));}")
         .replace("/*OE_VIRTUAL_GRAD*/", "if virtual_layer(slot){return virtual_baked(slot,p,ds,dt);}")
 }
+
+/// Render-to-texture cameras write into a 4-layer 2D array that forward
+/// surfaces sample when `glow_slot` is in `129..133`. Without RTT the source
+/// is returned unchanged, adding zero bindings to non-RTT scenes.
+#[allow(dead_code)]
+pub fn link_rtt(source: String, rtt: bool) -> String {
+    if !rtt {
+        return source;
+    }
+    source
+        .replace(
+            "/*OE_RTT_DECL*/",
+            "@group(0) @binding(52) var rtt_targets:texture_2d_array<f32>;\n@group(0) @binding(53) var rtt_sampler:sampler;",
+        )
+        .replace(
+            "/*OE_RTT_SAMPLE*/",
+            r#"else if glow_slot<133u{
+            let rtt_idx=glow_slot-129u;
+            direct=vec3f(0.);
+            gi=vec3f(0.);
+            if f.rtt.x!=rtt_idx+1u&&(f.rtt.y&(1u<<rtt_idx))!=0u{
+                let rtt_uv=clamp(v.uv,vec2f(0.),vec2f(1.));
+                glow=v.dye.xyz*textureSampleGrad(rtt_targets,rtt_sampler,rtt_uv,i32(rtt_idx),ds,dt).rgb;
+            }
+        }"#,
+        )
+}

@@ -27,7 +27,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","Emitter","Decal","Policy","Spot","Player","Walkable","Goal","Interaction","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","Policy","Spot","Player","Walkable","Goal","Interaction","Custom"];
 
 fn deformation_schema() -> Value {
     let span = json!({
@@ -99,7 +99,7 @@ pub fn component(name:&str)->Result<Value>{
         }),json!([])),
         "Visual"=>("presentation",json!({
             "kind":{"enum":["group","box","sphere","capsule","cylinder","cone","torus","tube","plane","mesh","model"]},
-            "asset":{"type":["string","null"]},"material":{"type":["string","null"]},"clip":{"type":["string","null"]},
+            "asset":{"type":["string","null"]},"material":{"type":["string","null"]},"renderTarget":{"type":["string","null"],"description":"Entity ID carrying a RenderTarget component whose live camera image paints this geometry surface."},"clip":{"type":["string","null"]},
             "size":point,"translation":point,"scale":point,"rotation":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
             "color":color,"tint":color,"opacity":range(0.,1.,"fraction"),"emission":range(0.,128.,"multiplier"),"roughness":range(0.,1.,"fraction"),"metallic":range(0.,1.,"fraction"),
             "wetness":range(0.,1.,"rain wetness response multiplier, 0 keeps surface matte in rain, default 1"),
@@ -134,6 +134,20 @@ pub fn component(name:&str)->Result<Value>{
             "viewmodelNearMeters":range(0.002,1.0,"near clip distance in metres for first-person viewmodels, default 0.01"),
             "viewmodel":{"type":"boolean","description":"Render first-person viewmodels in this camera (primary defaults true; secondary views default false)."},
             "grade":crate::grading::grade_schema(),"optics":crate::grading::optics_schema()}),json!(["target","fov"])),
+        "RenderTarget"=>("presentation",json!({
+            "target":point,
+            "fov":range(5.,155.,"vertical degrees, default 50"),
+            "roll":range(-100.,100.,"radians, default 0"),
+            "nearMeters":range(0.01,10000.,"near clip distance in metres"),
+            "farMeters":range(0.01,10000.,"far clip distance in metres"),
+            "size":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":64,"maximum":1024,"multipleOf":2},"description":"Internal render resolution [width, height], default [512, 512]"},
+            "active":{"type":"boolean","default":true,"description":"Whether this render target renders on schedule"},
+            "every":{"type":"integer","minimum":0,"maximum":60,"default":1,"description":"Update cadence in frames (0 = on-demand via refresh:true)"},
+            "mode":{"type":"string","enum":["optical","monitor"],"default":"optical","description":"optical = scene-linear HDR for scopes/mirrors; monitor = independent exposure with soft highlight rolloff for CCTV screens"},
+            "exposure":range(0.05,16.,"exposure multiplier, default 1"),
+            "taa":{"type":"boolean","default":false,"description":"Enable temporal anti-aliasing history on this render target"},
+            "hide":{"type":"array","maxItems":2,"items":{"type":"string"},"description":"Up to 2 entity IDs hidden from this camera (e.g. scope housing or lens mesh)"}
+        }),json!([])),
         "Collider"=>("simulation",json!({"radius":{"type":"number","exclusiveMinimum":0,"maximum":40,"description":"metres"},"sensor":{"type":"boolean"}}),json!(["radius"])),
         "Decal"=>("presentation",json!({"size":{"type":"array","minItems":3,"maxItems":3,"items":range(0.01,64.,"metres: width, depth along the local -Y projection, length")},
             "color":color,"opacity":range(0.,1.,"linear, default 1"),"shape":{"type":"string","enum":["box","disc"],"default":"box"},

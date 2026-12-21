@@ -11,6 +11,7 @@ pub struct PreparedLevel {
     extensions:extensions::Runtime,
     bind: SteadyBindings,
     detail_program: bool,
+    rtt_program: bool,
     select: scene_order::Selection,
     compose: [BindGroup; 2],
     dust: BindGroup,
@@ -68,6 +69,7 @@ impl Renderer {
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
             lamps:crate::lamps::Lamps::new(project),
             decals:crate::decals::Decals::new(project,self.compact),
+            rtt:rtt::RttAtlas::new(d,p,project,self.compact,p.rtt),
             medium:medium::Grid::new(d,project,self.tier.froxels()),
             clouds:crate::clouds::CloudSystem::new(d,q,self.tier),
             dome,
@@ -96,6 +98,7 @@ impl Renderer {
             steady,
             bind,
             detail_program: p.detail,
+            rtt_program: p.rtt,
             select,
             compose,
             dust,
@@ -166,17 +169,24 @@ impl Renderer {
         }
         self.extensions=level.extensions;
         self.steady = level.steady;
-        self.bind = if level.detail_program==self.program.detail {level.bind} else {
-            SteadyBindings::new(&self.device,&self.program,&self.steady)
+        self.rtt_slots = Default::default();
+        self.bind = if level.detail_program == self.program.detail && level.rtt_program == self.program.rtt {
+            level.bind
+        } else {
+            SteadyBindings::new(&self.device, &self.program, &self.steady)
         };
         self.targets.select = level.select;
-        if level.detail_program == self.program.detail && self.targets.clouds.active == self.steady.clouds.is_allocated() {
+        if level.detail_program == self.program.detail
+            && level.rtt_program == self.program.rtt
+            && self.targets.clouds.active == self.steady.clouds.is_allocated()
+        {
             self.targets.compose = level.compose;
             self.targets.dust = level.dust;
         } else {
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         }
         self.admit_tiles();
+        self.admit_rtt();
         self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;

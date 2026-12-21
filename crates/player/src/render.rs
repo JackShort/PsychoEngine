@@ -21,6 +21,7 @@ pub(crate) use distant_shadow::ShadowState;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
 #[path="views.rs"]mod views;
+#[path="rtt.rs"]mod rtt;
 use crate::lens::Lens;
 use super::quality;
 #[path="level_render.rs"]
@@ -65,13 +66,15 @@ struct Camera{
     /// Headset eyes in the session's reference space, placed at eye and
     /// target. Draws one view per eye and replaces `views`.
     stereo:Vec<crate::stereo::Eye>,
+    /// Optional per-frame overrides for scene `RenderTarget` secondary cameras.
+    render_targets:std::collections::BTreeMap<String,world::RenderTargetState>,
 }
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -133,18 +136,20 @@ mod opaque;
 // swap introducing a new tier can replace this group alone.
 struct SurfacePrograms{
     detail:bool,
+    rtt:bool,
     visuals:Option<VisualPrograms>,
     fixed:[RenderPipeline;2],animated:[RenderPipeline;2],
     coverage:[RenderPipeline;4],sky:RenderPipeline,scenery:RenderPipeline,figures:RenderPipeline,
 }
 impl SurfacePrograms{
- fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
-    let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail,signals.feedback)),true);
+ fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
+    let lighting=shader(d,"forward lighting",&signals.link(graphics::forward(spec,detail,signals.feedback,rtt)),true);
     let attachments=signals.formats();
     let coverage_writes=signals.ids||signals.material_ids||signals.feedback;
     let shadow=|vs:&str|raster(d,&lighting,vs,None,&[],true);
     Self{
        detail,
+       rtt,
        visuals:models.then(||VisualPrograms{
            shadow:std::array::from_fn(|i|raster(d,&lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
            coverage:std::array::from_fn(|i|raster(d,&lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
@@ -178,13 +183,13 @@ struct Programs{
     medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,
+    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
- fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool)->Self{
+ fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
     #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
@@ -194,7 +199,7 @@ impl Programs{
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
     let tile=d.create_sampler(&tile_sampler());
     Self{
-       surface:SurfacePrograms::new(d,models,spec,signals,forward,detail),
+       surface:SurfacePrograms::new(d,models,spec,signals,forward,detail,rtt),
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&shader(d,"particle trajectories",&[world::water::WGSL,include_str!("shaders/emission.wgsl")].join("\n"),false),"emit_particles"),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
@@ -203,7 +208,7 @@ impl Programs{
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
-       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),
+       compose:screen(d,&post,"compose",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
@@ -213,7 +218,7 @@ impl Programs{
 
 struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
-    decals:crate::decals::Decals,
+    decals:crate::decals::Decals,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
 }
@@ -276,6 +281,7 @@ impl SteadyBindings{
                 list.push(buf(26,&m.deltas));
             }
         }
+        if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         material_group(d,p,maps,program,&list)
     };
     // Tile feedback reads textured decals from the cluster words. The ID
@@ -420,12 +426,13 @@ impl Targets{
     let maps=&r.materials;
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
     Some(std::array::from_fn(|i|{
-        let list=[buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
+        let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
             buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),
             tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),
             buf(15,&models.instances),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),
             tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),
             tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter),tex(50,&gbuf0.view),tex(51,&gbuf1.view)];
+        if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         material_group(d,p,maps,&programs.vis_resolve,&list)
     }))
  }
@@ -591,6 +598,8 @@ pub struct Renderer{
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
+   /// Lazy per-slot targets for secondary RenderTarget cameras (0 bytes until activated).
+   rtt_slots:[Option<rtt::RttSlot>;world::MAX_RENDER_TARGETS],
    /// Previous viewmodel clip matrix for view 0 motion vectors, and whether the active view draws viewmodels.
    viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
@@ -803,13 +812,14 @@ impl Renderer{
       let switching=game.run.active_level().is_some();
       let forward=ForwardFeatures::new(&game.project,switching);
       let detail=!compact&&manifest.materials.iter().any(|m|m.detail_edge.is_some());
+      let rtt=rtt::has_render_targets(&game.project);
       // Unknown clients, changing worlds and input timelines keep all bindings.
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()));
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
-      let mut program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail);
+      let mut program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail,rtt);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let shadow_size=render_budgets.sun_shadow;
@@ -839,12 +849,12 @@ impl Renderer{
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
       let exposure=views::exposure_buffer(&device);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
@@ -870,7 +880,14 @@ impl Renderer{
    }
    #[wasm_bindgen(js_name=materialDemand)]
    pub fn material_demand(&self)->Vec<f32>{
-       self.steady.world.visuals.as_ref().map(|v|v.material_demand().to_vec()).unwrap_or_default()
+       let mut scores=self.steady.world.visuals.as_ref().map(|v|v.material_demand().to_vec()).unwrap_or_default();
+       if self.steady.decals.active>0{
+           if scores.len()<art::material::MAX_LAYERS{
+               scores.resize(art::material::MAX_LAYERS,0.);
+           }
+           self.steady.decals.accumulate_demand(self.frame.clip,&mut scores);
+       }
+       scores
    }
    #[wasm_bindgen(js_name=residentMaterials)]
    pub fn resident_materials(&self)->Vec<u32>{self.steady.materials.parameters.iter().map(|p|p[0] as u32).collect()}
@@ -893,10 +910,23 @@ impl Renderer{
       let held=!self.compact&&self.steady.materials.tiles.active();
       if p.signals.feedback||!p.signals.with_feedback(held).feedback{return false}
       p.signals.feedback=true;
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail);
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
       self.extensions.targets_changed();
+      true
+   }
+   /// A level or scene replacement that first introduces `RenderTarget` cameras
+   /// enables RTT shader linking and binds `@binding(52)`/`@binding(53)` on
+   /// forward pipelines without affecting non-RTT scenes.
+   pub(crate) fn admit_rtt(&mut self)->bool{
+      let p=&mut self.program;
+      if p.rtt||!self.steady.rtt.has_targets(){return false}
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,true);
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+      self.rebind_subs();
+      self.invalidate_live_inspector();
       true
    }
    fn virtual_report(&self)->Value{
@@ -931,7 +961,7 @@ impl Renderer{
          if !self.program.detail {
             // A new level or live model replacement introduced detail.
             let p=&mut self.program;
-            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,true);
+            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,true,p.rtt);
          }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
@@ -996,6 +1026,7 @@ impl Renderer{
        });
        report["tier"]=self.render_budgets.report();
        report["virtualTexture"]=self.virtual_report();
+       report["renderTargets"]=self.rtt_report();
        report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
        let proxy_mesh_tracing=self.quality.has(quality::MESH_TRACING)&&r.transport.traced.tree>0;
        let shadow_modes=r.local.plan.shadow_modes_report(proxy_mesh_tracing);
@@ -1207,7 +1238,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       self.extensions.atmosphere(&self.queue,field,scripted,sky.incident.to_array());
       self.steady.materials.terrain(&mut f,t).map_err(err)?;
-      self.program.graph.targets(&game.project.scene,&mut f);
+      self.program.graph.targets(&game.project.scene,&game.run.state,camera.alpha.clamp(0.,1.),&mut f);
       // Tick-only extension graphs need the exact camera and atmospheric
       // uniforms, but no meshes, rasterization, shadow maps, GI or resolve.
       if offline && self.extensions.compute_history() {
@@ -1235,26 +1266,29 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               vm_seen+=1;
           }
       }
+      let alpha=camera.alpha.clamp(0.,1.);
+      let due_rtt=self.plan_rtt(game,&camera,alpha,cut).map_err(err)?;
+      let rtt_views:Vec<View>=due_rtt.iter().map(|p|p.view).collect();
       let view=View{eye,clip,px,compact:self.compact};
-      let (sights,seen)=self.sights(view,&lenses);
+      let (sights,seen)=self.sights(view,&lenses,&rtt_views);
       let r=&mut self.steady;
       let prep=super::timestamp();
       if let Some(film)=&self.film{film.pose(&mut r.cast,ticks,camera.alpha)?;}
       r.cast.realtime=!offline;
       r.cast.wind=weather.x;
       let sight=Sight::new(&sights[..seen]);
-      r.cast.prepare(t,&game.run.state,sight,camera.seconds,camera.alpha.clamp(0.0,1.),reset&&!offline,&camera.selected,camera.audit);
+      r.cast.prepare(t,&game.run.state,sight,camera.seconds,alpha,reset&&!offline,&camera.selected,camera.audit);
       let poses=super::timestamp();
       let layered=if offline&&!camera.film_actors.is_empty(){
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
-      r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,camera.alpha.clamp(0.,1.),weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
-      r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,camera.alpha.clamp(0.,1.),camera.debug==0&&camera.effects,r.fx.count);
+      r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
+      r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_viewmodel_views(&vm_sights[..vm_seen]);}
-      r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),reset,camera.audit,camera.boxes.len());
+      r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),alpha,reset,camera.audit,camera.boxes.len());
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
       // neither the mark nor the pass costs anything.
@@ -1274,7 +1308,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           for sub in &mut self.subs{sub.ensure_visbuffer(&self.device,&self.program,&self.steady);}
       }
       let r=&mut self.steady;
-      if quality.has(quality::REFRACTION)&&r.world.visuals.as_ref().is_some_and(|m|m.refractive()){
+      let refractive=quality.has(quality::REFRACTION)&&r.world.visuals.as_ref().is_some_and(|m|m.refractive());
+      if refractive{
           self.targets.ensure_glass(&self.device,&self.program);
           for sub in &mut self.subs{sub.ensure_glass(&self.device,&self.program);}
       }
@@ -1292,13 +1327,20 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.targets.ensure_lens(&self.device,&self.program,&r.uniform,&r.exposure);
           for sub in &mut self.subs{sub.ensure_lens(&self.device,&self.program,&r.uniform);}
       }
+      if !due_rtt.is_empty(){
+          self.prepare_rtt_slots(&due_rtt,refractive);
+      }
+      let r=&mut self.steady;
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),camera.lights.as_deref());
       let lights=r.lamps.presented(&game.run,camera.alpha.clamp(0.,1.),&camera.film_lights).map_err(err)?;
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.
       let posed=layered.as_ref().unwrap_or(&game.run.state);
-      if r.decals.update(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],|id|posed.presentation(id,camera.alpha),|id|r.materials.slot(id)){
+      let decal_alpha=camera.alpha.clamp(0.,1.);
+      let decal_tick_f=posed.tick as f32+decal_alpha-1.;
+      let runtime_decals=posed.host().map(|g|&g.decals);
+      if r.decals.update(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],runtime_decals,decal_tick_f,|id|posed.presentation(id,decal_alpha),|id|r.materials.slot(id)){
           self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
       }
       // Each material's relief map follows the decal rows.
@@ -1349,6 +1391,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          return Err(err(format!("film light {id} exceeds the light cluster tile limit")));
       }
       r.medium.setup(&mut f);
+      f.rtt=[0,self.rtt_populated_mask(),0,0];
+      let r=&mut self.steady;
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
       self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
       // Upload the same coefficients used for buoyancy, flow and wake queries.
@@ -1361,13 +1405,39 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref(),(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;}
       self.frame=f;
-      self.prepare_cells(game,camera.alpha.clamp(0.,1.));
+      self.prepare_cells(game,alpha);
       self.grade=grade;self.optics=lens;self.quality=quality;
       if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       #[cfg(not(target_arch="wasm32"))]
       if settle_ray_queries(&self.device,&mut self.program,&mut self.steady.transport){
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       }
+      if !due_rtt.is_empty(){
+         self.prepare_rtt_slots(&due_rtt,refractive);
+      }
+      let i=(self.frames%2)as usize;
+      let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
+      let mut journal=Journal::default();
+      let mut encoded=self.record_shared(&mut commands,i,&mut journal);
+      if !due_rtt.is_empty(){
+         self.queue.submit([commands.finish()]);
+         let base_frame=self.frame;
+         let posed=layered.as_ref().unwrap_or(&game.run.state);
+         let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
+         self.frame.rtt=[0,populated_mask,0,0];
+         let r=&mut self.steady;
+         r.fx.prepare(t,&self.queue,&game.run,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects);
+         r.fx.simulation.prepare(&self.queue,posed,camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
+         r.world.rewind(&self.queue);
+         self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&self.frame));
+         if t.hydrology.is_some() && !self.extensions.replaces_water{
+             let coefficients=world::water::pack(t,env.water_y,game.run.state.host().map(|g|&g.physics),camera.seconds,camera.eye);
+             self.queue.write_buffer(&r.hydrology,0,bytemuck::cast_slice(&coefficients));
+         }
+         commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame display")});
+      }
+      // Build the viewmodel uniform after RTT updates `self.frame.rtt` so
+      // first-person weapon scopes read live RTT targets with zero-frame lag.
       if vm_active_0 && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
           let (vm_frame,vm_clip)=build_viewmodel_frame(&self.frame,cam_view,vm_proj_0,vm_px_0,vm_near_0,vm_far_0,jitter,eye,reset,self.viewmodel_clip);
           self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));
@@ -1377,10 +1447,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.viewmodel_clip=None;
           self.viewmodel_active=false;
       }
-      let i=(self.frames%2)as usize;
-      let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
-      let mut journal=Journal::default();
-      let encoded=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
+      encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       if lenses.len()>1&&let Some(display)=&display{
           let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
@@ -1474,6 +1541,17 @@ impl Renderer{
       for (k,size) in self.subs.iter().map(views::Sub::bytes).enumerate(){
           bytes+=size;
           if let Some(a)=list.as_deref_mut(){a.push(json!({"id":format!("view{}",k+1),"bytes":size}));}
+      }
+      if r.rtt.bytes()>0{
+          bytes+=r.rtt.bytes();
+          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"rttTargets","bytes":r.rtt.bytes()}));}
+      }
+      for (k,slot) in self.rtt_slots.iter().enumerate(){
+          if let Some(s)=slot{
+              let size=s.bytes();
+              bytes+=size;
+              if let Some(a)=list.as_deref_mut(){a.push(json!({"id":format!("rttSlot{k}"),"bytes":size}));}
+          }
       }
       bytes
   }
@@ -1623,42 +1701,20 @@ impl Renderer{
             }
         }
   }
-  /// `k` is the view being drawn. Only the first view records the passes every
-  /// view shares (sun cascades, local shadows, probes) and carries pass timers.
-  /// Returns a bitmask of main timer passes (`0..10`) encoded for this view.
-  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
+  /// Passes shared across every RTT and display view of the frame: vertex
+  /// deformation, sun cascades, distant/local/cloud shadows, and DDGI probes.
+  fn record_shared(&self,e:&mut w::CommandEncoder,i:usize,journal:&mut Journal)->u32{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
-    let timer=self.clock.as_ref().filter(|_|k==0&&self.frame.settings[2]==0);
+    let timer=self.clock.as_ref().filter(|_|self.frame.settings[2]==0);
     let mut encoded=0u32;
-    // One view a frame reports cluster demand, in turn, so the three-deep
-    // readback ring serves every view's streaming requests.
-    let observe=self.ports.len()<2||self.frames as usize%self.ports.len()==k;
-    let render=|i|timer.map(|clock|clock.render(i));
-    let compute=|i|timer.map(|clock|clock.compute(i));
+    let render=|idx|timer.map(|clock|clock.render(idx));
+    let compute=|idx|timer.map(|clock|clock.compute(idx));
     if p.signals.deformation{self.extensions.before_geometry(e,v,geo.visuals.as_ref(),journal);}
-    let domains=geo.cuts().count();
-    let depth_cut=cluster_depth&&!matches!(self.frame.settings[2],4|12)&&domains!=0;
-    // Keep each timer pair inside a single pass. Splitting its begin and
-    // end across passes can lose dispatches on the WebGPU Metal backend.
-    for (cut,_) in geo.cuts(){
-        e.clear_buffer(&cut.feedback,0,None);
-        e.clear_buffer(&cut.sw_queue,0,Some(16));
-    }
-    {
-        journal.add(Pass::Visibility);
-        encoded|=1<<0;
-        let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("cull and refine"),timestamp_writes:compute(0)});
-        p.select.encode(&mut pass,&v.select,geo.ranges.len() as u32);
-        for (cut,source,joints) in geo.cuts_with_joints(){
-            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,joints,false,k);
-        }
-    }
-    if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
     // ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
-    if k==0&&!(self.film.is_some()&&matches!(self.frame.settings[2],4|12)){
+    if self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
@@ -1759,7 +1815,40 @@ impl Renderer{
     #[cfg(target_arch="wasm32")]
     let ready=true;
     if ready{encoded|=1<<3;dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));}
+    encoded
+  }
+  /// `k` is the display view being drawn (`0` carries pass timers). Shared
+  /// shadow and probe passes run once via `record_shared` before any view.
+  /// Returns a bitmask of main timer passes (`0..10`) encoded for this view.
+  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
+    let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
+    let geo=&r.world;
+    let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
+    let timer=self.clock.as_ref().filter(|_|k==0&&self.frame.settings[2]==0);
+    let mut encoded=0u32;
+    // One view a frame reports cluster demand, in turn, so the three-deep
+    // readback ring serves every view's streaming requests.
+    let observe=self.ports.len()<2||self.frames as usize%self.ports.len()==k;
+    let render=|i|timer.map(|clock|clock.render(i));
+    let compute=|i|timer.map(|clock|clock.compute(i));
+    let domains=geo.cuts().count();
+    let depth_cut=cluster_depth&&!matches!(self.frame.settings[2],4|12)&&domains!=0;
+    // Keep each timer pair inside a single pass. Splitting its begin and
+    // end across passes can lose dispatches on the WebGPU Metal backend.
+    for (cut,_) in geo.cuts(){
+        e.clear_buffer(&cut.feedback,0,None);
+        e.clear_buffer(&cut.sw_queue,0,Some(16));
     }
+    {
+        journal.add(Pass::Visibility);
+        encoded|=1<<0;
+        let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("cull and refine"),timestamp_writes:compute(0)});
+        p.select.encode(&mut pass,&v.select,geo.ranges.len() as u32);
+        for (cut,source,joints) in geo.cuts_with_joints(){
+            cut.encode(&self.device,&mut pass,&r.uniform,(&v.hiz.view,&v.wide.view),source,joints,false,k);
+        }
+    }
+    if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
     let mut depth=z_attach_scene(&v.depth.view);

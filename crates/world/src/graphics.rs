@@ -82,9 +82,6 @@ struct PixelInput {
     left:vec3f, right:vec3f, up:vec3f, down:vec3f, params:vec4f,
 }
 "#;
-fn args(v: [f32; 4]) -> String {
-    format!("vec4f({:?},{:?},{:?},{:?})", v[0], v[1], v[2], v[3])
-}
 fn valid_program(id: &str, params: [f32; 4], source: &str) -> Result<()> {
     if !valid_id(id) || params.iter().any(|x| x.abs() > 1.0e6 || !x.is_finite()) {
         return Err(format!(
@@ -197,10 +194,9 @@ impl Graph {
                 m.source
             );
             let land = if m.terrain { "kind==1u || " } else { "" };
-            let params = args(m.params);
             body+=&format!("
     if {land}(kind>=64u&&any(f.material_ids[{i}]==vec4u(u32(v.data.x)))){{
-       let sample_{i}=custom_surface_{i}(SurfaceInput(base,n,v.p,v.uv,rough,metal,f.eye.w,wetness,{params}));
+       let sample_{i}=custom_surface_{i}(SurfaceInput(base,n,v.p,v.uv,rough,metal,f.eye.w,wetness,f.material_params[{i}]));
        base=clamp(sample_{i}.base,vec3f(0.),vec3f(1.));
        rough=clamp(sample_{i}.roughness,.04,1.);
        metal=sat(sample_{i}.metallic);
@@ -213,7 +209,7 @@ impl Graph {
 impl Pass {
     /// The same code generation feeds host preflight and the player. Inputs
     /// and outputs are distinct to avoid read/write hazards on all backends.
-    pub fn wgsl(&self) -> String {
+    pub fn wgsl(&self, index: usize) -> String {
         let preamble = r#"
 @group(0) @binding(1) var primary_image:texture_2d<f32>;
 @group(0) @binding(2) var layer_image:texture_2d<f32>;
@@ -231,12 +227,11 @@ fn evaluate(ij:vec2i,wh:vec2i)->vec4f{{
    let uv=(vec2f(ij)+.5)/vec2f(wh);
    let pixel=PixelInput(input.rgb,layer.rgb,uv,vec2f(wh),input.w,f.eye.w,
        fetch_color(ij-vec2i(1,0),wh),fetch_color(ij+vec2i(1,0),wh),
-       fetch_color(ij-vec2i(0,1),wh),fetch_color(ij+vec2i(0,1),wh),{});
+       fetch_color(ij-vec2i(0,1),wh),fetch_color(ij+vec2i(0,1),wh),f.pass_params[{index}]);
    let value=custom_pixel(pixel);
    return vec4f(select(input.rgb,value,abs(value)<vec3f(65000.)),input.w);
 }}
-",
-            args(self.params)
+"
         );
         let entry = match self.stage {
             Stage::Compute => {

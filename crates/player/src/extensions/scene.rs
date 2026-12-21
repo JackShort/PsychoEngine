@@ -204,6 +204,64 @@ impl Maps {
     }
 }
 
+pub(super) fn forward_attachments<'a>(
+    color: &'a Image,
+    motion: &'a Image,
+    signals: &'a Maps,
+    preserve_ids: bool,
+    scatter: bool,
+) -> [Option<w::RenderPassColorAttachment<'a>>; 6] {
+    let mut out = [
+        attach(&color.view, false),
+        attach(&motion.view, false),
+        None,
+        None,
+        None,
+        None,
+    ];
+    for (slot, img) in out[2..].iter_mut().zip(signals.iter()) {
+        let mut a = attach(
+            &img.view,
+            preserve_ids && img.texture.format() == TextureFormat::R32Uint,
+        )
+        .unwrap();
+        if !matches!(a.ops.load, w::LoadOp::Load) {
+            a.ops.load = w::LoadOp::Clear(w::Color::TRANSPARENT);
+        }
+        if !scatter && signals.holds_scatter(img) {
+            a.ops.store = w::StoreOp::Discard;
+        }
+        *slot = Some(a);
+    }
+    out
+}
+
+pub(super) fn transparent_attachments<'a>(
+    color: &'a Image,
+    motion: &'a Image,
+    signals: &'a Maps,
+) -> [Option<w::RenderPassColorAttachment<'a>>; 6] {
+    let mut out = [
+        attach(&color.view, true),
+        attach(&motion.view, true),
+        None,
+        None,
+        None,
+        None,
+    ];
+    for (slot, img) in out[2..].iter_mut().zip(signals.iter()) {
+        let mut a = attach(&img.view, true).unwrap();
+        if signals.holds_scatter(img) {
+            a.ops = w::Operations {
+                load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                store: w::StoreOp::Discard,
+            };
+        }
+        *slot = Some(a);
+    }
+    out
+}
+
 impl Targets {
     /// `scatter` says whether the skin filter reads the skin light this
     /// frame. Without a reader it is not kept, which spares a tiled GPU the
@@ -213,29 +271,7 @@ impl Targets {
         preserve_ids: bool,
         scatter: bool,
     ) -> [Option<w::RenderPassColorAttachment<'_>>; 6] {
-        let mut out = [
-            attach(&self.color.view, false),
-            attach(&self.motion.view, false),
-            None,
-            None,
-            None,
-            None,
-        ];
-        for (slot, img) in out[2..].iter_mut().zip(self.signals.iter()) {
-            let mut a = attach(
-                &img.view,
-                preserve_ids && img.texture.format() == TextureFormat::R32Uint,
-            )
-            .unwrap();
-            if !matches!(a.ops.load, w::LoadOp::Load) {
-                a.ops.load = w::LoadOp::Clear(w::Color::TRANSPARENT);
-            }
-            if !scatter && self.signals.holds_scatter(img) {
-                a.ops.store = w::StoreOp::Discard;
-            }
-            *slot = Some(a);
-        }
-        out
+        forward_attachments(&self.color, &self.motion, &self.signals, preserve_ids, scatter)
     }
     /// Preserve every forward color, motion, and signal attachment across the
     /// split refractive/transparent pass so opaque shading is never cleared.
@@ -244,22 +280,7 @@ impl Targets {
     pub(super) fn transparent_attachments(
         &self,
     ) -> [Option<w::RenderPassColorAttachment<'_>>; 6] {
-        let mut out = [
-            attach(&self.color.view, true),
-            attach(&self.motion.view, true),
-            None,
-            None,
-            None,
-            None,
-        ];
-        for (slot, img) in out[2..].iter_mut().zip(self.signals.iter()) {
-            let mut a = attach(&img.view, true).unwrap();
-            if self.signals.holds_scatter(img) {
-                a.ops = w::Operations { load: w::LoadOp::Clear(w::Color::TRANSPARENT), store: w::StoreOp::Discard };
-            }
-            *slot = Some(a);
-        }
-        out
+        transparent_attachments(&self.color, &self.motion, &self.signals)
     }
 }
 
@@ -278,7 +299,7 @@ mod tests {
 
     #[test]
     fn skin_light_takes_the_last_attachment_when_the_sample_has_room() {
-        let source = super::super::graphics::forward(None, true, false);
+        let source = super::super::graphics::forward(None, true, false, false);
         for mask in 0..8 {
             let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
             let wide = plain.with_skin(true);
@@ -303,7 +324,7 @@ mod tests {
 
     #[test]
     fn tile_feedback_yields_to_signals_and_skin_and_links_a_valid_shader() {
-        let source = super::super::graphics::forward(None, true, true);
+        let source = super::super::graphics::forward(None, true, true, false);
         let bytes = |formats: &[TextureFormat]| formats.iter().map(|f| if *f == HDR { 8 } else { 4 }).sum::<usize>();
         for mask in 0..16 {
             let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
@@ -427,35 +448,37 @@ mod tests {
             Demand { normals: true, ids: true, material_ids: true, feedback: true, deformation: true, ..Demand::default() },
         ];
         for demand in cases {
-            let src = super::super::graphics::forward(None, true, demand.feedback);
-            let linked = crate::gpu::shader_source::link(&demand.link(src), true);
-            let module = naga::front::wgsl::parse_str(&linked).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
-            Validator::new(ValidationFlags::all(), Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
+            for rtt in [false, true] {
+                let src = super::super::graphics::forward(None, true, demand.feedback, rtt);
+                let linked = crate::gpu::shader_source::link(&demand.link(src), true);
+                let module = naga::front::wgsl::parse_str(&linked).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
+                Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
 
-            for entry in ["surface", "model_surface", "deep_surface", "living_surface", "solid_depth", "solid_coverage", "sky"] {
-                let (kills, _) = analyze(&module, entry);
-                assert!(!kills, "entry {entry} must not contain discard");
-            }
-            for entry in ["transparent", "coverage", "id_coverage", "cutout", "visual_cutout"] {
-                let (kills, _) = analyze(&module, entry);
-                assert!(kills, "entry {entry} should retain discard");
-            }
+                for entry in ["surface", "model_surface", "deep_surface", "living_surface", "solid_depth", "solid_coverage", "sky"] {
+                    let (kills, _) = analyze(&module, entry);
+                    assert!(!kills, "entry {entry} must not contain discard");
+                }
+                for entry in ["transparent", "coverage", "id_coverage", "cutout", "visual_cutout"] {
+                    let (kills, _) = analyze(&module, entry);
+                    assert!(kills, "entry {entry} should retain discard");
+                }
 
-            let (_, vd_bindings) = analyze(&module, "visual_depth");
-            let (_, sd_bindings) = analyze(&module, "solid_depth");
-            let depth_bindings: BTreeSet<_> = vd_bindings.union(&sd_bindings).copied().collect();
-            assert_eq!(depth_bindings, BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]));
+                let (_, vd_bindings) = analyze(&module, "visual_depth");
+                let (_, sd_bindings) = analyze(&module, "solid_depth");
+                let depth_bindings: BTreeSet<_> = vd_bindings.union(&sd_bindings).copied().collect();
+                assert_eq!(depth_bindings, BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]));
 
-            let (_, vis_bindings) = analyze(&module, "visual");
-            let (_, sc_bindings) = analyze(&module, "solid_coverage");
-            let solid_cov_bindings: BTreeSet<_> = vis_bindings.union(&sc_bindings).copied().collect();
-            let mut expected = BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]);
-            if demand.feedback {
-                expected.extend([(0, 29), (0, 42)]);
+                let (_, vis_bindings) = analyze(&module, "visual");
+                let (_, sc_bindings) = analyze(&module, "solid_coverage");
+                let solid_cov_bindings: BTreeSet<_> = vis_bindings.union(&sc_bindings).copied().collect();
+                let mut expected = BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]);
+                if demand.feedback {
+                    expected.extend([(0, 29), (0, 42)]);
+                }
+                assert_eq!(solid_cov_bindings, expected);
             }
-            assert_eq!(solid_cov_bindings, expected);
         }
     }
 }

@@ -147,7 +147,7 @@ fn assess(@builtin(global_invocation_id) id:vec3u){
       if tris>0u{
         let ext_px=screen_extent_px(box);
         let tri_px=ext_px/sqrt(max(1.,f32(tris)));
-        if (placement.control.y&PLACE_VIS_ELIGIBLE)!=0u&&ext_px<=SW_CLUSTER_MAX_PX&&tri_px<=SW_TRI_MAX_PX&&tris<=SW_MAX_TRIS{
+        if f.rtt.x==0u&&(placement.control.y&PLACE_VIS_ELIGIBLE)!=0u&&ext_px<=SW_CLUSTER_MAX_PX&&tri_px<=SW_TRI_MAX_PX&&tris<=SW_MAX_TRIS{
           flags|=SW_RASTER;
         }
         if (placement.control.y&PLACE_FOLIAGE)!=0u&&tri_px<=FOLIAGE_DENSE_TRI_PX{

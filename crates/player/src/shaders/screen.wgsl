@@ -586,6 +586,24 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
         +textureSampleLevel(image,interpolate_color,v.uv+o*vec2f(-1.,1.),0.)
         +textureSampleLevel(image,interpolate_color,v.uv+o,0.));
 }
+// Blit an RTT view's composed/resolved HDR image into its rtt_targets layer mip 0.
+// f.grade.y holds the RTT camera exposure multiplier; f.display[0].w selects mode:
+// 0 = Optical (scene-linear HDR pass-through for scopes/mirrors),
+// 1 = Monitor (independent exposure + soft Neutral highlight shoulder compressing
+// bright highlights without double-crushing blacks under the display grade).
+@fragment fn rtt_blit(v:Quad)->@location(0) vec4f{
+    let raw=max(vec3f(0.),textureSampleLevel(image,interpolate_color,v.uv,0.).rgb);
+    var c=raw*max(0.,f.grade.y);
+    if f.display[0].w>.5{
+        let peak=max(c.r,max(c.g,c.b));
+        if peak>.72{
+            let cap=1.-.0784/(peak-.44);
+            let over=peak-cap;
+            c=mix(c*(cap/peak),vec3f(cap),over/(over+3.));
+        }
+    }
+    return vec4f(min(c,vec3f(65504.)),1.);
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
     let half_in=px*.5;

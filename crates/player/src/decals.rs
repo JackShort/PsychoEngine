@@ -9,11 +9,12 @@
 //! buffer, so no pipeline needs another binding. Match decals() in main.wgsl.
 use crate::lamps::Mount;
 use crate::lighting::clusters::{self, Clusters, Layout};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
-use world::{Presentation, Project};
+use world::{Presentation, Project, RuntimeDecals};
 
-pub const MAX: usize = world::Decal::LIMIT;
+/// Total decal row slots: up to 256 static scene decals + up to 256 dynamic runtime decals.
+pub const MAX: usize = 512;
 /// Words per row: three rows of the world to box matrix, colour and
 /// opacity, then shape, edge, roughness and surface slot, then emissive
 /// slot, emission, normal strength and metalness. A slot word is the slot
@@ -53,6 +54,8 @@ pub(crate) struct Decals {
     pub active: usize,
     /// Of those, the ones painting with a surface.
     pub textured: usize,
+    /// Active runtime decal rows appended after static scene sites.
+    pub runtime: usize,
     /// Named surfaces that this level does not load.
     missing: std::collections::BTreeSet<String>,
     /// The material links last written to the buffer.
@@ -81,25 +84,49 @@ impl Decals {
             enabled: false,
             active: 0,
             textured: 0,
+            runtime: 0,
             missing: Default::default(),
             links: None,
         }
     }
-    /// Packs every decal at its entity's presented pose. Returns whether the
-    /// buffer section changed and must be written again. `slot` finds a
-    /// level surface by its ID. With `maps` off a decal paints its colour.
+    /// Packs every static and runtime decal at its presented pose. Returns whether
+    /// the buffer section changed and must be written again. `slot` finds a level
+    /// surface by its ID. With `maps` off a decal paints its colour.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         enabled: bool,
         maps: bool,
         focus: [f32; 2],
+        runtime: Option<&RuntimeDecals>,
+        tick_f: f32,
         mut pose: impl FnMut(&str) -> Option<Presentation>,
         slot: impl Fn(&str) -> Option<u32>,
     ) -> bool {
-        let mut rows = Vec::with_capacity(self.sites.len() * ROW_WORDS);
-        let mut spheres = Vec::with_capacity(self.sites.len());
+        let room = MAX.saturating_sub(self.sites.len());
+        let mut dynamic: Vec<&world::RuntimeDecal> = runtime
+            .map(|r| r.items.values().collect())
+            .unwrap_or_default();
+        dynamic.sort_unstable_by_key(|d| d.serial);
+        if dynamic.len() > room {
+            dynamic.truncate(room);
+        }
+        let total = self.sites.len() + dynamic.len();
+        let mut rows = Vec::with_capacity(total * ROW_WORDS);
+        let mut spheres = Vec::with_capacity(total);
         self.active = 0;
         self.textured = 0;
+        self.runtime = dynamic.len();
+        let mut find_slot = |id: &Option<String>| match id {
+            Some(id) if maps => slot(id).map_or_else(
+                || {
+                    self.missing.insert(id.clone());
+                    0.
+                },
+                |s| (s + 1) as f32,
+            ),
+            _ => 0.,
+        };
         for site in &self.sites {
             // A running game moves, hides and fades the decal with its entity.
             let pose = pose(&site.mount.root);
@@ -111,17 +138,7 @@ impl Decals {
                 rows.extend_from_slice(&inverse.row(row).to_array());
             }
             rows.extend_from_slice(&[site.color.x, site.color.y, site.color.z, if shown { opacity } else { 0. }]);
-            let mut find = |id: &Option<String>| match id {
-                Some(id) if maps => slot(id).map_or_else(
-                    || {
-                        self.missing.insert(id.clone());
-                        0.
-                    },
-                    |s| (s + 1) as f32,
-                ),
-                _ => 0.,
-            };
-            let (texture, glow) = (find(&site.decal.texture), find(&site.decal.emissive));
+            let (texture, glow) = (find_slot(&site.decal.texture), find_slot(&site.decal.emissive));
             rows.extend_from_slice(&[
                 if site.decal.shape == "disc" { 1. } else { 0. },
                 site.decal.edge,
@@ -141,6 +158,67 @@ impl Decals {
             spheres.push([center.x, center.y, center.z, if shown { radius } else { 0. }]);
             self.active += usize::from(shown);
         }
+        for d in dynamic {
+            let fade = match (d.ttl_ticks, d.fade_ticks) {
+                (Some(ttl), Some(ft)) if ft > 0 => {
+                    let expire = d.born_tick.saturating_add(ttl) as f32;
+                    ((expire - tick_f) / ft as f32).clamp(0., 1.)
+                }
+                (Some(ttl), _) => {
+                    let expire = d.born_tick.saturating_add(ttl) as f32;
+                    if tick_f < expire { 1. } else { 0. }
+                }
+                _ => 1.,
+            };
+            let q = Quat::from_array(d.rotation);
+            let q = if q.is_finite() && q.length_squared() > 1e-8 { q.normalize() } else { Quat::IDENTITY };
+            let local = Mat4::from_scale_rotation_translation(
+                Vec3::from_array(d.size) * 0.5,
+                q,
+                Vec3::from_array(d.translation),
+            );
+            let (model, attach_opacity) = if let Some(actor_id) = &d.attach {
+                if let Some(p) = pose(actor_id) {
+                    let pq = Quat::from_array(p.rotation);
+                    let pq = if pq.is_finite() && pq.length_squared() > 1e-8 { pq.normalize() } else { Quat::IDENTITY };
+                    let parent = Mat4::from_scale_rotation_translation(
+                        Vec3::from_array(p.scale),
+                        pq,
+                        Vec3::from_array(p.translation),
+                    );
+                    (parent * local, if p.visible { p.opacity.clamp(0., 1.) } else { 0. })
+                } else {
+                    (local, 0.)
+                }
+            } else {
+                (local, 1.)
+            };
+            let opacity = d.opacity.clamp(0., 1.) * fade * attach_opacity;
+            let inverse = model.inverse();
+            let shown = enabled && opacity > 0. && inverse.is_finite();
+            for row in 0..3 {
+                rows.extend_from_slice(&inverse.row(row).to_array());
+            }
+            rows.extend_from_slice(&[d.color[0], d.color[1], d.color[2], if shown { opacity } else { 0. }]);
+            let (texture, glow) = (find_slot(&d.texture), find_slot(&d.emissive));
+            rows.extend_from_slice(&[
+                if d.shape == "disc" { 1. } else { 0. },
+                d.edge,
+                d.roughness.unwrap_or(-1.),
+                texture,
+            ]);
+            rows.extend_from_slice(&[
+                glow,
+                d.emission,
+                if texture > 0. { d.normal } else { 0. },
+                d.metallic.unwrap_or(-1.),
+            ]);
+            self.textured += usize::from(shown && texture > 0.);
+            let radius = (model.x_axis.truncate().length_squared() + model.y_axis.truncate().length_squared() + model.z_axis.truncate().length_squared()).sqrt();
+            let center = model.w_axis.truncate();
+            spheres.push([center.x, center.y, center.z, if shown { radius } else { 0. }]);
+            self.active += usize::from(shown);
+        }
         let first = self.grid.layout != self.layout;
         if !first && enabled == self.enabled && rows == self.rows && spheres == self.spheres && self.layout.grids(focus) == self.grid.grids {
             return false;
@@ -154,8 +232,60 @@ impl Decals {
     /// Levels, first grid word, first row word and row count, with both
     /// offsets counted in words from the start of the cluster buffer.
     pub fn header(&self) -> [u32; 4] {
-        let rows = if self.enabled && self.active > 0 { self.sites.len() } else { 0 };
+        let rows = if self.enabled && self.active > 0 { self.rows.len() / ROW_WORDS } else { 0 };
         [LEVELS as u32, clusters::WORDS as u32, (clusters::WORDS + GRID_WORDS) as u32, rows as u32]
+    }
+    /// Project active textured/emissive decals into per-slot material demand scores
+    /// so non-virtual 512px decal textures upgrade on screen just like Visual meshes.
+    pub fn accumulate_demand(&self, clip: Mat4, scores: &mut [f32]) {
+        if !self.enabled || self.active == 0 || clip == Mat4::ZERO {
+            return;
+        }
+        let extent = [0, 1, 3].map(|i| clip.row(i).truncate().abs());
+        let span = |center: f32, radius: f32, near: f32, far: f32| -> f32 {
+            let lo = center - radius;
+            let hi = center + radius;
+            let a = lo / if lo < 0. { near } else { far };
+            let b = hi / if hi > 0. { near } else { far };
+            (b.min(1.) - a.max(-1.)).max(0.) * 0.5
+        };
+        for (i, &[cx, cy, cz, r]) in self.spheres.iter().enumerate() {
+            if r <= 0. {
+                continue;
+            }
+            let base = i * ROW_WORDS;
+            let opacity = self.rows[base + 15];
+            if opacity <= 0. {
+                continue;
+            }
+            let tex = (self.rows[base + 19] as u32).checked_sub(1);
+            let glow = (self.rows[base + 20] as u32)
+                .checked_sub(1)
+                .filter(|_| self.rows[base + 21] > 0.);
+            if tex.is_none() && glow.is_none() {
+                continue;
+            }
+            let h = Vec3::splat(r);
+            let v = clip * Vec3::new(cx, cy, cz).extend(1.);
+            let depth = extent[2].dot(h);
+            let far = v.w + depth;
+            if far <= 0.00001 {
+                continue;
+            }
+            let near = (v.w - depth).max(0.00001);
+            let x = span(v.x, extent[0].dot(h), near, far);
+            let y = span(v.y, extent[1].dot(h), near, far);
+            let area = x * y * opacity.min(1.);
+            if !area.is_finite() || area <= 0. {
+                continue;
+            }
+            for s in [tex, glow.filter(|id| tex != Some(*id))].into_iter().flatten() {
+                let idx = s as usize;
+                if idx < scores.len() {
+                    scores[idx] = (scores[idx] + area).min(1.);
+                }
+            }
+        }
     }
     pub fn grids(&self) -> [[f32; 4]; clusters::LEVELS] {
         self.grid.grids
@@ -180,7 +310,7 @@ impl Decals {
     }
     pub fn report(&self, enabled: bool) -> Value {
         let grid = self.grid.report();
-        json!({"enabled":enabled,"decals":self.sites.len(),"active":self.active,"textured":self.textured,"limit":MAX,"cellLimit":self.layout.limit,
+        json!({"enabled":enabled,"decals":self.sites.len()+self.runtime,"staticDecals":self.sites.len(),"runtimeDecals":self.runtime,"active":self.active,"textured":self.textured,"limit":MAX,"cellLimit":self.layout.limit,
             "cellSizesM":grid["cellSizesM"],"extentM":grid["extentM"],"largestCell":grid["largestCell"],
             "overflow":self.grid.overflow,"bytes":WORDS*4,"missingSurfaces":self.missing,
             "appliesTo":"base colour and roughness of lit opaque and blended surfaces, and with a surface their normal, metalness and emission"})
@@ -227,7 +357,7 @@ mod tests {
             {"at":[100.,0.,0.],"decal":{"size":[6.,2.,6.],"color":"#00ff00","shape":"disc","opacity":0.5,"roughness":0.2}},
         ]));
         let mut d = Decals::new(&p, false);
-        assert!(d.update(true, true, [0., 0.], pose(&p), none));
+        assert!(d.update(true, true, [0., 0.], None, 0., pose(&p), none));
         assert_eq!((d.sites.len(), d.active), (2, 2));
         assert_eq!(d.header(), [2, clusters::WORDS as u32, (clusters::WORDS + GRID_WORDS) as u32, 2]);
         // Half extents are 1 x 0.5 x 2 m around the entity.
@@ -246,16 +376,16 @@ mod tests {
     fn an_unchanged_frame_writes_nothing_and_a_disabled_or_hidden_decal_leaves_the_lists() {
         let p = project(json!([{"at":[0.,0.,0.],"decal":{"size":[2.,1.,2.],"color":"#ffffff"}}]));
         let mut d = Decals::new(&p, false);
-        assert!(d.update(true, true, [0., 0.], pose(&p), none));
-        assert!(!d.update(true, true, [0.4, 0.4], pose(&p), none), "the focus stayed in its cell");
-        assert!(d.update(true, true, [40., 0.], pose(&p), none), "the grid moved");
-        assert!(d.update(false, true, [40., 0.], pose(&p), none));
+        assert!(d.update(true, true, [0., 0.], None, 0., pose(&p), none));
+        assert!(!d.update(true, true, [0.4, 0.4], None, 0., pose(&p), none), "the focus stayed in its cell");
+        assert!(d.update(true, true, [40., 0.], None, 0., pose(&p), none), "the grid moved");
+        assert!(d.update(false, true, [40., 0.], None, 0., pose(&p), none));
         assert_eq!((d.active, d.header()[3]), (0, 0));
         assert!(listed(&d, 0., 0.).is_empty() && !inside(&d, 0, [0., 0., 0.]));
-        assert!(d.update(true, true, [40., 0.], |_| Some(Presentation { visible: false, ..Default::default() }), none));
+        assert!(d.update(true, true, [40., 0.], None, 0., |_| Some(Presentation { visible: false, ..Default::default() }), none));
         assert_eq!(d.active, 0);
         // Without presented poses the authored transform stands.
-        assert!(d.update(true, true, [40., 0.], |_| None, none));
+        assert!(d.update(true, true, [40., 0.], None, 0., |_| None, none));
         assert!(d.active == 1 && inside(&d, 0, [0.9, 0.4, -0.9]));
     }
     #[test]
@@ -263,15 +393,15 @@ mod tests {
         let rows: Vec<Value> = (0..20).map(|_| json!({"at":[1.,0.,1.],"decal":{"size":[1.,1.,1.],"color":"#808080"}})).collect();
         let p = project(json!(rows));
         let mut d = Decals::new(&p, false);
-        d.update(true, true, [0., 0.], pose(&p), none);
+        d.update(true, true, [0., 0.], None, 0., pose(&p), none);
         assert_eq!(listed(&d, 1., 1.), (0..16).collect::<Vec<u32>>());
         assert_eq!(d.report(true)["overflow"], 4);
         let mut compact = Decals::new(&p, true);
-        compact.update(true, true, [0., 0.], pose(&p), none);
+        compact.update(true, true, [0., 0.], None, 0., pose(&p), none);
         assert_eq!(listed(&compact, 1., 1.), (0..8).collect::<Vec<u32>>());
         assert_eq!((compact.report(true)["overflow"].as_u64(), compact.report(true)["cellLimit"].as_u64()), (Some(12), Some(8)));
         // A full grid of the standard profile still fits its reservation.
-        assert!(d.grid.words.len() <= GRID_WORDS && WORDS * 4 < 64 * 1024);
+        assert!(d.grid.words.len() <= GRID_WORDS && WORDS * 4 < 96 * 1024);
     }
     #[test]
     fn the_component_accepts_its_documented_fields_only() {
@@ -309,7 +439,7 @@ mod tests {
             _ => None,
         };
         let mut d = Decals::new(&p, false);
-        assert!(d.update(true, true, [0., 0.], pose(&p), slots));
+        assert!(d.update(true, true, [0., 0.], None, 0., pose(&p), slots));
         let words = d.words();
         let at = |row: usize, k: usize| f32::from_bits(words[GRID_WORDS + row * ROW_WORDS + k]);
         assert_eq!([19, 20, 21, 22, 23].map(|k| at(0, k)), [5., 10., 3., 0.5, 1.]);
@@ -319,7 +449,7 @@ mod tests {
         // Flat decals keep their old words: no surface, no normal, metalness unset.
         assert_eq!([19, 20, 21, 22, 23].map(|k| at(2, k)), [0., 0., 0., 0., -1.]);
         assert_eq!((d.active, d.textured), (3, 1));
-        assert!(d.update(true, false, [0., 0.], pose(&p), slots));
+        assert!(d.update(true, false, [0., 0.], None, 0., pose(&p), slots));
         assert_eq!((f32::from_bits(d.words()[GRID_WORDS + 19]), d.textured), (0., 0));
     }
     #[test]
@@ -342,5 +472,111 @@ mod tests {
         assert!(d.links(&links).is_none());
         links[3] = 0;
         assert!(d.links(&links).is_some());
+    }
+    #[test]
+    fn runtime_decals_support_indices_past_256_zero_static_fade_attach_and_demand() {
+        // 1. Zero static decals + runtime decal with attach, smooth fade, and texture/emissive demand.
+        let empty_p = project(json!([]));
+        let mut d = Decals::new(&empty_p, false);
+        let mut rt = RuntimeDecals::default();
+        rt.items.insert(
+            "hit".into(),
+            world::RuntimeDecal {
+                translation: [1., 0., 0.],
+                rotation: [0., 0., 0., 1.],
+                size: [2., 1., 2.],
+                color: [1., 0., 0.],
+                opacity: 1.,
+                shape: "disc".into(),
+                edge: 0.1,
+                roughness: Some(0.3),
+                metallic: None,
+                normal: 1.,
+                emission: 2.,
+                texture: Some("rust".into()),
+                emissive: Some("glow".into()),
+                attach: Some("mover".into()),
+                born_tick: 10,
+                ttl_ticks: Some(10),
+                fade_ticks: Some(4),
+                serial: 0,
+            },
+        );
+        let slots = |id: &str| match id {
+            "rust" => Some(4),
+            "glow" => Some(9),
+            _ => None,
+        };
+        let mover_at = |x: f32, visible: bool| {
+            move |id: &str| {
+                (id == "mover").then(|| Presentation {
+                    translation: [x, 0., -5.],
+                    visible,
+                    ..Default::default()
+                })
+            }
+        };
+        // Full opacity at tick_f = 16.0 (4 ticks remaining == fade_ticks).
+        assert!(d.update(true, true, [0., 0.], Some(&rt), 16.0, mover_at(3., true), slots));
+        assert_eq!(d.header()[3], 1, "zero static + 1 runtime must report row count 1");
+        assert_eq!((d.active, d.runtime, d.textured), (1, 1, 1));
+        // Attached at mover (3, 0, -5) + local (1, 0, 0) => world (4, 0, -5).
+        assert!(inside(&d, 0, [4.5, 0., -5.]));
+        assert!(!inside(&d, 0, [1., 0., 0.]));
+        // Material demand covers both texture slot 4 and emissive slot 9 when in view.
+        let clip = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1., 0.1, 100.);
+        let mut demand = vec![0f32; art::material::MAX_LAYERS];
+        d.accumulate_demand(clip, &mut demand);
+        assert!(demand[4] > 0. && demand[9] > 0., "expected decal demand for slots 4 and 9: {:?}", (&demand[4], &demand[9]));
+        // Smooth fade: at tick_f = 18.0 (2/4 remaining => opacity 0.5), at 19.0 => 0.25.
+        assert!(d.update(true, true, [0., 0.], Some(&rt), 18.0, mover_at(3., true), slots));
+        let op = |d: &Decals| f32::from_bits(d.words()[GRID_WORDS + 15]);
+        assert!((op(&d) - 0.5).abs() < 1e-5, "got {}", op(&d));
+        assert!(d.update(true, true, [0., 0.], Some(&rt), 19.0, mover_at(3., true), slots));
+        assert!((op(&d) - 0.25).abs() < 1e-5, "got {}", op(&d));
+        // Moving the attached actor moves the decal cleanly, and hiding hides it.
+        assert!(d.update(true, true, [0., 0.], Some(&rt), 16.0, mover_at(-10., true), slots));
+        assert!(inside(&d, 0, [-9., 0., -5.]) && !inside(&d, 0, [4., 0., -5.]));
+        assert!(d.update(true, true, [0., 0.], Some(&rt), 16.0, mover_at(-10., false), slots));
+        assert_eq!((d.active, d.header()[3]), (0, 0));
+
+        // 2. >256 total decals: 256 static + 60 runtime -> index 300 must NOT wrap mod 256!
+        let static_rows: Vec<Value> = (0..256)
+            .map(|_| json!({"at":[120.,0.,120.],"decal":{"size":[1.,1.,1.],"color":"#808080"}}))
+            .collect();
+        let big_p = project(json!(static_rows));
+        let mut big_rt = RuntimeDecals::default();
+        for i in 0..60u32 {
+            // Runtime index 44 -> global row 256 + 44 = 300 placed at (4, 0, 4).
+            let at = if i == 44 { [4., 0., 4.] } else { [-120., 0., -120.] };
+            big_rt.items.insert(
+                format!("r{i}"),
+                world::RuntimeDecal {
+                    translation: at,
+                    rotation: [0., 0., 0., 1.],
+                    size: [2., 2., 2.],
+                    color: [0., 0., 1.],
+                    opacity: 1.,
+                    shape: "box".into(),
+                    edge: 0.1,
+                    roughness: None,
+                    metallic: None,
+                    normal: 1.,
+                    emission: 0.,
+                    texture: None,
+                    emissive: None,
+                    attach: None,
+                    born_tick: 1,
+                    ttl_ticks: None,
+                    fade_ticks: None,
+                    serial: i,
+                },
+            );
+        }
+        let mut big = Decals::new(&big_p, false);
+        assert!(big.update(true, true, [0., 0.], Some(&big_rt), 1., pose(&big_p), none));
+        assert_eq!(big.header()[3], 316);
+        assert_eq!(listed(&big, 4., 4.), vec![300], "index 300 must not wrap mod 256");
+        assert!(inside(&big, 300, [4., 0., 4.]));
     }
 }

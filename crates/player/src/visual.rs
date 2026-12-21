@@ -9,7 +9,10 @@ use art::{
 };
 use bytemuck::{Pod, Zeroable};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use wgpu::{Buffer, BufferUsages as B, Device, Queue};
 use world::{Project, Visual, visual::placement};
 #[path = "visual_planes.rs"]
@@ -49,6 +52,9 @@ struct Joint {
     previous: Mat4,
 }
 const NO_LAYER: u32 = material::MAX_LAYERS as u32;
+/// Base low-byte value in `Object.meta[3]` (`instance.refs.w`) selecting an RTT
+/// layer (`RTT_SLOT_BASE + slot` for `slot in 0..world::MAX_RENDER_TARGETS`).
+pub(crate) const RTT_SLOT_BASE: u32 = NO_LAYER + 1;
 /// Lower 24 bits of `Object.meta[0]` carry `root.tag`; the upper 8 bits store
 /// inverted wetness response `round((1 - wetness) * 255)` so default `wetness = 1`
 /// leaves `meta[0] == root.tag`.
@@ -61,6 +67,44 @@ fn pack_tag_wetness(tag: u32, wetness: f32) -> u32 {
     };
     let dry = ((1. - wetness.clamp(0., 1.)) * 255.).round() as u32;
     (tag & TAG_MASK) | (dry << 24)
+}
+/// Lower 20 bits of `Object.meta[1]` carry the 1-based joint palette base
+/// (up to 1,048,575 joints = 128 MiB). Upper 12 bits pack per-instance runtime
+/// material override flags and layer blend weight/offset.
+pub(crate) const JOINT_MASK: u32 = 0x000f_ffff;
+pub(crate) const MAT_ROUGH_OVERRIDE: u32 = 1 << 8;
+pub(crate) const MAT_METAL_OVERRIDE: u32 = 1 << 9;
+pub(crate) const MAT_WETNESS_DIRECT: u32 = 1 << 10;
+pub(crate) const MAT_LAYER_BLEND_WEIGHT: u32 = 1 << 11;
+pub(crate) fn pack_material_flags(
+    roughness: Option<f32>,
+    metallic: Option<f32>,
+    wetness_direct: Option<bool>,
+    layer_blend: Option<f32>,
+    layer_blend_offset: Option<f32>,
+) -> u32 {
+    let mut flags = 0u32;
+    if roughness.is_some() {
+        flags |= MAT_ROUGH_OVERRIDE;
+    }
+    if metallic.is_some() {
+        flags |= MAT_METAL_OVERRIDE;
+    }
+    if wetness_direct == Some(true) {
+        flags |= MAT_WETNESS_DIRECT;
+    }
+    if let Some(w) = layer_blend {
+        let byte = 1 + (w.clamp(0., 1.) * 254.).round() as u32;
+        flags |= (byte & 0xff) | MAT_LAYER_BLEND_WEIGHT;
+    } else if let Some(off) = layer_blend_offset {
+        let byte = (off.clamp(-1., 1.) * 127. + 128.).round().clamp(1., 255.) as u32;
+        flags |= byte & 0xff;
+    }
+    flags
+}
+pub(crate) fn pack_joints_material(joints: u32, mat_flags: u32) -> u32 {
+    debug_assert!(joints <= JOINT_MASK);
+    (joints & JOINT_MASK) | ((mat_flags & 0x0fff) << 20)
 }
 /// The least width a strand is drawn at, in pixels. A thinner one keeps
 /// this width and covers that much less of it. The model shader holds the
@@ -306,6 +350,7 @@ struct Part {
     wetness: Option<f32>,
     emission: f32,
     override_layer: Option<u32>,
+    rtt_slot: Option<u32>,
     speed: f32,
     looping: bool,
     clip: Option<usize>,
@@ -355,6 +400,7 @@ impl Root {
         project:&Project,
         streams:&mut deformation::Streams,
         manifest: &Manifest,
+        rtt_slots: &BTreeMap<&str, u32>,
         slots: &mut std::slice::Iter<'_, u32>,
         parent: Mat4,
         alpha: f32,
@@ -434,6 +480,16 @@ impl Root {
                         .ok_or("missing visual clip")
                 })
                 .transpose()?;
+            let rtt_slot = v
+                .render_target
+                .as_deref()
+                .map(|id| {
+                    rtt_slots
+                        .get(id)
+                        .copied()
+                        .ok_or_else(|| format!("missing renderTarget {id}"))
+                })
+                .transpose()?;
             self.parts.push(Part {
                 slot,
                 part_key: world::plugins::simulation::key(path),
@@ -450,6 +506,7 @@ impl Root {
                 wetness: v.wetness,
                 emission: v.emission,
                 override_layer: layer.map(|m| m.slot),
+                rtt_slot,
                 speed: v.speed,
                 looping: v.looping,
                 clip,
@@ -467,7 +524,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, streams, manifest, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, streams, manifest, rtt_slots, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -725,6 +782,15 @@ impl Planner {
         let mut roots = vec![];
         let mut streams=deformation::Streams::default();
         let mut slots = catalog.slots.iter();
+        let rtt_slots: BTreeMap<&str, u32> = p
+            .scene
+            .entities
+            .iter()
+            .filter(|e| e.components.render_target.is_some())
+            .take(world::MAX_RENDER_TARGETS)
+            .enumerate()
+            .map(|(slot, e)| (e.id.as_str(), slot as u32))
+            .collect();
         for (i, e) in p.scene.entities.iter().enumerate() {
             if let Some(v) = &e.components.visual {
                 let mut root = Root::new(p, i)?;
@@ -733,6 +799,7 @@ impl Planner {
                     p,
                     &mut streams,
                     manifest,
+                    &rtt_slots,
                     &mut slots,
                     Mat4::IDENTITY,
                     1.,
@@ -1188,6 +1255,22 @@ impl Planner {
                     if let Some(wetness) = part.wetness {
                         response.wetness = wetness;
                     }
+                    if let Some(r) = state.roughness {
+                        response.roughness = r.clamp(0., 1.);
+                    }
+                    if let Some(m) = state.metallic {
+                        response.metallic = m.clamp(0., 1.);
+                    }
+                    if let Some(w) = state.wetness {
+                        response.wetness = w.clamp(0., 1.);
+                    }
+                    let mat_flags = pack_material_flags(
+                        state.roughness,
+                        state.metallic,
+                        state.wetness_direct,
+                        state.layer_blend,
+                        state.layer_blend_offset,
+                    );
                     let shading = part.finish.shading.or(response.shading).unwrap_or_default();
                     let transmission=shading.transmission();
                     let color = if part.imported {
@@ -1217,15 +1300,22 @@ impl Planner {
                     // shader what it is and how far it has faded in.
                     let strand = piece.tress == Some(Tress::Strands);
                     let cutoff = if strand { -part.tress.clamp(1. / 64., 1.) } else { cutoff };
-                    let glow = (tint * Vec3::from_array(response.glow) + color * part.emission)
-                        * state.emission;
+                    let glow = if part.rtt_slot.is_some() {
+                        tint * (if part.emission > 0. { part.emission } else { 1. }) * state.emission
+                    } else {
+                        (tint * Vec3::from_array(response.glow) + color * part.emission)
+                            * state.emission
+                    };
                     let coverage = if cutoff > 0. || response.blend {
                         response.texture.and_then(|i| self.coverage.get(i as usize)).copied().unwrap_or(1.)
                     } else { 1. };
                     let coverage = coverage * (1. - transmission);
                     if part.gi && coverage > 0. && opacity > 0.45 && b.radius() > 0.015 {
-                        let emitted =
-                            glow * Vec3::from_array(response.emissive_average.unwrap_or([1.; 3]));
+                        let emitted = if part.rtt_slot.is_some() {
+                            color * part.emission * state.emission
+                        } else {
+                            glow * Vec3::from_array(response.emissive_average.unwrap_or([1.; 3]))
+                        };
                         let power = emitted.max_element();
                         let albedo = if power > 0.02 {
                             emitted / power
@@ -1320,7 +1410,11 @@ impl Planner {
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     if piece_visible {
                         self.demand.include(b, travel, opacity, response.texture,
-                            response.emissive_map.filter(|_| glow.max_element() > 0.));
+                            if part.rtt_slot.is_some() {
+                                None
+                            } else {
+                                response.emissive_map.filter(|_| glow.max_element() > 0.)
+                            });
                         // A relief map is read where its colour map is.
                         self.demand.include(b, travel, opacity, relief, None);
                     }
@@ -1386,9 +1480,12 @@ impl Planner {
                         ),
                         meta: [
                             pack_tag_wetness(root.tag, response.wetness),
-                            joints,
+                            pack_joints_material(joints, mat_flags),
                             response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
-                            response.emissive_map.unwrap_or(NO_LAYER) | meta,
+                            part.rtt_slot.map_or_else(
+                                || response.emissive_map.unwrap_or(NO_LAYER),
+                                |r| RTT_SLOT_BASE + r,
+                            ) | meta,
                         ],
                     };
                     let (start, count) = if part.high {

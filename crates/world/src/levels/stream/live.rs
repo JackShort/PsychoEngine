@@ -238,6 +238,7 @@ impl Arcade {
         if let Some(nav) = &mut self.navigation {
             nav.shift(delta)
         }
+        self.decals.shift(delta);
         self.camera.validate()
     }
     fn release_actors_batch(&mut self, ids: &[String]) -> Result<()> {

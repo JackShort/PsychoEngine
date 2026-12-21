@@ -494,6 +494,7 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     if overlay.collider.is_some() { base.collider = overlay.collider.clone(); }
     if overlay.light.is_some() { base.light = overlay.light.clone(); }
     if overlay.camera.is_some() { base.camera = overlay.camera.clone(); }
+    if overlay.render_target.is_some() { base.render_target = overlay.render_target.clone(); }
     if overlay.emitter.is_some() { base.emitter = overlay.emitter.clone(); }
     if overlay.decal.is_some() { base.decal = overlay.decal.clone(); }
     for (k, v) in &overlay.custom {
@@ -767,6 +768,8 @@ pub struct Components {
     pub light:Option<Light>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub camera:Option<Camera>,
+    #[serde(rename="RenderTarget",default,skip_serializing_if="Option::is_none")]
+    pub render_target:Option<RenderTarget>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub emitter:Option<Emitter>,
     #[serde(skip_serializing_if="Option::is_none")]
@@ -863,6 +866,48 @@ pub struct Camera {pub target:[f32;3],pub fov:f32,
     #[serde(default,rename="viewmodelFov",skip_serializing_if="Option::is_none")] pub viewmodel_fov:Option<f32>,
     #[serde(default,rename="viewmodelNearMeters",skip_serializing_if="Option::is_none")] pub viewmodel_near_meters:Option<f32>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub viewmodel:Option<bool>,
+}
+pub const MAX_RENDER_TARGETS:usize=4;
+#[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="camelCase")]
+pub enum RttMode{#[default]Optical,Monitor}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[serde(default,rename_all="camelCase",deny_unknown_fields)]
+pub struct RenderTarget{
+    pub target:[f32;3],
+    pub fov:f32,
+    #[serde(skip_serializing_if="is_zero")]
+    pub roll:f32,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub near_meters:Option<f32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub far_meters:Option<f32>,
+    pub size:[u32;2],
+    pub active:bool,
+    pub every:u32,
+    pub mode:RttMode,
+    pub exposure:f32,
+    pub taa:bool,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub hide:Vec<String>,
+}
+impl Default for RenderTarget{
+    fn default()->Self{
+        Self{
+            target:[0.,0.,-1.],
+            fov:50.,
+            roll:0.,
+            near_meters:None,
+            far_meters:None,
+            size:[512,512],
+            active:true,
+            every:1,
+            mode:RttMode::Optical,
+            exposure:1.,
+            taa:false,
+            hide:vec![],
+        }
+    }
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1010,6 +1055,7 @@ impl Project {
         let mut lights=0;
         let (mut emitters,mut slots)=(0usize,0u32);
         let mut decals=0usize;
+        let mut render_targets=0usize;
         let mut driven=BTreeSet::new();
         for e in &self.scene.entities {
             let id=&e.id;
@@ -1057,6 +1103,31 @@ impl Project {
                 if let Err(msg)=validate_clip_planes(d.near_meters,d.far_meters){check(false,"camera.clip",id,&msg)}
                 if let Err(msg)=validate_viewmodel(d.viewmodel_fov,d.viewmodel_near_meters){check(false,"camera.viewmodel",id,&msg)}
                 check(d.fov>=10.&&d.fov<=100.&&d.target.iter().all(|v|v.abs()<500.),"camera.bounds",id,"Invalid camera target or field of view")}
+            if let Some(rt)=&c.render_target{
+                render_targets+=1;
+                check(render_targets<=MAX_RENDER_TARGETS,"renderTarget.capacity",id,"Scene has more than 4 render targets");
+                if let Err(msg)=validate_clip_planes(rt.near_meters,rt.far_meters){check(false,"renderTarget.clip",id,&msg)}
+                let eye=self.position(e);
+                let distinct=(glam::Vec3::from_array(eye)-glam::Vec3::from_array(rt.target)).length_squared()>=0.0001;
+                check(
+                    rt.target.iter().all(|v|v.is_finite()&&v.abs()<=10000.)
+                        &&distinct
+                        &&rt.fov.is_finite()&&(5.0..=155.).contains(&rt.fov)
+                        &&rt.roll.is_finite()&&rt.roll.abs()<=100.
+                        &&rt.size.iter().all(|&s|(64..=1024).contains(&s)&&s%2==0)
+                        &&rt.every<=60
+                        &&rt.exposure.is_finite()&&(0.05..=16.).contains(&rt.exposure),
+                    "renderTarget.bounds",
+                    id,
+                    "Invalid renderTarget target, FOV (5-155), roll, even size (64-1024), cadence (0-60) or exposure (0.05-16)"
+                );
+                check(
+                    rt.hide.len()<=2&&rt.hide.iter().all(|h|self.by_id(h).is_some()),
+                    "renderTarget.hide",
+                    id,
+                    "renderTarget.hide accepts up to 2 existing entity IDs"
+                );
+            }
             if let Some(v)=&c.visual{if let Err(message)=v.validate(self){check(false,"visual.invalid",id,&message)}}
             if let Some(driver)=&c.driver{
                 check(self.game.play.as_ref().is_some_and(|s|s.sdk.is_some())||(driver.pool.is_none()&&driver.bindings.is_empty()&&driver.components.is_empty()),"sdk.required",id,"Actor bindings and pools need a play.sdk contract");
@@ -1164,6 +1235,16 @@ impl Project {
             .map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.emitter))
             .collect();
         let base=if !world_emitters.is_empty(){fingerprint(&(base,"world-emitters.v1",world_emitters))}else{base};
+        let base=if let Some(gpu)=&self.game.gpu{
+            let m_ids:Vec<&str>=gpu.materials.iter().map(|m|m.id.as_str()).collect();
+            let p_ids:Vec<&str>=gpu.passes.iter().map(|p|p.id.as_str()).collect();
+            fingerprint(&(base,"gpu-ids.v1",m_ids,p_ids))
+        }else{base};
+        let render_targets:Vec<_>=self.scene.entities.iter()
+            .filter(|e|e.components.render_target.is_some())
+            .map(|e|(&e.id,self.position(e),&e.components.render_target))
+            .collect();
+        let base=if !render_targets.is_empty(){fingerprint(&(base,"render-targets.v1",render_targets))}else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }
 }

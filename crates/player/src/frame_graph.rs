@@ -13,6 +13,7 @@ pub(super) enum Pass {
     LocalShadows,
     CloudShadow,
     Bounce,
+    Rtt(usize),
     Depth,
     Refine,
     VisRaster,
@@ -196,6 +197,9 @@ impl Renderer {
         if local {
             out.image("localRadiance", &self.steady.transport.reflection_map, true)
         }
+        if let Some(rtt_img) = self.steady.rtt.image() {
+            out.image("rttTargets", rtt_img, true);
+        }
         for (id, img) in shadows.iter().zip(self.steady.shadow.iter()) {
             out.image(id, img, true)
         }
@@ -300,6 +304,13 @@ impl Renderer {
                     },
                     &["probes previous", "probes current", "lights", "scene BVH"],
                 ),
+                Pass::Rtt(slot) => out.stage(
+                    &format!("rtt.{slot}"),
+                    "render",
+                    &illumination,
+                    &["rttTargets"],
+                    &["draw lists", "materials", "lights", "probes current"],
+                ),
                 Pass::Depth => {
                     prepass = true;
                     let mut depth_writes = vec!["opaque", "motion", "depth"];
@@ -333,6 +344,9 @@ impl Renderer {
                     let mut inputs = if ids { vec![] } else { illumination.clone() };
                     if !ids && local {
                         inputs.push("localRadiance")
+                    }
+                    if !ids && self.frame.rtt[1] != 0 && self.steady.rtt.is_allocated() {
+                        inputs.push("rttTargets")
                     }
                     if !ids && self.journal.has_visbuffer() {
                         inputs.push("visGbuf0");

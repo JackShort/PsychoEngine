@@ -146,6 +146,7 @@ pub(crate) struct LiveInspector {
     height: u32,
     surface_format: Format,
     detail: bool,
+    rtt: bool,
     has_models: bool,
     diag_module: w::ShaderModule,
     present_module: w::ShaderModule,
@@ -216,8 +217,12 @@ impl LiveInspector {
     fn new(r: &Renderer, width: u32, height: u32) -> Self {
         let d = &r.device;
         let has_models = r.program.visuals.is_some();
-        let mut forward =
-            super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback);
+        let mut forward = super::super::graphics::forward(
+            r.program.graph.spec.as_ref(),
+            r.program.detail,
+            r.program.signals.feedback,
+            r.program.rtt,
+        );
         if r.program.signals.deformation {
             forward = world::extension_gpu::deformation::link(forward);
         }
@@ -288,6 +293,7 @@ impl LiveInspector {
             height,
             surface_format: fmt,
             detail: r.program.detail,
+            rtt: r.program.rtt,
             has_models,
             diag_module,
             present_module,
@@ -371,6 +377,9 @@ impl LiveInspector {
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
+                if p.rtt {
+                    list.extend([tex(52, s.rtt.view()), sample(53, s.rtt.sampler())]);
+                }
             }
             2 | 3 => {
                 list.push(tex(24, &self.depth.view));
@@ -743,6 +752,7 @@ impl Renderer {
                 || l.height != h
                 || l.surface_format != self.config.format
                 || l.detail != self.program.detail
+                || l.rtt != self.program.rtt
                 || l.has_models != self.program.visuals.is_some()
         });
         if rebuild {

@@ -214,6 +214,12 @@ impl Run{
                             || old_authored.map(|e|&e.components.visual)!=new_authored.map(|e|&e.components.visual)
                         {
                             merged.tint=fresh_pose.tint;
+                            merged.roughness=fresh_pose.roughness;
+                            merged.metallic=fresh_pose.metallic;
+                            merged.wetness=fresh_pose.wetness;
+                            merged.wetness_direct=fresh_pose.wetness_direct;
+                            merged.layer_blend=fresh_pose.layer_blend;
+                            merged.layer_blend_offset=fresh_pose.layer_blend_offset;
                         }
                         merged
                     }
@@ -228,6 +234,16 @@ impl Run{
             }
             cur_play.poses=next_poses;
             cur_play.previous=next_prev;
+            if effective.game.gpu!=self.template.game.gpu{
+                if let Some(gpu)=&effective.game.gpu{
+                    let m_ids:std::collections::BTreeSet<&str>=gpu.materials.iter().map(|m|m.id.as_str()).collect();
+                    let p_ids:std::collections::BTreeSet<&str>=gpu.passes.iter().map(|p|p.id.as_str()).collect();
+                    cur_play.material_params.retain(|k,_|m_ids.contains(k.as_str()));
+                    cur_play.previous_material_params.retain(|k,_|m_ids.contains(k.as_str()));
+                    cur_play.pass_params.retain(|k,_|p_ids.contains(k.as_str()));
+                    cur_play.previous_pass_params.retain(|k,_|p_ids.contains(k.as_str()));
+                }
+            }
             if let (Some(cur_sdk),Some(fresh_sdk))=(cur_play.sdk.as_mut(),fresh_play.sdk.as_ref()){
                 cur_sdk.members.retain(|id,_|fresh_sdk.members.contains_key(id));
                 for (id,member) in &fresh_sdk.members{

@@ -179,3 +179,46 @@ fn check_pairs(module: &naga::Module, detail: bool) {
     }
     assert_eq!(textures, expected);
 }
+
+#[test]
+fn rtt_adds_bindings_52_and_53_only_to_forward_shading_entries() {
+    for (detail_on, tiles_on) in [(false, false), (true, true)] {
+        let build = |rtt: bool| {
+            let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), detail_on);
+            let main = detail::link_virtual(main, tiles_on);
+            let main = detail::link_rtt(main, rtt);
+            let src = [
+                include_str!("../src/shaders/global.wgsl"),
+                world::extension_gpu::illumination::NATIVE_LOCAL,
+                world::extension_gpu::illumination::NATIVE_SUN,
+                include_str!("../src/shaders/trace.wgsl"),
+                main.as_str(),
+                include_str!("../src/shaders/diagnostics.wgsl"),
+            ]
+            .join("\n");
+            let module = naga::front::wgsl::parse_str(&src).unwrap();
+            check_pairs(&module, detail_on);
+            let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap();
+            used(&module, &info)
+        };
+        let (plain, with_rtt) = (build(false), build(true));
+        let forward_entries = [
+            "surface",
+            "model_surface",
+            "deep_surface",
+            "living_surface",
+            "transparent",
+            "vis_resolve",
+            "diagnostic_shaded",
+        ];
+        for ((name, before), (_, after)) in plain.iter().zip(&with_rtt) {
+            let mut expected = before.clone();
+            if forward_entries.contains(&name.as_str()) {
+                expected.extend([52, 53]);
+            }
+            assert_eq!(after, &expected, "{name} detail={detail_on} tiles={tiles_on}");
+        }
+    }
+}

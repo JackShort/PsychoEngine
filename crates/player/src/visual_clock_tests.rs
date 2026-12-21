@@ -123,9 +123,9 @@ fn shared_rigs_preserve_motion_gi_visibility_and_shadow_history() {
             bytemuck::cast_slice::<_, u8>(&direct.proxies)
         );
         for (a, b) in shared.instances.iter().zip(&direct.instances) {
-            let (ia, ib) = ((a.meta[1] - 1) as usize, (b.meta[1] - 1) as usize);
+            let (ia, ib) = (((a.meta[1] & JOINT_MASK) - 1) as usize, ((b.meta[1] & JOINT_MASK) - 1) as usize);
             let mut normalized = *a;
-            normalized.meta[1] = b.meta[1];
+            normalized.meta[1] = (a.meta[1] & !JOINT_MASK) | (b.meta[1] & JOINT_MASK);
             assert_eq!(bytemuck::bytes_of(&normalized), bytemuck::bytes_of(b));
             assert_eq!(
                 bytemuck::cast_slice::<_, u8>(&shared.joints[ia..ia + 16]),

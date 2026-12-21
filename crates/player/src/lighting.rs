@@ -48,6 +48,11 @@ pub struct Frame {
     pub cloud_motion:Vec4,pub cloud_ctrl:[u32;4],pub cloud_shadow_u:Vec4,pub cloud_shadow_v:Vec4,
     /// Reverse-Z camera clip planes (near, far, 1/near, 1/far) and center ray (dir.xyz, directed).
     pub clip_planes:Vec4,pub camera_dir:Vec4,
+    /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.
+    pub material_params:[Vec4;4],pub pass_params:[Vec4;4],
+    /// Render-to-texture pass state: x = 0 display / (r+1) during RTT pass r,
+    /// y = populated layer mask, z/w = optional hidden entity tags.
+    pub rtt:[u32;4],
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){

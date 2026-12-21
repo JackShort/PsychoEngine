@@ -55,6 +55,8 @@ pub struct Visual {
     pub bevel: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub material: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_target: Option<String>,
     #[serde(skip_serializing_if = "one")]
     pub repeat: f32,
     /// Physical size of one UV tile in the primitive's local metre space.
@@ -147,6 +149,7 @@ impl Default for Visual {
             tube: 0.12,
             bevel: 0.,
             material: None,
+            render_target: None,
             repeat: 1.,
             uv_meters: None,
             asset: None,
@@ -249,6 +252,17 @@ impl Visual {
             {
                 return Err(format!(
                     "material requires a surface asset on geometry, got {id}"
+                ));
+            }
+        }
+        if let Some(id) = &self.render_target {
+            if self.kind == "group"
+                || !project
+                    .by_id(id)
+                    .is_some_and(|e| e.components.render_target.is_some())
+            {
+                return Err(format!(
+                    "renderTarget requires an existing RenderTarget entity on geometry, got {id}"
                 ));
             }
         }
@@ -457,6 +471,114 @@ mod tests {
                 .validate(&p)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn render_target_schema_visual_prefab_and_simulation_id() {
+        let base = crate::fixtures::example();
+        let base_sim_id = base.simulation_id();
+
+        let mut p = base.clone();
+        p.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "housing",
+                "name": "Housing",
+                "components": { "Transform": { "translation": [0., 2., 4.] }, "Visual": { "kind": "box" } }
+            }))
+            .unwrap(),
+        );
+        p.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "scope_cam",
+                "name": "Scope Cam",
+                "components": {
+                    "Transform": { "translation": [0., 2., 4.] },
+                    "RenderTarget": {
+                        "target": [0., 2., -20.],
+                        "fov": 8.0,
+                        "size": [512, 512],
+                        "mode": "optical",
+                        "exposure": 1.0,
+                        "every": 1,
+                        "hide": ["housing"]
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        p.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": "scope_lens",
+                "name": "Scope Lens",
+                "components": {
+                    "Transform": { "translation": [0., 2., 3.9] },
+                    "Visual": { "kind": "plane", "renderTarget": "scope_cam" }
+                }
+            }))
+            .unwrap(),
+        );
+        assert!(p.issues().is_empty(), "valid RTT project had issues: {:?}", p.issues());
+        // Adding a RenderTarget changes simulation_id; non-RTT project keeps exact digest.
+        assert_ne!(p.simulation_id(), base_sim_id);
+        assert_eq!(crate::fixtures::example().simulation_id(), base_sim_id);
+
+        // Visual.renderTarget rejects groups and non-RenderTarget / missing entities.
+        assert!(visual(json!({"kind":"group","renderTarget":"scope_cam","parts":[{"kind":"box"}]})).validate(&p).is_err());
+        assert!(visual(json!({"kind":"plane","renderTarget":"housing"})).validate(&p).is_err());
+        assert!(visual(json!({"kind":"plane","renderTarget":"missing"})).validate(&p).is_err());
+
+        // Prefab expansion propagates RenderTarget via merge_components_onto.
+        let mut prefab_scene = p.scene.clone();
+        prefab_scene.prefabs.insert(
+            "camera_base".into(),
+            p.scene.entities.iter().find(|e| e.id == "scope_cam").unwrap().components.clone(),
+        );
+        prefab_scene.prefab_trees.insert(
+            "camera_rig".into(),
+            serde_json::from_value(json!({
+                "name": "Rig",
+                "prefab": "camera_base",
+                "components": { "RenderTarget": { "fov": 22.0, "mode": "monitor" } }
+            }))
+            .unwrap(),
+        );
+        let expanded = prefab_scene.expand_prefab("camera_rig").unwrap();
+        let rt = expanded[0].components.render_target.as_ref().expect("merged RenderTarget");
+        assert_eq!(rt.fov, 22.0);
+        assert_eq!(rt.mode, crate::RttMode::Monitor);
+
+        // Invalid RenderTarget fields (FOV, size, odd size, exposure, cadence, hide, capacity > 4) fail issues().
+        for bad_rt in [
+            json!({"fov": 4.0}),
+            json!({"fov": 160.0}),
+            json!({"size": [32, 512]}),
+            json!({"size": [512, 2048]}),
+            json!({"size": [513, 512]}),
+            json!({"exposure": 0.01}),
+            json!({"exposure": 20.0}),
+            json!({"every": 61}),
+            json!({"nearMeters": 10.0, "farMeters": 5.0}),
+            json!({"hide": ["nonexistent"]}),
+            json!({"hide": ["housing", "scope_lens", "scope_cam"]}),
+        ] {
+            let mut bad = p.clone();
+            bad.scene.entities.iter_mut().find(|e| e.id == "scope_cam").unwrap().components.render_target =
+                Some(serde_json::from_value(bad_rt.clone()).unwrap());
+            assert!(!bad.issues().is_empty(), "expected issues for bad RenderTarget {bad_rt}");
+        }
+        // Capacity > MAX_RENDER_TARGETS (4) fails issues().
+        let mut too_many = base.clone();
+        for i in 0..=crate::MAX_RENDER_TARGETS {
+            too_many.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": format!("cam_{i}"),
+                    "name": format!("Cam {i}"),
+                    "components": { "RenderTarget": {} }
+                }))
+                .unwrap(),
+            );
+        }
+        assert!(too_many.issues().iter().any(|i| i.rule == "renderTarget.capacity"));
     }
 }
 

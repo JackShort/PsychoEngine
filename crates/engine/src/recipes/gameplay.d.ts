@@ -201,6 +201,7 @@ interface ActorChange {
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
   navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean, frame?:string|null,
   visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
+  roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null, layerBlend?:number|null, layerBlendOffset?:number|null,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
 }
 interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }
@@ -274,7 +275,9 @@ interface BehaviorContext extends GameContext {
 type ActorSnapshot = Data & Partial<BodySnapshot> & {
   handle:Handle, tags:string[], layer:number, components:Data, data?:unknown,
   translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, sectionMask?:number, clip?:string|null, seconds?:number,
-  tint?:Vec3, emission?:number, opacity?:number, light?:LightSnapshot, emitter?:EmitterSnapshot,
+  tint?:Vec3, emission?:number, opacity?:number,
+  roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean, layerBlend?:number, layerBlendOffset?:number,
+  light?:LightSnapshot, emitter?:EmitterSnapshot,
   animation?:Data, clipDuration?:number, clipTime?:number, clipEnded?:boolean, rootDelta?:Vec3, markers?:string[]
 }
 interface RuntimeTrigger {
@@ -301,6 +304,10 @@ interface RumbleRequest {
   seat?:number, hand?:"left"|"right"|"both", strong?:number, weak?:number, ticks:number
 }
 interface SeatView { eye:Vec3, target:Vec3, fov:number, roll?:number, cut?:boolean, nearMeters?:number, farMeters?:number, viewmodelFov?:number, viewmodelNearMeters?:number, viewmodel?:boolean }
+interface RenderTargetChange {
+  active?:boolean, eye?:Vec3, target?:Vec3, fov?:number, roll?:number, cut?:boolean,
+  nearMeters?:number, farMeters?:number, exposure?:number, every?:number, refresh?:boolean
+}
 interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
   joints?:Record<string,JointReading>,
@@ -368,10 +375,28 @@ interface DebugDraw {
 interface ActorBatch {
   ids:string[], translations?:Vec3[], rotations?:Quat[], scales?:Vec3[], visibles?:boolean[], sectionMasks?:number[], snap?:boolean
 }
+type DecalColor = string|[number,number,number]
+interface RuntimeDecalSpec {
+  id?:string, translation?:Vec3, rotation?:Quat, size:Vec3, color?:DecalColor,
+  opacity?:number, shape?:"box"|"disc", edge?:number, roughness?:number, metallic?:number,
+  normal?:number, emission?:number, texture?:string, emissive?:string,
+  attach?:string, ttlTicks?:number, fadeTicks?:number
+}
+interface RuntimeDecalPatch {
+  translation?:Vec3, rotation?:Quat, size?:Vec3, color?:DecalColor,
+  opacity?:number, shape?:"box"|"disc", edge?:number, roughness?:number|null, metallic?:number|null,
+  normal?:number, emission?:number, texture?:string|null, emissive?:string|null,
+  attach?:string|null, ttlTicks?:number|null, fadeTicks?:number|null
+}
+interface DecalChanges {
+  clear?:boolean, remove?:string[], spawn?:RuntimeDecalSpec[], set?:Record<string,RuntimeDecalPatch>
+}
 interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
+  materials?:Record<string,[number,number,number,number]|null>, passes?:Record<string,[number,number,number,number]|null>,
+  decals?:DecalChanges|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
-  views?:SeatView[], rumble?:RumbleRequest[],
+  views?:SeatView[], renderTargets?:Record<string,RenderTargetChange>, rumble?:RumbleRequest[],
   sounds?:(string|SoundCue)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
   level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,

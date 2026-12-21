@@ -114,18 +114,34 @@ impl Renderer{
         Ok(())
     }
     /// Every camera of the frame, for the one scene extraction they share.
-    /// Later views are placed without their subpixel jitter, which the
-    /// visibility margins cover.
-    pub(super) fn sights(&self,first:View,lenses:&[Lens])->([View;MAX_VIEWS],usize){
-        let mut all=[first;MAX_VIEWS];
-        let mut n=1;
-        for (lens,sub) in lenses.iter().skip(1).zip(&self.subs){
-            let size=sub.targets.dimensions();
-            let optic=lens.optic(size[0]as f32,size[1]as f32);
-            all[n]=View{eye:Vec3::from_array(lens.eye),clip:optic.proj*optic.view,px:optic.px,compact:self.compact};
-            n+=1;
+    /// Later views and active RTT cameras are placed without subpixel jitter,
+    /// which the visibility margins cover.
+    pub(super) fn sights(
+        &self,
+        first: View,
+        lenses: &[Lens],
+        extra: &[View],
+    ) -> ([View; MAX_VIEWS + world::MAX_RENDER_TARGETS], usize) {
+        let mut all = [first; MAX_VIEWS + world::MAX_RENDER_TARGETS];
+        let mut n = 1;
+        for (lens, sub) in lenses.iter().skip(1).zip(&self.subs) {
+            let size = sub.targets.dimensions();
+            let optic = lens.optic(size[0] as f32, size[1] as f32);
+            all[n] = View {
+                eye: Vec3::from_array(lens.eye),
+                clip: optic.proj * optic.view,
+                px: optic.px,
+                compact: self.compact,
+            };
+            n += 1;
         }
-        (all,n)
+        for &view in extra {
+            if n < all.len() {
+                all[n] = view;
+                n += 1;
+            }
+        }
+        (all, n)
     }
     /// Draw the full-screen output triangle into this view's part of the display.
     pub(super) fn present(&self,e:&mut w::CommandEncoder,name:&str,p:&RenderPipeline,bindings:&BindGroup,display:&w::TextureView,k:usize,

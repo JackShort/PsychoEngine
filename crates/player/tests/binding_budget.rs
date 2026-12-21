@@ -259,3 +259,56 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
         }
     }
 }
+
+/// With RTT (`@binding(52)` + `@binding(53)`) linked on top of detail + virtual
+/// tiles, opaque forward stays at <= 14/16 sampled textures, transparent and
+/// `vis_resolve` stay at <= 16/16, and non-forward entry points add zero RTT bindings.
+#[test]
+fn forward_with_rtt_stays_within_portable_limits() {
+    let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), true);
+    let main = detail::link_virtual(main, true);
+    let main = detail::link_rtt(main, true);
+    let src = lit(&[main.as_str(), include_str!("../src/shaders/diagnostics.wgsl")].join("\n"));
+    let entries = survey("forward+tiles+rtt", &src);
+    for (name, (c, list)) in &entries {
+        assert!(c.sampled <= 16, "{name}: {c:?}");
+        assert!(c.samplers <= 16, "{name}: {c:?}");
+        assert!(c.storage <= 8, "{name}: {c:?}");
+        assert!(c.storage_textures <= 4, "{name}: {c:?}");
+        assert!(c.uniforms <= 12, "{name}: {c:?}");
+        assert!(c.largest_uniform <= 65536, "{name}: {c:?}");
+        let has_52 = list.iter().any(|(b, _)| *b == 52);
+        let has_53 = list.iter().any(|(b, _)| *b == 53);
+        assert_eq!(has_52, has_53, "{name}: {list:?}");
+    }
+    for entry in ["surface", "model_surface", "deep_surface", "living_surface", "diagnostic_shaded"] {
+        let (c, list) = &entries[&format!("forward+tiles+rtt/{entry}:Fragment")];
+        assert!(c.sampled <= 14, "{entry}: {c:?}");
+        assert!(list.iter().any(|(b, _)| *b == 52), "{entry} should bind rtt_targets");
+        assert!(list.iter().any(|(b, _)| *b == 53), "{entry} should bind rtt_sampler");
+    }
+    for entry in ["transparent", "vis_resolve"] {
+        let (c, list) = &entries[&format!("forward+tiles+rtt/{entry}:Fragment")];
+        assert!(c.sampled <= 16, "{entry}: {c:?}");
+        assert!(list.iter().any(|(b, _)| *b == 52), "{entry} should bind rtt_targets");
+        assert!(list.iter().any(|(b, _)| *b == 53), "{entry} should bind rtt_sampler");
+    }
+    for entry in [
+        "coverage:Fragment",
+        "id_coverage:Fragment",
+        "solid_coverage:Fragment",
+        "solid_depth:Fragment",
+        "cutout:Fragment",
+        "visual_cutout:Fragment",
+        "sky:Fragment",
+        "visual:Vertex",
+        "visual_depth:Vertex",
+        "scenery:Vertex",
+    ] {
+        let (_, list) = &entries[&format!("forward+tiles+rtt/{entry}")];
+        assert!(
+            !list.iter().any(|(b, _)| *b == 52 || *b == 53),
+            "{entry} must not bind RTT resources: {list:?}"
+        );
+    }
+}

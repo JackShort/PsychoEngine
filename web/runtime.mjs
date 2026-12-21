@@ -8,7 +8,7 @@ let g, renderer, output, wasm, source, manifest, scenery, base, width, height, r
 let rendererOptions
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
-let controlKey=null, cutTick=-1, viewCutTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
+let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let decoder=null,decoderBytes=0,nextTile=0,program
 let CameraController
@@ -35,6 +35,16 @@ function seatViews(data,sample,alpha){
     v.cut=v.cut&&fresh
   }
   return views
+}
+function renderTargetViews(alpha){
+  if(!source.game.play||typeof g.game_render_targets!=='function'||!renderer.viewLayout)return null
+  const rtt=JSON.parse(g.game_render_targets(alpha))
+  const keys=Object.keys(rtt)
+  if(!keys.length)return null
+  const fresh=rttCutTick!==g.tick()
+  if(fresh&&keys.some(k=>rtt[k].cut))rttCutTick=g.tick()
+  for(const k of keys)rtt[k].cut=Boolean(rtt[k].cut)&&fresh
+  return rtt
 }
 // Headset eyes for this frame, or null. The planar renderer draws one camera.
 let stereoRefused=false,stereoCopy=null
@@ -325,7 +335,7 @@ function publishLevel(bundle,game){
     skyMap=bundle.sky
     queueMaterials(renderer.residentMaterials?.())
   }
-  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;controlKey=null
+  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;rttCutTick=-1;controlKey=null
 }
 async function navigate(mutate,beforeCommit){
   if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
@@ -632,7 +642,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;controlKey=null;cutTick=-1;viewCutTick=-1;mustRefresh=true
+    carry=0;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -697,6 +707,8 @@ async function render(data) {
   const views=stereo?[]:seatViews(data,sample,alpha)
   if(views.length)opts.views=views
   if(stereo)opts.stereo=stereo
+  const renderTargets=renderTargetViews(alpha)
+  if(renderTargets)opts.renderTargets=renderTargets
   const cameraArm=views.length?undefined:resolveArm(lens,opts,data.menu)
   if(data.interface&&interfacePack){
     const ui=data.interface
@@ -760,7 +772,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1
+  carry=0;mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){

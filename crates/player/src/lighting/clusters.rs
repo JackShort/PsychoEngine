@@ -68,7 +68,7 @@ pub struct Clusters {
     pub partial: Vec<u32>,
     pub omitted: Vec<u32>,
     pub assigned: usize,
-    lists: Vec<[u8; CELL_LIMIT]>,
+    lists: Vec<[u16; CELL_LIMIT]>,
     counts: Vec<u8>,
 }
 impl Default for Clusters {
@@ -134,7 +134,7 @@ impl Clusters {
                         let k = level * CELLS + b * SIDE + a;
                         let n = self.counts[k] as usize;
                         if n < layout.limit {
-                            self.lists[k][n] = index as u8;
+                            self.lists[k][n] = index as u16;
                             self.counts[k] += 1;
                             accepted = true;
                         } else {

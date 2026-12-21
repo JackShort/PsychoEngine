@@ -104,7 +104,7 @@ impl Planner {
                 .filter(|v| (low..=high).contains(&(v.meta[0] & TAG_MASK)))
             {
                 let [a, b, c] = instance.current;
-                let joints = match instance.meta[1] {
+                let joints = match instance.meta[1] & JOINT_MASK {
                     0 => &[][..],
                     base => self
                         .joints

@@ -5,7 +5,7 @@ mod retain;
 mod detail;
 mod link;
 pub(crate) mod tiles;
-pub(crate) use link::{link, link_virtual};
+pub(crate) use link::{link, link_rtt, link_virtual};
 pub struct Materials{
     detail: detail::Detail,
     /// Virtual layers: tile cache, page table and feedback.

@@ -14,6 +14,7 @@ struct LayerTable{ layer:array<vec4f,128> }
 @group(0) @binding(12) var<uniform> surfaces:LayerTable;
 /*OE_MATERIAL_DETAIL*/
 /*OE_MATERIAL_VIRTUAL*/
+/*OE_RTT_DECL*/
 fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
     /*OE_VIRTUAL_COLOR*/
     /*OE_DETAIL_COLOR*/
@@ -175,6 +176,8 @@ const IDENTITY=mat4x4f(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);
     let axis=mat3x3f(obj.right.xyz,obj.up.xyz,obj.front.xyz);
     let len2=vec3f(dot(axis[0],axis[0]),dot(axis[1],axis[1]),dot(axis[2],axis[2]));
     o.n=normalize(axis*(v.norm.xyz/max(vec3f(1e-12),len2))+vec3f(1e-8));
+    let rtt_tag=u32(round(id));
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
     return o;
 }
 fn joint(i:u32,k:u32,previous:bool)->mat4x4f{
@@ -343,11 +346,13 @@ fn model_joint(index:u32,previous:bool)->mat4x4f{
     if previous{return model_joints[index].old;}
     return model_joints[index].current;
 }
+const JOINT_MASK=0x000fffffu;
 fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     var m=affine(instance.mx,instance.my,instance.mz);
     if previous{m=affine(instance.lx,instance.ly,instance.lz);}
-    if instance.refs.y==0u{return m;}
-    let joint=v.joints+vec4u(instance.refs.y-1u);
+    let joint_base=instance.refs.y&JOINT_MASK;
+    if joint_base==0u{return m;}
+    let joint=v.joints+vec4u(joint_base-1u);
     let weights=unpack4x8unorm(v.pair.x);
     var skin=model_joint(joint.x,previous)*weights.x;
     if weights.y>0.{skin+=model_joint(joint.y,previous)*weights.y;}
@@ -469,7 +474,8 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.albedo=instance.tint*vec4f(rgb(v.color.rgb),select(v.color.a,1.,mask));
     o.dye=instance.glow;
-    o.props=vec4u(u32(round((1.-instance.response.x)*255.)),u32(round(instance.response.y*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),u32(round(sat(instance.response.y)*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
@@ -483,6 +489,8 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
         o.albedo.a=instance.tint.a;
         o.data.w=v.color.a;
     }
+    let rtt_tag=instance.refs.x&0x00ffffffu;
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
     return o;
 }
 struct DepthPoint{
@@ -498,6 +506,8 @@ struct DepthPoint{
     let rest_p=(m*vec4f(point,1.)).xyz;
     var p=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
     /*OE_STREAM_DEPTH*/
+    let rtt_tag=instance.refs.x&0x00ffffffu;
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
     return DepthPoint(f.clip*vec4f(p,1.));
 }
 struct ModelShadow {
@@ -949,7 +959,7 @@ fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
 fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
 // Words per row and rows kept. Match ROW_WORDS and MAX in decals.rs.
 const DECAL_ROW_WORDS=24u;
-const DECAL_ROWS=256u;
+const DECAL_ROWS=512u;
 // `metal` adds to the surface's metalness after `cover` takes its share,
 // so flat decals leave it as they always did. `glow` is light they emit.
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
@@ -1082,7 +1092,7 @@ fn parallax_shadow(slot:u32,uv:vec2f,rise:vec2f,depth:f32,lod:f32)->f32{
 }
 // `gn` is the surface's own normal, `bend_x` and `bend_y` how it turns
 // across the pixel, and `px` the reciprocal clip W.
-fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32)->Detail{
+fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool)->Detail{
     var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
     let features=f.shading.x;
     // How u and v change along the surface, in units per metre.
@@ -1173,8 +1183,15 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         // before it covers what stands above them, as far as `follow` says.
         let follow=f32((link>>24u)&15u)/15.;
         let edge=1.-.98*f32(link>>28u)/15.;
-        let mask=held.base.g;
-        out.blend=sat((mask+follow*(mask-held.alpha)-.5)/edge+.5);
+        if blend_byte!=0u&&blend_weight_mode{
+            out.blend=f32(blend_byte-1u)/254.;
+        }else{
+            var mask=held.base.g;
+            if blend_byte!=0u{
+                mask=sat(mask+(f32(blend_byte)-128.)/127.);
+            }
+            out.blend=sat((mask+follow*(mask-held.alpha)-.5)/edge+.5);
+        }
         out.layer=second-1u;
         out.axis.w*=1.-out.blend;
     }
@@ -1230,8 +1247,17 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    let body=!model_slot&&((v.data.x>0.&&v.data.x<1000.)||v.data.x>=10000.);
    var n=normalize(v.n+vec3f(.000001));
    var base=v.albedo.xyz;
-   var ao=select(v.albedo.a,1.,model_slot);var rough=1.-f32(v.props.x)/255.;var metal=f32(v.props.y)/255.;
-   var wetness=f.storm.z*select(1.,v.data.z,model_slot);
+   let mat_flags=select(0u,v.props.x>>8u,model_slot);
+   let rough_ov=(mat_flags&256u)!=0u;
+   let metal_ov=(mat_flags&512u)!=0u;
+   let wet_direct=(mat_flags&1024u)!=0u;
+   let blend_weight_mode=(mat_flags&2048u)!=0u;
+   let blend_byte=mat_flags&255u;
+   var ao=select(v.albedo.a,1.,model_slot);
+   let rough_base=1.-f32(v.props.x&255u)/255.;
+   let metal_base=f32(v.props.y&255u)/255.;
+   var rough=rough_base;var metal=metal_base;
+   var wetness=select(f.storm.z*select(1.,v.data.z,model_slot),v.data.z,model_slot&&wet_direct);
    let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
    let allow_light=kind!=17u&&v.data.x!=1001.;
    var layer=coating(select(0u,v.props.w,model_slot));
@@ -1433,7 +1459,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    var veil=1.;
    var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
    if deep&&model_slot&&kind<192u{
-       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w);
+       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode);
        ao*=detail.occlusion;
    }
    let uv=detail.uv;
@@ -1445,8 +1471,8 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            base*=sample.base;
            var bump=sample.detail;
            if living&&layer.family==3u&&(f.shading.x&SHADE_WRINKLES)!=0u{bump=wrinkled(slot,uv,ds,dt,bump,v.flow.yz);}
-           rough*=sample.roughness;
-           metal*=sample.metal;
+           rough=select(rough*sample.roughness,rough_base,rough_ov);
+           metal=select(metal*sample.metal,metal_base,metal_ov);
            if detail.blend>0.{
                // The second layer keeps its own colour and response; the
                // piece's colour factor and tint stay with the first.
@@ -1868,10 +1894,13 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    }
    var glow=vec3f(0.);
    if model_slot&&!lightmapped{
-       glow=v.dye.xyz;
-       if glow_slot<128u&&surfaces.layer[glow_slot].x>0.{
-           glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+       if glow_slot<129u{
+           glow=v.dye.xyz;
+           if glow_slot<128u&&surfaces.layer[glow_slot].x>0.{
+               glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
+           }
        }
+       /*OE_RTT_SAMPLE*/
    }
    if kind==15u{
        var power=1.;
@@ -1937,7 +1966,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
       default:{}
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
-   let reactive=select(.0,.64,organic||cloth||kind==15u||(model_slot&&luma(glow)>.25));
+   let reactive=select(.0,.64,organic||cloth||kind==15u||(model_slot&&(luma(glow)>.25||(glow_slot>=129u&&glow_slot<133u))));
    var o:Pixel;
    // Diffuse light on skin near enough to filter, as the filter will see it
    // through the air. Everything else leaves the mark of no skin.
@@ -2037,7 +2066,8 @@ struct VisPixel{
    v.n=n;
    v.albedo=instance.tint*vec4f(rgb(vcol.rgb),vcol.a);
    v.uv=uv;
-   v.props=vec4u(u32(round((1.-instance.response.x)*255.)),u32(round(instance.response.y*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+   let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
+   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),u32(round(sat(instance.response.y)*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
    v.dye=instance.glow;
    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
    v.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);

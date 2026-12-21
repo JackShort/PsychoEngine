@@ -343,6 +343,24 @@ fn component_val<'a>(
             set(cx, o, "visible", Val::bool(pose.visible))?;
             set(cx, o, "emission", Val::num(f64::from(pose.emission)))?;
             set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?;
+            if let Some(v) = pose.roughness {
+                set(cx, o, "roughness", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.metallic {
+                set(cx, o, "metallic", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.wetness {
+                set(cx, o, "wetness", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.wetness_direct {
+                set(cx, o, "wetnessDirect", Val::bool(v))?;
+            }
+            if let Some(v) = pose.layer_blend {
+                set(cx, o, "layerBlend", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.layer_blend_offset {
+                set(cx, o, "layerBlendOffset", Val::num(f64::from(v)))?;
+            }
             Ok(o)
         }
         "Driver" => {
@@ -432,6 +450,24 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
             set(cx, o, "tint", tint)?;
             set(cx, o, "emission", Val::num(f64::from(pose.emission)))?;
             set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?;
+            if let Some(v) = pose.roughness {
+                set(cx, o, "roughness", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.metallic {
+                set(cx, o, "metallic", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.wetness {
+                set(cx, o, "wetness", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.wetness_direct {
+                set(cx, o, "wetnessDirect", Val::bool(v))?;
+            }
+            if let Some(v) = pose.layer_blend {
+                set(cx, o, "layerBlend", Val::num(f64::from(v)))?;
+            }
+            if let Some(v) = pose.layer_blend_offset {
+                set(cx, o, "layerBlendOffset", Val::num(f64::from(v)))?;
+            }
             if let Some(l) = &pose.light {
                 let v = json_val(cx, &json!(l))?;
                 set(cx, o, "light", v)?;
@@ -510,6 +546,36 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
                         }
                         "emission" => set(cx, o, "emission", Val::num(f64::from(pose.emission)))?,
                         "opacity" => set(cx, o, "opacity", Val::num(f64::from(pose.opacity)))?,
+                        "roughness" => {
+                            if let Some(v) = pose.roughness {
+                                set(cx, o, "roughness", Val::num(f64::from(v)))?;
+                            }
+                        }
+                        "metallic" => {
+                            if let Some(v) = pose.metallic {
+                                set(cx, o, "metallic", Val::num(f64::from(v)))?;
+                            }
+                        }
+                        "wetness" => {
+                            if let Some(v) = pose.wetness {
+                                set(cx, o, "wetness", Val::num(f64::from(v)))?;
+                            }
+                        }
+                        "wetnessDirect" => {
+                            if let Some(v) = pose.wetness_direct {
+                                set(cx, o, "wetnessDirect", Val::bool(v))?;
+                            }
+                        }
+                        "layerBlend" => {
+                            if let Some(v) = pose.layer_blend {
+                                set(cx, o, "layerBlend", Val::num(f64::from(v)))?;
+                            }
+                        }
+                        "layerBlendOffset" => {
+                            if let Some(v) = pose.layer_blend_offset {
+                                set(cx, o, "layerBlendOffset", Val::num(f64::from(v)))?;
+                            }
+                        }
                         "data" => {
                             if let Some(spec) = scene.stage.actors.get(id) {
                                 let v = json_val(cx, &spec.data)?;

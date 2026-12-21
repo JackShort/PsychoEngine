@@ -122,11 +122,13 @@ fn model_joint(index: u32, previous: bool) -> mat4x4f {
     return model_joints[index].current;
 }
 
+const JOINT_MASK: u32 = 0x000fffffu;
 fn deform_mat(v: RawVertex, instance: ModelInstance, previous: bool) -> mat4x4f {
     var m = affine(instance.mx, instance.my, instance.mz);
     if previous { m = affine(instance.lx, instance.ly, instance.lz); }
-    if instance.refs.y == 0u { return m; }
-    let joint = v.joints + vec4u(instance.refs.y - 1u);
+    let joint_base = instance.refs.y & JOINT_MASK;
+    if joint_base == 0u { return m; }
+    let joint = v.joints + vec4u(joint_base - 1u);
     let w = v.weights;
     var skin = model_joint(joint.x, previous) * w.x;
     if w.y > 0. { skin += model_joint(joint.y, previous) * w.y; }

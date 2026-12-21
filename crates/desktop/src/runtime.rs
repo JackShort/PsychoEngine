@@ -889,6 +889,7 @@ pub struct Runtime {
     control_key: Option<String>,
     cut_tick: i64,
     view_cut_tick: i64,
+    rtt_cut_tick: i64,
     must_refresh: bool,
     last_hud: i64,
     events_index: usize,
@@ -1016,6 +1017,7 @@ impl Runtime {
             control_key: None,
             cut_tick: -1,
             view_cut_tick: -1,
+            rtt_cut_tick: -1,
             must_refresh: true,
             last_hud: -90,
             events_index: 0,
@@ -1754,6 +1756,26 @@ impl Runtime {
         }
         views
     }
+    fn render_targets(&mut self, alpha: f64) -> Option<Map<String, Value>> {
+        if !self.scripted || !matches!(self.view, Some(View::Spatial(_))) {
+            return None;
+        }
+        let Value::Object(mut map) = parse(&self.game.game_render_targets(alpha as f32)) else {
+            return None;
+        };
+        if map.is_empty() {
+            return None;
+        }
+        let tick = self.game.tick() as i64;
+        let fresh = self.rtt_cut_tick != tick;
+        if fresh && map.values().any(|v| v["cut"] == true) {
+            self.rtt_cut_tick = tick;
+        }
+        for v in map.values_mut() {
+            v["cut"] = json!(v["cut"] == true && fresh);
+        }
+        Some(map)
+    }
     fn resolve_arm(&mut self, lens: &Value, opts: &mut Map<String, Value>, menu: bool) -> Option<Value> {
         if lens["arm"].is_null() || menu {
             self.arm_active = false;
@@ -1876,6 +1898,9 @@ impl Runtime {
         let split = !views.is_empty();
         if split {
             opts.insert("views".into(), Value::Array(views));
+        }
+        if let Some(rtt) = self.render_targets(alpha) {
+            opts.insert("renderTargets".into(), Value::Object(rtt));
         }
         let mut camera_arm = if split { None } else { self.resolve_arm(&lens, &mut opts, args.menu) };
         let view = self.view.as_mut().expect("renderer");
