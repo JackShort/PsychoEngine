@@ -54,25 +54,20 @@ impl ReflectionProbe {
 }
 
 pub fn validate(probes: &[ReflectionProbe]) -> Result<(), String> {
-    if probes.len() > MAX_PROBES {
-        return Err(format!(
-            "Supply at most {MAX_PROBES} reflection probes per level"
-        ));
-    }
     let mut ids = BTreeSet::new();
     for p in probes {
         if !crate::valid_id(&p.id) || !ids.insert(&p.id) {
             return Err("Reflection probe ids must be valid and unique".into());
         }
         let extent = Vec3::from(p.half_extents);
-        if !p.center.into_iter().all(|n| n.abs() <= 10000.)
+        if !p.center.into_iter().all(f32::is_finite)
             || !p
                 .half_extents
                 .into_iter()
-                .all(|n| (0.05..=500.).contains(&n))
+                .all(|n| n.is_finite() && n >= 0.05)
         {
             return Err(format!(
-                "{} needs a finite center within 10000 m of the origin on each axis, and halfExtents in 0.05..500 m",
+                "{} needs a finite center and halfExtents >= 0.05 m",
                 p.id
             ));
         }

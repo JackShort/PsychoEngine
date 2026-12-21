@@ -263,6 +263,31 @@ fn a_panic_is_confined_to_its_variant() -> Result<()> {
     assert!(rows.iter().enumerate().all(|(i, r)| i == 1 || r["status"] == "completed"), "{rows:?}");
     Ok(())
 }
+#[inline(never)]
+fn invalid_sweep_cases() -> Vec<(Value, &'static str)> {
+    vec![
+        (json!({"variants":[]}), "at least 1 variant"),
+        (json!({"workers":0}), "workers must be 1–1024"),
+        (json!({"workers":1025}), "workers must be 1–1024"),
+        (json!({"probes":[]}), "at least 1 probe"),
+        (json!({"every":0}), "positive cadence"),
+        (json!({"variants":[{"name":"a"},{"name":"a"}]}), "duplicate variant name"),
+        (json!({"variants":[{"tick":7}]}), "past the recorded tick"),
+        (json!({"variants":[{"ticks":world::MAX_PLAY_TICKS + 1}]}), "ticks outside"),
+        (json!({"from":15}), "up to its last tick"),
+        (json!({"variants":[{"interventions":[{"tick":5,"changes":{"gravity":[0,1,0]}}]}]}), "order interventions"),
+        (json!({"variants":[{"interventions":[{"tick":9,"changes":{"gravity":[0,1,0]}},{"tick":8,"changes":{"gravity":[0,2,0]}}]}]}), "order interventions"),
+        (json!({"variants":[{"surprise":1}]}), "unknown field"),
+        (json!({"run":"run_missing"}), "run is unknown"),
+    ]
+}
+#[inline(never)]
+fn assert_sweep_rejected(lab: &Lab, base: &str, change: Value, why: &str) {
+    let mut a = json!({"run":base,"ticks":8,"probes":probes(),"variants":[{}]});
+    a.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+    let error = format!("{:#}", lab.put("run.sweep", a).unwrap_err());
+    assert!(error.contains(why), "{error}");
+}
 #[test]
 fn requests_are_bounded_and_idempotent() -> Result<()> {
     let lab = Lab::new()?;
@@ -275,28 +300,9 @@ fn requests_are_bounded_and_idempotent() -> Result<()> {
     let mut other = request.clone();
     other["ticks"] = json!(9);
     assert_eq!(crate::error::message("run.sweep", &lab.call("run.sweep", other).unwrap_err())["code"], "request_key_mismatch");
-    let rejected = |change: Value, why: &str| {
-        let mut a = json!({"run":base,"ticks":8,"probes":probes(),"variants":[{}]});
-        a.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        let error = format!("{:#}", lab.put("run.sweep", a).unwrap_err());
-        assert!(error.contains(why), "{error}");
-    };
-    rejected(json!({"variants":[]}), "1–256 variants");
-    rejected(json!({"variants":(0..257).map(|_|json!({})).collect::<Vec<_>>()}), "1–256 variants");
-    rejected(json!({"workers":0}), "workers must be 1–16");
-    rejected(json!({"workers":17}), "workers must be 1–16");
-    rejected(json!({"probes":[]}), "1–32 probes");
-    rejected(json!({"every":0}), "positive cadence");
-    rejected(json!({"variants":[{"name":"a"},{"name":"a"}]}), "duplicate variant name");
-    rejected(json!({"variants":[{"tick":7}]}), "past the recorded tick");
-    rejected(json!({"variants":[{"ticks":36001}]}), "ticks outside");
-    rejected(json!({"from":15}), "up to its last tick");
-    rejected(json!({"variants":[{"interventions":[{"tick":5,"changes":{"gravity":[0,1,0]}}]}]}), "order interventions");
-    rejected(json!({"variants":[{"interventions":[{"tick":9,"changes":{"gravity":[0,1,0]}},{"tick":8,"changes":{"gravity":[0,2,0]}}]}]}), "order interventions");
-    rejected(json!({"variants":[{"inputs":(0..2049).map(|i|json!({"id":format!("i{i}"),"action":"input","input":{}})).collect::<Vec<_>>()}]}), "at most 2048 inputs");
-    rejected(json!({"variants":[{"interventions":(0..33).map(|_|json!({"changes":{"gravity":[0,1,0]}})).collect::<Vec<_>>()}]}), "at most 32 interventions");
-    rejected(json!({"variants":[{"surprise":1}]}), "unknown field");
-    rejected(json!({"run":"run_missing"}), "run is unknown");
+    for (change, why) in invalid_sweep_cases() {
+        assert_sweep_rejected(&lab, &base, change, why);
+    }
     // Seed variants cannot replay edits that are bound to the base seed.
     let fork = lab.put("run.fork", json!({"run":base,"expectedTick":6,"tick":6,"experiment":true}))?.text("run")?.to_string();
     lab.put("run.intervene", json!({"run":fork,"expectedTick":6,"changes":{"gravity":[0,4,0]}}))?;
@@ -309,15 +315,23 @@ fn requests_are_bounded_and_idempotent() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_large_report_fails_only_its_variant() -> Result<()> {
+fn high_intervention_counts_are_not_artificially_capped() -> Result<()> {
+    let lab = Lab::new()?;
+    let base = lab.base(6)?;
+    let edits: Vec<_> = (0..40).map(|i| json!({"changes":{"gravity":[0,i + 1,0]}})).collect();
+    let report = lab.put("run.sweep", json!({"run":base,"ticks":8,"probes":probes(),"variants":[{"interventions":edits}]}))?;
+    assert_eq!(report["variants"][0]["status"], "completed");
+    Ok(())
+}
+#[test]
+fn large_variant_reports_complete_without_artificial_truncation() -> Result<()> {
     let lab = Lab::new()?;
     let base = lab.base(2)?;
     let wide: Vec<_> = (0..32).map(|i| json!({"name":format!("p{i}"),"field":"/state"})).collect();
     let pad = json!({"changes":{"state":{"open":false,"pad":"x".repeat(600)}}});
     let report = lab.put("run.sweep", json!({"run":base,"ticks":2,"probes":wide,"variants":[{"name":"small"},{"name":"big","interventions":[pad]}]}))?;
     assert_eq!(report["variants"][0]["status"], "completed");
-    assert_eq!(report["variants"][1]["status"], "failed");
-    assert!(report["variants"][1]["error"].as_str().unwrap().contains("report exceeds"));
+    assert_eq!(report["variants"][1]["status"], "completed");
     Ok(())
 }
 fn stored_ledger(lab: &Lab, run: &str) -> Result<Value> {
@@ -396,22 +410,18 @@ fn persisted_variants_are_the_experimental_runs_the_single_run_commands_store() 
     Ok(())
 }
 #[test]
-fn persisted_variants_respect_the_session_run_limit() -> Result<()> {
+fn persisted_variants_allow_more_than_thirty_two_active_runs() -> Result<()> {
     let lab = Lab::new()?;
     let base = lab.base(3)?;
     let many = |n: usize| json!({"run":base,"ticks":2,"probes":probes(),"persist":true,"variants":(0..n).map(|i|json!({"seed":i})).collect::<Vec<_>>()});
-    let error = format!("{:#}", lab.put("run.sweep", many(32)).unwrap_err());
-    assert!(error.contains("sweep at most 31 variants"), "{error}");
-    let report = lab.put("run.sweep", many(31))?;
-    assert_eq!(report["persisted"].as_array().unwrap().len(), 31);
-    assert_eq!(active_runs(&lab)?, 32);
-    let error = format!("{:#}", lab.put("run.sweep", many(1)).unwrap_err());
-    assert!(error.contains("sweep at most 0 variants"), "{error}");
-    // Without persist the limit does not apply.
+    let report = lab.put("run.sweep", many(35))?;
+    assert_eq!(report["persisted"].as_array().unwrap().len(), 35);
+    assert_eq!(active_runs(&lab)?, 36);
+    // Without persist no new active runs are created.
     let mut free = many(40);
     free.as_object_mut().unwrap().remove("persist");
     assert_eq!(lab.put("run.sweep", free)?["count"], 40);
-    assert_eq!(active_runs(&lab)?, 32);
+    assert_eq!(active_runs(&lab)?, 36);
     Ok(())
 }
 fn finish(lab: &Lab, receipt: &Value) -> Result<Value> {

@@ -163,7 +163,6 @@ impl Take {
             .or_else(|| route.get("recording"))
             .filter(|r| !r.is_null());
         let pinned: Option<Recording> = if let Some(text) = a.opt("recordingText") {
-            ensure!(text.len() <= 16 * 1024 * 1024, "oversized recording");
             Some(serde_json::from_str(text).context("invalid recordingText")?)
         } else {
             supplied.cloned().map(serde_json::from_value).transpose()?
@@ -215,17 +214,6 @@ impl Take {
         let required = ids.clone();
         let review = inspection::Review::new(a)?;
         ids.extend(review.subjects.iter().cloned());
-        ensure!(
-            ids.len() * (ticks as usize + 1) <= 1_500_000,
-            "binding history exceeds memory budget"
-        );
-        ensure!(
-            (run.state.units.len() + usize::from(run.state.walker.is_some()))
-                * (ticks as usize + 1)
-                * 32
-                <= 96 * 1024 * 1024,
-            "motion history exceeds 96 MiB, shorten the take"
-        );
         let mut bindings = BTreeMap::new();
         let mut poses = BTreeMap::new();
         for id in ids {
@@ -319,10 +307,6 @@ impl Take {
                         .copied(),
                 );
             }
-            ensure!(
-                events.len() <= 65536 && steps.len() <= 1_000_000,
-                "audio event ledger exceeds budget"
-            );
         }
         run.state.invariant().map_err(anyhow::Error::msg)?;
         let recording = run.recording();
@@ -577,12 +561,12 @@ impl Director<'_> {
         camera.focus = if let Some(id) = &shot.focus_on {
             let at = self.take.anchor(id, camera.raw, shot, frame)?.at
                 + shot.vector("focusOffset", frame, DVec3::ZERO);
-            let focus = bounded("tracked focus", (at - camera.eye).dot(dir), minimum_focus, 10000.)?;
+            let focus = bounded("tracked focus", (at - camera.eye).dot(dir), minimum_focus, f64::MAX)?;
             if let Some(from) = &shot.focus_from {
                 let u = bounded("focusMix", shot.number("focusMix", frame, 1.), 0., 1.)?;
                 if u < 1. {
                     let start = self.take.anchor(from, camera.raw, shot, frame)?.at;
-                    let near = bounded("rack start", (start - camera.eye).dot(dir), minimum_focus, 10000.)?;
+                    let near = bounded("rack start", (start - camera.eye).dot(dir), minimum_focus, f64::MAX)?;
                     // Optical power is linear in the reciprocal distance.
                     1. / ((1. - u) / near + u / focus)
                 } else {
@@ -596,7 +580,7 @@ impl Director<'_> {
                 "focusMeters",
                 shot.number("focusMeters", frame, old_distance),
                 minimum_focus,
-                10000.,
+                f64::MAX,
             )?
         };
         lights::sample(self, shot, frame, &mut camera)?;
@@ -1026,10 +1010,7 @@ impl Director<'_> {
         let mut distinct = BTreeSet::new();
         let foot = &self.seq.audio["footsteps"];
         let budget = foot.int("voices", 2)?;
-        ensure!(
-            (1..=8).contains(&budget),
-            "use 1–8 footstep voices per 100 ms"
-        );
+        ensure!(budget >= 1, "footsteps.voices must be at least 1");
         let mut foot_count = 0;
         for shot in &self.seq.shots {
             if shot.mute_events || shot.range[0] >= context_end {
@@ -1115,7 +1096,6 @@ impl Director<'_> {
                 heard += 1;
             }
         }
-        ensure!(events.len() <= 16384, "mix exceeds offline voice budget");
         events.sort_by_key(|e| e["sample"].as_u64());
         // Under graphMix.spatial occlusion, name the positional clips and
         // measure them. Any other bank leaves this input exactly as it was.

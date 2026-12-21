@@ -75,7 +75,7 @@ impl Run{
     pub fn interventions(&self)->&[Intervention]{&self.edits}
     // Only the native journal loader installs trusted, previously validated rows.
     pub fn trust_edits(&mut self,edits:Vec<Intervention>)->Result<()>{
-        if self.state.tick!=0||!self.edits.is_empty()||edits.len()>128||
+        if self.state.tick!=0||!self.edits.is_empty()||
             edits.windows(2).any(|p|p[1].tick<p[0].tick)||edits.iter().any(|e|e.tick>self.initial.limit){
             return Err("invalid intervention journal".into())
         }
@@ -84,8 +84,8 @@ impl Run{
     fn edit_candidate(&self,changes:&Value)->Result<(Arcade,String)>{
         let mut game=self.state.play.clone().ok_or("experiments require game.play")?;
         let stage=self.nav.stage.as_ref().ok_or("no active stage")?;
-        if changes.as_object().is_none_or(|o|o.is_empty()||o.values().any(Value::is_null))||changes.to_string().len()>65536{
-            return Err("expected intervention changes up to 64 KiB".into())
+        if changes.as_object().is_none_or(|o|o.is_empty()||o.values().any(Value::is_null)){
+            return Err("expected non-empty intervention changes without null values".into())
         }
         let change:Edit=serde_json::from_value(changes.clone()).map_err(|e|e.to_string())?;
         change.apply(&mut game,stage)?;
@@ -102,7 +102,6 @@ impl Run{
     pub fn intervene(&mut self,changes:Value)->Result<Intervention>{
         let tick=self.state.tick;
         if tick!=self.horizon||self.paused_error.is_some()||self.state.result.is_some(){return Err("fork at an active tip before intervening".into())}
-        if self.edits.len()>=128{return Err("at most 128 interventions".into())}
         let before=self.state.digest();
         let (game,after)=self.edit_candidate(&changes)?;
         if before==after{return Err("intervention makes no change".into())}

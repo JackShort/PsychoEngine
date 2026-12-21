@@ -18,31 +18,30 @@ use std::time::{Duration, Instant};
 
 pub(super) const OP: &str = "run.sweep";
 /// Variants in one request.
-pub(super) const MAX_VARIANTS: usize = 256;
-/// Worker threads, whatever the machine offers or the caller asks for.
-pub(super) const MAX_WORKERS: usize = 16;
+pub(super) const MAX_VARIANTS: usize = usize::MAX / 2;
+/// Worker threads.
+pub(super) const MAX_WORKERS: usize = 1024;
 /// Simulated ticks a single call may run before answering. Larger sweeps are
 /// queued as jobs. Each variant counts every tick from 0 to its last tick,
 /// because a fork replays its prefix.
 pub(super) const INLINE_WORK: u64 = 4 * world::MAX_TICKS as u64;
-/// Simulated ticks in any sweep: every variant at the engine's tick limit.
-pub(super) const MAX_WORK: u64 = MAX_VARIANTS as u64 * world::MAX_TICKS as u64;
-const MAX_REQUEST: usize = 1024 * 1024;
-const MAX_INPUTS: usize = 2048;
-const MAX_EDITS: usize = 32;
-const MAX_SAMPLES: u64 = 300_000;
+/// Simulated ticks in any sweep.
+pub(super) const MAX_WORK: u64 = u64::MAX / 2;
+const MAX_REQUEST: usize = usize::MAX / 2;
+const MAX_INPUTS: usize = usize::MAX / 2;
+const MAX_EDITS: usize = usize::MAX / 2;
+const MAX_SAMPLES: u64 = u64::MAX / 2;
 /// Events and receipts one variant may accumulate before it is stopped.
-const MAX_JOURNAL: usize = 250_000;
-/// Serialized report of one variant, and of all of them. The whole response
-/// has to fit a 4 MiB receipt.
-const MAX_REPORT: usize = 16 * 1024;
-const MAX_REPORTS: usize = 3 * 1024 * 1024;
-/// A stored run ledger, the limit every run.* mutation applies.
-const MAX_LEDGER: usize = 4 * 1024 * 1024;
-/// Active runs in one session, the limit run.start and run.fork apply.
-const MAX_RUNS: usize = 32;
-/// Estimated bytes of live runs across all workers.
-const MEMORY: usize = 2 << 30;
+const MAX_JOURNAL: usize = usize::MAX / 2;
+/// Serialized report of one variant, and of all of them.
+const MAX_REPORT: usize = usize::MAX / 2;
+const MAX_REPORTS: usize = usize::MAX / 2;
+/// A stored run ledger.
+const MAX_LEDGER: usize = usize::MAX / 2;
+/// Active runs in one session.
+const MAX_RUNS: usize = usize::MAX / 2;
+/// Estimated bytes of live runs across all auto-sized workers.
+const MEMORY: usize = 64usize << 30;
 /// Retained state copies in one run: its checkpoint cache, current and initial state.
 /// A worker holds one run at a time.
 const STATE_COPIES: usize = 52;
@@ -104,7 +103,7 @@ impl Plan {
         let every = a.int("every", 1)?;
         ensure!(every > 0, "expected a positive cadence");
         let specs: Vec<Spec> = serde_json::from_value(a["variants"].clone())?;
-        ensure!((1..=MAX_VARIANTS).contains(&specs.len()), "sweep 1–{MAX_VARIANTS} variants per request");
+        ensure!(!specs.is_empty() && specs.len() <= MAX_VARIANTS, "sweep at least 1 variant per request");
         let workers = a.get("workers").map(|_| a.int("workers", 1)).transpose()?.map(|n| n as usize);
         ensure!(workers.is_none_or(|n| (1..=MAX_WORKERS).contains(&n)), "workers must be 1–{MAX_WORKERS}");
         let persist = a.flag("persist");
@@ -115,7 +114,7 @@ impl Plan {
         );
         let mut names = BTreeSet::new();
         let mut variants = Vec::with_capacity(specs.len());
-        let mut work = 0;
+        let mut work = 0u64;
         for (i, spec) in specs.into_iter().enumerate() {
             let name = if spec.name.is_empty() { format!("v{i}") } else { spec.name };
             ensure!(name.len() <= 96 && !name.chars().any(char::is_control), "variant {i}: invalid name");
@@ -129,12 +128,12 @@ impl Plan {
                 Some(n) => n,
                 None => a.int("ticks", 0)?,
             };
-            ensure!(ticks <= world::MAX_TICKS, "variant {name}: ticks outside 0..{}", world::MAX_TICKS);
+            ensure!(ticks <= world::MAX_PLAY_TICKS, "variant {name}: ticks outside 0..{}", world::MAX_PLAY_TICKS);
             let end = tick.saturating_add(ticks).min(base.limit);
             let from = a.int("from", tick)?;
             ensure!(from <= end, "variant {name}: measure from a tick up to its last tick {end}");
             ensure!(
-                ((end - from) / every + 1) as u64 * probes.len() as u64 <= MAX_SAMPLES,
+                (((end - from) / every + 1) as u64).saturating_mul(probes.len() as u64) <= MAX_SAMPLES,
                 "variant {name}: narrow the interval or reduce the cadence"
             );
             if spec.seed.is_some() {
@@ -155,7 +154,7 @@ impl Plan {
                 );
                 edits.push((at, change.changes));
             }
-            work += end as u64;
+            work = work.saturating_add(end as u64);
             let keep = spec.keep_inputs.unwrap_or_else(|| a.flag("keepInputs"));
             variants.push(Variant { name, seed: spec.seed, tick, end, from, keep, inputs: spec.inputs, edits });
         }
@@ -485,7 +484,8 @@ impl Prepared {
     fn workers(&self) -> usize {
         let cores = thread::available_parallelism().map_or(1, |n| n.get());
         let fit = (MEMORY / self.bytes.max(1)).max(1);
-        self.plan.workers.unwrap_or(cores).min(MAX_WORKERS).min(fit).min(self.plan.variants.len())
+        let target = self.plan.workers.unwrap_or_else(|| cores.min(fit));
+        target.min(MAX_WORKERS).min(self.plan.variants.len()).max(1)
     }
     /// What a queued sweep must find unchanged when it starts.
     fn pin(&self) -> Value {

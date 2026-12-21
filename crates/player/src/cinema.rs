@@ -65,7 +65,7 @@ impl Renderer {
         let size = width as usize * height as usize * 16;
         if (width,height) != (out_w,out_h) ||
             size > self.device.limits().max_storage_buffer_binding_size as usize ||
-            !matches!(shadows, 2048 | 4096) ||
+            shadows < 512 || !shadows.is_power_of_two() ||
             shadows > self.device.limits().max_texture_dimension_2d {
             return Err(err("unsupported film resolution or shadow size"));
         }

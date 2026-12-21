@@ -289,7 +289,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             "render 1–{MAX_SAMPLES} sample frames including the optional offset"
         ));
     }
-    if request.loop_origin > crate::MAX_PLAY_TICKS * TICK {
+    if u64::from(request.loop_origin) > u64::from(crate::MAX_PLAY_TICKS) * u64::from(TICK) {
         return Err("loopOrigin exceeds the simulation clock".into());
     }
     bank.require_zone_irs()?;
@@ -297,8 +297,8 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     let mut room = (!bank.routing.zones.is_empty()).then(|| zone::Return::new(&bank.routing.zones));
     let scene = Scene::new(&bank.routing);
     let mut rooms = scene.as_ref().and_then(Rooms::new);
-    if request.acoustics.len() > 65_536 || (scene.is_none() && !request.acoustics.is_empty()) {
-        return Err("mix.acoustics requires graphMix.spatial and holds at most 65536 rows".into());
+    if scene.is_none() && !request.acoustics.is_empty() {
+        return Err("mix.acoustics requires graphMix.spatial".into());
     }
     if request.events.len() > MAX_EVENTS {
         return Err("at most 1024 commands per mix".into());

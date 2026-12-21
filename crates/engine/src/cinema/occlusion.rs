@@ -7,7 +7,6 @@ use world::audio::{Acoustic, Bank, Probe, Request, TICK, Trigger};
 // Fields a mix event shares with a game sound packet.
 const PACKET: [&str; 14] = ["cue", "instance", "stop", "parameter", "value", "gain", "pitch",
     "range", "priority", "bus", "at", "velocity", "spatial", "move"];
-const ROWS: usize = 32768;
 
 /// The bank of the browser's film mixer: the game's play.audio under the
 /// sequence's audio, with cues and graphs merged by name as soundtrack() does.
@@ -152,7 +151,6 @@ pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32
         report["budget"] = done["budget"].clone();
     }
     let out = thin(rows, &starts);
-    ensure!(out.len() <= ROWS, "film occlusion exceeds {ROWS} rows, lower occlusion.budget or mix a shorter range");
     report["voices"] = json!(starts.len());
     report["rows"] = json!(out.len());
     report["unmeasuredShots"] = json!(skipped);

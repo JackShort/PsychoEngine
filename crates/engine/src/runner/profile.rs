@@ -82,7 +82,6 @@ impl<'a> Window<'a> {
             "Select center or spike"
         );
         let radius = a.int("radius", 12)?;
-        ensure!(radius <= 120, "Use a radius of 0..120 ticks");
         let owner = a.opt("owner");
         let matches = |r: &Value| owner.is_none_or(|v| r["owner"] == v);
         let oldest = profile
@@ -215,7 +214,6 @@ impl<'a> Window<'a> {
     }
 
     fn trace(&self, result: &Value) -> Result<Value> {
-        const EVENT_LIMIT: usize = 4096;
         let origin = self.ticks[0].1[0].1;
         let micros = |x: f64| ((x - origin) * 1000.).round() as i64;
         let mut events = vec![];
@@ -251,10 +249,6 @@ impl<'a> Window<'a> {
             if !included.contains(&identity(r)) {
                 continue;
             }
-            ensure!(
-                events.len() < EVENT_LIMIT,
-                "Trace exceeds {EVENT_LIMIT} events. Narrow the tick window or select an owner"
-            );
             let name = key(r);
             let start = r["at"].as_f64().unwrap();
             let ts = micros(start);
@@ -307,10 +301,6 @@ impl<'a> Window<'a> {
                 "build":result["build"],"revision":result["revision"],"device":result["device"],
                 "digest":result["digest"],"inputDigest":result["inputDigest"],"profile":result["profile"],
                 "dropped":result["telemetry"]["dropped"],"expired":result["telemetry"]["expired"]}});
-        ensure!(
-            serde_json::to_vec(&trace)?.len() <= 4 * 1024 * 1024,
-            "Trace exceeds 4 MiB. Narrow the tick window or select an owner"
-        );
         Ok(trace)
     }
 }
@@ -325,12 +315,8 @@ fn identity(r: &Value) -> (u64, u64) {
 fn overhead(run: &mut Run, first: u32, last: u32, pairs: u32) -> Result<Value> {
     let ticks = last - first + 1;
     ensure!(
-        (2..=12).contains(&pairs) && pairs % 2 == 0,
-        "Use an even number of pairs from 2 to 12"
-    );
-    ensure!(
-        2 * pairs * ticks <= 2048,
-        "Matched trials allow up to 2048 timed ticks. Reduce pairs or radius"
+        pairs >= 2 && pairs % 2 == 0,
+        "Use an even number of pairs >= 2"
     );
     let mut rows = vec![];
     let mut plain = vec![];
@@ -415,7 +401,7 @@ pub(super) fn inspect(mut live: Live, a: &Value) -> Result<Value> {
     let profile = live.run.profiles();
     let mut result = profile.snapshot();
     let start = a.int("start", 0)? as usize;
-    let limit = a.int("limit", 128)?.clamp(1, 512) as usize;
+    let limit = a.int("limit", 128)?.max(1) as usize;
     let selected = ["center", "spike", "radius", "trace", "owner", "pairs"]
         .iter()
         .any(|k| a.get(k).is_some());

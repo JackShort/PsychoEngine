@@ -98,18 +98,28 @@ fn pcm_and_display_encodings_are_readable() {
     assert!(image.pixels.iter().all(|p| p[0] > p[1] && p[1] > p[2]));
 }
 #[test]
-fn contact_sheet_caps_prevent_unbounded_work() {
+fn settings_validate_structure_and_allow_high_end_mastering() {
     let seq = sequence();
     for args in [
-        json!({"width":4096}),
+        json!({"width":32}),
+        json!({"width":65}),
         json!({"tileSize":0}),
-        json!({"spatial":32,"temporal":32}),
+        json!({"spatial":0}),
+        json!({"temporal":0}),
         json!({"passes":["depth","depth"]}),
-        json!({"contactSheet":{"columns":9}}),
+        json!({"contactSheet":{"columns":0}}),
         json!({"contactSheet":{"overlays":["unknown"]}}),
-        json!({"shadows":8192}),
+        json!({"shadows":3000}),
     ] {
         assert!(Settings::new(&args, &seq, false).is_err(), "{args}");
+    }
+    for args in [
+        json!({"width":4096,"height":2304}),
+        json!({"spatial":32,"temporal":32}),
+        json!({"contactSheet":{"columns":9}}),
+        json!({"shadows":8192}),
+    ] {
+        assert!(Settings::new(&args, &seq, false).is_ok(), "{args}");
     }
 }
 fn ramp(rate: Value, muted: bool) -> Sequence {

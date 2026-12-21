@@ -50,8 +50,10 @@ pub(crate) struct Decals {
     rows: Vec<f32>,
     spheres: Vec<[f32; 4]>,
     enabled: bool,
-    /// Decals with any opacity on a visible entity.
+    /// Decals with any opacity on a visible entity (packed into GPU rows).
     pub active: usize,
+    /// Active decals omitted this frame when more than `MAX` are visible.
+    culled: usize,
     /// Of those, the ones painting with a surface.
     pub textured: usize,
     /// Active runtime decal rows appended after static scene sites.
@@ -72,7 +74,6 @@ impl Decals {
                 let color = art::linear(art::to_rgb(&decal.color));
                 Some(Site { mount: Mount::new(p, e), rest: art::scene::entity_matrix(p, e), decal, color })
             })
-            .take(MAX)
             .collect();
         let layout = Layout { levels: LEVELS, limit: if compact { COMPACT_CELL_LIMIT } else { CELL_LIMIT }, lamps: MAX };
         Self {
@@ -83,6 +84,7 @@ impl Decals {
             spheres: vec![],
             enabled: false,
             active: 0,
+            culled: 0,
             textured: 0,
             runtime: 0,
             missing: Default::default(),
@@ -103,18 +105,46 @@ impl Decals {
         mut pose: impl FnMut(&str) -> Option<Presentation>,
         slot: impl Fn(&str) -> Option<u32>,
     ) -> bool {
-        let room = MAX.saturating_sub(self.sites.len());
+        let mut candidates = Vec::with_capacity(self.sites.len());
+        for (index, site) in self.sites.iter().enumerate() {
+            // A running game moves, hides and fades the decal with its entity.
+            let pose = pose(&site.mount.root);
+            let opacity = pose.as_ref().map_or(1., |p| if p.visible { p.opacity.clamp(0., 1.) } else { 0. }) * site.decal.opacity;
+            let model = pose.as_ref().map_or(site.rest, |p| site.mount.model(p)) * Mat4::from_scale(Vec3::from_array(site.decal.size) * 0.5);
+            let inverse = model.inverse();
+            let shown = enabled && opacity > 0. && inverse.is_finite();
+            // The box's half diagonal bounds it at any rotation.
+            let radius = (model.x_axis.truncate().length_squared() + model.y_axis.truncate().length_squared() + model.z_axis.truncate().length_squared()).sqrt();
+            let center = model.w_axis.truncate();
+            let dx = center.x - focus[0];
+            let dz = center.z - focus[1];
+            let dist2 = dx * dx + dz * dz;
+            candidates.push((index, shown, opacity, inverse, center, radius, dist2));
+        }
+        let mut culled = 0usize;
+        if candidates.len() > MAX {
+            candidates.retain(|c| c.1);
+            if candidates.len() > MAX {
+                culled = candidates.len() - MAX;
+                candidates.select_nth_unstable_by(MAX, |a, b| a.6.total_cmp(&b.6).then_with(|| a.0.cmp(&b.0)));
+                candidates.truncate(MAX);
+            }
+            candidates.sort_by_key(|c| c.0);
+        }
+        let room = MAX.saturating_sub(candidates.len());
         let mut dynamic: Vec<&world::RuntimeDecal> = runtime
             .map(|r| r.items.values().collect())
             .unwrap_or_default();
         dynamic.sort_unstable_by_key(|d| d.serial);
         if dynamic.len() > room {
+            culled += dynamic.len() - room;
             dynamic.truncate(room);
         }
-        let total = self.sites.len() + dynamic.len();
+        let total = candidates.len() + dynamic.len();
         let mut rows = Vec::with_capacity(total * ROW_WORDS);
         let mut spheres = Vec::with_capacity(total);
         self.active = 0;
+        self.culled = culled;
         self.textured = 0;
         self.runtime = dynamic.len();
         let mut find_slot = |id: &Option<String>| match id {
@@ -127,13 +157,8 @@ impl Decals {
             ),
             _ => 0.,
         };
-        for site in &self.sites {
-            // A running game moves, hides and fades the decal with its entity.
-            let pose = pose(&site.mount.root);
-            let opacity = pose.as_ref().map_or(1., |p| if p.visible { p.opacity.clamp(0., 1.) } else { 0. }) * site.decal.opacity;
-            let model = pose.as_ref().map_or(site.rest, |p| site.mount.model(p)) * Mat4::from_scale(Vec3::from_array(site.decal.size) * 0.5);
-            let inverse = model.inverse();
-            let shown = enabled && opacity > 0. && inverse.is_finite();
+        for (index, shown, opacity, inverse, center, radius, _) in candidates {
+            let site = &self.sites[index];
             for row in 0..3 {
                 rows.extend_from_slice(&inverse.row(row).to_array());
             }
@@ -152,9 +177,6 @@ impl Decals {
                 site.decal.metallic.unwrap_or(-1.),
             ]);
             self.textured += usize::from(shown && texture > 0.);
-            // The box's half diagonal bounds it at any rotation.
-            let radius = (model.x_axis.truncate().length_squared() + model.y_axis.truncate().length_squared() + model.z_axis.truncate().length_squared()).sqrt();
-            let center = model.w_axis.truncate();
             spheres.push([center.x, center.y, center.z, if shown { radius } else { 0. }]);
             self.active += usize::from(shown);
         }
@@ -232,7 +254,7 @@ impl Decals {
     /// Levels, first grid word, first row word and row count, with both
     /// offsets counted in words from the start of the cluster buffer.
     pub fn header(&self) -> [u32; 4] {
-        let rows = if self.enabled && self.active > 0 { self.rows.len() / ROW_WORDS } else { 0 };
+        let rows = if self.enabled && self.active > 0 { self.spheres.len() } else { 0 };
         [LEVELS as u32, clusters::WORDS as u32, (clusters::WORDS + GRID_WORDS) as u32, rows as u32]
     }
     /// Project active textured/emissive decals into per-slot material demand scores
@@ -310,7 +332,7 @@ impl Decals {
     }
     pub fn report(&self, enabled: bool) -> Value {
         let grid = self.grid.report();
-        json!({"enabled":enabled,"decals":self.sites.len()+self.runtime,"staticDecals":self.sites.len(),"runtimeDecals":self.runtime,"active":self.active,"textured":self.textured,"limit":MAX,"cellLimit":self.layout.limit,
+        json!({"enabled":enabled,"decals":self.sites.len()+self.runtime,"staticDecals":self.sites.len(),"runtimeDecals":self.runtime,"active":self.active,"culled":self.culled,"textured":self.textured,"limit":MAX,"cellLimit":self.layout.limit,
             "cellSizesM":grid["cellSizesM"],"extentM":grid["extentM"],"largestCell":grid["largestCell"],
             "overflow":self.grid.overflow,"bytes":WORDS*4,"missingSurfaces":self.missing,
             "appliesTo":"base colour and roughness of lit opaque and blended surfaces, and with a surface their normal, metalness and emission"})
@@ -423,8 +445,20 @@ mod tests {
         assert!(rules(&ok).is_empty());
         let bad = project(json!([{"at":[0.,0.,0.],"decal":{"size":[1.,1.,1.],"color":"#102030","edge":1.5}}]));
         assert_eq!(rules(&bad), [("decal.bounds".to_string(), "d0".to_string())]);
-        let many: Vec<Value> = (0..257).map(|i| json!({"at":[i as f32,0.,0.],"decal":{"size":[1.,1.,1.],"color":"#808080"}})).collect();
-        assert_eq!(rules(&project(json!(many))), [("decal.capacity".to_string(), "d256".to_string())]);
+        // More than MAX decals validate cleanly and cull gracefully to the MAX nearest to focus.
+        let count = MAX + 4;
+        let far_x = (count - 1) as f32 * 2.;
+        let many: Vec<Value> = (0..count).map(|i| json!({"at":[i as f32 * 2.,0.,0.],"decal":{"size":[1.,1.,1.],"color":"#808080"}})).collect();
+        let big = project(json!(many));
+        assert!(rules(&big).is_empty());
+        let mut d = Decals::new(&big, false);
+        assert!(d.update(true, false, [far_x, 0.], None, 0., pose(&big), |_| None));
+        assert_eq!(d.active, MAX);
+        assert_eq!(d.culled, 4);
+        assert_eq!(d.header()[3] as usize, MAX);
+        // The farthest decal at x=0 was culled so the decal at x=far_x is kept.
+        assert!(d.spheres.iter().any(|s| (s[0] - far_x).abs() < 0.01));
+        assert!(!d.spheres.iter().any(|s| s[0].abs() < 0.01));
     }
     #[test]
     fn a_textured_decal_names_its_surface_slots_and_maps_off_paints_its_colour() {

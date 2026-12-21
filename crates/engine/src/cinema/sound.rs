@@ -23,7 +23,6 @@ pub(super) fn schedule(
     if spans.is_empty() {
         return Ok(());
     }
-    let mut keys_left = 524288usize;
     for &(shot, left, right) in windows {
         if shot.mute_events {
             continue;
@@ -86,9 +85,6 @@ pub(super) fn schedule(
                     if previous == sample {
                         cursor["rate"] = json!(pitch)
                     } else {
-                        keys_left = keys_left
-                            .checked_sub(1)
-                            .context("too many sound retime blocks")?;
                         rates.push(pitch);
                     }
                     previous = next;
@@ -97,7 +93,6 @@ pub(super) fn schedule(
             } else {
                 cursor["rate"] = json!(row.rate * shot.speed);
             }
-            ensure!(output.len() < 16384, "mix exceeds offline voice budget");
             output.push(packet);
         }
     }

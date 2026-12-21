@@ -58,20 +58,14 @@ pub(super) fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     if op=="run.snapshot"{
       let handle=store::token(sql,"snap")?;
       let name=a.opt("name").unwrap_or("");
-      ensure!(name.len()<=96,"snapshot name too long");
-      let count:u32=sql.query_row("select count(*) from run_points where session=?",[&s.id],|r|r.get(0))?;
-      ensure!(count<48,"forget an old snapshot before creating another");
       let data=serde_json::to_vec(&old)?;
       sql.execute("insert into run_points values(?,?,?,?,?,?,?,?,?)",params![handle,s.id,id,live.revision,name,tick,digest,store::now(),data])?;
       v["snapshot"]=json!(handle);
     }else{
       let filter=observe::Filter::parse(&a["filter"])?;
       let handle=store::token(sql,"watch")?;
-      let count:u32=sql.query_row("select count(*) from run_watches where session=? and cancelled=0",[&s.id],|r|r.get(0))?;
-      ensure!(count<64,"cancel an older subscription first");
       let after=a.int("after",r.events.len() as u32)?;
       let from=a.int("fromTick",tick)?;
-      ensure!(a["filter"].to_string().len()<=4096,"subscription filter too large");
       ensure!(if filter.condition(){a.get("after").is_none()&&from<=tick}else{a.get("fromTick").is_none()&&after<=r.events.len()as u32},
         "supply a past fromTick for conditions or a prior event sequence after for events");
       sql.execute("insert into run_watches values(?,?,?,?,?,?,?,0)",params![handle,s.id,id,live.stream,a["filter"].to_string(),after,from])?;
@@ -84,7 +78,6 @@ pub(super) fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
 fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let handle=a.text("subscription")?;
     let ms=a.int("timeoutMs",0)?;
-    ensure!(ms<=15000,"passive observation deadline is 0..15000 ms");
     let (id,stream,spec,start_seq,start_tick):(String,u32,String,u32,u32)=db.sql.query_row(
         "select parent,stream,condition,after_seq,from_tick from run_watches where id=? and session=?",params![handle,s.id],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.context("unknown subscription")?;

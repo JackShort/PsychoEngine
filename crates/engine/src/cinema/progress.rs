@@ -188,10 +188,6 @@ impl Frame {
         doc.digest = doc.signature(id, frame);
         let data = serde_json::to_vec(&doc)?;
         self.row = doc.row;
-        ensure!(
-            data.len() <= 16 * 1024 * 1024,
-            "pass checkpoint exceeds 16 MiB"
-        );
         project::atomic(project::local(dir, &pending(frame))?, data)?;
         self.staged = true;
         Ok(())

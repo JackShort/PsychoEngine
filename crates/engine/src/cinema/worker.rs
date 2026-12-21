@@ -40,10 +40,7 @@ impl Worker {
             .map(|s| s.parse::<u64>())
             .transpose()?
             .unwrap_or(2048);
-        ensure!(
-            (1..=4096).contains(&mib),
-            "ENGINE_CINEMA_BROWSER_MIB must be 1..4096"
-        );
+        ensure!(mib >= 1, "ENGINE_CINEMA_BROWSER_MIB must be at least 1");
         let (process, results) = Self::spawn(&root, build, client, &work)?;
         Ok(Self {
             process,

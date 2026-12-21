@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use world::Project;
 
-const MAX_TRACE_UNCOMPRESSED: usize = 32 * 1024 * 1024;
 const DEFAULT_BUDGET_MS: f64 = 1000.0 / 60.0;
 
 #[derive(Clone, Debug, Default)]
@@ -756,16 +755,11 @@ fn load_from_evidence(db: &Db, id: &str) -> Result<ProfileSnapshot> {
     let raw = crate::evidence::bytes(db, &item)?;
     let kind = item["kind"].as_str().unwrap_or_default();
     let doc: Value = if kind == "application/gzip" || raw.starts_with(&[0x1f, 0x8b]) {
-        let decoder = GzDecoder::new(&raw[..]);
+        let mut decoder = GzDecoder::new(&raw[..]);
         let mut out = Vec::new();
         decoder
-            .take((MAX_TRACE_UNCOMPRESSED + 1) as u64)
             .read_to_end(&mut out)
             .context("failed to decompress gzip trace artifact")?;
-        ensure!(
-            out.len() <= MAX_TRACE_UNCOMPRESSED,
-            "decompressed trace exceeds 32 MiB limit"
-        );
         serde_json::from_slice(&out).context("invalid JSON inside gzip trace artifact")?
     } else if kind == "application/json" {
         serde_json::from_slice(&raw).context("invalid JSON evidence artifact")?

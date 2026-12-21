@@ -133,10 +133,7 @@ impl Fixture {
         } else {
             offset
         };
-        ensure!(
-            position.is_finite() && position.abs().max_element() <= 10000.,
-            "invalid position"
-        );
+        ensure!(position.is_finite(), "invalid position");
         let color = art::linear(art::to_rgb(self.color.as_deref().unwrap_or("#ffffff")));
         let rgb = self.vector("linearRgb", frame, color.as_dvec3());
         ensure!(
@@ -149,9 +146,7 @@ impl Fixture {
                 target += anchor(name)?.at;
             }
             ensure!(
-                target.is_finite()
-                    && target.abs().max_element() <= 10000.
-                    && target.distance(position) >= 0.001,
+                target.is_finite() && target.distance(position) >= 0.001,
                 "a spotlight target must be finite and at least 1 mm from its origin"
             );
             let spot = world::illumination::Spot {
@@ -169,17 +164,13 @@ impl Fixture {
         };
         Ok(
             json!({"mode":"add","id":id,"position":position.to_array(),"linearRgb":rgb.to_array(),
-            "lumens":self.number("lumens",frame,0.,0.,200000.)?,
-            "radius":self.number("radius",frame,8.,0.1,100.)?,
-            "scattering":self.number("scattering",frame,0.,0.,4.)?,"spot":spot}),
+            "lumens":self.number("lumens",frame,0.,0.,f64::MAX)?,
+            "radius":self.number("radius",frame,8.,0.001,f64::MAX)?,
+            "scattering":self.number("scattering",frame,0.,0.,f64::MAX)?,"spot":spot}),
         )
     }
 }
 pub(super) fn check(shot: &Shot, p: &Project) -> Result<()> {
-    ensure!(
-        shot.lights.len() <= 8,
-        "use at most eight film light cues per shot"
-    );
     let mut targets = BTreeSet::new();
     for (name, lamp) in &shot.lights {
         ensure!(world::valid_id(name), "invalid film light ID {name}");

@@ -26,8 +26,8 @@ impl Default for Options {
 impl Options {
     pub fn check(&self) -> Result<()> {
         ensure!(
-            (1..=8).contains(&self.columns) && (128..=720).contains(&self.width),
-            "contactSheet.columns 1–8 and width 128–720"
+            self.columns >= 1 && self.width >= 64,
+            "contactSheet.columns must be >= 1 and width >= 64"
         );
         ensure!(
             self.labels.len() <= 5
@@ -43,7 +43,6 @@ impl Options {
                 .all(|v| matches!(v.as_str(), "safe" | "bounds" | "anchors" | "thirds")),
             "unknown overlay"
         );
-        ensure!(self.frames.len() <= 64, "at most 64 contact sheet tiles");
         Ok(())
     }
 }

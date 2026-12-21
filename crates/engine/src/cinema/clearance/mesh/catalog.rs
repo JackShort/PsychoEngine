@@ -8,8 +8,8 @@ use art::{
 };
 use world::visual::evaluator;
 
-const MAX_PAGES: usize = 256 * 1024 * 1024;
-const MAX_FACES: usize = 1_600_000;
+const MAX_PAGES: usize = usize::MAX / 2;
+const MAX_FACES: usize = usize::MAX / 2;
 type Pages = BTreeMap<u32, Geometry>;
 
 fn pages(dir: &Path, scene: &Manifest) -> Result<Pages> {
@@ -83,8 +83,8 @@ impl Source<'_> {
             .get(first as usize..first as usize + count as usize)
             .context("invalid triangle range")?;
         ensure!(
-            indices.len() % 3 == 0 && self.used + indices.len() / 3 <= MAX_FACES,
-            "meshClearance exceeds 1.6 million stored faces or has an invalid range"
+            indices.len() % 3 == 0 && self.used.saturating_add(indices.len() / 3) <= MAX_FACES,
+            "meshClearance has an invalid triangle range"
         );
         self.used += indices.len() / 3;
         self.scratch.reserve(indices.len() / 3);

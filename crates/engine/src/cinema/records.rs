@@ -46,10 +46,7 @@ pub(super) fn artifact(
     bytes: &[u8],
     meta: Value,
 ) -> Result<String> {
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= 64 * 1024 * 1024,
-        "film evidence exceeds 64 MiB"
-    );
+    ensure!(!bytes.is_empty(), "film evidence is empty");
     let digest = world::digest(bytes);
     let path = project::local(&db.root, &format!(".engine/evidence/{digest}"))?;
     if !path.is_file() || world::digest(&fs::read(&path)?) != digest {

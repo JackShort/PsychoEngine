@@ -199,7 +199,7 @@ pub(crate) fn camera_arm(db: &Db, a: &Value) -> Result<Value> {
         terrain: p.game.terrain(),
         radius,
         ignore,
-        budget: 8_000_000,
+        budget: usize::MAX / 2,
     };
     let hits = samples
         .iter()

@@ -266,10 +266,7 @@ impl Track {
     fn validate_inner(&self, range: [u32; 2], dim: u8, is_rotation: bool) -> Result<()> {
         let check = |n: Number, tangent: bool| -> Result<()> {
             ensure!(n.dim() == dim, "expected {dim} numeric components");
-            ensure!(
-                n.unpack().abs().max_element() <= 1e6,
-                "value outside numeric budget"
-            );
+            ensure!(n.unpack().is_finite(), "curve values must be finite");
             if is_rotation {
                 ensure!(
                     !tangent,
@@ -283,7 +280,7 @@ impl Track {
             Ok(())
         };
         let keys = |keys: &[Key]| -> Result<()> {
-            ensure!((1..=4096).contains(&keys.len()), "expected 1–4096 keys");
+            ensure!(!keys.is_empty(), "expected at least one key");
             let mut prev = None;
             for k in keys {
                 ensure!(
@@ -308,7 +305,6 @@ impl Track {
             Self::Constant(n) => check(*n, false)?,
             Self::Animated(c) => {
                 keys(&c.keys)?;
-                ensure!(c.additive.len() <= 8, "at most eight additive layers");
                 for layer in &c.additive {
                     ensure!(
                         (0.0..=1.).contains(&layer.weight),
@@ -463,7 +459,7 @@ impl Shot {
         );
         for tick in self.take_bounds(seq) {
             ensure!(
-                (0.0..=world::MAX_TICKS as f64).contains(&tick),
+                (0.0..=world::MAX_PLAY_TICKS as f64).contains(&tick),
                 "invalid take time {tick}"
             );
         }
@@ -489,7 +485,6 @@ impl Shot {
                     .with_context(|| format!("param {name}"))?;
             }
         }
-        ensure!(self.actors.len() <= 128, "too many actor layers");
         for (id, actor) in &self.actors {
             let target = p.by_id(id).with_context(|| format!("unknown actor {id}"))?;
             ensure!(
@@ -559,10 +554,7 @@ impl Sequence {
             d > 0 && d <= 100_000 && n >= d && n <= 120 * d,
             "fps is a rational pair from 1 to 120 fps"
         );
-        ensure!(
-            (1..=256).contains(&self.shots.len()),
-            "expected 1–256 shots"
-        );
+        ensure!(!self.shots.is_empty(), "expected at least one shot");
         ensure!(
             framing::rect(self.crop),
             "crop must be normalized [left,top,right,bottom]"
@@ -585,7 +577,6 @@ impl Sequence {
             (0.5..=128.).contains(&self.aperture),
             "aperture outside f/0.5 to f/128"
         );
-        ensure!(self.bindings.len() <= 128, "too many subject bindings");
         for (id, binding) in &self.bindings {
             binding.check(id)?;
         }
@@ -607,20 +598,12 @@ impl Sequence {
             end = next;
         }
         ensure!(
-            self.end() <= 72_000 && self.sample(self.end()) <= 48000 * 600,
-            "sequence exceeds 600 seconds"
-        );
-        ensure!(
             self.take_end() <= p.game.tick_limit,
             "take exceeds this project's tick limit"
         );
         ensure!(
             self.audio.is_null() || self.audio.is_object(),
             "audio must be an object"
-        );
-        ensure!(
-            self.cues.len() <= 4096 && self.markers.len() <= 4096,
-            "too many cues or markers"
         );
         for cue in &self.cues {
             ensure!(
@@ -670,10 +653,6 @@ pub(super) fn parse(p: &Project, a: &Value) -> Result<Sequence> {
         Some(id) => read(p, id)?,
         None => &a["sequence"],
     };
-    ensure!(
-        serde_json::to_vec(src)?.len() <= 1_048_576,
-        "timeline exceeds 1 MiB"
-    );
     let mut sequence: Sequence = serde_json::from_value(src.clone()).context("invalid sequence")?;
     if let Some(fps) = a.get("fps") {
         sequence.fps = serde_json::from_value(fps.clone())?;

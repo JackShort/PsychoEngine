@@ -397,10 +397,6 @@ impl Catalog {
             if !exposure.history.is_empty() {
                 *bytes += serde_json::to_vec(&exposure.history)?.len() * 2;
             }
-            ensure!(
-                *bytes <= 96 * 1024 * 1024,
-                "actor binding history exceeds 96 MiB, shorten the take"
-            );
             frames.push(exposure);
         }
         Ok(())
@@ -422,9 +418,9 @@ impl Catalog {
                 "rotation" => json!(DQuat::from_array(v.to_array()).normalize().to_array()),
                 "translation" | "scale" | "tint" => {
                     let (lo, hi) = match key.as_str() {
-                        "scale" => (0.0001, 1000.),
-                        "tint" => (0., 64.),
-                        _ => (-10000., 10000.),
+                        "scale" => (f64::MIN_POSITIVE, f64::MAX),
+                        "tint" => (0., f64::MAX),
+                        _ => (-f64::MAX, f64::MAX),
                     };
                     for x in v.truncate().to_array() {
                         bounded(key, x, lo, hi)?;
@@ -437,8 +433,7 @@ impl Catalog {
                     0.,
                     match key.as_str() {
                         "opacity" => 1.,
-                        "emission" => 10000.,
-                        _ => 1e6,
+                        _ => f64::MAX,
                     }
                 )?),
             }

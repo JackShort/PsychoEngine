@@ -403,8 +403,8 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let p=store::read(&db.sql,&revision)?;
     let mut blobs=Vec::new();
     ensure!(a.opt("profile").is_none_or(|t|matches!(t,"compact"|"standard")),"choose compact or standard");
-    ensure!(a.int("seconds",0)?<=300&&a.int("warmup",0)?<=300&&a.int("ticks",0)?<=world::MAX_TICKS&&a.int("tick",0)?<=world::MAX_TICKS,"diagnostic exceeds work limits");
-    for dim in ["width","height"]{ensure!((64..=4096).contains(&a.int(dim,720)?),"capture dimension must be 64 to 4096 pixels")}
+    ensure!(a.int("ticks",0)?<=world::MAX_PLAY_TICKS&&a.int("tick",0)?<=world::MAX_PLAY_TICKS,"diagnostic exceeds work limits");
+    for dim in ["width","height"]{ensure!((64..=16384).contains(&a.int(dim,720)?),"capture dimension must be 64 to 16384 pixels")}
     if op=="profile.measure"{validate_workload(a)?;}
     if op=="gi.cost"{validate_lighting_trial(a)?;}
     if op=="profile.forward"{validate_forward_trial(a)?;}

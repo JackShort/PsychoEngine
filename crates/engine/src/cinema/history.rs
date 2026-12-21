@@ -4,9 +4,9 @@
 use super::*;
 
 const VERSION: u32 = 1;
-const MAX_TICKS: u32 = 16_384;
-const MAX_BYTES: usize = 16 << 20;
-const MAX_SEARCH: usize = 8_000_000;
+const MAX_TICKS: u32 = world::MAX_PLAY_TICKS;
+const MAX_BYTES: usize = usize::MAX / 2;
+const MAX_SEARCH: usize = usize::MAX / 2;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -85,7 +85,7 @@ pub(super) fn schedule(d: &Director, build: &str, shadows: u32) -> Result<(Polic
     );
     let spans = spans(d.seq);
     ensure!(
-        !spans.is_empty() && spans.len() * ticks as usize <= MAX_SEARCH,
+        !spans.is_empty() && spans.len().saturating_mul(ticks as usize) <= MAX_SEARCH,
         "pluginHistory camera search exceeds {MAX_SEARCH} time spans. Split the take or simplify speed keys"
     );
     let mut cameras = Vec::with_capacity(ticks as usize);
@@ -119,7 +119,7 @@ pub(super) fn schedule(d: &Director, build: &str, shadows: u32) -> Result<(Polic
         bytes += serde_json::to_vec(&row)?.len() + usize::from(tick > 0);
         ensure!(
             bytes <= MAX_BYTES,
-            "pluginHistory camera schedule exceeds 16 MiB"
+            "pluginHistory camera schedule exceeds {MAX_BYTES} bytes"
         );
         cameras.push(row);
     }
@@ -141,7 +141,7 @@ pub(super) fn schedule(d: &Director, build: &str, shadows: u32) -> Result<(Polic
         version: VERSION,
         key,
         ticks,
-        max_steps: (ticks * 8).clamp(256, 65_536),
+        max_steps: ticks.saturating_mul(8).max(256),
         rays,
         camera_bytes: bytes,
         held_ticks: held,

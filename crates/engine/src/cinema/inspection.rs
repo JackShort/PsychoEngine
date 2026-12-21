@@ -42,10 +42,9 @@ impl Review {
         }
         let r: Self = serde_json::from_value(data)?;
         ensure!(
-            r.subjects.len() <= 16
-                && r.subjects.iter().all(|id| world::valid_id(id))
+            r.subjects.iter().all(|id| world::valid_id(id))
                 && r.subjects.iter().collect::<BTreeSet<_>>().len() == r.subjects.len(),
-            "choose up to 16 distinct subject IDs or bindings"
+            "choose distinct valid subject IDs or bindings"
         );
         for m in &r.measures {
             ensure!(
@@ -697,11 +696,7 @@ pub fn report(
         let row = sample(frame)?;
         focus.accept(frame, &row, review);
         let n = serde_json::to_vec(&row)?.len() + 1;
-        ensure!(
-            n < PAGE,
-            "one sample exceeds the 400 KiB evidence page budget"
-        );
-        if n + size > PAGE {
+        if !rows.is_empty() && n + size > PAGE {
             push(&mut rows, &mut pages, i)?;
             size = 0;
         }
@@ -755,10 +750,6 @@ pub fn visibility(
             .iter()
             .map(|v| serde_json::from_value(v["tags"].clone()).unwrap_or_default())
             .collect();
-        ensure!(
-            tags.iter().map(Vec::len).sum::<usize>() <= 64,
-            "at most 64 isolated object tags per view"
-        );
         let labels = match &c.entry {
             Some(entry) => &labels["levels"][&entry.level],
             None => labels,

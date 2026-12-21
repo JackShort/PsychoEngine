@@ -28,9 +28,9 @@ mod tests {
     let count=std::env::var("BATTLE_SEEDS").ok().and_then(|n|n.parse::<u32>().ok()).unwrap_or(64).max(64);
     for seed in 0..count {
        let mut r=new(seed,PLAYER_NONE);
-       r.advance(MAX_TICKS).unwrap();r.state.invariant().unwrap();
+       r.advance(36_000).unwrap();r.state.invariant().unwrap();
        let outcome=r.state.result.as_ref().unwrap();
-       if outcome.tick==MAX_TICKS{println!("time limit reached by seed {seed} at {:?}",outcome.active)}
+       if outcome.tick==36_000{println!("time limit reached by seed {seed} at {:?}",outcome.active)}
        winners[outcome.winner.unwrap_or(4)as usize]+=1;
        pairs|=r.state.encounters;ticks.push(outcome.tick);
     }

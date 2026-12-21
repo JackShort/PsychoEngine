@@ -115,7 +115,6 @@ type Observer<'a>=dyn FnMut(&Run)->std::result::Result<(),String>+'a;
 // A live reload can move the active revision off the build without changing
 // the program needed to reproduce every tick preceding that code epoch.
 fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>,see:&mut Observer)->Result<Run>{
-    ensure!(r.epochs.len()<=32,"too many code epochs");
     let load=|rev:&str,build:Option<&str>|->Result<Run>{programs(rev,build,r.seed,r.seat)};
     let mut run=load(r.epochs.first().map_or(revision,|e|&e.from),base.or(pin.filter(|_|r.epochs.is_empty())))?;
     if let Some(last)=r.epochs.last(){
@@ -197,7 +196,7 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         },
         "run.step"=>{
             let n=a.int("ticks",1)?;
-            ensure!((1..=world::MAX_TICKS).contains(&n),"steps outside 1..36000");
+            ensure!((1..=world::MAX_PLAY_TICKS).contains(&n),"steps outside 1..{}", world::MAX_PLAY_TICKS);
             if let Err(e)=live.run.advance(n){ensure!(live.run.paused_error.is_some(),"{e}")}
         }
         "run.seek"=>{
@@ -260,7 +259,6 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     live.run.state.invariant().map_err(anyhow::Error::msg)?;
     if !create{live.version+=1;}
     let data=serde_json::to_vec(&live.saved())?;
-    ensure!(data.len()<4*1024*1024,"run ledger too large");
     store::once(&db.sql,&s.actor,op,a,|sql|{
         store::check_active(sql,s)?;
         if let Some(run)=parent{
@@ -268,8 +266,6 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             if current.version!=expected{return fault("run_conflict","Run changed while executing",json!({"tick":current.recording.ticks,"retry":"read_then_rebase"}))}
         }
         let id=if create{
-            let count:i64=sql.query_row("select count(*) from runs where session=? and stopped is null",[&s.id],|r|r.get(0))?;
-            ensure!(count<32,"stop an old run before starting another");
             let id=store::token(sql,"run")?;
             sql.execute("insert into runs(id,session,revision,data) values(?,?,?,?)",params![id,s.id,live.revision,data])?;
             id

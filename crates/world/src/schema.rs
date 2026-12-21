@@ -1,6 +1,6 @@
 use serde::{Serialize, Deserialize};
 use std::collections::{BTreeSet,BTreeMap};
-use crate::{ENGINE_API,MAX_SOLDIERS,MAX_GROUPS,MAX_TICKS,Result,fingerprint};
+use crate::{ENGINE_API,MAX_SOLDIERS,MAX_GROUPS,Result,fingerprint};
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
@@ -1022,8 +1022,7 @@ impl Project {
         check(self.scene.schema==ENGINE_API&&self.game.schema==ENGINE_API,"schema.version","schema","Expected schema 1");
         check(self.game.scene==self.scene.scene&&valid_id(&self.scene.scene),"scene.reference","game.scene","Missing startup scene");
         check(valid_id(&self.game.id)&&!self.game.name.is_empty()&&self.game.name.len()<=100,"game.identity","game","Invalid game ID or name");
-        let max_ticks=if self.game.play.is_some(){crate::MAX_PLAY_TICKS}else{MAX_TICKS};
-        check((1..=max_ticks).contains(&self.game.tick_limit),"time.range","game.tickLimit",&format!("Must be within 1..{max_ticks}"));
+        check((1..=crate::MAX_PLAY_TICKS).contains(&self.game.tick_limit),"time.range","game.tickLimit",&format!("Must be within 1..{}", crate::MAX_PLAY_TICKS));
         check(self.game.armies.is_empty()||(2..=4).contains(&self.game.armies.len()),"armies.size","game.armies","Expected two to four seats");
         check(self.scripts.contains_key(&self.game.rules),"script.missing","game.rules","Gameplay script is missing");
         let mut ids=BTreeSet::new();
@@ -1052,9 +1051,7 @@ impl Project {
             check(false, "scene.limit", "scene", &msg);
         }
         ids.clear();
-        let mut lights=0;
         let (mut emitters,mut slots)=(0usize,0u32);
-        let mut decals=0usize;
         let mut render_targets=0usize;
         let mut driven=BTreeSet::new();
         for e in &self.scene.entities {
@@ -1069,7 +1066,7 @@ impl Project {
             }
             let c=&e.components;
             let tr=&c.transform;
-            check(tr.translation.iter().all(|t| t.abs()<=2000.)&&tr.scale.iter().all(|v| *v>0.&&*v<=200.)&&(tr.rotation.iter().map(|v|v*v).sum::<f32>()-1.).abs()<0.001,"transform.bounds",id,"Invalid position, scale or rotation quaternion");
+            check(tr.translation.iter().all(|t| t.is_finite())&&tr.scale.iter().all(|v| v.is_finite()&&*v>0.)&&(tr.rotation.iter().map(|v|v*v).sum::<f32>()-1.).abs()<0.001,"transform.bounds",id,"Invalid position, scale or rotation quaternion");
             if let Some(f)=&c.formation{
                 check(self.side(&f.owner).is_some(),"formation.owner",id,"Unknown owner");
                 check(e.parent.is_none()&&tr.translation[0].abs()<=50.&&tr.translation[2].abs()<=50.,"formation.spawn",id,"Formation spawn must be a map root inside 50m");
@@ -1077,13 +1074,12 @@ impl Project {
                 check(f.kind!=Role::Siege||f.count==2,"formation.crew",id,"Each siege group must have exactly two crew");
             }
             if let Some(p)=&c.prop{
-                check(valid_color(&p.tint)&&(0.0..=1.).contains(&p.roughness)&&(0.0..=1.).contains(&p.metallic)&&p.size.iter().all(|s|*s>0.&&*s<=100.),"material.range",id,"Invalid material or dimensions");
+                check(valid_color(&p.tint)&&(0.0..=1.).contains(&p.roughness)&&(0.0..=1.).contains(&p.metallic)&&p.size.iter().all(|s|s.is_finite()&&*s>0.),"material.range",id,"Invalid material or dimensions");
                 check(["box","tree","pine","rock","ruin","arch","cart","tower","wall","shrub","tent","banner","bridge","house","mesh","torch","water","windmill","fence"].contains(&p.kind.as_str()),"prop.kind",id,"Unknown prop type");
                 if let Some(a)=&p.asset{check(self.assets.contains_key(a),"asset.missing",id,"Unknown source asset")}
                 check(p.kind!="mesh"||p.asset.is_some(),"asset.reference",id,"A mesh requires an asset");
             }
             if let Some(l)=&c.light{
-                lights+=1;
                 if let Some(link)=&l.when_complete{
                     check(self.by_id(link).is_some_and(|e|e.components.interaction.is_some()),"light.trigger",id,"whenComplete needs an existing interaction");
                 }
@@ -1094,15 +1090,15 @@ impl Project {
                 check(l.spot.as_ref().is_none_or(|s|s.valid()),"light.spot",id,"Use a nonzero local direction and 0 ≤ inner < outer ≤ 89 degrees");
                 if let Some(Err(message))=l.source.as_ref().map(|s|s.check(l.radius,l.spot.is_some())){check(false,"light.source",id,message)}
                 check(l.profile.as_ref().is_none_or(|q|l.spot.is_some()&&q.roll.is_finite()&&q.roll.abs()<=360.&&self.assets.get(&q.asset).is_some_and(|a|a.format=="profile")),"light.profile",id,"A profile needs a spot light, a roll within ±360° and an imported profile asset");
-                check(valid_color(&l.color)&&(0.1..=100.).contains(&l.radius)&&(0.0..=200000.).contains(&l.lumens),"light.range",id,"Invalid light units");
+                check(valid_color(&l.color)&&l.radius.is_finite()&&l.radius>0.&&l.lumens.is_finite()&&l.lumens>=0.,"light.range",id,"Invalid light units");
             }
-            if let Some(d)=&c.collider{check(d.radius>0.&&d.radius<=40.,"collider.radius",id,"Radius outside (0,40]")}
+            if let Some(d)=&c.collider{check(d.radius.is_finite()&&d.radius>0.,"collider.radius",id,"Radius must be finite and positive")}
             if let Some(d)=&c.camera{
                 if let Some(g)=d.grade{if let Err(msg)=g.validate(){check(false,"camera.grade",id,&msg)}}
                 if let Some(o)=d.optics{if let Err(msg)=o.compile(d.fov,1.){check(false,"camera.optics",id,&msg)}}
                 if let Err(msg)=validate_clip_planes(d.near_meters,d.far_meters){check(false,"camera.clip",id,&msg)}
                 if let Err(msg)=validate_viewmodel(d.viewmodel_fov,d.viewmodel_near_meters){check(false,"camera.viewmodel",id,&msg)}
-                check(d.fov>=10.&&d.fov<=100.&&d.target.iter().all(|v|v.abs()<500.),"camera.bounds",id,"Invalid camera target or field of view")}
+                check(d.fov>=1.&&d.fov<=175.&&d.target.iter().all(|v|v.is_finite()),"camera.bounds",id,"Invalid camera target or field of view")}
             if let Some(rt)=&c.render_target{
                 render_targets+=1;
                 check(render_targets<=MAX_RENDER_TARGETS,"renderTarget.capacity",id,"Scene has more than 4 render targets");
@@ -1131,17 +1127,14 @@ impl Project {
             if let Some(v)=&c.visual{if let Err(message)=v.validate(self){check(false,"visual.invalid",id,&message)}}
             if let Some(driver)=&c.driver{
                 check(self.game.play.as_ref().is_some_and(|s|s.sdk.is_some())||(driver.pool.is_none()&&driver.bindings.is_empty()&&driver.components.is_empty()),"sdk.required",id,"Actor bindings and pools need a play.sdk contract");
-                check(driver.data.to_string().len()<=4096,"driver.data",id,"Actor data is limited to 4 KiB");
             }
             if !c.extensions.is_empty() && self.game.host().is_none(){check(false,"plugin.invalid",id,"Extensions require an installed module")}
             if let Some(v)=&c.body{if let Err(message)=v.validate(){check(false,"physics.invalid",id,&message)}}
             if let Some(d)=&c.decal{
-                decals+=1;
                 check(d.valid(),"decal.bounds",id,"Invalid decal settings");
                 check(d.surfaces().all(|s|self.assets.get(s).is_some_and(|a|a.format=="surface")),"decal.texture",id,"A decal texture or emissive map must name a surface asset");
-                check(decals<=Decal::LIMIT,"decal.capacity",id,"Scene has more than 256 decals");
             }
-            if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&(0.0..=500.).contains(&d.rate),"emitter.bounds",id,"Invalid emitter settings");
+            if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&d.rate.is_finite()&&d.rate>=0.,"emitter.bounds",id,"Invalid emitter settings");
                 if let Some(config)=&d.simulation{
                     emitters+=1;slots=slots.saturating_add(config.capacity);
                     let pb=resolved_budgets.particles;
@@ -1153,7 +1146,6 @@ impl Project {
                 }
             }
         }
-        check(lights<=256||crate::levels::config(self).is_some(),"light.capacity","scene","Scene has more than 256 local lights");
         for (id,instance) in &self.scene.instances{
             check(self.by_id(id).is_some()&&self.scene.prefabs.contains_key(&instance.prefab),"prefab.binding",id,"Missing prefab or instance");
             for (node_path, child_id) in &instance.nodes {
@@ -1168,8 +1160,8 @@ impl Project {
                     for node in &nodes {
                         let tr = &node.components.transform;
                         check(
-                            tr.translation.iter().all(|t| t.abs() <= 2000.)
-                                && tr.scale.iter().all(|v| *v > 0. && *v <= 200.)
+                            tr.translation.iter().all(|t| t.is_finite())
+                                && tr.scale.iter().all(|v| v.is_finite() && *v > 0.)
                                 && (tr.rotation.iter().map(|v| v * v).sum::<f32>() - 1.).abs() < 0.001,
                             "transform.bounds",
                             &format!("{k}/{}", node.path),
@@ -1192,7 +1184,7 @@ impl Project {
             }
         }
         let c=self.counts();
-        check(c.groups<=MAX_GROUPS&&c.soldiers<=MAX_SOLDIERS,"scene.capacity","scene","Expected at most 96 groups and 1024 people");
+        check(c.groups<=MAX_GROUPS&&c.soldiers<=MAX_SOLDIERS,"scene.capacity","scene","Scene exceeds group or member capacity");
         check(c.sides.iter().all(|v|*v>0),"army.empty","game.armies","All armies need members");
         for r in &self.game.requirements{check(self.kits.contains_key(r),"kit.missing",r,"Required kit not installed")}
         issues

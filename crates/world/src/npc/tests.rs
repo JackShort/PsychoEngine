@@ -1703,6 +1703,8 @@ fn scripted_session_survives_the_default_horizon() {
     p.game.tick_limit += 1;
     assert!(p.validate().is_err());
     let mut battle = fixtures::example();
-    battle.game.tick_limit = end;
+    battle.game.tick_limit = crate::MAX_PLAY_TICKS;
+    battle.validate().unwrap();
+    battle.game.tick_limit += 1;
     assert!(battle.validate().is_err());
 }

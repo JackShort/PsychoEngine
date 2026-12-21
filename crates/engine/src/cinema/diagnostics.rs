@@ -558,16 +558,18 @@ pub(super) fn inspect(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     );
     let tw = a.int("tileWidth", 384.min(settings.width))?;
     ensure!(
-        (64..=768.min(settings.width)).contains(&tw),
-        "tile width must fit the frame and be 64–768 pixels"
+        (64..=settings.width).contains(&tw),
+        "tile width must fit the frame and be at least 64 pixels"
     );
     let th = ((settings.height as f64 * tw as f64 / settings.width as f64).round() as u32).max(1);
-    let w = (tw + 6) * names.len() as u32 + 6;
-    let h = (th + 28) * selected.len() as u32 + 6;
-    ensure!(
-        w <= 8192 && h <= 8192 && u64::from(w) * u64::from(h) <= 16_777_216,
-        "review sheet exceeds 16 megapixels or 8192 pixels per side"
-    );
+    let w = (tw + 6)
+        .checked_mul(names.len() as u32)
+        .and_then(|v| v.checked_add(6))
+        .context("review sheet width overflow")?;
+    let h = (th + 28)
+        .checked_mul(selected.len() as u32)
+        .and_then(|v| v.checked_add(6))
+        .context("review sheet height overflow")?;
     let mut sheet = RgbImage::from_pixel(w, h, Rgb([15, 18, 22]));
     let mut rows = Vec::new();
     for (index, frame) in selected.iter().copied().enumerate() {

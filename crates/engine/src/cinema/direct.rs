@@ -84,8 +84,8 @@ fn sequence(a: &Value, still: bool, [w, h]: [u32; 2]) -> Result<Value> {
             None => 1.0,
         };
         ensure!(
-            seconds > 0. && seconds <= 600.,
-            "duration must be positive and at most 600 seconds"
+            seconds.is_finite() && seconds > 0.,
+            "duration must be finite and positive"
         );
         let count = if still {
             1
@@ -96,8 +96,9 @@ fn sequence(a: &Value, still: bool, [w, h]: [u32; 2]) -> Result<Value> {
         let start = end
             .checked_sub(dissolve)
             .context("dissolve exceeds the preceding shot")?;
-        end = start + count;
-        ensure!(end <= fps * 600, "sequence exceeds ten minutes");
+        end = start
+            .checked_add(count)
+            .context("sequence frame count overflow")?;
         let mut shot = json!({"id":v.opt("id").map(str::to_owned).unwrap_or_else(||format!("shot{}",index+1)),"range":[start,end],"dissolve":dissolve});
         if v.get("tick").is_some() || still {
             shot["startTick"] = json!(v.int("tick", 0)?);
@@ -182,10 +183,6 @@ pub(super) fn attach(db: &Db, id: &str, p: &Plan, out: &mut Value) -> Result<()>
         "contact.png".into()
     };
     let file = project::local(&dir, &name)?;
-    ensure!(
-        fs::metadata(&file)?.len() <= 64 * 1024 * 1024,
-        "film preview exceeds 64 MiB"
-    );
     let bytes = fs::read(&file)?;
     let original = if single {
         records::artifact(

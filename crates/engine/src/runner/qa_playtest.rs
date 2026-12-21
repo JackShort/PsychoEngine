@@ -24,14 +24,14 @@ use world::{
 };
 
 pub(super) const OP: &str = "qa.playtest";
-const MAX_SEEDS: usize = 64;
-const MAX_WORKERS: usize = 16;
+const MAX_SEEDS: usize = usize::MAX / 2;
+const MAX_WORKERS: usize = 1024;
 const INLINE_WORK: u64 = 4 * world::MAX_TICKS as u64;
-const MAX_WORK: u64 = MAX_SEEDS as u64 * world::MAX_TICKS as u64;
-const MAX_JOURNAL: usize = 250_000;
-const MAX_LEDGER: usize = 4 * 1024 * 1024;
-const MAX_RUNS: usize = 32;
-const MEMORY: usize = 2 << 30;
+const MAX_WORK: u64 = u64::MAX / 2;
+const MAX_JOURNAL: usize = usize::MAX / 2;
+const MAX_LEDGER: usize = usize::MAX / 2;
+const MAX_RUNS: usize = usize::MAX / 2;
+const MEMORY: usize = 64usize << 30;
 const STATE_COPIES: usize = 52;
 const STACK: usize = 8 << 20;
 const MAX_MINIMIZE_REPLAYS: usize = 24;
@@ -105,12 +105,12 @@ impl Plan {
             ],
             Some(v) if v.is_u64() => {
                 let n = v.as_u64().unwrap() as usize;
-                ensure!((1..=MAX_SEEDS).contains(&n), "seeds count must be 1–{MAX_SEEDS}");
+                ensure!((1..=MAX_SEEDS).contains(&n), "seeds count must be at least 1");
                 (0..n).map(|i| p.game.seed.wrapping_add(i as u32)).collect()
             }
             Some(v) if v.is_array() => {
                 let arr = v.as_array().unwrap();
-                ensure!((1..=MAX_SEEDS).contains(&arr.len()), "supply 1–{MAX_SEEDS} seeds");
+                ensure!((1..=MAX_SEEDS).contains(&arr.len()), "supply at least 1 seed");
                 let mut out = Vec::with_capacity(arr.len());
                 let mut seen = BTreeSet::new();
                 for item in arr {
@@ -123,18 +123,18 @@ impl Plan {
                 }
                 out
             }
-            _ => anyhow::bail!("seeds must be a count (1–{MAX_SEEDS}) or an array of seed integers"),
+            _ => anyhow::bail!("seeds must be a positive count or a non-empty array of seed integers"),
         };
         let ticks = a.int("ticks", 300)?;
-        ensure!((1..=world::MAX_TICKS).contains(&ticks), "ticks outside 1..{}", world::MAX_TICKS);
+        ensure!((1..=world::MAX_PLAY_TICKS).contains(&ticks), "ticks outside 1..{}", world::MAX_PLAY_TICKS);
         let stagnation_window = a.int("stagnationWindow", 90)?;
         ensure!(
-            stagnation_window == 0 || (5..=world::MAX_TICKS).contains(&stagnation_window),
+            stagnation_window == 0 || (5..=world::MAX_PLAY_TICKS).contains(&stagnation_window),
             "stagnationWindow must be 0 (disabled) or 5..{}",
-            world::MAX_TICKS
+            world::MAX_PLAY_TICKS
         );
         let action_every = a.int("actionEvery", 12)?;
-        ensure!((1..=600).contains(&action_every), "actionEvery must be 1..600");
+        ensure!((1..=world::MAX_PLAY_TICKS).contains(&action_every), "actionEvery must be 1..{}", world::MAX_PLAY_TICKS);
         let workers = a
             .get("workers")
             .map(|_| a.int("workers", 1))
@@ -168,7 +168,7 @@ impl Plan {
             PLAYER_NONE as u32
         };
         let seat: u8 = a.int("seat", default_seat)?.try_into()?;
-        let work = seeds.len() as u64 * ticks as u64;
+        let work = (seeds.len() as u64).saturating_mul(ticks as u64);
         ensure!(work <= MAX_WORK, "playtest exceeds {MAX_WORK} simulated ticks");
         Ok(Self {
             seeds,
@@ -406,11 +406,9 @@ impl Prepared {
     fn workers(&self) -> usize {
         let cores = thread::available_parallelism().map_or(1, |n| n.get());
         let fit = (MEMORY / self.bytes.max(1)).max(1);
-        self.plan
-            .workers
-            .unwrap_or(cores)
+        let target = self.plan.workers.unwrap_or_else(|| cores.min(fit));
+        target
             .min(MAX_WORKERS)
-            .min(fit)
             .min(self.plan.seeds.len())
             .max(1)
     }

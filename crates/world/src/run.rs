@@ -126,7 +126,7 @@ impl Run{
  // One changing control sample per tick plus the historical burst allowance.
  // Use the initial contract for both live input and recording restoration.
  fn input_capacity(&self)->usize{
-    if self.initial.play.is_some(){self.initial.limit.max(MAX_TICKS) as usize+1024}else{10000}
+    self.initial.limit.max(MAX_TICKS) as usize+1024
  }
  pub fn enqueue(&mut self,mut input:Command)->Result<u32>{
     if input.action==Action::Input{

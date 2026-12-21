@@ -22,7 +22,7 @@ impl Filter{
             c.validate()?;
             ensure!(c.test.is_some(),"a condition needs a test");
         }else{
-            ensure!(f.fields.len()<=16&&f.fields.keys().all(|k|k.starts_with('/')&&k.len()<=256),"filter fields use JSON pointers")
+            ensure!(f.fields.keys().all(|k|k.starts_with('/')),"filter fields use JSON pointers")
         }
         Ok(f)
     }
@@ -52,8 +52,8 @@ impl Filter{
 fn at(root:&Value,p:&str)->Option<Value>{root.pointer(p).cloned()}
 impl Probe{
    fn validate(&self)->Result<()>{
-       ensure!(self.field.starts_with('/')&&self.field.len()<=256,"field must be a JSON pointer, e.g. /translation/0 or /state/score");
-       ensure!(self.name.len()<=96&&self.entity.as_ref().is_none_or(|k|world::valid_id(k)),"invalid name or entity");
+       ensure!(self.field.starts_with('/'),"field must be a JSON pointer, e.g. /translation/0 or /state/score");
+       ensure!(self.entity.as_ref().is_none_or(|k|world::valid_id(k)),"invalid entity");
        if let Some(t)=self.test.as_deref(){
           match t{
             "eq"|"ne"|"present"|"missing"|"absent"=>{},
@@ -111,7 +111,6 @@ impl Probe{
               }
            };
        }
-       ensure!(value.to_string().len()<=4096,"large sample needs a narrower field or reduction");
        Ok(json!({"status":"measured","value":value}))
    }
    fn matches(&self,v:&Value)->bool{
@@ -158,7 +157,7 @@ impl Stats{
 /// Probes are parsed, checked and named once, then shared by every replay.
 pub(super) fn probes(v:&Value)->Result<Vec<Probe>>{
     let mut probes:Vec<Probe>=serde_json::from_value(v.clone())?;
-    ensure!((1..=32).contains(&probes.len()),"measure 1–32 probes per replay");
+    ensure!(!probes.is_empty(),"measure at least 1 probe per replay");
     let mut unique=BTreeSet::new();
     for (i,p) in probes.iter_mut().enumerate(){
         p.validate()?;
@@ -171,11 +170,11 @@ pub(super) fn probes(v:&Value)->Result<Vec<Probe>>{
 /// variants share this reader, so equal timelines give equal reports.
 pub(super) struct Sampler<'a>{
     probes:&'a [Probe],from:u32,every:u32,stats:Vec<Stats>,
-    raw:Option<(u32,u32)>,rows:Vec<Value>,bytes:usize,count:u32,
+    raw:Option<(u32,u32)>,rows:Vec<Value>,count:u32,
 }
 impl<'a> Sampler<'a>{
     pub fn new(probes:&'a [Probe],from:u32,every:u32,raw:Option<(u32,u32)>)->Self{
-        Self{probes,from,every,stats:probes.iter().map(|_|Stats::default()).collect(),raw,rows:vec![],bytes:0,count:0}
+        Self{probes,from,every,stats:probes.iter().map(|_|Stats::default()).collect(),raw,rows:vec![],count:0}
     }
     pub fn due(&self,tick:u32)->bool{tick>=self.from&&(tick-self.from)%self.every==0}
     /// Samples taken so far. Sample `i` is always tick `from + i * every`.
@@ -188,13 +187,13 @@ impl<'a> Sampler<'a>{
         let i=self.count;
         ensure!(t==self.from+i*self.every,"run stopped before measurement finished");
         let mut row=json!({"tick":t,"samples":{}});
-        let include=self.raw.is_some_and(|(offset,limit)|i>=offset&&i-offset<limit)&&self.bytes<1_500_000;
+        let include=self.raw.is_some_and(|(offset,limit)|i>=offset&&i-offset<limit);
         for (p,s) in self.probes.iter().zip(&mut self.stats){
             let v=p.read(r)?;
             s.add(&v,p,t);
             if include{row["samples"][&p.name]=v;}
         }
-        if include{self.bytes+=row.to_string().len();self.rows.push(row)}
+        if include{self.rows.push(row)}
         self.count+=1;
         Ok(())
     }
@@ -216,10 +215,9 @@ pub(super) fn measure(db:&Db,s:&Session,id:&str,a:&Value)->Result<Value>{
     let probes=probes(&a["probes"])?;
     let count=(to-from)/every+1;
     let raw=a.flag("raw");
-    ensure!(count as usize*probes.len()<=300000,"narrow the interval or reduce the cadence");
     let offset=a.int("start",0)?;
     let limit=a.int("limit",120)?;
-    ensure!((1..=1000).contains(&limit)&&offset<=count,"limit 1..1000, start must fit in the sampled window");
+    ensure!(limit>=1&&offset<=count,"limit must be >= 1, start must fit in the sampled window");
     let mut sampler=Sampler::new(&probes,from,every,raw.then_some((offset,limit)));
     // A reload changes the simulation id. Report the one of the last sampled tick.
     let mut simulation=String::new();
@@ -259,10 +257,9 @@ pub(super) fn measure_two_pass(mut live:Live,id:&str,a:&Value)->Result<Value>{
     let probes=probes(&a["probes"])?;
     let count=(to-from)/every+1;
     let raw=a.flag("raw");
-    ensure!(count as usize*probes.len()<=300000,"narrow the interval or reduce the cadence");
     let offset=a.int("start",0)?;
     let limit=a.int("limit",120)?;
-    ensure!((1..=1000).contains(&limit)&&offset<=count,"limit 1..1000, start must fit in the sampled window");
+    ensure!(limit>=1&&offset<=count,"limit must be >= 1, start must fit in the sampled window");
     let mut sampler=Sampler::new(&probes,from,every,raw.then_some((offset,limit)));
     r.seek(from).map_err(anyhow::Error::msg)?;
     for i in 0..count{
@@ -279,7 +276,7 @@ pub(super) fn measure_two_pass(mut live:Live,id:&str,a:&Value)->Result<Value>{
 }
 pub(super) fn until(r:&mut Run,a:&Value)->Result<Value>{
     let n=a.int("maxTicks",600)?;
-    ensure!((1..=world::MAX_TICKS).contains(&n),"maxTicks must be in 1..36000");
+    ensure!((1..=world::MAX_PLAY_TICKS).contains(&n),"maxTicks must be in 1..{}", world::MAX_PLAY_TICKS);
     let filter=Filter::parse(&a["filter"])?;
     let start=r.state.tick;
     let mut after=r.events.len();

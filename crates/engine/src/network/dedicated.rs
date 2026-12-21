@@ -1206,8 +1206,8 @@ mod tests {
         fails(&["--project", "game", "--interval-ticks", "0"], "--interval-ticks is 1 to 3600");
         fails(&["--project", "game", "--interval-ticks", "3601"], "--interval-ticks is 1 to 3600");
         fails(&["--project", "game", "--spectators", "33"], "--spectators is 0 to 32");
-        fails(&["--project", "game", "--min-ready", "0"], "--min-ready is 1 to 64");
-        fails(&["--project", "game", "--min-ready", "x"], "--min-ready is 1 to 64");
+        fails(&["--project", "game", "--min-ready", "0"], &format!("--min-ready is 1 to {MAX_SEATS}"));
+        fails(&["--project", "game", "--min-ready", "x"], &format!("--min-ready is 1 to {MAX_SEATS}"));
         fails(&["--project", "game", "--relay", "ws://r/", "--bind", "0.0.0.0:1"], "belong to a direct listener");
         fails(&["--project", "game", "--relay", "ws://r/", "--datagram"], "--datagram needs a direct listener");
         fails(&["--project", "game", "--tls-cert", "a.pem"], "--tls-cert and --tls-key must be given together");

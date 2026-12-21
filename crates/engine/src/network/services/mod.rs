@@ -450,11 +450,11 @@ mod tests {
             profile: "guest".into(),
             seat,
         };
-        assert!(lobby(64).validate().is_ok());
-        assert!(lobby(65).validate().is_err());
+        assert!(lobby(MAX_LOBBY_SEATS).validate().is_ok());
+        assert!(lobby(MAX_LOBBY_SEATS + 1).validate().is_err());
         assert!(lobby(0).validate().is_err());
-        assert!(join(63).validate().is_ok());
-        assert!(join(64).validate().is_err());
+        assert!(join(MAX_LOBBY_SEATS - 1).validate().is_ok());
+        assert!(join(MAX_LOBBY_SEATS).validate().is_err());
     }
 
     #[test]

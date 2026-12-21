@@ -56,25 +56,20 @@ impl Settings {
         let shadows = a.int("shadows", sh)?;
         let tile_size = a.int("tileSize", 128)?;
         ensure!(
-            (64..=3840).contains(&width)
-                && (64..=2160).contains(&height)
-                && width % 2 == 0
-                && height % 2 == 0,
-            "use even dimensions from 64×64 through 3840×2160"
+            width >= 64 && height >= 64 && width % 2 == 0 && height % 2 == 0,
+            "use even dimensions at least 64×64"
         );
         ensure!(
-            (1..=32).contains(&temporal)
-                && (1..=32).contains(&spatial)
-                && temporal * spatial <= 256,
-            "temporal and spatial samples must each be 1–32, at most 256 per shutter"
+            temporal >= 1 && spatial >= 1 && temporal.checked_mul(spatial).is_some(),
+            "temporal and spatial samples must each be at least 1"
         );
         ensure!(
-            warmup <= 64 && (1..=192).contains(&rays) && matches!(shadows, 2048 | 4096),
-            "warmup 0–64, rays 1–192, shadows 2048 or 4096"
+            rays >= 1 && shadows >= 512 && shadows.is_power_of_two() && shadows <= 16384,
+            "rays must be >= 1 and shadows must be a power of two in 512..=16384"
         );
         ensure!(
-            (1..=256).contains(&tile_size),
-            "tileSize is the GPU readback stripe height, 1–256 rows"
+            tile_size >= 1,
+            "tileSize is the GPU readback stripe height and must be at least 1 row"
         );
         inspection::viewport(seq, width, height)?;
         let (range, selection) = select(seq, a, true)?;
