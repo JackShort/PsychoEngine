@@ -129,8 +129,12 @@ impl Resolution {
         let fallback = !timed
             && self.intervals.len() >= 48
             && (!timestamps || frame.saturating_sub(self.seen) > 110);
+        let at_floor = self.scale <= self.floor + 1e-6;
         let memory = bytes > self.memory_budget;
-        if !memory && !timed && !fallback {
+        // Only trigger immediate memory-only backoff while scale can still drop.
+        // Once at floor, wait for a full timing window so memory pressure does not
+        // wipe GPU samples every frame and starve p90 telemetry.
+        if !(memory && !at_floor) && !timed && !fallback {
             return None;
         }
         self.gpu.sort_by(f64::total_cmp);
@@ -380,5 +384,55 @@ impl Cadence {
     }
     pub fn report(&self) -> Value {
         json!({"mode":self.mode(),"targetHz":self.selected,"callbackHz":1000./self.refresh,"p80":self.p80,"history":self.history})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu_row(frame: u32, ms: f32) -> [f32; 12] {
+        let mut row = [0.0; 12];
+        row[0] = frame as f32;
+        row[1] = ms;
+        row
+    }
+
+    #[test]
+    fn floor_memory_pressure_still_accumulates_full_gpu_timing_windows() {
+        let mut r = Resolution::new(false, None);
+        let over_mem = 450.0 * 1048576.0; // > 384 MiB standard budget
+
+        // Step 1: Drop scale from 0.88 down to floor 0.66 under memory pressure.
+        let mut frame = 10u32;
+        while r.scale > r.floor + 1e-6 {
+            let row = gpu_row(frame, 18.0);
+            r.update(frame, over_mem, &row, true, true, 60.0);
+            frame += 1;
+            assert!(frame < 40, "expected resolution to reach floor quickly");
+        }
+        assert!((r.scale - r.floor).abs() < 1e-6);
+
+        // Step 2: Stay over memory budget at floor for 30 frames past the 3-frame warmup.
+        // Resolution must NOT clear its gpu sample buffer every frame; after 24 valid
+        // samples it must report a real p90 and samples == 24 while still blocking promotion.
+        let start = frame;
+        let mut saw_full_window = false;
+        for i in 0..35u32 {
+            let f = start + i;
+            let row = gpu_row(f, 18.5);
+            let change = r.update(f, over_mem, &row, true, true, 60.0);
+            assert!(change.is_none(), "must not promote while over memory budget");
+            let last = &r.report()["last"];
+            if last["p90"].is_number() && last["samples"].as_u64() == Some(24) {
+                assert_eq!(last["memory"], true);
+                saw_full_window = true;
+            }
+        }
+        assert!(
+            saw_full_window,
+            "at floor under memory pressure, GPU sample buffer was wiped every frame and never produced a 24-sample p90 window: {:?}",
+            r.report()["last"]
+        );
     }
 }
