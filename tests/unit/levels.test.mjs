@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import {LevelStream} from '../../web/levels.mjs'
+import {createHash} from 'node:crypto'
+import {LevelStream, CellFeed, extractBundleCellSlices} from '../../web/levels.mjs'
 
 const index = {
   version: 1,
@@ -196,3 +197,265 @@ function makeStream() {
 }
 
 console.log('PASS LevelStream batched stepping, pulse split, early pending break, hold and mock fallback')
+
+// ---------------------------------------------------------------------------
+// CellFeed unit tests: inline mode, paged manifest + bundle mode, SHA-256
+// verification, tamper detection and graceful empty-cell fallback.
+// ---------------------------------------------------------------------------
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+const drainMicrotasks = async () => {
+  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 2))
+}
+
+function makePack(cell, extra = {}) {
+  return {
+    cell,
+    name: `c${cell[0]}_${cell[1]}_${cell[2]}`,
+    size: 32,
+    segments: 2,
+    heights: Array(9).fill(0),
+    proxies: [],
+    actors: [],
+    roots: {},
+    entities: 1,
+    ...extra,
+  }
+}
+
+function makePage(page, y) {
+  return {
+    page,
+    y,
+    size: 32,
+    segments: 4,
+    stride: 4,
+    side: 17,
+    origin: [page[0] * 16, page[1] * 16],
+    heights: Array(17 * 17).fill(0),
+    colors: Array(17 * 17).fill(0x6a7f4a),
+    cells: [],
+  }
+}
+
+// 7. Paged manifest & per-page bundle fetching: verifies manifest first, fetches bundle once,
+//    reuses cached bundle for sibling cells, and installs both cells + far page.
+{
+  const c0Text = JSON.stringify(makePack([0, 0, 0]))
+  const c1Text = JSON.stringify(makePack([1, 0, 0]))
+  const c0Bytes = enc.encode(c0Text)
+  const c1Bytes = enc.encode(c1Text)
+  const pageBytes = enc.encode(JSON.stringify(makePage([0, 0], 0)))
+  const bundleText = `{"version":1,"page":[0,0],"y":0,"name":"p0_0_0","cells":{"c0_0_0":${c0Text},"c1_0_0":${c1Text}}}`
+  const bundleBytes = enc.encode(bundleText)
+
+  // Verify raw slice extractor reproduces exact canonical cell bytes.
+  const slices = extractBundleCellSlices(bundleBytes)
+  assert.equal(slices.size, 2)
+  assert.equal(sha256(slices.get('c0_0_0')), sha256(c0Bytes))
+  assert.equal(sha256(slices.get('c1_0_0')), sha256(c1Bytes))
+
+  const manifestObj = {
+    version: 1,
+    mode: 'paged',
+    page: [0, 0],
+    y: 0,
+    name: 'p0_0_0',
+    pageFile: {path: 'stream/pages/p0_0_0.json', bytes: pageBytes.byteLength, sha256: sha256(pageBytes)},
+    bundle: {path: 'stream/bundles/p0_0_0.json', bytes: bundleBytes.byteLength, sha256: sha256(bundleBytes)},
+    cellCount: 2,
+    cells: {
+      c0_0_0: {cell: [0, 0, 0], name: 'c0_0_0', bytes: c0Bytes.byteLength, sha256: sha256(c0Bytes)},
+      c1_0_0: {cell: [1, 0, 0], name: 'c1_0_0', bytes: c1Bytes.byteLength, sha256: sha256(c1Bytes)},
+    },
+  }
+  const manifestBytes = enc.encode(JSON.stringify(manifestObj))
+
+  const store = {
+    'stream/manifests/p0_0_0.json': manifestBytes,
+    'stream/bundles/p0_0_0.json': bundleBytes,
+    'stream/pages/p0_0_0.json': pageBytes,
+  }
+  const pagedFiles = Object.fromEntries(Object.entries(store).map(([k, v]) => [k, {bytes: v.byteLength}]))
+  const fetched = []
+  const installedPayloads = []
+  const residentCells = new Set()
+  let residentPage = false
+
+  const renderer = {
+    cellWants: () => JSON.stringify({
+      mode: 'paged',
+      pages: residentPage ? [] : ['stream/pages/p0_0_0.json'],
+      cells: ['stream/cells/c0_0_0.json', 'stream/cells/c1_0_0.json'].filter(k => !residentCells.has(k)),
+      manifests: [],
+      bundles: [],
+      stats: {pages: residentPage ? 1 : 0, packs: residentCells.size},
+      instances: [0, 0, 0],
+    }),
+    cellData: payload => {
+      const obj = JSON.parse(payload)
+      installedPayloads.push(obj)
+      if (obj.page && obj.heights) residentPage = true
+      else if (obj.page && obj.cells && !obj.pageFile) {
+        for (const ck of Object.keys(obj.cells)) residentCells.add(`stream/cells/${ck}.json`)
+      }
+    },
+  }
+
+  const feed = new CellFeed(pagedFiles, async key => {
+    fetched.push(key)
+    return store[key]
+  }, {every: 1, limit: 4, index: {stream: {manifest: {mode: 'paged'}}}})
+
+  for (let step = 0; step < 6; step++) {
+    feed.tick(renderer, {})
+    await drainMicrotasks()
+  }
+
+  assert.equal(residentPage, true, 'catalogue page should install')
+  assert.deepEqual([...residentCells].sort(), ['stream/cells/c0_0_0.json', 'stream/cells/c1_0_0.json'])
+  assert.equal(fetched.filter(k => k === 'stream/manifests/p0_0_0.json').length, 1, 'manifest fetched once')
+  assert.equal(fetched.filter(k => k === 'stream/bundles/p0_0_0.json').length, 1, 'bundle fetched once for both cells')
+  const rep = feed.report()
+  assert.equal(rep.failed, 0)
+  assert.equal(rep.manifestsLoaded, 1)
+  assert.equal(rep.bundlesLoaded, 1)
+  assert.equal(rep.installed, 3, '2 cells + 1 page installed')
+  assert.ok(installedPayloads.some(p => p.pageFile && p.mode === 'paged'), 'manifest forwarded to renderer')
+}
+
+// 8. Tampered page bundle and tampered bundled cell fail SHA-256 verification cleanly without crashing/stalling.
+{
+  const c0Text = JSON.stringify(makePack([0, 0, 0]))
+  const c1GoodText = JSON.stringify(makePack([1, 0, 0]))
+  const c1BadText = JSON.stringify(makePack([1, 0, 0], {entities: 999}))
+  const c0Bytes = enc.encode(c0Text)
+  const c1GoodBytes = enc.encode(c1GoodText)
+  const pageBytes = enc.encode(JSON.stringify(makePage([0, 0], 0)))
+
+  // Bundle outer hash matches manifest.bundle, BUT c1_0_0 inside the bundle does not match manifest.cells.c1_0_0!
+  const bundleBytes = enc.encode(
+    `{"version":1,"page":[0,0],"y":0,"name":"p0_0_0","cells":{"c0_0_0":${c0Text},"c1_0_0":${c1BadText}}}`
+  )
+  const manifestObj = {
+    version: 1,
+    mode: 'paged',
+    page: [0, 0],
+    y: 0,
+    name: 'p0_0_0',
+    pageFile: {path: 'stream/pages/p0_0_0.json', bytes: pageBytes.byteLength, sha256: sha256(pageBytes)},
+    bundle: {path: 'stream/bundles/p0_0_0.json', bytes: bundleBytes.byteLength, sha256: sha256(bundleBytes)},
+    cellCount: 2,
+    cells: {
+      c0_0_0: {cell: [0, 0, 0], name: 'c0_0_0', bytes: c0Bytes.byteLength, sha256: sha256(c0Bytes)},
+      c1_0_0: {cell: [1, 0, 0], name: 'c1_0_0', bytes: c1GoodBytes.byteLength, sha256: sha256(c1GoodBytes)},
+    },
+  }
+  const store = {
+    'stream/manifests/p0_0_0.json': enc.encode(JSON.stringify(manifestObj)),
+    'stream/bundles/p0_0_0.json': bundleBytes,
+    'stream/pages/p0_0_0.json': pageBytes,
+  }
+  const pagedFiles = Object.fromEntries(Object.entries(store).map(([k, v]) => [k, {bytes: v.byteLength}]))
+  const residentCells = new Set()
+  const renderer = {
+    cellWants: () => JSON.stringify({
+      pages: [],
+      cells: ['stream/cells/c0_0_0.json', 'stream/cells/c1_0_0.json'].filter(k => !residentCells.has(k)),
+      stats: {packs: residentCells.size},
+      instances: [0, 0, 0],
+    }),
+    cellData: payload => {
+      const obj = JSON.parse(payload)
+      if (obj.page && obj.cells && !obj.pageFile) {
+        for (const ck of Object.keys(obj.cells)) residentCells.add(`stream/cells/${ck}.json`)
+      }
+    },
+  }
+  // Notice: auto-detects paged mode even WITHOUT passing index (matching web/runtime.mjs 2-arg call!).
+  const feed = new CellFeed(pagedFiles, async key => store[key], {every: 1})
+  for (let step = 0; step < 8; step++) {
+    feed.tick(renderer, {})
+    await drainMicrotasks()
+  }
+  assert.equal(residentCells.has('stream/cells/c0_0_0.json'), true, 'untampered sibling cell installs cleanly')
+  assert.equal(residentCells.has('stream/cells/c1_0_0.json'), false, 'tampered bundled cell stays empty')
+  assert.ok(feed.report().failed >= 1, 'tampered bundled cell increments failed counter')
+  assert.equal(feed.failed.get('stream/cells/c1_0_0.json'), 3, 'tampered cell stops retrying after 3 attempts')
+}
+
+// 9. Tampered outer bundle bytes fail bundle SHA-256 verification and stop retrying after 3 attempts.
+{
+  const c0Text = JSON.stringify(makePack([0, 0, 0]))
+  const c0Bytes = enc.encode(c0Text)
+  const goodBundle = enc.encode(`{"version":1,"page":[0,0],"y":0,"name":"p0_0_0","cells":{"c0_0_0":${c0Text}}}`)
+  const tamperedBundle = new Uint8Array(goodBundle)
+  tamperedBundle[tamperedBundle.length - 2] ^= 1
+  const pageBytes = enc.encode(JSON.stringify(makePage([0, 0], 0)))
+  const manifestObj = {
+    version: 1,
+    mode: 'paged',
+    page: [0, 0],
+    y: 0,
+    name: 'p0_0_0',
+    pageFile: {path: 'stream/pages/p0_0_0.json', bytes: pageBytes.byteLength, sha256: sha256(pageBytes)},
+    bundle: {path: 'stream/bundles/p0_0_0.json', bytes: goodBundle.byteLength, sha256: sha256(goodBundle)},
+    cellCount: 1,
+    cells: {c0_0_0: {cell: [0, 0, 0], name: 'c0_0_0', bytes: c0Bytes.byteLength, sha256: sha256(c0Bytes)}},
+  }
+  const store = {
+    'stream/manifests/p0_0_0.json': enc.encode(JSON.stringify(manifestObj)),
+    'stream/bundles/p0_0_0.json': tamperedBundle,
+  }
+  const pagedFiles = Object.fromEntries(Object.entries(store).map(([k, v]) => [k, {bytes: v.byteLength}]))
+  let bundleAttempts = 0
+  const renderer = {
+    cellWants: () => JSON.stringify({mode: 'paged', pages: [], cells: ['stream/cells/c0_0_0.json'], stats: {}, instances: [0, 0, 0]}),
+    cellData: () => {},
+  }
+  const feed = new CellFeed(pagedFiles, async key => {
+    if (key === 'stream/bundles/p0_0_0.json') bundleAttempts++
+    return store[key]
+  }, {every: 1})
+  for (let step = 0; step < 10; step++) {
+    feed.tick(renderer, {})
+    await drainMicrotasks()
+  }
+  assert.equal(bundleAttempts, 3, 'tampered bundle stops retrying after 3 attempts')
+  assert.equal(feed.report().failed, 1)
+  assert.equal(feed.report().installed, 0)
+}
+
+// 10. Inline mode (<= 4,096 cells) remains 100% backward compatible.
+{
+  const c0Bytes = enc.encode(JSON.stringify(makePack([0, 0, 0])))
+  const pageBytes = enc.encode(JSON.stringify(makePage([0, 0], 0)))
+  const store = {
+    'stream/cells/c0_0_0.json': c0Bytes,
+    'stream/pages/p0_0_0.json': pageBytes,
+  }
+  const inlineFiles = Object.fromEntries(Object.entries(store).map(([k, v]) => [k, {bytes: v.byteLength}]))
+  const installed = new Set()
+  const renderer = {
+    cellWants: () => JSON.stringify({
+      mode: 'inline',
+      pages: installed.has('page') ? [] : ['stream/pages/p0_0_0.json'],
+      cells: installed.has('cell') ? [] : ['stream/cells/c0_0_0.json'],
+      stats: {},
+      instances: [0, 0, 0],
+    }),
+    cellData: payload => {
+      const obj = JSON.parse(payload)
+      installed.add(obj.page ? 'page' : 'cell')
+    },
+  }
+  const feed = new CellFeed(inlineFiles, async key => store[key], {every: 1})
+  for (let step = 0; step < 4; step++) {
+    feed.tick(renderer, {})
+    await drainMicrotasks()
+  }
+  assert.deepEqual([...installed].sort(), ['cell', 'page'])
+  assert.equal(feed.report().installed, 2)
+  assert.equal(feed.report().failed, 0)
+}
+
+console.log('PASS CellFeed inline, paged manifest/bundle verification, tamper handling and retry caps')

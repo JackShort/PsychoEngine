@@ -191,6 +191,7 @@ impl Renderer {
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature.clear();
+        self.cells.invalidate();
         Ok(())
     }
 }

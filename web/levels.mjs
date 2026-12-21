@@ -308,42 +308,292 @@ export class LevelStream {
   }
 }
 
-// Catalogue pages and cell packages of a streamed world. The worker asks the
-// renderer what it would draw, fetches a few files at a time and installs
-// them between frames. Arrival order only changes what is drawn.
+async function sha256Hex(bytes){
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
+  return [...digest].map(b=>b.toString(16).padStart(2,'0')).join('')
+}
+
+function cellKeyToPage(key){
+  const m=/^stream\/cells\/(c(-?\d+)_(-?\d+)_(-?\d+))\.json$/.exec(key)
+  if(!m)return null
+  const x=Number(m[2]),y=Number(m[3]),z=Number(m[4])
+  const px=Math.floor(x/16),pz=Math.floor(z/16)
+  return {cellId:m[1],page:[px,pz],y,pageName:`p${px}_${y}_${pz}`}
+}
+
+function pageKeyToName(key){
+  const m=/^stream\/pages\/(p-?\d+_-?\d+_-?\d+)\.json$/.exec(key)
+  return m?m[1]:null
+}
+
+// Extract exact UTF-8 byte slices of each direct member inside a top-level
+// JSON object's `"cells"` map so per-cell SHA-256 verification matches the
+// exporter's exact canonical bytes without JSON float reformatting drift.
+export function extractBundleCellSlices(bytes){
+  const len=bytes.byteLength
+  const skipWs=i=>{while(i<len&&(bytes[i]===32||bytes[i]===9||bytes[i]===10||bytes[i]===13))i++;return i}
+  const readStr=start=>{
+    if(bytes[start]!==34)return null
+    let i=start+1
+    while(i<len){
+      if(bytes[i]===92){i+=2;continue}
+      if(bytes[i]===34)return [JSON.parse(text(bytes.subarray(start,i+1))),i+1]
+      i++
+    }
+    return null
+  }
+  const skipVal=start=>{
+    let i=skipWs(start)
+    if(i>=len)return null
+    const b=bytes[i]
+    if(b===123||b===91){
+      let depth=0,inStr=false
+      while(i<len){
+        const ch=bytes[i]
+        if(inStr){
+          if(ch===92){i+=2;continue}
+          if(ch===34)inStr=false
+        }else if(ch===34){inStr=true}
+        else if(ch===123||ch===91){depth++}
+        else if(ch===125||ch===93){depth--;if(depth===0)return i+1}
+        i++
+      }
+      return null
+    }
+    if(b===34){const r=readStr(i);return r?r[1]:null}
+    while(i<len&&bytes[i]!==44&&bytes[i]!==125&&bytes[i]!==93&&bytes[i]!==32&&bytes[i]!==9&&bytes[i]!==10&&bytes[i]!==13)i++
+    return i
+  }
+  let i=skipWs(0)
+  if(bytes[i]!==123)return null
+  i=skipWs(i+1)
+  while(i<len&&bytes[i]!==125){
+    const kr=readStr(i)
+    if(!kr)return null
+    const key=kr[0]
+    i=skipWs(kr[1])
+    if(bytes[i]!==58)return null
+    i=skipWs(i+1)
+    if(key==='cells'){
+      if(bytes[i]!==123)return null
+      i=skipWs(i+1)
+      const slices=new Map()
+      while(i<len&&bytes[i]!==125){
+        const cr=readStr(i)
+        if(!cr)return null
+        const ckey=cr[0]
+        i=skipWs(cr[1])
+        if(bytes[i]!==58)return null
+        const vs=skipWs(i+1)
+        const ve=skipVal(vs)
+        if(ve==null)return null
+        slices.set(ckey,bytes.subarray(vs,ve))
+        i=skipWs(ve)
+        if(bytes[i]===44)i=skipWs(i+1)
+        else break
+      }
+      return slices
+    }
+    const end=skipVal(i)
+    if(end==null)return null
+    i=skipWs(end)
+    if(bytes[i]===44)i=skipWs(i+1)
+    else break
+  }
+  return null
+}
+
+// Catalogue pages, paged manifests, per-page cell bundles and inline cell
+// packages of a streamed world. The worker asks the renderer what it would
+// draw, fetches a few digest-checked files at a time and installs them
+// between frames. Arrival order only changes what is drawn.
 export class CellFeed {
-  constructor(files,asset,{limit=4,every=8}={}){
+  constructor(files,asset,{limit=4,every=8,index=null,bundleCacheLimit=8}={}){
     this.files=files
     this.asset=asset
     this.limit=limit
     this.every=every
+    this.index=index
+    this.mode=index?.stream?.manifest?.mode||null
+    this.bundleCacheLimit=Math.max(1,bundleCacheLimit)
     this.frame=0
     this.flight=new Set()
+    this.unpacking=new Set()
+    this.queued=new Set()
     this.ready=[]
     this.failed=new Map()
+    this.manifests=new Map()
+    this.bundles=new Map()
     this.bytes=0
     this.installed=0
+    this.manifestsLoaded=0
+    this.bundlesLoaded=0
+  }
+  recordFailure(key){
+    this.failed.set(key,(this.failed.get(key)||0)+1)
+  }
+  enqueue(key,payload,count=true){
+    if(this.queued.has(key))return
+    this.queued.add(key)
+    this.ready.push({key,payload,count})
+  }
+  usesPagedForCell(key,want,info){
+    if(!info)return false
+    if(this.mode==='paged'||want.mode==='paged')return true
+    const bKey=`stream/bundles/${info.pageName}.json`
+    return !this.files[key]&&Boolean(this.files[bKey])
+  }
+  cacheBundle(pageName,entry){
+    if(this.bundles.has(pageName))this.bundles.delete(pageName)
+    while(this.bundles.size>=this.bundleCacheLimit){
+      const oldest=this.bundles.keys().next().value
+      if(oldest===undefined)break
+      this.bundles.delete(oldest)
+    }
+    this.bundles.set(pageName,entry)
+  }
+  fetchManifest(pageName,mKey,bKey){
+    this.flight.add(mKey)
+    this.asset(mKey,false).then(bytes=>{
+      this.bytes+=bytes.byteLength
+      const raw=text(bytes)
+      const parsed=JSON.parse(raw)
+      if(!parsed||parsed.version!==1||parsed.name!==pageName||
+         !parsed.cells||typeof parsed.cells!=='object'||
+         !parsed.pageFile||typeof parsed.pageFile.sha256!=='string'){
+        throw Error('Invalid page manifest '+mKey)
+      }
+      if(parsed.mode==='paged'&&(!parsed.bundle||parsed.bundle.path!==bKey||
+         !Number.isSafeInteger(parsed.bundle.bytes)||typeof parsed.bundle.sha256!=='string')){
+        throw Error('Invalid paged bundle metadata in '+mKey)
+      }
+      this.manifests.set(pageName,parsed)
+      this.manifestsLoaded++
+      this.enqueue(mKey,raw,false)
+    }).catch(()=>this.recordFailure(mKey))
+      .finally(()=>this.flight.delete(mKey))
+  }
+  fetchBundle(pageName,bKey){
+    const manifest=this.manifests.get(pageName)
+    if(!manifest?.bundle)return
+    this.flight.add(bKey)
+    this.asset(bKey,false).then(async bytes=>{
+      this.bytes+=bytes.byteLength
+      if(bytes.byteLength!==manifest.bundle.bytes){
+        throw Error('Bundle size mismatch '+bKey)
+      }
+      const digest=await sha256Hex(bytes)
+      if(digest!==manifest.bundle.sha256){
+        throw Error('Bundle digest mismatch '+bKey)
+      }
+      const slices=extractBundleCellSlices(bytes)
+      if(!slices||slices.size===0){
+        throw Error('Empty or invalid bundle '+bKey)
+      }
+      const parsed=JSON.parse(text(bytes))
+      if(parsed?.version!==1||parsed?.name!==pageName||!Array.isArray(parsed.page)){
+        throw Error('Invalid bundle header '+bKey)
+      }
+      this.cacheBundle(pageName,{page:parsed.page,y:parsed.y??0,name:pageName,slices})
+      this.bundlesLoaded++
+    }).catch(()=>this.recordFailure(bKey))
+      .finally(()=>this.flight.delete(bKey))
+  }
+  unpackCellFromBundle(key,info){
+    const {cellId,pageName}=info
+    const manifest=this.manifests.get(pageName)
+    const bundle=this.bundles.get(pageName)
+    if(!manifest||!bundle)return
+    // Refresh LRU order.
+    this.bundles.delete(pageName)
+    this.bundles.set(pageName,bundle)
+    const meta=manifest.cells?.[cellId]
+    const slice=bundle.slices.get(cellId)
+    if(!meta||!slice||slice.byteLength!==meta.bytes){
+      this.recordFailure(key)
+      return
+    }
+    this.unpacking.add(key)
+    sha256Hex(slice).then(digest=>{
+      if(digest!==meta.sha256){
+        this.recordFailure(key)
+        return
+      }
+      const envelope=`{"version":1,"partial":true,"page":${JSON.stringify(bundle.page)},"y":${bundle.y},"name":${JSON.stringify(pageName)},"cells":{${JSON.stringify(cellId)}:${text(slice)}}}`
+      this.enqueue(key,envelope,true)
+    }).catch(()=>this.recordFailure(key))
+      .finally(()=>this.unpacking.delete(key))
   }
   tick(renderer,game){
     while(this.ready.length){
-      const bytes=this.ready.shift()
-      try{renderer.cellData(new TextDecoder().decode(bytes));this.installed++}
-      catch(e){this.failed.set('decode',String(e?.message||e))}
+      const item=this.ready.shift()
+      this.queued.delete(item.key)
+      const payload=typeof item.payload==='string'?item.payload:text(item.payload)
+      try{
+        renderer.cellData(payload)
+        if(item.count)this.installed++
+      }catch{
+        this.recordFailure(item.key||'decode')
+      }
     }
     if((this.frame++)%this.every)return
     const want=JSON.parse(renderer.cellWants(game))
     if(!want)return
     this.stats=want
-    for(const key of [...want.cells,...want.pages]){
+    for(const key of want.cells||[]){
+      if(this.queued.has(key)||this.unpacking.has(key)||(this.failed.get(key)||0)>=3)continue
+      const info=cellKeyToPage(key)
+      if(this.usesPagedForCell(key,want,info)){
+        const {pageName}=info
+        const mKey=`stream/manifests/${pageName}.json`
+        const bKey=`stream/bundles/${pageName}.json`
+        if(!this.manifests.has(pageName)){
+          if(this.flight.size<this.limit&&!this.flight.has(mKey)&&this.files[mKey]&&(this.failed.get(mKey)||0)<3){
+            this.fetchManifest(pageName,mKey,bKey)
+          }
+          continue
+        }
+        if(!this.bundles.has(pageName)){
+          if(this.flight.size<this.limit&&!this.flight.has(bKey)&&this.files[bKey]&&(this.failed.get(bKey)||0)<3){
+            this.fetchBundle(pageName,bKey)
+          }
+          continue
+        }
+        this.unpackCellFromBundle(key,info)
+      }else{
+        if(this.flight.size>=this.limit)break
+        if(this.flight.has(key)||!this.files[key])continue
+        this.flight.add(key)
+        this.asset(key,false).then(bytes=>{this.bytes+=bytes.byteLength;this.enqueue(key,bytes,true)})
+          .catch(()=>this.recordFailure(key))
+          .finally(()=>this.flight.delete(key))
+      }
+    }
+    for(const key of want.pages||[]){
       if(this.flight.size>=this.limit)break
-      if(this.flight.has(key)||!this.files[key]||(this.failed.get(key)||0)>=3)continue
+      if(this.flight.has(key)||this.queued.has(key)||!this.files[key]||(this.failed.get(key)||0)>=3)continue
       this.flight.add(key)
-      this.asset(key,false).then(bytes=>{this.bytes+=bytes.byteLength;this.ready.push(bytes)})
-        .catch(()=>this.failed.set(key,(this.failed.get(key)||0)+1))
+      this.asset(key,false).then(async bytes=>{
+        this.bytes+=bytes.byteLength
+        const pName=pageKeyToName(key)
+        const pf=pName?this.manifests.get(pName)?.pageFile:null
+        if(pf&&(bytes.byteLength!==pf.bytes||(await sha256Hex(bytes))!==pf.sha256)){
+          throw Error('Page digest mismatch '+key)
+        }
+        this.enqueue(key,bytes,true)
+      }).catch(()=>this.recordFailure(key))
         .finally(()=>this.flight.delete(key))
     }
   }
   report(){
-    return {inFlight:this.flight.size,installed:this.installed,bytes:this.bytes,failed:this.failed.size,...(this.stats||{})}
+    return {
+      inFlight:this.flight.size+this.unpacking.size,
+      installed:this.installed,
+      bytes:this.bytes,
+      failed:this.failed.size,
+      manifestsLoaded:this.manifestsLoaded,
+      bundlesLoaded:this.bundlesLoaded,
+      ...(this.stats||{}),
+    }
   }
 }

@@ -1,5 +1,8 @@
-// Streamed-world ground and stand-ins. Lambert sun, sky ambient and the
-// frame's aerial extinction toward an approximate horizon colour.
+// Streamed-world ground, structured cell visuals, imported models, HLOD
+// quadrant clusters, stand-ins and GPU-instanced vegetation. Evaluates
+// layered terrain materials in rebase-invariant world coordinates, analytic
+// heightfield directional horizon self-shadowing, PBR-like sun specular and
+// complementary 4x4 Bayer screen-door cross-fade.
 struct U {
     clip: mat4x4f,
     previous: mat4x4f,
@@ -10,6 +13,8 @@ struct U {
     aerial: vec4f,
     horizon: vec4f,
     screen: vec4f,
+    origin_cell: vec4i,
+    world_phase: vec4f,
 }
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -19,26 +24,97 @@ struct V {
     @location(1) n: vec3f,
     @location(2) c: vec3f,
     @location(3) old: vec4f,
+    @location(4) mat: vec4f,
+    @location(5) aux: vec4f,
+    @location(6) surf: vec4f,
 }
 struct Pixel {
     @location(0) color: vec4f,
     @location(1) motion: vec4f,
 }
+
+const PI: f32 = 3.14159265;
+const HALF_PI: f32 = 1.57079633;
+
 fn srgb(c: vec3f) -> vec3f {
     return pow(max(c, vec3f(0.)), vec3f(2.2));
 }
-fn place(p: vec3f, n: vec3f, c: vec3f) -> V {
+
+// Periodic integer hash over a power-of-two torus of period `per` cells.
+// Because every octave period divides WORLD_PERIOD_M (1024 m), floating-origin
+// rebases leave every surface noise evaluation bit-for-bit invariant.
+fn hash2p(ix: i32, iz: i32, per: i32) -> f32 {
+    let mask = per - 1;
+    let ux = u32(ix & mask);
+    let uz = u32(iz & mask);
+    var h = ux * 374761393u + uz * 668265263u + u32(per) * 1442695041u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn pnoise(xz: vec2f, cell_m: f32, per_cells: i32) -> f32 {
+    let q = xz / cell_m;
+    let f = floor(q);
+    let t = q - f;
+    let s = t * t * (3.0 - 2.0 * t);
+    let ix = i32(f.x);
+    let iz = i32(f.y);
+    let a = hash2p(ix, iz, per_cells);
+    let b = hash2p(ix + 1, iz, per_cells);
+    let c = hash2p(ix, iz + 1, per_cells);
+    let d = hash2p(ix + 1, iz + 1, per_cells);
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn bayer4(px: vec2u) -> f32 {
+    let x = px.x & 3u;
+    let y = px.y & 3u;
+    let idx = y * 4u + x;
+    var m = 0.0;
+    switch idx {
+        case 0u: { m = 0.0; }
+        case 1u: { m = 8.0; }
+        case 2u: { m = 2.0; }
+        case 3u: { m = 10.0; }
+        case 4u: { m = 12.0; }
+        case 5u: { m = 4.0; }
+        case 6u: { m = 14.0; }
+        case 7u: { m = 6.0; }
+        case 8u: { m = 3.0; }
+        case 9u: { m = 11.0; }
+        case 10u: { m = 1.0; }
+        case 11u: { m = 9.0; }
+        case 12u: { m = 15.0; }
+        case 13u: { m = 7.0; }
+        case 14u: { m = 13.0; }
+        default: { m = 5.0; }
+    }
+    return (m + 0.5) * (1.0 / 16.0);
+}
+
+fn place_terrain(p: vec3f, c: vec4f, n: vec4f, h: vec4f) -> V {
     var v: V;
     v.pos = u.clip * vec4f(p, 1.);
     v.old = u.previous * vec4f(p, 1.);
     v.p = p;
-    v.n = n;
-    v.c = srgb(c);
+    v.n = n.xyz;
+    v.c = srgb(c.rgb);
+    v.mat = vec4f(0.84, 0.0, 0.0, 1.0);
+    v.aux = h;
+    v.surf = vec4f(0.0, n.w, c.a, 0.0);
     return v;
 }
-@vertex fn terrain(@location(0) p: vec3f, @location(1) c: vec4f, @location(2) n: vec4f) -> V {
-    return place(p, n.xyz, c.rgb);
+
+@vertex fn terrain(
+    @location(0) p: vec3f,
+    @location(1) c: vec4f,
+    @location(2) n: vec4f,
+    @location(3) h: vec4f,
+) -> V {
+    return place_terrain(p, c, n, h);
 }
+
 // Geometry past the far plane keeps its screen position. Its depth moves to
 // a thin positive band just above 0 (sky) in Reverse-Z, behind everything
 // inside the far plane, ordered by distance so hills still hide stand-ins.
@@ -50,35 +126,221 @@ fn behind(v: V) -> V {
     o.pos.z = o.pos.w * exp2(-24. - 12. * t);
     return o;
 }
-@vertex fn horizon(@location(0) p: vec3f, @location(1) c: vec4f, @location(2) n: vec4f) -> V {
-    return behind(place(p, n.xyz, c.rgb));
+
+@vertex fn horizon(
+    @location(0) p: vec3f,
+    @location(1) c: vec4f,
+    @location(2) n: vec4f,
+    @location(3) h: vec4f,
+) -> V {
+    return behind(place_terrain(p, c, n, h));
 }
+
 fn rotate(q: vec4f, v: vec3f) -> vec3f {
     let t = 2. * cross(q.xyz, v);
     return v + q.w * t + cross(q.xyz, t);
 }
-// Instances carry centre, quaternion, half extents and a 24-bit sRGB colour.
-fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f) -> V {
+
+// Instances carry centre + surface mode, quaternion, half extents + 24-bit
+// sRGB colour, and PBR material attributes (roughness, metallic, emission,
+// signed cross-fade/opacity).
+fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -> V {
     let bits = u32(half.w);
     let c = vec3f(f32((bits >> 16u) & 255u), f32((bits >> 8u) & 255u), f32(bits & 255u)) / 255.;
-    let world = centre.xyz + rotate(q, p * half.xyz);
+    var local = p * half.xyz;
+    let mode = centre.w;
+    var blade_h = 0.0;
+    if mode > 1.5 {
+        // Vegetation tuft: rebase-invariant gentle wind sway anchored at base (p.y == 0).
+        blade_h = clamp(p.y, 0.0, 1.0);
+        let w = centre.xz + u.world_phase.xz;
+        let k = 0.5399612; // exact 88 * 2*PI / 1024 rad/m
+        let phase = w.x * k + w.y * (k * 0.75) + u.world_phase.w * 2.15;
+        let sway = sin(phase) * 0.09 * blade_h * blade_h;
+        local.x += sway;
+        local.z += cos(phase * 0.85) * 0.06 * blade_h * blade_h;
+    }
+    let world = centre.xyz + rotate(q, local);
     let normal = rotate(q, normalize(n / max(half.xyz, vec3f(0.001))));
-    return place(world, normal, c);
+    var v: V;
+    v.pos = u.clip * vec4f(world, 1.);
+    v.old = u.previous * vec4f(world, 1.);
+    v.p = world;
+    v.n = normal;
+    v.c = srgb(c);
+    v.mat = mat;
+    v.aux = vec4f(mode, blade_h, 1.0, 0.0);
+    // surf.x: 1.0 = visual/model, 2.0 = HLOD cluster, 3.0 = vegetation
+    v.surf = vec4f(mode + 1.0, blade_h, 1.0, 0.0);
+    return v;
 }
-@vertex fn proxy(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) centre: vec4f, @location(3) q: vec4f, @location(4) half: vec4f) -> V {
-    return shape(p, n, centre, q, half);
+
+@vertex fn proxy(
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) centre: vec4f,
+    @location(3) q: vec4f,
+    @location(4) half: vec4f,
+    @location(5) mat: vec4f,
+) -> V {
+    return shape(p, n, centre, q, half, mat);
 }
-@vertex fn proxy_horizon(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) centre: vec4f, @location(3) q: vec4f, @location(4) half: vec4f) -> V {
-    return behind(shape(p, n, centre, q, half));
+
+@vertex fn proxy_horizon(
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) centre: vec4f,
+    @location(3) q: vec4f,
+    @location(4) half: vec4f,
+    @location(5) mat: vec4f,
+) -> V {
+    return behind(shape(p, n, centre, q, half, mat));
 }
+
+fn terrain_horizon_shadow(h: vec4f, sun: vec3f) -> vec2f {
+    // h = (+X, -X, +Z, -Z) horizon angles normalized to [0, 1] -> [0, PI/2].
+    let wx = max(sun.x, 0.0);
+    let wnx = max(-sun.x, 0.0);
+    let wz = max(sun.z, 0.0);
+    let wnz = max(-sun.z, 0.0);
+    let wsum = max(wx + wnx + wz + wnz, 1e-4);
+    let dir_h = (h.x * wx + h.y * wnx + h.z * wz + h.w * wnz) / wsum;
+    let horizon_rad = dir_h * HALF_PI;
+    let sun_elev = asin(clamp(sun.y, 0.0, 1.0));
+    let sun_vis = smoothstep(horizon_rad - 0.08, horizon_rad + 0.14, sun_elev);
+    let avg_h = (h.x + h.y + h.z + h.w) * 0.25;
+    let sky_ao = clamp(1.0 - 0.48 * avg_h, 0.48, 1.0);
+    return vec2f(sun_vis, sky_ao);
+}
+
 @fragment fn shade(v: V) -> Pixel {
-    let n = normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6));
-    let ndl = max(dot(n, normalize(u.sun.xyz)), 0.);
-    var c = v.c * (u.direct.rgb * ndl * 0.32 + u.ambient.rgb * (0.55 + 0.45 * n.y));
-    let d = distance(u.eye.xyz, v.p);
+    // Complementary 4x4 Bayer screen-door cross-fade & alpha cutout.
+    let fade = v.mat.w;
+    if abs(fade) < 0.999 {
+        if abs(fade) <= 0.001 {
+            discard;
+        }
+        let b = bayer4(vec2u(v.pos.xy));
+        if fade >= 0.0 {
+            if b >= fade {
+                discard;
+            }
+        } else {
+            if b < 1.0 + fade {
+                discard;
+            }
+        }
+    }
+
+    let L = normalize(select(vec3f(0.3, 0.9, 0.2), u.sun.xyz, dot(u.sun.xyz, u.sun.xyz) > 1e-6));
+    let to_eye = u.eye.xyz - v.p;
+    let d = length(to_eye);
+    let Vdir = to_eye / max(d, 1e-4);
+
+    var n = normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6));
+    var albedo = v.c;
+    var roughness = clamp(v.mat.x, 0.05, 1.0);
+    var metallic = clamp(v.mat.y, 0.0, 1.0);
+    var emission = max(v.mat.z, 0.0);
+    var shadow = 1.0;
+    var ao = clamp(v.surf.z, 0.35, 1.0);
+    var translucency = 0.0;
+
+    if v.surf.x < 0.5 {
+        // Layered rebase-invariant terrain materials + micro-normals + horizon self-shadowing.
+        let wxz = v.p.xz + u.world_phase.xz;
+        let wy = v.p.y + f32(u.origin_cell.y * u.origin_cell.w);
+        let curv = v.surf.y;
+
+        let n_macro = pnoise(wxz, 32.0, 32);
+        let n_med = pnoise(wxz, 8.0, 128);
+        let n_fine = pnoise(wxz, 2.0, 512);
+        let fbm = n_macro * 0.50 + n_med * 0.32 + n_fine * 0.18;
+
+        // Distance-faded micro-normal variation so close ground has rich detail without horizon shimmer.
+        let micro_fade = exp(-d * 0.022);
+        if micro_fade > 0.02 {
+            let eps = 0.35;
+            let h0 = pnoise(wxz, 0.5, 2048);
+            let hx = pnoise(wxz + vec2f(eps, 0.0), 0.5, 2048);
+            let hz = pnoise(wxz + vec2f(0.0, eps), 0.5, 2048);
+            let grad = vec2f(hx - h0, hz - h0) * (0.28 * micro_fade);
+            n = normalize(vec3f(n.x - grad.x, n.y, n.z - grad.y));
+        }
+
+        // 1) Meadow / turf base modulated subtly in linear space (preserves green meadow chroma).
+        let meadow_tint = mix(vec3f(0.88, 0.94, 0.84), vec3f(1.08, 1.08, 0.96), fbm);
+        var surf = albedo * meadow_tint;
+
+        // 2) Valley sediment / shoreline dirt in low elevations or concave crevices.
+        let low_mask = smoothstep(-0.10, -1.15, wy - (n_macro - 0.5) * 0.5);
+        let valley_mask = clamp(-curv * 0.85, 0.0, 0.45);
+        let dirt_w = clamp(max(low_mask * 0.65, valley_mask * (0.5 + 0.5 * n_med)), 0.0, 0.72);
+        let dirt_col = mix(vec3f(0.15, 0.115, 0.072), vec3f(0.24, 0.19, 0.125), n_fine);
+        surf = mix(surf, dirt_col, dirt_w);
+
+        // 3) Stratified rock on steep slopes.
+        let slope = 1.0 - clamp(n.y, 0.0, 1.0);
+        let rock_w = smoothstep(0.14, 0.40, slope + (n_med - 0.5) * 0.10);
+        let strata = 0.5 + 0.5 * sin(wy * 4.8 + n_med * 3.4);
+        let rock_col = mix(vec3f(0.17, 0.165, 0.155), vec3f(0.26, 0.23, 0.195), strata * 0.7 + n_fine * 0.3);
+        surf = mix(surf, rock_col, rock_w);
+
+        albedo = surf;
+        roughness = mix(mix(0.86, 0.92, dirt_w), 0.68, rock_w);
+
+        let hs = terrain_horizon_shadow(v.aux, L);
+        shadow = hs.x;
+        let curv_ao = clamp(1.0 + curv * 0.24, 0.72, 1.08);
+        ao = clamp(ao * hs.y * curv_ao, 0.42, 1.08);
+    } else if v.surf.x > 2.5 {
+        // GPU-instanced vegetation tufts: root-to-tip AO & backlit translucency.
+        let tip = clamp(v.surf.y, 0.0, 1.0);
+        albedo = albedo * mix(0.74, 1.12, tip);
+        ao = mix(0.62, 1.02, tip);
+        roughness = 0.84;
+        translucency = 0.28 * (0.4 + 0.6 * tip);
+    } else if v.surf.x > 1.5 {
+        // HLOD quadrant cluster: gently softened roughness & grounding.
+        roughness = max(roughness, 0.76);
+        ao = 0.94;
+    }
+
+    let ndl = max(dot(n, L), 0.0);
+    let ndv = max(dot(n, Vdir), 0.001);
+    let H = normalize(L + Vdir);
+    let ndh = max(dot(n, H), 0.0);
+    let hdv = max(dot(H, Vdir), 0.0);
+
+    // Calibrated PBR-like direct diffuse + GGX specular + sky hemisphere ambient.
+    let f0 = mix(vec3f(0.04), albedo, metallic);
+    let fresnel = f0 + (vec3f(1.0) - f0) * pow(1.0 - hdv, 5.0);
+    let a = max(roughness * roughness, 0.006);
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let ndf = a2 / max(PI * denom * denom, 1e-4);
+    let vis = 0.25 / max(ndl * ndv + 0.12, 0.12);
+    let spec = min(fresnel * (ndf * vis), vec3f(4.0));
+
+    let direct_diff = albedo * (1.0 - metallic) * u.direct.rgb * (ndl * 0.32 * shadow);
+    let direct_spec = spec * u.direct.rgb * (ndl * 0.26 * shadow);
+    let backlit = albedo * u.direct.rgb * (pow(max(dot(-Vdir, L), 0.0), 3.0) * translucency * shadow);
+
+    let sky_hemi = u.ambient.rgb * (0.55 + 0.45 * n.y);
+    let refl_y = clamp(reflect(-Vdir, n).y * 0.5 + 0.5, 0.0, 1.0);
+    let env_spec = fresnel * mix(u.ambient.rgb * 0.35, u.horizon.rgb * 0.80, refl_y) * (1.0 - roughness * 0.72);
+    let ambient_term = (albedo * (1.0 - metallic) * sky_hemi + env_spec) * ao;
+    let emissive_term = max(albedo, vec3f(0.15)) * emission;
+
+    var c = direct_diff + direct_spec + backlit + ambient_term + emissive_term;
+
+    // Atmospheric aerial perspective with subtle forward sun scattering.
     let h = max(0., v.p.y - u.aerial.z) / max(0.001, u.aerial.y);
     let through = exp(-d * (u.aerial.x * exp(-h) + u.aerial.w));
-    c = mix(u.horizon.rgb, c, through);
+    let sun_scatter = pow(max(dot(-Vdir, L), 0.0), 6.0) * u.direct.rgb * 0.045;
+    let fog_color = u.horizon.rgb + sun_scatter * (1.0 - through);
+    c = mix(fog_color, c, through);
+
     var o: Pixel;
     o.color = vec4f(min(c, vec3f(36.)), 1.);
     let uv = v.old.xy / max(v.old.w, 0.000001) * vec2f(.5, -.5) + .5;

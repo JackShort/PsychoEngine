@@ -3,11 +3,12 @@
 //! order of operations: change-only controls, fixed 60 Hz steps from a carry
 //! accumulator, a draw, then at most a few stream jobs.
 use crate::bundle::{Bundle, Res};
-use crate::levels::{CellFeed, LevelBundle, Levels, Tick};
+use crate::levels::{LevelBundle, Levels, Tick};
 use player::{CameraController, Game, Packet, PlanarRenderer, Renderer};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{
         Arc,
         mpsc::{Receiver, Sender, channel},
@@ -459,6 +460,565 @@ impl VirtualPageStream {
     }
 }
 
+/// Bounded LRU cache capacity (pages) for verified per-page cell bundles.
+const STREAM_BUNDLE_CACHE_PAGES: usize = 8;
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    use std::fmt::Write;
+    Sha256::digest(data)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+fn parse_stream_cell_key(key: &str) -> Option<(String, [i32; 2], i32, String)> {
+    let stem = key.strip_prefix("stream/cells/")?.strip_suffix(".json")?;
+    let rest = stem.strip_prefix('c')?;
+    let mut parts = rest.split('_');
+    let x = parts.next()?.parse::<i32>().ok()?;
+    let y = parts.next()?.parse::<i32>().ok()?;
+    let z = parts.next()?.parse::<i32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let page = [x.div_euclid(16), z.div_euclid(16)];
+    let page_name = format!("p{}_{}_{}", page[0], y, page[1]);
+    Some((stem.to_string(), page, y, page_name))
+}
+
+fn parse_stream_page_key(key: &str) -> Option<String> {
+    let stem = key.strip_prefix("stream/pages/")?.strip_suffix(".json")?;
+    stem.starts_with('p').then(|| stem.to_string())
+}
+
+/// Extract exact UTF-8 byte slices of each direct entry inside the top-level
+/// `"cells"` object of a page bundle JSON, matching the exporter's SHA-256 bytes.
+fn extract_bundle_cell_slices(bytes: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
+    let skip_ws = |mut i: usize| -> usize {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    };
+    let read_string = |start: usize| -> Option<(String, usize)> {
+        if bytes.get(start) != Some(&b'"') {
+            return None;
+        }
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => {
+                    let s: String = serde_json::from_slice(&bytes[start..=i]).ok()?;
+                    return Some((s, i + 1));
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    };
+    let skip_value = |start: usize| -> Option<usize> {
+        let mut i = skip_ws(start);
+        match *bytes.get(i)? {
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if b == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth = depth.checked_sub(1)?;
+                                if depth == 0 {
+                                    return Some(i + 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                None
+            }
+            b'"' => read_string(i).map(|(_, end)| end),
+            _ => {
+                while i < bytes.len()
+                    && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    i += 1;
+                }
+                Some(i)
+            }
+        }
+    };
+    let mut i = skip_ws(0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    while i < bytes.len() && bytes[i] != b'}' {
+        let (key, next) = read_string(i)?;
+        i = skip_ws(next);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(i + 1);
+        if key == "cells" {
+            if bytes.get(i) != Some(&b'{') {
+                return None;
+            }
+            i = skip_ws(i + 1);
+            let mut out = BTreeMap::new();
+            while i < bytes.len() && bytes[i] != b'}' {
+                let (ckey, cnext) = read_string(i)?;
+                i = skip_ws(cnext);
+                if bytes.get(i) != Some(&b':') {
+                    return None;
+                }
+                let val_start = skip_ws(i + 1);
+                let val_end = skip_value(val_start)?;
+                out.insert(ckey, bytes[val_start..val_end].to_vec());
+                i = skip_ws(val_end);
+                if bytes.get(i) == Some(&b',') {
+                    i = skip_ws(i + 1);
+                } else {
+                    break;
+                }
+            }
+            return Some(out);
+        }
+        i = skip_ws(skip_value(i)?);
+        if bytes.get(i) == Some(&b',') {
+            i = skip_ws(i + 1);
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+struct CachedPageManifest {
+    page_bytes: u64,
+    page_sha256: String,
+    bundle: Option<(String, u64, String)>,
+    cells: BTreeMap<String, (u64, String)>,
+}
+
+struct CachedPageBundle {
+    page: [i32; 2],
+    y: i32,
+    slices: BTreeMap<String, Vec<u8>>,
+}
+
+enum StreamJobKind {
+    InlineCell,
+    Page,
+    Manifest(String),
+    Bundle(String),
+}
+
+trait CellSink {
+    fn cell_wants(&mut self) -> Value;
+    fn cell_data(&mut self, text: &str) -> Res<()>;
+}
+
+struct RendererCellSink<'a> {
+    renderer: &'a mut Renderer,
+    game: &'a Game,
+}
+impl CellSink for RendererCellSink<'_> {
+    fn cell_wants(&mut self) -> Value {
+        parse(&self.renderer.cell_wants(self.game))
+    }
+    fn cell_data(&mut self, text: &str) -> Res<()> {
+        self.renderer.cell_data(text)
+    }
+}
+
+/// Streamed-world catalogue page, paged manifest, per-page bundle and inline
+/// cell package loader for the desktop player. Mirrors `CellFeed` in
+/// `web/levels.mjs` with threaded SHA-256 verification and bounded bundle LRU.
+pub struct StreamedCellFeed {
+    limit: usize,
+    every: u64,
+    pub frame: u64,
+    mode: Option<String>,
+    bundle_cache_limit: usize,
+    flight: BTreeSet<String>,
+    queued: BTreeSet<String>,
+    ready: VecDeque<(String, String, bool)>,
+    failed: BTreeMap<String, u32>,
+    manifests: BTreeMap<String, CachedPageManifest>,
+    bundles: VecDeque<(String, CachedPageBundle)>,
+    bytes: u64,
+    installed: u64,
+    manifests_loaded: u64,
+    bundles_loaded: u64,
+    stats: Option<Value>,
+    tx: Sender<(String, StreamJobKind, Res<Vec<u8>>)>,
+    rx: Receiver<(String, StreamJobKind, Res<Vec<u8>>)>,
+}
+
+impl StreamedCellFeed {
+    pub fn new(index: &Value) -> Self {
+        let (tx, rx) = channel();
+        let mode = index["stream"]["manifest"]["mode"]
+            .as_str()
+            .map(String::from);
+        Self {
+            limit: 4,
+            every: 8,
+            frame: 0,
+            mode,
+            bundle_cache_limit: STREAM_BUNDLE_CACHE_PAGES,
+            flight: BTreeSet::new(),
+            queued: BTreeSet::new(),
+            ready: VecDeque::new(),
+            failed: BTreeMap::new(),
+            manifests: BTreeMap::new(),
+            bundles: VecDeque::new(),
+            bytes: 0,
+            installed: 0,
+            manifests_loaded: 0,
+            bundles_loaded: 0,
+            stats: None,
+            tx,
+            rx,
+        }
+    }
+
+    fn record_failure(&mut self, key: String) {
+        *self.failed.entry(key).or_default() += 1;
+    }
+
+    fn enqueue(&mut self, key: String, payload: String, count_install: bool) {
+        if self.queued.insert(key.clone()) {
+            self.ready.push_back((key, payload, count_install));
+        }
+    }
+
+    fn get_bundle_mut(&mut self, page_name: &str) -> Option<&CachedPageBundle> {
+        let pos = self.bundles.iter().position(|(k, _)| k == page_name)?;
+        if let Some(entry) = self.bundles.remove(pos) {
+            self.bundles.push_back(entry);
+        }
+        self.bundles.back().map(|(_, b)| b)
+    }
+
+    fn cache_bundle(&mut self, page_name: String, entry: CachedPageBundle) {
+        if let Some(pos) = self.bundles.iter().position(|(k, _)| k == &page_name) {
+            self.bundles.remove(pos);
+        }
+        while self.bundles.len() >= self.bundle_cache_limit {
+            self.bundles.pop_front();
+        }
+        self.bundles.push_back((page_name, entry));
+    }
+
+    fn uses_paged(&self, bundle: &Bundle, want: &Value, cell_key: &str, page_name: &str) -> bool {
+        if self.mode.as_deref() == Some("paged") || want["mode"].as_str() == Some("paged") {
+            return true;
+        }
+        let bkey = format!("stream/bundles/{page_name}.json");
+        !bundle.has(cell_key) && bundle.has(&bkey)
+    }
+
+    fn spawn_job(&mut self, bundle: &Bundle, key: String, kind: StreamJobKind) {
+        let Ok((reader, name, pin)) = bundle.job(&key) else {
+            return;
+        };
+        self.flight.insert(key);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = reader.read(&name, &pin);
+            let _ = tx.send((name, kind, result));
+        });
+    }
+
+    fn handle_manifest_bytes(&mut self, key: &str, page_name: &str, bytes: &[u8]) -> Res<()> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| "invalid utf8 manifest".to_string())?;
+        let v: Value = serde_json::from_str(raw).map_err(|e| format!("invalid manifest: {e}"))?;
+        let expected_bundle = format!("stream/bundles/{page_name}.json");
+        if v["version"] != 1 || v["name"].as_str() != Some(page_name) {
+            return Err("invalid page manifest header".into());
+        }
+        let pf = &v["pageFile"];
+        let (Some(page_bytes), Some(page_sha256)) =
+            (pf["bytes"].as_u64(), pf["sha256"].as_str().map(String::from))
+        else {
+            return Err("page manifest missing pageFile digest".into());
+        };
+        let bundle_meta = if v["mode"].as_str() == Some("paged") {
+            let b = &v["bundle"];
+            let (Some(path), Some(bb), Some(bsha)) = (
+                b["path"].as_str().map(String::from),
+                b["bytes"].as_u64(),
+                b["sha256"].as_str().map(String::from),
+            ) else {
+                return Err("paged manifest missing bundle digest".into());
+            };
+            if path != expected_bundle {
+                return Err("paged manifest bundle path mismatch".into());
+            }
+            Some((path, bb, bsha))
+        } else {
+            None
+        };
+        let cells_obj = v["cells"].as_object().ok_or("page manifest missing cells")?;
+        let mut cells = BTreeMap::new();
+        for (ck, meta) in cells_obj {
+            if let (Some(cb), Some(csha)) = (meta["bytes"].as_u64(), meta["sha256"].as_str()) {
+                cells.insert(ck.clone(), (cb, csha.to_string()));
+            }
+        }
+        self.manifests.insert(
+            page_name.to_string(),
+            CachedPageManifest {
+                page_bytes,
+                page_sha256,
+                bundle: bundle_meta,
+                cells,
+            },
+        );
+        self.manifests_loaded += 1;
+        self.enqueue(key.to_string(), raw.to_string(), false);
+        Ok(())
+    }
+
+    fn handle_bundle_bytes(&mut self, page_name: &str, bytes: &[u8]) -> Res<()> {
+        let Some(manifest) = self.manifests.get(page_name) else {
+            return Err("missing page manifest for bundle".into());
+        };
+        let Some((_, exp_bytes, ref exp_sha)) = manifest.bundle else {
+            return Err("manifest has no bundle entry".into());
+        };
+        if bytes.len() as u64 != exp_bytes || sha256_hex_bytes(bytes) != *exp_sha {
+            return Err(format!("streamed bundle {page_name} failed digest verification"));
+        }
+        let v: Value =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid bundle json: {e}"))?;
+        let page_arr = v["page"].as_array().ok_or("bundle missing page coords")?;
+        if v["version"] != 1 || v["name"].as_str() != Some(page_name) || page_arr.len() != 2 {
+            return Err("invalid bundle header".into());
+        }
+        let px = page_arr[0].as_i64().ok_or("invalid bundle page x")? as i32;
+        let pz = page_arr[1].as_i64().ok_or("invalid bundle page z")? as i32;
+        let y = v["y"].as_i64().unwrap_or(0) as i32;
+        let slices = extract_bundle_cell_slices(bytes)
+            .filter(|s| !s.is_empty())
+            .ok_or("empty or malformed bundle cells map")?;
+        self.cache_bundle(page_name.to_string(), CachedPageBundle { page: [px, pz], y, slices });
+        self.bundles_loaded += 1;
+        Ok(())
+    }
+
+    fn unpack_cell_from_bundle(&mut self, key: &str, cell_id: &str, page_name: &str) {
+        let Some((exp_bytes, exp_sha)) = self
+            .manifests
+            .get(page_name)
+            .and_then(|m| m.cells.get(cell_id))
+            .cloned()
+        else {
+            self.record_failure(key.to_string());
+            return;
+        };
+        let Some((page, y, slice)) = self.get_bundle_mut(page_name).and_then(|b| {
+            b.slices
+                .get(cell_id)
+                .map(|s| (b.page, b.y, s.clone()))
+        }) else {
+            self.record_failure(key.to_string());
+            return;
+        };
+        if slice.len() as u64 != exp_bytes || sha256_hex_bytes(&slice) != exp_sha {
+            self.record_failure(key.to_string());
+            return;
+        }
+        let Ok(cell_raw) = String::from_utf8(slice) else {
+            self.record_failure(key.to_string());
+            return;
+        };
+        let envelope = format!(
+            "{{\"version\":1,\"partial\":true,\"page\":[{},{}],\"y\":{},\"name\":{},\"cells\":{{{}:{}}}}}",
+            page[0],
+            page[1],
+            y,
+            json!(page_name),
+            json!(cell_id),
+            cell_raw
+        );
+        self.enqueue(key.to_string(), envelope, true);
+    }
+
+    fn collect(&mut self) {
+        while let Ok((key, kind, result)) = self.rx.try_recv() {
+            self.flight.remove(&key);
+            let bytes = match result {
+                Ok(b) => {
+                    self.bytes += b.len() as u64;
+                    b
+                }
+                Err(_) => {
+                    self.record_failure(key);
+                    continue;
+                }
+            };
+            match kind {
+                StreamJobKind::Manifest(page_name) => {
+                    if self.handle_manifest_bytes(&key, &page_name, &bytes).is_err() {
+                        self.record_failure(key);
+                    }
+                }
+                StreamJobKind::Bundle(page_name) => {
+                    if self.handle_bundle_bytes(&page_name, &bytes).is_err() {
+                        self.record_failure(key);
+                    }
+                }
+                StreamJobKind::Page => {
+                    if let Some(pname) = parse_stream_page_key(&key)
+                        && let Some(m) = self.manifests.get(&pname)
+                        && (bytes.len() as u64 != m.page_bytes
+                            || sha256_hex_bytes(&bytes) != m.page_sha256)
+                    {
+                        self.record_failure(key);
+                        continue;
+                    }
+                    match String::from_utf8(bytes) {
+                        Ok(text) => self.enqueue(key, text, true),
+                        Err(_) => self.record_failure(key),
+                    }
+                }
+                StreamJobKind::InlineCell => match String::from_utf8(bytes) {
+                    Ok(text) => self.enqueue(key, text, true),
+                    Err(_) => self.record_failure(key),
+                },
+            }
+        }
+    }
+
+    fn tick_sink(&mut self, bundle: &Bundle, sink: &mut dyn CellSink) {
+        self.collect();
+        while let Some((key, payload, count_install)) = self.ready.pop_front() {
+            self.queued.remove(&key);
+            match sink.cell_data(&payload) {
+                Ok(()) => {
+                    if count_install {
+                        self.installed += 1;
+                    }
+                }
+                Err(_) => self.record_failure(key),
+            }
+        }
+        let frame = self.frame;
+        self.frame += 1;
+        if frame % self.every != 0 {
+            return;
+        }
+        let want = sink.cell_wants();
+        if want.is_null() {
+            return;
+        }
+        let names = |field: &str| -> Vec<String> {
+            want[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        };
+        let want_cells = names("cells");
+        let want_pages = names("pages");
+        self.stats = Some(want.clone());
+
+        for key in want_cells {
+            if self.queued.contains(&key) || self.failed.get(&key).is_some_and(|n| *n >= 3) {
+                continue;
+            }
+            if let Some((cell_id, _, _, page_name)) = parse_stream_cell_key(&key)
+                && self.uses_paged(bundle, &want, &key, &page_name)
+            {
+                let mkey = format!("stream/manifests/{page_name}.json");
+                let bkey = format!("stream/bundles/{page_name}.json");
+                if !self.manifests.contains_key(&page_name) {
+                    if self.flight.len() < self.limit
+                        && !self.flight.contains(&mkey)
+                        && !self.failed.get(&mkey).is_some_and(|n| *n >= 3)
+                    {
+                        self.spawn_job(bundle, mkey, StreamJobKind::Manifest(page_name));
+                    }
+                    continue;
+                }
+                if !self.bundles.iter().any(|(k, _)| k == &page_name) {
+                    if self.flight.len() < self.limit
+                        && !self.flight.contains(&bkey)
+                        && !self.failed.get(&bkey).is_some_and(|n| *n >= 3)
+                    {
+                        self.spawn_job(bundle, bkey, StreamJobKind::Bundle(page_name));
+                    }
+                    continue;
+                }
+                self.unpack_cell_from_bundle(&key, &cell_id, &page_name);
+            } else {
+                if self.flight.len() >= self.limit {
+                    break;
+                }
+                if self.flight.contains(&key) {
+                    continue;
+                }
+                self.spawn_job(bundle, key, StreamJobKind::InlineCell);
+            }
+        }
+
+        for key in want_pages {
+            if self.flight.len() >= self.limit {
+                break;
+            }
+            if self.flight.contains(&key)
+                || self.queued.contains(&key)
+                || self.failed.get(&key).is_some_and(|n| *n >= 3)
+            {
+                continue;
+            }
+            self.spawn_job(bundle, key, StreamJobKind::Page);
+        }
+    }
+
+    /// Install what arrived, then every few frames request missing pages,
+    /// manifests, bundles or cells.
+    pub fn tick(&mut self, bundle: &Bundle, renderer: &mut Renderer, game: &Game) {
+        let mut sink = RendererCellSink { renderer, game };
+        self.tick_sink(bundle, &mut sink);
+    }
+
+    pub fn report(&self) -> Value {
+        let mut out = json!({
+            "phase": "cells",
+            "inFlight": self.flight.len(),
+            "installed": self.installed,
+            "bytes": self.bytes,
+            "failed": self.failed.len(),
+            "manifestsLoaded": self.manifests_loaded,
+            "bundlesLoaded": self.bundles_loaded,
+        });
+        if let (Some(Value::Object(stats)), Value::Object(out)) = (&self.stats, &mut out) {
+            out.extend(stats.clone());
+        }
+        out
+    }
+}
+
 /// Options controlling a desktop live swap from one sealed build to another.
 #[derive(Clone, Debug)]
 pub struct LiveSwapOptions {
@@ -899,7 +1459,7 @@ pub struct Runtime {
     recoveries: u32,
     // Levels.
     levels: Option<Levels>,
-    cells: Option<CellFeed>,
+    cells: Option<StreamedCellFeed>,
     level_catalog: Map<String, Value>,
     level_terrain: Value,
     level_prefix: String,
@@ -1071,7 +1631,9 @@ impl Runtime {
                 }
             }
             this.level_terrain = this.source["game"]["terrain"].clone();
-            this.cells = levels.streamed().then(CellFeed::default);
+            this.cells = levels
+                .streamed()
+                .then(|| StreamedCellFeed::new(&levels.index));
             this.levels = Some(levels);
             this.select_level();
         }
@@ -2958,5 +3520,189 @@ mod tests {
         assert_eq!(state.0, "b1");
         assert_eq!(state.1.stats.cache_resets, 2);
         assert_eq!(state.1.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn desktop_streamed_cell_feed_handles_paged_manifests_bundles_and_tampering() {
+        struct MockSink {
+            mode: &'static str,
+            want_cells: Vec<String>,
+            want_pages: Vec<String>,
+            installed_cells: BTreeSet<String>,
+            installed_pages: BTreeSet<String>,
+            manifests_seen: usize,
+        }
+        impl CellSink for MockSink {
+            fn cell_wants(&mut self) -> Value {
+                let cells: Vec<String> = self
+                    .want_cells
+                    .iter()
+                    .filter(|c| !self.installed_cells.contains(*c))
+                    .cloned()
+                    .collect();
+                let pages: Vec<String> = self
+                    .want_pages
+                    .iter()
+                    .filter(|p| !self.installed_pages.contains(*p))
+                    .cloned()
+                    .collect();
+                json!({
+                    "mode": self.mode,
+                    "cells": cells,
+                    "pages": pages,
+                    "stats": {"packs": self.installed_cells.len(), "pages": self.installed_pages.len()},
+                    "instances": [0, 0, 0]
+                })
+            }
+            fn cell_data(&mut self, text: &str) -> Res<()> {
+                let v = parse(text);
+                if v.get("pageFile").is_some() {
+                    self.manifests_seen += 1;
+                } else if v.get("page").is_some() && v.get("heights").is_some() {
+                    self.installed_pages.insert("stream/pages/p0_0_0.json".into());
+                } else if let Some(cells) = v.get("cells").and_then(Value::as_object) {
+                    for ck in cells.keys() {
+                        self.installed_cells.insert(format!("stream/cells/{ck}.json"));
+                    }
+                } else if let Some(name) = v.get("name").and_then(Value::as_str) {
+                    self.installed_cells.insert(format!("stream/cells/{name}.json"));
+                }
+                Ok(())
+            }
+        }
+
+        let c0 = json!({"cell":[0,0,0],"name":"c0_0_0","size":32,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"entities":1});
+        let c1 = json!({"cell":[1,0,0],"name":"c1_0_0","size":32,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"proxies":[],"actors":[],"entities":1});
+        let c0_bytes = serde_json::to_vec(&c0).unwrap();
+        let c1_bytes = serde_json::to_vec(&c1).unwrap();
+        let page = json!({"page":[0,0],"y":0,"size":32,"segments":4,"stride":4,"side":2,"origin":[0,0],"heights":[0,0,0,0],"colors":[0,0,0,0],"cells":[]});
+        let page_bytes = serde_json::to_vec(&page).unwrap();
+        let bundle_json = json!({"version":1,"page":[0,0],"y":0,"name":"p0_0_0","cells":{"c0_0_0":c0,"c1_0_0":c1}});
+        let bundle_bytes = serde_json::to_vec(&bundle_json).unwrap();
+        let manifest_json = json!({
+            "version": 1,
+            "mode": "paged",
+            "page": [0, 0],
+            "y": 0,
+            "name": "p0_0_0",
+            "pageFile": {"path": "stream/pages/p0_0_0.json", "bytes": page_bytes.len(), "sha256": sha(&page_bytes)},
+            "bundle": {"path": "stream/bundles/p0_0_0.json", "bytes": bundle_bytes.len(), "sha256": sha(&bundle_bytes)},
+            "cellCount": 2,
+            "cells": {
+                "c0_0_0": {"cell": [0, 0, 0], "name": "c0_0_0", "bytes": c0_bytes.len(), "sha256": sha(&c0_bytes)},
+                "c1_0_0": {"cell": [1, 0, 0], "name": "c1_0_0", "bytes": c1_bytes.len(), "sha256": sha(&c1_bytes)}
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+
+        // 1. Valid paged manifest + bundle loads both cells and the far page cleanly.
+        let (dir_ok, bundle_ok) = write_bundle(
+            "stream-paged-ok",
+            "sp1",
+            Some("spatial"),
+            &[
+                ("stream/manifests/p0_0_0.json", &manifest_bytes),
+                ("stream/bundles/p0_0_0.json", &bundle_bytes),
+                ("stream/pages/p0_0_0.json", &page_bytes),
+            ],
+        );
+        let mut feed = StreamedCellFeed::new(&json!({"stream": {"manifest": {"mode": "paged"}}}));
+        feed.every = 1;
+        let mut sink = MockSink {
+            mode: "paged",
+            want_cells: vec!["stream/cells/c0_0_0.json".into(), "stream/cells/c1_0_0.json".into()],
+            want_pages: vec!["stream/pages/p0_0_0.json".into()],
+            installed_cells: BTreeSet::new(),
+            installed_pages: BTreeSet::new(),
+            manifests_seen: 0,
+        };
+        for _ in 0..24 {
+            feed.tick_sink(&bundle_ok, &mut sink);
+            if sink.installed_cells.len() == 2 && sink.installed_pages.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(sink.installed_cells.len(), 2);
+        assert_eq!(sink.installed_pages.len(), 1);
+        assert_eq!(sink.manifests_seen, 1);
+        let rep = feed.report();
+        assert_eq!(rep["failed"], 0);
+        assert_eq!(rep["manifestsLoaded"], 1);
+        assert_eq!(rep["bundlesLoaded"], 1);
+        assert_eq!(rep["installed"], 3);
+
+        // 2. Tampered cell inside bundle fails per-cell manifest digest check while untampered sibling still installs!
+        let mut c1_bad = c1.clone();
+        c1_bad["entities"] = json!(999);
+        let bad_bundle_json = json!({"version":1,"page":[0,0],"y":0,"name":"p0_0_0","cells":{"c0_0_0":c0,"c1_0_0":c1_bad}});
+        let bad_bundle_bytes = serde_json::to_vec(&bad_bundle_json).unwrap();
+        let mut bad_manifest = manifest_json.clone();
+        bad_manifest["bundle"] = json!({"path":"stream/bundles/p0_0_0.json","bytes":bad_bundle_bytes.len(),"sha256":sha(&bad_bundle_bytes)});
+        let bad_manifest_bytes = serde_json::to_vec(&bad_manifest).unwrap();
+
+        let (dir_bad, bundle_bad) = write_bundle(
+            "stream-paged-bad",
+            "sp2",
+            Some("spatial"),
+            &[
+                ("stream/manifests/p0_0_0.json", &bad_manifest_bytes),
+                ("stream/bundles/p0_0_0.json", &bad_bundle_bytes),
+            ],
+        );
+        let mut feed_bad = StreamedCellFeed::new(&json!({"stream": {"manifest": {"mode": "paged"}}}));
+        feed_bad.every = 1;
+        let mut sink_bad = MockSink {
+            mode: "paged",
+            want_cells: vec!["stream/cells/c0_0_0.json".into(), "stream/cells/c1_0_0.json".into()],
+            want_pages: vec![],
+            installed_cells: BTreeSet::new(),
+            installed_pages: BTreeSet::new(),
+            manifests_seen: 0,
+        };
+        for _ in 0..24 {
+            feed_bad.tick_sink(&bundle_bad, &mut sink_bad);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(sink_bad.installed_cells.contains("stream/cells/c0_0_0.json"));
+        assert!(!sink_bad.installed_cells.contains("stream/cells/c1_0_0.json"));
+        assert_eq!(feed_bad.failed.get("stream/cells/c1_0_0.json"), Some(&3));
+        assert!(feed_bad.report()["failed"].as_u64().unwrap() >= 1);
+
+        // 3. Inline mode preserves full backward compatibility.
+        let (dir_inline, bundle_inline) = write_bundle(
+            "stream-inline-ok",
+            "sp3",
+            Some("spatial"),
+            &[
+                ("stream/cells/c0_0_0.json", &c0_bytes),
+                ("stream/pages/p0_0_0.json", &page_bytes),
+            ],
+        );
+        let mut feed_in = StreamedCellFeed::new(&json!({"stream": {"manifest": {"mode": "inline"}}}));
+        feed_in.every = 1;
+        let mut sink_in = MockSink {
+            mode: "inline",
+            want_cells: vec!["stream/cells/c0_0_0.json".into()],
+            want_pages: vec!["stream/pages/p0_0_0.json".into()],
+            installed_cells: BTreeSet::new(),
+            installed_pages: BTreeSet::new(),
+            manifests_seen: 0,
+        };
+        for _ in 0..24 {
+            feed_in.tick_sink(&bundle_inline, &mut sink_in);
+            if sink_in.installed_cells.len() == 1 && sink_in.installed_pages.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(sink_in.installed_cells.len(), 1);
+        assert_eq!(sink_in.installed_pages.len(), 1);
+        assert_eq!(feed_in.report()["failed"], 0);
+        assert_eq!(feed_in.report()["installed"], 2);
+
+        for d in [dir_ok, dir_bad, dir_inline] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }
