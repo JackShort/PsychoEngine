@@ -788,6 +788,7 @@ impl Surface {
         };
         let vm_input = VmInputKey::of(&self.router.input);
         if self.can_skip_vm_model(model, &view, &vm_input) {
+            self.model = model.clone();
             return self.finish_update(time, matrix, false);
         }
         self.eval_and_commit(model.clone(), view, time, matrix)
@@ -816,6 +817,17 @@ impl Surface {
         let vm_input = VmInputKey::of(&self.router.input);
         if self.can_skip_vm_world(platform_model, run, &view, &vm_input) {
             if let Some(obj) = self.model.as_object_mut() {
+                if let Some(plat) = platform_model.as_object() {
+                    for (k, v) in plat {
+                        if !matches!(
+                            k.as_str(),
+                            "tick" | "outcome" | "state" | "hud" | "camera" | "level"
+                        ) && obj.get(k) != Some(v)
+                        {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
                 obj.insert("tick".into(), json!(run.state.tick));
             }
             return self.finish_update(time, matrix, false);

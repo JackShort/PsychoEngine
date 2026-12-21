@@ -359,3 +359,29 @@ button:hover { background: #444444; }
     assert!(s.vm.invocations > vm_before_label, "changed read key must re-run UI VM");
     assert_eq!(s.tree.get("go").unwrap().text, "Next");
 }
+
+#[test]
+fn vm_cache_skip_keeps_model_fresh_for_snapshot_inspect_and_replace() {
+    let base = build(&json!({
+        "jsx": r#"function view(u){return <screen id="s"><text id="read">{u.game.visible}</text></screen>}"#,
+        "initial": {},
+        "css": "screen{width:400px;height:200px}"
+    }));
+    let hot = build(&json!({
+        "jsx": r#"function view(u){return <screen id="s"><text id="read">{u.game.visible}</text><text id="secret">{u.game.hidden}</text></screen>}"#,
+        "initial": {},
+        "css": "screen{width:400px;height:200px}"
+    }));
+    let mut s = Surface::load(&base).unwrap();
+    let vp = Viewport::default();
+    s.update(&json!({"visible": 0, "hidden": 0}), vp.clone(), 0., None)
+        .unwrap();
+    let vm0 = s.vm.invocations;
+    s.update(&json!({"visible": 0, "hidden": 1}), vp, 16., None)
+        .unwrap();
+    assert_eq!(s.vm.invocations, vm0, "unread-only change still skips VM");
+    assert_eq!(s.snapshot()["model"]["hidden"], 1);
+    assert_eq!(s.inspect(0, 16, false)["bindings"]["hidden"], 1);
+    s.replace(&hot).unwrap();
+    assert_eq!(s.tree.get("secret").unwrap().text, "1");
+}
