@@ -114,6 +114,7 @@ pub struct Bank {
     pub(super) plans: BTreeMap<String, Arc<Plan>>,
     pub parameters: BTreeMap<String, Parameter>,
     cache: BTreeMap<String, Arc<Clip>>,
+    pub(super) limits: crate::ResolvedAssetBudgets,
 }
 fn alias(value: &Value, path: &str) -> Result<Alias> {
     serde_json::from_value(value.clone()).map_err(|e| format!("{path}: {e}"))
@@ -131,7 +132,7 @@ impl Bank {
             || !routing.gains.valid()
             || !(0.0..=1.).contains(&routing.duck)
         {
-            return Err("audio.graphMix accepts 1–32 simultaneous voices, master and bus gains 0–4 and duck 0–1".into());
+            return Err(format!("audio.graphMix accepts 1–{MAX_VOICES} simultaneous voices, master and bus gains 0–4 and duck 0–1"));
         }
         Zone::validate(&routing.zones)?;
         if let Some(spatial) = &routing.spatial {
@@ -145,7 +146,7 @@ impl Bank {
                 .as_object()
                 .ok_or("audio.graphs must be an object keyed by source name")?;
             if graphs.len() > MAX_GRAPHS {
-                return Err("audio.graphs exceeds 32 sources".into());
+                return Err(format!("audio.graphs exceeds {MAX_GRAPHS} sources"));
             }
             for (name, value) in graphs {
                 if !valid_id(name) {
@@ -238,16 +239,15 @@ impl Bank {
         if beds.len() > routing.voices {
             return Err("graphMix.voices must accommodate all looping graphs".into());
         }
-        let bank = Self {
+        Ok(Self {
             plans,
             parameters,
             bindings,
             beds,
             routing,
             cache: BTreeMap::new(),
-        };
-        bank.validate_sample_count()?;
-        Ok(bank)
+            limits: Default::default(),
+        })
     }
     pub fn is_continuous(&self, id: &str) -> bool {
         self.bindings
@@ -290,7 +290,7 @@ impl Bank {
             "loops":self.beds,"parameters":self.parameters,"graphMix":self.routing,"bytes":self.plans.values().map(|p|p.samples*8).sum::<u32>(),
             "impulseBytes":if self.routing.zones.is_empty(){0}else{zone::IMPULSE_FRAMES*16},
             "limits":{"graphs":MAX_GRAPHS,"voices":MAX_VOICES,"nodesPerGraph":MAX_NODES,"frames":MAX_FRAMES,
-                "maxStreamUnits":super::continuous::MAX_STREAM_COST,"maxStreamBlock":super::continuous::MAX_BLOCK,"secondsPerGraph":8,"processingUnits":MAX_WORK,"mixFrames":MAX_SAMPLES,"events":MAX_EVENTS}});
+                "maxStreamUnits":super::continuous::MAX_STREAM_COST,"maxStreamBlock":super::continuous::MAX_BLOCK,"secondsPerGraph":3600,"processingUnits":MAX_WORK,"mixFrames":MAX_SAMPLES,"events":MAX_EVENTS}});
         if let Some(samples) = self.sample_summary() {
             report["samples"] = samples
         }

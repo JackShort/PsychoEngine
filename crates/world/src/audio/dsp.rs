@@ -502,6 +502,21 @@ impl VoiceDsp {
             nodes,
         }
     }
+    /// Move file readers and oscillators to where they are after `n` samples,
+    /// without rendering them. Their controls are taken as constant at the
+    /// value they have by then. Filters, delays and noise start fresh.
+    pub(super) fn skip(&mut self, n: u32, params: &[f32], pitch: f32) {
+        for node in &mut self.nodes {
+            match node {
+                Processor::Sample(head, rate) => head.skip(n, rate.at(n, params), pitch),
+                Processor::Oscillator(osc) => {
+                    let hz = (osc.hz.at(n, params) * pitch).clamp(0., 21600.);
+                    osc.phase = (osc.phase + f64::from(hz) / f64::from(RATE) * f64::from(n)).fract();
+                }
+                _ => (),
+            }
+        }
+    }
     pub(super) fn frame(
         &mut self,
         plan: &Plan,

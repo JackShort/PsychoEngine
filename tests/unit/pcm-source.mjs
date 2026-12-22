@@ -61,9 +61,40 @@ m.files.set('extra',m.decodePcm(media(22050,1,32)))
 assert.deepEqual(m.inspect().decodedRates,[22050,48000])
 assert.equal(m.inspect().decodedRate,null)
 for(const bytes of [media(7999,1,1),media(96001,1,1),media(48000,3,20),
-  media(8000,1,8000*180+1),media(48000,1,1,{bits:8}),media(48000,2,0),
+  media(48000,1,1,{bits:8}),media(48000,2,0),
   media(48000,1,4,{repeat:1}),media(48000,1,4,{repeat:2}),
-  media(48000,1,4).slice(0,-1),new ArrayBuffer(8388609)])
+  media(48000,1,4).slice(0,-1),new ArrayBuffer(11)])
   assert.throws(()=>decodePcm(bytes))
 assert.equal(allocations,8)
+// Only a limit the caller passes applies.
+const long=media(8000,1,8000*181)
+assert.throws(()=>decodePcm(long,undefined,180),/181 seconds, limit 180.*game\.budgets\.assets/)
+assert.equal(decodePcm(long).length,8000*181)
+
+// The loader plays every file a project ships, and holds to the limits its
+// export states, naming the setting to raise.
+{
+  const {createHash}=await import('node:crypto')
+  const source=Buffer.from(media(8000,1,80)),sha256=createHash('sha256').update(source).digest('hex')
+  const names=Array.from({length:40},(_,i)=>'s'+i)
+  const load=async audioLimits=>{
+    const manifest={build:'test',schema:1,audioLimits,
+      files:Object.fromEntries(names.map(id=>['audio/'+id+'.wav',{bytes:source.length,sha256}]))}
+    globalThis.fetch=async url=>String(url).endsWith('manifest.json')
+      ?{ok:true,json:async()=>manifest}:{ok:true,arrayBuffer:async()=>Uint8Array.from(source).buffer}
+    const mixer=new Mixer({cues:Object.fromEntries(names.map(file=>[file,{file}]))},{},'test')
+    await mixer.preload()
+    return mixer
+  }
+  const all=await load()
+  assert.equal(all.files.size,40)
+  assert.deepEqual(all.errors,[])
+  for(const [limits,loaded,reason] of [[{files:32},32,/8 files past the limit of 32/],
+    [{fileBytes:source.length-1},0,/bytes, limit/],[{decodedBytes:320*3},3,/exceeded/],[{seconds:.005},0,/seconds, limit/]]){
+    const some=await load(limits)
+    assert.equal(some.files.size,loaded)
+    assert.match(some.errors[0],reason)
+    assert(some.errors.every(e=>e.includes('game.budgets.assets')))
+  }
+}
 console.log('Source-rate PCM and decode budgets passed')

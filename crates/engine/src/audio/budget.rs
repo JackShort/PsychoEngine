@@ -190,6 +190,7 @@ pub(super) fn users(audio: &Value, id: &str) -> Vec<String> {
 /// Graph readers point directly at native-rate PCM. Bind a deduplicated
 /// set and charge its own memory ceiling separately from Web Audio decodes.
 pub(crate) fn bind(root: &Path, p: &Project, bank: &mut Bank) -> Result<()> {
+    bank.limit_samples(p.budgets().assets).map_err(anyhow::Error::msg)?;
     for id in bank.sample_ids() {
         let asset = p
             .assets

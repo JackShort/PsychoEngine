@@ -212,6 +212,7 @@ pub fn preflight_with_budget(
 ) -> Result<Value> {
     let mut report = budget::packed_with_budget(config, files, ab);
     let mut bank = Bank::compile(config).map_err(anyhow::Error::msg)?;
+    bank.limit_samples(ab).map_err(anyhow::Error::msg)?;
     for id in bank.sample_ids() {
         let bytes = files.get(&format!("audio/{id}.wav"))
             .with_context(|| format!("missing required graph sample {id}"))?;

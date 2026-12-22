@@ -2,12 +2,11 @@
 //! finite graphs are rendered once into clips off the main thread, and
 //! continuous graphs run in one Rust sound bank on the output callback.
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
-use super::mixer::{Decoded, Library, Meta, Mixer, PCM_FILE, bus_index, clamp, spatial, vector};
-use super::streamed::{STREAM_FILE, STREAM_TOTAL};
+use super::mixer::{Decoded, Library, Meta, Mixer, Sustained, bus_index, clamp, spatial, vector};
 use player::SoundBank;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, mpsc::Receiver},
     time::Instant,
 };
@@ -28,11 +27,14 @@ pub struct Prepared {
 fn parse(text: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|e| e.to_string())
 }
-fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) -> Result<Prepared, String> {
+fn synthesize(config: &Value, libraries: Map<String, Value>, budgets: &Value, library: &Library) -> Result<Prepared, String> {
     let start = Instant::now();
     let raw = config.to_string();
     let linked = if libraries.is_empty() { raw } else { SoundBank::link(&raw, &Value::Object(libraries).to_string())? };
     let mut bank = SoundBank::new(&linked)?;
+    if !budgets.is_null() {
+        bank.limit_samples(&budgets.to_string())?;
+    }
     let mut plan = parse(&bank.inspect())?;
     if plan["rate"].as_f64() != Some(SOURCE_RATE) || plan["samplesPerTick"].as_u64() != Some(PER_TICK) {
         return Err("Incompatible audio clock".into());
@@ -41,13 +43,11 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
     // same verified recordings feed the clips and the continuous stream.
     let mut files = vec![];
     if plan["samples"].is_object() {
-        // As in web/audio-graphs.mjs, the codec is unknown until the read.
-        // Cap I/O by both allowances, then charge each validated file by kind.
-        let limits = &plan["samples"]["limits"];
-        let mut pcm = limits["bytes"].as_u64().unwrap_or(0).min(PCM_FILE as u64) as usize;
-        let mut streams = limits["streamBytes"].as_u64().unwrap_or(0).min(STREAM_TOTAL as u64) as usize;
-        let mut remaining = pcm + streams;
-        let max_file = pcm.max(streams.min(STREAM_FILE));
+        // The codec is known only after a file is read, so reads share both
+        // allowances and the bank then debits PCM and streams separately.
+        let limit = |key: &str| plan["samples"]["limits"][key].as_u64().unwrap_or(0) as usize;
+        let mut remaining = limit("bytes") + limit("streamBytes");
+        let largest = limit("bytes").min(limit("fileBytes")).max(limit("streamBytes").min(limit("streamFileBytes")));
         let streaming: HashSet<String> = parse(&linked)?["graphs"]
             .as_object()
             .into_iter()
@@ -59,7 +59,7 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
             .collect();
         let ids: Vec<String> = plan["samples"]["files"].as_object().map(|f| f.keys().cloned().collect()).unwrap_or_default();
         for id in ids {
-            let bytes = library.sample_within(&id, remaining.min(max_file))?;
+            let bytes = library.sample_within(&id, remaining.min(largest))?;
             remaining -= bytes.len();
             bank.bind_sample(&id, &bytes)?;
             if streaming.contains(&id) {
@@ -67,14 +67,6 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
             }
         }
         plan["samples"] = parse(&bank.inspect())?["samples"].take();
-        for (id, file) in plan["samples"]["files"].as_object().into_iter().flatten() {
-            let allowance = if file["stream"] == true { &mut streams } else { &mut pcm };
-            let size = file["bytes"].as_u64().unwrap_or(u64::MAX);
-            if size > *allowance as u64 {
-                return Err(format!("Graph sample budget exceeded: {id}"));
-            }
-            *allowance -= size as usize;
-        }
     }
     let mut clips = vec![];
     let mut continuous = false;
@@ -117,7 +109,7 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
     Ok(Prepared { plan, clips, impulse, stream, linked, milliseconds: start.elapsed().as_secs_f64() * 1000. })
 }
 /// Compile the graph bank once, off the main and output threads.
-pub fn load(config: Value, plugins: &Value, library: Library) -> Receiver<Result<Prepared, String>> {
+pub fn load(config: Value, plugins: &Value, budgets: &Value, library: Library) -> Receiver<Result<Prepared, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut libraries = Map::new();
     for (id, p) in plugins.as_object().into_iter().flatten() {
@@ -131,8 +123,9 @@ pub fn load(config: Value, plugins: &Value, library: Library) -> Receiver<Result
         }
         libraries.insert(id.clone(), dsp.clone());
     }
+    let budgets = budgets.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(synthesize(&config, libraries, &library));
+        let _ = tx.send(synthesize(&config, libraries, &budgets, &library));
     });
     rx
 }
@@ -338,7 +331,7 @@ impl Graphs {
         m.graphs = Some(graphs);
         free
     }
-    fn submit(&self, e: &mut Engine, cue: Option<&str>, event: &Value, time: f64) {
+    fn submit(&self, e: &mut Engine, cue: Option<&str>, event: &Value, time: f64, elapsed: Option<u64>) {
         let mut row = Map::new();
         row.insert("sample".into(), json!((time * SOURCE_RATE).round() as u64));
         row.insert("cue".into(), json!(cue));
@@ -348,17 +341,60 @@ impl Graphs {
                 row.insert(key.into(), v.clone());
             }
         }
+        if let Some(elapsed) = elapsed {
+            row.insert("elapsed".into(), json!(elapsed));
+        }
         if let Some(stream) = &mut e.stream {
             stream.queue(Value::Object(row));
         }
     }
-    pub fn play(&mut self, m: &mut Mixer, e: &mut Engine, cue: Option<&str>, event: &Value, when: f64) {
+    /// Start the stream again from what the game has going, each sound as far
+    /// in as it has reached by now. One from a later tick belongs to a
+    /// timeline the game has left.
+    pub fn rejoin(&mut self, m: &mut Mixer, e: &mut Engine, sounds: &[Sustained], parameters: &BTreeMap<String, (Value, i64)>) {
+        let (tick, now) = (m.tick as i64, e.now());
+        let Some(stream) = &mut e.stream else {
+            return;
+        };
+        let wide = stream.wide();
+        stream.reset(e.frame);
+        self.starts.clear();
+        let since = |from: i64, offset: i64| ((tick - from) * PER_TICK as i64 - offset).max(0) as u64;
+        for (name, (value, set)) in parameters.iter().filter(|(_, (_, set))| *set <= tick) {
+            let event = json!({"parameter":name,"value":value,"tick":tick,"clockTick":tick});
+            self.play(m, e, None, &event, now, Some(since(*set, 0)));
+        }
+        let mut rows = vec![];
+        for s in sounds.iter().filter(|s| s.tick <= tick) {
+            let mut event = s.event.clone();
+            let offset = event["offsetSamples"].as_i64().unwrap_or(0);
+            if let Some(o) = event.as_object_mut() {
+                o.remove("id");
+                o.remove("offsetSamples");
+                o.insert("instance".into(), json!(s.instance));
+                o.insert("tick".into(), json!(tick));
+                o.insert("clockTick".into(), json!(tick));
+                if let (true, Some(at)) = (wide, s.travel(tick)) {
+                    o.insert("at".into(), json!(at));
+                    o.insert("velocity".into(), json!(s.velocity.unwrap_or_default()));
+                }
+            }
+            self.play(m, e, Some(&s.cue), &event, now, Some(since(s.tick, offset)));
+            if let Some(obstruction) = &s.obstruction {
+                rows.push(json!({"voice":s.instance,"obstruction":obstruction}));
+            }
+        }
+        self.obstruct(e, &Value::Array(rows));
+    }
+    /// `elapsed` source samples of a continuous sound or parameter change
+    /// have already passed. Only `rejoin` starts one part way through.
+    pub fn play(&mut self, m: &mut Mixer, e: &mut Engine, cue: Option<&str>, event: &Value, when: f64, elapsed: Option<u64>) {
         let tick = event["tick"].as_u64().unwrap_or(m.tick as u64);
         let now = e.now();
         let Some(cue) = cue else {
             if e.stream.is_some() {
                 let t = self.time(event, now, when);
-                self.submit(e, None, event, t);
+                self.submit(e, None, event, t, elapsed);
             }
             return;
         };
@@ -404,7 +440,7 @@ impl Graphs {
             } else {
                 event
             };
-            self.submit(e, Some(cue), sent, t);
+            self.submit(e, Some(cue), sent, t, elapsed.filter(|_| !placed));
             if let Some(name) = &instance {
                 if self.starts.len() >= 512 {
                     self.starts.pop_front();

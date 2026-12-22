@@ -8,10 +8,10 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-pub const MAX_STREAM_COST: u64 = u64::MAX / 2;
+pub const MAX_STREAM_COST: u64 = super::MAX_WORK;
 pub const MAX_BLOCK: usize = 4096;
 const DELAY_LIMIT: u32 = u32::MAX / 2;
-const QUEUE: usize = usize::MAX / 2;
+const QUEUE: usize = super::MAX_EVENTS;
 /// Processing units of a one-shot clip voice: a resampler and its renderer.
 const SHOT_COST: u64 = 2;
 /// A one-shot is resampled, so its Doppler range is fixed when it starts:
@@ -49,6 +49,10 @@ pub struct StreamEvent {
     /// Optional diffracted path around a blocking obstacle edge for `instance`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffraction: Option<DiffractionPath>,
+    /// Samples ago that a continuous start or parameter change happened, for
+    /// a host that joins late. A start still fades in from `sample`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +81,8 @@ struct Start {
     velocity: Vec3,
     /// The baked clip of a finite cue, played once through the 3D renderer.
     clip: Option<Arc<Clip>>,
+    /// Samples of the graph that passed before this voice was heard.
+    elapsed: u32,
 }
 impl Start {
     /// Processing units and delay memory this voice holds while it plays.
@@ -99,7 +105,7 @@ struct Shot {
 enum Command {
     Start(Start),
     Stop(String),
-    Set(usize, f32),
+    Set(usize, f32, u64),
     Listener(Key),
     Move(String, Option<Vec3>, Vec3),
     Obstruct(String, [f32; 4], Option<DiffractionPath>),
@@ -250,6 +256,9 @@ impl Stream {
             return Err("velocity exceeds 1000 m/s".into());
         }
         let other = e.cue.is_some() || e.stop.is_some() || e.parameter.is_some() || e.value.is_some();
+        if e.elapsed.is_some() && e.cue.is_none() && e.parameter.is_none() {
+            return Err("elapsed takes a continuous cue or a parameter".into());
+        }
         if let Some(id) = &e.moved {
             let plain = e.gain.is_none() && e.pitch.is_none() && e.bus.is_none() && e.priority.is_none();
             if other
@@ -312,6 +321,9 @@ impl Stream {
                 let (base, plan) = shot
                     .or_else(|| self.bindings.get(cue))
                     .ok_or_else(|| format!("unknown continuous cue {cue}"))?;
+                if shot.is_some() && e.elapsed.is_some() {
+                    return Err(format!("elapsed cannot join finite cue {cue}"));
+                }
                 // A clip the host handed over needs none of the graph's samples.
                 let clip = match shot {
                     Some(_) => Some(plan.clip().map_err(|e| format!("graph {}: {e}", base.graph))?),
@@ -356,6 +368,7 @@ impl Stream {
                     at: e.at,
                     velocity: e.velocity.unwrap_or_default().into(),
                     clip,
+                    elapsed: e.elapsed.unwrap_or(0).min(u64::from(u32::MAX - 1)) as u32,
                 }))
             }
             (None, Some(id), None, None) if !attrs && valid_id(id) => Ok(Command::Stop(id.clone())),
@@ -372,7 +385,7 @@ impl Stream {
                         p.min, p.max
                     ));
                 }
-                Ok(Command::Set(slot, value))
+                Ok(Command::Set(slot, value, e.elapsed.unwrap_or(0)))
             }
             _ => Err("expected a stream cue, a stop, or a parameter and value".into()),
         }
@@ -382,7 +395,7 @@ impl Stream {
     /// retain submission order, including across separate queue calls.
     pub fn schedule(&mut self, rows: &[StreamEvent]) -> Result<()> {
         if rows.len() + self.pending.len() > QUEUE {
-            return Err("continuous queue exceeds 4096 events".into());
+            return Err(format!("continuous queue exceeds {QUEUE} events"));
         }
         let commands = rows
             .iter()
@@ -443,10 +456,10 @@ impl Stream {
         }
         let mut count = 1;
         let (mut work, mut delay) = start.load();
-        let mut remove = 0u32;
+        let mut remove = vec![false; self.voices.len()];
         for (i, v) in self.voices.iter().enumerate() {
             if v.start.instance == start.instance {
-                remove |= 1u32 << i;
+                remove[i] = true;
                 continue;
             }
             let (cost, memory) = v.start.load();
@@ -461,7 +474,7 @@ impl Stream {
                 .iter()
                 .enumerate()
                 .filter(|(i, v)| {
-                    remove & (1u32 << i) == 0 && v.start.binding.priority < start.binding.priority
+                    !remove[*i] && v.start.binding.priority < start.binding.priority
                 })
                 .min_by_key(|(_, v)| (v.start.binding.priority, v.since))
             else {
@@ -469,7 +482,7 @@ impl Stream {
                 self.last_drop = Some(start.instance);
                 return;
             };
-            remove |= 1u32 << i;
+            remove[i] = true;
             steals += 1;
             let (cost, memory) = v.start.load();
             work -= cost;
@@ -477,7 +490,7 @@ impl Stream {
             count -= 1;
         }
         for i in (0..self.voices.len()).rev() {
-            if remove & (1u32 << i) != 0 {
+            if remove[i] {
                 self.voices.remove(i);
             }
         }
@@ -503,7 +516,14 @@ impl Stream {
                 travelled: 0.,
             }
         });
-        let dsp = shot.is_none().then(|| dsp::VoiceDsp::new(&start.plan));
+        let dsp = shot.is_none().then(|| {
+            let mut voice = dsp::VoiceDsp::new(&start.plan);
+            if start.elapsed > 0 {
+                let params = self.ramps.iter().map(|r| r.at(self.cursor)).collect::<Vec<_>>();
+                voice.skip(start.elapsed, &params, start.binding.pitch);
+            }
+            voice
+        });
         self.voices.push(Playing {
             shot,
             origin: start.at.unwrap_or_default().into(),
@@ -599,13 +619,14 @@ impl Stream {
                         }
                     }
                 }
-                Command::Set(slot, target) => {
+                Command::Set(slot, target, elapsed) => {
                     let spec = self.params.values().nth(slot).unwrap();
+                    let length = (spec.smooth_ms * 48.).round() as u32;
                     self.ramps[slot] = Ramp {
                         initial: self.ramps[slot].at(self.cursor),
                         target,
                         start: self.cursor,
-                        length: (spec.smooth_ms * 48.).round() as u32,
+                        length: length - elapsed.min(u64::from(length)) as u32,
                     };
                     self.edits += 1;
                 }
@@ -707,18 +728,19 @@ impl Stream {
                 i += 1;
                 continue;
             }
+            let position = age.saturating_add(voice.start.elapsed).min(u32::MAX - 1);
             let Some(dsp) = &mut voice.dsp else {
                 self.voices.remove(i);
                 continue;
             };
             if let Some(r) = &mut voice.spatial {
                 let pitch = b.pitch * r.rate();
-                let dry = dsp.frame(&voice.start.plan, age, &self.values, pitch, gate)?;
+                let dry = dsp.frame(&voice.start.plan, position, &self.values, pitch, gate)?;
                 placed[b.bus as usize] += r.frame(dry * b.gain, b.bus, rooms.as_deref_mut());
                 i += 1;
                 continue;
             }
-            let output = dsp.frame(&voice.start.plan, age, &self.values, b.pitch, gate)?;
+            let output = dsp.frame(&voice.start.plan, position, &self.values, b.pitch, gate)?;
             let output = if voice.start.at.is_some() {
                 voice.position(at).apply(output, &mut voice.filter)
             } else {
@@ -884,5 +906,52 @@ mod tests {
         assert!(s
             .schedule(&events(json!([{"sample":0,"stop":"a"}])))
             .is_err());
+    }
+    #[test]
+    fn a_late_start_joins_where_the_sound_has_reached() {
+        let bank = Bank::compile(&json!({
+         "parameters":{"speed":{"default":0,"min":0,"max":1,"smoothMs":10}},
+         "graphs":{"tone":{"continuous":true,"fade":0,"nodes":[
+          {"id":"osc","type":"oscillator","hz":{"parameter":"speed","scale":510,"bias":150}},
+          {"id":"swell","type":"gain","input":"osc","gain":{"keys":[[0,0.2],[0.09,0.9]]}}
+         ]},"once":{"duration":0.1,"nodes":[{"id":"osc","type":"oscillator","hz":150}]}}
+        }))
+        .unwrap();
+        let play = |rows: Value, count: usize| {
+            let mut s = Stream::new(&bank);
+            s.schedule(&events(rows)).unwrap();
+            s.render(count, false).unwrap()
+        };
+        let whole = play(json!([{"sample":0,"cue":"tone"}]), 4096);
+        let late = play(json!([{"sample":0,"cue":"tone","elapsed":4000}]), 96);
+        assert!(late.iter().any(|v| v.abs() > 0.01));
+        assert!(whole[8000..].iter().zip(&late).all(|(a, b)| (a - b).abs() < 1e-3));
+        let mut s = Stream::new(&bank);
+        s.schedule(&events(json!([{"sample":0,"parameter":"speed","value":1,"elapsed":240}]))).unwrap();
+        s.render(1, false).unwrap();
+        assert_eq!(s.report()["parameters"]["speed"]["endSample"], 240);
+        assert!(s.schedule(&events(json!([{"sample":9,"cue":"once","at":[0,0,0],"elapsed":1}]))).is_err());
+        assert!(s.schedule(&events(json!([{"sample":9,"stop":"tone","elapsed":1}]))).is_err());
+    }
+    #[test]
+    fn more_than_32_voices_play_and_are_replaced_and_stolen_by_name() {
+        let bank = Bank::compile(&json!({
+         "graphs":{"tone":{"continuous":true,"fade":0,"nodes":[{"id":"osc","type":"oscillator","hz":150}]}},
+         "graphMix":{"voices":40}
+        }))
+        .unwrap();
+        let mut s = Stream::new(&bank);
+        let mut rows: Vec<Value> = (0..40)
+            .map(|i| json!({"sample":0,"cue":"tone","instance":format!("v{i}"),"priority":if i == 38 { 0 } else { 1 }}))
+            .collect();
+        rows.push(json!({"sample":1,"cue":"tone","instance":"v37","priority":1}));
+        rows.push(json!({"sample":2,"cue":"tone","instance":"new","priority":1}));
+        s.schedule(&events(json!(rows))).unwrap();
+        s.render(8, false).unwrap();
+        let report = s.report();
+        let names: Vec<&str> = report["active"].as_array().unwrap().iter().map(|v| v["instance"].as_str().unwrap()).collect();
+        let expected: Vec<String> = (0..37).map(|i| format!("v{i}")).chain(["v39", "v37", "new"].map(String::from)).collect();
+        assert_eq!(names, expected);
+        assert_eq!((report["stolen"].as_u64(), report["dropped"].as_u64()), (Some(1), Some(0)));
     }
 }

@@ -275,6 +275,7 @@ impl Trigger {
             moved: self.moved.clone(),
             obstruction: None,
             diffraction: None,
+            elapsed: None,
         }))
     }
 }
@@ -300,7 +301,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
         return Err("mix.acoustics requires graphMix.spatial".into());
     }
     if request.events.len() > MAX_EVENTS {
-        return Err("at most 1024 commands per mix".into());
+        return Err(format!("at most {MAX_EVENTS} commands per mix"));
     }
     let mut live = vec![];
     let mut finite = request.clone();

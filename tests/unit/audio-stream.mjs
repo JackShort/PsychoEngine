@@ -77,11 +77,8 @@ for(const [rate,channels,frames] of [[48000,2,150000],[44100,1,2041],[22050,2,40
   assert.equal(streamInfo(new ArrayBuffer(12)),null)
   const edit=(at,value)=>{const copy=new Uint8Array(bytes.slice(0));copy[at]=value;return copy.buffer}
   for(const bad of [bytes.slice(0,60),bytes.slice(0,-1),edit(22,3),edit(25,0),edit(32,1),edit(34,8),edit(38,0),
-    edit(40,0),edit(44,8),edit(50,1),edit(52,0),edit(57,0),edit(4,0),new ArrayBuffer(24*1024*1024+1).slice(0)])
-    if(bad.byteLength>24*1024*1024){
-      const big=new Uint8Array(bad);big.set(new Uint8Array(bytes.slice(0,60)))
-      assert.throws(()=>streamInfo(big.buffer),/Invalid stream size/)
-    }else assert.throws(()=>streamInfo(bad),/stream|Stream/)
+    edit(40,0),edit(44,8),edit(50,1),edit(52,0),edit(57,0),edit(4,0)])
+    assert.throws(()=>streamInfo(bad),/stream|Stream/)
   // Whatever the blocks hold, decoding stays inside the file and finite.
   let seed=0x2545f491
   const next=()=>(seed=(Math.imul(seed,1664525)+1013904223)>>>0)

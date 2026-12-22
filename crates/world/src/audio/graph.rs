@@ -508,7 +508,7 @@ impl Plan {
             || !(0.1..=10000.).contains(&spec.range)
             || spec.priority.is_some_and(|v| v > 5)
         {
-            return Err("use 1–48 nodes, continuous:true without duration or duration 0.005–8 seconds, gain 0–4, pan ±1, fade up to half the clip, range 0.1–10000 and priority 0–5".into());
+            return Err("use at least one node, continuous:true without duration or duration 0.005–3600 seconds, gain 0–4, pan ±1, fade up to half the clip, range 0.1–10000 and priority 0–5".into());
         }
         let samples = frames(spec.duration);
         let extent = if spec.continuous { u32::MAX } else { samples };

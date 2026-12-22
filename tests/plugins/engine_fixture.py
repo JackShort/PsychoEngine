@@ -89,7 +89,9 @@ class Project:
         return self.base
 
     def node(self, script, *params, env=None):
-        proc = subprocess.run(["node", ROOT/"tests"/script, *params],
+        """Run a script beside this file, or module source given as text."""
+        source = ["--input-type=module", "-e", script] if "\n" in script else [ROOT/"tests/plugins"/script]
+        proc = subprocess.run(["node", *source, *params],
                               env=env or self.env, text=True, capture_output=True,
                               cwd=ROOT, timeout=180)
         assert not proc.returncode, (proc.stdout[-1200:], proc.stderr[-4000:])

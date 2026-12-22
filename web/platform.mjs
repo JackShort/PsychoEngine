@@ -757,7 +757,7 @@ function receive({data:d}){
           recovered:!!storedSave.recovered,legacy:!!storedSave.legacy}
         lastSaved=storedSave.tick
       }
-      audio=new Mixer(audioConfig(game.play?.audio,presentation.audio),prefs,build,(str,ms)=>{caption=str;captionUntil=now()+(ms||2000)},d.audioModule,game.play?.plugins)
+      audio=new Mixer(audioConfig(game.play?.audio,presentation.audio),prefs,build,(str,ms)=>{caption=str;captionUntil=now()+(ms||2000)},d.audioModule,game.play?.plugins,game.budgets)
       {const mixer=audio;mixer.graphLoad?.then(()=>{if(mixer.occlusion)send('acoustics',{config:mixer.occlusion})})}
       prepareOutput()
       break

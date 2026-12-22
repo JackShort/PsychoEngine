@@ -394,7 +394,7 @@ impl Platform {
         let config = audio_config(&game["play"]["audio"], &presentation["audio"]);
         let reverb = audio::mixer::clamp(config["reverb"].as_f64().unwrap_or(0.19), 0., 1.) as f32;
         let output = Output::open(options.audio, reverb);
-        let mixer = Mixer::new(config, prefs.clone(), output.engine.clone(), library, &game["play"]["plugins"]);
+        let mixer = Mixer::new(config, prefs.clone(), output.engine.clone(), library, &game["play"]["plugins"], &game["budgets"]);
         let cursor_default = controls["cursor"].as_str().unwrap_or("visible").to_string();
         let cursor_preference = store.get(&format!("game.{game_id}.cursor-v1"));
         let mut cursor = Cursor::new((!options.scripted).then(|| window.clone()));

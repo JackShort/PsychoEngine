@@ -389,8 +389,10 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let compressed=gz(initial)?;
    initial_bytes+=compressed.len()as u64;
    let entry=json!({"path":"index.html","bytes":initial.len(),"transfer":compressed.len(),"gzipSha256":sha(&compressed),"sha256":sha(initial),"type":mime("index.html")});
-   let manifest=json!({"kind":"local-webgpu","schema":1,"wire":WIRE_FORMAT,"build":id,"project":p.game.id,"version":crate::VERSION,
+   let mut manifest=json!({"kind":"local-webgpu","schema":1,"wire":WIRE_FORMAT,"build":id,"project":p.game.id,"version":crate::VERSION,
        "renderer":if planar{"planar"}else{"spatial"},"entry":entry,"files":catalog,"presentation":p.ui["presentation"],"counts":scene["counts"],"gameplay":scene["module"],"scene":scene["world"]});
+   // The players hold cue, music and ambient files to the limits checked here.
+   if audio["files"].as_array().is_some_and(|f|!f.is_empty()){manifest["audioLimits"]=audio["limits"].clone();}
    let data=serde_json::to_vec(&manifest)?;
    initial_bytes+=gz(&data)?.len()as u64;
    let preferred=initial_bytes-savings;

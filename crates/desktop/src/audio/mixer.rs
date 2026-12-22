@@ -2,7 +2,7 @@
 //! timestamps cues, the device clock plays them, and seeking resets both.
 use super::engine::{BUSES, Clip, Engine, Envelope, Generator, Placement, Source, Voice, Wave};
 use super::graphs::{self, Graphs};
-use super::streamed::{Encoded, Playhead, STREAM_FILE, STREAM_TOTAL, stream_info};
+use super::streamed::{Encoded, Playhead, stream_info};
 use super::tables::{self, Layer};
 use crate::bundle::{Bundle, Pin, Reader};
 use serde_json::{Map, Value, json};
@@ -82,13 +82,33 @@ pub fn spatial(at: Option<[f64; 3]>, camera: Option<&Value>, range: f64) -> Plac
     }
 }
 
-pub const PCM_FILE: usize = 8 * 1024 * 1024;
-const DECODED_TOTAL: usize = 24 * 1024 * 1024;
+/// What the build's cue, music and ambient files may still use.
+struct Allowance {
+    files: usize,
+    file: usize,
+    seconds: usize,
+    decoded: usize,
+    stream_file: usize,
+    streams: usize,
+}
+impl Allowance {
+    /// The largest PCM file, and the largest stream, that still fits.
+    fn pcm(&self) -> usize {
+        self.file.min(self.decoded)
+    }
+    fn stream(&self) -> usize {
+        self.stream_file.min(self.streams)
+    }
+}
+
+fn over_budget(reason: String) -> String {
+    format!("Audio budget exceeded: {reason} (raise the audio limits in game.budgets.assets)")
+}
 
 /// The cooker accepts little-endian PCM16 RIFF. Keep its original frame
 /// count and rate so a loop boundary never loses a frame.
-pub fn decode_pcm(bytes: &[u8], remaining: usize) -> Result<Clip, String> {
-    if bytes.len() < 12 || bytes.len() > remaining.min(PCM_FILE) {
+pub fn decode_pcm(bytes: &[u8], remaining: usize, seconds: usize) -> Result<Clip, String> {
+    if bytes.len() < 12 {
         return Err("Invalid PCM size or budget".into());
     }
     let u16 = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]) as usize;
@@ -126,8 +146,14 @@ pub fn decode_pcm(bytes: &[u8], remaining: usize) -> Result<Clip, String> {
         return Err("Invalid PCM format".into());
     };
     let frames = size / (2 * channels);
-    if size % (2 * channels) != 0 || frames < 1 || frames > 180 * rate || size * 2 > remaining.min(DECODED_TOTAL) {
-        return Err("Invalid PCM frame count or decode budget".into());
+    if size % (2 * channels) != 0 || frames < 1 {
+        return Err("Invalid PCM frame count".into());
+    }
+    if frames > seconds.saturating_mul(rate) {
+        return Err(over_budget(format!("{} seconds, limit {seconds}", frames as f64 / rate as f64)));
+    }
+    if size * 2 > remaining {
+        return Err(over_budget(format!("{} decoded bytes, {remaining} left", size * 2)));
     }
     Ok(Clip {
         channels,
@@ -179,6 +205,9 @@ pub fn audio_config(base: &Value, overlay: &Value) -> Value {
 pub struct Library {
     reader: Reader,
     pins: BTreeMap<String, Pin>,
+    /// What the export checked its cue, music and ambient files against,
+    /// resolved from `game.budgets.assets`.
+    limits: Value,
 }
 impl Library {
     pub fn new(bundle: &Bundle) -> Self {
@@ -189,7 +218,19 @@ impl Library {
             .filter(|(name, _)| name.starts_with("audio/"))
             .filter_map(|(name, _)| Some((name.clone(), bundle.pin(name)?.clone())))
             .collect();
-        Self { reader: bundle.reader(), pins }
+        Self { reader: bundle.reader(), pins, limits: bundle.manifest["audioLimits"].clone() }
+    }
+    /// A limit the export does not state does not apply.
+    fn allowance(&self) -> Allowance {
+        let limit = |key: &str| self.limits[key].as_u64().map_or(usize::MAX, |v| v as usize);
+        Allowance {
+            files: limit("files"),
+            file: limit("fileBytes"),
+            seconds: limit("seconds"),
+            decoded: limit("decodedBytes"),
+            stream_file: limit("streamFileBytes"),
+            streams: limit("streamBytes"),
+        }
     }
     /// Bound sealed I/O before the codec is known. The loader then charges
     /// either its PCM or its stream allowance.
@@ -201,9 +242,32 @@ impl Library {
         let pin = self
             .pins
             .get(&name)
-            .filter(|p| p.bytes > 0 && p.bytes <= limit as u64)
-            .ok_or("Missing or oversized audio")?;
+            .filter(|p| p.bytes > 0)
+            .ok_or("Missing audio")?;
+        if pin.bytes as usize > limit {
+            return Err(over_budget(format!("{} bytes, limit {limit}", pin.bytes)));
+        }
         self.reader.read(&name, pin)
+    }
+}
+
+/// A continuous sound the game has going, whether or not it can be heard.
+pub struct Sustained {
+    pub cue: String,
+    pub instance: String,
+    pub event: Value,
+    pub tick: i64,
+    /// Where it was last placed, and at which tick.
+    at: Option<[f64; 3]>,
+    since: i64,
+    pub velocity: Option<[f64; 3]>,
+    pub obstruction: Option<Value>,
+}
+impl Sustained {
+    pub fn travel(&self, tick: i64) -> Option<[f64; 3]> {
+        let v = self.velocity.unwrap_or_default();
+        let seconds = (tick - self.since) as f64 / 60.;
+        self.at.map(|at| std::array::from_fn(|i| (at[i] + v[i] * seconds).clamp(-100000., 100000.)))
     }
 }
 
@@ -275,18 +339,24 @@ pub enum Decoded {
     Stream(Arc<Encoded>),
 }
 impl Decoded {
-    fn load(bytes: &[u8], remaining: &mut usize, streamed: &mut usize) -> Result<Self, String> {
-        match stream_info(bytes)? {
-            Some(_) if bytes.len() > *streamed => Err("Stream exceeds the stream budget".into()),
-            Some(stream) if stream.window > *remaining => Err("Stream exceeds the decode budget".into()),
+    fn load(bytes: &[u8], left: &mut Allowance) -> Result<Self, String> {
+        let stream = stream_info(bytes)?;
+        let limit = if stream.is_some() { left.stream() } else { left.pcm() };
+        if bytes.len() > limit {
+            return Err(over_budget(format!("{} bytes, limit {limit}", bytes.len())));
+        }
+        match stream {
+            Some(stream) if stream.window > left.decoded => {
+                Err(over_budget(format!("{} decoded bytes, {} left", stream.window, left.decoded)))
+            }
             Some(stream) => {
-                *remaining -= stream.window;
-                *streamed -= bytes.len();
+                left.decoded -= stream.window;
+                left.streams -= bytes.len();
                 Ok(Self::Stream(Arc::new(stream)))
             }
             None => {
-                let clip = decode_pcm(bytes, *remaining)?;
-                *remaining -= clip.frames * clip.channels * 4;
+                let clip = decode_pcm(bytes, left.decoded, left.seconds)?;
+                left.decoded -= clip.frames * clip.channels * 4;
                 Ok(Self::Clip(Arc::new(clip)))
             }
         }
@@ -328,6 +398,14 @@ pub struct Mixer {
     ambient: Vec<Value>,
     music: Value,
     waiting: Vec<(Option<String>, Value, f64)>,
+    /// The game starts a continuous sound once and expects it to last. These
+    /// are the ones it has going, oldest first, and its parameters.
+    sustained: Vec<Sustained>,
+    parameters: BTreeMap<String, (Value, i64)>,
+    /// The stream has missed some of that.
+    lagging: bool,
+    /// The phase a pause will return to.
+    paused_from: Option<String>,
     pub graphs: Option<Graphs>,
     graph_load: Option<Receiver<Result<graphs::Prepared, String>>>,
     graph_failure: Option<String>,
@@ -363,7 +441,7 @@ pub struct Counters {
 }
 
 impl Mixer {
-    pub fn new(config: Value, prefs: Value, engine: Arc<Mutex<Engine>>, library: Library, plugins: &Value) -> Self {
+    pub fn new(config: Value, prefs: Value, engine: Arc<Mutex<Engine>>, library: Library, plugins: &Value, budgets: &Value) -> Self {
         let limit = |key: &str, max: f64| clamp(config["voiceLimits"][key].as_f64().unwrap_or(max), 1., max) as usize;
         let ambient = match &config["ambient"] {
             Value::Array(list) => list.iter().map(options).take(4).collect(),
@@ -390,6 +468,10 @@ impl Mixer {
             seen: VecDeque::new(),
             last_cue: HashMap::new(),
             waiting: vec![],
+            sustained: vec![],
+            parameters: BTreeMap::new(),
+            lagging: false,
+            paused_from: None,
             graphs: None,
             graph_load: None,
             graph_failure: None,
@@ -410,7 +492,7 @@ impl Mixer {
             config,
         };
         if wants_graphs {
-            this.graph_load = Some(graphs::load(this.config.clone(), plugins, this.library.clone()));
+            this.graph_load = Some(graphs::load(this.config.clone(), plugins, budgets, this.library.clone()));
         }
         this.settings();
         this
@@ -432,17 +514,19 @@ impl Mixer {
                 ids.push(id.into());
             }
         }
-        ids.truncate(32);
+        let library = self.library.clone();
+        let mut left = library.allowance();
+        if ids.len() > left.files {
+            self.error(over_budget(format!("{} files past the limit of {}", ids.len() - left.files, left.files)));
+            ids.truncate(left.files);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         self.loading = Some(rx);
-        let library = self.library.clone();
         std::thread::spawn(move || {
-            let (mut remaining, mut streamed) = (DECODED_TOTAL, STREAM_TOTAL);
             for id in ids {
-                let limit = remaining.min(PCM_FILE).max(streamed.min(STREAM_FILE));
                 let decoded = library
-                    .sample_within(&id, limit)
-                    .and_then(|bytes| Decoded::load(&bytes, &mut remaining, &mut streamed));
+                    .sample_within(&id, left.pcm().max(left.stream()))
+                    .and_then(|bytes| Decoded::load(&bytes, &mut left));
                 if tx.send((id, decoded)).is_err() {
                     break;
                 }
@@ -476,7 +560,15 @@ impl Mixer {
                     }
                     self.graphs = Some(graphs);
                     let waiting = std::mem::take(&mut self.waiting);
+                    // Sounds missed while nothing was audible join with those that waited.
+                    let joins = self.running && self.lagging;
+                    if joins {
+                        self.rejoin(e);
+                    }
                     for (id, event, t) in &waiting {
+                        if joins && id.as_deref().is_none_or(|id| self.sustains(id)) {
+                            continue;
+                        }
                         self.graph_play(e, id.as_deref(), event, *t, true);
                     }
                     if let Some(graphs) = self.graphs.as_mut().filter(|_| !waiting.is_empty()) {
@@ -520,13 +612,25 @@ impl Mixer {
             }
             if !m.prefs.sound() {
                 m.stop(e, false);
+            } else if m.playing() && m.live && !m.running {
+                m.start_loops(e);
             }
         })
     }
     pub fn scene(&mut self, phase: &str, tick: u32) {
         self.with(|m, e| {
+            // Continuous sounds last through a pause, never into another run.
+            let hold = phase == "paused" && (m.playing() || m.paused_from.is_some());
+            let resume = tick > 0 && m.paused_from.as_deref() == Some(phase);
+            let from = m.paused_from.take().unwrap_or_else(|| m.phase.clone());
+            m.paused_from = hold.then_some(from);
             m.phase = phase.into();
             m.tick = tick;
+            if !hold && !resume {
+                m.sustained.clear();
+                m.parameters.clear();
+                m.lagging = false;
+            }
             if phase == "menu" || tick == 0 {
                 m.seen.clear();
                 m.last_cue.clear();
@@ -565,6 +669,7 @@ impl Mixer {
             g.reset(e);
         }
         self.waiting.clear();
+        self.lagging |= !(self.sustained.is_empty() && self.parameters.is_empty());
         if !keep_tail {
             let t = e.frame;
             e.duck.cancel(t);
@@ -879,9 +984,54 @@ impl Mixer {
         if startup && id.is_some_and(|id| !graphs.is_live(id)) && e.now() > when + 0.2 {
             graphs.drop_cue(self, id.unwrap_or_default(), "startupLate", event["tick"].as_u64().unwrap_or(self.tick as u64), true, None);
         } else {
-            graphs.play(self, e, id, event, when);
+            graphs.play(self, e, id, event, when, None);
         }
         self.graphs = Some(graphs);
+    }
+    fn sustains(&self, id: &str) -> bool {
+        let graph = match self.config["cues"].get(id) {
+            Some(def) => def["graph"].as_str().unwrap_or_default(),
+            None => id,
+        };
+        self.config["graphs"][graph]["continuous"] == true
+    }
+    /// Follow one start, stop, move or parameter of the game's continuous sounds.
+    fn track(&mut self, cue: Option<&str>, event: &Value) {
+        let tick = event["tick"].as_i64().unwrap_or(self.tick as i64);
+        let (at, velocity) = (vector(&event["at"]), vector(&event["velocity"]));
+        if let Some(cue) = cue {
+            let instance = event["instance"].as_str().unwrap_or(cue).to_string();
+            self.sustained.retain(|s| s.instance != instance);
+            if self.sustained.len() >= 1024 {
+                self.sustained.remove(0);
+            }
+            self.sustained.push(Sustained { cue: cue.into(), instance, event: event.clone(), tick, at, since: tick, velocity, obstruction: None });
+        } else if let Some(id) = event["stop"].as_str() {
+            self.sustained.retain(|s| s.instance != id);
+        } else if let Some(name) = event["parameter"].as_str() {
+            if self.config["parameters"].get(name).is_some() {
+                self.parameters.insert(name.into(), (event["value"].clone(), tick));
+            }
+        } else if let Some(s) = self.sustained.iter_mut().find(|s| s.at.is_some() && event["move"] == s.instance.as_str()) {
+            s.at = at.or(s.travel(tick));
+            s.velocity = velocity;
+            s.since = tick;
+        }
+        self.lagging |= !self.usable() || (self.graphs.is_none() && self.waiting.len() >= 32);
+    }
+    /// Bring the stream up to date with what it missed. Each sound joins where
+    /// the game has it now. One-shot cues that were missed stay missed.
+    fn rejoin(&mut self, e: &mut Engine) {
+        if !self.lagging {
+            return;
+        }
+        let Some(mut graphs) = self.graphs.take() else {
+            return;
+        };
+        self.lagging = false;
+        let (sounds, parameters) = (std::mem::take(&mut self.sustained), std::mem::take(&mut self.parameters));
+        graphs.rejoin(self, e, &sounds, &parameters);
+        (self.sustained, self.parameters, self.graphs) = (sounds, parameters, Some(graphs));
     }
     /// Play a cue by name from the UI or from a simulation event.
     pub fn play(&mut self, id: &str, event: &Value) {
@@ -895,6 +1045,9 @@ impl Mixer {
         let def = if self.config["cues"].get(id).is_some() { def } else { json!({"preset":id}) };
         if let Some(caption) = def["caption"].as_str() {
             self.captions.push((caption.into(), def["captionMs"].as_f64().unwrap_or(2000.)));
+        }
+        if self.wants_graphs && self.sustains(id) {
+            self.track(Some(id), event);
         }
         if !self.usable() {
             return;
@@ -1030,13 +1183,17 @@ impl Mixer {
                 self.last_cue.insert(kind.into(), event_tick);
             }
             let truthy = |v: &Value| !(v.is_null() || *v == false || *v == 0 || *v == "");
-            if truthy(&data["parameter"]) || truthy(&data["stop"]) {
-                if !self.wants_graphs || !self.usable() {
+            if truthy(&data["parameter"]) || truthy(&data["stop"]) || truthy(&data["move"]) {
+                if !self.wants_graphs {
                     continue;
                 }
                 let mut control = data.clone();
                 control["tick"] = json!(event_tick);
                 control["clockTick"] = json!(tick);
+                self.track(None, &control);
+                if !self.usable() {
+                    continue;
+                }
                 if self.graphs.is_some() {
                     self.graph_play(e, None, &control, now, false);
                 } else if self.graph_failure.is_some() || self.waiting.len() >= 32 {
@@ -1060,7 +1217,7 @@ impl Mixer {
                 continue;
             }
             let delta = (event_tick - tick) as f64 / 60.;
-            if delta < -0.2 {
+            if delta < -0.2 && (self.usable() || !self.sustains(cue)) {
                 self.counters.late += 1;
                 if let Some(mut g) = self.graphs.take() {
                     g.late(self, cue, event_tick.max(0) as u64);
@@ -1129,6 +1286,7 @@ impl Mixer {
             self.beat = (seconds / self.step).ceil() as u64;
             self.next = t + self.beat as f64 * self.step - seconds;
         }
+        self.rejoin(e);
     }
     pub fn add_bed(&mut self, id: u64, level: f64, rise: f64) {
         self.beds.push((id, level, rise));
@@ -1196,6 +1354,11 @@ impl Mixer {
     /// What that probe measured since the last update.
     pub fn acoustics(&mut self, rows: &Value) {
         self.with(|m, e| {
+            for row in rows.as_array().into_iter().flatten() {
+                if let Some(s) = m.sustained.iter_mut().find(|s| row["voice"] == s.instance.as_str()) {
+                    s.obstruction = Some(row["obstruction"].clone());
+                }
+            }
             if let (true, Some(g)) = (m.running && m.prefs.sound(), &m.graphs) {
                 g.obstruct(e, rows);
             }
@@ -1234,6 +1397,7 @@ impl Mixer {
                 "callbacks":e.callbacks,"reduction":e.reduction(),
                 "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(e.bus[i].value))).collect::<Map<String,Value>>(),
                 "master":e.master.value,"active":active,"files":ids,"decodedFiles":files,"streams":streams,
+                "sustained":m.sustained.iter().map(|s| &s.instance).collect::<Vec<_>>(),
                 "voiceLimits":{"tracked":m.budget.0,"active":m.budget.1},"virtual":m.parked.values().collect::<Vec<_>>(),
                 "virtualizations":m.counters.parkings,"promotions":m.counters.promotions,"stolen":m.counters.stolen,"realignments":m.counters.realignments,
                 "instances":m.instances.iter().filter_map(|(id,v)|{let v=m.active.iter().find(|x|x.id==*v)?;let c=v.cursor.as_ref()?;
@@ -1305,15 +1469,20 @@ mod tests {
     #[test]
     fn cooked_cues_validate_and_charge_both_budgets() {
         let mut bytes = flac();
-        let mut decoded = 2560 * 4;
-        let mut encoded = bytes.len() - 1;
-        assert!(Decoded::load(&bytes, &mut decoded, &mut encoded).is_err());
-        encoded += 1;
-        decoded -= 1;
-        assert!(Decoded::load(&bytes, &mut decoded, &mut encoded).is_err());
-        decoded += 1;
-        let Decoded::Stream(s) = Decoded::load(&bytes, &mut decoded, &mut encoded).unwrap() else { panic!("expected a stream") };
-        assert_eq!((decoded, encoded), (0, 0));
+        // The PCM limits do not apply to a stream.
+        let mut left =
+            Allowance { files: 1, file: 0, seconds: 0, decoded: 2560 * 4, stream_file: usize::MAX, streams: bytes.len() - 1 };
+        let refused = |left: &mut Allowance| Decoded::load(&bytes, left).err().unwrap().contains("game.budgets.assets");
+        assert!(refused(&mut left));
+        left.streams += 1;
+        left.stream_file = bytes.len() - 1;
+        assert!(refused(&mut left));
+        left.stream_file += 1;
+        left.decoded -= 1;
+        assert!(refused(&mut left));
+        left.decoded += 1;
+        let Decoded::Stream(s) = Decoded::load(&bytes, &mut left).unwrap() else { panic!("expected a stream") };
+        assert_eq!((left.decoded, left.streams), (0, 0));
         let mut reader = Playhead::new(s);
         for i in [2047, 2048, 2047, 2048, 2559, 0] {
             assert_eq!(reader.at(i), [if i < 2048 { 0.25 } else { -0.25 }; 2]);
@@ -1330,7 +1499,8 @@ mod tests {
             time::{Duration, Instant, SystemTime},
         };
 
-        // Both recordings fit on their own, but together exceed the PCM cap.
+        // Both recordings fit on their own, but together exceed the web profile's PCM cap.
+        const PCM_FILE: usize = 8 * 1024 * 1024;
         let blocks = (PCM_FILE / 1024 - 1) as u32;
         let mut ima = b"RIFF".to_vec();
         ima.extend((52 + blocks * 1024).to_le_bytes());
@@ -1363,7 +1533,7 @@ mod tests {
             "rain":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"read","type":"sample","file":"long","loop":true}]}
         },"cues":{"steps":{"file":"short"}}});
         let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null);
+        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null, &Value::Null);
         mixer.preload();
         mixer.scene("playing", 1);
         let start = Instant::now();
@@ -1397,7 +1567,7 @@ mod tests {
         let mut changed = lossless;
         changed[0] ^= 1;
         fs::write(dir.join("audio/short.wav"), changed).unwrap();
-        assert!(library.sample_within("short", STREAM_FILE).unwrap_err().contains("Content has changed"));
+        assert!(library.sample_within("short", usize::MAX).unwrap_err().contains("Content has changed"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1416,10 +1586,10 @@ mod tests {
     fn pcm16_keeps_its_frames_and_rate() {
         let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x22\x56\0\0\x88\x58\x01\0\x04\0\x10\0data\x08\0\0\0".to_vec();
         wav.extend_from_slice(&[0, 0x40, 0, 0xC0, 0xFF, 0x7F, 0, 0x80]);
-        let clip = decode_pcm(&wav, 1 << 20).unwrap();
+        let clip = decode_pcm(&wav, 1 << 20, 180).unwrap();
         assert_eq!((clip.channels, clip.rate, clip.frames), (2, 22050., 2));
         assert_eq!(clip.data, [0.5, -0.5, 32767. / 32768., -1.]);
-        assert!(decode_pcm(&wav[..40], 1 << 20).is_err());
+        assert!(decode_pcm(&wav[..40], 1 << 20, 180).is_err());
     }
     #[test]
     fn an_overlay_keeps_authored_file_cues() {

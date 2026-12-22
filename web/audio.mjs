@@ -112,12 +112,15 @@ export function spatial(at,camera,range=20){
   return {pan,gain:gain*(1-.14*behind),hz:1300+17400*Math.sqrt(gain)*(1-.78*behind)}
 }
 
+const UNLIMITED=Number.MAX_SAFE_INTEGER
 const sourceId=id=>typeof id==='string'&&/^[A-Za-z0-9][\w.-]{0,95}$/.test(id)
-export async function sealedSample(manifest,id,remaining,limit=Math.min(remaining,8388608)){
+const overBudget=reason=>Error(`Audio budget exceeded: ${reason} (raise the audio limits in game.budgets.assets)`)
+export async function sealedSample(manifest,id,limit){
   if(!sourceId(id))throw Error('Invalid audio asset identity')
   const name='audio/'+id+'.wav'
   const entry=manifest.files?.[name]
-  if(!entry||!(entry.bytes>0&&entry.bytes<=limit))throw Error('Missing or oversized audio')
+  if(!(entry?.bytes>0))throw Error('Missing audio')
+  if(entry.bytes>limit)throw overBudget(`${entry.bytes} bytes, limit ${limit}`)
   const res=await fetch(new URL(name,import.meta.url),{mode:'same-origin',redirect:'error'})
   if(!res.ok)throw Error('Audio unavailable')
   const bytes=await res.arrayBuffer()
@@ -129,9 +132,8 @@ export async function sealedSample(manifest,id,remaining,limit=Math.min(remainin
 // The cooker accepts little-endian PCM16 RIFF. Keep its original frame
 // count and rate. decodeAudioData would resample to the context clock and
 // can drop a frame on a loop boundary before playback even starts.
-export function decodePcm(bytes,remaining=24*1024*1024){
-  if(!Number.isSafeInteger(remaining)||bytes.byteLength<12||
-     bytes.byteLength>Math.min(remaining,8388608))throw Error('Invalid PCM size or budget')
+export function decodePcm(bytes,remaining=UNLIMITED,seconds=UNLIMITED){
+  if(!Number.isSafeInteger(remaining)||bytes.byteLength<12)throw Error('Invalid PCM size or budget')
   const d=new DataView(bytes),u16=i=>d.getUint16(i,true),u32=i=>d.getUint32(i,true)
   const end=u32(4)+8
   if(d.getUint32(0)!==0x52494646||d.getUint32(8)!==0x57415645||end>d.byteLength)
@@ -155,8 +157,9 @@ export function decodePcm(bytes,remaining=24*1024*1024){
     p+=n+(n&1)
   }
   const length=size/(2*channels)
-  if(!Number.isInteger(length)||length<1||length>180*rate||size*2>Math.min(remaining,24*1024*1024))
-    throw Error('Invalid PCM frame count or decode budget')
+  if(!Number.isInteger(length)||length<1)throw Error('Invalid PCM frame count')
+  if(length>seconds*rate)throw overBudget(`${length/rate} seconds, limit ${seconds}`)
+  if(size*2>remaining)throw overBudget(`${size*2} decoded bytes, ${remaining} left`)
   const data=new AudioBuffer({numberOfChannels:channels,length,sampleRate:rate})
   for(let ch=0;ch<channels;ch++){
     const out=data.getChannelData(ch)
@@ -169,7 +172,7 @@ export function decodePcm(bytes,remaining=24*1024*1024){
 // lossless RFC 9639 FLAC with a SEEKTABLE (2048-frame blocks). Each block
 // decodes alone, so the file stays encoded in memory and only the active
 // window is decoded at the original sample rate.
-const STREAM_FILE=24*1024*1024,STREAM_TOTAL=48*1024*1024,BLOCK=2041
+const BLOCK=2041
 const STEPS=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
   157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,
   1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,
@@ -209,7 +212,6 @@ function flacUtf8(bytes,state){
 }
 function flacInfo(bytes){
   const u8=new Uint8Array(bytes),d=new DataView(bytes)
-  if(d.byteLength>STREAM_FILE)throw Error('Invalid stream size')
   if(d.byteLength<42)throw Error('Truncated FLAC stream header')
   let pos=4,info=null,seekpoints=null,seen=0
   while(true){
@@ -411,7 +413,7 @@ export function streamInfo(bytes){
   if(d.byteLength>=4&&d.getUint32(0)===0x664c6143)return flacInfo(bytes)
   if(d.byteLength<24||d.getUint32(0)!==0x52494646||d.getUint32(8)!==0x57415645||
      d.getUint32(12)!==0x666d7420||u16(20)!==0x11)return null
-  if(d.byteLength<=60||d.byteLength>STREAM_FILE)throw Error('Invalid stream size')
+  if(d.byteLength<=60)throw Error('Invalid stream size')
   const channels=u16(22),rate=u32(24),frames=u32(48),size=u32(56)
   if(u32(16)!==20||channels<1||channels>2||rate<8000||rate>96000||u16(32)!==1024*channels||u16(34)!==4||
      u16(36)!==2||u16(38)!==BLOCK||d.getUint32(40)!==0x66616374||u32(44)!==4||d.getUint32(52)!==0x64617461)
@@ -475,7 +477,8 @@ export function audioConfig(base,overlay){
 }
 
 export class Mixer {
-  constructor(config,prefs,build,caption,module,plugins){
+  constructor(config,prefs,build,caption,module,plugins,budgets){
+    this.budgets=budgets
     this.plugins=plugins||{}
     this.config=config||{}
     this.prefs=prefs
@@ -498,6 +501,12 @@ export class Mixer {
     this.ambient=(Array.isArray(this.config.ambient)?this.config.ambient:[this.config.ambient]).map(options).slice(0,4)
     this.music=options(this.config.music)
     this.waiting=[]
+    // The game starts a continuous sound once and expects it to last. Keep
+    // those it has going, and its parameters, even while nothing is audible.
+    // `lagging` says the stream has missed some of that.
+    this.sustained=new Map()
+    this.parameters=new Map()
+    this.lagging=false
     if(this.config.graphs&&Object.keys(this.config.graphs).length){
       this.graphLoad=import('./audio-graphs.mjs').then(a=>a.prepare(this,module,spatial)).catch(e=>{
         this.graphFailure=String(e?.message||e)
@@ -512,29 +521,35 @@ export class Mixer {
     if(!globalThis.AudioBuffer)return this.graphLoad||Promise.resolve()
     return this.pendingLoad??=this.graphLoad?Promise.all([this.loadFiles(),this.graphLoad]):this.loadFiles()
   }
-  decodePcm(bytes,remaining){return decodePcm(bytes,remaining)}
+  decodePcm(bytes,remaining,seconds){return decodePcm(bytes,remaining,seconds)}
   async loadFiles(){
     const refs=[this.music,...this.ambient,...Object.values(this.config.cues||{}).map(options)]
-    const ids=[...new Set(refs.map(v=>v.file).filter(sourceId))].slice(0,32)
+    const ids=[...new Set(refs.map(v=>v.file).filter(sourceId))]
     if(!ids.length)return
-    let remaining=24*1024*1024,streamed=STREAM_TOTAL
     const res=await fetch(new URL('manifest.json',import.meta.url),{mode:'same-origin',redirect:'error'})
     const manifest=await res.json()
     if(!res.ok||manifest.build!==this.build||manifest.schema!==1)throw Error('Audio manifest mismatch')
+    // The export states the limits it checked these files against, resolved
+    // from game.budgets.assets. A limit it does not state does not apply.
+    const limit=key=>manifest.audioLimits?.[key]??UNLIMITED
+    let remaining=limit('decodedBytes'),streamed=limit('streamBytes')
+    const skipped=ids.splice(limit('files'))
+    if(skipped.length)this.error(overBudget(`${skipped.length} files past the limit of ${limit('files')}`).message)
     for(const id of ids){
       try{
         const bed=this.music.file===id||this.ambient.some(a=>a.file===id)
-        const limit=Math.max(Math.min(remaining,8388608),Math.min(streamed,STREAM_FILE))
-        const bytes=await sealedSample(manifest,id,remaining,limit)
-        const stream=streamInfo(bytes)
+        // Only the header tells a stream from PCM, so read within both allowances.
+        const pcm=Math.min(remaining,limit('fileBytes')),encoded=Math.min(streamed,limit('streamFileBytes'))
+        const bytes=await sealedSample(manifest,id,Math.max(pcm,encoded))
+        const stream=streamInfo(bytes),allowed=stream?encoded:pcm
+        if(bytes.byteLength>allowed)throw overBudget(`${bytes.byteLength} bytes, limit ${allowed}`)
         if(stream){
-          if(bytes.byteLength>Math.min(streamed,STREAM_FILE))throw Error('Stream exceeds the stream budget')
-          if(stream.window>remaining)throw Error('Stream exceeds the decode budget')
+          if(stream.window>remaining)throw overBudget(`${stream.window} decoded bytes, ${remaining} left`)
           this.streams.set(id,stream)
           remaining-=stream.window
           streamed-=bytes.byteLength
         }else{
-          const buffer=decodePcm(bytes,remaining)
+          const buffer=decodePcm(bytes,remaining,limit('seconds'))
           this.files.set(id,buffer)
           remaining-=buffer.length*buffer.numberOfChannels*4
         }
@@ -615,6 +630,7 @@ export class Mixer {
       this.placed[name].gain.setTargetAtTime(clamp(this.prefs[name]??1),t,.04)
     }
     if(!this.prefs.sound)this.stop(false,!!this.pausedFrom)
+    else if(this.playing&&!this.running&&this.ctx.state==='running')this.startLoops()
   }
   get playing(){return this.phase==='playing'||this.phase==='replay'}
   scene(phase,tick=0,seek=false){
@@ -625,6 +641,7 @@ export class Mixer {
     const from=this.pausedFrom||this.phase
     this.phase=phase;this.tick=tick
     if(seek||phase==='menu'||tick===0){this.seen.clear();this.lastCue.clear()}
+    if(!hold&&!resume){this.sustained.clear();this.parameters.clear();this.lagging=false}
     this.stop(phase==='result',hold||resume)
     if(hold||resume){
       this.pausedFrom=hold?from:null
@@ -646,6 +663,7 @@ export class Mixer {
       this.pausedFrom=null
       this.graphs?.reset()
       this.waiting.length=0
+      this.lagging||=this.sustained.size+this.parameters.size>0
     }
     if(this.ctx&&!keepTail){
       const t=this.ctx.currentTime
@@ -932,10 +950,46 @@ export class Mixer {
       }
     }
   }
+  get silent(){return !this.ctx||!this.prefs.sound}
+  sustains(id){
+    const graph=Object.hasOwn(this.config.cues||{},id)?options(this.config.cues[id]).graph:id
+    return Object.hasOwn(this.config.graphs||{},graph)&&this.config.graphs[graph]?.continuous===true
+  }
+  // Where a tracked sound, last placed at tick `s.since`, has moved to.
+  travel(s,tick){return s.at.map((x,i)=>clamp(x+(s.velocity?.[i]||0)*(tick-s.since)/60,-100000,100000))}
+  // Follow one start, stop, move or parameter of the game's continuous sounds.
+  track(cue,event){
+    const tick=event.tick??this.tick
+    if(cue!=null){
+      const instance=event.instance??cue
+      this.sustained.delete(instance)
+      if(this.sustained.size>=1024)this.sustained.delete(this.sustained.keys().next().value)
+      this.sustained.set(instance,{cue,event,tick,since:tick,at:vector(event.at)?event.at:null,velocity:event.velocity})
+    }else if(event.stop)this.sustained.delete(event.stop)
+    else if(event.parameter){
+      if(Object.hasOwn(this.config.parameters||{},event.parameter))this.parameters.set(event.parameter,{value:event.value,tick})
+    }else{
+      const s=this.sustained.get(event.move)
+      if(s?.at){
+        s.at=vector(event.at)?event.at:this.travel(s,tick)
+        s.velocity=event.velocity
+        s.since=tick
+      }
+    }
+    if(this.silent||!this.graphs&&this.waiting.length>=32)this.lagging=true
+  }
+  // Bring the stream up to date with what it missed. Each sound joins where
+  // the game has it now. One-shot cues that were missed stay missed.
+  rejoin(){
+    if(!this.lagging||!this.graphs)return
+    this.lagging=false
+    this.graphs.rejoin(this.sustained,this.parameters,this.tick)
+  }
   play(id,event={},when=0){
     const def=options(Object.hasOwn(this.config.cues||{},id)?this.config.cues[id]:id)
     if(def.caption)this.caption?.(def.caption,def.captionMs)
-    if(!this.ctx||!this.prefs.sound)return
+    if(this.graphLoad&&this.sustains(id))this.track(id,event)
+    if(this.silent)return
     if(this.graphLoad&&(def.graph||Object.hasOwn(this.config.graphs,id))){
       if(this.graphs)this.graphs.play(id,event,when)
       else if(this.graphFailure||this.waiting.length>=32)this.dropped++
@@ -1009,8 +1063,10 @@ export class Mixer {
         this.lastCue.set(e.kind,e.tick)
       }
       if(data?.parameter||data?.stop||data?.move){
-        if(!this.graphLoad||!this.ctx||!this.prefs.sound)continue
+        if(!this.graphLoad)continue
         const control={...data,tick:e.tick,clockTick:tick}
+        this.track(null,control)
+        if(this.silent)continue
         if(this.graphs)this.graphs.play(null,control,now)
         else if(this.graphFailure||this.waiting.length>=32)this.dropped++
         else this.waiting.push([null,control,now])
@@ -1023,7 +1079,7 @@ export class Mixer {
         continue
       }
       const delta=(e.tick-tick)/60
-      if(delta<-.2){this.late++;this.graphs?.late(data.cue,e.tick);continue}
+      if(delta<-.2&&!(this.silent&&this.sustains(data.cue))){this.late++;this.graphs?.late(data.cue,e.tick);continue}
       this.play(data.cue,{...data,tick:e.tick,clockTick:tick,voice:e.voice},now+clamp(.026+delta,.003,.26))
     }
   }
@@ -1031,7 +1087,13 @@ export class Mixer {
   // graphs are ready, when the bank places sounds in 3D.
   get occlusion(){return this.graphs?.stream?.wide?this.graphs.stream.config:null}
   // What that probe measured since the last update.
-  acoustics(rows){if(this.running&&this.prefs.sound)this.graphs?.obstruct(rows)}
+  acoustics(rows){
+    if(Array.isArray(rows))for(const {voice,obstruction} of rows){
+      const s=this.sustained.get(voice)
+      if(s)s.obstruction=obstruction
+    }
+    if(this.running&&this.prefs.sound)this.graphs?.obstruct(rows)
+  }
   texture(v,parts,t){
     const c=this.ctx
     for(const [i,[type,hz,level,pan,rate,depth]] of parts.entries()){
@@ -1084,6 +1146,7 @@ export class Mixer {
       this.beat=Math.ceil(seconds/this.step)
       this.next=t+this.beat*this.step-seconds
     }
+    this.rejoin()
   }
   update(tick,state){
     this.tick=tick
@@ -1121,6 +1184,7 @@ export class Mixer {
       buses:Object.fromEntries(buses.map(k=>[k,this.bus?.[k]?.gain.value])),
       active:[...this.active].map(v=>({name:v.name,bus:v.bus,gain:v.out.gain.value,pan:v.pan?.pan?.value,layers:v.sources.size})),
       files:[...this.files.keys()],decodedBytes:[...this.files.values()].reduce((n,a)=>n+a.numberOfChannels*a.length*4,0),
+      sustained:[...this.sustained.keys()],
       voiceLimits:this.budget,virtual:[...this.virtual.values()],virtualizations:this.virtualizations,
       promotions:this.promotions,stolen:this.stolen,
       realignments:this.realignments,instances:[...this.instances].map(([id,v])=>({id,cue:v.name,

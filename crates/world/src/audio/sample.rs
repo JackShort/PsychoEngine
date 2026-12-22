@@ -185,7 +185,50 @@ impl Bank {
         }
         ids.into_iter().map(str::to_owned).collect()
     }
-    pub(super) fn validate_sample_count(&self) -> Result<()> {
+    /// Hold sample files to a project's `game.budgets.assets`, before any is
+    /// bound. A bank is unconstrained until this is called.
+    pub fn limit_samples(&mut self, limits: crate::ResolvedAssetBudgets) -> Result<()> {
+        let count = self.sample_ids().len();
+        if count > limits.max_audio_files {
+            return Err(format!(
+                "audio graphs read {count} sample files, limit {} (raise game.budgets.assets.maxAudioFiles)",
+                limits.max_audio_files
+            ));
+        }
+        self.limits = limits;
+        Ok(())
+    }
+    /// PCM and streamed files have separate allowances, for each file and
+    /// for all of `bound` together.
+    fn check_budget(&self, id: &str, pcm: &Pcm, bound: &BTreeMap<&str, (usize, bool)>) -> Result<()> {
+        let l = &self.limits;
+        let (single, total, fields) = if pcm.is_stream() {
+            (l.max_file_bytes, l.max_audio_stream_bytes, ["maxFileBytes", "maxAudioStreamBytes"])
+        } else {
+            (l.max_audio_file_bytes, l.max_audio_decoded_bytes, ["maxAudioFileBytes", "maxAudioDecodedBytes"])
+        };
+        let size = pcm.encoded as u64;
+        if size > single {
+            return Err(format!(
+                "sample {id} is {size} bytes, limit {single} (raise game.budgets.assets.{})",
+                fields[0]
+            ));
+        }
+        let used = bound.values().filter(|(_, stream)| *stream == pcm.is_stream()).map(|(n, _)| *n as u64).sum::<u64>();
+        if used + size > total {
+            return Err(format!(
+                "{} sample files total {} bytes with {id}, limit {total} (raise game.budgets.assets.{})",
+                if pcm.is_stream() { "streamed" } else { "PCM" },
+                used + size,
+                fields[1]
+            ));
+        }
+        if !pcm.is_stream() && u64::from(pcm.frames) > u64::from(pcm.hz).saturating_mul(l.max_audio_seconds) {
+            return Err(format!(
+                "sample {id} exceeds {} seconds (raise game.budgets.assets.maxAudioSeconds)",
+                l.max_audio_seconds
+            ));
+        }
         Ok(())
     }
     pub(super) fn require_zone_irs(&self) -> Result<()> {
@@ -267,7 +310,7 @@ impl Bank {
             return Err(format!("unreferenced sample {id}"));
         }
         let pcm = Arc::new(Pcm::decode(data).map_err(|e| format!("sample {id}: {e}"))?);
-        let _ = &files;
+        self.check_budget(id, &pcm, &files)?;
         for &(_, start, end) in &pending_samples {
             let end = end.unwrap_or(pcm.frames);
             if start >= end || end > pcm.frames {
@@ -376,8 +419,11 @@ impl Bank {
             }
         }
         (!files.is_empty()).then(|| {
+            let l = &self.limits;
             json!({"ready":ready,"files":files,"bytes":bytes,
-            "limits":{"bytes":crate::budgets::UNLIMITED_BYTES,"streamBytes":crate::budgets::UNLIMITED_BYTES,"files":crate::budgets::UNLIMITED_COUNT,"seconds":crate::budgets::UNLIMITED_SECONDS,"streamSeconds":codec::MAX_SECONDS}})
+            "limits":{"bytes":l.max_audio_decoded_bytes,"fileBytes":l.max_audio_file_bytes,
+                "streamBytes":l.max_audio_stream_bytes,"streamFileBytes":l.max_file_bytes,
+                "files":l.max_audio_files,"seconds":l.max_audio_seconds,"streamSeconds":codec::MAX_SECONDS}})
         })
     }
 }
@@ -497,17 +543,22 @@ impl Head {
             a + t * (h + t * ((b - a) * 3. - h * 2. - k + t * ((a - b) * 2. + h + k)))
         };
 
-        self.position +=
-            (f64::from(rate) * f64::from(pitch) * f64::from(self.pcm.hz) * 1048576.).round() as u64;
-        if self.position >= self.span {
-            if self.looping {
-                self.wraps += self.position / self.span;
-                self.position %= self.span;
-            } else {
-                self.position = self.span;
-            }
-        }
+        self.skip(1, rate, pitch);
         out
+    }
+    /// Advance `n` output frames at a constant rate.
+    #[inline]
+    pub fn skip(&mut self, n: u32, rate: f32, pitch: f32) {
+        let step = (f64::from(rate) * f64::from(pitch) * f64::from(self.pcm.hz) * 1048576.).round() as u64;
+        let (to, span) = (u128::from(self.position) + u128::from(step) * u128::from(n), u128::from(self.span));
+        self.position = if to < span {
+            to as u64
+        } else if self.looping {
+            self.wraps += (to / span) as u64;
+            (to % span) as u64
+        } else {
+            self.span
+        };
     }
     pub fn describe(&self) -> Value {
         json!({"sourceRate":self.pcm.hz,"start":self.start,"end":self.start+self.size,

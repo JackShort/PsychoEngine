@@ -26,6 +26,86 @@ button:focus{background:#366852}
 """
 }
 
+# The exported player's sound bank must repeat the native clips and mix.
+WASM = """
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {join} from 'node:path'
+import {pathToFileURL} from 'node:url'
+const [base,reference,wav]=process.argv.slice(1)
+const {clips,config,mix,report}=JSON.parse(readFileSync(reference))
+const native=readFileSync(wav)
+const {SoundBank,initSync}=await import(pathToFileURL(join(base,'player.js')))
+initSync({module:readFileSync(join(base,'player_bg.wasm'))})
+const bank=new SoundBank(JSON.stringify(config))
+assert.throws(()=>bank.report(),/no completed mix/)
+for(const [id,expected] of Object.entries(clips)){
+  assert.equal(bank.clip(id).length,2*expected.frames)
+  assert.equal(JSON.parse(bank.clipInfo(id)).digest,expected.digest)
+}
+const pcm=bank.mix(JSON.stringify(mix)),audio=JSON.parse(bank.report())
+assert.equal(audio.digest,report.digest)
+assert.equal(audio.scheduled,report.scheduled)
+assert.equal(pcm.length,report.samples*2)
+pcm.forEach((v,i)=>{
+  const x=v*32768,rounded=Math.sign(x)*Math.floor(Math.abs(x)+.5)
+  assert.equal(Math.max(-32768,Math.min(32767,rounded))||0,native.readInt16LE(44+2*i))
+})
+console.log(JSON.stringify({graphs:Object.keys(clips).length,digest:audio.digest,frames:audio.samples}))
+"""
+
+# The exported page plays the same clips through a muted device.
+BROWSER = """
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {serve,openGPU,observe,delay} from './tests/runtime/harness.mjs'
+const [root,reference]=process.argv.slice(1)
+const {clips}=JSON.parse(readFileSync(reference))
+const server=await serve(root)
+let browser
+try{
+  browser=await openGPU({args:['--mute-audio']})
+  const page=await browser.newPage({viewport:{width:800,height:540}}),errors=observe(page),workers=[]
+  page.on('worker',w=>workers.push(w.url()))
+  await page.goto(server.url)
+  const wait=async(check,label)=>{
+    const stop=performance.now()+30000
+    let s
+    do{
+      s=await page.evaluate(async()=>(await import(document.querySelector('script[type=module]').src)).inspect())
+      const issue=s.failure||s.audio?.errors?.[0]||errors[0]
+      if(issue)throw Error(issue)
+      if(check(s))return s
+      await delay(30)
+    }while(performance.now()<stop)
+    throw Error('Timeout '+label+' '+JSON.stringify([s.phase,s.tick,s.audio]))
+  }
+  const {audio:menu}=await wait(s=>s.phase==='menu'&&s.ui.focus==='begin'&&s.audio?.graphs?.ready&&s.audio.files.length,'menu')
+  assert(workers.some(url=>url.endsWith('/audio-graphs.mjs')),'expected clips from a worker')
+  assert.deepEqual([menu.decodePolicy,menu.decodedRates,menu.decodedBytes],['source',[16000],16000])
+  assert.deepEqual(Object.fromEntries(menu.graphs.clips.map(c=>[c.id,c.digest])),
+    Object.fromEntries(Object.entries(clips).map(([id,c])=>[id,c.digest])))
+  await page.keyboard.press('Enter')
+  const start=await wait(s=>s.phase==='playing'&&s.audio.graphs.scheduled>0,'bell')
+  const first=start.audio.graphs.history.find(h=>h.cue==='bell')
+  assert.deepEqual([first.eventSample,first.bus,first.sourceClipped],[2520,'effects',0])
+  await page.keyboard.press('Space')
+  const {audio}=await wait(s=>s.audio.graphs.history.some(h=>h.cue==='answer')&&
+    s.audio.graphs.meters?.master?.peak>.00001,'reply')
+  const answer=audio.graphs.history.find(h=>h.cue==='answer')
+  assert.deepEqual([answer.graph,answer.bus,answer.pitch],['bell','ui',1.25])
+  assert.equal(audio.graphs.dropped,0)
+  assert.equal(audio.graphs.reverb?.zone,'hall')
+  assert(audio.graphs.active.some(v=>v.looping&&v.graph==='air'))
+  assert.equal(audio.graphs.meters.master.clipped,0)
+  assert.deepEqual(errors,[])
+  console.log(JSON.stringify({worker:true,scheduled:audio.graphs.scheduled,meter:audio.graphs.meters.master}))
+}finally{
+  await browser?.close()
+  await server.close()
+}
+"""
+
 
 def import_tone(project):
     # A quarter second of original, locally generated mono PCM.
@@ -153,10 +233,9 @@ def check(project, browser):
         pcm = project.temp/"reference.wav"
         pcm.write_bytes(raw)
         reference.write_text(json.dumps(dict(clips=clips,config=plan["source"],mix=mix,report=report)))
-        info["wasm"] = json.loads(project.node("audio_wasm.mjs", project.base, reference, pcm))
+        info["wasm"] = json.loads(project.node(WASM, project.base, reference, pcm))
         if browser:
-            info["browser"] = json.loads(project.node(
-                "audio_browser.mjs", project.dist, project.base, reference))
+            info["browser"] = json.loads(project.node(BROWSER, project.dist, reference).splitlines()[-1])
     dry = {"duration":0.04,"nodes":[{"id":"tone","type":"oscillator","hz":220}]}
     staged = call("audio.set", base=rev, id="draft", value=dry, requestKey="draft")
     assert call("audio.inspect", id="draft", source=True)["source"] == dry

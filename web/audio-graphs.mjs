@@ -21,7 +21,7 @@ function validTrigger(e,buses){
 // Resolve only identities requested by the validated Rust plans, including
 // any expanded DSP nodes. The same PCM16 bytes feed both execution paths.
 export const sampleLibraryVersion=1
-async function bindFiles(bank,plan,build,linked,samples){
+async function bindFiles(bank,plan,build,linked,samples,progress){
   const files=[]
   if(samples!=null){
     if(!(samples instanceof Map))throw Error('Expected a sample map')
@@ -36,29 +36,31 @@ async function bindFiles(bank,plan,build,linked,samples){
   const manifest=await res.json()
   if(!res.ok||manifest.build!==build||manifest.schema!==1)throw Error('Graph sample manifest mismatch')
   // The codec is known only after the file is read. Bound I/O by the
-  // combined allowances, then let the Wasm bank debit PCM and streams
-  // independently as it validates each file (including IRs).
+  // project's combined allowances, then let the Wasm bank debit PCM and
+  // streams independently as it validates each file (including IRs).
   const limits=plan.samples.limits
-  const streams=Math.min(limits.streamBytes??0,48*1024*1024)
-  let remaining=Math.min(limits.bytes,8388608)+streams
+  let remaining=limits.bytes+limits.streamBytes
+  const largest=Math.max(Math.min(limits.bytes,limits.fileBytes),Math.min(limits.streamBytes,limits.streamFileBytes))
   const graphs=Object.values(JSON.parse(linked).graphs)
   const streaming=new Set(graphs.filter(g=>g.continuous).flatMap(g=>
     g.nodes.filter(n=>n.type==='sample').map(n=>n.file)))
   for(const id of Object.keys(plan.samples.files)){
     const source=samples?.get(id)
-    const limit=Math.min(remaining,Math.max(8388608,Math.min(streams,24*1024*1024)))
-    if(source?.byteLength>limit)throw Error('Graph sample budget exceeded')
+    const limit=Math.min(remaining,largest)
+    const size=source?.byteLength??manifest.files?.['audio/'+id+'.wav']?.bytes
+    if(size>limit)throw Error(`Graph sample budget exceeded: ${id} is ${size} bytes, limit ${limit} (raise the audio limits in game.budgets.assets)`)
     // Keep one owned transferable buffer per stream, even for shared views.
-    const bytes=source?new Uint8Array(source):new Uint8Array(await sealedSample(manifest,id,remaining,limit))
+    const bytes=source?new Uint8Array(source):new Uint8Array(await sealedSample(manifest,id,limit))
     remaining-=bytes.byteLength
     bank.bindSample(id,bytes)
     if(streaming.has(id))files.push({id,bytes})
+    progress?.()
   }
   plan.samples=JSON.parse(bank.inspect()).samples
   return files
 }
 
-async function synthesize(config,module,libraries,build,samples){
+async function synthesize(config,module,libraries,build,samples,budgets,progress){
   const player=await import('./player.js')
   if(module)player.initSync({module})
   if(!player.SoundBank)throw Error('This player build does not include the sound graph runtime')
@@ -66,9 +68,10 @@ async function synthesize(config,module,libraries,build,samples){
   const linked=libraries&&Object.keys(libraries).length?player.SoundBank.link(raw,JSON.stringify(libraries)):raw
   const bank=new player.SoundBank(linked)
   try{
+    if(budgets)bank.limitSamples(JSON.stringify(budgets))
     const plan=JSON.parse(bank.inspect()),sources=[]
     if(plan.rate!==RATE||plan.samplesPerTick!==perTick)throw Error('Incompatible audio clock')
-    const files=await bindFiles(bank,plan,build,linked,samples)
+    const files=await bindFiles(bank,plan,build,linked,samples,progress)
     for(const graph of plan.graphs){
       if(graph.continuous)continue
       const pcm=bank.clip(graph.id)
@@ -84,9 +87,9 @@ async function synthesize(config,module,libraries,build,samples){
 
 if(typeof WorkerGlobalScope!=='undefined'&&self instanceof WorkerGlobalScope&&self.name===workerName){
   self.addEventListener('message',async event=>{
-    const {module,config,libraries,build,samples}=event.data
+    const {module,config,libraries,build,samples,budgets}=event.data
     try{
-      const result=await synthesize(config,module,libraries,build,samples)
+      const result=await synthesize(config,module,libraries,build,samples,budgets,()=>self.postMessage({progress:true}))
       const buffers=result.sources.map(v=>v.pcm.buffer)
       for(const file of result.files)buffers.push(file.bytes.buffer)
       if(result.impulse)buffers.push(result.impulse.buffer)
@@ -95,21 +98,24 @@ if(typeof WorkerGlobalScope!=='undefined'&&self instanceof WorkerGlobalScope&&se
   },{once:true})
 }
 
-function load(config,module,libraries,build,samples){
-  if(!module||!globalThis.Worker)return synthesize(config,module,libraries,build,samples)
+function load(config,module,libraries,build,samples,budgets){
+  if(!module||!globalThis.Worker)return synthesize(config,module,libraries,build,samples,budgets)
   return new Promise((resolve,reject)=>{
     const worker=new Worker(new URL('./audio-graphs.mjs',import.meta.url),{type:'module',name:workerName})
-    const timer=setTimeout(()=>finish(null,'sound graph worker timeout'),20000)
+    // Bounds a stall, not the whole bank: each finished file restarts it.
+    let timer
+    const watch=()=>{clearTimeout(timer);timer=setTimeout(()=>finish(null,'sound graph worker timeout'),20000)}
+    watch()
     function finish(data,error){
       clearTimeout(timer)
       worker.terminate()
       if(error)reject(Error(error))
       else resolve(data)
     }
-    worker.onmessage=({data})=>finish(data,data.error)
+    worker.onmessage=({data})=>data.progress?watch():finish(data,data.error)
     worker.onerror=e=>{e.preventDefault();finish(null,e.message||'sound graph worker failed')}
     worker.onmessageerror=()=>finish(null,'sound graph transfer failed')
-    try{worker.postMessage({config,module,libraries,build,samples})}catch(e){finish(null,errorText(e))}
+    try{worker.postMessage({config,module,libraries,build,samples,budgets})}catch(e){finish(null,errorText(e))}
   })
 }
 
@@ -281,10 +287,10 @@ class Continuous{
     if(camera.up)listener.up=camera.up
     this.queue({sample:Math.max(at,Math.round(time*RATE)),listener})
   }
-  submit(cue,e,time){
+  submit(cue,e,time,elapsed){
     const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move}=e
     // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
-    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move})
+    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move,elapsed})
   }
   async bake(ctx){
     if(!this.offline||!this.pending.length)return
@@ -455,11 +461,13 @@ class Sources{
     return true
   }
 
-  play(cue,event,when){
+  // `elapsed` source samples of a continuous sound or parameter change have
+  // already passed. Only `rejoin` starts one part way through.
+  play(cue,event,when,elapsed){
     const m=this.m,bindings=this.plan.bindings
     const tick=event.tick??m.tick
     if(cue==null){
-      if(this.stream)this.stream.submit(null,event,this.time(event,m.ctx.currentTime,when))
+      if(this.stream)this.stream.submit(null,event,this.time(event,m.ctx.currentTime,when),elapsed)
       return
     }
     if(!has(bindings,cue))return this.drop(cue,'unknownGraph',tick)
@@ -478,7 +486,7 @@ class Sources{
     if(placed||this.stream?.live.has(def.graph)){
       const t=this.time(event,m.ctx.currentTime,when)
       const instance=placed?event.voice:event.instance??cue
-      this.stream.submit(cue,placed?{...event,instance}:event,t)
+      this.stream.submit(cue,placed?{...event,instance}:event,t,placed?undefined:elapsed)
       if(instance!=null){
         if(this.starts.size>=512)this.starts.delete(this.starts.keys().next().value)
         this.starts.delete(instance)
@@ -550,6 +558,26 @@ class Sources{
       this.stream.queue({sample:Math.round(Math.max(now,this.starts.get(voice)??0)*RATE),instance:voice,obstruction})
     }
   }
+  // Start the stream again from what the game has going: `parameters` as
+  // {value,tick}, then `sounds` by instance, each as far in as it has reached
+  // at `tick`. One from a later tick belongs to a timeline the game has left.
+  rejoin(sounds,parameters,tick){
+    if(!this.stream||this.offline)return
+    const now=this.m.ctx.currentTime,clock={tick,clockTick:tick}
+    const since=(from,offset=0)=>Math.max(0,(tick-from)*perTick-offset)
+    this.stream.reset()
+    this.starts.clear()
+    for(const [parameter,p] of parameters)if(p.tick<=tick)this.play(null,{parameter,value:p.value,...clock},now,since(p.tick))
+    const rows=[]
+    for(const [instance,s] of sounds){
+      if(s.tick>tick)continue
+      const {id,offsetSamples,...event}=s.event
+      if(this.stream.wide&&s.at)event.at=this.m.travel(s,tick),event.velocity=s.velocity
+      this.play(s.cue,{...event,instance,...clock},now,since(s.tick,offsetSamples))
+      if(s.obstruction)rows.push({voice:instance,obstruction:s.obstruction})
+    }
+    this.obstruct(rows)
+  }
   startLoops(t){
     const m=this.m
     for(const {name,binding:b,rise} of this.plan.loops){
@@ -585,7 +613,7 @@ export async function prepare(mixer,module,spatial,samples=null){
     if(!p.grants?.includes('audio.dsp'))throw Error('Missing audio.dsp grant for '+id)
     return [[id,p.manifest.dsp]]
   }))
-  const bank=await load(mixer.config,module,libraries,mixer.build,samples)
+  const bank=await load(mixer.config,module,libraries,mixer.build,samples,mixer.budgets)
   const result=new Sources(mixer,bank,performance.now()-start,spatial,module)
   if(mixer.ctx)result.bind(mixer.ctx)
   if(mixer.pausedFrom)result.pause(true)
@@ -594,7 +622,12 @@ export async function prepare(mixer,module,spatial,samples=null){
     result.startLoops(mixer.ctx.currentTime+.009)
     mixer.tension=-1
   }
-  for(const [id,event,t] of mixer.waiting.splice(0)){
+  const waiting=mixer.waiting.splice(0)
+  // Sounds missed while nothing was audible join with those that waited.
+  const joins=mixer.running&&mixer.lagging
+  if(joins)mixer.rejoin()
+  for(const [id,event,t] of waiting){
+    if(joins&&(id==null||mixer.sustains(id)))continue
     if(id!=null&&!result.stream?.live.has(bank.plan.bindings[id]?.graph)&&mixer.ctx.currentTime>t+.2)result.drop(id,'startupLate',event.tick??mixer.tick)
     else result.play(id,event,t)
   }

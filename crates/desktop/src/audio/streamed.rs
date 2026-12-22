@@ -4,10 +4,6 @@
 use std::sync::Arc;
 use world::audio::codec::{self, StreamAsset};
 
-/// The largest streamed file, and all streamed files together.
-pub const STREAM_FILE: usize = 24 * 1024 * 1024;
-pub const STREAM_TOTAL: usize = 48 * 1024 * 1024;
-
 pub struct Encoded {
     pub asset: StreamAsset,
     pub channels: usize,
@@ -19,9 +15,6 @@ pub struct Encoded {
 
 /// None for plain PCM. The extension is .wav for both cooked stream formats.
 pub fn stream_info(bytes: &[u8]) -> Result<Option<Encoded>, String> {
-    if bytes.len() > STREAM_FILE {
-        return Err("Invalid stream size".into());
-    }
     let Some(asset) = codec::parse_stream(bytes)? else {
         return Ok(None);
     };
@@ -248,9 +241,6 @@ mod tests {
         ] {
             assert!(stream_info(&bad).is_err());
         }
-        let mut huge = file.clone();
-        huge.resize(STREAM_FILE + 1, 0);
-        assert!(stream_info(&huge).is_err());
-        assert!(super::super::mixer::decode_pcm(&file, 1 << 24).is_err());
+        assert!(super::super::mixer::decode_pcm(&file, 1 << 24, 180).is_err());
     }
 }

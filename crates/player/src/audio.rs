@@ -58,6 +58,13 @@ impl SoundBank {
     pub fn inspect(&self) -> String {
         self.bank.inspect().to_string()
     }
+    /// Apply a project's `game.budgets` to the sample files bound after this.
+    #[wasm_bindgen(js_name=limitSamples)]
+    pub fn limit_samples(&mut self, budgets: &str) -> JsResult<()> {
+        let budgets: world::Budgets = world::parse_json(budgets).map_err(err)?;
+        let limits = budgets.resolve().map_err(err)?.assets;
+        self.bank.limit_samples(limits).map_err(err)
+    }
     /// Bind verified bytes once to the immutable named plans. The transport
     /// clock and currently prepared stream retain their identity.
     #[wasm_bindgen(js_name=bindSample)]

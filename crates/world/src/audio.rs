@@ -40,12 +40,14 @@ pub use mix::{Drop, Listener, Mix, Report, Request, SourceWindow, Trigger, Voice
 pub const RATE: u32 = 48000;
 pub const TICK: u32 = RATE / crate::HZ;
 pub const MAX_VOICES: usize = 4096;
-pub const MAX_GRAPHS: usize = usize::MAX / 2;
+// Stand-ins for "no limit". Reports carry them through JavaScript, so they stay
+// within the integers it holds exactly, and are the same in Wasm and native code.
+pub const MAX_GRAPHS: usize = crate::budgets::UNLIMITED_COUNT;
 pub const MAX_SAMPLES: u32 = u32::MAX / 2;
-pub const MAX_NODES: usize = usize::MAX / 2;
+pub const MAX_NODES: usize = crate::budgets::UNLIMITED_COUNT;
 pub const MAX_FRAMES: u32 = u32::MAX / 2;
-pub const MAX_WORK: u64 = u64::MAX / 2;
-pub const MAX_EVENTS: usize = usize::MAX / 2;
+pub const MAX_WORK: u64 = (1 << 53) - 1;
+pub const MAX_EVENTS: usize = crate::budgets::UNLIMITED_COUNT;
 
 const _: () = assert!(RATE.is_multiple_of(crate::HZ));
 const HZ: f32 = RATE as f32;

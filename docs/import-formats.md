@@ -118,7 +118,7 @@ cargo test --locked -p engine --lib ktx
 
 ## Streamed long audio
 
-A sound imported whole must fit 180 seconds and 8 MiB, because the player decodes it into memory before it plays. For long music, dialogue, ambience or high-fidelity recordings, import with `settings.stream:true` on `asset.import`, `media.import` or `fab.import` (lifting the 90-second whole-sound trim cap on `media.import` and `fab.import`). The file is decoded in independent blocks at import and again at playback, and is never held as whole PCM on either side.
+The player decodes a sound imported whole into memory before it plays: a minute of 48 kHz stereo takes 22 MiB. A project can limit such files in `game.budgets.assets`. For long music, dialogue, ambience or high-fidelity recordings, import with `settings.stream:true` on `asset.import`, `media.import` or `fab.import` (lifting the 90-second whole-sound trim cap on `media.import` and `fab.import`). The file is decoded in independent blocks at import and again at playback, and is never held as whole PCM on either side.
 
 ```js
 const result = await call("asset.import", {
@@ -139,13 +139,13 @@ A streamed asset works uniformly across `play.audio`: as looping `music` / `ambi
 
 The report gives `codec`, `rate`, `channels`, `frames`, `seconds`, `blocks`, `encodedBytes`, `sourceBytes`, `peakBeforeClipping`, and `sourceChannels` / `folded:true` when a multi-channel source was folded down. `audio.inspect.files` marks the row with `stream:true`, reports `codec`, and adds `streamBytes` and the stream limits.
 
-Limits: a cooked stream is at most 24 MiB, the size of any stored asset. In IMA ADPCM that is about 8 minutes 42 seconds of 48 kHz stereo (9 minutes 28 seconds at 44.1 kHz, twice as long in mono); in lossless FLAC capacity depends on signal compressibility (typically 3–5 minutes of 48 kHz stereo). A source that exceeds 24 MiB fails with an actionable error. All streams of one game share 48 MiB, and each counts three seconds of decoded samples against the 24 MiB decode budget.
+Limits: by default the size of a cooked stream is not limited. A project can set `game.budgets.assets.maxFileBytes`, 24 MiB in the `web` profile. In IMA ADPCM that is about 8 minutes 42 seconds of 48 kHz stereo (9 minutes 28 seconds at 44.1 kHz, twice as long in mono); in lossless FLAC capacity depends on signal compressibility (typically 3–5 minutes of 48 kHz stereo). A source that exceeds 24 MiB fails with an actionable error. A project can limit all its streams together with `game.budgets.assets.maxAudioStreamBytes` (48 MiB in the `web` profile). Each stream counts three seconds of decoded samples against `maxAudioDecodedBytes`.
 
 Before decoding, every `RIFF....WAVE` header in the source is walked the way the decoder will walk it. The decoder picks a container by its content, not by the file's name, so this happens whatever the source is called, and `media.import` and `fab.import` do the same for their sounds. A header is refused if it states a sample rate of 0, holds ADPCM samples, has more than 4,096 chunks before its samples, has chunk sizes adding up to more than 4 GiB, or has an INFO entry that runs past the end of the file. A source with more than 16 such headers is also refused.
 
 The decoding itself runs in a child process. `media.import`, `fab.import` and a streamed import start the running engine binary again with the internal argument `__audio`, pass it the sound or its path on standard input and read the result back. The decoders come from symphonia 0.5.5, which panics on some damaged Ogg Vorbis setup headers and packets, and a release build aborts on any panic, so in the child a panic ends only the child. The import then fails with `the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read`. Errors the decoder reports itself, such as an unreadable or unsupported file, come back unchanged.
 
-Remaining limits: sources with more than 8 channels are refused, lossless FLAC streams are stored at 16-bit depth, and live browser `AudioWorklet` graphs transfer up to 8 MiB per continuous `sample` file through `web/audio-graphs.mjs`.
+Remaining limits: sources with more than 8 channels are refused, and lossless FLAC streams are stored at 16-bit depth. A `sample` file in a sound graph follows [the limits in `game.budgets.assets`](sample-reader.md#clocks-and-limits).
 
 ```sh
 cargo test --locked -p engine --lib audio::stream
