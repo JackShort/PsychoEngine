@@ -287,6 +287,8 @@ pub fn valley_instanced(project:&world::Project,compact:bool,models:&mut [crate:
     let t=project.game.terrain();
     if t.form==world::Landform::Void{return g}
     let water=world::plugin::services::static_water_field(project,None);
+    // The player draws a landscape and its plants around the camera.
+    if t.landscape.is_some(){return g}
     if let Some(patch)=&t.cell_patch{return cells::ground(t,patch,&*water)}
     let mut d=Dice::new(if t.legacy(){env.terrain_seed}else{t.seed});
     for j in -4i32..4{for i in -4i32..4{

@@ -12,7 +12,7 @@ pub mod refinement;
 pub mod visual;
 pub mod trace;
 pub mod landscape;
-mod cover;
+pub mod cover;
 pub mod cloth;
 #[cfg(feature="cook")]
 pub mod props;

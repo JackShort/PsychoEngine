@@ -1550,6 +1550,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
            ground=mix_ground(ground,variant_tile,amount);
        }
+       /*OE_LAND_PAINT*/
        if layer.y>0u{
            let path=select(v.uv.x*.79,paths(p+(broad.rg-.5)*.61),f.land.w>.5);
            let weight=1.-smoothstep(.05,1.08,path+(broad.r-.5)*.65+(medium.a-.5)*.47);
@@ -1958,7 +1959,13 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
                // smearing the lighting at the last cell over distant objects.
                let cell=(p-f.grid0.xyz)/grid_spacing(0u);
                let edge=min(cell,vec3f(f.dims0.xyz)-1.-cell);
-               let outside=sat(-min(edge.x,min(edge.y,edge.z))*.66);
+               var outside=sat(-min(edge.x,min(edge.y,edge.z))*.66);
+               // Open country shows the grid's border and its steps, so there the
+               // field gives way to the sky around the focus instead.
+               if f.grid_params.z>0.{
+                   let middle=f.grid1.xz+.5*f.grid1.w*vec2f(f.dims1.xz);
+                   outside=max(outside,smoothstep(.4,1.,distance(p.xz,middle)/f.grid_params.z));
+               }
                if outside>=1.{
                    // Once fully outside both grids the clamped field has zero
                    // weight. Avoid reading 8 neighboring probes per fragment.

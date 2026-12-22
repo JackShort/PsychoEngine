@@ -167,6 +167,8 @@ impl Materials{
     }
     /// The slot of a level surface by its asset ID.
     pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
+    /// The slot and the mean colour of a level surface.
+    pub fn surface(&self,id:&str)->Option<(u32,[f32;3])>{self.names.get(id).copied()}
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..=MAX_LAYERS are the one-based slot numbers.
     /// Terrain entries that name a `MaterialAsset` or `MaterialInstance`

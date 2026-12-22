@@ -43,7 +43,7 @@ struct Frame {
     old_grid1: vec4f,
     dims0: vec4u,     // dimensions, cell count
     dims1: vec4u,
-    grid_params: vec4f, // height spacing coarse, fine, shift, output transfer
+    grid_params: vec4f, // height spacing coarse, fine, reach of the coarse grid on a landscape or 0, output transfer
     counts: vec4u,    // clusters, bvh nodes, lights, frame
     settings: vec4u,  // compact, reset, debug view, GI mode
     trace: vec4u,     // probes, rays, refresh modulus, invalidate

@@ -24,6 +24,9 @@ pub(super) struct Demand {
     /// (`Rgba16Uint`, 8 B/sample) for clean SSR replacement & near-field SSGI
     /// in tile memory without disabling TBDR Early-Z/HSR.
     pub indirect: bool,
+    /// A level's ground is a landscape, drawn by land.rs. Other games link
+    /// the same shader as before.
+    pub land: bool,
 }
 
 /// Attachment formats for every combination of the optional signals, in the
@@ -77,6 +80,14 @@ pub fn holds_skin(models: &art::visual::Catalog, project: &world::Project) -> bo
     models.models.iter().any(cooked) || project.scene.entities.iter().any(|e| e.components.visual.as_ref().is_some_and(layered))
 }
 
+/// Two of four pixels ask for the strongest painted layer.
+const LAND_TILE: &str = "var top=0u;
+    for(var k=1u;k<4u;k++){if land_paint[k]>land_paint[top]{top=k;}}
+    if land_slots[top]>0u&&(land_paint[top]>.5||role==1u&&land_paint[top]>.02)&&role<2u{
+        let turned=select(p,vec2f(p.y,-p.x),(top&1u)!=0u);
+        code=virtual_round(land_slots[top]-1u,turned*land_rates[top],footprint*land_rates[top]);
+        if code!=0u{return code;}
+    }";
 impl Demand {
     /// Enable `deformation.wgsl` shader linking for live presentation cloth/groom
     /// simulation and native `VertexDeform` plugins without changing MRT attachment layouts.
@@ -105,6 +116,16 @@ impl Demand {
             && self.bytes() + 8 * self.scatter as usize + 4 * self.feedback as usize + 8 <= SAMPLE_BYTES;
         self
     }
+    pub fn with_land(mut self, held: bool) -> Self {
+        self.land = held;
+        self
+    }
+    /// Whether any level of the game has a landscape.
+    pub fn holds_land(project: &world::Project) -> bool {
+        project.game.terrain().landscape.is_some()
+            || world::levels::config(project)
+                .is_some_and(|c| c.scenes.values().any(|d| d.terrain.as_ref().is_some_and(|t| t.landscape.is_some())))
+    }
     /// Colour, motion and optional signals. WebGPU counts eight bytes for
     /// the four that a normal is stored in.
     fn bytes(&self) -> usize {
@@ -126,6 +147,14 @@ impl Demand {
     pub fn link(&self, source: String) -> String {
         let source = if self.presentation_sim {
             world::graphics::deformation::link(source)
+        } else {
+            source
+        };
+        let source = if self.land {
+            [&source, include_str!("shaders/land.wgsl")]
+                .join("\n")
+                .replace("/*OE_LAND_PAINT*/", "if any(land_paint>vec4f(0.)){ground=land_painted(ground,p,warp,footprint);}")
+                .replace("/*OE_LAND_TILE*/", LAND_TILE)
         } else {
             source
         };
@@ -343,6 +372,34 @@ mod tests {
         Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(code)));
+    }
+
+    /// Pipelines are made on a graphics card only, so check here that a
+    /// landscape's shader links with everything a game can add to it.
+    #[test]
+    fn a_landscape_links_with_every_signal() {
+        for bits in 0..32u32 {
+            let on = |k: u32| bits >> k & 1 != 0;
+            let demand = Demand { ids: on(0), normals: on(1), ..Default::default() }
+                .with_land(true)
+                .with_presentation_sim(on(2))
+                .with_feedback(on(3))
+                .with_indirect(on(4));
+            let source = crate::materials::link(include_str!("shaders/main.wgsl").into(), on(4));
+            let source = demand.link(crate::materials::link_virtual(source, demand.feedback));
+            assert!(!source.contains("/*OE_LAND"));
+            let code = crate::gpu::shader_source::link(&source, true);
+            valid(&code);
+            // Models, scenery and the sky keep the bindings they had.
+            let module = naga::front::wgsl::parse_str(&code).unwrap();
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+            for (i, entry) in module.entry_points.iter().enumerate() {
+                let reads = module.global_variables.iter().any(|(handle, v)| {
+                    v.binding.is_some_and(|b| matches!(b.binding, 54 | 55)) && !info.get_entry_point(i)[handle].is_empty()
+                });
+                assert!(!reads || entry.name.starts_with("land_"), "{} reads the landscape", entry.name);
+            }
+        }
     }
 
     #[test]

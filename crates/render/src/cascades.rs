@@ -63,6 +63,14 @@ impl Frustum {
         let d = self.abs_x * e.x + self.abs_y * e.y + self.abs_z * e.z;
         p.x.abs() <= 1.0 + d.x && p.y.abs() <= 1.0 + d.y && p.z + d.z >= 0.0 && p.z - d.z <= 1.0
     }
+    /// The same test without the near plane. Ground between the sun and the
+    /// box still casts into it, flattened onto that plane.
+    pub fn reaches_aabb(&self, lo: Vec3, hi: Vec3) -> bool {
+        let e = (hi - lo) * 0.5;
+        let p = self.clip.transform_point3((lo + hi) * 0.5);
+        let d = self.abs_x * e.x + self.abs_y * e.y + self.abs_z * e.z;
+        self.active && p.x.abs() <= 1.0 + d.x && p.y.abs() <= 1.0 + d.y && p.z - d.z <= 1.0
+    }
     /// Conservative world-space sphere test against `[-1, 1] x [-1, 1] x [0, 1]`.
     #[inline]
     pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {

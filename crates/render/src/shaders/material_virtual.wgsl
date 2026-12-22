@@ -183,6 +183,7 @@ fn virtual_ground(v:Varying,role:u32,dx:vec3f,dy:vec3f)->u32{
     let p=v.p.xz;
     let footprint=max(length(dx.xz),length(dy.xz));
     var code=0u;
+    /*OE_LAND_TILE*/
     if role==1u&&layer.z>0u{ code=virtual_round(layer.z-1u,vec2f(p.y,-p.x)*scale.z,footprint*scale.z); }
     if role==2u&&layer.y>0u{ code=virtual_round(layer.y-1u,p*scale.y,footprint*scale.y); }
     if role==3u{

@@ -274,17 +274,41 @@ pub struct Transport{
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
- pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
+ pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],coarse_layers:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
  pub reflection_map:Image,pub reflection_write:w::TextureView,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
  water_field:Option<Box<dyn world::plugin::services::WaterField>>,
  /// The traced rows as ray-query structures, where the device traces in hardware.
  #[cfg(not(target_arch="wasm32"))]pub hardware:Option<crate::ray_query::Scene>,
 }
 fn dim(w:u32,h:u32)->[u32;4]{[w,h,w,w*h*w]}
+/// Metres between coarse probes, along the ground and upward.
+fn coarse_step(compact:bool)->[f32;2]{if compact{[6.6,2.63]}else{[4.91,2.16]}}
+/// Height of the lowest coarse probes and metres between their layers. On a
+/// landscape they span all its ground within their square, so a slope is
+/// inside from its foot to its top. Probes that this puts below higher ground
+/// are lifted onto it (`relocate` in probes.wgsl).
+fn coarse_layers(t:&world::Terrain,center:[f32;2],[across,layers]:[u32;2],compact:bool)->[f32;2]{
+   let [size,layer]=coarse_step(compact);
+   if t.landscape.is_none(){return [0.,layer]}
+   const STEPS:i32=16;
+   let half=0.5*(across-1)as f32*size;
+   let at=|k:i32|half*(2*k-STEPS)as f32/STEPS as f32;
+   let (low,high)=(0..=STEPS).flat_map(|j|(0..=STEPS).map(move|i|(i,j)))
+      .map(|(i,j)|t.height(center[0]+at(i),center[1]+at(j)))
+      .fold((f32::INFINITY,f32::NEG_INFINITY),|(a,b),y|(a.min(y),b.max(y)));
+   let base=(low/layer).floor()*layer;
+   // Four metres above the highest ground still lie between two layers.
+   [base,layer.max((high+4.-base)/(layers-1)as f32)]
+}
 fn sample_terrain(t:&world::Terrain,water_y:f32,water_field:Option<&dyn world::plugin::services::WaterField>,ox:f32,oz:f32)->Vec<f32>{
    let mut terrain=Vec::with_capacity(if t.surfaces.is_some(){2*129*129}else{129*129});
+   let (lo,hi)=(vec2(ox,oz)-64.,vec2(ox,oz)+64.);
+   let paint=t.landscape.as_ref().filter(|l|!l.layers.is_empty()).map(|l|l.brushwork(lo,hi));
+   let trails=t.landscape.as_ref().map(|_|t.trails_near(lo,hi,4.));
+   // Light falls into a hole and is lost in a pit below it.
+   let pit=|x:f32,z:f32|if t.hole(x,z){40.}else{0.};
    for z in -64..=64{for x in -64..=64{
-       terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(ox+x as f32,oz+z as f32)});
+       terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(ox+x as f32,oz+z as f32)-pit(ox+x as f32,oz+z as f32)});
    }}
    if t.surfaces.is_some(){
        // Additional region weights share the height index. Updating a
@@ -294,12 +318,18 @@ fn sample_terrain(t:&world::Terrain,water_y:f32,water_field:Option<&dyn world::p
        for z in -64..=64{for x in -64..=64{
            let i=((z+64)*129+x+64)as usize;
            let (wx,wz)=(ox+x as f32,oz+z as f32);
-           let trail=1.-world::terrain::smooth(0.05,1.08,t.road(wx,wz)*0.79);
+           let trail=1.-world::terrain::smooth(0.05,1.08,trails.as_ref().map_or_else(||t.road(wx,wz),|near|world::terrain::road_distance(vec2(wx,wz),near))*0.79);
            let sand=water.sand_fraction(wx,wz,terrain[i],world::terrain::noise(wx*0.09,wz*0.09));
            let cliff=1.-world::terrain::smooth(0.54,0.92,t.normal(wx,wz).y);
            let patch=world::terrain::smooth(0.18,0.83,world::terrain::noise(wx*0.073,wz*0.073));
            let q=|n:f32|(n.clamp(0.,1.)*31.).round()as u32;
            terrain.push((q(trail)|(q(sand)<<5)|(q(cliff)<<10)|(q(patch)<<15))as f32);
+       }}
+   }
+   if let Some(paint)=paint{
+       for z in -64..=64{for x in -64..=64{
+           let w=paint.weights(vec2(ox+x as f32,oz+z as f32)).map(|v|(v.clamp(0.,1.)*31.).round()as u32);
+           terrain.push((w[0]|(w[1]<<5)|(w[2]<<10)|(w[3]<<15))as f32);
        }}
    }
    terrain
@@ -335,7 +365,10 @@ impl Transport{
    let reflection_map=Image{texture,view,bytes:(side*side*layers*8) as usize,name,width:side,height:side};
    let dims=if compact{[dim(18,5),dim(14,6)]}else{[dim(24,6),dim(20,8)]};
    let count=(dims[0][3]+dims[1][3])as usize;
-   let terrain=sample_terrain(t,water_y,water_field.as_deref(),0.,0.);
+   let coarse_layers=coarse_layers(t,[0.,0.],[dims[0][0],dims[0][1]],compact);
+   let mut terrain=sample_terrain(t,water_y,water_field.as_deref(),0.,0.);
+   // Mean colours of the painted layers, see land.rs.
+   if terrain.len()>2*129*129{terrain.extend([0.;16])}
    let common=B::STORAGE|B::COPY_DST;
    let size=count*PROBE_SIZE;
    let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
@@ -357,7 +390,7 @@ impl Transport{
    let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
    Self{rigid:rigid::Records::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
-       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes,
+       changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],coarse_layers,terrain_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
  }
  /// Write the traced rows of replaced models, growing `acceleration` (and native
@@ -488,12 +521,15 @@ impl Transport{
     let center=vec3(focus.x,0.,focus.z);
     let width=self.dims[1][0]as f32;
     let mut org=((center/step).round()-Vec3::splat(width*0.5))*step;
-    org.y=if focus.y>3.5||focus.y< -1.5{(focus.y/y_step).floor()*y_step-0.42}else{-0.42};
-    let size=if self.compact{6.6}else{4.91};
+    // A landscape's grids stand on its ground instead of on height zero.
+    let base=if t.landscape.is_some(){(t.height(focus.x,focus.z)/y_step).floor()*y_step}else{0.};
+    org.y=if focus.y-base>3.5||focus.y-base< -1.5{(focus.y/y_step).floor()*y_step-0.42}else{base-0.42};
+    let [size,_]=coarse_step(self.compact);
     let anchor_step=4.*size;
     let coarse_origin=[(focus.x/anchor_step).round()*anchor_step,(focus.z/anchor_step).round()*anchor_step];
     let coarse_shifted=coarse_origin!=self.coarse_origin;
     self.coarse_origin=coarse_origin;
+    if coarse_shifted{self.coarse_layers=coarse_layers(t,coarse_origin,[self.dims[0][0],self.dims[0][1]],self.compact)}
     if (coarse_origin[0]-self.terrain_origin[0]).abs()>=32.||(coarse_origin[1]-self.terrain_origin[1]).abs()>=32.{
         self.terrain_origin=[(focus.x/16.).round()*16.,(focus.z/16.).round()*16.];
         let terrain=sample_terrain(t,water_y,self.water_field.as_deref(),self.terrain_origin[0],self.terrain_origin[1]);
@@ -507,12 +543,16 @@ impl Transport{
     self.tile_origin=tile_origin;
     self.cluster_focus=[focus.x,focus.y,focus.z];
     f.domain=vec4(tile_origin[0],tile_origin[1],self.terrain_origin[0],self.terrain_origin[1]);
-    f.grid0=vec4(coarse_origin[0]-0.5*(self.dims[0][0]-1)as f32*size,-0.23,coarse_origin[1]-0.5*(self.dims[0][2]-1)as f32*size,size);
+    f.grid0=vec4(coarse_origin[0]-0.5*(self.dims[0][0]-1)as f32*size,self.coarse_layers[0]-0.23,coarse_origin[1]-0.5*(self.dims[0][2]-1)as f32*size,size);
     f.grid1=org.extend(step);
     f.old_grid1=if self.old_center.w==0.{f.grid1}else{self.old_center};
     self.old_center=f.grid1;
     f.dims0=self.dims[0];f.dims1=self.dims[1];
-    f.grid_params.x=if self.compact{2.63}else{2.16};f.grid_params.y=y_step;
+    f.grid_params.x=self.coarse_layers[1];
+    // The grid moves in steps of `anchor_step`. Within this reach of the focus
+    // it always holds the ground, so a landscape can fade it out evenly.
+    f.grid_params.z=if t.landscape.is_some(){0.5*(self.dims[0][0]-1)as f32*size-0.5*anchor_step}else{0.};
+    f.grid_params.y=y_step;
     let mut dynamic=Vec::with_capacity(actors.len()+extra.len());
     dynamic.extend_from_slice(actors);dynamic.extend_from_slice(extra);
     // Switching the trace changes what every probe sees.
@@ -770,6 +810,24 @@ impl Transport{
     assert_eq!(out[0].min[3],99.);
     assert_eq!(out[99].min[3],198.);
     assert!(out.iter().enumerate().all(|(i,v)|v.min[3]as usize>i&&v.min[3]as usize<=out.len()))
+ }
+ #[test]
+ fn coarse_probes_span_the_ground_of_a_landscape(){
+    let terrain=|v:serde_json::Value|serde_json::from_value::<world::Terrain>(v).unwrap();
+    let old=terrain(serde_json::json!({"form":"hills","elevation":40}));
+    assert_eq!(coarse_layers(&old,[0.,0.],[24,6],false),[0.,2.16]);
+    let ground=|relief:f32|terrain(serde_json::json!({"form":"flat","elevation":300,"landscape":{"cells":256,"spacing":2.,"bands":[{"relief":relief,"wavelength":120.}]}}));
+    for (dims,compact) in [([24,6],false),([18,5],true)]{
+        let [size,layer]=coarse_step(compact);
+        assert_eq!(coarse_layers(&ground(0.),[0.,0.],dims,compact)[1],layer);
+        let t=ground(60.);
+        let [base,step]=coarse_layers(&t,[20.,-40.],dims,compact);
+        let half=0.5*(dims[0]-1)as f32*size;
+        for j in 0..=200{for i in 0..=200{
+            let y=t.height(20.-half+half*i as f32/100.,-40.-half+half*j as f32/100.);
+            assert!(y>base-0.5&&y+3.<base+step*(dims[1]-1)as f32,"{y} outside {base} by {step}");
+        }}
+    }
  }
  #[cfg(not(target_arch="wasm32"))]
  #[test]

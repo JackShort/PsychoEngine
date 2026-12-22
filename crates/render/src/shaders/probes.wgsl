@@ -18,6 +18,16 @@ fn ground_reflectance(xz:vec2f)->vec3f{
     let w=vec4f((vec4u(packed)>>vec4u(0u,5u,10u,15u))&vec4u(31u))/31.;
     let tiles=f.ground_albedo;
     var c=mix(tiles[0].rgb,tiles[2].rgb,w.w*tiles[2].a);
+    // A landscape's painted layers: weights, then their four mean colours.
+    if arrayLength(&floor_samples)>49923u{
+        let paint=u32(floor_samples[33282u+u.x+u.y*129u]);
+        let part=vec4f((vec4u(paint)>>vec4u(0u,5u,10u,15u))&vec4u(31u))/31.;
+        c*=max(0.,1.-dot(part,vec4f(1.)));
+        for(var k=0u;k<4u;k++){
+            let at=49923u+k*4u;
+            c+=part[k]*vec3f(floor_samples[at],floor_samples[at+1u],floor_samples[at+2u]);
+        }
+    }
     c=mix(c,tiles[1].rgb,w.x*tiles[1].a);
     c=mix(c,tiles[4].rgb,w.y*tiles[4].a);
     c=mix(c,tiles[3].rgb,w.z*tiles[3].a);
