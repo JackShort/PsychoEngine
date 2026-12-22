@@ -325,6 +325,34 @@ impl Agent {
         Ok(())
     }
 
+    // A ground link joins two baked landings directly. It reserves the gap
+    // between them, so intermediate floor spans need not be on the ticket.
+    // Accept only the current crossing, within one body radius of its
+    // centre line. A shove out of the opening or onto another floor must
+    // still replan. Rides and airborne courses have their own followers.
+    fn on_crossing(&self, layer: &bake::Layer, config: &Config, at: Point) -> bool {
+        if self.track.link.is_none() || self.track.phase != Phase::Ground {
+            return false;
+        }
+        let Some(path) = &self.route else { return false };
+        let i = self.track.index;
+        let Some(&id) = i.checked_sub(1).and_then(|k| path.links.get(&k)) else {
+            return false;
+        };
+        let link = layer.link(config, id);
+        if link.kind.hop() || link.ride.is_some() {
+            return false;
+        }
+        let a = layer.spans[path.cells[i - 1] as usize].at;
+        let b = layer.spans[path.cells[i] as usize].at;
+        let offset = horizontal(at) - horizontal(a);
+        let edge = horizontal(b) - horizontal(a);
+        let t = offset.dot(edge) / edge.length_squared();
+        (0.0..=1.0).contains(&t)
+            && (offset - edge * t).length() <= layer.profile.radius.min(0.5 * link.width)
+            && (at[1] - (a[1] + (b[1] - a[1]) * t)).abs() <= layer.height_tolerance()
+    }
+
     /// Pushed off its corridor with no joined cell leading back onto it.
     fn astray(&self, v: &View<'_>, at: Point) -> bool {
         let (Some(path), Some(here)) = (&self.route, v.layer.pick(at)) else {
@@ -333,6 +361,7 @@ impl Agent {
         let from = self.track.index.min(path.cells.len() - 1);
         let near = from.saturating_sub(1)..(from + 4).min(path.cells.len());
         !path.cells[near].contains(&here)
+            && !self.on_crossing(v.layer, &v.mesh.config, at)
             && !v.layer.spans[here as usize]
                 .edges
                 .iter()
@@ -784,7 +813,14 @@ impl Agents {
             let layer = mesh.layer(&goal.profile)?;
             let at = state.last;
             let here = layer.pick(at);
-            let allowed = |v: Vec2| here.is_none_or(|cell| avoid::onto(layer, cell, at, v / hz));
+            // The plain graph intentionally has no edge across the portal.
+            // Keep the follower's checked step available to the solver, but
+            // never grant this exception to a lateral avoidance candidate.
+            let crossing = state.on_crossing(layer, &mesh.config, at);
+            let allowed = |v: Vec2| {
+                (crossing && v == movers[i].wish)
+                    || here.is_none_or(|cell| avoid::onto(layer, cell, at, v / hz))
+            };
             let free = |_: Vec2| true;
             // Without a neighbour the route's own step is kept bit for bit.
             let bound: &dyn Fn(Vec2) -> bool = if state.steer.loose > 0 { &allowed } else { &free };

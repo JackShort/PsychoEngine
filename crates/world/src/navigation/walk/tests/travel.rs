@@ -232,6 +232,50 @@ fn a_single_file_corridor_is_cleared_by_the_lower_rank() {
 }
 
 #[test]
+fn a_walker_can_cross_a_long_door_after_giving_way_at_the_landing() {
+    let t = flat();
+    let c: Config = parse(json!({
+        "bounds": [-1.25, -5., 1.25, 5.],
+        "cell": 0.625,
+        "avoidance": { "enabled": true, "range": 3.4, "horizon": 0.67, "neighbors": 6 },
+        "links": [{"id":"arch", "kind":"door", "body":"gate", "width": 2.5,
+            "from":[-0.3125, 0., 0.9375], "to":[0.3125, 0., -1.5625]}]
+    }));
+    let mut p = Physics::default();
+    // The first edge goes towards a bystander before turning back through
+    // the opening. The direct crossing then passes several non-route cells.
+    walker(&mut p, "walker", 0.3125, -1.03);
+    walker(&mut p, "bystander", 0.05, -3.14);
+    wall(&mut p, "gate", BodyKind::Static, [0., 1., -0.3], [1.25, 1., 0.1]);
+    p.apply("gate", BodyAction::Enabled(false)).unwrap();
+    let m = Mesh::bake(&c, &t, -2., &p).unwrap();
+    let g = goals(json!({"walker":{"to":[0.3125, 0., 3.4375], "speed": 5.1}}));
+    let trip = travel(&m, &t, &mut p.clone(), &g, 160, 17);
+    assert_eq!(trip.digest, travel(&m, &t, &mut p.clone(), &g, 160, 0).digest);
+    let r = trip.agents.report("walker").unwrap();
+    assert!(trip.seen.contains("arch"), "{r}");
+    assert_eq!(r["status"], "arrived", "{r}");
+    assert_eq!(r["plans"], 1, "{r}");
+
+    // Force two modest sideways shoves, each too small to count as a
+    // teleport. Leaving the link still invalidates the plan.
+    let mut shoves = 0;
+    let mut displaced = false;
+    let _ = journey(&m, &t, &mut p, &g, 80, 0, |_, p, agents| {
+        let Some(r) = agents.report("walker") else { return };
+        displaced |= r["invalidated"]["reason"] == "displaced";
+        let mut at = p.pose("walker").unwrap().translation;
+        if shoves < 2 && r["link"] == "arch" && at[2] > -1.08 {
+            at[0] += 0.22;
+            p.apply("walker", BodyAction::Teleport { translation: at, rotation: UNIT }).unwrap();
+            shoves += 1;
+        }
+    });
+    assert_eq!(shoves, 2);
+    assert!(displaced);
+}
+
+#[test]
 fn a_walker_steers_around_a_body_it_does_not_control() {
     let t = flat();
     let mut p = world();
