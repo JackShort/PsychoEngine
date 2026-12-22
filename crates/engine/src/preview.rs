@@ -113,7 +113,28 @@ fn resolve_backend_with(
 fn resolve_backend(a: &Value) -> Result<ResolvedBackend> {
     let env_backend = std::env::var("PSYCHOENGINE_PREVIEW_BACKEND").ok();
     let requested = parse_backend(a, env_backend.as_deref())?;
-    resolve_backend_with(requested, crate::desktop::local())
+    let resolved = resolve_backend_with(requested, crate::desktop::local())?;
+    interface_backend(a, requested, resolved)
+}
+
+/// Only the browser worker draws the player's interface so far.
+fn interface_backend(
+    a: &Value,
+    requested: BackendRequest,
+    resolved: ResolvedBackend,
+) -> Result<ResolvedBackend> {
+    if resolved.backend == Backend::Browser || a.get("interface").is_none_or(Value::is_null) {
+        return Ok(resolved);
+    }
+    ensure!(
+        requested == BackendRequest::Auto,
+        "the native preview worker cannot draw the interface yet; use backend auto or browser"
+    );
+    Ok(ResolvedBackend {
+        backend: Backend::Browser,
+        player_bin: None,
+        fallback: Some("the native preview worker cannot draw the interface yet"),
+    })
 }
 
 fn is_frame_capture(op: &str, a: &Value) -> bool {
@@ -1436,6 +1457,18 @@ mod tests {
         let r_browser = resolve_backend_with(BackendRequest::Browser, Ok(player))?;
         assert_eq!(r_browser.backend, Backend::Browser);
         assert_eq!(r_browser.fallback, None);
+
+        // The interface goes to the browser worker, and says so.
+        let route = |a: Value, requested| {
+            interface_backend(&a, requested, resolve_backend_with(requested, Ok("player".into()))?)
+        };
+        let shown = json!({"interface": "layer"});
+        let r = route(shown.clone(), BackendRequest::Auto)?;
+        assert_eq!((r.backend, r.fallback.is_some()), (Backend::Browser, true));
+        let r = route(shown.clone(), BackendRequest::Browser)?;
+        assert_eq!((r.backend, r.fallback), (Backend::Browser, None));
+        assert!(route(shown, BackendRequest::Native).unwrap_err().to_string().contains("interface"));
+        assert_eq!(route(json!({}), BackendRequest::Auto)?.backend, Backend::Native);
 
         // Routing matrix checks: passes/source/run/previewStops go to frame::capture.
         assert!(is_frame_capture("render.capture", &json!({"passes": ["depth"]})));

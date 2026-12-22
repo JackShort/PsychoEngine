@@ -1327,6 +1327,8 @@ impl PreviewSession {
             let coarse = read_optional(&store, "materials/coarse.mat")?;
             progress.step_tick();
             // Render raw 3D scene without requiring `interface.pui` (DOM-shell parity with tools/preview.mjs).
+            // A still waits for its textures, so it keeps them whole whatever the
+            // pool. Otherwise a picture would depend on this machine's memory.
             let mut r = Renderer::open_headless(
                 &game,
                 scenery_text,
@@ -1336,7 +1338,7 @@ impl PreviewSession {
                 1.0,
                 false,
                 None,
-                None,
+                Some(r#"{"wholeTextures":true}"#.into()),
                 None,
                 render::Level {
                     base: foundation_bytes,
