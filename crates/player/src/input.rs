@@ -21,9 +21,8 @@ pub use queue::{ActionQueue, Binding, Change, Levels};
 use look::{Aim, LookDelta};
 use serde_json::{Map, Value};
 
-/// The one rule on which the two players still differ: the order in which controllers, their reserved seats, the buttons they
-/// release and the sampled levels are listed. It decides which reserved seat
-/// one of two controllers with the same name returns to.
+/// The one rule on which the two players still differ: the order in which
+/// controllers, the buttons they release and the sampled levels are listed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Order {
     /// First come, first listed, as the page does.
@@ -372,9 +371,10 @@ mod tests {
     }
     /// The two players' recorded difference. See `Order`.
     #[test]
-    fn order_decides_returning_seats_and_releases() {
-        for (order, seat, released) in [(Order::Arrival, 2, ["pad3", "pad0"]), (Order::Index, 1, ["pad0", "pad3"])] {
+    fn order_decides_releases_but_not_returning_seats() {
+        for (order, released) in [(Order::Arrival, ["pad3", "pad0"]), (Order::Index, ["pad0", "pad3"])] {
             // Two controllers with one name leave from seat 2 and then seat 1.
+            // The first to return gets the seat that was left first.
             let mut r = rig(order, json!(["", "P2", "P3"]));
             let twin = |i: usize, down| named("twin", pad(i, down, 0.));
             r.poll(&[twin(0, false), twin(1, false)]);
@@ -383,7 +383,7 @@ mod tests {
             r.poll(&[twin(0, false)]);
             r.poll(&[]);
             r.poll(&[twin(0, false)]);
-            assert_eq!(r.seats(), json!({"twin":seat}));
+            assert_eq!(r.seats(), json!({"twin":2}));
             // Unplugging releases buttons in the order they were pressed, or by index.
             let mut r = rig(order, Value::Null);
             let both = |fire: f64, crouch: f64| {

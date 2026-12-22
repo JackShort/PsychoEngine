@@ -212,10 +212,12 @@ struct Slot {
 /// pads needs no menu. With several seats a controller claims one on its
 /// first press and keeps it. A seat stays reserved for its controller across
 /// an unplug, and only a different controller pressing with no free seat
-/// takes it.
+/// takes it. Controllers with the same name cannot be told apart, so the first
+/// to return gets the seat that was left first.
 pub struct PadHub {
     order: Order,
     slots: Vec<Slot>,
+    /// Seats kept for controllers that left, the longest wait first.
     reserved: Vec<(usize, String)>,
     suffixes: Vec<String>,
     changes: VecDeque<Value>,
@@ -346,9 +348,6 @@ impl PadHub {
             match self.reserved.iter_mut().find(|(s, _)| *s == seat) {
                 Some((_, name)) => *name = slot.name,
                 None => self.reserved.push((seat, slot.name)),
-            }
-            if self.order == Order::Index {
-                self.reserved.sort_by_key(|(seat, _)| *seat);
             }
         }
     }
