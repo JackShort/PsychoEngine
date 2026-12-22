@@ -2216,6 +2216,10 @@ impl Runtime {
         }
         Ok(false)
     }
+    /// The streamed world's counters now. Its events come only every 240 frames.
+    pub fn cell_report(&self) -> Option<Value> {
+        self.cells.as_ref().map(StreamedCellFeed::report)
+    }
     /// Lose the graphics device, for a scripted test of [`Self::recover`].
     pub fn lose_device(&self) {
         if let Some(view) = &self.view {
