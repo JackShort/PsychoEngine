@@ -20,7 +20,7 @@ pub(super) const OP: &str = "run.sweep";
 /// Variants in one request.
 pub(super) const MAX_VARIANTS: usize = usize::MAX / 2;
 /// Worker threads.
-pub(super) const MAX_WORKERS: usize = 1024;
+pub(super) use super::workers::MAX as MAX_WORKERS;
 /// Simulated ticks a single call may run before answering. Larger sweeps are
 /// queued as jobs. Each variant counts every tick from 0 to its last tick,
 /// because a fork replays its prefix.
@@ -40,8 +40,6 @@ const MAX_REPORTS: usize = usize::MAX / 2;
 const MAX_LEDGER: usize = usize::MAX / 2;
 /// Active runs in one session.
 const MAX_RUNS: usize = usize::MAX / 2;
-/// Estimated bytes of live runs across all auto-sized workers.
-const MEMORY: usize = 64usize << 30;
 /// Retained state copies in one run: its checkpoint cache, current and initial state.
 /// A worker holds one run at a time.
 const STATE_COPIES: usize = 52;
@@ -482,10 +480,7 @@ impl Prepared {
         Ok(Self { plan, programs, parent, revision, old: serde_json::from_slice(&ledger)?, base, bytes })
     }
     fn workers(&self) -> usize {
-        let cores = thread::available_parallelism().map_or(1, |n| n.get());
-        let fit = (MEMORY / self.bytes.max(1)).max(1);
-        let target = self.plan.workers.unwrap_or_else(|| cores.min(fit));
-        target.min(MAX_WORKERS).min(self.plan.variants.len()).max(1)
+        super::workers::count(self.plan.workers, self.plan.variants.len(), self.bytes)
     }
     /// What a queued sweep must find unchanged when it starts.
     fn pin(&self) -> Value {
