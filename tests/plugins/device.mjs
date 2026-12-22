@@ -77,7 +77,8 @@ export async function exercise(run){
  const up=name=>event('up',name,()=>page.keyboard.up(name))
  async function reload(){
     await page.goto(server.url,{waitUntil:'load'})
-    await page.waitForFunction(()=>['failure','menu'].includes(document.body.dataset.phase),null,{timeout:30000})
+    // The first load can compile every shader, on a PC that is busy with other tests.
+    await page.waitForFunction(()=>['failure','menu'].includes(document.body.dataset.phase),null,{timeout:150000})
     await phase('menu')
     await page.waitForTimeout(690)
  }

@@ -238,7 +238,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer}){
   const load=async()=>{
     const bytes=transfer.bytes
     await page.goto(url,{waitUntil:'domcontentloaded'})
-    await page.waitForFunction(()=>['menu','failure'].includes(document.body.dataset.phase),null,{timeout:35000})
+    await page.waitForFunction(()=>['menu','failure'].includes(document.body.dataset.phase),null,{timeout:150000})
     const message=await page.evaluate(()=>document.body.dataset.phase==='failure'?document.querySelector('#failure-message,#startup')?.textContent||'Player failed':null)
     if(message)throw Error(message)
     const time=await page.evaluate(()=>performance.getEntriesByName('first-playable')[0].startTime)

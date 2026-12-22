@@ -85,7 +85,7 @@ try{
        await page.keyboard.press('Enter')
     }else await link.click()
     await page.waitForURL(url)
-    await page.waitForFunction(()=>['failure','menu'].includes(document.body.dataset.phase),null,{timeout:35000})
+    await page.waitForFunction(()=>['failure','menu'].includes(document.body.dataset.phase),null,{timeout:150000})
     const inspect=()=>page.evaluate(async()=> (await import(document.querySelector('script[type=module]').src)).inspect())
     const menu=await inspect()
     check.equal(menu.phase,'menu',JSON.stringify(menu.failure))

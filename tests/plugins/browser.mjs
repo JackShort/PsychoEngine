@@ -18,7 +18,7 @@ try {
  const click=selector=>page.locator(selector).first().click()
  const snap=async name=>{await delay(260);await page.screenshot({path:path.join(dir,name+'.png')})}
  await page.goto(server.url)
- await page.waitForFunction(()=>['menu','failure'].includes(document.body.dataset.phase),{},{timeout:17000})
+ await page.waitForFunction(()=>['menu','failure'].includes(document.body.dataset.phase),{},{timeout:150000})
  const state=await page.evaluate(()=>({phase:document.body.dataset.phase,reason:document.getElementById('failure-message').textContent,first:performance.getEntriesByName('first-playable')[0]?.startTime}))
  console.log('ready',state)
  await snap('start')

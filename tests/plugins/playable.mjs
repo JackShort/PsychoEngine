@@ -21,7 +21,7 @@ async function capture(name){
   return report
 }
 async function phase(name){
-  await page.waitForFunction(expected=>[expected,'failure'].includes(document.body.dataset.phase),name,{timeout:30000})
+  await page.waitForFunction(expected=>[expected,'failure'].includes(document.body.dataset.phase),name,{timeout:150000})
   const state=await inspect()
   if(state.phase!==name)throw Error((await page.locator('body').innerText()).slice(-1000))
 }

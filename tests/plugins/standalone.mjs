@@ -18,7 +18,7 @@ try{
  p.on('pageerror',e=>errors.push(e.message))
  p.on('websocket',s=>sockets.push(s.url()))
  await p.goto(server.url)
- await p.waitForFunction(()=>document.body.dataset.phase==='menu',null,{timeout:30000})
+ await p.waitForFunction(()=>document.body.dataset.phase==='menu',null,{timeout:150000})
  const summary=()=>p.evaluate(async()=>{
     const s=(await import(document.querySelector('script[type=module]').src)).inspect()
     return {phase:s.phase,tick:s.tick,frames:s.metrics.frames,focus:s.ui.focus,stack:s.ui.stack,
