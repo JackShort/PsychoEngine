@@ -245,6 +245,18 @@ test('a renderer that loses its device ends its own attempt before another start
   assert.equal(sent.length,0)
   clock=59999;tick()
   await assert.rejects(ending,{message:'device_lost: unknown gone',final:true})
+  // A long wait says so, once per change, and the first caption comes back.
+  let finish
+  const slow=make(()=>new Promise(resolve=>{finish=resolve}))
+  clock=0
+  const waiting=slow.createRenderer()
+  clock=59000;tick();assert.equal(sent.length,0)
+  clock=60000;tick();clock=61000;tick()
+  assert.deepEqual(sent.map(m=>[m.type,m.slow]),[['load',true]])
+  assert.equal(warned.length,1)
+  finish({free(){}})
+  await waiting
+  assert.deepEqual(sent.map(m=>m.slow),[true,false])
 })
 test('a texture pool with room for everything leaves the queue alone',()=>{
   const layers=[{slot:3,flags:32,detailEdge:2048},{slot:5,flags:32,detailEdge:1024}]

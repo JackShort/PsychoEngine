@@ -370,14 +370,17 @@ async function navigate(mutate,beforeCommit){
 function pipelineBatch(proto=self.GPUDevice?.prototype){
   const calls=['createRenderPipeline','createComputePipeline']
   if(!calls.every(call=>proto?.[call+'Async']))return
-  const own=calls.map(call=>proto[call]),jobs=[]
+  const own=calls.map(call=>proto[call]),jobs=[],waiting=new Set()
   const install=make=>calls.forEach((call,i)=>{proto[call]=make(call,own[i])})
   const finish=()=>install((call,create)=>create)
   let done=[]
   return {
     collect(){
       install(call=>function(desc){
-        jobs.push(this[call+'Async'](desc).then(pipeline=>({call,label:desc.label,pipeline}),()=>null))
+        const job={label:desc.label}
+        waiting.add(job)
+        jobs.push(this[call+'Async'](desc).then(pipeline=>({call,label:desc.label,pipeline}),()=>null)
+          .finally(()=>waiting.delete(job)))
         return {}
       })
     },
@@ -390,6 +393,8 @@ function pipelineBatch(proto=self.GPUDevice?.prototype){
       })
     },
     finish,
+    // How many are compiled, of how many, and the names of the others.
+    progress:()=>({ready:jobs.length-waiting.size,total:jobs.length,waiting:[...waiting].map(job=>job.label)}),
     again:()=>pipelineBatch(proto)
   }
 }
@@ -399,6 +404,9 @@ let graphics=null
 // How long a device's loss may take to be reported after a call that failed
 // because of it, and a connection may take to give up after that report.
 const lossDelay=1000,giveUp=5000
+// Longer than a first visit takes. The loading screen then says what it waits
+// for, as the desktop player's title does. A driver may also never return.
+const slowConnect=60000
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 // Chrome throws from createBuffer when the GPU process has died and the buffer
 // should start out mapped. The renderer cannot catch that, and it would stop
@@ -431,11 +439,21 @@ function watchDevices(adapter=self.GPUAdapter?.prototype,device=self.GPUDevice?.
 // be followed by another, so one that goes on without its device is `final`.
 async function createRenderer(){
   graphics=null
-  const batch=pipelineBatch()
-  let watch
+  const batch=pipelineBatch(),begin=now()
+  let watch,report=slowConnect,said
   const stuck=new Promise((_,reject)=>{
     watch=setInterval(()=>{
       if(graphics?.lost&&now()-graphics.since>=giveUp)reject(Object.assign(Error('device_lost: '+graphics.lost),{final:true}))
+      const age=now()-begin
+      if(age<slowConnect||opened)return
+      const {ready,total,waiting}=batch?.progress()??{ready:0,total:0,waiting:[]}
+      const caption=waiting.length?`Still compiling shaders (${ready} of ${total}). A first visit can take several minutes.`:
+        total?'Still preparing the graphics.':'Still waiting for the graphics processor.'
+      if(caption!==said)send('load',{amount:.66,caption:said=caption,slow:true})
+      if(age>=report){
+        report=age*2
+        console.warn(`${caption} ${Math.round(age/1000)} s so far.${waiting.length?' Not compiled: '+waiting.join(', '):''}`)
+      }
     },1000)
   })
   try{
@@ -456,6 +474,7 @@ async function createRenderer(){
     clearInterval(watch)
     // An attempt that failed half way must not keep the device's own calls.
     batch?.finish()
+    if(said)send('load',{amount:.66,caption:'Preparing lighting',slow:false})
   }
 }
 async function connect() {

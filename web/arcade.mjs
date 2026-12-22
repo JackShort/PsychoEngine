@@ -646,7 +646,7 @@ function receive({data:d}){
   switch(d.type){
     case 'load':
       $('load').value=d.amount
-      announce('progress',d.amount<.4?'Loading assets':d.amount<.6?'Preparing the simulation':'Preparing lighting')
+      announce('progress',d.slow?d.caption:d.amount<.4?'Loading assets':d.amount<.6?'Preparing the simulation':'Preparing lighting')
       break
     case 'world':configure(d);break
     case 'ready':

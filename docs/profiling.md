@@ -16,6 +16,8 @@ The browser player compiles its startup pipelines together and shows the loading
 
 macOS gives each running copy of a browser its own cache file. A browser started while others are open can therefore compile everything again, which makes a parallel test run look intermittently slow. To repeat a load without the cache, start the browser with `MTL_SHADER_CACHE_SIZE=0` in its environment.
 
+If the browser still waits after 60 seconds, the loading screen says so, with how many shaders are compiled. The console names those that the graphics driver has not returned, again at twice that age and so on. The load goes on, since a driver at work cannot be interrupted. A page of your own gets the same text in a `load` message with `slow: true`.
+
 If the browser's GPU process stops before the game is ready, the player starts its graphics again once, and `metrics.restarts` in the `ready` message is 1. A second stop, or a browser without a usable graphics processor, ends on the failure screen.
 
 In the browser, level and scene changes that need new surface pipelines still create them one at a time. The desktop player compiles those together too, on its own threads. Its [launch report](native-player.md) times startup compilation separately.

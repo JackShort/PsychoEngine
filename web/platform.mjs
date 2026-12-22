@@ -8,6 +8,7 @@ import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,wa
 import {Stereo,support as headsetSupport,anchorDiegetic} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),startup=byId('startup'),mirror=byId('semantics')
+const loadingText=startup.textContent
 const entry=document.querySelector('textarea'),build=document.querySelector('meta[name=build]').content
 const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true}
 function preference(key){
@@ -798,6 +799,8 @@ function receive({data:d}){
       cut=true
       break
    }
+   // The first screen has no progress, so it only says why it takes long.
+   case 'load':if(d.slow!==undefined)startup.textContent=d.slow?d.caption:loadingText;break
    case 'notice':sample(errors,d.reason||d.text);break
    case 'state':
       hud=d.hud
