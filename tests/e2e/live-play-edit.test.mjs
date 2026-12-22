@@ -545,7 +545,12 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.deepEqual(previewed.rollback.clearPreview, ['glow'], JSON.stringify(previewed.rollback))
     const undone = await pe(['runtime.apply', JSON.stringify({ ...previewed.rollback, requestKey: 'k-undo-param' })], sid)
     assert.equal(undone.rollback.build, b4)
-    await pe(['runtime.apply', JSON.stringify({ ...undone.rollback, requestKey: 'k-redo-param' })], sid)
+    assert.deepEqual(undone.rollback.params, { glow: 3.5 }, JSON.stringify(undone.rollback))
+    const redone = await pe(['runtime.apply', JSON.stringify({ ...undone.rollback, requestKey: 'k-redo-param' })], sid)
+    assert.deepEqual(redone.rollback.clearPreview, ['glow'], JSON.stringify(redone.rollback))
+    await pe(['runtime.apply', JSON.stringify({
+      attachment: att, fromBuild: b4, build: b4, preview: true, clearPreview: ['glow'], requestKey: 'k-drop-param',
+    })], sid)
     // Then preview it alone. The apply finds no preview left over, the undo reports the value it drops and
     // the redo sets that value again.
     const tuned = await pe(['runtime.apply', JSON.stringify({
