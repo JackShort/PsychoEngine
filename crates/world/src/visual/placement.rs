@@ -23,6 +23,14 @@ fn transform(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> Mat4 {
 
 impl Anchor {
     pub fn new(p: &Project, entity: &Entity) -> Result<Self, String> {
+        Self::resolve(entity, |id| p.by_id(id), |x, z| p.game.terrain().height(x, z))
+    }
+    /// The same walk over any set of entities, for the trees of one cell.
+    pub fn resolve<'a>(
+        entity: &'a Entity,
+        by_id: impl Fn(&str) -> Option<&'a Entity>,
+        height: impl Fn(f32, f32) -> f32,
+    ) -> Result<Self, String> {
         let mut relative = Mat4::IDENTITY;
         let mut controller = None;
         let mut ancestors = Vec::new();
@@ -38,7 +46,7 @@ impl Anchor {
             let t = &c.transform;
             let mut pos = t.translation;
             if current.parent.is_none() {
-                pos[1] += p.game.terrain().height(pos[0], pos[2]);
+                pos[1] += height(pos[0], pos[2]);
             }
             let local = transform(pos, t.rotation, t.scale);
             ancestors.push(local);
@@ -48,7 +56,7 @@ impl Anchor {
             if controller.is_none() {
                 relative = local * relative;
             }
-            current = p.by_id(parent).ok_or("missing visual parent")?;
+            current = by_id(parent).ok_or("missing visual parent")?;
         }
         let fallback = ancestors.into_iter().rev().reduce(|a, b| a * b).unwrap();
         if !fallback.is_finite() || !relative.is_finite() {

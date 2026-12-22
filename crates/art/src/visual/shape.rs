@@ -2,24 +2,6 @@
 //! pole triangles. The instance transform supplies authored dimensions.
 use super::*;
 use world::Visual;
-pub(super) fn key(v: &Visual) -> String {
-    let base = shape_key(v);
-    if let Some(tile) = v.uv_meters {
-        format!("{base}/metres/{:?}/{tile:?}", v.size)
-    } else {
-        base
-    }
-}
-fn shape_key(v: &Visual) -> String {
-    match v.kind.as_str() {
-        "mesh" => world::fingerprint(&(&v.positions, &v.indices, &v.normals, &v.uv)),
-        "box" if v.bevel > 0. => format!("bevel/{:?}/{}/{}", v.size, v.bevel, v.segments),
-        "box" | "plane" => v.kind.clone(),
-        "capsule" => format!("capsule/{}/{}", v.segments, cap_height(v)),
-        "tube" | "torus" => format!("{}/{}/{}", v.kind, v.segments, v.tube),
-        _ => format!("{}/{}", v.kind, v.segments),
-    }
-}
 fn cap_height(v: &Visual) -> f32 {
     0.5 * Vec3::from_array(v.size).min_element() / v.size[1]
 }

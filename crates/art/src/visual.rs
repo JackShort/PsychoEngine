@@ -250,8 +250,47 @@ pub struct Catalog {
     pub hierarchy: Vec<crate::refinement::Group>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub conventional: std::collections::BTreeMap<u32,String>,
+    /// Models that the cells of a streamed world place, by
+    /// `world::Visual::geometry_key`. They have no entry in `slots`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cells: std::collections::BTreeMap<String,CellModel>,
+}
+/// One model that streamed cells share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellModel {
+    pub slot: u32,
+    /// The most copies that can be live together. The player reserves these.
+    pub places: u32,
 }
 impl Catalog {
+    /// Copies of each model: placed in the scene, and reserved for cells.
+    pub fn copies(&self) -> Result<Vec<[u64; 2]>, String> {
+        let mut out = vec![[0u64; 2]; self.models.len()];
+        for &slot in &self.slots {
+            out.get_mut(slot as usize).ok_or("invalid visual model slot")?[0] += 1;
+        }
+        for c in self.cells.values() {
+            out.get_mut(c.slot as usize).ok_or("invalid visual model slot")?[1] += u64::from(c.places);
+        }
+        Ok(out)
+    }
+    /// Turn the last `keys.len()` slots, one per key, into shared models that
+    /// streamed cells place. Posed models share fixed pools, so their copies
+    /// are halved until the pools hold every placement.
+    pub fn bind_cells(&mut self, keys: &[String], places: &std::collections::BTreeMap<String, u32>) -> Result<(), String> {
+        let first = self.slots.len().checked_sub(keys.len()).ok_or("missing cell model slots")?;
+        for (key, slot) in keys.iter().zip(self.slots.split_off(first)) {
+            let places = places.get(key).copied().unwrap_or(1).max(1);
+            self.cells.insert(key.clone(), CellModel { slot, places });
+        }
+        while let Err(error) = self.placement_counts() {
+            let models = &self.models;
+            let posed = |c: &CellModel| !models[c.slot as usize].rig.is_empty() || models[c.slot as usize].morph_rows() > 0;
+            let most = self.cells.values_mut().filter(|c| c.places > 1 && posed(c)).max_by_key(|c| c.places).ok_or(error)?;
+            most.places /= 2;
+        }
+        Ok(())
+    }
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty() && self.models.is_empty() && self.hierarchy.is_empty()
     }
@@ -313,12 +352,10 @@ impl Catalog {
         if self.slots.len() > part_cap || self.models.len() > part_cap {
             return Err("invalid visual model slot".into());
         }
-        let mut uses = vec![0u64; self.models.len()];
-        for &slot in &self.slots {
-            *uses.get_mut(slot as usize).ok_or("invalid visual model slot")? += 1;
-        }
+        let uses = self.copies()?;
         let (mut parts, mut joints, mut nodes, mut rows) = (0u64, 0u64, 0u64, 0u64);
-        for (model, count) in self.models.iter().zip(uses) {
+        for (model, [placed, reserved]) in self.models.iter().zip(uses) {
+            let count = placed + reserved;
             if count == 0 {
                 continue;
             }

@@ -222,6 +222,21 @@ fn duplicate_models_keep_one_geometry_and_stable_preorder_slots() {
     assert_eq!(catalog.slots, [0, 1, 0, 2]);
     assert!(pages.is_empty());
     catalog.validate(&g).unwrap();
+
+    // Trailing slots become models that streamed cells share. Copies count
+    // against the same limits, and posed ones give way until they fit.
+    let mut streamed = Catalog { slots: catalog.slots.clone(), ..Default::default() };
+    streamed.models = (0..3).map(|_| Model { pieces: vec![Piece::default()], ..Default::default() }).collect();
+    streamed.models[2].rig.nodes = vec![Node::default(); 3];
+    let places = BTreeMap::from([("still".to_string(), 1_000_000), ("posed".to_string(), 1_000_000)]);
+    streamed.bind_cells(&["still".into(), "posed".into()], &places).unwrap();
+    assert_eq!(streamed.slots, [0, 1]);
+    assert_eq!(streamed.cells["still"], CellModel { slot: 0, places: 1_000_000 });
+    let posed = streamed.cells["posed"];
+    assert!(posed.slot == 2 && posed.places > 1 && 3 * posed.places as usize <= MAX_PALETTE, "{posed:?}");
+    assert_eq!(streamed.copies().unwrap(), [[1, 1_000_000], [1, 0], [0, u64::from(posed.places)]]);
+    assert_eq!(streamed.placement_counts().unwrap().0, 1_000_002 + posed.places as usize);
+
     catalog.models[1].pieces[0].first = 0;
     assert!(catalog.validate(&g).is_err());
 }
@@ -554,7 +569,7 @@ fn metre_tiles_keep_their_scale_on_separate_faces_and_caps() {
     };
     let a = make("box", [8., 1., 2.]);
     let b = make("box", [6., 1., 2.]);
-    assert_ne!(shape::key(&a), shape::key(&b));
+    assert_ne!(a.geometry_key(), b.geometry_key());
     let g = shape::build(&a).unwrap().stream;
     let span = |vertices: &[ModelVertex]| {
         vertices

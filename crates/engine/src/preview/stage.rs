@@ -401,6 +401,7 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
                 .map(|v| (e.id.as_str(), v, controlled(p, e)))
         })
         .collect();
+    let stamped = world::levels::stream::stamped_visuals(p);
     let visual_assets: BTreeMap<_, _> = p
         .assets
         .iter()
@@ -410,7 +411,9 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
                     && p.scene
                         .entities
                         .iter()
-                        .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(id))))
+                        .filter_map(|e| e.components.visual.as_ref())
+                        .chain(stamped.iter().map(|(_, v)| v))
+                        .any(|v| v.uses(id)))
         })
         .map(|(id, a)| (id.as_str(), (&a.format, &a.digest, a.bytes, &a.settings)))
         .collect();

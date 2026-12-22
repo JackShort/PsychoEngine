@@ -17,6 +17,7 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     let stamps=p.game.play.as_ref().and_then(|v|v.levels.as_ref()?.cells.as_ref()?.stream.as_ref()).map(|s|&s.stamps[..]).unwrap_or_default();
     let stamped=stamps.iter().map(|s|s.prefab.as_str()).collect::<BTreeSet<_>>();
     out.extend(stamped.into_iter().filter(|k|p.scene.prefabs.get(*k).and_then(|c|c.light.as_ref()?.profile.as_ref()).is_some_and(|q|q.asset==id)).map(|k|format!("prefab:{k}/light")));
+    out.extend(world::levels::stream::stamped_visuals(p).into_iter().filter(|(_,v)|v.uses(id)).map(|(k,_)|format!("prefab:{k}/visual")).collect::<BTreeSet<_>>());
     if let Some(surface)=&p.game.terrain().surfaces{out.extend(surface.users(id))}
     out.extend(crate::geometry::collision_users(p,id));
     if let Some(play)=&p.game.play{

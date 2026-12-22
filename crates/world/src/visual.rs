@@ -178,6 +178,38 @@ impl Visual {
             || self.parts.iter().any(|p| p.uses(id))
     }
 
+    /// Names the mesh this part draws, apart from its placement and material.
+    /// Parts with equal keys share one cooked model.
+    pub fn geometry_key(&self) -> String {
+        if let Some(name) = &self.asset {
+            return format!("asset/{name}");
+        }
+        let cap = || 0.5 * glam::Vec3::from_array(self.size).min_element() / self.size[1];
+        let base = match self.kind.as_str() {
+            "mesh" => crate::fingerprint(&(&self.positions, &self.indices, &self.normals, &self.uv)),
+            "box" if self.bevel > 0. => format!("bevel/{:?}/{}/{}", self.size, self.bevel, self.segments),
+            "box" | "plane" => self.kind.clone(),
+            "capsule" => format!("capsule/{}/{}", self.segments, cap()),
+            "tube" | "torus" => format!("{}/{}/{}", self.kind, self.segments, self.tube),
+            _ => format!("{}/{}", self.kind, self.segments),
+        };
+        match self.uv_meters {
+            Some(tile) => format!("{base}/metres/{:?}/{tile:?}", self.size),
+            None => base,
+        }
+    }
+
+    /// Every part that has a mesh and can appear. A hidden nested part hides
+    /// its own parts with it. The root can still be shown by its actor.
+    pub fn drawable(&self, visit: &mut impl FnMut(&Visual)) {
+        if self.kind != "group" {
+            visit(self)
+        }
+        for part in self.parts.iter().filter(|p| p.visible) {
+            part.drawable(visit)
+        }
+    }
+
     pub fn validate(&self, project: &Project) -> Result<()> {
         self.validate_node(project, 0, &mut 0, false)
     }

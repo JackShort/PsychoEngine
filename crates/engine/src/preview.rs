@@ -23,6 +23,12 @@ mod frame;
 mod stage;
 mod trial;
 
+/// The key under which a preview keeps the cooked files of `p`.
+#[cfg(test)]
+pub(crate) fn cook_key(p: &world::Project) -> Result<String> {
+    Ok(stage::component_hashes(p)?.cook_key)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendRequest {
     Auto,

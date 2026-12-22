@@ -392,9 +392,11 @@ impl Model {
 }
 impl Catalog {
     pub fn morph_rows(&self) -> usize {
-        self.slots
+        self.copies()
+            .unwrap_or_default()
             .iter()
-            .map(|&slot| self.models[slot as usize].morph_rows())
+            .zip(&self.models)
+            .map(|([placed, reserved], m)| (placed + reserved) as usize * m.morph_rows())
             .sum()
     }
     pub fn detail_deltas(&self) -> usize {

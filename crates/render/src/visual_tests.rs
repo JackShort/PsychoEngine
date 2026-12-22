@@ -158,6 +158,97 @@ fn child_follows_driver_through_static_ancestors_and_resets_motion_after_hide() 
 }
 
 #[test]
+fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell() {
+    use art::visual::CellModel;
+    use world::levels::stream::{Looks, region};
+    let source = "return {step(f){return {}}}";
+    let mut p = world::fixtures::example();
+    p.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
+    p.game.play = Some(serde_json::from_value(json!({"state":{},"physics":{"gravity":[0,0,0]},"levels":{
+        "version":1,"initial":"start","shared":["camera","hero"],"references":["hero"],"scenes":{"start":{}},
+        "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+            "terrain":{"segments":16,"seed":9,"relief":0.6,"ridges":6},
+            "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true,
+                "budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":32},
+                "stamps":[{"id":"crate","prefab":"crate","count":2,"seed":4,"margin":2,"spacing":3,"yaw":true},
+                    {"id":"cart","prefab":"cart","count":1,"chance":0.4,"seed":8,"margin":3}]}}}}))
+    .unwrap());
+    p.scene.prefabs = serde_json::from_value(json!({
+        "crate":{"Visual":{"kind":"box","parts":[{"kind":"box","translation":[0,1,0]},{"kind":"box","visible":false}]}},
+        "cart":{"Driver":{},"Visual":{"kind":"sphere"}}
+    }))
+    .unwrap();
+    p.scene.entities = serde_json::from_value(json!([
+        {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,6,9]},"Camera":{"target":[0,0,0],"fov":55}}},
+        {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
+            "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}}
+    ]))
+    .unwrap();
+    p.scripts = BTreeMap::from([(p.game.rules.clone(), source.to_string())]);
+    let code = world::cook_rules(&world::sdk::link(&p, source).unwrap()).unwrap();
+    let mut run = world::Run::new(&p, &code, 17, 0).unwrap();
+    let w = run.stream_region().unwrap().world.clone();
+    let shell = region::shell(&w, "start").unwrap();
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    for (slot, (key, places)) in Looks::new(&w).places.into_iter().enumerate() {
+        triangle(&mut manifest, &mut stream, key.split('/').next().unwrap());
+        manifest.visuals.cells.insert(key, CellModel { slot: slot as u32, places });
+    }
+    let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+    planner.cells.limit_pieces(1 << 20);
+    let room = |p: &Planner| p.cells.report(p.roots.len())["free"].as_u64().unwrap();
+    let whole = room(&planner);
+    let view = View { eye: vec3(0., 0., 10.), clip: Mat4::from_scale(Vec3::splat(1e-3)), px: 1e6, compact: false };
+    let (mut rebases, mut left) = (0, 0);
+    for tick in 0..300 {
+        run.step().unwrap();
+        let region = run.stream_region().unwrap();
+        let live = run.active_level().unwrap().stream.as_ref().unwrap();
+        let shifted = live.rebases != rebases;
+        rebases = live.rebases;
+        planner.sync_cells(&shell, &manifest, &region, live, run.state.tick).unwrap();
+        let ids = planner.roots.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), ids.len(), "an entity is placed twice at tick {tick}");
+        for cell in live.cells() {
+            for e in w.content(cell).unwrap().entities.iter().filter(|e| e.components.visual.is_some()) {
+                assert!(unique.contains(&e.id) || live.absent.contains(&e.id), "{} is missing", e.id);
+            }
+        }
+        // Hidden parts take no room, and whatever leaves gives its room back.
+        let parts = planner.roots.iter().map(|r| r.parts.len() as u64).sum::<u64>();
+        assert_eq!(room(&planner) + parts, whole);
+        left += usize::from(cells::leaving(live, run.state.tick).next().is_some());
+        let poses = &run.state.play.as_ref().unwrap().poses;
+        planner.extract(&manifest.visuals, &view, 0., tick == 0, false, 4096, None, |id| poses.get(id).cloned());
+        assert_eq!(planner.stats.submitted as u64, parts, "tick {tick}");
+        // A change of the frame origin is not motion.
+        for i in &planner.instances {
+            for (a, b) in i.current.iter().zip(&i.previous) {
+                assert!(a.abs_diff_eq(*b, 0.01), "tick {tick} shifted {shifted}: {a} {b}");
+            }
+        }
+    }
+    assert!(rebases >= 2 && left > 0, "{rebases} {left}");
+
+    // Without room, a placement stays with the cell renderer.
+    for c in manifest.visuals.cells.values_mut() {
+        c.places = 2;
+    }
+    let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+    planner.cells.limit_pieces(1 << 20);
+    let region = run.stream_region().unwrap();
+    let live = run.active_level().unwrap().stream.as_ref().unwrap();
+    planner.sync_cells(&shell, &manifest, &region, live, run.state.tick).unwrap();
+    let report = planner.cells.report(planner.roots.len());
+    assert!(report["standIns"].as_u64().unwrap() > 0 && report["placements"].as_u64().unwrap() > 0, "{report}");
+    let drawn = |id: &str| planner.cells.draws(id, "box", None);
+    let ids = w.content(live.cells()[0]).unwrap().entities.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    assert!(ids.iter().all(|id| drawn(id) == planner.roots.iter().any(|r| r.id == *id)));
+}
+
+#[test]
 fn translucency_sorts_back_to_front_and_proxy_overflow_prioritizes_emission() {
     let p = project(
         json!([{"id":"test","name":"test","components":{"Visual":{"parts":[

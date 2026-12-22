@@ -231,14 +231,17 @@ fn geometry_report(
         })).collect::<Vec<_>>(),
     })
 }
-/// The model assets an export includes: those a `Visual` in the scene uses.
+/// The model assets an export includes: those a `Visual` in the scene or in
+/// a stamped prefab uses.
 pub(super) fn exported(p: &Project) -> impl Iterator<Item = (&String, &world::Asset)> {
-    p.assets.iter().filter(|(name, a)| {
+    let stamped = world::levels::stream::stamped_visuals(p);
+    p.assets.iter().filter(move |(name, a)| {
         matches!(a.format.as_str(), "glb" | "gltf" | "model")
-            && p.scene
+            && (stamped.iter().any(|(_, v)| v.uses(name))
+                || p.scene
                 .entities
                 .iter()
-                .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(name)))
+                .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(name))))
     })
 }
 /// Inspect combined `stream` and `detail` geometry usage for a project before export.

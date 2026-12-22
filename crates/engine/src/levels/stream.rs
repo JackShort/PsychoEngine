@@ -117,9 +117,23 @@ pub(super) fn catalog_with_threshold(w: &World, c: &levels::Config, threshold: u
     })
 }
 
-/// The one scene of a streamed world that carries models and texture slots.
+/// The one scene of a streamed world that carries models and texture slots:
+/// the shared roots, then one entity for each look its cells place.
 pub(super) fn shell(p: &Project, c: &levels::Config) -> Result<Project> {
-    stream::region::shell(&open(p)?, &c.initial).map_err(anyhow::Error::msg)
+    Ok(dressed(&open(p)?, c)?.0)
+}
+fn dressed(w: &Arc<World>, c: &levels::Config) -> Result<(Project, stream::Looks)> {
+    let mut shell = stream::region::shell(w, &c.initial).map_err(anyhow::Error::msg)?;
+    let looks = stream::Looks::new(w);
+    shell.scene.entities.extend(looks.visuals.iter().enumerate().map(|(i, v)| world::Entity {
+        // An authored ID never holds a tilde.
+        id: format!("cell~look~{i}"),
+        name: String::new(),
+        parent: None,
+        tags: vec![],
+        components: world::Components { visual: Some(v.clone()), ..Default::default() },
+    }));
+    Ok((shell, looks))
 }
 
 /// Cook the shell, every catalogue page, per-page manifests, and either inline
@@ -136,8 +150,8 @@ pub(super) fn cook_with_threshold(
 ) -> Result<()> {
     let w = open(p)?;
     let paged = is_paged(&w, threshold);
-    let shell = stream::region::shell(&w, &c.initial).map_err(anyhow::Error::msg)?;
-    project::cook_scope(&shell, root, dir).context("cook streamed shell")?;
+    let (shell, looks) = dressed(&w, c)?;
+    project::cook_scope_with(&shell, Some(&looks), root, dir).context("cook streamed shell")?;
     fs::create_dir_all(dir.join("stream/pages"))?;
     fs::create_dir_all(dir.join("stream/manifests"))?;
     if paged {
@@ -645,6 +659,26 @@ mod tests {
         let index: Value = serde_json::from_slice(&fs::read(out.join("levels.json")).unwrap()).unwrap();
         assert_eq!(index["stream"]["manifest"]["mode"], "inline");
         assert_eq!(index["stream"]["cells"], 16);
+
+        // The scene holds the crate's model once, with room for the live set.
+        // No label, slot or traced model belongs to a cell.
+        let scenery: Value = serde_json::from_slice(&fs::read(out.join("scenery.json")).unwrap()).unwrap();
+        let crates = &scenery["visuals"]["cells"]["box"];
+        assert!(crates["places"].as_u64().unwrap() >= 9, "{}", scenery["visuals"]);
+        assert_eq!(scenery["visuals"]["models"].as_array().unwrap().len(), 1);
+        assert_eq!(scenery["visuals"]["slots"], json!([]));
+        assert!(!scenery["labels"].to_string().contains("~look~"), "{}", scenery["labels"]);
+
+        // A preview cooks again when a mesh changes that only a stamp places.
+        let mut stamped = p.clone();
+        let visual = stamped.scene.prefabs.get_mut("crate").unwrap().visual.as_mut().unwrap();
+        (visual.kind, visual.asset) = ("model".into(), Some("chest".into()));
+        let mut key = |digest: &str| {
+            let asset = json!({"digest": digest, "format": "glb", "source": "", "license": ""});
+            stamped.assets.insert("chest".into(), serde_json::from_value(asset).unwrap());
+            crate::preview::cook_key(&stamped).unwrap()
+        };
+        assert_ne!(key("a"), key("b"));
 
         // Tampering with an inline cell package fails digest verification against the page manifest.
         let cell_path = out.join("stream/cells/c0_0_0.json");

@@ -24,8 +24,17 @@ struct U {
     world_phase: vec4f,
     bend: vec4u,
     bends: array<FoliageBend, 16>,
+    // Sun cascades, as in global.wgsl: near, far, two distant, detail.
+    sun_clip: array<mat4x4f, 5>,
+    sun_pitch: vec4f, // texel size in metres of the first four
+    sun_depth: vec4f, // metres spanned by clip depth
+    sun_mid: vec4f,   // clip depth of the centre
+    sun_more: vec4f,  // cascade count, detail cascade ready, its texel size
 }
 @group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var sun_pair: texture_depth_2d_array;
+@group(0) @binding(2) var sun_distant: texture_depth_2d_array;
+@group(0) @binding(3) var sun_filter: sampler_comparison;
 
 struct V {
     @builtin(position) pos: vec4f,
@@ -269,6 +278,87 @@ fn terrain_horizon_shadow(h: vec4f, sun: vec3f) -> vec2f {
     return vec2f(sun_vis, sky_ao);
 }
 
+// Sun visibility from the cascades the scene drew. The choice of cascade and
+// the blend across borders follow umbra in light.wgsl, with a fixed filter.
+fn sun_side(i: u32) -> f32 {
+    if i < 2u {
+        return f32(textureDimensions(sun_pair).x);
+    }
+    return f32(textureDimensions(sun_distant).x);
+}
+fn sun_edge(i: u32, p: vec3f) -> f32 {
+    let c = u.sun_clip[i] * vec4f(p, 1.);
+    if u.sun_more.x <= 2. || i == 4u {
+        return max(abs(c.x), abs(c.y));
+    }
+    let half = .5 * u.sun_pitch[i] * sun_side(i);
+    return length(vec3f(c.xy * half, (c.z - u.sun_mid[i]) * u.sun_depth[i])) / half;
+}
+fn sun_tap(i: u32, p: vec3f, n: vec3f, sun: vec3f) -> f32 {
+    var pitch = u.sun_more.z;
+    if i < 4u {
+        pitch = u.sun_pitch[i];
+    }
+    let q = p + n * (.68 - .44 * max(dot(n, sun), 0.)) * pitch + sun * pitch * .34;
+    let c = u.sun_clip[i] * vec4f(q, 1.);
+    let uv = c.xy * vec2f(.5, -.5) + .5;
+    if any(uv < vec2f(.002)) || any(uv > vec2f(.998)) || c.z < 0. || c.z > 1. {
+        return 1.;
+    }
+    // At least two centimetres wide, so the detail cascade stays soft.
+    let reach = max(1.6, .02 / pitch) / sun_side(i);
+    var lit = 0.;
+    for (var k = 0u; k < 8u; k++) {
+        let a = f32(k) * 2.39996323;
+        let at = uv + sqrt((f32(k) + .5) / 8.) * reach * vec2f(cos(a), sin(a));
+        if i < 2u {
+            lit += textureSampleCompareLevel(sun_pair, sun_filter, at, i32(i), c.z);
+        } else {
+            lit += textureSampleCompareLevel(sun_distant, sun_filter, at, i32(i) - 2, c.z);
+        }
+    }
+    return lit / 8.;
+}
+fn sun_walk(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
+    let count = u32(u.sun_more.x);
+    if count == 0u {
+        return 1.;
+    }
+    var i = 0u;
+    var edge = 0.;
+    for (; i < count; i++) {
+        edge = sun_edge(i, p);
+        if edge < .985 || i + 1u == count {
+            break;
+        }
+    }
+    if edge >= .985 {
+        return 1.;
+    }
+    let a = sun_tap(i, p, n, sun);
+    if edge <= .88 {
+        return a;
+    }
+    var next = 1.;
+    if i + 1u < count {
+        next = sun_tap(i + 1u, p, n, sun);
+    }
+    return mix(a, next, smoothstep(.88, .985, edge));
+}
+fn umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
+    if u.sun_more.y > 0. {
+        let edge = sun_edge(4u, p);
+        if edge < .985 {
+            let a = sun_tap(4u, p, n, sun);
+            if edge <= .88 {
+                return a;
+            }
+            return mix(a, sun_walk(p, n, sun), smoothstep(.88, .985, edge));
+        }
+    }
+    return sun_walk(p, n, sun);
+}
+
 @fragment fn shade(v: V) -> Pixel {
     // Complementary 4x4 Bayer screen-door cross-fade & alpha cutout.
     let fade = v.mat.w;
@@ -360,6 +450,10 @@ fn terrain_horizon_shadow(h: vec4f, sun: vec3f) -> vec2f {
         // HLOD quadrant cluster: gently softened roughness & grounding.
         roughness = max(roughness, 0.76);
         ao = 0.94;
+    }
+
+    if shadow > 0.0 && (dot(n, L) > 0.0 || translucency > 0.0) {
+        shadow *= umbra(v.p, normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6)), L);
     }
 
     let ndl = max(dot(n, L), 0.0);

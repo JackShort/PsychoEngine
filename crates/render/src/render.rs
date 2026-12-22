@@ -1782,6 +1782,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
+      if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
+          v.sync_cells(&game.project,&r.world.manifest,&region,live,game.run.state.tick).map_err(err)?;
+      }
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       r.world.update(&self.queue,sight,posed_state,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
@@ -2272,6 +2275,9 @@ impl Renderer{
       up["jitterPhases"]=json!(if jittered{quality::tsr_jitter_phases(scale)}else{1});
       report
   }
+  fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
+      far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter}
+  }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
         let p=&self.program;let r=&self.steady;let b=&self.bind;
         let geo=&r.world;
@@ -2579,7 +2585,7 @@ impl Renderer{
             pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
             pass.draw(0..3,0..1);
         }
-        self.cells.draw(&mut pass,&self.queue,&self.frame);
+        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p));
         if self.has_native_stage(crate::plugin::RenderStage::Opaque){
             drop(pass);
             encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,v,&v.color,journal);

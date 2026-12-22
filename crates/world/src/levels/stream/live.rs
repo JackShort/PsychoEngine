@@ -65,7 +65,7 @@ pub struct Live {
 }
 
 const HISTORY: usize = 16;
-const MAX_VISITORS: usize = 1024;
+pub(super) const MAX_VISITORS: usize = 1024;
 
 /// Every cell that qualifies for a focus set, nearest first. `held` are
 /// the cells live now, which stay within `release`.

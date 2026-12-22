@@ -37,6 +37,19 @@ struct Uniform {
     world_phase: [f32; 4],
     bend: [u32; 4],
     bends: [crate::bends::Row; crate::bends::ROWS],
+    sun_clip: [[f32; 16]; 5],
+    sun_pitch: [f32; 4],
+    sun_depth: [f32; 4],
+    sun_mid: [f32; 4],
+    sun_more: [f32; 4],
+}
+
+/// Depth of the sun cascades drawn before the scene, and their filter.
+pub(crate) struct SunMaps<'a> {
+    pub device: &'a Device,
+    pub pair: &'a w::TextureView,
+    pub distant: &'a w::TextureView,
+    pub filter: &'a w::Sampler,
 }
 
 struct Gpu {
@@ -45,7 +58,7 @@ struct Gpu {
     proxy: RenderPipeline,
     proxy_horizon: RenderPipeline,
     uniform: Buffer,
-    bind: [BindGroup; 2],
+    layout: w::BindGroupLayout,
     terrain: Option<(Buffer, Buffer, u32)>,
     shapes: [(Buffer, Buffer, u32); BUILTIN_SHAPES],
     asset_meshes: BTreeMap<String, (u64, Buffer, Buffer, u32)>,
@@ -257,18 +270,38 @@ impl Field {
                 ],
             }),
         ];
+        let depth = |binding| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::FRAGMENT,
+            ty: w::BindingType::Texture {
+                sample_type: w::TextureSampleType::Depth,
+                view_dimension: w::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
         let layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("far field"),
-            entries: &[w::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: w::ShaderStages::VERTEX_FRAGMENT,
-                ty: w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                w::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: w::ShaderStages::VERTEX_FRAGMENT,
+                    ty: w::BindingType::Buffer {
+                        ty: w::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                depth(1),
+                depth(2),
+                w::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: w::ShaderStages::FRAGMENT,
+                    ty: w::BindingType::Sampler(w::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
         });
         let pipeline_layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("far field"),
@@ -310,16 +343,6 @@ impl Field {
             usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = d.create_bind_group(&w::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[buf(0, &uniform)],
-        });
-        let bind2 = d.create_bind_group(&w::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[buf(0, &uniform)],
-        });
         let upload = |data: &[u8], usage| {
             use w::util::DeviceExt;
             d.create_buffer_init(&w::util::BufferInitDescriptor {
@@ -341,7 +364,7 @@ impl Field {
             proxy: make("proxy", &proxy),
             proxy_horizon: make("proxy_horizon", &proxy),
             uniform,
-            bind: [bind, bind2],
+            layout,
             terrain: None,
             shapes,
             asset_meshes: BTreeMap::new(),
@@ -525,7 +548,7 @@ impl Field {
 
     /// Every view writes the shared uniform from its own frame, after the
     /// view before it was submitted, so each sees its own camera.
-    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame) {
+    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>) {
         let Some(g) = &self.gpu else { return };
         if self.reach == 0. {
             return;
@@ -546,8 +569,24 @@ impl Field {
             world_phase: [phase[0], phase[1], phase[2], f.eye.w],
             bend: f.bend,
             bends: f.bends,
+            sun_clip: [f.sun_near, f.sun_far, f.sun_wide[0], f.sun_wide[1], f.sun_wide[2]].map(|m| m.to_cols_array()),
+            sun_pitch: f.cascade_pitch.to_array(),
+            sun_depth: f.cascade_depth.to_array(),
+            sun_mid: f.cascade_mid.to_array(),
+            sun_more: [f.cascade[0] as f32, f.cascade[3] as f32, f.soft.w, 0.],
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
+        // The maps change with quality settings, so bind the current ones.
+        let bind = sun.device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("far field"),
+            layout: &g.layout,
+            entries: &[
+                buf(0, &g.uniform),
+                w::BindGroupEntry { binding: 1, resource: w::BindingResource::TextureView(sun.pair) },
+                w::BindGroupEntry { binding: 2, resource: w::BindingResource::TextureView(sun.distant) },
+                w::BindGroupEntry { binding: 3, resource: w::BindingResource::Sampler(sun.filter) },
+            ],
+        });
         // Only the default projection uses the compressed horizon band.
         // Replaying the whole mesh at the back would resurrect geometry
         // outside an explicitly authored clip range, including the near cut.
@@ -556,14 +595,14 @@ impl Field {
         for (pass_idx, (ground, boxes)) in layers.into_iter().take(passes).enumerate() {
             if let Some((v, i, n)) = &g.terrain {
                 pass.set_pipeline(ground);
-                pass.set_bind_group(0, &g.bind[0], &[]);
+                pass.set_bind_group(0, &bind, &[]);
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), w::IndexFormat::Uint32);
                 pass.draw_indexed(0..*n, 0, 0..1);
             }
             if let Some((b, _)) = &g.instances {
                 pass.set_pipeline(boxes);
-                pass.set_bind_group(0, &g.bind[1], &[]);
+                pass.set_bind_group(0, &bind, &[]);
                 pass.set_vertex_buffer(1, b.slice(..));
                 for (k, (v, i, n)) in g.shapes.iter().enumerate() {
                     // Vegetation only lives within near range; skip in horizon pass.
@@ -625,6 +664,11 @@ impl Renderer {
                 ((i64::from(c[i]) - i64::from(origin[i])) * i64::from(size)) as f32
             }))
         };
+        let visuals = self.steady.world.visuals.as_ref();
+        let drawn = |v: &VisualRef| visuals.is_some_and(|m| m.draws_cell(&v.entity, &v.kind, v.asset.as_deref()));
+        let now = game.run.state.tick as f32 - 1. + alpha;
+        let since = |c: C3| live.cells.iter().find(|r| r.cell == c).map_or(0, |r| r.since);
+        let leaving = crate::visual::cells::leaving(live, game.run.state.tick).collect::<BTreeMap<_, _>>();
         let field = &mut self.cells;
         field.origin = origin;
         field.cell_size = size;
@@ -766,13 +810,22 @@ impl Renderer {
             let Some(pack) = field.packs.get(c) else { continue };
             let off = offset(*c);
             let has_clusters = pack.hlod.as_ref().is_some_and(|h| !h.clusters.is_empty());
-            let (detail_fade, hlod_fade, _) =
+            let (mut detail_fade, mut hlod_fade, _) =
                 lod_crossfade_weights(*dist, s, load_dist, release_dist, far_dist, has_clusters);
+            // Real models stand in this cell at every distance. Its boxes
+            // only cover the moment it turns live.
+            if pack.visuals.iter().any(|v| v.static_placement && drawn(v)) {
+                detail_fade = 1.;
+                hlod_fade = match since(*c) {
+                    0 => 0.,
+                    tick => 1. - crate::visual::cells::handover(tick, now),
+                };
+            }
 
             if detail_fade > 0.001 {
                 if !pack.visuals.is_empty() {
                     for v in &pack.visuals {
-                        if !v.static_placement {
+                        if !v.static_placement || drawn(v) {
                             continue;
                         }
                         if v.asset.is_some() || v.kind == "model" {
@@ -803,7 +856,7 @@ impl Renderer {
             if hlod_fade > 0.001
                 && let Some(hlod) = &pack.hlod
             {
-                let comp = detail_fade > 0.001;
+                let comp = detail_fade > 0.001 && detail_fade < 1.;
                 for cluster in &hlod.clusters {
                     if let Some(inst) = hlod_cluster_instance(cluster, off, hlod_fade, comp) {
                         batched.push((MeshBatchKey::Builtin(ShapeKind::Box as u32), inst));
@@ -836,8 +889,11 @@ impl Renderer {
             };
             let off = offset(c);
             let dist = (off - eye).length().max(release_dist);
-            let (_, hlod_fade, standin_fade) =
+            let (_, mut hlod_fade, standin_fade) =
                 lod_crossfade_weights(dist, s, load_dist, release_dist, far_dist, true);
+            if let Some(&tick) = leaving.get(&c) {
+                hlod_fade *= crate::visual::cells::handover(tick, now);
+            }
             if hlod_fade > 0.001 {
                 let comp = standin_fade > 0.001;
                 for cluster in &hlod.clusters {
@@ -860,7 +916,7 @@ impl Renderer {
             for pack in field.packs.values() {
                 if !pack.visuals.is_empty() {
                     for v in &pack.visuals {
-                        if v.static_placement {
+                        if v.static_placement || drawn(v) {
                             continue;
                         }
                         let Some(id) = v.actor.as_deref() else { continue };
@@ -1259,7 +1315,7 @@ mod tests {
         assert_eq!(names, ["terrain", "horizon", "proxy", "proxy_horizon", "shade"]);
 
         // Verify uniform size & alignment match WGSL struct U cleanly.
-        assert_eq!(std::mem::size_of::<Uniform>(), 1312);
+        assert_eq!(std::mem::size_of::<Uniform>(), 1696);
         assert_eq!(std::mem::size_of::<Uniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<GpuInstance>() as u64, INSTANCE_BYTES);
         assert_eq!(TERRAIN_BYTES, 24);

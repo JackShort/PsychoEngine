@@ -130,11 +130,24 @@ pub fn cook_core(p:&Project,dir:&Path)->Result<Value>{
     cook_for(p,&std::env::current_dir()?,dir)
 }
 pub(crate) fn cook_scope(p:&Project,root:&Path,dir:&Path)->Result<()>{
+    cook_scope_with(p,None,root,dir)
+}
+/// `looks` names the last entities of `p`, one bare part each. They bring in
+/// what streamed cells draw and are no placements of their own.
+pub(crate) fn cook_scope_with(p:&Project,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path)->Result<()>{
     let mut meshes=crate::assets::meshes(root,p)?;
     let mut visuals=crate::model::pipeline::for_project(root,p)?;
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
     let mut cooked=art::props::cook_with_surfaces(p,&meshes,visuals.models,
         Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string()))).map_err(anyhow::Error::msg)?;
+    if let Some(looks)=looks{
+        let keys=looks.visuals.iter().map(|v|v.geometry_key()).collect::<Vec<_>>();
+        cooked.index.visuals.bind_cells(&keys,&looks.places).map_err(anyhow::Error::msg)?;
+        let shared=p.scene.entities.len()-keys.len();
+        let placed=cooked.index.visuals.slots.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        cooked.index.traced.models.retain(|m|placed.contains(&m.slot));
+        cooked.index.labels.retain(|&tag,_|tag<2000+shared as u32);
+    }
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
     for (meta,geom) in cooked.index.pages.iter().zip(&cooked.pages){
         atomic(dir.join(format!("scenery/{}.mesh",meta.name)),geom)?;

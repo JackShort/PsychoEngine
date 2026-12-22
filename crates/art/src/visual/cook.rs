@@ -21,11 +21,7 @@ struct Cook<'a> {
 impl Cook<'_> {
     fn part(&mut self, v: &Visual) -> Result<(), String> {
         if v.kind != "group" {
-            let key = if let Some(name) = &v.asset {
-                format!("asset/{name}")
-            } else {
-                shape::key(v)
-            };
+            let key = v.geometry_key();
             let slot = if let Some(&slot) = self.known.get(&key) {
                 slot
             } else {

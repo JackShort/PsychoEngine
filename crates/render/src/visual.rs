@@ -27,6 +27,8 @@ mod morph;
 mod deformation;
 #[path="visual_traced.rs"]
 mod traced;
+#[path="visual_cells.rs"]
+pub(crate) mod cells;
 use morph::{MorphRows, Shapes};
 #[path = "diagnostics/visual.rs"]
 mod diagnostics;
@@ -565,7 +567,7 @@ struct Part {
     dynamic_ttl: u8,
     dynamic_reason: crate::shadow_attribution::CasterReasons,
 }
-fn is_movable_controller(p: &Project, entity: &world::Entity) -> bool {
+fn movable<'a>(entity: &'a world::Entity, by_id: impl Fn(&str) -> Option<&'a world::Entity>) -> bool {
     let mut current = Some(entity);
     for _ in 0..=32 {
         let Some(e) = current else { return false };
@@ -577,7 +579,7 @@ fn is_movable_controller(p: &Project, entity: &world::Entity) -> bool {
         {
             return true;
         }
-        current = e.parent.as_deref().and_then(|id| p.by_id(id));
+        current = e.parent.as_deref().and_then(&by_id);
     }
     true
 }
@@ -589,13 +591,15 @@ struct Root {
     relative: Mat4,
     fallback: Mat4,
     visible: bool,
+    /// Set for a root that a streamed cell owns.
+    home: Option<cells::Home>,
     parts: Vec<Part>,
 }
 impl Root {
     fn new(p: &Project, index: usize) -> Result<Self, String> {
         let entity = &p.scene.entities[index];
         let placement::Anchor{controller,relative,fallback,visible}=placement::Anchor::new(p,entity)?;
-        let movable = controller.is_some() && is_movable_controller(p, entity);
+        let movable = controller.is_some() && movable(entity, |id| p.by_id(id));
         Ok(Self {
             id: entity.id.clone(),
             tag: 2000 + index as u32,
@@ -604,6 +608,7 @@ impl Root {
             relative,
             fallback,
             visible,
+            home: None,
             parts: vec![],
         })
     }
@@ -611,11 +616,12 @@ impl Root {
     fn attach(
         &mut self,
         v: &Visual,
-        project:&Project,
-        streams:&mut deformation::Streams,
+        project: &Project,
+        // Streamed cells bind no plugin deformation.
+        streams: &mut Option<&mut deformation::Streams>,
         manifest: &Manifest,
         rtt_slots: &BTreeMap<&str, u32>,
-        slots: &mut std::slice::Iter<'_, u32>,
+        slots: &mut dyn FnMut(&Visual) -> Option<u32>,
         parent: Mat4,
         alpha: f32,
         casts: bool,
@@ -625,6 +631,9 @@ impl Root {
         root: bool,
         path: &str,
     ) -> Result<(), String> {
+        if !root && !v.visible && self.home.is_some() {
+            return Ok(());
+        }
         let local = placement::local(parent,v);
         let alpha = if root || v.visible {
             alpha * v.opacity
@@ -636,7 +645,7 @@ impl Root {
         let casts = casts && v.casts_shadow;
         let gi = gi && v.gi;
         if v.kind != "group" {
-            let slot = *slots.next().ok_or("missing visual slot")? as usize;
+            let slot = slots(v).ok_or("missing visual slot")? as usize;
             let model = manifest
                 .visuals
                 .models
@@ -714,7 +723,7 @@ impl Root {
             self.parts.push(Part {
                 slot,
                 part_key: world::plugins::simulation::key(path),
-                deformation:streams.bind(project,v,model)?,
+                deformation:match streams{Some(streams)=>streams.bind(project,v,model)?,None=>None},
                 cluster_jobs:vec![],
                 primary: root,
                 imported: v.kind == "model",
@@ -959,6 +968,7 @@ struct Planner {
     demand: demand::Demand,
     jobs:Jobs,
     coverage: [f32; material::MAX_LAYERS],
+    cells: cells::Cells,
     roots: Vec<Root>,
     models: Vec<SourceModel>,
     keys: Vec<Key>,
@@ -1051,10 +1061,10 @@ impl Planner {
                 root.attach(
                     v,
                     p,
-                    &mut streams,
+                    &mut Some(&mut streams),
                     manifest,
                     &rtt_slots,
-                    &mut slots,
+                    &mut |_| slots.next().copied(),
                     Mat4::IDENTITY,
                     1.,
                     true,
@@ -1087,12 +1097,12 @@ impl Planner {
                 }
             }
         }
+        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &mut jobs)?;
         let mut models = vec![];
         let mut ids = BTreeSet::new();
-        let mut copies=vec![0usize;catalog.models.len()];
-        for &slot in &catalog.slots {copies[slot as usize]+=1;}
+        let copies=catalog.copies()?;
         let mut shared_units=16_384;
-        for (m,count) in catalog.models.iter().zip(copies) {
+        for (m,&[placed,reserved]) in catalog.models.iter().zip(&copies) {
             if let Some(detail) = &m.detail {
                 if detail.page < 32
                     || !ids.insert(detail.page)
@@ -1116,7 +1126,7 @@ impl Planner {
                 }
             }
             models.push(SourceModel {
-                samples:samples::Samples::new(&m.rig,count,&mut shared_units),
+                samples:samples::Samples::new(&m.rig,(placed+reserved) as usize,&mut shared_units),
                 loaded: None,
                 detail_base:0,
                 volume: m
@@ -1169,6 +1179,11 @@ impl Planner {
                 }
             }
         }
+        for (model, &[_, reserved]) in catalog.models.iter().zip(&copies) {
+            let slabs = model.pieces.iter().filter(|p| p.material.shading.unwrap_or_default().has_slab()).count();
+            total_pieces += reserved as usize * model.pieces.len();
+            static_slab_pieces += reserved as usize * slabs;
+        }
         let slab_capacity = if morphs.capacity == 0 {
             total_pieces * 2
         } else {
@@ -1206,6 +1221,7 @@ impl Planner {
         Ok(Self {
             jobs,
             coverage,
+            cells,
             roots,
             models,
             keys: std::mem::take(&mut stream.keys),
@@ -1379,7 +1395,9 @@ impl Planner {
                 ..Default::default()
             });
             let direct = root.controller.as_deref() == Some(root.id.as_str());
-            if !state.visible || (!direct && !root.visible) || state.opacity <= 0. {
+            // An actor that left its cell is where its pose says, or nowhere.
+            let lost = root.home.is_some() && root.movable && !driven;
+            if lost || !state.visible || (!direct && !root.visible) || state.opacity <= 0. {
                 self.stats.hidden += 1;
                 for part in &mut root.parts {
                     part.drawn = false;
@@ -2864,8 +2882,16 @@ impl Visuals {
         let (pieces, bones) = manifest.visuals.placement_counts_for(native)?;
         let limits = d.limits();
         let storage_limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);
-        let instance_cap = instance_capacity(pieces, has_local_shadow_maps(p), storage_limit)?;
+        // Cells come and go, so the buffer starts at the size of the scene
+        // itself and grows when a live set needs more.
+        let local_maps = has_local_shadow_maps(p);
+        let reserved: usize = manifest.visuals.copies()?.iter().zip(&manifest.visuals.models).map(|(c, m)| c[1] as usize * m.pieces.len()).sum();
+        let shared_pieces = pieces - reserved;
+        let instance_cap = instance_capacity(shared_pieces, local_maps, storage_limit)?;
         let mut planner = Planner::new(p, manifest, &mut stream)?;
+        let most = storage_limit as usize / size_of::<Object>() / (1 + crate::cascades::CASCADES + usize::from(local_maps));
+        // The buffer grows in powers of two, so the next one down must hold it.
+        planner.cells.limit_pieces((most / 2).saturating_sub(shared_pieces));
         let traced = planner.trace(&manifest.visuals, &manifest.traced, &stream, trace_rows);
         if !planner.pres_sim.is_empty() {
             for (root_index, root) in planner.roots.iter_mut().enumerate() {
@@ -3199,6 +3225,18 @@ impl Visuals {
                 frame.sim_offline,
             );
         }
+    }
+    /// Match the placements to the live cells of a streamed world.
+    pub fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &world::levels::stream::Region, live: &world::levels::stream::Live, tick: u32) -> Result<bool, String> {
+        self.planner.sync_cells(project, manifest, region, live, tick)
+    }
+    /// Whether the planner draws this entry of a cell package.
+    pub fn draws_cell(&self, entity: &str, kind: &str, asset: Option<&str>) -> bool {
+        self.planner.cells.draws(entity, kind, asset)
+    }
+    /// The entity behind a tag that a streamed cell's placement holds.
+    pub fn cell_label(&self, tag: u32) -> Option<&str> {
+        self.planner.roots[self.planner.cells.shared..].iter().find(|r| r.tag == tag).map(|r| r.id.as_str())
     }
     fn build_instance_ids(d: &Device, count: usize) -> Buffer {
         let ids: Vec<u32> = (0..count.max(1) as u32).collect();
@@ -3674,6 +3712,7 @@ impl Visuals {
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
         report["presentationSim"]=self.presentation_sim_report();
+        report["cells"]=p.cells.report(p.roots.len());
         report["opaqueTriangles"]=json!(opaque_triangles);
         report["transparentTriangles"]=json!(s.transparent_triangles);
         report["shadowTriangles"]=json!(s.shadow_triangles);

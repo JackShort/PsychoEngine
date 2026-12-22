@@ -481,6 +481,16 @@ fn packages_place_statics_and_let_moving_trees_follow_poses() {
     let roots = pack["roots"].as_object().unwrap();
     assert!(!roots.is_empty() && roots.keys().all(|k| k.starts_with("cart.")));
     assert!(rows.iter().all(|(_, id)| *id == "" || roots.contains_key(id.as_str().unwrap())));
+    // A cooker packs one model for every look, whatever the number of cells.
+    // Each has room for a full live set, and for actors away from home.
+    let looks = Looks::new(&w);
+    assert_eq!(looks.visuals.len(), 1, "{:?}", looks.visuals);
+    assert_eq!(looks.visuals[0].geometry_key(), "box");
+    let most = (-10..10).flat_map(|x| (-10..10).map(move |z| [x, 0, z])).filter(|&c| w.exists(c))
+        .map(|c| w.content(c).unwrap().entities.iter().filter(|e| e.components.visual.is_some()).count()).max().unwrap();
+    assert!(looks.places["box"] as usize >= most * 9 && looks.places["box"] < 4096 + 1024, "{:?} {most}", looks.places);
+    let stamped = stamped_visuals(&w.project);
+    assert_eq!(stamped.iter().map(|v| v.0).collect::<Vec<_>>(), ["cart", "crate"]);
     // The catalogue page carries the crates as stand-ins.
     let page = far::page(&w, far::page_of(cell).0, 0).unwrap();
     let row = page["cells"].as_array().unwrap().iter().find(|r| r["cell"] == json!(cell)).unwrap();

@@ -492,7 +492,7 @@ pub fn validate_models(m:&crate::scene::Manifest,base:&crate::visual::Stream)->R
     if groups.is_empty(){return Ok(())}
     let streamed=pages(groups,&m.pages,true)?;
     let lengths=m.pages.iter().map(|p|(p.id,p.visual_indices)).collect();
-    let placed=m.visuals.slots.iter().copied().collect::<BTreeSet<_>>();
+    let placed=m.visuals.slots.iter().copied().chain(m.visuals.cells.values().map(|c|c.slot)).collect::<BTreeSet<_>>();
     for group in groups{
         let model=m.visuals.models.get(group.slot as usize).ok_or("missing clustered model")?;
         let piece=model.pieces.get(group.piece as usize).ok_or("missing clustered material section")?;

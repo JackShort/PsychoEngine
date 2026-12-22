@@ -1030,6 +1030,9 @@ fn resolve_tag_entity(r: &Renderer, game: &Game, tag: u32) -> (Option<String>, &
     if let Some(id) = r.steady.world.manifest.labels.get(&tag) {
         return (Some(id.clone()), "entity");
     }
+    if let Some(id) = r.steady.world.visuals.as_ref().and_then(|v| v.cell_label(tag)) {
+        return (Some(id.into()), "entity");
+    }
     if tag >= 2000 {
         let idx = (tag - 2000) as usize;
         if let Some(entity) = game.project.scene.entities.get(idx) {

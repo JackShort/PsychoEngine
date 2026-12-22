@@ -257,6 +257,10 @@ impl World {
             *self.region_cache.lock().unwrap() = None;
         }
     }
+    /// The authored root trees of every cell that has any.
+    pub(super) fn authored_cells(&self) -> impl Iterator<Item = impl Iterator<Item = &[usize]>> {
+        self.roots.values().map(|list| list.iter().map(|r| r.tree.as_slice()))
+    }
     pub(super) fn authored(&self, c: Cell) -> impl Iterator<Item = (&[usize], [f32; 3])> {
         self.roots.get(&c).into_iter().flatten().map(|r| (r.tree.as_slice(), r.local))
     }

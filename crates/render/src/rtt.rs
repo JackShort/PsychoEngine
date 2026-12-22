@@ -1132,7 +1132,7 @@ impl Renderer {
                     v.draw_opaque(&mut pass, kind);
                 }
             }
-            self.cells.draw(&mut pass, &self.queue, f);
+            self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p));
             pass.set_pipeline(&p.sky);
             pass.set_bind_group(0, &b.sky, &[]);
             pass.draw(0..3, 0..1);
