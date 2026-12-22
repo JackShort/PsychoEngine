@@ -580,14 +580,19 @@ impl Platform {
     fn set_quality(&mut self, mode: &str) -> Res<()> {
         let before = self.runtime.compact;
         self.runtime.set_quality(mode)?;
+        self.suit_tier(before);
+        self.resized();
+        self.cut = true;
+        Ok(())
+    }
+    /// Size the frame and its rate for the tier in use, when `before` (whether
+    /// it was a compact one) no longer holds.
+    fn suit_tier(&mut self, before: bool) {
         if self.runtime.compact != before {
             self.resolution = Resolution::new(self.runtime.compact, self.video.scale());
             let limit = self.store.get("game.renderer.cadence").and_then(|v| v.parse().ok());
             self.cadence = Cadence::new(self.runtime.compact, limit);
         }
-        self.resized();
-        self.cut = true;
-        Ok(())
     }
     fn measure(&mut self) {
         self.view = measure(&self.window, self.runtime.compact, &self.video, &mut self.resolution);
@@ -1496,6 +1501,7 @@ impl Platform {
         };
         let size = Size { ..self.view.size };
         let before = self.runtime.game.tick();
+        let compact = self.runtime.compact;
         let out = match self.runtime.frame(size, args) {
             Ok(out) => out,
             Err(reason) => {
@@ -1503,6 +1509,12 @@ impl Platform {
                 return Ok(false);
             }
         };
+        // Under the loading screen another graphics backend can take over,
+        // with another graphics card.
+        if self.runtime.compact != compact {
+            self.suit_tier(compact);
+            self.measure();
+        }
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
         // The tick has used its input either way.

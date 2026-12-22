@@ -72,6 +72,8 @@ The player draws through Metal on a Mac, and through Vulkan or Direct3D 12 on Wi
 
 If the first choice cannot open the device or compile the game's shaders, the player prints the reason and opens again on the other one. A backend that failed is not tried again until the program restarts. Once none is left, the player stops with a non-zero exit status and a message that gives every reason. It writes the message to standard error and to `last-error.txt` in the [data folder](#saves-and-preferences). On Windows it also shows a message box to someone who started the game by double-click.
 
+The change can come while the [loading screen](#check-a-build) is up, since the shaders compile behind it. The window stays open. On a Mac it holds its last picture for up to a second while the next backend opens its device, and then shows the same loading screen from its start, with nothing on it about the change. The compile also starts over, so the wait is longer. If the next backend uses another graphics card, the quality tier is chosen again. A device that stops working while the shaders compile counts as a failure of its backend too. The message for a last failure appears once the window has closed. A `--script` run waits for the next backend before its first step.
+
 | Variable | Effect |
 | --- | --- |
 | `WGPU_BACKEND` | The backends to start with, such as `dx12` or `vulkan`. The others are still used if these fail. |

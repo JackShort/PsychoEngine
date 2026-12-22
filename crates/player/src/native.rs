@@ -363,7 +363,12 @@ impl Opening {
     }
     /// Whether `finish` can go on without waiting for a pipeline.
     pub fn ready(&self) -> bool {
-        self.programs.is_finished()
+        self.programs.is_finished() || self.fault().is_some()
+    }
+    /// Why the device stopped working, such as a driver that crashed over a
+    /// shader. The compiles still running are then left behind.
+    fn fault(&self) -> Option<String> {
+        self.plan.context.fault.lock().unwrap().clone()
     }
     pub fn resize(&mut self, width: u32, height: u32, scale: f32, resolve: Option<[u32; 2]>) {
         self.plan.scale = scale;
@@ -378,10 +383,7 @@ impl Opening {
     /// Present the interface over black, or black alone without a frame for it.
     /// `Ok(false)` means that the surface was not available.
     pub fn draw(&mut self, game: &Game, interface: Option<&str>) -> JsResult<bool> {
-        let Context { device, queue, output, config, fault, .. } = &self.plan.context;
-        if let Some(reason) = fault.lock().unwrap().as_ref() {
-            return Err(err(reason));
-        }
+        let Context { device, queue, output, config, .. } = &self.plan.context;
         let Some(frame) = self.presentation.acquire(output, device, config)? else {
             return Ok(false);
         };
@@ -411,7 +413,15 @@ impl Opening {
     /// or gives every reason once none is left.
     pub fn finish(self, game: &Game, base: Vec<u8>, human: Vec<u8>, horse: Vec<u8>) -> JsResult<Option<Renderer>> {
         let attempt = crate::backend::Attempt::resumed(self.plan.context.device.adapter_info().backend);
-        let compiled = self.programs.join().map_err(|_| err("the renderer's pipelines could not be created"))?;
+        let compiled = match self.fault() {
+            Some(reason) => Err(reason),
+            None => self.programs.join().unwrap_or_else(|_| Err("the renderer's pipelines could not be created".into())),
+        };
+        // The device can also stop while this waits for the pipelines.
+        let compiled = match self.plan.context.fault.lock().unwrap().clone() {
+            Some(reason) => Err(reason),
+            None => compiled,
+        };
         let made = compiled.map_err(|reason| attempt.blame(reason)).and_then(|(programs, compiled)| {
             let mut renderer = wait(None, self.plan.finish(game, programs, base, human, horse, &attempt))?;
             renderer.overlay = self.overlay;

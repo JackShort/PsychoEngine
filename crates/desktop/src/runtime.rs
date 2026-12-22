@@ -1947,9 +1947,10 @@ impl Runtime {
         this.launch.end("world", player::timestamp());
         this.begin()?;
         // A window keeps answering while its pipelines compile, and `frame`
-        // finishes the renderer. A script counts frames, so it waits here.
+        // finishes the renderer. A script counts frames, so it waits here, also
+        // for the next graphics backend when one fails.
         if planar || render_when_occluded {
-            this.complete(None)?;
+            while !this.complete(None)? {}
         }
         Ok((this, world))
     }
