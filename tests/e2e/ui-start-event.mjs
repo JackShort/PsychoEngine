@@ -7,7 +7,7 @@ import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {openGPU,serve} from '../runtime/harness.mjs'
+import {engineFile,openGPU,serve} from '../runtime/harness.mjs'
 
 const root=fileURLToPath(new URL('../..',import.meta.url))
 const work=mkdtempSync(join(tmpdir(),'ui-start-'))
@@ -19,7 +19,7 @@ let session,server,browser
 function call(op,data={}){
   const input=JSON.stringify({session,...data})
   try{
-    return JSON.parse(execFileSync(join(root,'engine'),[op,'-'],{cwd:root,input,env,encoding:'utf8'}))
+    return JSON.parse(execFileSync(engineFile(root),[op,'-'],{cwd:root,input,env,encoding:'utf8'}))
   }catch(e){throw Error(op+': '+(e.stdout||e.message))}
 }
 const play={sdk:{version:1},state:{seen:[],moves:0},

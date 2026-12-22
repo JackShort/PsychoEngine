@@ -10,6 +10,15 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def link_folder(link, target):
+    """Link one folder to another. Windows asks for a privilege to make symlinks, but not junctions."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(Path(target).resolve()), str(link))
+    else:
+        Path(link).symlink_to(target, target_is_directory=True)
+
+
 def sample(doc, language):
     src = (ROOT / "docs" / (doc + ".md")).read_text()
     return src.split("```" + language + "\n")[1].split("```")[0]
@@ -27,9 +36,9 @@ class Project:
         if self.client:
             home = temp / "engine"
             (home / "target").mkdir(parents=True)
-            (home / "target" / "client").symlink_to(self.client, target_is_directory=True)
+            link_folder(home / "target" / "client", self.client)
             for folder in ["web", "tests", "tools"]:
-                (home / folder).symlink_to(ROOT / folder, target_is_directory=True)
+                link_folder(home / folder, ROOT / folder)
             self.env["ENGINE_HOME"] = str(home)
         self.session = None
         self.call("project.create", path=str(self.root), template=template, requestKey="new")

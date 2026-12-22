@@ -15,6 +15,7 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   createStudioBroker,
   groupDiffRows,
@@ -24,14 +25,13 @@ import { installLiveEdit } from '../../tools/live/edit.mjs'
 import { installStudio } from '../../tools/live/studio.mjs'
 
 const execFileAsync = promisify(execFile)
-const ROOT = path.resolve(new URL('../..', import.meta.url).pathname)
+const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)))
 
 function resolveEngineBin() {
   const candidates = [
     process.env.ENGINE_BIN,
-    path.join(ROOT, 'target', 'debug', 'engine'),
-    path.join(ROOT, 'target', 'release', 'engine'),
-    path.join(ROOT, 'engine'),
+    ...(process.platform === 'win32' ? ['target/debug/engine.exe', 'target/release/engine.exe'] :
+      ['target/debug/engine', 'target/release/engine', 'engine']).map(file => path.join(ROOT, file)),
   ].filter(Boolean)
   for (const c of candidates) {
     if (fsSync.existsSync(c)) return c

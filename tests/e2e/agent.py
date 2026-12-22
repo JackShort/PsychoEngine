@@ -39,16 +39,19 @@ def service():
     if not flags.socket:
         yield
         return
-    with tempfile.TemporaryDirectory(prefix="fb-",dir="/tmp") as sockets:
-        address = str(Path(sockets)/"engine.sock")
+    windows = os.name=="nt"
+    with tempfile.TemporaryDirectory(prefix="fb-",dir=None if windows else "/tmp") as sockets:
+        # Windows serves a named pipe, which only its owner can open.
+        address = "\\\\.\\pipe\\"+Path(sockets).name if windows else str(Path(sockets)/"engine.sock")
+        ready = lambda: Path(address).name in os.listdir("\\\\.\\pipe\\") if windows else Path(address).exists()
         link.extend(["--socket",address])
         with subprocess.Popen([engine,"--root",str(out),"daemon",*link], env=env, cwd=root) as daemon:
             try:
                 for _ in range(100):
-                    if Path(address).exists(): break
+                    if ready(): break
                     if daemon.poll() is not None: raise RuntimeError("daemon stopped")
                     time.sleep(.025)
-                assert Path(address).stat().st_mode & 0o777 == 0o600
+                assert windows or Path(address).stat().st_mode & 0o777 == 0o600
                 yield
             finally:
                 daemon.terminate()

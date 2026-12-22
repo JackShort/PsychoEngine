@@ -8,6 +8,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
 import {fileURLToPath,pathToFileURL} from 'node:url'
+import {engineFile} from '../runtime/harness.mjs'
 
 const root=fileURLToPath(new URL('../..',import.meta.url))
 const regions=[{actor:'arm',layer:4,surface:'enamel',regions:[
@@ -34,7 +35,7 @@ for(const region of [true,false])test(region?'animated hit region export':'stand
   function call(op,args){
     const input=JSON.stringify({session,...args})
     try{
-      return JSON.parse(execFileSync(join(root,'engine'),[op,'-'],{cwd:root,input,env,encoding:'utf8'}))
+      return JSON.parse(execFileSync(engineFile(root),[op,'-'],{cwd:root,input,env,encoding:'utf8'}))
     }catch(e){throw Error(op+': '+(e.stdout||e.message))}
   }
   try{
@@ -43,7 +44,7 @@ for(const region of [true,false])test(region?'animated hit region export':'stand
     session=opened.session
     mkdirSync(join(project,'assets'),{recursive:true})
     const path='assets/arm.glb'
-    execFileSync('python3',['-B','-c',
+    execFileSync(process.platform==='win32'?'python':'python3',['-B','-c',
       'from pathlib import Path; from skinned_bend import bend; import sys; bend(Path(sys.argv[1]),around=12,along=24)',
       join(project,path)],{cwd:join(root,'tests/e2e')})
     const asset=call('asset.import',{base:opened.revision,requestKey:'import',id:'tube',path,
