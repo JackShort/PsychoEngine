@@ -51,6 +51,8 @@ const MAX_PROFILES: usize = usize::MAX;
 const MAX_LINKS: usize = usize::MAX;
 const MAX_ROUTE: usize = usize::MAX / 2;
 const MAX_SEARCH: usize = usize::MAX / 2;
+/// Why a search with a limit ended without an answer.
+const EXHAUSTED: &str = "expansionLimit";
 const MAX_FOLLOWERS: usize = usize::MAX;
 const UNIT: [f32; 4] = [0., 0., 0., 1.];
 

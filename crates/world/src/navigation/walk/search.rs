@@ -556,7 +556,7 @@ impl Mesh {
         };
         let mut value = match result {
             Outcome::Pending => {
-                json!({"status":"budget","reachable":null,"reason":"expansionLimit"})
+                json!({"status":"budget","reachable":null,"reason":EXHAUSTED})
             }
             Outcome::Failed(hit) => {
                 json!({"status":"blocked","reachable":false,"reason":hit.reason,"blocked":hit})

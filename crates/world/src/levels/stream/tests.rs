@@ -1475,6 +1475,31 @@ fn a_stream_change_restarts_a_pending_walk_even_when_the_origin_cell_stays() {
     assert_eq!(prior["status"], "planning", "{prior}");
     assert_eq!(prior["plans"], 1);
     let mut other: Agents = serde_json::from_value(json!(nav)).unwrap();
+    // The restart keeps the count of a search budget. When the rest of it
+    // does not reach the target, a whole budget follows after the wait.
+    let limited = |nav: &mut Agents, mesh, ticks: std::ops::RangeInclusive<u32>, budget: usize| {
+        let goals = serde_json::from_value(
+            json!({"hero":{"to":[3.,0.,-4.],"cell":[1,0,0],"speed":2.,"budget":budget}}),
+        )
+        .unwrap();
+        let mut seen = vec![];
+        for tick in ticks {
+            nav.moves(mesh, terrain, physics, tick, &goals).unwrap();
+            let state = nav.report("hero").unwrap();
+            seen.push((state["status"].as_str().unwrap().to_string(), state["blocked"]["reason"].clone()));
+            if state["status"] == "moving" {
+                break;
+            }
+        }
+        (seen, nav.report("hero").unwrap()["totalExpansions"].as_u64().unwrap() as usize)
+    };
+    let whole = limited(&mut Agents::default(), &b, 5..=1200, 100_000).1;
+    let mut tight = Agents::default();
+    limited(&mut tight, &a, 1..=4, whole + 4);
+    let (seen, total) = limited(&mut tight, &b, 5..=1200, whole + 4);
+    assert_eq!(seen.last().unwrap().0, "moving", "{whole} {total} {:?}", seen.last());
+    assert!(seen.iter().any(|s| s.1 == "expansionLimit"));
+    assert_eq!(total, 2 * whole + 4);
     for tick in 5..=1200 {
         let first = nav.moves(&b, terrain, physics, tick, &goals).unwrap();
         assert_eq!(

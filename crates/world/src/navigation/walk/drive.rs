@@ -39,6 +39,9 @@ pub struct Goal {
     /// A larger value takes a smaller share of each mutual correction.
     #[serde(default = "priority", skip_serializing_if = "standard")]
     pub priority: f32,
+    /// Most expansions spent looking for one route. Unlimited when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<usize>,
     /// The level `to` is in, when it may not be the loaded one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_level: Option<String>,
@@ -55,8 +58,9 @@ impl Goal {
             || !(0.01..=100.).contains(&self.priority)
             || self.to_level.as_deref().is_some_and(|id| !valid_id(id))
             || self.exit.is_some_and(|p| !finite(p))
+            || self.budget == Some(0)
         {
-            return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s, acceptance 0.002–1 m and priority 0.01–100".into());
+            return Err("navigate needs a named profile, destination foot position, speed 0.02–18 m/s, acceptance 0.002–1 m, priority 0.01–100 and a budget of at least 1 expansion".into());
         }
         Ok(())
     }
@@ -102,6 +106,15 @@ struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<cross::Handoff>,
 }
+/// Ticks a follower waits after it spent its search budget.
+const RETRY: u8 = 60;
+/// The search spending of a goal with a budget. It outlives a goal that
+/// moves, so a target on the run cannot start the count again.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct Spending {
+    spent: usize,
+    wait: u8,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Agent {
     goal: Goal,
@@ -113,6 +126,8 @@ pub(super) struct Agent {
     last: Point,
     #[serde(default, skip_serializing_if = "Steer::is_idle")]
     steer: Steer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spending: Option<Spending>,
 }
 impl Agent {
     fn new(goal: &Goal) -> Self {
@@ -124,7 +139,13 @@ impl Agent {
             board_offset: None,
             last: [0.; 3],
             steer: Steer::default(),
+            spending: goal.budget.map(|_| Spending::default()),
         }
+    }
+    /// Whether the last search ended for want of budget. The goal may still
+    /// be reachable.
+    fn exhausted(&self) -> bool {
+        self.track.blocked.as_ref().is_some_and(|b| b.reason == EXHAUSTED)
     }
     fn report(&self) -> Value {
         let mut r = json!(self.track);
@@ -133,6 +154,9 @@ impl Agent {
         r["speed"] = json!(self.goal.speed);
         if let Some(level) = &self.goal.to_level {
             r["toLevel"] = json!(level)
+        }
+        if let (Some(limit), Some(s)) = (self.goal.budget, self.spending) {
+            r["search"] = json!({"budget":limit,"spent":s.spent,"retryIn":s.wait});
         }
         if !self.steer.is_idle() {
             let s = &self.steer;
@@ -260,6 +284,16 @@ impl Agent {
         if self.route.is_some() {
             return Ok(());
         }
+        if let Some(s) = &mut self.spending
+            && s.wait > 0
+        {
+            // Remember a change until the next try.
+            if changed || jump {
+                self.track.navigation_revision.clear();
+            }
+            s.wait -= 1;
+            return Ok(());
+        }
         if self.track.status == "blocked"
             && !changed
             && !jump
@@ -300,8 +334,22 @@ impl Agent {
         let search = self.search.as_mut().unwrap();
         let prior = search.expansions;
         let to = leave.and_then(|l| l.exit).unwrap_or(self.goal.to);
-        let result = search.advance(v, &self.goal.profile, to, budget, MAX_SEARCH)?;
+        let left = match (self.goal.budget, self.spending) {
+            (Some(limit), Some(s)) => limit.saturating_sub(s.spent),
+            _ => usize::MAX,
+        };
+        let result = search.advance(v, &self.goal.profile, to, budget.min(left), MAX_SEARCH)?;
         let spent = search.expansions - prior;
+        if let Some(s) = &mut self.spending {
+            // Only an answer closes the count. A search that a change in the
+            // world cut short goes on with what is left.
+            let open = match &result {
+                Outcome::Pending => true,
+                Outcome::Ready(..) => false,
+                Outcome::Failed(b) => b.reason == "changedDuringSearch",
+            };
+            s.spent = if open { s.spent + spent } else { 0 };
+        }
         self.track.expansions = spent;
         self.track.total_expansions += spent;
         match result {
@@ -319,6 +367,16 @@ impl Agent {
                     .filter(|_| reason.reason == "disconnected")
                     .unwrap_or(reason);
                 self.fail(hit);
+            }
+            Outcome::Pending if spent == left => {
+                // A search that began on a partly spent count, as after a
+                // stream change, has not shown what a whole budget finds.
+                let whole = self.goal.budget.is_none_or(|limit| search.expansions >= limit);
+                self.fail(Block::new(EXHAUSTED, None, None));
+                if !whole {
+                    self.track.navigation_revision.clear();
+                }
+                self.spending = Some(Spending { spent: 0, wait: RETRY });
             }
             Outcome::Pending => {}
         }
@@ -604,11 +662,24 @@ impl Agent {
         {
             // A new destination in mid-air still has to come down first.
             let airborne = matches!(self.track.phase, Phase::Hop | Phase::Fall);
+            let held = self.spending.filter(|_| self.goal.budget == goal.budget);
+            let blocked = self.track.blocked.take().filter(|_| held.is_some_and(|s| s.wait > 0));
             *self = Self::new(goal);
+            self.spending = held.or(self.spending);
+            if blocked.is_some() {
+                self.track.status = "blocked".into();
+                self.track.blocked = blocked;
+            }
             if airborne {
                 self.track.phase = Phase::Fall;
             }
         } else {
+            if self.goal.budget != goal.budget {
+                self.spending = goal.budget.map(|_| Spending::default());
+                if self.exhausted() {
+                    self.track.navigation_revision.clear();
+                }
+            }
             self.goal.clone_from(goal);
         }
         // Streaming can renumber a destination or just one open cell while
@@ -989,7 +1060,7 @@ impl Agents {
                     };
                     let at = view.profile().check_actor(physics, id)?;
                     let prior = self.followers.get(id);
-                    let failed = prior.is_some_and(|a| a.track.status == "blocked");
+                    let failed = prior.is_some_and(|a| a.track.status == "blocked" && !a.exhausted());
                     let current = prior.map(|a| a.goal.to);
                     steered = self.long.entry(id.clone()).or_default().steer(tiled, &view, goal, at, failed, current);
                     &steered

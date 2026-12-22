@@ -138,6 +138,14 @@ In a proof, `changes` accepts up to 512 scheduled actions on other live bodies. 
 
 In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goal remains active, either through the actor change or SDK `c.change` with Body write permission. Defaults are 3 m/s, a 0.04 m horizontal acceptance radius and profile `walk`. Y is checked against the selected floor. Facing may be set alongside navigation. Keep other movement commands separate. Omitting the goal releases it. Followers get a rotating deterministic turn order. Their number, search size and path length are not limited. The expansion budget bounds planning work. It excludes obstacle checks, physics and scripted decision cost.
 
+A search for a goal that cannot be reached visits every cell connected to the follower. Set `navigate.budget` to the most expansions one follower may spend looking for a route. It is unset by default, so the search runs until it has an answer. A follower that runs out stops with status `blocked` and reason `expansionLimit`, which only says that no route was found in time. A closed-off goal keeps the reason `disconnected` or names its obstacle.
+
+- The count adds up over ticks. It carries on when the goal moves or a change in the world cuts a search short, and restarts once a search has an answer.
+- After running out, the follower waits 60 ticks. It then searches again only if the goal, the follower or an obstacle has moved. `actor.navigation.search` gives `budget`, `spent` and `retryIn`.
+- Followers that keep running out still spend up to `budget` a second each. Keep that total well below 60 times `expansionsPerTick`.
+- Too small a budget also refuses long detours that exist. Compare `totalExpansions` on routes that must work before choosing one.
+- No partial route is followed. In a streamed world, running out does not mark a seam as impassable.
+
 Read `actor.navigation` for current status, target, next point, active link, plan and invalidation counts and the last blocker. `status` is one of `planning`, `moving`, `waiting`, `boarding`, `riding`, `departing`, `jumping`, `dropping`, `climbing`, `falling`, `handoff`, `arrived` or `blocked`. The live inspect query with `actor` also returns the current `follower.path`, ticket and search counts. Its `runtime` block lists every follower and, after a repair, the `rebake` state. Use `f.request` or SDK `c.request` with `type:"route"` or `type:"routeCheck"` for one-shot queries. These consume the shared expansion budget before held goals and have a 16-query per tick limit.
 
 ## Followers that share space

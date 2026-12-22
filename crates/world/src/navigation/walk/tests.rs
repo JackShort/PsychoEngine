@@ -263,6 +263,35 @@ fn bounded_progress_survives_snapshot_and_has_no_starvation() {
     }
     let r = a.report("walker").unwrap();
     assert_eq!([&r["plans"], &r["status"]], [&json!(1), &json!("blocked")]);
+
+    // A goal with a budget gives up on its own, waits, and tries again only
+    // after a change. A goal that moves does not start the count again.
+    let seek = |a: &mut Agents, tick, x: f32, budget: usize| {
+        *a = serde_json::from_slice(&serde_json::to_vec(a).unwrap()).unwrap();
+        let goals = parse(json!({"walker":{"to":[x,0,0.25],"budget":budget},"peer":{"to":[4.25,0,-1.25]}}));
+        a.moves(&m, &t, &p, tick, &goals).unwrap();
+        let r = a.report("walker").unwrap();
+        (r["status"].as_str().unwrap().to_string(), r["blocked"]["reason"].clone(), r["search"]["retryIn"].as_u64().unwrap())
+    };
+    let gave_up = |wait| ("blocked".to_string(), json!("expansionLimit"), wait);
+    let mut a = Agents::default();
+    for tick in 1..=30 {
+        seek(&mut a, tick, if tick % 2 == 0 { 4.25 } else { 3.75 }, 3);
+    }
+    let wait = seek(&mut a, 31, 4.25, 3);
+    assert_eq!(wait, gave_up(wait.2));
+    assert!((1..60).contains(&wait.2));
+    for tick in 32..=200 {
+        seek(&mut a, tick, 4.25, 3);
+    }
+    assert_eq!(seek(&mut a, 201, 4.25, 3), gave_up(0));
+    let total = a.report("walker").unwrap()["totalExpansions"].clone();
+    for tick in 202..=300 {
+        assert_eq!(seek(&mut a, tick, 4.25, 3), gave_up(0));
+    }
+    assert_eq!(a.report("walker").unwrap()["totalExpansions"], total);
+    let found = (301..=340).any(|tick| seek(&mut a, tick, 4.25, 1000).0 == "moving");
+    assert!(found, "{:?}", a.report("walker"));
 }
 
 fn docks() -> (Terrain, Physics) {
