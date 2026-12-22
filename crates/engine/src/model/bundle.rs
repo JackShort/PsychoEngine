@@ -231,20 +231,21 @@ fn geometry_report(
         })).collect::<Vec<_>>(),
     })
 }
+/// The model assets an export includes: those a `Visual` in the scene uses.
+pub(super) fn exported(p: &Project) -> impl Iterator<Item = (&String, &world::Asset)> {
+    p.assets.iter().filter(|(name, a)| {
+        matches!(a.format.as_str(), "glb" | "gltf" | "model")
+            && p.scene
+                .entities
+                .iter()
+                .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(name)))
+    })
+}
 /// Inspect combined `stream` and `detail` geometry usage for a project before export.
 pub fn geometry_usage(root: &Path, p: &Project) -> Result<Value> {
     let geom = p.budgets().geometry;
     let mut contributors = Vec::new();
-    for (name, a) in &p.assets {
-        if !matches!(a.format.as_str(), "glb" | "gltf" | "model")
-            || !p
-                .scene
-                .entities
-                .iter()
-                .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(name)))
-        {
-            continue;
-        }
+    for (name, a) in exported(p) {
         let bytes = assets::bytes(root, a)?;
         let data = Package::for_asset(a, &bytes)
             .map_err(|e| anyhow::anyhow!("Visual asset {name:?} could not be prepared. {e:#}"))?;
@@ -262,38 +263,26 @@ pub fn geometry_usage(root: &Path, p: &Project) -> Result<Value> {
 /// deduplicating multiple models which share a texture set in deterministic order.
 pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
     let geom = p.budgets().geometry;
-    let mut used = BTreeSet::new();
-    for a in p.assets.values().filter(|a| a.format == "surface") {
-        used.insert(a.settings.int("slot", 255)?);
-    }
-    let mut slots = BTreeMap::new();
+    let mut pool = layers::Pool::new(p)?;
     let mut materials = vec![];
     let mut models = BTreeMap::new();
     let mut contributors = Vec::new();
     let mut deltas = 0usize;
-    for (name, a) in &p.assets {
-        if !matches!(a.format.as_str(), "glb" | "gltf" | "model")
-            || !p
-                .scene
-                .entities
-                .iter()
-                .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(name)))
-        {
-            continue;
-        }
+    for (name, a) in exported(p) {
         let bytes = assets::bytes(root, a)?;
         let data = Package::for_asset(a, &bytes)
             .map_err(|e| anyhow::anyhow!("Visual asset {name:?} could not be prepared. {e:#}"))?;
         let mut remap = Vec::new();
         for (layer, raw) in data.maps.into_iter().enumerate() {
             let key = world::digest(&raw);
-            if let Some(&n) = slots.get(&key) {
-                remap.push(n);
+            let placed = pool.place(&key);
+            let Some(slot) = placed.slot else {
+                bail!("{}", layers::overflow(root, p)?)
+            };
+            remap.push(slot);
+            if !placed.first {
                 continue;
             }
-            let slot = (0..MAX_TEXTURES as u32)
-                .find(|i| !used.contains(i))
-                .context("project exceeds 128 unique texture layers")?;
             let tiles = material::parse(&raw).map_err(anyhow::Error::msg)?;
             let detail_edge = material::detail::stack(&tiles).map_err(anyhow::Error::msg)?;
             // Pages carry no slot, so they move to any slot unchanged.
@@ -324,7 +313,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                     detail_edge,
                     virtual_edge,
                     id: format!("{name}/{layer}"),
-                    digest: Some(key.clone()),
+                    digest: Some(key),
                     slot,
                     flags,
                     average: None,
@@ -333,9 +322,6 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 },
                 bytes,
             ));
-            slots.insert(key, slot);
-            remap.push(slot);
-            used.insert(slot);
         }
         let mut asset = data.imported;
         for piece in &mut asset.model.pieces {

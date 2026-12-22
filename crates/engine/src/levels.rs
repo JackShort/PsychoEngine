@@ -169,6 +169,25 @@ fn catalog(c: &levels::Config) -> Value {
         .collect::<BTreeMap<_, _>>();
     json!({"version":1,"initial":c.initial,"scenes":scenes,"cancelInput":c.cancel_input})
 }
+/// Visit every scene that export cooks with its own models and texture slots.
+/// A streamed world has one, the shell of shared actors.
+pub(crate) fn each_scope(
+    p: &Project,
+    mut visit: impl FnMut(Option<&str>, &Project) -> Result<()>,
+) -> Result<()> {
+    let Some(c) = levels::config(p) else {
+        return visit(None, p);
+    };
+    if levels::stream::enabled(p) {
+        return visit(Some(&c.initial), &stream::shell(p, c)?);
+    }
+    let layout = Layout::new(p, c).map_err(anyhow::Error::msg)?;
+    for name in c.scenes.keys() {
+        let scene = layout.presentation(p, c, name).map_err(anyhow::Error::msg)?;
+        visit(Some(name), &scene)?;
+    }
+    Ok(())
+}
 pub(super) fn cook(p: &Project, root: &Path, dir: &Path) -> Result<()> {
     let Some(c) = levels::config(p) else {
         return project::cook_scope(p, root, dir);
@@ -176,12 +195,11 @@ pub(super) fn cook(p: &Project, root: &Path, dir: &Path) -> Result<()> {
     if levels::stream::enabled(p) {
         return stream::cook(p, c, root, dir);
     }
-    let layout = Layout::new(p, c).map_err(anyhow::Error::msg)?;
-    for name in c.scenes.keys() {
-        let scene = layout.presentation(p, c, name).map_err(anyhow::Error::msg)?;
-        project::cook_scope(&scene, root, &dir.join(prefix(c, name)))
-            .with_context(|| format!("cook level {name}"))?;
-    }
+    each_scope(p, |name, scene| {
+        let name = name.context("missing level")?;
+        project::cook_scope(scene, root, &dir.join(prefix(c, name)))
+            .with_context(|| format!("cook level {name}"))
+    })?;
     let mut index=catalog(c);
     cells::index(p,c,dir,false,None,&mut index)?;
     project::atomic(dir.join("levels.json"), serde_json::to_vec(&index)?)

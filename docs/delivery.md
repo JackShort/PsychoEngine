@@ -13,6 +13,46 @@ Use an HTTP server on loopback, or HTTPS when hosting elsewhere. Ordinary file U
 
 For static hosts with a per-file size limit (such as Cloudflare Workers Static Assets at 25 MiB), pass `--max-file-bytes 26214400` or `--compressed-only` to `pe export` (or `maxFileBytes` / `compressedOnly` to `export.web`). Eligible binary assets (`.mesh`, `.act`, `.wasm`, `.pui`, `.sky`, `.mat`, `.psbc`, `scenery.json`, `levels.json` up to 64 MiB uncompressed) are written only as standalone `.br` payloads (`brotli.only: 1`, `brotli.direct: 1`), served as `application/octet-stream` without `Content-Encoding`, and decoded and SHA-256-verified in the browser worker via `transfer.mjs` even when the host negotiates `Content-Encoding: br` on other files.
 
+## Check the asset and texture budget before a build
+
+`build.plan` with `usage:true` reads the project and reports what its assets use, without building:
+
+```sh
+./pe build.plan --session s_… --usage
+```
+
+Part of the report for a game with 99 assets, with most rows left out:
+
+```json
+{"usage": {
+  "source": {"bytes": 277242964, "limit": null, "over": 0, "assets": 99,
+    "largest": [{"asset": "ground", "format": "model", "bytes": 18318204, "users": 1}],
+    "omitted": {"count": 67, "bytes": 66214297}},
+  "textures": {"limit": 128, "stored": 315, "unique": 120, "free": 8, "over": 0,
+    "surfaces": {"layers": 1, "assets": ["impact-chip"]},
+    "models": [
+      {"asset": "prowler", "layers": 8, "onlyHere": 8},
+      {"asset": "infected-cairn", "layers": 8, "onlyHere": 6}],
+    "omittedModels": {"count": 46, "layers": 124},
+    "shared": [{"layer": "crt-bar/0", "copies": 14, "modelCount": 14, "models": ["crt-bar", "crt-bullet"]}],
+    "omittedShared": 18}
+}}
+```
+
+`usage.source` counts every asset in the project, used or not. `limit` is `game.budgets.assets.totalBytes`, or `null` when the project sets none. `users` is the number of places that refer to the asset; one with 0 can be removed.
+
+`usage.textures` counts material layers. A build holds 128 unique ones.
+
+- `stored` counts each model's layers separately. `unique` is what remains once export has pooled identical layers, and is the number the limit applies to. `over` is the excess.
+- Models are listed if a `Visual` in the scene uses them, as in export. `layers` is what the model stores and `onlyHere` how many of those no other model has. Models are sorted by `onlyHere`, since removing or merging those layers is what frees slots.
+- `shared` lists the layers stored more than once, with the models that hold them. `layer` is the ID the layer gets in the exported `scenery.json`.
+- `surfaces` are imported `surface` assets, which each hold a fixed slot.
+- With [levels](levels.md) each level has 128 slots of its own. The report covers the fullest level, names it in `level` and gives the totals of the others in `levels`.
+
+Lists stop at 32 rows, `shared` names at most 8 models per layer, and `omitted`, `omittedModels` and `omittedShared` count the rest. The report runs the same preparation and pooling as export, so it takes a few seconds on a large project. Export can also place one derived [leaf cluster](foliage.md) layer in a slot that is still free. That layer is not in the count and does not exceed the limit.
+
+An export over either limit fails with the five largest contributors in the message.
+
 ## File limits and hosted verification
 
 Choose a per-file ceiling with `deliveryProfile` in `export.web` or `--profile` on the CLI. The default `portable` has no ceiling. `static-10mib` and `static-25mib` set limits of 10 and 25 MiB respectively. A custom `maxFileBytes` can lower a named limit. Use `compressedOnly` to prefer smaller standalone transfers even when the original fits. A file that cannot be delivered within the chosen limit fails the export with its path and size.

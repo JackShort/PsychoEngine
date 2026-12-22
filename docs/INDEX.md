@@ -10,7 +10,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [browser-runtime.md](browser-runtime.md) | On-demand and offline provisioning of Node, Playwright, and Chrome for WebGPU previews and film. |
 | [daemon.md](daemon.md) | Share one local `pe daemon` over a user-scoped socket or named pipe with grant and root limits. |
 | [mcp-resources.md](mcp-resources.md) | Read guides, project summaries, scripts, artifacts, runs, and prompts via `pe mcp` resources. |
-| [delivery.md](delivery.md) | Package, verify, and serve self-contained static web exports (`index.html`, `manifest.json`, Brotli chunks). |
+| [delivery.md](delivery.md) | Check the asset and texture budget, then package, verify, and serve self-contained static web exports (`index.html`, `manifest.json`, Brotli chunks). |
 | [embed.md](embed.md) | Mount an exported web player inside a host web page via `embed.mjs` (architecture boundary, lifecycle, params, sequences). |
 | [startup.md](startup.md) | Cold-browser startup bundle layout, streaming order, and measurement across Standard and Compact profiles. |
 | [mobile.md](mobile.md) | Mobile WebGPU reach: block compression formats, Mobile quality tier, touch controls, and memory budgets. |

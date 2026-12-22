@@ -31,6 +31,8 @@ mod locomotion;
 pub use timing::separate_motion;
 #[path = "bundle.rs"]
 mod bundle;
+#[path = "layers.rs"]
+mod layers;
 #[path = "fbx_scene.rs"]
 mod fbx_scene;
 #[path = "vertex_colors.rs"]
@@ -50,6 +52,7 @@ mod usd_scene;
 pub use bundle::{
     describe, for_project, from_fab, geometry_usage, import_local, import_local_with_limit,
 };
+pub use layers::texture_usage;
 /// True for a GLB or glTF with Draco, meshopt or quantized geometry.
 pub fn compressed_gltf(bytes: &[u8]) -> bool {
     gltf_scene::needs_expansion(bytes)

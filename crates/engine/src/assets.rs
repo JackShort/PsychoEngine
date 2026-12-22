@@ -80,8 +80,25 @@ pub fn validate(p:&Project)->Result<()>{
             if let Some(key)=&prop.asset{ensure!(prop.kind=="mesh"&&p.assets.get(key).is_some_and(|v|matches!(v.format.as_str(),"png"|"glb"|"gltf"|"prototype")),"Prop.asset needs a mesh or PNG on a mesh prop")}
         }
     }
-    ensure!(budget<=ab.total_bytes,"source assets ({} bytes) exceed configured limit {} bytes (raise game.budgets.assets.totalBytes)",budget,ab.total_bytes);
+    ensure!(budget<=ab.total_bytes,"source assets ({} bytes) exceed configured limit {} bytes. Largest: {}. Lower textureEdge or triangle budgets on these, remove unused assets, or raise game.budgets.assets.totalBytes. Run build.plan with usage:true to list source bytes by asset",budget,ab.total_bytes,
+        largest(p).into_iter().take(5).map(|(k,v)|format!("{k} ({:.1} MiB)",v.bytes as f64/1048576.)).collect::<Vec<_>>().join(", "));
     model::pipeline::prep::validate_preserved(p)
+}
+fn largest(p:&Project)->Vec<(&String,&Asset)>{
+    let mut rows=p.assets.iter().collect::<Vec<_>>();
+    rows.sort_by(|a,b|b.1.bytes.cmp(&a.1.bytes).then(a.0.cmp(b.0)));rows
+}
+/// Source bytes counted the way `validate` counts them, unused assets included.
+pub fn source_usage(p:&Project)->Value{
+    const ROWS:usize=32;
+    let ab=p.budgets().assets;let rows=largest(p);
+    let total=|rows:&[(&String,&Asset)]|rows.iter().map(|(_,v)|v.bytes as u64).sum::<u64>();
+    let bytes=total(&rows);
+    let capped=ab.total_bytes<world::budgets::UNLIMITED_BYTES;
+    let mut out=json!({"bytes":bytes,"limit":capped.then_some(ab.total_bytes),"over":bytes.saturating_sub(ab.total_bytes),"assets":rows.len(),
+        "largest":rows.iter().take(ROWS).map(|(k,v)|json!({"asset":k,"format":v.format,"bytes":v.bytes,"users":users(p,k).len()})).collect::<Vec<_>>()});
+    if rows.len()>ROWS{out["omitted"]=json!({"count":rows.len()-ROWS,"bytes":total(&rows[ROWS..])})}
+    out
 }
 pub fn check_rights(p:&Project)->Result<()>{
     validate(p)?;

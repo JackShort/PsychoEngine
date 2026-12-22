@@ -117,6 +117,11 @@ pub(super) fn catalog_with_threshold(w: &World, c: &levels::Config, threshold: u
     })
 }
 
+/// The one scene of a streamed world that carries models and texture slots.
+pub(super) fn shell(p: &Project, c: &levels::Config) -> Result<Project> {
+    stream::region::shell(&open(p)?, &c.initial).map_err(anyhow::Error::msg)
+}
+
 /// Cook the shell, every catalogue page, per-page manifests, and either inline
 /// cell packages or per-page cell bundles (for worlds above `PAGED_MANIFEST_THRESHOLD`).
 pub(super) fn cook(p: &Project, c: &levels::Config, root: &Path, dir: &Path) -> Result<()> {

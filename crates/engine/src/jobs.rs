@@ -476,7 +476,15 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
 pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     ensure!(a.opt("target").is_none_or(|t|matches!(t,"webgpu"|"web")),"target must be webgpu");
     match op{
-        "build.plan"=>plan(db,a.opt("revision").unwrap_or(&s.head)),
+        "build.plan"=>{
+            let rev=a.opt("revision").unwrap_or(&s.head);
+            let mut out=plan(db,rev)?;
+            if a.flag("usage"){
+                let p=store::read(&db.sql,rev)?;
+                out["usage"]=json!({"source":assets::source_usage(&p),"textures":crate::model::pipeline::texture_usage(&db.root,&p)?});
+            }
+            Ok(out)
+        }
         "build.create"|"film.render"|"film.resume"=>{let result=queue(db,s,op,a)?;launch(db,s,result.text("id")?)?;Ok(result)}
         "build.list"=>{
             let mut q=db.sql.prepare("select id,revision,created from builds order by created desc,rowid desc limit ?")?;
