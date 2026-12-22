@@ -701,11 +701,14 @@ impl Simulation {
     /// Start over if `world` is not the game drawn so far: a loaded save or a replaced scene. The
     /// GPU state follows the game alone, so a camera cut or new render targets leave it as it is.
     /// `fresh` also starts over, for a film or a still that must not depend on earlier draws.
-    pub fn enter(&mut self, world: u32, fresh: bool) {
-        if self.world != world || fresh {
+    /// Returns whether it did.
+    pub fn enter(&mut self, world: u32, fresh: bool) -> bool {
+        let start = self.world != world || fresh;
+        if start {
             self.world = world;
             self.last_seconds = None;
         }
+        start
     }
     pub fn has_stateful(&self) -> bool {
         self.primary_slots > 0

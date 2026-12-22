@@ -205,7 +205,7 @@ impl Stage {
     /// One frame. Returns the current and the previous bank as offsets and normals.
     fn frame(&mut self, d: &Device, q: &Queue, key: SimPieceKey, root: Mat4, offline: bool) -> [Vec<(Vec3, Vec3)>; 2] {
         self.sim.begin_frame();
-        let desc = self.sim.submit_piece(key, root, false, true).unwrap();
+        let desc = self.sim.submit_piece(key, root, false, false, true).unwrap();
         self.sim.prepare_and_upload(q, &self.deltas, 0., 1. / 60., offline);
         let mut enc = d.create_command_encoder(&Default::default());
         self.sim.encode(&mut enc);

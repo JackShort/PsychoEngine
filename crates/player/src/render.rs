@@ -1651,7 +1651,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let view=View{eye,clip,px,compact:self.compact};
       let (sights,seen)=self.sights(view,&lenses,&rtt_views);
       self.admit_presentation_sim();
-      let sim_dt=if reset{0.}else{
+      let sim_dt=if reset&&!camera.live{0.}else{
           let raw=camera.seconds-last.eye.w;
           if raw.is_finite()&&raw>0.{raw.clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
           else if offline&&ticks>self.last_tick{((ticks-self.last_tick)as f32/world::HZ as f32).clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
@@ -1669,14 +1669,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
       r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
-      r.fx.simulation.enter(game.renderer_epoch,camera.clear_gi&&!camera.live);
+      let entered=r.fx.simulation.enter(game.renderer_epoch,camera.clear_gi&&!camera.live);
+      // Cloth and hair follow the game as well. Films and stills start them with the picture.
+      let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
       r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),alpha,reset,camera.audit,camera.boxes.len());
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and

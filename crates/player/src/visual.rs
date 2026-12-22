@@ -825,6 +825,7 @@ struct Planner {
     descriptor_limit: usize,
     sim_dt: f32,
     sim_offline: bool,
+    sim_reset: bool,
     stats: Stats,
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
@@ -1055,6 +1056,7 @@ impl Planner {
             descriptor_limit,
             sim_dt: 0.,
             sim_offline: false,
+            sim_reset: true,
             stats: Stats::default(),
             marks: vec![],
             proxies: vec![],
@@ -1826,7 +1828,8 @@ impl Planner {
                             if let Some(desc) = self.pres_sim.submit_piece(
                                 sim_key,
                                 sim_root,
-                                reset,
+                                self.sim_reset || !part.drawn,
+                                cut,
                                 self.strands,
                             ) {
                                 let at = self.morphs.rows.len();
@@ -2660,7 +2663,7 @@ impl Visuals {
             q.write_buffer(&self.deltas, 0, bytemuck::cast_slice(&frame.morphs.rows));
         }
         if frame.pres_sim.active_draws() > 0 {
-            let dt = if reset { 0.0 } else { frame.sim_dt };
+            let dt = if frame.sim_reset { 0.0 } else { frame.sim_dt };
             frame.pres_sim.prepare_and_upload(
                 q,
                 &self.deltas,
@@ -2706,7 +2709,9 @@ impl Visuals {
         self.planner.wind_clock = seconds;
     }
     /// Configure presentation-only live cloth & hair-strand simulation step for the next `update`.
-    pub fn set_presentation_sim(&mut self, dt: f32, offline: bool) {
+    /// `reset` starts every piece from rest. A reset of the picture alone does not.
+    pub fn set_presentation_sim(&mut self, dt: f32, offline: bool, reset: bool) {
+        self.planner.sim_reset = reset;
         self.planner.sim_dt = dt.clamp(0.0, crate::gpu_sim::MAX_SIM_DT);
         self.planner.sim_offline = offline;
     }

@@ -2112,6 +2112,10 @@ struct ClothEntry {
     gpu_prepared: Option<PreparedGpuDispatch>,
 }
 
+/// Metres a cloth's root may move across a camera cut before the cloth starts again from rest.
+/// The default of the hair's `max_head_step`.
+const MAX_CUT_STEP: f32 = 1.5;
+
 struct GroomEntry {
     sim: HairStrandGroomSim,
     base_wind: Vec3,
@@ -3468,12 +3472,14 @@ impl PresentationSim {
     }
 
     /// Register a visible/shadow-casting piece for this frame and return its checked
-    /// stream descriptor offsets for `Visuals::deltas`.
+    /// stream descriptor offsets for `Visuals::deltas`. `cut` drops the picture's history. The
+    /// piece moves on through it, unless its actor jumped in the same frame.
     pub fn submit_piece(
         &mut self,
         key: SimPieceKey,
         sim_root: Mat4,
         reset: bool,
+        cut: bool,
         allow_strands: bool,
     ) -> Option<PieceStreamDesc> {
         let eref = *self.lookup.get(&key)?;
@@ -3482,8 +3488,11 @@ impl PresentationSim {
         match eref {
             EntryRef::Cloth(i) | EntryRef::Fine(i) => {
                 let e = &mut self.cloth[i];
-                let effective_reset =
-                    reset || !e.initialized || e.last_active_epoch.wrapping_add(1) != epoch;
+                let jump = e.pending_root.w_axis.distance(sim_root.w_axis);
+                let effective_reset = reset
+                    || !e.initialized
+                    || e.last_active_epoch.wrapping_add(1) != epoch
+                    || cut && jump > MAX_CUT_STEP;
                 e.last_root = e.pending_root;
                 e.pending_root = sim_root;
                 e.pending_reset = effective_reset;
@@ -3494,7 +3503,7 @@ impl PresentationSim {
                     (Some(fine), EntryRef::Fine(_)) => fine,
                     _ => &mut e.coarse,
                 };
-                let (now_bytes, old_bytes) = surface.submit(epoch, effective_reset);
+                let (now_bytes, old_bytes) = surface.submit(epoch, effective_reset || cut);
                 Some(PieceStreamDesc {
                     base_vertex: surface.base_vertex,
                     now_word: now_bytes / 4,
@@ -3510,7 +3519,7 @@ impl PresentationSim {
                 let effective_reset =
                     reset || !e.initialized || e.last_active_epoch.wrapping_add(1) != epoch;
                 let now_bytes = e.bank_offset_bytes + parity * e.bank_bytes;
-                let old_bytes = if effective_reset {
+                let old_bytes = if effective_reset || cut {
                     now_bytes
                 } else {
                     e.bank_offset_bytes + (1 - parity) * e.bank_bytes
@@ -4513,7 +4522,7 @@ mod tests {
         // Frame 0: reset = true -> snaps cleanly to rest pose; descriptor chains to Wave 3A SLAB_FLAG.
         visuals.allow_strands(true);
         visuals.set_wind(2.0, 0.0);
-        visuals.set_presentation_sim(0.0, false);
+        visuals.set_presentation_sim(0.0, false, true);
         visuals.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
         assert!(visuals.presentation_sim_bank_range(fine_cape_key).is_some());
         // The memory report counts the buffers of the fine cape.
@@ -4565,7 +4574,7 @@ mod tests {
                 }
             }
             visuals.set_wind(2.5, t);
-            visuals.set_presentation_sim(1.0 / 60.0, false);
+            visuals.set_presentation_sim(1.0 / 60.0, false, false);
             visuals.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64);
             let mut enc = d.create_command_encoder(&Default::default());
             visuals.encode_presentation_sim(&mut enc);
@@ -4671,41 +4680,44 @@ mod tests {
         assert!(rep["bytes"].as_u64().unwrap() > 0);
         assert!(rep["gpuDispatches"].as_u64().unwrap() > 20);
 
-        // 4. Camera cut (`reset = true`) snaps both cloth & hair cleanly back to rest (disp == 0)!
-        visuals.set_presentation_sim(0.0, false);
-        visuals.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
-        {
-            let mut enc = d.create_command_encoder(&Default::default());
-            visuals.encode_presentation_sim(&mut enc);
-            q.submit([enc.finish()]);
+        // 4. A reset of the picture (a resize, another quality, a camera cut) leaves both moving.
+        // They start from rest again if the actor jumps with the cut, or if the game restarts.
+        for (what, jump, restart, rests) in [
+            ("picture reset", 0.0, false, false),
+            ("cut to an actor elsewhere", 2.0, false, true),
+            ("next frame", 0.0, false, false),
+            ("restarted game", 0.0, true, true),
+        ] {
+            if let Some(pose) = state.play.as_mut().and_then(|p| p.poses.get_mut("hero")) {
+                pose.translation[0] += jump;
+            }
+            for _ in 0..if what == "next frame" { 20 } else { 1 } {
+                visuals.set_presentation_sim(1.0 / 60.0, false, restart);
+                visuals.update(&q, &manifest.visuals, state, sight, 1.0, what != "next frame", false, 64);
+                let mut enc = d.create_command_encoder(&Default::default());
+                visuals.encode_presentation_sim(&mut enc);
+                q.submit([enc.finish()]);
+            }
+            let all: Vec<f32> = read_buf(&d, &q, &visuals.deltas, (visuals.deltas.size() / 4) as usize);
+            for (key, least) in [(fine_cape_key, 0.02), (hair_key, 0.005)] {
+                let (off, bytes) = visuals.presentation_sim_bank_range(key).unwrap();
+                let bank = &all[(off / 4) as usize..((off + bytes) / 4) as usize];
+                let most = bank.chunks(8).map(|v| vec3(v[0], v[1], v[2]).length()).fold(0.0f32, f32::max);
+                assert!(if rests { most < 1e-4 } else { most > least }, "{what} {key:?}: {most}");
+                // One bank for both, so the picture sees no motion across the cut.
+                let row = bytemuck::cast_slice::<f32, u32>(&all).chunks_exact(4).take(16).find(|r| r[1] == off / 4);
+                assert_eq!(row.unwrap()[1] == row.unwrap()[2], what != "next frame", "{what}");
+            }
         }
-        let reset_f32: Vec<f32> = read_buf(
-            &d,
-            &q,
-            &visuals.deltas,
-            (visuals.deltas.size() / 4) as usize,
-        );
-        let (cape_reset_off, _) = visuals.presentation_sim_bank_range(fine_cape_key).unwrap();
-        let cape_reset = &reset_f32[(cape_reset_off / 4) as usize..((cape_reset_off + cape_bytes) / 4) as usize];
-        let max_reset_disp = (0..cape_verts)
-            .map(|i| {
-                let b = i * 8;
-                vec3(cape_reset[b], cape_reset[b + 1], cape_reset[b + 2]).length()
-            })
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_reset_disp < 1e-4,
-            "cut/reset must snap cloth displacement cleanly back to rest: got {max_reset_disp}"
-        );
 
         // 5. Offline deterministic film mode produces bit-identical displacements across repeated runs.
         let run_offline = |v: &mut crate::visual::Visuals| -> Vec<f32> {
             v.set_wind(2.0, 0.0);
-            v.set_presentation_sim(0.0, true);
+            v.set_presentation_sim(0.0, true, true);
             v.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
             for k in 1..=5 {
                 v.set_wind(2.0, k as f32 / 60.0);
-                v.set_presentation_sim(1.0 / 60.0, true);
+                v.set_presentation_sim(1.0 / 60.0, true, false);
                 v.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64);
             }
             let (off, bytes) = v.presentation_sim_bank_range(fine_cape_key).unwrap();
@@ -4798,7 +4810,7 @@ mod tests {
         let view = test_sight();
         let sight = crate::rig::Sight::new(std::slice::from_ref(&view));
         visuals.set_wind(3.0, 0.5);
-        visuals.set_presentation_sim(1.0 / 60.0, false);
+        visuals.set_presentation_sim(1.0 / 60.0, false, false);
         visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64);
 
         assert!(!visuals.has_gpu_presentation_sim());
@@ -4895,10 +4907,10 @@ mod tests {
         let state = world::State::start(&project, &nav, 1, 0).unwrap();
         let view = test_sight();
         let sight = crate::rig::Sight::new(std::slice::from_ref(&view));
-        visuals.set_presentation_sim(0.0, false);
+        visuals.set_presentation_sim(0.0, false, true);
         visuals.update(&q, &manifest.visuals, &state, sight, 1.0, true, false, 64);
         for _ in 0..15 {
-            visuals.set_presentation_sim(1.0 / 60.0, false);
+            visuals.set_presentation_sim(1.0 / 60.0, false, false);
             visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64);
         }
         let rep = visuals.presentation_sim_report();
