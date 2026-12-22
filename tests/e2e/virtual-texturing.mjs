@@ -315,25 +315,36 @@ await fixture(async page=>{
   // far apart give the floor of what time alone changes. It falls as the
   // light settles, so it is taken before and after the comparison.
   const calm=()=>page.evaluate(c=>draw(c,120),graze)
+  // Bounced light alone reaches this wall and shimmers a little for good, so
+  // one picture is the mean of eight.
+  const still=async()=>{
+    const sum=await luma()
+    for(let i=1;i<8;i++){
+      await page.evaluate(c=>draw(c,8),graze)
+      const {l}=await luma()
+      for(let k=0;k<l.length;k++)sum.l[k]+=l[k]
+    }
+    return sum
+  }
   await run('bricks-held',graze,{feed:false,max:24})
   await calm()
-  const heldBrick=await luma()
+  const heldBrick=await still()
   await shot('bricks-held')
   const brick=await run('bricks',graze)
   await calm()
-  const earlierImage=await luma()
+  const earlierImage=await still()
   await calm()
-  const brickImage=await luma()
+  const brickImage=await still()
   await shot('bricks-feedback')
   check('relief.resident',layer(brick.report,slots.relief).resident>0&&layer(brick.report,slots.relief).residentLevels.includes(0),
     {colour:layer(brick.report,slots.bricks),relief:layer(brick.report,slots.relief),frames:brick.frames})
   const served=await page.evaluate(({s,c})=>vt.serveAll([s.bricks,s.relief],c),{s:slots,c:graze})
   const full=await run('bricks-full',graze)
   await calm()
-  const fullImage=await luma()
+  const fullImage=await still()
   await shot('bricks-full')
   await calm()
-  const laterImage=await luma()
+  const laterImage=await still()
   // Only the brick wall, the left of the view. The sky and the ground
   // change with time between the two runs.
   const bricksOnly={x0:Math.round(.02*fullImage.w),y0:Math.round(.05*fullImage.h),x1:Math.round(.45*fullImage.w),y1:Math.round(.95*fullImage.h)}

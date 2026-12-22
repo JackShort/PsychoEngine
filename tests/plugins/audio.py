@@ -91,7 +91,7 @@ try{
   assert.deepEqual([first.eventSample,first.bus,first.sourceClipped],[2520,'effects',0])
   await page.keyboard.press('Space')
   const {audio}=await wait(s=>s.audio.graphs.history.some(h=>h.cue==='answer')&&
-    s.audio.graphs.meters?.master?.peak>.00001,'reply')
+    s.audio.graphs.meters?.master?.peak>.00001&&s.audio.graphs.reverb?.zone,'reply')
   const answer=audio.graphs.history.find(h=>h.cue==='answer')
   assert.deepEqual([answer.graph,answer.bus,answer.pitch],['bell','ui',1.25])
   assert.equal(audio.graphs.dropped,0)

@@ -136,6 +136,9 @@ def desktop(c, receipt, out):
     assert not proc.returncode, proc.stderr[-4000:]
     read = lambda name: json.loads((work / name).read_text())
     rows = {}
+    # A display in its standard range can offer no extended format, as on
+    # Windows with HDR off. The player must then stay in SDR and say why.
+    flat = "the surface has no extended-range format"
     for name, requested in (("start", "sdr"), ("hdr", "hdr"), ("sdr", "sdr"), ("auto", "auto")):
         state = read(name + ".json")
         assert not state["errors"], state["errors"]
@@ -149,8 +152,10 @@ def desktop(c, receipt, out):
         assert rows[name]["sidecar"] == (o["mode"] == "hdr"), (name, o["mode"])
     ticks = [rows[n]["tick"] for n in ("start", "hdr", "sdr", "auto")]
     assert ticks == sorted(ticks) and len(set(ticks)) == 4, ticks
-    assert rows["start"]["output"]["mode"] == "sdr" and rows["hdr"]["output"]["mode"] == "hdr"
-    assert rows["hdr"]["output"]["format"] == "Rgba16Float" and rows["sdr"]["output"] == rows["start"]["output"]
+    assert rows["start"]["output"]["mode"] == "sdr" and rows["sdr"]["output"] == rows["start"]["output"]
+    extended = rows["hdr"]["output"]["reason"] != flat
+    assert rows["hdr"]["output"]["mode"] == ("hdr" if extended else "sdr"), rows["hdr"]
+    assert rows["hdr"]["output"]["format"] == ("Rgba16Float" if extended else rows["start"]["output"]["format"])
     # Auto follows the display; on this Mac's XDR panel that is HDR.
     high = rows["auto"]["output"]["displayRange"] == "high"
     assert rows["auto"]["output"]["mode"] == ("hdr" if high else "sdr"), rows["auto"]
@@ -158,14 +163,14 @@ def desktop(c, receipt, out):
     # presents extended values; the player re-reads it and follows.
     later = read("hdr-later.json")["metrics"]["graphics"]["output"]
     rows["hdr"]["later"] = {k: later[k] for k in ("mode", "headroom", "targetHeadroom", "headroomSource")}
-    assert later["mode"] == "hdr" and later["targetHeadroom"] >= rows["hdr"]["output"]["targetHeadroom"], later
+    assert later["mode"] == rows["hdr"]["output"]["mode"] and later["targetHeadroom"] >= rows["hdr"]["output"]["targetHeadroom"], later
     if (work / "hdr.hdr.json").exists():
         rows["hdr"]["highlights"] = {k: v for k, v in read("hdr.hdr.json").items() if k != "output"}
     # The last choice opens the next start (the player's store keeps one file a key).
     stored = (data / "storage/game.renderer.output.json").read_text()
     assert stored == "auto", stored
     result = dict(build=receipt["build"], stored=stored, device=read("auto.json")["metrics"]["graphics"]["device"], steps=rows,
-                  linear=linear(exported, out))
+                  linear=linear(exported, out) if extended else dict(offered=False, reason=flat))
     (out / "desktop.json").write_text(json.dumps(result, indent=2))
     print("desktop switch", json.dumps({n: (r["tick"], r["output"]["mode"], r["output"]["headroom"]) for n, r in rows.items()}))
     return result

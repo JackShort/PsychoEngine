@@ -27,7 +27,9 @@ import sys
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
-PLAYER = Path(os.environ.get("DESKTOP_PLAYER") or ROOT/"target/native/psychoengine-player")
+EXE = ".exe" if os.name == "nt" else ""
+PLAYER = Path(os.environ.get("DESKTOP_PLAYER") or ROOT/("target/native/psychoengine-player"+EXE))
+ENGINE = Path(os.environ.get("ENGINE") or ROOT/("target/release/engine"+EXE)).resolve()
 OUT = ROOT/"target/ray-queries"
 ROUNDS = int(os.environ.get("ROUNDS", "4"))
 SAMPLES = 12
@@ -90,7 +92,9 @@ def difference(a, b):
 
 def play(binary, work, switch=None):
     work.mkdir(parents=True)
-    steps = [{"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}}, {"wait": {"frames": 240}}]
+    steps = [{"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}},
+             # Automatic resolution follows the load on the GPU, and the pictures are compared.
+             {"command": {"kind": "platform", "name": "resolution", "data": {"scale": 1}}}, {"wait": {"frames": 240}}]
     for i in range(SAMPLES):
         steps += [{"wait": {"frames": 15}}, {"inspect": f"t{i}.json"}]
     # Synchronize both runs at the same simulation tick after the 420-frame
@@ -123,7 +127,7 @@ def main():
         project = Path(author["project"])
         shutil.rmtree(project/"dist/native", ignore_errors=True)
         env = dict(os.environ, ENGINE_NATIVE_PLAYER=str(PLAYER))
-        out = json.loads(subprocess.run([str(ROOT/"engine"), "export", str(project), "--target", "native", "--output", "dist/native"],
+        out = json.loads(subprocess.run([str(ENGINE), "export", str(project), "--target", "native", "--output", "dist/native"],
                                         capture_output=True, text=True, env=env, cwd=ROOT, timeout=900, check=True).stdout)
         binary = Path(out["executable"])
         times = {"rayQueries": [], "walk": []}
