@@ -100,7 +100,8 @@ function stopDecoder(){
 }
 // `virtual` asks for the tiles of a virtual page named by its mask, in the
 // renderer's block format. Background and virtual work need the decoder.
-function prepare(bytes,background=false,virtual=null){
+// `edge` drops the levels finer than it from a material packet.
+function prepare(bytes,background=false,virtual=null,edge=undefined){
    if(!decoder){
       try{
          decoder=new Worker(new URL('./materials.mjs',import.meta.url),{type:'module'})
@@ -122,7 +123,7 @@ function prepare(bytes,background=false,virtual=null){
    return new Promise((resolve,reject)=>{
       const id=++nextTile
       loading.set(id,{resolve,reject})
-      decoder.postMessage({id,bytes,background,virtual},[bytes.buffer])
+      decoder.postMessage({id,bytes,background,virtual,edge},[bytes.buffer])
    })
 }
 // Virtual material pages. The renderer names the pages its tile feedback
@@ -413,6 +414,7 @@ function queueMaterials(resident){
   const edge=reduced()?256:512
   const layers=scenery.materials||[]
   materialRequests=[]
+  detailJobs.clear()
   backgroundRequest=!!(skyMap?.length && !reduced() && scenery.backgroundWidth)
   for(const layer of layers){
     if(!(resident?.[layer.slot]>=edge))
@@ -459,16 +461,42 @@ function nextMaterial(allowExtra=true,earlyOnly=false){
   if(!allowExtra&&tier<2&&materialRequests.some(l=>l.early&&l.extra&&!pendingBase.has(l.slot)))return null
   return best<0?null:materialRequests.splice(best,1)[0]
 }
+// Slots whose detail is being fetched, decoded or uploaded.
+const detailJobs=new Set()
+// While the texture pool holds every detail layer, each is queued once and
+// this does nothing. Otherwise the renderer names the edge each slot should
+// load now, or zero, and the queue follows it: a slot can lose its place and
+// ask again later. The file is the full one, and its finer levels are dropped.
+function followGoals(){
+  const goals=renderer.materialGoals?.()
+  if(!goals?.length)return
+  const queued=new Set()
+  materialRequests=materialRequests.filter(layer=>{
+    if(!layer.extra)return true
+    layer.file??=layer.edge
+    layer.edge=goals[layer.slot]
+    if(!layer.edge||queued.has(layer.slot))return false
+    queued.add(layer.slot)
+    return true
+  })
+  for(const layer of scenery.materials||[]){
+    const {slot,detailEdge:file}=layer
+    if(goals[slot]&&file&&!queued.has(slot)&&!detailJobs.has(slot)&&!failedDetails.has('mat:'+slot+'-'+file))
+      materialRequests.push({slot,edge:goals[slot],file,extra:true,flags:layer.flags,early:layer.loadEarly})
+  }
+}
 // A request leaving the queue does not make its texture visible. The renderer
 // updates a slot's edge only when all rows and mip levels are resident.
 function earlyMaterials(){
   const resident=renderer.residentMaterials?.()
+  // With a small texture pool a layer is ready once it has all it may hold.
+  const goals=renderer.materialGoals?.()
   let ready=0,total=0,failed=0
   for(const layer of scenery.materials||[]){
     if(!layer.loadEarly)continue
     const edge=reduced()?256:layer.detailEdge||512
     total++
-    if(resident?.[layer.slot]>=edge)ready++
+    if(resident?.[layer.slot]>=edge||goals?.length&&resident?.[layer.slot]>=512&&!goals[layer.slot])ready++
     // A failed base packet can still be replaced by the full pyramid.
     else if(failedDetails.has('mat:'+layer.slot+'-'+edge))failed++
   }
@@ -529,7 +557,7 @@ async function start(data) {
   const overlap = wasmDirect && coarse?.transfer >= 262144
   let nearingEnd
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
-  const [module, world, code, meta, foundation, materials, people, mounts, skyData, uiData, levelIndex] = await Promise.all([
+  const [module, world, code, meta, foundation, materials, people, mounts, skyData, uiData, levelIndex, walkTiles] = await Promise.all([
     asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.psbc'),
     planar?null:asset('scenery.json'),planar?null:asset('scenery/foundation.mesh'),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
@@ -537,7 +565,8 @@ async function start(data) {
     !planar&&manifest.files['actors/horse.act']?asset('actors/horse.act'):new Uint8Array(),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,
     manifest.files['interface.pui']?asset('interface.pui'):null,
-    manifest.files['levels.json']?asset('levels.json'):null
+    manifest.files['levels.json']?asset('levels.json'):null,
+    manifest.files['navigation.tiles']?asset('navigation.tiles'):null
   ])
   const loaded = now()
   source = JSON.parse(text(world))
@@ -550,7 +579,7 @@ async function start(data) {
   coarseMaterials=materials
   program=module
   wasm = initSync({module})
-  g = new Game(text(world),code)
+  g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(source.game.play?.levels){
     if(!levelIndex)throw Error('Missing level index')
     levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{asset,send,publish:publishLevel,now})
@@ -594,7 +623,7 @@ function recordDetailFailure(key, entry, text) {
 function stream(earlyOnly=false) {
   if (complete.length) {
     const item = complete.shift()
-    const {id,bytes,edge,extra} = item
+    const {id,bytes,edge,extra,file=edge} = item
     try {
        if(item.background){
           item.offset=renderer.backgroundSlice(bytes,item.offset??0)
@@ -606,17 +635,19 @@ function stream(earlyOnly=false) {
           item.offset=renderer.materialSlice(-1-id,edge,bytes,item.offset??0)
           if(item.offset)complete.push(item)
        }else renderer.materials(bytes) // Conventional maps or MAT1 fallback.
+       if(extra&&!item.offset)detailJobs.delete(-1-id)
     } catch (e) {
        if(item.background)backgroundError(e)
        else{
          failed.add(id)
-         const file = id>=0 ? scenery.pages.find(p=>p.id===id) : null
-         const name = file ? file.name+'.mesh' : `material-${-1-id}-${edge}`
-         const url = file ? levelPrefix+'scenery/'+file.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+edge+'.mat'
+         if(extra)detailJobs.delete(-1-id)
+         const page = id>=0 ? scenery.pages.find(p=>p.id===id) : null
+         const name = page ? page.name+'.mesh' : `material-${-1-id}-${file}`
+         const url = page ? levelPrefix+'scenery/'+page.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+file+'.mat'
          // Only the completion queue uses negative material IDs. Retrying
          // needs the original nonnegative slot, resolution and priority.
-         const failure=id>=0 ? {kind:'mesh',id} : {kind:'material',id:-1-id,edge,extra}
-         recordDetailFailure(id>=0 ? `mesh:${id}` : `mat:${-1-id}-${edge}`, {...failure,name,url,reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
+         const failure=id>=0 ? {kind:'mesh',id} : {kind:'material',id:-1-id,edge:file,extra}
+         recordDetailFailure(id>=0 ? `mesh:${id}` : `mat:${-1-id}-${file}`, {...failure,name,url,reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
        }
     }
   }
@@ -624,16 +655,18 @@ function stream(earlyOnly=false) {
   // stream first and keep at most one large decoded packet in flight.
   // Camera demand can move an upgrade ahead of offscreen base layers.
   // Gate the selected job, including retries, while a sliced packet is live.
+  followGoals()
   const layer=materialRequests.length && activeLoads<2 && complete.length<2
     && nextMaterial(activeLoads===0 && complete.length===0,earlyOnly)
   if(layer) {
-    const {slot,edge,extra}=layer
+    const {slot,edge,extra,file=edge}=layer
     const job=loadGeneration
     activeLoads++
-    const url=levelPrefix+'materials/'+slot+'-'+edge+'.mat'
-    asset(url,false,streamAbort.signal).then(prepare)
-      .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,extra,bytes})})
-      .catch(e=>{if(job===loadGeneration)recordDetailFailure(`mat:${slot}-${edge}`,{kind:'material',id:slot,name:`${slot}-${edge}.mat`,url,edge,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
+    if(extra)detailJobs.add(slot)
+    const url=levelPrefix+'materials/'+slot+'-'+file+'.mat'
+    asset(url,false,streamAbort.signal).then(bytes=>prepare(bytes,false,null,edge<file?edge:undefined))
+      .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,file,extra,bytes})})
+      .catch(e=>{if(job===loadGeneration)detailJobs.delete(slot),recordDetailFailure(`mat:${slot}-${file}`,{kind:'material',id:slot,name:`${slot}-${file}.mat`,url,edge:file,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
       .finally(()=>activeLoads--)
   }
   // Leave bandwidth and the large-packet slot to the requested maps until
@@ -827,7 +860,7 @@ async function render(data) {
      const snapshot=JSON.parse(renderer.report())
      const cpu=g.timings(),gpu=renderer.timings()
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
-     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
+     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
         internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),

@@ -9,7 +9,7 @@ use crate::bundle::{Bundle, Res};
 use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
 use crate::pacing::{Cadence, Memory, Resolution};
-use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
+use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
 use player::input::{Moment, Motion, Order, PlayerInput, Sample};
@@ -202,6 +202,8 @@ pub struct Options {
     pub data: Option<PathBuf>,
     pub audio: audio::Mode,
     pub profile: Option<String>,
+    /// `--graphics-memory`: pretend the card has this many MiB.
+    pub graphics_memory: Option<u32>,
     /// `--output`: auto, sdr or hdr.
     pub output: Option<String>,
     pub window_mode: Option<String>,
@@ -209,6 +211,15 @@ pub struct Options {
     pub scripted: bool,
 }
 impl Options {
+    /// The quality tier to ask the renderer for: the flag, else the stored
+    /// preference, else the project's own tier or Standard for a scripted
+    /// run, whose captures must not depend on the graphics card, else what
+    /// suits the card.
+    pub fn quality(&self, store: &Store) -> Quality {
+        let known = |p: &String| p == "auto" || PROFILES.contains(&p.as_str());
+        let named = self.profile.clone().or_else(|| store.get("game.renderer.profile")).filter(known);
+        Quality { tier: named.or((!self.scripted).then(|| "auto".into())), graphics_memory: self.graphics_memory }
+    }
     /// The display output to request: the flag, else SDR for a scripted
     /// run, else the stored preference, else HDR wherever the display has it.
     pub fn output_mode(&self, store: &Store) -> String {
@@ -230,7 +241,6 @@ pub struct Platform {
     store: Store,
     data: PathBuf,
     build: String,
-    profile: &'static str,
     video: Video,
     resolution: Resolution,
     cadence: Cadence,
@@ -329,22 +339,24 @@ impl Platform {
         let store = Store::new(&data);
         let haptics = store.get("game.input.haptics").as_deref() != Some("off");
         let output = options.output_mode(&store);
-        let preferred = options.profile.or_else(|| store.get("game.renderer.profile"));
-        let logical_width = window.inner_size().width as f64 / window.scale_factor();
-        let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let compact = match preferred.as_deref() {
-            Some("compact") => true,
-            Some("standard") => false,
-            _ => logical_width < 740. || cores <= 4,
-        };
+        let quality = options.quality(&store);
+        let mut compact = quality.compact();
         let remember = !options.scripted || options.data.is_some();
         let video = Video::new(remember.then_some(&store));
         let mut resolution = Resolution::new(compact, video.scale());
-        let cadence = Cadence::new(compact, store.get("game.renderer.cadence").and_then(|v| v.parse().ok()));
-        let view = measure(&window, compact, &video, &mut resolution);
+        let limit = store.get("game.renderer.cadence").and_then(|v| v.parse().ok());
+        let mut cadence = Cadence::new(compact, limit);
+        let mut view = measure(&window, compact, &video, &mut resolution);
         let library = Library::new(&bundle);
         let size = Size { ..view.size };
-        let (mut runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, options.scripted, &mut progress)?;
+        let (mut runtime, world) = Runtime::start(bundle, window.clone(), quality, size, &output, options.scripted, &mut progress)?;
+        // Only the open device tells what the graphics card is.
+        if runtime.compact != compact {
+            compact = runtime.compact;
+            resolution = Resolution::new(compact, video.scale());
+            cadence = Cadence::new(compact, limit);
+            view = measure(&window, compact, &video, &mut resolution);
+        }
         let loading = runtime.startup.as_ref().is_some_and(|s| s.waiting());
         let game = world.game;
         let presentation = if world.presentation.is_object() { world.presentation } else { json!({}) };
@@ -394,7 +406,6 @@ impl Platform {
             store,
             data,
             build,
-            profile: if compact { "compact" } else { "standard" },
             video,
             resolution,
             cadence,
@@ -564,8 +575,22 @@ impl Platform {
         self.cut = true;
         self.previous = 0.;
     }
+    /// Change the quality tier now. Like a new display output it needs new
+    /// pipelines and textures, so the renderer reconnects.
+    fn set_quality(&mut self, mode: &str) -> Res<()> {
+        let before = self.runtime.compact;
+        self.runtime.set_quality(mode)?;
+        if self.runtime.compact != before {
+            self.resolution = Resolution::new(self.runtime.compact, self.video.scale());
+            let limit = self.store.get("game.renderer.cadence").and_then(|v| v.parse().ok());
+            self.cadence = Cadence::new(self.runtime.compact, limit);
+        }
+        self.resized();
+        self.cut = true;
+        Ok(())
+    }
     fn measure(&mut self) {
-        self.view = measure(&self.window, self.profile == "compact", &self.video, &mut self.resolution);
+        self.view = measure(&self.window, self.runtime.compact, &self.video, &mut self.resolution);
     }
     fn viewport(&self) -> Value {
         let mut viewport = self.settings.clone();
@@ -704,6 +729,19 @@ impl Platform {
                     self.cut = true;
                 }
             }
+            "quality" => {
+                let mode = d["mode"].as_str().unwrap_or_default();
+                if mode != "auto" && !PROFILES.contains(&mode) {
+                    self.note("Expected quality auto, mobile, compact, standard, high or ultra");
+                } else if let Err(e) = self.set_quality(mode) {
+                    self.note(&e);
+                } else {
+                    let _ = self.store.set("game.renderer.profile", mode);
+                }
+            }
+            // A test control: the pools follow as if the system had lowered
+            // this program's budget. Null returns to the real card.
+            "graphicsMemory" => self.runtime.pretend_memory(d["mib"].as_u64().map(|v| v.min(1 << 20) as u32)),
             "resolution" => {
                 if self.resolution.configure(&d["scale"], self.current_frame() as u32) {
                     self.view.size.scale = self.resolution.scale;
@@ -1323,12 +1361,9 @@ impl Platform {
                         state["camera"] = listener;
                     }
                     self.mixer.update(tick, &state);
-                    self.mixer.events(&events, tick);
+                    self.mixer.events(&events, tick, &acoustics.unwrap_or_default());
                     let live = self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]);
                     self.input.rumble(&events, tick, live, all);
-                    if let Some(rows) = acoustics {
-                        self.mixer.acoustics(&rows);
-                    }
                     // Sound plays without occlusion if the probe cannot start.
                     if let Some(config) = self.mixer.take_occlusion() {
                         self.runtime.occlusion = audio::occlusion::Occlusion::open(&config);
@@ -1364,7 +1399,7 @@ impl Platform {
                     self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
                         // The pass timings since the last report, what geometry drew and CPU times, for measurement scripts.
                         "gpu":gpu,"geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
-                        "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
+                        "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":frame,"tick":tick,
                         "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
                         "meshTracing":report["shading"]["meshTracing"],"gpu":gpu,"output":report["output"]});
                 }
@@ -1420,7 +1455,7 @@ impl Platform {
         let menu = self.phase == "menu" || self.phase == "loading";
         let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
             "selected":self.selection,"teams":self.game["armies"],"cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
-            "display":{"profile":self.profile,"resolution":self.resolution.mode(),"scale":self.view.size.scale,"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
+            "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
             "persistence":self.persistence,"touch":false});
@@ -1590,5 +1625,37 @@ fn text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_comes_from_the_flag_then_the_player_then_the_card() {
+        let data = std::env::temp_dir().join(format!("pe-desktop-quality-{}", std::process::id()));
+        let store = Store::new(&data);
+        let options = |profile: Option<&str>, scripted| Options {
+            data: None,
+            audio: audio::Mode::Null,
+            profile: profile.map(Into::into),
+            graphics_memory: None,
+            output: None,
+            window_mode: None,
+            scripted,
+        };
+        let pick = |profile, scripted| options(profile, scripted).quality(&store).tier;
+        assert_eq!(pick(None, false).as_deref(), Some("auto"));
+        // Captures must not depend on the card, unless asked to.
+        assert_eq!(pick(None, true), None);
+        assert_eq!(pick(Some("auto"), true).as_deref(), Some("auto"));
+        store.set("game.renderer.profile", "high").unwrap();
+        assert_eq!(pick(None, false).as_deref(), Some("high"));
+        assert_eq!(pick(Some("compact"), false).as_deref(), Some("compact"));
+        assert_eq!(pick(Some("auto"), false).as_deref(), Some("auto"));
+        store.set("game.renderer.profile", "nonsense").unwrap();
+        assert_eq!(pick(None, false).as_deref(), Some("auto"));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

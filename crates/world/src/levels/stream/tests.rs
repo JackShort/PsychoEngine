@@ -1309,3 +1309,72 @@ fn rich_cell_packages_emit_structured_visuals_assets_and_hlod_clusters() {
     assert!(row["hlod"]["modelVisuals"].as_u64().unwrap() >= 2);
     assert!(row["hlod"]["radius"].as_f64().unwrap() > 4.0);
 }
+
+#[test]
+fn package_walk_cache_is_optional_deterministic_and_preserves_replays() {
+    let mut p = walker(r#"return {step(f){
+        if(f.tick===3)return {level:{to:"c1_0_0",carry:{entities:["hero"],camera:true}}}
+        return {state:{visited:f.tick}}
+    }}"#, 12);
+    assert!(cooked::bake(&p).unwrap().is_none());
+    let mut cold = run(&p);
+    let budget = &mut p.game.play.as_mut().unwrap().levels.as_mut().unwrap()
+        .cells.as_mut().unwrap().stream.as_mut().unwrap().budget;
+    budget.navigation_cache_kib = 1;
+    assert!(cooked::bake(&p).unwrap().is_none());
+    p.game.play.as_mut().unwrap().levels.as_mut().unwrap()
+        .cells.as_mut().unwrap().stream.as_mut().unwrap().budget.navigation_cache_kib = 1024;
+    let bytes = cooked::bake(&p).unwrap().unwrap();
+    assert!(bytes.len() <= cooked::budget(&p));
+    assert_eq!(bytes, cooked::bake(&p).unwrap().unwrap());
+    let mut w = World::new(Arc::new(p.clone())).unwrap();
+    assert_eq!(w.install_navigation(&bytes), 1);
+    let expected = cold.stream_world().unwrap().tile([0; 3]).unwrap().unwrap();
+    for _ in 0..2 {
+        assert_eq!(w.tile([0; 3]).unwrap().unwrap().digest, expected.digest);
+        assert_eq!(w.memo.lock().unwrap().baked, 0);
+        w.trim([7, 0, 0], 0);
+    }
+    // Adjacent implicit cells remain available via the demand path.
+    w.tile([1, 0, 0]).unwrap().unwrap();
+    assert_eq!(w.memo.lock().unwrap().baked, 1);
+    let code = cook_rules(&sdk::link(&p, &p.scripts["main"]).unwrap()).unwrap();
+    let mut cached = Run::new_with_navigation(&p, &code, 17, 0, &bytes).unwrap();
+    for _ in 0..2 {
+        assert_eq!(cached.recording(), cold.recording());
+        cached.advance(9).unwrap();
+        cold.advance(9).unwrap();
+        assert_eq!(cached.recording(), cold.recording());
+        cached.restart(45, 0).unwrap();
+        cold.restart(45, 0).unwrap();
+    }
+    assert_eq!(w.install_navigation(&bytes[..bytes.len()-1]), 0);
+    let mut broken = bytes.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    assert_eq!(w.install_navigation(&broken), 0);
+    assert_eq!(w.tile([0; 3]).unwrap().unwrap().digest, expected.digest);
+    assert_eq!(w.memo.lock().unwrap().baked, 2);
+    p.game.play.as_mut().unwrap().levels.as_mut().unwrap()
+        .cells.as_mut().unwrap().terrain.as_mut().unwrap().seed += 1;
+    let mut changed = World::new(Arc::new(p)).unwrap();
+    assert_eq!(changed.install_navigation(&bytes), 0);
+}
+
+#[test]
+fn warming_cached_neighbours_still_prepares_their_walk_tiles_within_budget() {
+    let w = Arc::new(World::new(Arc::new(walker(IDLE, 12))).unwrap());
+    w.tile([0; 3]).unwrap().unwrap();
+    let neighbours = vec![[1, 0, 0], [-1, 0, 0]];
+    for &c in &neighbours {
+        assert!(w.cached(c));
+        assert!(w.needs_warm(c));
+    }
+    // Reserve the queue so the test, like a WASM host, controls its drain.
+    w.queue.lock().unwrap().running = true;
+    w.warm(neighbours);
+    assert_eq!(w.warm_now(1), 1);
+    assert_eq!(w.warming(), 1);
+    assert!(!w.needs_warm([1, 0, 0]));
+    assert_eq!(w.warm_now(4), 1);
+    assert_eq!(w.memo.lock().unwrap().baked, 3);
+}

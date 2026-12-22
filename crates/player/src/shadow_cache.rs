@@ -1,6 +1,7 @@
 //! Admission for optional static depth backups. Live depth is never evicted.
-//! The web host has a tier budget, not a device-wide free-memory counter.
-//! Subtract the renderer's current allocations, excluding the pool itself.
+//! The live maps and the backups share the shadow pool. What textures, models
+//! or the frame's own buffers hold does not matter here. Only phones, and a
+//! draw that names an overall budget, also count everything else.
 use crate::cascades::{Action, CASCADES};
 use serde_json::{Value, json};
 
@@ -15,8 +16,39 @@ pub struct Budget {
     base: usize,
     layer: usize,
     limit: usize,
+    /// Free bytes a new layer needs beside itself. The overall count moves
+    /// with streaming, the live maps almost never do.
+    slack: usize,
 }
 impl Budget {
+    /// What the pool leaves beside its live maps. `total` adds the overall
+    /// budget in MiB and everything counted against it.
+    pub fn pooled(
+        requested: Option<u32>,
+        pool: usize,
+        live: usize,
+        total: Option<(u32, usize)>,
+        side: u32,
+    ) -> Self {
+        let own = Self {
+            requested: None,
+            target: pool,
+            base: live,
+            layer: (side as usize).pow(2) * 4,
+            limit: pool.saturating_sub(live),
+            slack: 0,
+        };
+        let tight = total.map(|(mib, base)| Self::new(None, Some(mib), false, base, side));
+        let mut out = match tight {
+            Some(t) if t.limit < own.limit => t,
+            _ => own,
+        };
+        if let Some(v) = requested {
+            out.requested = requested;
+            out.limit = (v as usize).saturating_mul(MIB);
+        }
+        out
+    }
     pub fn new(
         requested: Option<u32>,
         target_mib: Option<u32>,
@@ -37,6 +69,7 @@ impl Budget {
             base,
             layer,
             limit,
+            slack: MIB,
         }
     }
 }
@@ -67,7 +100,7 @@ impl Policy {
         // streaming, resolution, or another view puts us over budget.
         if budget.requested.is_none()
             && slots > self.capacity
-            && budget.limit - slots * budget.layer < MIB
+            && budget.limit - slots * budget.layer < budget.slack
         {
             slots -= 1;
         }
@@ -134,6 +167,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tier::Tier;
 
     const ALL: Mask = [true; CASCADES];
 
@@ -189,6 +223,33 @@ mod tests {
         assert_eq!(p.assign(desktop(Some(u32::MAX), 390), ALL, ALL), ALL);
         assert_eq!(p.assign(desktop(Some(0), 0), ALL, ALL), [false; CASCADES]);
         assert_eq!(p.report(0)["mode"], "off");
+    }
+
+    #[test]
+    fn the_pool_holds_every_copy_whatever_else_is_on_the_card() {
+        for tier in [Tier::Standard, Tier::High, Tier::Ultra, Tier::Compact, Tier::Mobile] {
+            let side = tier.sun_shadow();
+            let layer = (side as usize).pow(2) * 4;
+            let atlas = (tier.local_shadow_atlas() as usize).pow(2) * 4;
+            // The atlas at its largest, with its own static copy.
+            let full = 5 * layer + 2 * atlas;
+            let mut p = Policy::default();
+            let budget = Budget::pooled(None, tier.shadow_pool(), full, None, side);
+            assert_eq!(p.assign(budget, ALL, ALL), ALL, "{tier:?}");
+            assert_eq!(p.report(5 * layer)["memoryBudgetBytes"], tier.shadow_pool());
+        }
+        // A pool cut to the live maps keeps none and draws them whole.
+        let mut p = Policy::default();
+        assert_eq!(p.assign(Budget::pooled(None, 80 * MIB, 90 * MIB, None, 2048), ALL, ALL), [false; CASCADES]);
+        assert_eq!(p.assign(Budget::pooled(None, 122 * MIB, 90 * MIB, None, 2048), ALL, ALL), [true, true, false, false, false]);
+        // A phone gives way when everything together nears its total.
+        let phone = |base| Budget::pooled(None, 72 * MIB, 24 * MIB, Some((192, base)), 1024);
+        assert_eq!(p.assign(phone(100 * MIB), ALL, ALL), ALL);
+        assert_eq!(p.assign(phone(185 * MIB), ALL, ALL), [true, false, false, false, false]);
+        assert_eq!(p.assign(phone(300 * MIB), ALL, ALL), [false; CASCADES]);
+        // A fixed cap wins over both.
+        assert_eq!(p.assign(Budget::pooled(Some(80), 0, 0, Some((1, 0)), 2048), ALL, ALL), ALL);
+        assert_eq!(p.report(80 * MIB)["mode"], "fixed");
     }
 
     #[test]

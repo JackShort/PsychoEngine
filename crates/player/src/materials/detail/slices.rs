@@ -79,10 +79,13 @@ impl Cursor {
 
 pub(super) struct Pending {
     pub(super) slot: u32,
+    /// The pair it writes to, reserved until the last row lands.
+    pub(super) bank: usize,
+    pub(super) pair: u8,
+    pub(super) scratch: Vec<u8>,
     flags: u32,
     cursor: Cursor,
     packet: Uint8Array,
-    scratch: Vec<u8>,
 }
 
 impl Materials {
@@ -110,20 +113,25 @@ impl Materials {
                 return Ok((0, false));
             }
             let i = Layout::bank(edge)?;
-            self.detail.rebind |= self.allocate(device, i);
-            let scratch = self
-                .detail
-                .pending
-                .take()
-                .map(|p| p.scratch)
-                .unwrap_or_else(|| vec![0; BUDGET as usize]);
+            let scratch = self.detail.cancel().unwrap_or_else(|| vec![0; BUDGET as usize]);
+            let Some(pair) = self.claim(device, queue, i, slot) else {
+                return Ok((0, false));
+            };
+            self.detail.interrupted = None;
             self.detail.pending = Some(Pending {
                 slot,
+                bank: i,
+                pair,
                 flags,
                 cursor,
                 packet: packet.clone(),
                 scratch,
             });
+        }
+        if offset != 0 && self.detail.interrupted == Some(slot) {
+            // The pool changed size under this upload. The host asks again.
+            self.detail.interrupted = None;
+            return Ok((0, false));
         }
         let Some(p) = self.detail.pending.as_mut() else {
             return Err("no matching detail upload in this material set".into());
@@ -136,14 +144,14 @@ impl Materials {
             return Err("stale or out-of-order detail upload".into());
         }
         if total != p.cursor.total {
-            self.detail.pending = None;
+            self.detail.cancel();
             return Err("detail buffer changed during upload".into());
         }
         let texture = &self.detail.banks[Layout::bank(edge)?]
             .as_ref()
             .unwrap()
             .texture;
-        let first = 2 * u32::from(self.detail.layout.pairs[slot as usize]);
+        let first = 2 * u32::from(p.pair);
         let format = self.format;
         let mut budget = BUDGET;
         while let Some(rows) = p.cursor.next(budget) {
@@ -169,9 +177,9 @@ impl Materials {
             return Ok((p.cursor.offset, false));
         }
         debug_assert_eq!(p.cursor.map, 2);
-        let flags = p.flags;
+        let (flags, pair) = (p.flags, p.pair);
         self.detail.pending = None;
-        Ok((0, self.publish_detail(queue, slot, edge, flags)))
+        Ok((0, self.publish_detail(queue, slot, edge, flags, pair)))
     }
 }
 

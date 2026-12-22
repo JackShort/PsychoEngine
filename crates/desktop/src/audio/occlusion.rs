@@ -31,7 +31,7 @@ impl Occlusion {
     /// Name each positional sound in this batch of game events (`voice`,
     /// which the mixer gives the stream as its instance), then measure the
     /// voices still playing from the listener's eye. Returns the rows for
-    /// `Mixer::acoustics`.
+    /// `Mixer::events`.
     pub fn measure(&mut self, game: &Game, eye: Option<[f64; 3]>, events: &mut [Value]) -> Option<Value> {
         let (Some(probe), Some(eye)) = (&mut self.probe, eye) else {
             return None;

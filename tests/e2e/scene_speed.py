@@ -138,7 +138,10 @@ def desktop(args):
         for k in range(args.reads):
             steps += [{"wait": {"frames": 40}}, {"inspect": f"{mode}-{k}.json"}]
     clock = Clock()
-    process = start(work, steps, player(), content(args.scene), "--window-mode", args.window, "--size", args.size, key=args.key)
+    flags = ["--window-mode", args.window, "--size", args.size]
+    if args.profile:
+        flags += ["--profile", args.profile]
+    process = start(work, steps, player(), content(args.scene), *flags, key=args.key)
     try:
         process.wait(args.timeout)
     finally:
@@ -171,7 +174,8 @@ def desktop(args):
                          triangles=visuals.get("triangles"), shadowTriangles=visuals.get("shadowTriangles"),
                          sunShadows={c["name"]: c["action"] for c in visuals.get("shadowCascades") or []}, reads=reads)
     print(json.dumps(dict(scene=str(args.scene), device=graphics["device"].get("name"), backend=graphics["device"].get("backend"),
-                          launchMs=state["startup"]["launch"], modes=out), indent=1))
+                          launchMs=state["startup"]["launch"],
+                          tier=graphics.get("tier"), pools=graphics.get("memoryPools"), modes=out), indent=1))
 
 
 def processor_seconds(process):
@@ -220,6 +224,7 @@ def main():
     one.add_argument("--modes", default="1080p,1440p", help="output resolutions of the player's video settings, or native")
     one.add_argument("--lens", help="fixed camera as JSON with eye, target and fov")
     one.add_argument("--key", help="key that starts the game, such as Enter, for one that opens in its own menu")
+    one.add_argument("--profile", help="quality tier, or auto for the one the graphics card gets. Without it a scripted run uses the project's tier or Standard")
     one.add_argument("--reads", type=int, default=5)
     one.add_argument("--window", default="borderless")
     one.add_argument("--size", default="1280x720", help="window size with --window windowed")

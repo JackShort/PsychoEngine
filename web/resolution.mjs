@@ -218,7 +218,7 @@ export class Resolution {
     this.memory={bytes,budget:this.memoryBudget,leastBytes:least,over,scaleCanFit:least<=this.memoryBudget}
     return over&&!this.memoryStuck
   }
-  update({frame,bytes,gpu,renderer,device,memoryBudgetMiB,scalableTargetBytes=0,sunCascadeRefresh,resolveWidth,resolveHeight},targetHz=0){
+  update({frame,bytes,gpu,renderer,device,memoryBudgetMiB,memoryPools,scalableTargetBytes=0,sunCascadeRefresh,resolveWidth,resolveHeight},targetHz=0){
     if(this.mode!=='auto'||renderer!=='spatial')return
     const rw=Number.isFinite(resolveWidth)&&resolveWidth>=16?resolveWidth:this.resolveWidth
     const rh=Number.isFinite(resolveHeight)&&resolveHeight>=16?resolveHeight:this.resolveHeight
@@ -238,7 +238,11 @@ export class Resolution {
     // A promotion can reclaim optional Auto layers. A fixed cache is an
     // explicit reservation.
     const cache=sunCascadeRefresh?.staticCache
-    const reclaim=cache?.mode==='auto'?cache.usedBytes:0
+    let reclaim=cache?.mode==='auto'?cache.usedBytes:0
+    // Textures, models and shadows have pools of their own. Only what is
+    // outside them can call for a smaller frame.
+    const rest=memoryPools?.other
+    if(rest){bytes=rest.used;memoryBudgetMiB=rest.limit/1048576;reclaim=0}
     const memory=this.weigh(bytes,scalableTargetBytes,reclaim,memoryBudgetMiB)
     // Only trigger immediate memory-only backoff while scale can still drop.
     // Once at floor, wait for a full timing window so memory pressure never

@@ -29,6 +29,7 @@ pub struct World {
     cache: Mutex<Map<Cell, Arc<Content>>>,
     /// Shared derived data for every region of this world.
     pub(super) memo: Mutex<content::Memo>,
+    pub(super) cooked: cooked::Catalog,
     pub(super) queue: Mutex<warm::Queue>,
     /// Cached region ground patch by `(origin, span)`. Pure function of catalog.
     pub(super) ground_cache: Mutex<Option<(Cell, u32, Terrain)>>,
@@ -90,6 +91,7 @@ impl World {
             stamped: stream.stamps.iter().map(|s| s.id.clone()).collect(),
             cache: Mutex::new(Map::new()),
             memo: Mutex::new(content::Memo::default()),
+            cooked: Default::default(),
             queue: Mutex::new(warm::Queue::default()),
             ground_cache: Mutex::new(None),
             region_cache: Mutex::new(None),

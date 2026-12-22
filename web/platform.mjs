@@ -804,7 +804,7 @@ function receive({data:d}){
       hud=d.hud
       if(d.all)cameraArm=undefined
       audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
-      audio?.events(d.events||[],hud.tick);audio?.acoustics(d.acoustics)
+      audio?.events(d.events||[],hud.tick,d.acoustics)
       haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden&&!feedback.modal,all:!!d.all});break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){

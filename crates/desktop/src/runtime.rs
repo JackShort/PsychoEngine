@@ -92,6 +92,28 @@ impl View {
     }
 }
 
+/// Quality tiers a player can name. `auto` leaves the choice to the project
+/// or the graphics card.
+pub const PROFILES: [&str; 5] = ["mobile", "compact", "standard", "high", "ultra"];
+
+/// Which quality tier to ask the renderer for.
+#[derive(Clone, Default)]
+pub struct Quality {
+    /// A tier, `auto`, or nothing for the project's own tier or Standard.
+    pub tier: Option<String>,
+    /// Pretend the graphics card has this many MiB.
+    pub graphics_memory: Option<u32>,
+}
+impl Quality {
+    /// A compact tier by name. `auto` is only known once the device is open.
+    pub fn compact(&self) -> bool {
+        matches!(self.tier.as_deref(), Some("compact" | "mobile"))
+    }
+    pub fn name(&self) -> &str {
+        self.tier.as_deref().unwrap_or("project")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Size {
     pub width: u32,
@@ -165,6 +187,9 @@ pub enum Event {
 struct MaterialRequest {
     slot: u32,
     edge: u32,
+    /// The edge of the packet to read. Larger than `edge` when the texture
+    /// pool has no room for its finest levels.
+    file: u32,
     extra: bool,
     flags: u32,
     early: bool,
@@ -222,6 +247,20 @@ impl Startup {
 
     fn presented(&mut self, now: f64, resident: &[u32]) {
         self.elapsed_ms = now - *self.first_frame.get_or_insert(now);
+        self.update(resident);
+    }
+
+    /// With a small texture pool a layer is ready once it holds all it may.
+    fn settle(&mut self, goals: &[u32], resident: &[u32]) {
+        if self.done || goals.is_empty() {
+            return;
+        }
+        let at = |list: &[u32], slot: u32| list.get(slot as usize).copied().unwrap_or(0);
+        for (&slot, edge) in self.pending.iter_mut() {
+            if *edge > 512 && at(resident, slot) >= 512 && at(goals, slot) == 0 {
+                *edge = 512;
+            }
+        }
         self.update(resident);
     }
 
@@ -289,7 +328,7 @@ impl Launch {
 
 enum Loaded {
     Page(u32),
-    Material { slot: u32, edge: u32, extra: bool },
+    Material { slot: u32, edge: u32, file: u32, extra: bool },
     Background,
     /// A virtual page's masked tiles, prepared in the renderer's block format.
     Virtual {
@@ -1333,28 +1372,32 @@ impl DesktopSwapPlan {
         if !clear.is_empty() && !options.preview_params {
             issues.push("clearPreview requires preview: true".into());
         }
-        // The game reports only parameters that its running build declares. Drop
-        // the previews of any that `next` removes while it still can, so the
-        // undo data keeps their values.
-        let game = if clear.is_empty() {
-            Value::Null
-        } else {
-            next.text("world.json").map(|t| parse(&t)["game"].clone()).unwrap_or_default()
+        // The game reports and writes only parameters that its running build
+        // declares. Write those that `next` removes while it still can, so the
+        // undo data keeps the values they had. They go with their parameter.
+        let values = options.params.clone().unwrap_or_default();
+        let declared = |bundle: &Bundle| -> HashSet<String> {
+            if clear.is_empty() && values.is_empty() {
+                return HashSet::new();
+            }
+            let game = bundle.text("world.json").map(|t| parse(&t)["game"].clone()).unwrap_or_default();
+            let hosts = ["play", "passive"].iter().filter_map(|host| game[host]["params"].as_object());
+            hosts.flat_map(|params| params.keys().cloned()).collect()
         };
-        let (kept, removed): (Vec<_>, Vec<_>) = clear.iter().cloned().partition(|name| {
-            ["play", "passive"].iter().any(|host| game[host]["params"].get(name).is_some())
-        });
-        if !removed.is_empty() {
+        let (before, after) = (declared(current), declared(next));
+        let leaves = |name: &String| before.contains(name) && !after.contains(name);
+        let (removed, kept): (Vec<_>, Vec<_>) = clear.iter().cloned().partition(leaves);
+        let (leaving, values): (Map<_, _>, Map<_, _>) = values.into_iter().partition(|(name, _)| leaves(name));
+        if !leaving.is_empty() || !removed.is_empty() {
             steps.insert(
                 0,
                 DesktopSwapStep::ParamSwap {
-                    values: Map::new(),
+                    values: leaving,
                     preview: options.preview_params,
                     clear_preview: removed,
                 },
             );
         }
-        let values = options.params.clone().unwrap_or_default();
         if !values.is_empty() || !kept.is_empty() {
             steps.push(DesktopSwapStep::ParamSwap {
                 values,
@@ -1446,7 +1489,9 @@ fn apply_params_with_host(
             continue;
         }
         if let Some(prev) = before.get(name) {
-            rollback.insert(name.clone(), prev["value"].clone());
+            // A write made while the game is paused still waits for its tick.
+            let waiting = prev.get("pending").filter(|_| prev["source"] != "preview");
+            rollback.insert(name.clone(), waiting.unwrap_or(&prev["value"]).clone());
             if preview && prev["source"] != "preview" {
                 to_clear.push(name.clone());
             }
@@ -1604,6 +1649,9 @@ pub struct Runtime {
     sky: Option<Vec<u8>>,
     interface: Option<Vec<u8>>,
     pub planar: bool,
+    /// What was asked for, the tier in use and whether it is a compact one.
+    pub quality: Quality,
+    pub tier: &'static str,
     pub compact: bool,
     /// Display output requested of the renderer: auto, sdr or hdr.
     pub output: String,
@@ -1643,6 +1691,9 @@ pub struct Runtime {
     failed: HashSet<i64>,
     complete: VecDeque<Item>,
     requests: Vec<MaterialRequest>,
+    /// Slots whose detail is being read or uploaded, and those that failed.
+    detail_jobs: HashSet<u32>,
+    detail_failed: HashSet<u32>,
     pub startup: Option<Startup>,
     launch: Launch,
     /// Virtual material page streamer (LRU compressed cache + generation fencing).
@@ -1696,7 +1747,7 @@ impl Runtime {
     pub fn start(
         bundle: Bundle,
         window: Arc<Window>,
-        compact: bool,
+        quality: Quality,
         size: Size,
         output: &str,
         render_when_occluded: bool,
@@ -1733,9 +1784,12 @@ impl Runtime {
         } else {
             None
         };
+        let cache_file = world::levels::stream::cooked::FILE;
+        let tiles = if bundle.has(cache_file) { bundle.read(cache_file)? } else { Vec::new() };
         launch.end("files", player::timestamp());
         let source = parse(&world);
-        let game = Game::new(&world, &code)?;
+        let game = Game::with_navigation(&world, &code, &tiles)?;
+        drop(tiles);
         let (tx, rx) = channel();
         let mut this = Self {
             window,
@@ -1748,7 +1802,9 @@ impl Runtime {
             sky,
             interface,
             planar,
-            compact,
+            compact: quality.compact(),
+            tier: "standard",
+            quality,
             output: output.to_string(),
             size,
             render_when_occluded,
@@ -1782,6 +1838,8 @@ impl Runtime {
             failed: HashSet::new(),
             complete: VecDeque::new(),
             requests: vec![],
+            detail_jobs: HashSet::new(),
+            detail_failed: HashSet::new(),
             startup: Startup::new(&manifest["presentation"]["startup"]),
             launch,
             virtual_pages: VirtualPageStream::default(),
@@ -1959,6 +2017,9 @@ impl Runtime {
         self.view = None;
         let s = self.size;
         let mut next = if self.planar {
+            // A flat scene needs little of the card, whichever it is.
+            self.compact = self.quality.compact();
+            self.tier = if self.compact { "compact" } else { "standard" };
             View::Planar(PlanarRenderer::open(
                 self.window.clone(),
                 self.compact,
@@ -1966,21 +2027,24 @@ impl Runtime {
                 s.height,
             )?)
         } else {
-            View::Spatial(Renderer::open(
+            let r = Renderer::open(
                 self.window.clone(),
                 &self.game,
                 &self.scenery_text,
                 &self.base,
                 &self.humans,
                 &self.horses,
-                self.compact,
+                false,
                 s.width,
                 s.height,
                 s.scale as f32,
                 true,
                 Some([s.resolve_width, s.resolve_height]),
-                Some(serde_json::json!({"output": self.output}).to_string()),
-            )?)
+                Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
+            )?;
+            self.tier = r.tier_name();
+            self.compact = matches!(self.tier, "compact" | "mobile");
+            View::Spatial(r)
         };
         both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {
@@ -2020,6 +2084,28 @@ impl Runtime {
         self.suspended = false;
         Ok(())
     }
+    /// Another quality tier, with a new renderer. A tier that fails to open
+    /// gives way to the last one that worked.
+    pub fn set_quality(&mut self, tier: &str) -> Res<()> {
+        if self.quality.tier.as_deref() == Some(tier) {
+            return Ok(());
+        }
+        let before = self.quality.tier.replace(tier.to_string());
+        self.suspended = true;
+        let result = self.connect();
+        if result.is_err() {
+            self.quality.tier = before;
+            self.connect()?;
+        }
+        self.suspended = false;
+        result
+    }
+    pub fn pretend_memory(&mut self, mib: Option<u32>) {
+        self.quality.graphics_memory = mib;
+        if let Some(r) = self.view.as_mut().and_then(View::spatial) {
+            r.pretend_memory(mib);
+        }
+    }
     /// One retry on a lost device, as on the page. `Ok(false)` is fatal.
     pub fn recover(&mut self, reason: &str) -> bool {
         if !(reason.contains("device_lost") || reason.contains("Device was lost"))
@@ -2048,6 +2134,8 @@ impl Runtime {
                 .unwrap_or(0)
         };
         self.requests.clear();
+        self.detail_jobs.clear();
+        self.detail_failed.clear();
         self.background = self.sky.as_ref().is_some_and(|s| !s.is_empty())
             && !self.compact
             && self.scenery["backgroundWidth"].as_f64().is_some_and(|w| w != 0.);
@@ -2072,6 +2160,7 @@ impl Runtime {
                 self.requests.push(MaterialRequest {
                     slot,
                     edge,
+                    file: edge,
                     extra: false,
                     flags,
                     early,
@@ -2094,12 +2183,57 @@ impl Runtime {
                     self.requests.push(MaterialRequest {
                         slot,
                         edge: detail,
+                        file: detail,
                         extra: true,
                         flags,
                         early,
                     });
                 }
             }
+        }
+    }
+    /// While the texture pool holds every detail layer, each is queued once
+    /// and this does nothing. Otherwise the renderer names the edge each slot
+    /// should load now, or zero, and the queue follows it: a slot can lose
+    /// its place and ask again later.
+    fn follow_goals(&mut self) {
+        let Some(View::Spatial(r)) = &self.view else {
+            return;
+        };
+        let goals = r.material_goals();
+        if goals.is_empty() {
+            return;
+        }
+        if let Some(startup) = &mut self.startup {
+            startup.settle(&goals, &r.resident_materials());
+        }
+        let goal = |slot: u32| goals.get(slot as usize).copied().unwrap_or(0);
+        self.requests.retain_mut(|q| {
+            if q.extra {
+                q.edge = goal(q.slot);
+            }
+            q.edge != 0
+        });
+        for l in self.scenery["materials"].as_array().into_iter().flatten() {
+            let (Some(slot), Some(file)) = (l["slot"].as_u64(), l["detailEdge"].as_u64()) else {
+                continue;
+            };
+            let (slot, file) = (slot as u32, file as u32);
+            if goal(slot) == 0
+                || self.detail_jobs.contains(&slot)
+                || self.detail_failed.contains(&slot)
+                || self.requests.iter().any(|q| q.extra && q.slot == slot)
+            {
+                continue;
+            }
+            self.requests.push(MaterialRequest {
+                slot,
+                edge: goal(slot),
+                file,
+                extra: true,
+                flags: l["flags"].as_u64().unwrap_or(0) as u32,
+                early: l["loadEarly"].as_bool().unwrap_or(false),
+            });
         }
     }
     /// Reconsider outstanding layers at dispatch, after the actual camera
@@ -2195,7 +2329,9 @@ impl Runtime {
                 let bytes = reader.read(&name, &pin)?;
                 // Decompress textures and build mips off the presentation thread.
                 match kind {
-                    Loaded::Material { .. } => player::prepare_tile(&bytes),
+                    Loaded::Material { edge, file, .. } => {
+                        player::prepare_tile(&bytes, (edge < file).then_some(edge))
+                    }
                     Loaded::Background => player::prepare_background(&bytes),
                     Loaded::Page(_) => Ok(bytes),
                     Loaded::Virtual { .. } => unreachable!("virtual pages use load_virtual"),
@@ -2290,7 +2426,11 @@ impl Runtime {
                     offset: 0,
                     background: false,
                 }),
-                (Loaded::Material { slot, edge, extra }, Err(e)) => {
+                (Loaded::Material { slot, edge, extra, .. }, Err(e)) => {
+                    if extra {
+                        self.detail_jobs.remove(&slot);
+                        self.detail_failed.insert(slot);
+                    }
                     if let Some(startup) = &mut self.startup {
                         startup.unavailable(slot, edge);
                     }
@@ -2337,6 +2477,13 @@ impl Runtime {
             } else {
                 r.materials(p).map(|_| 0) // Conventional maps or MAT1 fallback.
             };
+            if item.edge > 512 && !matches!(applied, Ok(1..)) {
+                let slot = (-1 - item.id) as u32;
+                self.detail_jobs.remove(&slot);
+                if applied.is_err() {
+                    self.detail_failed.insert(slot);
+                }
+            }
             match applied {
                 Ok(0) => {}
                 Ok(offset) => {
@@ -2357,12 +2504,16 @@ impl Runtime {
         }
         // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
         // stream first and keep at most one large decoded packet in flight.
+        self.follow_goals();
         if !self.requests.is_empty() && self.active < 2 && self.complete.len() < 2 {
             let allow_extra = self.active == 0 && self.complete.is_empty();
-            if let Some(MaterialRequest { slot, edge, extra, .. }) = self.next_material(allow_extra)
+            if let Some(MaterialRequest { slot, edge, file, extra, .. }) = self.next_material(allow_extra)
             {
-                let name = format!("{}materials/{slot}-{edge}.mat", self.level_prefix);
-                self.load(name, Loaded::Material { slot, edge, extra });
+                let name = format!("{}materials/{slot}-{file}.mat", self.level_prefix);
+                if extra {
+                    self.detail_jobs.insert(slot);
+                }
+                self.load(name, Loaded::Material { slot, edge, file, extra });
             }
         }
         // Leave room for the next large priority upload. Otherwise the mesh
@@ -3422,7 +3573,7 @@ mod tests {
 
     #[test]
     fn startup_drains_the_queue_for_priority_detail_before_background_work() {
-        let layer = |slot, edge, early| MaterialRequest { slot, edge, extra: edge > 512, flags: 0, early };
+        let layer = |slot, edge, early| MaterialRequest { slot, edge, file: edge, extra: edge > 512, flags: 0, early };
         let mut requests = vec![
             layer(0, 512, false), layer(1, 512, true), layer(2, 512, true),
             layer(0, 2048, false), layer(1, 2048, true),
@@ -3436,6 +3587,22 @@ mod tests {
         assert_eq!(requests.remove(index).edge, 2048);
         assert_eq!(Startup::next(&requests, true), None);
         assert!(requests.iter().all(|r| !r.early));
+    }
+
+    #[test]
+    fn startup_accepts_what_a_small_texture_pool_leaves() {
+        let mut startup = Startup::new(&json!({"waitForEarlyMaterials":true})).unwrap();
+        startup.queue(&LAYERS, false, &[64; 3]);
+        // No goals: everything has room, so only the full detail counts.
+        startup.settle(&[], &[64, 512, 512]);
+        startup.presented(100., &[64, 512, 512]);
+        assert!(startup.waiting());
+        // Slot 1 should still load 1024.
+        startup.settle(&[0, 1024, 0], &[64, 512, 512]);
+        assert!(startup.waiting());
+        startup.settle(&[0, 0, 0], &[64, 1024, 512]);
+        assert!(!startup.waiting());
+        assert_eq!(startup.report()["failed"], Value::Null);
     }
 
     #[test]
@@ -3745,6 +3912,13 @@ mod tests {
         assert_eq!(kinds(&kept), vec!["sceneSwap", "paramSwap"]);
         drop_glow.preview_params = false;
         assert!(!DesktopSwapPlan::between(&b3, &b_glow, &drop_glow).compatible);
+        // So is a value that was set without a preview.
+        let set_glow = LiveSwapOptions {
+            params: Some(json!({"glow": 1.0}).as_object().unwrap().clone()),
+            ..LiveSwapOptions::default()
+        };
+        assert_eq!(kinds(&DesktopSwapPlan::between(&b_glow, &b3, &set_glow)), vec!["paramSwap", "sceneSwap"]);
+        assert_eq!(kinds(&DesktopSwapPlan::between(&b3, &b_glow, &set_glow)), vec!["sceneSwap", "paramSwap"]);
 
         // 4. Malformed virtual-page name fails preflight cleanly before mutating runtime.
         let (d_bad_vt, b_bad_vt) = write_bundle(

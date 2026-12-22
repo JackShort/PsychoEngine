@@ -233,6 +233,9 @@ impl Run{
                 next_poses.insert(id.clone(),pose);
                 next_prev.insert(id.clone(),prev);
             }
+            if let Some(stage)=next_nav.stage.as_deref(){
+                cur_play.params=cur_play.params.carried(&stage.param_specs,fresh_play.params.clone());
+            }
             cur_play.poses=next_poses;
             cur_play.previous=next_prev;
             if effective.game.gpu!=self.template.game.gpu{
@@ -341,11 +344,29 @@ impl Run{
         let tr=Transition{epoch:epoch.clone(),previous:self.edition(),next};
         self.accept(&tr,candidate,rules);
         self.initial=fresh_initial;
+        self.drop_undeclared();
         self.sync_level()?;
         self.transitions.push(tr);
         self.cache.retain(|s|s.state.tick<epoch.tick);
         self.horizon=self.state.tick;
         Ok((epoch,baked_ops))
+    }
+
+    /// Parameter writes and triggers wait for the next tick. Drop the ones the
+    /// new build would refuse, which would stop the game at that tick. Each
+    /// command keeps its place, because its id counts the ones before it.
+    fn drop_undeclared(&mut self){
+        let Some(stage)=self.nav.stage.as_deref() else{return};
+        let host=crate::params::ParamSource::Host;
+        for command in self.inputs.range_mut(self.state.tick+1..).flat_map(|(_,v)|v){
+            if let Some(map)=command.input.get_mut("params").and_then(Value::as_object_mut){
+                map.retain(|k,v|stage.param_specs.get(k).is_some_and(|s|s.allows(host)&&s.parse_value(k,v).is_ok()));
+            }
+            if let Some(list)=command.input.get_mut("triggers").and_then(Value::as_array_mut){
+                list.retain(|item|crate::params::parse_trigger_item(item).is_ok_and(|(name,_)|
+                    stage.trigger_specs.get(name).is_some_and(|s|s.allows(host))));
+            }
+        }
     }
 
     fn accept(&mut self,t:&Transition,state:State,rules:Rules){
@@ -457,5 +478,57 @@ mod live_swap_tests {
         assert_eq!(run.state.tick, 5);
         assert_eq!(run.state.play.as_ref().unwrap().state["v"], json!(99));
         assert!((run.state.play.as_ref().unwrap().poses["crate"].translation[0] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scene_swaps_carry_runtime_parameters() {
+        let s = "return { step(f) { return { state: { glow: f.params.glow ?? null, size: f.params.size } } } }";
+        let code = crate::cook_rules(s).unwrap();
+        let project = |params: Value| {
+            let mut p = test_project(s);
+            p.game.play.as_mut().unwrap().params = serde_json::from_value(params).unwrap();
+            p
+        };
+        let old = project(json!({"size":{"type":"number","default":1.0,"max":8.0}}));
+        let new = project(json!({
+            "glow":{"type":"number","default":1.0,"max":10.0},
+            "size":{"type":"number","default":2.0,"max":8.0}
+        }));
+        let mut run = Run::new(&old, &code, old.game.seed, 0).unwrap();
+        run.advance(4).unwrap();
+        let value = |run: &Run, name: &str| run.describe_params(None)["params"][name]["value"].clone();
+        let state = |run: &Run, name: &str| run.state.play.as_ref().unwrap().state[name].as_f64();
+
+        // An added parameter can be set. One nobody has set takes the new default.
+        run.swap_scene(&new, "r1", "r2", PoseMode::Preserve).unwrap();
+        assert_eq!(value(&run, "size"), json!(2.0));
+        run.set_param("glow", json!(2.5)).unwrap();
+        assert_eq!(run.describe_params(None)["params"]["glow"]["pending"], json!(2.5));
+        // Going back before the write lands drops it with its parameter.
+        run.swap_scene(&old, "r2", "r1", PoseMode::Preserve).unwrap();
+        run.advance(1).unwrap();
+        assert_eq!(state(&run, "glow"), None);
+
+        run.swap_scene(&new, "r1", "r2", PoseMode::Preserve).unwrap();
+        run.set_param("glow", json!(2.5)).unwrap();
+        run.set_param("size", json!(5.0)).unwrap();
+        run.advance(1).unwrap();
+        assert_eq!((state(&run, "glow"), state(&run, "size")), (Some(2.5), Some(5.0)));
+        assert!(run.describe_params(None)["params"]["glow"].get("pending").is_none());
+
+        // A set value stays while its new declaration allows it, else the default returns.
+        run.swap_scene(&old, "r2", "r1", PoseMode::Preserve).unwrap();
+        assert_eq!(value(&run, "size"), json!(5.0));
+        run.set_param("size", json!(6.0)).unwrap();
+        let tight = project(json!({"size":{"type":"number","default":1.0,"max":3.0}}));
+        run.swap_scene(&tight, "r1", "r3", PoseMode::Preserve).unwrap();
+        run.advance(2).unwrap();
+        assert_eq!(state(&run, "size"), Some(1.0));
+
+        // The recording leads to the same state.
+        let recording = run.recording();
+        let mut again = run.fork_empty().unwrap();
+        again.restore(&recording).unwrap();
+        assert_eq!(again.state.digest(), run.state.digest());
     }
 }

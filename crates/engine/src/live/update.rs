@@ -817,9 +817,8 @@ pub(super) fn plan_between_with_pose(
             });
         };
         if !map.is_empty() {
-            let specs = next.project.game.host().map(|h| &h.params);
             for (k, v) in map {
-                match specs.and_then(|s| s.get(k)) {
+                match declaration(next, k).or_else(|| declaration(old, k)) {
                     None => issues.push(json!({
                         "domain": "params",
                         "code": "unknown_param",
@@ -851,24 +850,34 @@ pub(super) fn plan_between_with_pose(
         .map(|raw| cleared_previews(raw, preview_params, params_arg, old, next, &mut issues))
         .unwrap_or_default();
     if issues.iter().all(|i| i["domain"] != "params") {
-        // The player reports only parameters that its running build declares.
-        // Drop the previews of any that `next` removes while it still can, so
-        // the rollback keeps their values.
+        // The player reports and writes only parameters that its running build
+        // declares. Write those that `next` removes while it still can, so the
+        // rollback keeps the values they had. They go with their parameter.
         let (kept, removed): (Vec<_>, Vec<_>) =
-            clear_preview.into_iter().partition(|name| declares(next, name));
-        if !removed.is_empty() {
+            clear_preview.into_iter().partition(|name| declaration(next, name).is_some());
+        let (values, leaving): (serde_json::Map<_, _>, serde_json::Map<_, _>) =
+            validated.into_iter().partition(|(name, _)| declaration(next, name).is_some());
+        for name in leaving.keys() {
+            warnings.push(json!({
+                "domain": "params",
+                "code": "param_removed",
+                "id": name,
+                "message": format!("The new build does not declare runtime parameter {name:?}, so its value goes with it"),
+            }));
+        }
+        if !leaving.is_empty() || !removed.is_empty() {
             steps.insert(
                 0,
                 PlannedStep::ParamSwap {
-                    values: serde_json::Map::new(),
+                    values: leaving,
                     preview: preview_params,
                     clear_preview: removed,
                 },
             );
         }
-        if !validated.is_empty() || !kept.is_empty() {
+        if !values.is_empty() || !kept.is_empty() {
             steps.push(PlannedStep::ParamSwap {
-                values: validated,
+                values,
                 preview: preview_params,
                 clear_preview: kept,
             });
@@ -1102,8 +1111,8 @@ fn plugin_rollback_review(
     .map_err(anyhow::Error::msg)
 }
 
-fn declares(snap: &Snapshot, name: &str) -> bool {
-    snap.project.game.host().is_some_and(|h| h.params.contains_key(name))
+fn declaration<'a>(snap: &'a Snapshot, name: &str) -> Option<&'a world::ParamSpec> {
+    snap.project.game.host()?.params.get(name)
 }
 
 /// Check the previews an update asks to drop. Undoing an update that added a
@@ -1128,7 +1137,7 @@ fn cleared_previews(
     let mut out = Vec::new();
     for value in names {
         match value.as_str() {
-            Some(name) if !declares(old, name) && !declares(next, name) => {
+            Some(name) if declaration(old, name).or(declaration(next, name)).is_none() => {
                 issue("unknown_param", value, format!("unknown runtime parameter {name:?}"));
             }
             Some(name) if params.is_some_and(|p| p.get(name).is_some()) => {
@@ -1182,17 +1191,18 @@ fn rollback_arguments(
     if applied.iter().any(|item| item.kind == "sceneSwap") {
         out["poseMode"] = json!("preserve");
     }
-    // Parameters removed by the new build are dropped in a step of their own.
+    // Parameters that the new build removes have a step of their own.
+    let mut clear = Vec::new();
     for item in applied.iter().filter(|item| item.kind == "paramSwap") {
         let step = param_rollback_payload(&item.result, preview);
         for (name, value) in step["values"].as_object().into_iter().flatten() {
             out["params"][name] = value.clone();
         }
-        let clear = step["clearPreview"].as_array().filter(|names| !names.is_empty());
-        if let Some(names) = clear {
-            out["clearPreview"] = json!(names);
-        }
+        clear.extend(step["clearPreview"].as_array().into_iter().flatten().cloned());
         out["preview"] = json!(preview);
+    }
+    if !clear.is_empty() {
+        out["clearPreview"] = json!(clear);
     }
     out
 }
@@ -1577,6 +1587,47 @@ mod tests {
         let redo = rollback_arguments(&removal, "a1", false, true, &applied);
         assert_eq!(redo["params"], json!({"beacon.intensity": 3.5, "b": 2.0}));
         assert_eq!(redo["clearPreview"], json!(["a"]));
+        // A value set without a preview is put back the same way.
+        let between = |from: &Snapshot, to: &Snapshot, args: &Value| {
+            plan_between_with_pose(
+                std::path::Path::new("."),
+                "from",
+                "to",
+                from,
+                to,
+                false,
+                args.get("params"),
+                false,
+                args.get("clearPreview"),
+                "preserve",
+            )
+            .unwrap()
+        };
+        let set = json!({"params": {"beacon.intensity": 3.5}});
+        let add = between(&s0, &s2, &set);
+        assert!(add.compatible, "issues: {:?}", add.issues);
+        assert_eq!(add.steps.last().unwrap().summary()["keys"], json!(["beacon.intensity"]));
+        let result = json!({"rollback": {"beacon.intensity": 1.0}, "clearPreview": []});
+        let applied = [AppliedStep { index: 0, kind: "paramSwap", result }];
+        let undo = rollback_arguments(&add, "a1", false, false, &applied);
+        let removal = between(&s2, &s0, &undo);
+        assert!(removal.compatible, "issues: {:?}", removal.issues);
+        assert_eq!(removal.steps[0].summary()["keys"], json!(["beacon.intensity"]));
+        assert_eq!(removal.steps.iter().filter(|step| step.kind() == "paramSwap").count(), 1);
+        assert_eq!(removal.warnings.last().unwrap()["code"], "param_removed");
+        let result = json!({"rollback": {"beacon.intensity": 3.5}, "clearPreview": []});
+        let applied = [AppliedStep { index: 0, kind: "paramSwap", result }];
+        let redo = rollback_arguments(&removal, "a1", false, false, &applied);
+        assert_eq!(redo["params"], set["params"]);
+        // The old declaration still checks it. A name neither build knows is refused.
+        for (args, code) in [
+            (json!({"params": {"beacon.intensity": 99.0}}), "invalid_param_value"),
+            (json!({"params": {"missing": 1.0}}), "unknown_param"),
+        ] {
+            let bad = between(&s2, &s0, &args);
+            assert_eq!(bad.issues[0]["code"], code);
+            assert!(bad.steps.iter().all(|step| step.kind() != "paramSwap"));
+        }
         // An empty name would drop every preview in the player.
         for (names, params, preview, code) in [
             (json!([""]), None, true, "unknown_param"),

@@ -131,14 +131,14 @@ The startup map remains 64 pixels, or 256 for priority costume and vegetation ma
 * Standard starts with the normal arrays. The worker requests each optional map after its normal material queue, checks the manifest length and SHA-256, decodes a complete mip pyramid, then copies whole rows with a 2 MiB budget per turn. Ready mesh pages can run between turns. The previous level stays active until both color and response pyramids are complete. Replacing a map or switching profiles invalidates the partial transfer. A raw packet used as a compatibility fallback still uploads synchronously. A failed transfer keeps the current maps. Requests are ordered by what the camera shows: visible normal maps, visible high packets, offscreen normal maps, then offscreen high packets, each by projected area. A high packet starts only while no other download is active, so in practice offscreen normal maps usually go first. The whole level still streams. [`loadEarly`](#load-held-items-early) moves chosen materials forward.
 * Offline frames load the highest declared Standard packet before accumulation. The worker fingerprint is part of the plan. Repeat a film using its sealed build and matching worker files.
 
-Each edge has its own lazily allocated array. An array uses two RGBA8 slices per declared pair for color with opacity and tangent normals with roughness and metalness. Allocation occurs on the first valid upload at that edge. Small slots consume no space in these arrays. The existing base arrays remain resident. A level may add up to 64 MiB of texture storage.
+Each edge has its own lazily allocated array. An array uses two RGBA8 slices per declared pair for color with opacity and tangent normals with roughness and metalness. Allocation occurs on the first valid upload at that edge. Small slots consume no space in these arrays. The existing base arrays remain resident. The arrays share the [texture pool](graphics-memory.md) with virtual tiles. When a level declares more than it holds, the materials that cover least of the screen draw smaller maps, and sharpen when there is room.
 
-| Edge | One pair with all mips | Examples that fit in the detail budget |
-| --- | ---: | --- |
-| 1024 | 11,184,808 bytes | Six 1K pairs |
-| 2048 | 44,739,240 bytes | One 2K pair plus two 1K pairs |
+| Edge | One pair with all mips, RGBA8 | Block compressed | Compressed pairs in Standard's 600 MiB |
+| --- | ---: | ---: | ---: |
+| 1024 | 11,184,808 bytes | 2.8 MB | 224 |
+| 2048 | 44,739,240 bytes | 11.2 MB | 56 |
 
-The limit applies to texture residency beyond the ordinary maps. It excludes compressed downloads, decoder memory, transient upload buffers and overlap between worlds during a transition. To avoid double counting use `Renderer.report().materialBytes` for the total. `materialDetail` breaks out planned and allocated bytes plus slots and resident count per edge. `materials[slot]` reports the currently sampled resolution.
+The pool applies to texture residency beyond the ordinary maps. It excludes compressed downloads, decoder memory, transient upload buffers and overlap between worlds during a transition. To avoid double counting use `Renderer.report().materialBytes` for the total. `materialDetail` breaks out planned and allocated bytes plus places, wanted and resident count per edge. `materials[slot]` reports the currently sampled resolution.
 
 The ordinary forward shader uses eight sampled textures. The opt-in shader uses ten. The current shader test checks every material-reading entry point, including shadow and diagnostic variants, against the WebGPU baseline of sixteen sampled textures per stage. The additional arrays need no block compression, texture binding arrays, custom sampler or nonstandard limits. Compact uses the ordinary shader even with optional packets in the manifest. After a Standard scene activates the extra bindings, a subsequent scene can keep the compiled programs while releasing the large arrays.
 

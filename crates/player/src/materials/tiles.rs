@@ -34,6 +34,11 @@ const MAX_SIDE: u32 = 8192 / tiled::SLOT;
 const OFFER: usize = 8;
 /// Pixels between feedback samples along each axis.
 pub const STRIDE: u32 = 2;
+/// Share of the cache a layer may refill to when it sharpens again, and the
+/// feedback readbacks to wait first. Between the two shares nothing changes,
+/// so no layer flickers between two levels.
+const ROOM: f32 = 0.85;
+const CALM: u32 = 60;
 /// Prepared tiles held for upload at most.
 const STAGED: usize = 96;
 
@@ -112,6 +117,13 @@ pub(crate) struct Residency {
     /// Per virtual slot, its relief height in metres, so the coverage test
     /// can also ask for the far end of the parallax shift.
     heights: [f32; MAX_LAYERS],
+    /// Per colour slot, how many levels coarser than the screen asks it
+    /// draws, because the cache cannot hold what every layer asks for.
+    bias: [u8; MAX_LAYERS],
+    /// Readbacks since the cache was last too small.
+    calm: u32,
+    /// Layers of the latest feedback that draw with a bias.
+    blurred: usize,
     frame: u64,
     stats: Stats,
 }
@@ -173,6 +185,9 @@ impl Residency {
             companions,
             second_companions,
             heights,
+            bias: [0; MAX_LAYERS],
+            calm: 0,
+            blurred: 0,
             frame: 0,
             stats: Stats::default(),
         })
@@ -195,27 +210,26 @@ impl Residency {
 
     /// Feedback bits to wanted tiles, ancestors included, residents refreshed.
     pub fn consume(&mut self, bits: &[u32]) {
-        let mut needed = HashSet::new();
+        let mut seen: Vec<(usize, Vec<[u32; 3]>)> = vec![];
         for (slot, e) in self.entries.iter().enumerate() {
             let Some(e) = e else { continue };
+            let mut tiles = vec![];
             for level in 0..e.levels {
                 let count = tiled::tiles(e.edge, level);
                 let first = e.bit + tiled::level_offset(e.edge, level);
                 for i in 0..count * count {
                     let b = first + i;
                     if bits.get((b >> 5) as usize).is_some_and(|w| w & (1 << (b & 31)) != 0) {
-                        self.want(&mut needed, slot as u32, level, i % count, i / count);
-                        for companion in [self.companions[slot], self.second_companions[slot]].into_iter().flatten() {
-                            // Companion maps (relief and secondary layer) request the
-                            // tile at the same texel footprint: shifted up when coarser.
-                            let shift = (e.edge / self.entries[companion as usize].map_or(e.edge, |r| r.edge)).ilog2();
-                            let up = shift.saturating_sub(level);
-                            self.want(&mut needed, companion, level.saturating_sub(shift), (i % count) >> up, (i / count) >> up);
-                        }
+                        tiles.push([level, i % count, i / count]);
                     }
                 }
             }
+            if !tiles.is_empty() {
+                seen.push((slot, tiles));
+            }
         }
+        let needed = self.fit(&seen);
+        self.blurred = seen.iter().filter(|s| self.bias[s.0] > 0).count();
         let mut missing = vec![];
         for &k in &needed {
             match self.resident.get(&k) {
@@ -230,6 +244,111 @@ impl Residency {
         self.stats.misses += missing.len() as u64;
         self.wanted = missing;
         self.needed = needed;
+    }
+
+    /// The tiles one layer's feedback asks for at its bias, with those of its
+    /// relief map and second layer and all their ancestors.
+    fn family(&self, slot: usize, tiles: &[[u32; 3]]) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        let Some(e) = self.entries[slot] else { return out };
+        let bias = u32::from(self.bias[slot]);
+        for &[level, x, y] in tiles {
+            self.want(&mut out, slot as u32, level + bias, x >> bias, y >> bias);
+            for companion in [self.companions[slot], self.second_companions[slot]].into_iter().flatten() {
+                // Companion maps (relief and secondary layer) request the
+                // tile at the same texel footprint: shifted up when coarser.
+                let shift = (e.edge / self.entries[companion as usize].map_or(e.edge, |r| r.edge)).ilog2();
+                let up = shift.saturating_sub(level) + bias;
+                self.want(&mut out, companion, level.saturating_sub(shift) + bias, x >> up, y >> up);
+            }
+        }
+        out
+    }
+    /// Every needed tile, after making as many layers coarser as it takes to
+    /// fit the cache. Each layer gives up one level before any gives up two,
+    /// starting with the one that covers least of the screen. Each level
+    /// given up frees about three quarters of a layer's tiles.
+    fn fit(&mut self, seen: &[(usize, Vec<[u32; 3]>)]) -> HashSet<u32> {
+        let capacity = self.owner.len();
+        let mut families: Vec<_> = seen.iter().map(|(slot, tiles)| self.family(*slot, tiles)).collect();
+        // Layers can share a relief map, so count each tile's users.
+        let mut users: HashMap<u32, u32> = HashMap::new();
+        for k in families.iter().flatten() {
+            *users.entry(*k).or_default() += 1;
+        }
+        let swap = |users: &mut HashMap<u32, u32>, old: &HashSet<u32>, new: &HashSet<u32>| {
+            for k in new {
+                *users.entry(*k).or_default() += 1;
+            }
+            for k in old {
+                if let Some(n) = users.get_mut(k) {
+                    *n -= 1;
+                    if *n == 0 {
+                        users.remove(k);
+                    }
+                }
+            }
+        };
+        self.calm += 1;
+        while users.len() > capacity {
+            let next = (0..seen.len())
+                .filter(|&i| u32::from(self.bias[seen[i].0]) < self.entries[seen[i].0].map_or(0, |e| e.levels))
+                .min_by_key(|&i| (self.bias[seen[i].0], seen[i].1.len(), seen[i].0));
+            let Some(i) = next else { break };
+            self.bias[seen[i].0] += 1;
+            self.calm = 0;
+            let new = self.family(seen[i].0, &seen[i].1);
+            swap(&mut users, &families[i], &new);
+            families[i] = new;
+        }
+        if self.calm >= CALM && self.bias.iter().any(|b| *b > 0) {
+            self.calm = 0;
+            // A layer that is off screen asks for nothing now. When it
+            // returns it takes its turn like the others.
+            let on = seen.iter().map(|s| s.0).collect::<HashSet<_>>();
+            for slot in 0..MAX_LAYERS {
+                if !on.contains(&slot) {
+                    self.bias[slot] = 0;
+                }
+            }
+            // Sharpen in the opposite order, and only with room to spare.
+            let next = (0..seen.len()).filter(|&i| self.bias[seen[i].0] > 0)
+                .max_by_key(|&i| (self.bias[seen[i].0], seen[i].1.len(), std::cmp::Reverse(seen[i].0)));
+            if let Some(i) = next {
+                self.bias[seen[i].0] -= 1;
+                let new = self.family(seen[i].0, &seen[i].1);
+                swap(&mut users, &families[i], &new);
+                if users.len() as f32 > capacity as f32 * ROOM {
+                    self.bias[seen[i].0] += 1;
+                    swap(&mut users, &new, &families[i]);
+                }
+            }
+        }
+        users.into_keys().collect()
+    }
+
+    /// Move to a cache of another size, keeping what the camera needs and
+    /// then what it needed last. Returns each kept tile's old and new slot.
+    fn resize(&mut self, side: u32) -> Vec<(u32, u32)> {
+        let mut kept: Vec<(u32, u32)> = self.resident.iter().map(|(k, s)| (*k, *s)).collect();
+        kept.sort_unstable_by_key(|(k, s)| (!self.needed.contains(k), std::cmp::Reverse(self.used[*s as usize]), *k));
+        let count = (side * side) as usize;
+        self.stats.evictions += kept.len().saturating_sub(count) as u64;
+        kept.truncate(count);
+        let used: Vec<u64> = kept.iter().map(|(_, s)| self.used[*s as usize]).collect();
+        self.side = side;
+        self.owner = vec![u32::MAX; count];
+        self.used = vec![0; count];
+        self.free = (kept.len() as u32..side * side).rev().collect();
+        self.resident.clear();
+        self.calm = 0;
+        for (new, ((k, _), age)) in kept.iter().zip(used).enumerate() {
+            self.owner[new] = *k;
+            self.used[new] = age;
+            self.resident.insert(*k, new as u32);
+        }
+        self.dirty = self.entries.map(|e| e.is_some());
+        kept.iter().enumerate().map(|(new, (_, old))| (*old, new as u32)).collect()
     }
 
     /// Add tile (x, y) of `level` and every ancestor not already there.
@@ -471,6 +590,43 @@ impl Tiles {
         }
         (1 + self.state.width * self.state.rows) as usize * 4 + self.state.words as usize * 4 * (1 + DEPTH) + MAX_LAYERS * 20
     }
+    /// Layers on screen drawn coarser than they ask for.
+    pub fn below(&self) -> usize {
+        self.state.blurred
+    }
+    pub fn evictions(&self) -> u64 {
+        self.state.stats.evictions
+    }
+    /// Give the cache another budget, keeping the tiles that still fit. True
+    /// when the bindings must follow. A cache never shrinks below one slot.
+    pub fn resize(&mut self, d: &w::Device, q: &w::Queue, budget: usize) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let side = side_for_limit(budget, self.format, d.limits().max_texture_dimension_2d).max(1);
+        self.budget = budget;
+        if side == self.state.side {
+            return false;
+        }
+        let (old_side, old) = (self.state.side, self.cache.take());
+        let moves = self.state.resize(side);
+        let Some((old, _)) = old else { return false };
+        self.allocate(d);
+        let new = &self.cache.as_ref().unwrap().0;
+        let mut e = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("virtual tile cache resize") });
+        for (from, to) in moves {
+            let place = |texture, s: u32, side: u32| w::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: w::Origin3d { x: s % side * tiled::SLOT, y: s / side * tiled::SLOT, z: 0 },
+                aspect: w::TextureAspect::All,
+            };
+            e.copy_texture_to_texture(place(&old, from, old_side), place(new, to, side),
+                w::Extent3d { width: tiled::SLOT, height: tiled::SLOT, depth_or_array_layers: 2 });
+        }
+        q.submit(Some(e.finish()));
+        true
+    }
     /// The page table and the tile cache.
     pub fn views(&self) -> (&w::Buffer, &w::TextureView) {
         (&self.pages, self.cache.as_ref().map_or(&self.empty, |c| &c.1))
@@ -665,7 +821,7 @@ impl Tiles {
         let layers: Vec<_> = st.entries.iter().enumerate().filter_map(|(slot, e)| {
             let e = (*e)?;
             let resident = st.resident.keys().filter(|k| (*k >> 24) as usize == slot).count();
-            Some(serde_json::json!({"slot":slot,"edge":e.edge,"levels":e.levels,"tiles":tiled::total_tiles(e.edge),"resident":resident,"residentLevels":st.resident_levels(slot as u32)}))
+            Some(serde_json::json!({"slot":slot,"edge":e.edge,"levels":e.levels,"tiles":tiled::total_tiles(e.edge),"bias":st.bias[slot],"resident":resident,"residentLevels":st.resident_levels(slot as u32)}))
         }).collect();
         serde_json::json!({
             "enabled":self.active(),"format":self.format.name(),"budgetBytes":self.budget,
@@ -676,7 +832,7 @@ impl Tiles {
             "uploadedBytes":st.stats.uploaded_bytes,"pagesReceived":st.stats.pages,"staged":self.staged.len(),
             "dropped":st.stats.dropped,"cacheFull":st.stats.full,"uploadBudget":BUDGET,
             "feedbackFrame":s.frame,"feedbackSamples":s.samples,"feedbackSkipped":s.skipped,"feedbackErrors":s.errors,
-            "stride":STRIDE,"layers":layers,
+            "stride":STRIDE,"layers":layers,"blurredLayers":st.blurred,
         })
     }
 }
@@ -800,9 +956,10 @@ mod tests {
         assert!(r.resident(key(1, 0, 0, 0)) && r.resident(key(1, 0, 1, 1)));
         assert!(!r.resident(key(1, 0, 1, 0)) && !r.resident(key(1, 0, 0, 1)));
         assert_eq!(r.resident.len(), 4);
-        // Every slot now holds a wanted tile: nothing more fits, and a tile
-        // nobody wants takes no slot.
-        tick(&mut r, &[(1, 0, 0, 0), (1, 0, 6, 6), (1, 0, 7, 7), (1, 0, 1, 1), (1, 0, 3, 3)]);
+        // Every slot now holds a wanted tile, and a tile nobody wants takes
+        // no slot.
+        tick(&mut r, &[(1, 0, 0, 0), (1, 0, 6, 6), (1, 0, 7, 7), (1, 0, 1, 1)]);
+        r.needed.insert(key(1, 0, 3, 3));
         assert!(r.place(key(1, 0, 3, 3)).is_none());
         assert_eq!(r.stats.full, 1);
         assert!(r.place(key(1, 0, 5, 1)).is_none());
@@ -860,6 +1017,91 @@ mod tests {
         assert!(r.needed.contains(&key(2, 2, 1, 0)));
         let offered: Vec<_> = r.requests(|_| false).chunks(5).map(|p| p[0]).collect();
         assert!(offered.contains(&0) && offered.contains(&1) && offered.contains(&2));
+    }
+
+    /// Every tile of the finest level in a square of `n` tiles.
+    fn square(slot: u32, n: u32) -> Vec<(u32, u32, u32, u32)> {
+        (0..n * n).map(|i| (slot, 0, i % n, i / n)).collect()
+    }
+
+    #[test]
+    fn a_full_cache_blurs_the_smallest_layer_first_and_stops_asking() {
+        // 144 slots. With their coarser levels the layers need 115, 38 and
+        // 14. One level coarser the small ones need 13 and 5.
+        let mut r = Residency::new(&[layer(1, 4096), layer(2, 4096), layer(3, 4096)], 12).unwrap();
+        let mut view = [square(1, 9), square(2, 5), square(3, 3)].concat();
+        tick(&mut r, &view);
+        assert_eq!(&r.bias[1..4], [0, 1, 1]);
+        assert!(r.needed.len() <= 144 && r.blurred == 2);
+        // Only what fits is ever requested.
+        assert!(r.wanted.iter().all(|k| r.needed.contains(k)));
+        assert!(!r.needed.contains(&key(2, 0, 0, 0)) && r.needed.contains(&key(2, 1, 0, 0)));
+        assert!(r.needed.contains(&key(1, 0, 8, 8)));
+        // Held steady, nothing changes, however long it lasts.
+        let before = r.bias;
+        for _ in 0..500 {
+            tick(&mut r, &view);
+            assert_eq!(r.bias, before);
+        }
+        // The large layer leaves. The others sharpen one at a time.
+        view = [square(2, 5), square(3, 3)].concat();
+        tick(&mut r, &view);
+        assert_eq!(&r.bias[1..4], [0, 1, 1]);
+        for _ in 0..2 * CALM {
+            tick(&mut r, &view);
+        }
+        assert_eq!(&r.bias[1..4], [0, 0, 0]);
+        assert_eq!(r.blurred, 0);
+    }
+
+    #[test]
+    fn a_view_at_the_edge_of_the_cache_never_flickers() {
+        let mut r = Residency::new(&[layer(1, 4096), layer(2, 4096)], 12).unwrap();
+        let mut changes = 0;
+        let mut last = r.bias;
+        for k in 0..1200 {
+            // The camera sways across the point where both layers just fit.
+            let n = if k % 90 < 45 { 8 } else { 9 };
+            tick(&mut r, &[square(1, n), square(2, 6)].concat());
+            assert!(r.needed.len() <= 144);
+            changes += usize::from(r.bias != last);
+            last = r.bias;
+        }
+        assert!(changes <= 1, "{changes}");
+    }
+
+    #[test]
+    fn a_relief_map_follows_its_colour_map_to_the_coarser_level() {
+        let colour = Layer { relief: Some(1), height: Some(0.01), ..layer(0, 4096) };
+        let mut r = Residency::new(&[colour, layer(1, 2048)], 8).unwrap();
+        tick(&mut r, &square(0, 7));
+        assert_eq!(r.bias[0], 1);
+        assert!(r.needed.iter().all(|k| unkey(*k).0 != 0 || unkey(*k).1 >= 1));
+        assert!(r.needed.iter().any(|k| unkey(*k).0 == 1) && r.needed.len() <= 64);
+    }
+
+    #[test]
+    fn a_smaller_cache_keeps_what_the_camera_needs() {
+        let mut r = Residency::new(&[layer(1, 4096)], 12).unwrap();
+        tick(&mut r, &square(1, 10));
+        for k in r.wanted.clone() {
+            assert!(r.place(k).is_some());
+        }
+        tick(&mut r, &square(1, 4));
+        let moves = r.resize(5);
+        assert_eq!((moves.len(), r.side, r.resident.len()), (25, 5, 25));
+        for k in &r.needed {
+            assert!(r.resident(*k), "{:?}", unkey(*k));
+        }
+        r.rebuild_dirty();
+        let entry = r.lookup(1, 0, 3, 3);
+        let slot = (entry >> 8 & 255) * 5 + (entry & 255);
+        assert_eq!(r.owner[slot as usize], key(1, 0, 3, 3));
+        // A larger one keeps everything and has free slots again.
+        assert_eq!(r.resize(12).len(), 25);
+        assert_eq!(r.free.len(), 144 - 25);
+        tick(&mut r, &square(1, 5));
+        assert!(r.place(key(1, 0, 0, 4)).is_some());
     }
 
     #[test]

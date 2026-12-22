@@ -9,7 +9,9 @@ mod dome;
 mod clouds;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
-pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}
+pub fn prepare_tile(data:&[u8],edge:Option<u32>)->JsResult<Vec<u8>>{
+    match edge{Some(n)=>art::material::prepare_at(data,n),None=>art::material::prepare(data)}.map_err(err)
+}
 /// Decode the tiles of a virtual page named in `mask` and encode them in
 /// the renderer's block format (`Renderer.virtualFormat`). Worker side.
 #[wasm_bindgen]
@@ -39,6 +41,8 @@ mod stream;
 mod levels;
 mod camera_arm;
 mod tier;
+mod pools;
+#[cfg(not(target_arch="wasm32"))]mod card;
 mod output;
 mod render;
 mod ui;
@@ -153,10 +157,13 @@ impl Game{
 impl Game{
     #[wasm_bindgen(constructor)]
     pub fn new(project:&str,code:&[u8])->JsResult<Game>{
+        Self::with_navigation(project,code,&[])
+    }
+    pub fn with_navigation(project:&str,code:&[u8],tiles:&[u8])->JsResult<Game>{
         #[cfg(target_arch="wasm32")]
         std::panic::set_hook(Box::new(|info|web_sys::console::error_1(&info.to_string().into())));
         let project:Project=world::parse_json(project).map_err(err)?;
-        let mut run=Run::new(&project,code,project.game.seed,PLAYER_NONE).map_err(err)?;
+        let mut run=Run::new_with_navigation(&project,code,project.game.seed,PLAYER_NONE,tiles).map_err(err)?;
         run.rules.preflight().map_err(err)?;
         let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
         game.sync_level()?;

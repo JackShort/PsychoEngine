@@ -84,12 +84,34 @@ struct Usage {
     report: Value,
     top: String,
 }
-type Digests = BTreeMap<String, Vec<String>>;
+type Digests = BTreeMap<String, Vec<(String, Memory)>>;
 
-fn digests(root: &Path, name: &str, a: &Asset) -> Result<Vec<String>> {
+/// Graphics memory of a layer's streamed detail, block compressed. The base
+/// maps are apart, because every layer always holds them.
+#[derive(Clone, Copy, Default)]
+struct Memory {
+    /// In the 1K and 2K arrays.
+    arrays: usize,
+    /// As virtual tiles, if every one of them were wanted.
+    tiles: usize,
+}
+fn memory(raw: &[u8]) -> Result<Memory> {
+    use art::material::{self, detail, tiled};
+    let stack = material::parse(raw).map_err(anyhow::Error::msg)?;
+    let pages = tiled::stream_pages(raw).map_err(anyhow::Error::msg)?;
+    let virtual_edge = tiled::check_pages(&pages, stack[0].flags).map_err(anyhow::Error::msg)?;
+    Ok(Memory {
+        arrays: detail::stack(&stack).map_err(anyhow::Error::msg)?.map_or(0, detail::paired_bc7_bytes),
+        tiles: virtual_edge.map_or(0, |e| {
+            2 * tiled::total_tiles(e) as usize * tiled::tile_bytes(material::block::Format::Bc7)
+        }),
+    })
+}
+
+fn digests(root: &Path, name: &str, a: &Asset) -> Result<Vec<(String, Memory)>> {
     let data = Package::for_asset(a, &crate::assets::bytes(root, a)?)
         .with_context(|| format!("Visual asset {name:?} could not be prepared"))?;
-    Ok(data.maps.iter().map(|raw| world::digest(raw)).collect())
+    data.maps.iter().map(|raw| Ok((world::digest(raw), memory(raw)?))).collect()
 }
 fn measure(root: &Path, p: &Project, cache: &mut Digests) -> Result<Usage> {
     for (name, a) in exported(p) {
@@ -100,12 +122,21 @@ fn measure(root: &Path, p: &Project, cache: &mut Digests) -> Result<Usage> {
     let mut pool = Pool::new(p)?;
     let mut layers = BTreeMap::<&str, Shared>::new();
     let mut stored = pool.surfaces;
+    let mut need = Memory::default();
+    let mut add = |m: Memory| {
+        need.arrays += m.arrays;
+        need.tiles += m.tiles;
+    };
+    for a in p.assets.values().filter(|a| a.format == "surface") {
+        add(memory(&crate::assets::bytes(root, a)?)?);
+    }
     for (name, _) in exported(p) {
-        for (i, key) in cache[name].iter().enumerate() {
+        for (i, (key, memory)) in cache[name].iter().enumerate() {
             let first = pool.place(key).first;
             let row = layers.entry(key).or_default();
             if first {
                 row.id = format!("{name}/{i}");
+                add(*memory);
             }
             row.copies += 1;
             row.models.insert(name);
@@ -114,7 +145,7 @@ fn measure(root: &Path, p: &Project, cache: &mut Digests) -> Result<Usage> {
     }
     let mut rows = exported(p)
         .map(|(name, _)| {
-            let keys = cache[name].iter().map(String::as_str).collect::<BTreeSet<_>>();
+            let keys = cache[name].iter().map(|(key, _)| key.as_str()).collect::<BTreeSet<_>>();
             let only = keys.iter().filter(|k| layers[*k].models.len() == 1).count();
             Row { asset: name, layers: cache[name].len(), only }
         })
@@ -126,7 +157,12 @@ fn measure(root: &Path, p: &Project, cache: &mut Digests) -> Result<Usage> {
 
     let unique = pool.unique();
     let surfaces = p.assets.iter().filter(|(_, a)| a.format == "surface").map(|(k, _)| k);
+    let texture_pool = p.budgets().rendering.texture_pool_mib as usize * 1024 * 1024;
     let mut report = json!({
+        // Of the fullest scene. A view needs only part of the tiles, so a
+        // scene over the pool may still show all its detail.
+        "memory": {"detailArrayBytes": need.arrays, "virtualTileBytes": need.tiles,
+            "texturePoolBytes": texture_pool, "fits": need.arrays + need.tiles <= texture_pool},
         "limit": MAX_TEXTURES, "stored": stored, "unique": unique,
         "free": MAX_TEXTURES.saturating_sub(unique), "over": unique.saturating_sub(MAX_TEXTURES),
         "surfaces": {"layers": pool.surfaces, "assets": surfaces.take(MODELS).collect::<Vec<_>>()},

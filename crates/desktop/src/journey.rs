@@ -35,7 +35,6 @@ pub struct Journey {
     window: Arc<Window>,
     pub display: Display,
     store: Store,
-    compact: bool,
     game: Value,
     hud: Value,
     simulation: String,
@@ -71,15 +70,10 @@ impl Journey {
     pub fn open(bundle: Bundle, window: Arc<Window>, options: Options, mut progress: impl FnMut(f64, &str)) -> Res<Self> {
         let id = bundle.manifest["project"].as_str().unwrap_or("game").to_string();
         let store = Store::new(&crate::storage::data_dir(&id, options.data.as_deref()));
-        let logical = window.inner_size().width as f64 / window.scale_factor();
         let output = options.output_mode(&store);
-        let compact = match options.profile.or_else(|| store.get("game.renderer.profile")).as_deref() {
-            Some("compact") => true,
-            Some("standard") => false,
-            _ => logical < 700. || std::thread::available_parallelism().map_or(8, |n| n.get()) <= 4,
-        };
-        let size = measure(&window, compact);
-        let (runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, options.scripted, &mut progress)?;
+        let quality = options.quality(&store);
+        let size = measure(&window, quality.compact());
+        let (runtime, world) = Runtime::start(bundle, window.clone(), quality, size, &output, options.scripted, &mut progress)?;
         let position = &world.initial["journey"]["position"];
         let start = Orbit { x: position[0].as_f64().unwrap_or(0.), z: position[1].as_f64().unwrap_or(0.), yaw: 0., pitch: 0.5, lift: 1.13, r: 9.7 };
         // The page starts muted until a click because a browser asks for a
@@ -92,7 +86,6 @@ impl Journey {
             display: Display::new(window.clone(), &store, options.window_mode.as_deref(), !options.scripted || options.data.is_some()),
             window,
             store,
-            compact,
             hud: world.initial,
             simulation: world.simulation,
             mode: "menu",
@@ -503,7 +496,7 @@ impl Journey {
             return Ok(false);
         }
         let dt = if self.stamp != 0. { (time - self.stamp) / 1000. } else { 0. };
-        if self.stamp != 0. && dt < if self.mode != "playing" || self.compact { 0.027 } else { 0.013 } {
+        if self.stamp != 0. && dt < if self.mode != "playing" || self.runtime.compact { 0.027 } else { 0.013 } {
             return Ok(false);
         }
         self.stamp = time;
@@ -529,10 +522,10 @@ impl Journey {
             selected: vec![],
             camera: Some(camera),
             reduced_motion: false,
-            target_ms: 1000. / if playing && !self.compact { 60. } else { 30. },
+            target_ms: 1000. / if playing && !self.runtime.compact { 60. } else { 30. },
         };
         self.cut = false;
-        let size = measure(&self.window, self.compact);
+        let size = measure(&self.window, self.runtime.compact);
         let out = match self.runtime.frame(size, args) {
             Ok(out) => out,
             Err(reason) if self.runtime.recover(&reason) => {

@@ -71,7 +71,8 @@ import * as observedPlayerTypes from './player.js'
          if(cleared.has(name))continue
          const prev=Object.hasOwn(before,name)?before[name]:null
          if(prev){
-           rollback[name]=prev.value
+           // A write made while the game is paused still waits for its tick.
+           rollback[name]=prev.source==='preview'?prev.value:prev.pending??prev.value
            if(preview&&prev.source!=='preview')toClear.push(name)
          }
          const encoded=JSON.stringify(val)

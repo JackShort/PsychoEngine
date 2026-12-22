@@ -52,11 +52,10 @@ pub fn stack(tiles: &[Encoded<'_>]) -> Result<Option<u32>, String> {
     Ok(edge)
 }
 
-/// A separate array per requested resolution. Each logical map occupies
-/// consecutive base and response slices. Unrequested slots consume neither.
+/// How many materials want an array of each resolution. Unrequested slots
+/// want neither.
 #[derive(Clone)]
 pub struct Layout {
-    pub pairs: [u8; MAX_LAYERS],
     pub edges: [u16; MAX_LAYERS],
     pub count: [u32; 2],
     pub bytes: usize,
@@ -65,7 +64,6 @@ pub struct Layout {
 impl Layout {
     pub fn new(layers: &[Layer]) -> Result<Self, String> {
         let mut out = Self {
-            pairs: [0; MAX_LAYERS],
             edges: [0; MAX_LAYERS],
             count: [0; 2],
             bytes: 0,
@@ -79,7 +77,6 @@ impl Layout {
             if let Some(edge) = layer.detail_edge {
                 let bank = Self::bank(edge)?;
                 out.bytes += paired_bytes(edge);
-                out.pairs[slot] = out.count[bank] as u8;
                 out.edges[slot] = edge as u16;
                 out.count[bank] += 1;
             }
@@ -105,7 +102,7 @@ mod tests {
         }
     }
     #[test]
-    fn sparse_slots_pack_into_independent_arrays() {
+    fn sparse_slots_count_towards_independent_arrays() {
         let layers = [
             layer(MAX_LAYERS as u32 - 1, 1024),
             layer(90, 512),
@@ -114,9 +111,6 @@ mod tests {
         ];
         let out = Layout::new(&layers).unwrap();
         assert_eq!(out.count, [2, 1]);
-        assert_eq!(out.pairs[MAX_LAYERS - 1], 0);
-        assert_eq!(out.pairs[33], 1);
-        assert_eq!(out.pairs[3], 0);
         assert_eq!(out.edges[90], 0);
         assert_eq!(out.bytes, 2 * paired_bytes(1024) + paired_bytes(2048));
     }

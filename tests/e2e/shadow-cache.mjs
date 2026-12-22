@@ -62,7 +62,10 @@ await fixture(async page=>{
     assert.equal(c.usedBytes,s.sun.staticCacheBytes)
     assert.equal(s.sun.liveBytes,s.targets.distantSun+s.targets['near sun']+s.targets['far sun'])
     assert.equal(s.sun.bytes,s.sun.liveBytes+c.usedBytes)
-    assert.equal(c.nonCacheBytes+c.usedBytes,s.memory)
+    // A draw that names an overall budget counts everything against it.
+    // Otherwise only the live maps share the shadow pool.
+    if(s===ample||s===tight)assert.equal(c.nonCacheBytes+c.usedBytes,s.memory)
+    else assert(c.nonCacheBytes>=s.sun.liveBytes&&c.nonCacheBytes+c.usedBytes<s.memory)
     assert(c.usedBytes<=c.budgetBytes)
     assert(s.targets.distantSun>=48*MiB)
     assert.equal(s.targets['refraction scene'],8)

@@ -136,6 +136,9 @@ fn whole(v: &Value) -> Option<u64> {
 fn in_range(v: &Value, lo: f64, hi: f64) -> bool {
     v.is_null() || v.as_f64().is_some_and(|x| x.is_finite() && x >= lo && x <= hi)
 }
+fn measured(obstruction: &Value) -> bool {
+    obstruction.as_array().is_some_and(|o| o.len() == 4)
+}
 fn valid_trigger(e: &Value) -> bool {
     (e["offsetSamples"].is_null() || whole(&e["offsetSamples"]).is_some_and(|o| o < PER_TICK))
         && (e["at"].is_null() || e["at"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 100000.))))
@@ -344,8 +347,15 @@ impl Graphs {
         if let Some(elapsed) = elapsed {
             row.insert("elapsed".into(), json!(elapsed));
         }
+        // What a probe measured before the start is heard from its first sample.
+        let obstruction = cue.filter(|_| measured(&event["obstruction"])).map(|cue| {
+            json!({"sample":row["sample"],"instance":event["instance"].as_str().unwrap_or(cue),"obstruction":event["obstruction"]})
+        });
         if let Some(stream) = &mut e.stream {
             stream.queue(Value::Object(row));
+            if let Some(obstruction) = obstruction {
+                stream.queue(obstruction);
+            }
         }
     }
     /// Start the stream again from what the game has going, each sound as far
@@ -364,7 +374,6 @@ impl Graphs {
             let event = json!({"parameter":name,"value":value,"tick":tick,"clockTick":tick});
             self.play(m, e, None, &event, now, Some(since(*set, 0)));
         }
-        let mut rows = vec![];
         for s in sounds.iter().filter(|s| s.tick <= tick) {
             let mut event = s.event.clone();
             let offset = event["offsetSamples"].as_i64().unwrap_or(0);
@@ -374,17 +383,16 @@ impl Graphs {
                 o.insert("instance".into(), json!(s.instance));
                 o.insert("tick".into(), json!(tick));
                 o.insert("clockTick".into(), json!(tick));
+                if let Some(obstruction) = &s.obstruction {
+                    o.insert("obstruction".into(), obstruction.clone());
+                }
                 if let (true, Some(at)) = (wide, s.travel(tick)) {
                     o.insert("at".into(), json!(at));
                     o.insert("velocity".into(), json!(s.velocity.unwrap_or_default()));
                 }
             }
             self.play(m, e, Some(&s.cue), &event, now, Some(since(s.tick, offset)));
-            if let Some(obstruction) = &s.obstruction {
-                rows.push(json!({"voice":s.instance,"obstruction":obstruction}));
-            }
         }
-        self.obstruct(e, &Value::Array(rows));
     }
     /// `elapsed` source samples of a continuous sound or parameter change
     /// have already passed. Only `rejoin` starts one part way through.
@@ -525,7 +533,7 @@ impl Graphs {
         };
         let now = e.now() + 0.012;
         for row in rows {
-            let (Some(voice), Some(obstruction)) = (row["voice"].as_str(), row["obstruction"].as_array().filter(|o| o.len() == 4)) else {
+            let (Some(voice), Some(obstruction)) = (row["voice"].as_str(), Some(&row["obstruction"]).filter(|o| measured(o))) else {
                 continue;
             };
             let start = self.starts.iter().find(|(k, _)| k == voice).map_or(0., |s| s.1);

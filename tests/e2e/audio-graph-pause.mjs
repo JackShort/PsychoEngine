@@ -93,11 +93,68 @@ try{
     assert.equal(processor.process([],[]),false)
     return samples
   }
+  // A sound behind a wall is muffled from its first sample, however soon it
+  // starts, even when the worklet renders between two messages from the page.
+  async function muffled(){
+    globalThis.currentFrame=0
+    globalThis.sampleRate=48000
+    const nodes=[{id:'n',type:'noise',seed:3}]
+    const m=new Mixer({
+      graphs:{hiss:{duration:.05,gain:.3,fade:0,nodes},hum:{continuous:true,gain:.3,fade:0,nodes}},
+      graphMix:{spatial:{occlusion:{default:{transmission:.1,lowpass:800}}}}
+    },{sound:true,volume:.76},'test',null,wasm)
+    await m.graphLoad
+    m.ctx={state:'running',sampleRate,get currentTime(){return currentFrame/sampleRate},audioWorklet:{addModule:url=>import(url)}}
+    const output={gain:{cancelScheduledValues(){},setTargetAtTime(){}}}
+    m.master=m.duck=output
+    m.bus=m.placed=Object.fromEntries(['music','ambient','effects','dialogue','ui'].map(id=>[id,output]))
+    m.graphs.stream.bind(m.ctx,false)
+    await m.graphs.stream.load
+    assert.deepEqual(m.errors,[])
+    const post=m.graphs.stream.node.port.postMessage
+    const heard={}
+    function block(){
+      const outputs=Array.from({length:10},()=>[new Float32Array(128),new Float32Array(128)])
+      assert(processor.process([],outputs))
+      globalThis.currentFrame+=128
+      for(const v of JSON.parse(processor.bank.streamInspect()).active)(heard[v.instance]??=[]).push(v.obstruction[0])
+      return outputs.flat().reduce((sum,lane)=>lane.reduce((e,x)=>e+x*x,sum),0)
+    }
+    m.graphs.stream.node.port.postMessage=data=>{post(data);if(!data.reset)block()}
+    m.scene('playing',1)
+    const at=[0,0,-3],obstruction=[.1,800,0,20000]
+    const play=(tick,detail,voice,row)=>m.events([{id:voice,kind:'audio',tick,voice,detail:JSON.stringify({at,...detail})}],tick,
+      row?[{voice:voice??detail.instance,obstruction}]:[])
+    const clip=()=>Array.from({length:40},block).reduce((a,b)=>a+b)
+    play(1,{cue:'hiss'},'v0',false)
+    const open=clip()
+    // The least lead a batch keeps, once the page is about to fall behind.
+    const near=()=>{m.graphs.anchor={tick:1,time:m.ctx.currentTime+.004}}
+    near()
+    play(1,{cue:'hiss'},'v1',true)
+    const boxed=clip()
+    assert(boxed>0&&open>10*boxed,`${boxed} of ${open} came through the wall`)
+    near()
+    play(1,{cue:'hum',instance:'h'},undefined,true)
+    for(let i=0;i<40;i++)block()
+    m.prefs.sound=false
+    m.settings()
+    m.prefs.sound=true
+    near()
+    const before=heard.h.length
+    m.settings()
+    for(let i=0;i<40;i++)block()
+    assert(heard.h.length>before+20)
+    assert.equal(Math.min(...heard.v0),1)
+    for(const name of ['v1','h'])assert(Math.max(...heard[name])<.1001,`${name} opened at ${Math.max(...heard[name])}`)
+    processor.port.onmessage({data:{dispose:true}})
+  }
   for(const rate of [48000,44100]){
     const reference=await render(rate,false)
     for(const pause of ['plain','settings'])assert.deepEqual(await render(rate,pause),reference)
   }
-  console.log('Audio graph pause, resume, stop and reset passed')
+  await muffled()
+  console.log('Audio graph pause, resume, stop, reset and first obstruction passed')
 }finally{
   rmSync(root,{force:true,recursive:true})
 }

@@ -197,7 +197,7 @@ A positional clip starts a one-shot voice in the stream. It reads the clip the b
 
 ### Live occlusion
 
-A probe runs beside the simulation, in the player's worker. After each simulation step it reads the sound packets the game emitted, follows every positional voice and casts rays from the camera against the game's colliders under `occlusion.budget`. The rows go to the page with that step's state and from there to the stream as `{instance, obstruction: [transmission, lowpass, portalTransmission, portalLowpass]}` commands. A voice takes its first row as it starts, so it never opens clear and then closes. Later rows glide over `smoothMs`.
+A probe runs beside the simulation, in the player's worker. After each simulation step it reads the sound packets the game emitted, follows every positional voice and casts rays from the camera against the game's colliders under `occlusion.budget`. The rows go to the page with that step's state and from there to the stream as `{instance, obstruction: [transmission, lowpass, portalTransmission, portalLowpass]}` commands. The first row travels with the start and applies from the same sample, so a voice never opens clear and then closes. That also holds for a sustained sound that starts again after a pause or when sound is switched back on: it takes its last row along. Later rows glide over `smoothMs`.
 
 The probe reads the game and never writes to it. It is not part of the authoritative state, so state digests, recordings and replays are the same with it on or off. The live rows themselves are not recorded. `audio.render` measures a recorded run again from its replay, on every tick boundary, which the live probe only approximates when the simulation catches up several ticks in one step.
 
