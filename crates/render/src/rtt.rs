@@ -699,7 +699,7 @@ impl Renderer {
         let slot_bytes: usize = self
             .rtt_slots
             .iter()
-            .filter_map(|s| s.as_ref().map(RttSlot::bytes))
+            .filter_map(|s| s.as_ref().map(|s| s.bytes()))
             .sum();
         let slots: Vec<Value> = self
             .steady
@@ -720,7 +720,7 @@ impl Renderer {
                     "populated": slot.is_some_and(|s| s.populated),
                     "generation": slot.map_or(0, |s| s.generation),
                     "taa": spec.taa,
-                    "bytes": slot.map_or(0, RttSlot::bytes),
+                    "bytes": slot.map_or(0, |s| s.bytes()),
                 })
             })
             .collect();
@@ -808,7 +808,7 @@ impl Renderer {
                     || s.signal_key != self.program.signals
             });
             if rebuild {
-                *slot = Some(RttSlot::new(
+                *slot = Some(Box::new(RttSlot::new(
                     &self.device,
                     &self.program,
                     &self.steady,
@@ -816,7 +816,7 @@ impl Renderer {
                     plan.dims,
                     plan.taa,
                     &self.steady.rtt.layer_mips(plan.slot)[0].0,
-                ));
+                )));
             } else if let Some(s) = slot.as_mut()
                 && (s.stamp != stamp || s.clouds.active != self.steady.clouds.is_allocated())
             {

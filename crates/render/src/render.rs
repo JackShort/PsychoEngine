@@ -781,7 +781,8 @@ pub struct Renderer{
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
    /// Lazy per-slot targets for secondary RenderTarget cameras (0 bytes until activated).
-   rtt_slots:[Option<rtt::RttSlot>;world::MAX_RENDER_TARGETS],
+   /// Boxed: four of them in here would be nearly half of the renderer.
+   rtt_slots:[Option<Box<rtt::RttSlot>>;world::MAX_RENDER_TARGETS],
    /// Previous viewmodel clip matrix for view 0 motion vectors, and whether the active view draws viewmodels.
    viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
@@ -798,6 +799,9 @@ pub struct Renderer{
    /// SDR or extended-range presentation, and the display's headroom.
    pub(crate) output_mode:crate::output::Output,
 }
+/// Handing a new renderer to the page moves it about seven times within one call, and a
+/// browser build has 1 MiB of stack. Put large parts behind a `Box` to stay below this.
+#[cfg(target_arch="wasm32")]const _:()=assert!(std::mem::size_of::<Renderer>()<=96*1024);
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
     match resolve{
