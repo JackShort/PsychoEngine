@@ -6,7 +6,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import {createHash} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
-import {initFixture,listenLocal,openGPU} from '../tests/runtime/harness.mjs'
+import {initFixture,listenLocal,openGPU,previewFiles} from '../tests/runtime/harness.mjs'
 
 const dir=process.argv[2], channel=path.basename(dir)
 const engineRoot=fileURLToPath(new URL('..',import.meta.url))
@@ -68,6 +68,7 @@ async function loadScene(q){
   }
   const page=await browser.newPage({viewport:{width,height},serviceWorkers:'block'})
   try {
+    const deliver=previewFiles(read)
     await page.route('**/*',async route=>{
       const url=route.request().url()
       if(url===origin)return route.fulfill({contentType:'text/html',body:'<!doctype html><style>*{margin:0}canvas{display:block;width:100vw;height:100vh}</style><canvas></canvas>'})
@@ -93,14 +94,13 @@ async function loadScene(q){
       }
       if(!file||file.path!=='app-'+build+'/'+name||name.includes('..'))return route.abort()
       try {
-        const body=read(name)
-        await route.fulfill({body,contentType:file.type})
+        await deliver(route,name,file.type)
       }catch{await route.abort().catch(()=>{})}
     })
     await page.goto(origin)
     await page.evaluate(installCoverageProbe)
     const app='app-'+build
-    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact})
+    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true})
     await page.evaluate(async()=>{
       for(const p of meta.pages.slice(1))await load(p.id)
       window.opening=g.save()

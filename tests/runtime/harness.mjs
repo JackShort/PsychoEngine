@@ -109,17 +109,52 @@ export function observe(page){
   page.on('crash',()=>{errors.push("crash");console.error('browser page crashed')})
   return errors
 }
+// Playwright base64-encodes entire route replies in one browser message.
+// Keep large files on the private preview route, with a single verified
+// snapshot per transfer. Drop it immediately after the last range.
+export function previewFiles(read,chunkBytes=16*1024*1024){
+  const pending=new Map()
+  return async(route,name,contentType)=>{
+    const headers=route.request().headers()
+    // Imports, player WASM and the audio mixer expect complete responses.
+    if(headers['x-preview-ranges']!=='1')return route.fulfill({body:read(name),contentType})
+    const file=pending.get(name),start=file?.next??0
+    if(headers.range!=='bytes='+start+'-')return route.abort()
+    const body=file?.body??read(name)
+    if(body.length<=chunkBytes)return route.fulfill({body,contentType})
+    const next=Math.min(start+chunkBytes,body.length)
+    if(next===body.length)pending.delete(name)
+    else pending.set(name,{body,next})
+    return route.fulfill({body:body.subarray(start,next),contentType,status:206,
+      headers:{'Content-Range':'bytes '+start+'-'+(next-1)+'/'+body.length}})
+  }
+}
 export async function initFixture(page,config){
-  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options})=>{
+  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
     if(!adapter)throw Error('No WebGPU adapter')
     canvas.width=width;canvas.height=height
     const surface=canvas.transferControlToOffscreen()
     const fetchItem=async (path,text=false)=>{
-      const res=await fetch(content+'/'+path)
+      const url=content+'/'+path
+      const request=start=>fetch(url,{headers:{'X-Preview-Ranges':'1',Range:'bytes='+start+'-'}})
+      let res=await (previewRanges?request(0):fetch(url))
       if(!res.ok)throw Error('Failed to load '+path)
-      return text?res.text():new Uint8Array(await res.arrayBuffer())
+      if(!previewRanges||res.status!==206)return text?res.text():new Uint8Array(await res.arrayBuffer())
+      let bytes,offset=0
+      for(;;){
+        const range=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('Content-Range'))
+        const chunk=new Uint8Array(await res.arrayBuffer())
+        if(res.status!==206||!range||+range[1]!==offset||!chunk.length||
+           +range[2]!==offset+chunk.length-1||+range[2]>=+range[3]||bytes&&bytes.length!==+range[3])
+          throw Error('Invalid preview range for '+path)
+        bytes??=new Uint8Array(+range[3])
+        bytes.set(chunk,offset)
+        offset+=chunk.length
+        if(offset===bytes.length)return text?new TextDecoder().decode(bytes):bytes
+        res=await request(offset)
+      }
     }
     const start=performance.now()
     const [{default:init,Game,Renderer,prepare_background},world,code,meta,base]=await Promise.all([
