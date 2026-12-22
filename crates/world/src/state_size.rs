@@ -1,5 +1,22 @@
 //! Size checks on saved game state, with advice for the author when one fails.
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+fn size(n: usize) -> String {
+    match n {
+        0..1024 => format!("{n} bytes"),
+        _ => format!("{:.1} KiB", n as f64 / 1024.),
+    }
+}
+/// The `count` entries with the longest JSON, with their sizes.
+fn largest(entries: &Map<String, Value>, count: usize) -> String {
+    let mut rows = entries.iter().map(|(k, v)| (v.to_string().len(), k)).collect::<Vec<_>>();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    rows.iter()
+        .take(count)
+        .map(|(n, k)| format!("{} ({})", k.chars().take(64).collect::<String>(), size(*n)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// `state` must be an object of at most `kib` KiB of JSON. The error names the
 /// largest top-level keys.
@@ -12,21 +29,76 @@ pub fn check(name: &str, state: &Value, kib: usize) -> crate::Result<()> {
     if bytes <= limit {
         return Ok(());
     }
-    let size = |n: usize| match n {
-        0..1024 => format!("{n} bytes"),
-        _ => format!("{:.1} KiB", n as f64 / 1024.),
-    };
-    let mut rows = keys.iter().map(|(k, v)| (v.to_string().len(), k)).collect::<Vec<_>>();
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-    let top = rows
-        .iter()
-        .take(5)
-        .map(|(n, k)| format!("{} ({})", k.chars().take(64).collect::<String>(), size(*n)))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let top = largest(keys, 5);
     Err(format!(
         "{name} must be an object up to {kib} KiB. It is {} ({} bytes over). Largest keys: {top}. Every save and checkpoint copies this state, so keep only values that change in it. Put fixed data such as animation samples or tables in a script registered in game.play.sdk.libraries and read it with useLibrary(id). See docs/libraries.md",
         size(bytes),
         bytes - limit
     ))
+}
+
+/// `play.audio` may take 32 KiB of JSON, or 128 KiB with sound graphs. The
+/// error names the largest sections and what is largest inside them.
+pub fn check_audio(audio: &Value) -> crate::Result<()> {
+    let Some(keys) = audio.as_object() else {
+        return Err("play.audio must be an object".into());
+    };
+    let graphs = keys.contains_key("graphs");
+    let kib = if graphs { 128 } else { 32 };
+    let (bytes, limit) = (audio.to_string().len(), kib * 1024);
+    if bytes <= limit {
+        return Ok(());
+    }
+    let mut sections = keys.iter().map(|(k, v)| (v.to_string().len(), k, v)).collect::<Vec<_>>();
+    sections.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    let top = sections
+        .iter()
+        .take(3)
+        .map(|(n, k, v)| {
+            let k = k.chars().take(64).collect::<String>();
+            match v.as_object().filter(|m| !m.is_empty()) {
+                Some(m) => format!("{k} ({}, {} {}, largest {})", size(*n), m.len(), if m.len() == 1 { "entry" } else { "entries" }, largest(m, 3)),
+                None => format!("{k} ({})", size(*n)),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let advice = if graphs {
+        " Graphs that differ only in playback rate, gain, bus, range, priority or spatial settings can be one graph with an entry each in play.audio.cues, such as {\"graph\":\"growl\",\"pitch\":0.94}. Remove graphs that no cue or script plays. See docs/audio.md"
+    } else {
+        ""
+    };
+    Err(format!(
+        "play.audio must be an object up to {kib} KiB. It is {bytes} bytes against a limit of {limit} ({} over). Largest parts: {top}.{advice}",
+        bytes - limit
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_refused_sound_config_reports_its_size_and_largest_parts() {
+        let graph = |n: usize| json!({"duration": 1, "nodes": [{"id": "x".repeat(n), "type": "noise"}]});
+        let mut graphs = (0..300).map(|i| (format!("g{i}"), graph(40))).collect::<Map<_, _>>();
+        let mut audio = json!({"graphs": graphs, "cues": {"é": {"graph": "g0"}}});
+        assert!(check_audio(&audio).is_ok());
+        // Exactly at the limit passes. One byte more does not.
+        let room = 128 * 1024 - audio.to_string().len();
+        graphs.insert("g299".into(), graph(40 + room));
+        audio["graphs"] = graphs.clone().into();
+        assert_eq!(audio.to_string().len(), 128 * 1024);
+        assert!(check_audio(&audio).is_ok());
+        graphs.insert("g299".into(), graph(41 + room));
+        audio["graphs"] = graphs.into();
+        let error = check_audio(&audio).unwrap_err();
+        for part in ["It is 131073 bytes against a limit of 131072 (1 over)", "graphs (", ", 300 entries, largest g299 (", "cues (21 bytes, 1 entry", "\"pitch\":0.94"] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        let flat = check_audio(&json!({"music": {"preset": "x".repeat(33000)}})).unwrap_err();
+        assert!(flat.contains("up to 32 KiB") && flat.contains("music (32.2 KiB") && !flat.contains("play.audio.cues"), "{flat}");
+        assert!(check_audio(&json!([])).is_err());
+    }
 }

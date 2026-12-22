@@ -6,7 +6,7 @@ A project with a `game.play` object uses the scripted WebGPU player. A scene nee
 
 ## Author the presentation
 
-Set these optional fields inside `game.play` through the project API. Each of `ui`, `audio` and `controls` can contain up to 32 KiB of JSON. The title and description default to the game’s name and description.
+Set these optional fields inside `game.play` through the project API. Each of `ui`, `audio` and `controls` can contain up to 32 KiB of JSON, and `audio` up to 128 KiB when it has `graphs`. The title and description default to the game’s name and description.
 
 ```json
 {
