@@ -1666,6 +1666,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
       r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
+      r.fx.simulation.enter(game.renderer_epoch);
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
@@ -2458,7 +2459,7 @@ impl Renderer{
     if self.frame.settings[2]==0{
         if r.fx.simulation.count>0{journal.add(Pass::Particles)}
         r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
-        r.fx.simulation.record_stateful(&self.device,e,&p.simulate_stateful,&r.uniform,&r.fx.buffer,&r.transport.acceleration,&v.depth.view,&r.hydrology,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0,self.frame.settings[1]!=0);
+        r.fx.simulation.record_stateful(&self.device,e,&p.simulate_stateful,&r.uniform,&r.fx.buffer,&r.transport.acceleration,&v.depth.view,&r.hydrology,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
         if self.film.is_none(){
             // The filter samples what the trace stored. Separate passes keep
             // that order explicit and give each its own timer pair.

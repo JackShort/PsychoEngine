@@ -491,7 +491,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
     if sub_idx>=sub_cap{return;}
     let state_slot=sim_params.counts.y+sub_idx;
     let sprite_dst=sim_params.offsets.x+sub_idx;
-    let do_reset=(f.settings.y!=0u)||(sim_params.counts.w!=0u);
+    let do_reset=sim_params.counts.w!=0u;
     if do_reset{
         state_out[state_slot]=ParticleState(vec4f(0.,0.,0.,-1.),vec4f(0.,0.,0.,1.),vec4f(0.),vec4u(0u),vec4f(0.));
         sprites[sprite_dst]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
@@ -578,7 +578,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let frame_dt=clamp(sim_params.dt_time.x,0.,MAX_STEP);
     let time=sim_params.dt_time.y;
     let life=max(.01,em.origin_life.w);
-    let do_reset=(f.settings.y!=0u)||(sim_params.counts.w!=0u);
+    let do_reset=sim_params.counts.w!=0u;
 
     // The CPU schedules every birth and writes it into this step's input slot, already
     // turned and placed by the emitter's pose at that birth. A birth carries its own age, so

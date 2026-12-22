@@ -145,8 +145,7 @@ struct Births {
     /// Cumulative births taken so far, counted as `source` counts them.
     taken: Option<u32>,
     source: Source,
-    /// Simulated tick, and time on the trails' clock, of the last prepared frame.
-    tick: u32,
+    /// Time of the last prepared frame on the trails' clock.
     at: f64,
     admitted: u32,
     dropped: u32,
@@ -421,6 +420,9 @@ pub(super) struct Simulation {
     last_seconds: Option<f32>,
     /// Presentation time the GPU state has reached. `prepare` may run several times per step.
     stepped_seconds: f32,
+    /// Simulated tick of the last prepared frame, and the game it belongs to.
+    tick: u32,
+    world: u32,
     /// Kernel time at `stepped_seconds`, and the step now prepared.
     clock: f64,
     step: f32,
@@ -648,6 +650,8 @@ impl Simulation {
             stateful_count: 0,
             last_seconds: None,
             stepped_seconds: 0.,
+            tick: 0,
+            world: 0,
             clock: 0.,
             step: 0.,
             reset_pending: Cell::new(true),
@@ -662,6 +666,14 @@ impl Simulation {
             adapter_clamped,
             seconds: 0.,
             observed: Shared::default(),
+        }
+    }
+    /// Start over if `world` is not the game drawn so far: a loaded save or a replaced scene. The
+    /// GPU state follows the game alone, so a camera cut or new render targets leave it as it is.
+    pub fn enter(&mut self, world: u32) {
+        if self.world != world {
+            self.world = world;
+            self.last_seconds = None;
         }
     }
     pub fn has_stateful(&self) -> bool {
@@ -917,7 +929,9 @@ impl Simulation {
             let time_reset = self.last_seconds.is_none_or(|last| {
                 !(-PAUSE_SLIP..=1.0).contains(&(clamped_seconds - last))
                     || clamped_seconds - self.stepped_seconds > 1.0
+                    || state.tick < self.tick
             });
+            self.tick = state.tick;
             if time_reset {
                 self.reset_pending.set(true);
                 self.stepped_seconds = clamped_seconds;
@@ -978,14 +992,9 @@ impl Simulation {
                 fresh.clear();
                 let host = state.host();
                 let ended = host.map_or(0, |g| g.emission.life(&s.site.id));
-                if state.tick < births.tick {
-                    births.taken = None;
-                    births.life = ended;
-                }
                 if births.life != ended {
                     births.end(ended);
                 }
-                births.tick = state.tick;
                 let at = world::particles::trail_seconds(state.tick, alpha);
                 let trail = host
                     .filter(|_| c.space == world::particles::Space::World)
@@ -1295,12 +1304,11 @@ impl Simulation {
         frame: u32,
         offline: bool,
         advance: bool,
-        reset: bool,
     ) {
         if !advance || self.stateful_count == 0 || self.primary_slots == 0 {
             return;
         }
-        let full_reset = reset || self.reset_pending.get();
+        let full_reset = self.reset_pending.get();
         if self.analytic_count == 0 {
             let clear_len = if full_reset {
                 STATS_BYTES
@@ -1884,14 +1892,14 @@ mod tests {
             std::mem::size_of::<crate::lighting::Frame>(),
         );
 
-        let mut run_frames = |sim: &mut Simulation, frames: u32| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
+        let mut run_frames = |sim: &mut Simulation, frames: u32, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
             let mut total_scene_hits = 0u32;
             let mut total_sub_spawned = 0u32;
             let mut last_stats = vec![0u32; 8];
             for step in 0..frames {
                 let sec = step as f32 / 60.0;
                 frame.eye.w = sec;
-                frame.settings[1] = u32::from(step == 0);
+                frame.settings[1] = u32::from(cut);
                 q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
                 let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
                 sim.prepare_with_depth_flag(&q, &run.state, sec, 1.0, true, 0, false);
@@ -1908,7 +1916,6 @@ mod tests {
                     step + 1,
                     true,
                     true,
-                    step == 0,
                 );
                 q.submit([enc.finish()]);
                 last_stats = read_buf::<u32>(&d, &q, &sim.stats, 8);
@@ -1928,7 +1935,7 @@ mod tests {
             (last_stats, states, out_sprites)
         };
 
-        let (stats, states, out_sprites) = run_frames(&mut sim, 35);
+        let (stats, states, out_sprites) = run_frames(&mut sim, 35, false);
         assert!(stats[0] > 0, "expected evaluated stateful particles, got {stats:?}");
         assert!(stats[3] > 0, "expected visible stateful sprites, got {stats:?}");
         assert!(
@@ -1972,13 +1979,15 @@ mod tests {
         assert!(spark_sprites > 0, "expected velocity-stretched spark sprites (kind 7)");
         assert!(ribbon_sprites > 0, "expected connected ribbon segment sprites (kind 6)");
 
-        // Deterministic reset check: resetting and re-running the same sequence reproduces identical sprites.
+        // Starting over and re-running the same sequence reproduces identical sprites. New render
+        // targets or a camera cut reset the picture's history, here on every frame, and must not
+        // touch the particles.
         let mut sim_a = Simulation::new(&d, &project);
-        let (_, _, seq_a) = run_frames(&mut sim_a, 16);
+        let (_, _, seq_a) = run_frames(&mut sim_a, 16, false);
         sim_a.last_seconds = None;
         sim_a.reset_pending.set(true);
         sim_a.frame_seq = 0;
-        let (_, _, seq_b) = run_frames(&mut sim_a, 16);
+        let (_, _, seq_b) = run_frames(&mut sim_a, 16, true);
         assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
     }
 }

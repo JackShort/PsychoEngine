@@ -117,7 +117,9 @@ simulation: {sceneLight: true, ribbon: {segments: 1}, subEmitter: {color: "#5a0a
 - Without the setting nothing changes. `dust`, `smoke` and `mist` keep taking the sun and sky but no lamps.
 - A scene with such an emitter draws all its particles through a second pipeline that also reads the lamps. Other scenes do not build it.
 
-All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0, 0.1]` (below 10 frames per second its particles slow down), draws from a PRNG seeded per birth, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
+Stateful particles follow the game, not the picture. A new render size, a window resize, another anti-aliasing mode or a camera cut resets the picture's history (`f.settings.y`) and leaves live particles alone. They start over when the game's time jumps or runs backwards, or another scene or save is loaded.
+
+All stateful simulation clamps `dt` to `[0, 0.1]` (below 10 frames per second its particles slow down), draws from a PRNG seeded per birth, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
 
 ### Births, spaces and hidden actors
 
