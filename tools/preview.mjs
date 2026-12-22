@@ -564,6 +564,10 @@ async function shutdown(){
   await browser?.close().catch(()=>{})
   try{fs.rmdirSync(dir)}catch{}
 }
+// The engine clears the folder of a cancelled capture too, whichever is last.
+// Windows refuses one that is open or already being removed. What stays then
+// must not end this process, which the next capture may be waiting for.
+const clear=folder=>void fs.promises.rm(folder,{recursive:true,force:true,maxRetries:5,retryDelay:50}).catch(()=>{})
 let pending=Promise.resolve(),count=0
 function expire(){timer=setTimeout(shutdown,180000)}
 const server=net.createServer(socket=>{
@@ -598,7 +602,7 @@ const server=net.createServer(socket=>{
     socket.resume()
     const finish=reply=>{
       clearInterval(beat)
-      if(state==='gone')return fs.rmSync(q.work,{recursive:true,force:true})
+      if(state==='gone')return clear(q.work)
       state='done'
       socket.end(JSON.stringify(reply)+'\n')
     }
