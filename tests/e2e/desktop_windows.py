@@ -3,7 +3,7 @@
 It covers "A game exported on a Mac" in docs/platform-checks.md, with a game exported on this PC. Every
 answer comes from the functions that Explorer, Task Manager and the shells use (tests/plugins/win32.py).
 A game exported elsewhere takes the same checks: WINDOWS_GAME names its .exe, with content/ beside it, and
-WINDOWS_DIGEST the digest that dev.route gives for its route swish on the machine that exported it.
+WINDOWS_DIGEST the digest that dev.route gives for its route ring on the machine that exported it.
 
 Needs Windows, and a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 DESKTOP_SHOTS names a folder for pictures of the icons and of each first start. It opens windows.
@@ -18,15 +18,15 @@ import time
 import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
-from engine_fixture import ROOT, fixture
+from engine_fixture import BELL_YARD, ROOT, bell_yard, fixture
 from desktop_backends import DXC, start
 from desktop_player import PLAYER, author, icon_png, sha256
 if os.name == "nt":
     import win32
 
 NAME = "Nächtliche Straße 灯"
-# The example that is exported, and the route it plays.
-GAME, ROUTE = ROOT/"examples/after-hours", "swish"
+# The route that the exported game plays.
+ROUTE = "ring"
 # A game with an interface of its own for the time its shaders take. It opens on the scene.
 LOADING = (192, 96, 16)
 INTERFACE = dict(version=1, presentation=dict(startup=dict(waitForEarlyMaterials=True)),
@@ -349,8 +349,7 @@ def session(p):
 
 def example(p):
     """The checklist's game with a name that Windows reserves, in a folder few programs expect."""
-    project = p.temp/"Spiele für 灯 & Co"/"aux game"
-    shutil.copytree(GAME, project, ignore=shutil.ignore_patterns("dist"))
+    project = bell_yard(p.temp/"Spiele für 灯 & Co"/"aux game")
     config = json.loads((project/"game.json").read_text(encoding="utf-8"))
     (project/"game.json").write_text(json.dumps(dict(config, id="aux", name=NAME), ensure_ascii=False), encoding="utf-8")
     (project/"icon.png").write_bytes(icon_png(96, 64))
@@ -397,7 +396,7 @@ if __name__ == "__main__":
         assert VERSION, "no version"
         world = json.loads((exe.parent/"content/world.json").read_text(encoding="utf-8"))["game"]
         with tempfile.TemporaryDirectory(dir=ROOT/"target", prefix="desktop-windows-") as folder:
-            report = checklist(exe, Path(folder), GAME/"routes"/(ROUTE+".json"), os.environ["WINDOWS_DIGEST"], world["name"], False)
+            report = checklist(exe, Path(folder), BELL_YARD/"routes"/(ROUTE+".json"), os.environ["WINDOWS_DIGEST"], world["name"], False)
     else:
         assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
         with fixture("desktop-windows") as (p, _):

@@ -43,7 +43,7 @@ Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPU
 
 ### Exported games
 
-`tests/e2e/desktop_windows.py` ran on 2026-12-22 on the same PC, Windows 11 Home 10.0.26300 with an RTX 4090 Laptop GPU and driver 621.47. The games were exported and their player was built on this PC. `--target windows-x64` and the default gave the same program. `lantern-road`, an example that has since been removed, stands for one of them below. The test now exports `after-hours`.
+`tests/e2e/desktop_windows.py` ran on 2026-12-22 on the same PC, Windows 11 Home 10.0.26300 with an RTX 4090 Laptop GPU and driver 621.47. The games were exported and their player was built on this PC. `--target windows-x64` and the default gave the same program. `lantern-road`, an example that has since been removed, stands for one of them below. The test now exports `tests/fixtures/bell-yard`, a small game whose files are all in the repository.
 
 | Check | Result |
 | --- | --- |
@@ -124,19 +124,19 @@ About ten minutes on a Windows 10 or 11 PC. `tests/e2e/desktop_windows.py` does 
 
 ```sh
 ./scripts/native.sh && ./scripts/native.sh --target windows-x64
-./pe export examples/after-hours --target windows-x64 --output dist/windows
+./pe export tests/fixtures/bell-yard --target windows-x64 --output dist/windows
 ```
 
-Copy `examples/after-hours/dist/windows` to the PC, to a folder such as `C:\Games\after-hours`.
+Copy `tests/fixtures/bell-yard/dist/windows` to the PC, to a folder such as `C:\Games\bell-yard`.
 
-1. In Explorer, `after-hours.exe` has the PsychoEngine seal as its icon, at small and large sizes. Properties, Details gives the name After Hours.
+1. In Explorer, `bell-yard.exe` has the PsychoEngine seal as its icon, at small and large sizes. Properties, Details gives the name Bell Yard.
 2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds. Until the scene appears, the window can be white and then black. Windows should not call the window unresponsive.
 3. Play with the keyboard. Check the picture and the sound, then close the window. Start it again: it opens in about a second.
-4. In Task Manager the process is called After Hours.
-5. In Command Prompt, in that folder: `start /wait after-hours.exe --version` prints the engine version in the same window. `after-hours.exe --version > out.txt` writes it to the file and not to the window.
+4. In Task Manager the process is called Bell Yard.
+5. In Command Prompt, in that folder: `start /wait bell-yard.exe --version` prints the engine version in the same window. `bell-yard.exe --version > out.txt` writes it to the file and not to the window.
 6. Rename `content` to `content2` and double-click the program. A message box says "No game content found" and lists the folders it looked in. Rename it back.
-7. In PowerShell, start it on Direct3D 12: `$env:WGPU_BACKEND="dx12"; .\after-hours.exe`. Without `dxcompiler.dll` it should go to Vulkan and still play. With the DLL in the export (see [Direct3D 12](native-player.md#direct3d-12-and-its-shader-compiler)) it should play on Direct3D 12.
-8. Copy a route from `examples/after-hours/routes` beside the program and run `start /wait after-hours.exe --route swish.json --report report.json`, with that file's name. In `report.json`, `verdict` is `pass` and `digest` equals `status.digest` from `./pe dev.route examples/after-hours --route swish` on the Mac. This shows that the cross-built simulation is exact.
+7. In PowerShell, start it on Direct3D 12: `$env:WGPU_BACKEND="dx12"; .\bell-yard.exe`. Without `dxcompiler.dll` it should go to Vulkan and still play. With the DLL in the export (see [Direct3D 12](native-player.md#direct3d-12-and-its-shader-compiler)) it should play on Direct3D 12.
+8. Copy a route from `tests/fixtures/bell-yard/routes` beside the program and run `start /wait bell-yard.exe --route ring.json --report report.json`, with that file's name. In `report.json`, `verdict` is `pass` and `digest` equals `status.digest` from `./pe dev.route tests/fixtures/bell-yard --route ring` on the Mac. This shows that the cross-built simulation is exact.
 9. Export a game with its own icon (`--icon assets/icon.png`) and check the icon in Explorer and the taskbar.
 
 Record the result here with the Windows version and GPU.

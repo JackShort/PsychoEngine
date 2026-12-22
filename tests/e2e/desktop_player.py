@@ -1,5 +1,5 @@
 """Desktop player checks: export.native, digest parity with the headless runner, and a windowed run.
-It also exports examples/after-hours with `pe export --target native`, plays its routes in the
+It also exports tests/fixtures/bell-yard with `pe export --target native`, plays its routes in the
 exported player and plays it in a window with sound, and checks game and default icons. With a
 window it also plays streamed ADPCM music, and, under graphMix.spatial, positional clips placed
 through the stream with live occlusion.
@@ -14,14 +14,13 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 import sys
 import wave
 import zlib
 import sys as _sys; _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
-from engine_fixture import ROOT, fixture
+from engine_fixture import ROOT, bell_yard, fixture
 
 PLAYER = Path(os.environ.get("DESKTOP_PLAYER") or
               ROOT/"target/native"/("psychoengine-player.exe" if os.name == "nt" else "psychoengine-player"))
@@ -194,17 +193,9 @@ def sha256(data):
 
 
 def example(p, window):
-    """examples/after-hours through `pe export --target native`: its routes reach the headless
+    """tests/fixtures/bell-yard through `pe export --target native`: its routes reach the headless
     digests in the exported player, and a window run plays the game's own sounds."""
-    source = ROOT/"examples/after-hours"
-    # The example's cooked models are private files outside the repository (see .gitignore).
-    needed = [json.loads(f.read_text()).get("source") for f in (source/"assets").glob("*.asset.json")]
-    missing = [name for name in needed if name and not (source/name).is_file()]
-    if missing:
-        print(f"SKIPPED examples/after-hours: {len(missing)} of its asset files are not on this machine", flush=True)
-        return dict(skipped=len(missing))
-    project = p.temp/"after-hours"
-    shutil.copytree(source, project, ignore=shutil.ignore_patterns("dist"))
+    project = bell_yard(p.temp/"bell-yard")
     run = lambda *a: json.loads(subprocess.run([str(p.binary), *map(str, a)], capture_output=True, text=True,
                                                env=p.env, cwd=ROOT, timeout=600, check=True).stdout)
     out = run("export", project, "--target", "native", "--output", "dist/native")
@@ -213,7 +204,7 @@ def example(p, window):
     report = dict(build=out["build"], routes={})
     for route in sorted((project/"routes").glob("*.json")):
         headless = run("dev.route", project, "--route", route.stem)
-        file = p.temp/("after-hours-%s.json" % route.stem)
+        file = p.temp/("bell-yard-%s.json" % route.stem)
         proc = subprocess.run([str(binary), "--route", str(route), "--report", str(file)], capture_output=True, text=True, timeout=300)
         assert not proc.returncode, proc.stderr[-2000:]
         desktop = json.loads(file.read_text())
@@ -223,7 +214,7 @@ def example(p, window):
         report["routes"][route.stem] = desktop["digest"]
     if not window:
         return report
-    work = p.temp/"after-hours-window"
+    work = p.temp/"bell-yard-window"
     work.mkdir()
     steps = [
         {"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"inspect": "menu.json"},
@@ -237,15 +228,15 @@ def example(p, window):
     assert not proc.returncode, proc.stderr[-4000:]
     menu, end = (json.loads((work/n).read_text()) for n in ("menu.json", "end.json"))
     assert menu["icon"] == "default" and not end["errors"], end["errors"]
-    assert end["hud"]["play"]["state"]["attempts"] >= 1, end["hud"]
-    assert end["audio"]["sound"], end["audio"]
+    assert end["hud"]["play"]["attempts"] >= 1, end["hud"]
+    assert end["audio"]["scheduled"] >= 2, end["audio"]
     with wave.open(str(work/"mix.wav")) as f:
         samples = struct.unpack("<%dh" % (f.getnframes()*2), f.readframes(f.getnframes()))
     peak = max(map(abs, samples), default=0)
     assert peak > 300, "the example game is silent"
     assert (work/"end.png").stat().st_size > 2000
     played = json.loads((work/"played.json").read_text())
-    report.update(tick=played["tick"], digest=played["digest"], peak=peak)
+    report.update(tick=played["tick"], digest=played["digest"], scheduled=end["audio"]["scheduled"], peak=peak)
     return report
 
 

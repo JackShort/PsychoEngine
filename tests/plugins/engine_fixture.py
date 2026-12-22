@@ -4,10 +4,20 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+# A complete small game, for the tests of exported games. It is a project folder of text files alone, so
+# every checkout can export it. Its route `ring` rings the bell and `miss` does not.
+BELL_YARD = ROOT / "tests/fixtures/bell-yard"
+
+
+def bell_yard(project):
+    """Copy that game to a new folder, without what an earlier export left in it."""
+    shutil.copytree(BELL_YARD, project, ignore=shutil.ignore_patterns("dist", ".engine"))
+    return project
 
 
 def link_folder(link, target):

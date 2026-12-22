@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE / "plugins"), str(HERE / "e2e")]
 from desktop_player import PLAYER as HOST, author, icon_png
-from engine_fixture import ROOT, fixture, link_folder
+from engine_fixture import ROOT, bell_yard, fixture, link_folder
 
 
 
@@ -225,16 +225,15 @@ def session(p):
 
 def example(p):
     """The documented command, on a project folder."""
-    project = p.temp / "after-hours"
-    shutil.copytree(ROOT / "examples/after-hours", project, ignore=shutil.ignore_patterns("dist"))
+    project = bell_yard(p.temp / "bell-yard")
     proc = subprocess.run([str(p.binary), "export", str(project), "--target", "windows-x64", "--output", "dist/windows"],
                           capture_output=True, text=True, env=p.env, cwd=ROOT, timeout=600)
     assert not proc.returncode, proc.stdout + proc.stderr
     out = json.loads(proc.stdout)
     folder, exe = Path(out["path"]), Path(out["executable"])
-    assert out["target"] == "windows-x64" and exe == folder / "after-hours.exe", out
+    assert out["target"] == "windows-x64" and exe == folder / "bell-yard.exe", out
     files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt", *out.get("shaderCompiler", {})})
-    program = check_program(exe, "After Hours")
+    program = check_program(exe, "Bell Yard")
     if "WINDOWS_KEEP" in os.environ:
         shutil.copytree(folder, os.environ["WINDOWS_KEEP"])
     return dict(files=files, program=program)
