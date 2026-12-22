@@ -104,11 +104,14 @@ def native(binary, jobs):
     # starts only where another program installed it, so it goes inside.
     extra = ("-Ctarget-feature=+crt-static",) if os.name == "nt" else ()
     subprocess.run(command, cwd=ROOT, check=True, stdout=sys.stderr, env=release_env.for_cargo(os.environ, extra=extra))
+    built = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target") / "release" / binary.name
+    if built.suffix == ".exe":
+        release_env.windows_stack(built)
     # A running player keeps its file. The new one takes the name.
     if os.name == "nt":
         shader_compiler.make_way(binary)
     fresh = binary.with_name(binary.name + ".new")
-    shutil.copy2(Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target") / "release" / binary.name, fresh)
+    shutil.copy2(built, fresh)
     os.replace(fresh, binary)
 
 

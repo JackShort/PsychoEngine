@@ -18,6 +18,35 @@ import cross_build as cross
 ARM, INTEL, LINUX, WIN = cross.TARGETS
 
 
+def write_pe(path, dll=False, stack=8 << 20):
+    body = bytearray(192)
+    body[:2] = b"MZ"
+    body[64:70] = b"PE\0\0\x64\x86"
+    struct.pack_into("<I", body, 60, 64)
+    struct.pack_into("<HH", body, 86, 0x2002 if dll else 2, 0x20b)
+    struct.pack_into("<Q", body, 88 + 72, stack)
+    path.write_bytes(body)
+
+
+class WindowsStack(unittest.TestCase):
+    """The build scripts read this header on every host, Windows included."""
+    def test_small_reserve_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "pe.exe"
+            write_pe(path)
+            self.assertEqual(cross.release_env.windows_stack(path), 8 << 20)
+            self.assertEqual(cross.binary_info(path, WIN), "PE32+")
+            for stack in (1 << 20, 2 << 20):
+                write_pe(path, stack=stack)
+                with self.assertRaisesRegex(ValueError, "main-thread stack"):
+                    cross.release_env.windows_stack(path)
+                with self.assertRaisesRegex(ValueError, "main-thread stack"):
+                    cross.binary_info(path, WIN)
+            path.write_bytes(path.read_bytes()[:90])
+            with self.assertRaisesRegex(ValueError, "PE32"):
+                cross.release_env.windows_stack(path)
+
+
 @unittest.skipIf(os.name == "nt", "scripts/cross_build.py requires a Mac host")
 class CrossBuild(unittest.TestCase):
     def setUp(self):
@@ -123,22 +152,14 @@ class CrossBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Truncated"):
             cross.binary_info(path, LINUX)
 
-    def pe(self, path, dll=False):
-        body = bytearray(128)
-        body[:2] = b"MZ"
-        body[64:70] = b"PE\0\0\x64\x86"
-        struct.pack_into("<I", body, 60, 64)
-        struct.pack_into("<HH", body, 86, 0x2002 if dll else 2, 0x20b)
-        path.write_bytes(body)
-
     def test_delivery_must_be_executable_and_atomic(self):
         src, dst = self.root / "engine.exe", self.root / "pe.exe"
         p = dict(target=WIN, artifact=str(src), output=str(dst))
-        self.pe(src, dll=True)
+        write_pe(src, dll=True)
         with self.assertRaises(ValueError):
             cross.deliver(p, {}, False)
         self.assertFalse(dst.exists())
-        self.pe(src)
+        write_pe(src)
         dst.write_bytes(b"untouched")
         with self.assertRaises(FileExistsError):
             cross.deliver(p, {}, False)
@@ -150,7 +171,7 @@ class CrossBuild(unittest.TestCase):
 
     def test_inspect_cross_linker_runtime_and_windows_flags(self):
         path = self.root / "pe.exe"
-        self.pe(path)
+        write_pe(path)
         body = bytearray(path.read_bytes()) + bytearray(512)
         struct.pack_into("<H", body, 70, 1)
         struct.pack_into("<H", body, 84, 240)
@@ -291,7 +312,7 @@ class CrossBuild(unittest.TestCase):
         arch = cross.TARGETS[WIN][1]
         tool = str((self.root / "zig").resolve())
         args = ["-Wl,--dynamicbase", "-lstdc++", "-lmsvcrt", "-l:libpthread.a",
-                "-Wl,--nxcompat", "-Wl,--high-entropy-va"]
+                "-Wl,--nxcompat", "-Wl,--high-entropy-va", "-Wl,--stack,8388608"]
         with mock.patch.object(cross.shutil, "which", return_value=tool), \
              mock.patch.object(cross.os, "execv") as run:
             cross.run_zig(tool, arch, "link", *args)

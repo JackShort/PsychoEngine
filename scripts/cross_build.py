@@ -214,6 +214,7 @@ def binary_info(path, name):
             require(len(pe) == 26 and pe[:6] == b"PE\x00\x00\x64\x86" and
                     pe[24:] == b"\x0b\x02" and struct.unpack_from("<H", pe, 22)[0] & 0x2002 == 2,
                     "Expected an x64 PE32+ executable")
+            release_env.windows_stack(path)
             return "PE32+"
         require(data[:6] == b"\x7fELF\x02\x01" and
                 struct.unpack_from("<HH", data, 16) in ((2, 62), (3, 62)),

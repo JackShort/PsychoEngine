@@ -4,6 +4,7 @@ Used by scripts/build.sh, scripts/wasm.sh and the built-in package builders.
 Cargo's encoded option preserves whitespace and existing target flags.
 """
 import os
+import struct
 import sys
 import subprocess
 import tempfile
@@ -11,6 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SEP = "\x1f"
+# The build scripts of crates/pe and crates/desktop ask for this much.
+WINDOWS_STACK = 8 << 20
 
 
 def mappings(env):
@@ -60,6 +63,25 @@ def for_cargo(env, wasm=False, extra=()):
         args = []
     env["CARGO_ENCODED_RUSTFLAGS"] = SEP.join([*args, *flags(env), *extra])
     return env
+
+
+def windows_stack(path):
+    """Read the main thread's stack reserve from a PE32+ header and refuse a small one."""
+    with Path(path).open("rb") as f:
+        head = f.read(64)
+        if len(head) < 64 or head[:2] != b"MZ":
+            raise ValueError("Missing Windows executable header")
+        f.seek(struct.unpack_from("<I", head, 60)[0])
+        pe = f.read(24 + 80)
+    if len(pe) < 104 or pe[:4] != b"PE\0\0" or pe[24:26] != b"\x0b\x02":
+        raise ValueError("Expected a PE32+ executable")
+    reserve = struct.unpack_from("<Q", pe, 24 + 72)[0]
+    if reserve < WINDOWS_STACK:
+        raise ValueError(f"{Path(path).name} reserves {reserve} bytes of main-thread stack, below {WINDOWS_STACK}. "
+                         "Check the stack flag in the crate's build.rs.")
+    return reserve
+
+
 def verify(path):
     """Fail packaging if a local Rust path still occurs. No leaked paths in logs."""
     data = Path(path).read_bytes()
@@ -80,6 +102,8 @@ def host(path):
             verify(dest)
             os.replace(dest, path)
     else:
+        if path.suffix == ".exe":
+            windows_stack(path)
         verify(path)
 
 
@@ -98,10 +122,13 @@ if __name__ == "__main__":
             verify(path)
     elif command == "host":
         host(*rest)
+    elif command == "stack":
+        for path in rest:
+            print(windows_stack(path), path)
     elif command == "rustc":
         run(command, [*flags(os.environ), *rest], tool_environment(os.environ))
     elif command == "cargo":
         env = for_cargo(os.environ, "wasm32-unknown-unknown" in rest)
         run(command, rest, env)
     else:
-        raise SystemExit("Expected verify, host, rustc or cargo")
+        raise SystemExit("Expected verify, host, stack, rustc or cargo")

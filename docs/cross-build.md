@@ -70,6 +70,8 @@ PSYCHOENGINE_DXC_DIR=path/to/unpacked-dxc ./scripts/native.sh --target windows-x
 
 Without the DLL a 3D game runs only through Vulkan. [The desktop player](native-player.md#direct3d-12-and-its-shader-compiler) says which release to use.
 
+**Main-thread stack.** Windows reads its size from the executable. The build scripts of both packages ask for 8 MiB, what a Mac and Linux give: `/STACK` for MSVC and `-Wl,--stack` for this route. Zig 0.17.1 reserves 16 MiB when told nothing, so earlier cross-built files had enough. The child reads the reserve from the PE header and refuses a file with less than 8 MiB. `scripts/build.sh` and `scripts/native.sh` do the same for an MSVC build. To read it yourself, run `python3 -B scripts/release_env.py stack FILE.exe`.
+
 Results from this Mac on 2026-12-19, with Rust 1.99.1 and Zig 0.17.1:
 
 | Package | `linux-x64` | `windows-x64` |

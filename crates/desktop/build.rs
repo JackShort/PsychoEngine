@@ -2,6 +2,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // Windows reserves 1 MiB for the main thread, where macOS and Linux give 8.
+    // scripts/release_env.py checks the finished file.
     let of = |name: &str| std::env::var(name).unwrap_or_default();
     if of("CARGO_CFG_TARGET_OS") == "windows" {
         // The MSVC linker and the GNU ones, which Zig follows, spell it differently.
