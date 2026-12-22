@@ -294,7 +294,7 @@ pub fn launch(args: &mut Vec<String>) -> Result<Option<Value>> {
         let current = engine::VERSION;
         ensure!(
             env::var("PSYCHOENGINE_DISPATCH").as_deref() == Ok(current)
-                && installation(&prefix, current)?.canonicalize()? == root.canonicalize()?,
+                && project::canonical(installation(&prefix, current)?)? == project::canonical(&root)?,
             "incorrect dispatcher handoff"
         );
         args.remove(0);
@@ -810,7 +810,7 @@ fn managed() -> Result<PathBuf> {
     );
     let active = installation(&prefix, &active(&prefix)?.0)?;
     ensure!(
-        pack::root().canonicalize()? == active.canonicalize()?,
+        project::canonical(pack::root())? == project::canonical(&active)?,
         "use the installed pe dispatcher to manage versions"
     );
     Ok(prefix)
@@ -893,7 +893,8 @@ fn install(prefix: &Path, release: &str) -> Result<Value> {
     #[cfg(windows)]
     let mut command = {
         let mut c = Command::new("powershell.exe");
-        c.args(["-NoProfile", "-NonInteractive", "-File"])
+        // Windows refuses every script file by default. This one was verified above.
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(home.join("scripts/install.ps1"));
         c
     };

@@ -268,7 +268,7 @@ pub(crate) fn encode_clip(
         "webcodecs" => {
             ensure!(fmt == "webm", "the WebCodecs adapter supports WebM");
             let mut cmd = crate::browser::command()?;
-            cmd.arg(pack::root().canonicalize()?.join("tests/runtime/cinema-encode.mjs"))
+            cmd.arg(crate::project::canonical(pack::root())?.join("tests/runtime/cinema-encode.mjs"))
                 .arg(spec.input_dir)
                 .arg(&work.0);
             let value: Value =

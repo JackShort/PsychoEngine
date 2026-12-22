@@ -6,6 +6,8 @@ mod bundle;
 mod clipboard;
 mod display;
 mod frame_time;
+// The icon grid is for the macOS Dock.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod icon;
 mod input;
 mod journey;

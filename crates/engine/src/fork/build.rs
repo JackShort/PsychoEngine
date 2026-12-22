@@ -1,6 +1,8 @@
 use super::*;
+/// The host program below a revision's home. Copies need its full Windows name.
+pub(super) const HOST: &str = if cfg!(windows) { "target/release/engine.exe" } else { "target/release/engine" };
 pub(super) fn command(home: &Path, state: &Path) -> Command {
-    let mut c = Command::new(home.join("target/release/engine"));
+    let mut c = Command::new(home.join(HOST));
     c.current_dir(home)
         .env("ENGINE_HOME", home)
         .env("ENGINE_STATE", state)
@@ -148,17 +150,17 @@ impl Workspace {
         logged(
             Command::new("strip")
                 .args(["-S", "-x", "-o"])
-                .arg(home.join("target/release/engine"))
+                .arg(home.join(HOST))
                 .arg(cache.join("release/engine")),
             &log,
             "strip",
         )?;
         #[cfg(not(target_os = "macos"))]
         fs::copy(
-            cache.join("release/engine"),
-            home.join("target/release/engine"),
+            cache.join("release").join(format!("engine{}", std::env::consts::EXE_SUFFIX)),
+            home.join(HOST),
         )?;
-        remap::verify(&cache, &home.join("target/release/engine"))?;
+        remap::verify(&cache, &home.join(HOST))?;
         remap::verify(&cache, &client.join("player_bg.wasm"))?;
         let state = log.join("state");
         let version = parsed(command(&home, &state).arg("--version"))?;

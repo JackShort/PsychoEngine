@@ -752,7 +752,11 @@ fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::Of
 #[cfg(not(target_arch="wasm32"))]
 use native::{Canvas,surface_target};
 async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
+      #[cfg(target_arch="wasm32")]
       let instance=w::Instance::default();
+      // WGPU_BACKEND and WGPU_DX12_COMPILER choose another driver or compiler.
+      #[cfg(not(target_arch="wasm32"))]
+      let instance=w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
       let output=instance.create_surface(surface_target(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();

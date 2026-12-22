@@ -63,7 +63,7 @@ fn send(db: &Db, s: &Session, mut work: Value) -> Result<Value> {
         store::private_dir(&dir)?;
         let mut startup = Scratch(dir.clone());
         let mut child = command.as_mut().context("Preview launch unavailable")?
-            .arg(pack::root().canonicalize()?.join("tools/preview.mjs"))
+            .arg(crate::project::canonical(pack::root())?.join("tools/preview.mjs"))
             .arg(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

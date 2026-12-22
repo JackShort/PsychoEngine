@@ -26,15 +26,15 @@ impl Service{
             ensure!(pin.len()==64 && pin.bytes().all(|v|v.is_ascii_hexdigit()),"invalid job cache identity");
             return Ok(pin.clone())
         }
-        Ok(world::fingerprint(&(&self.actor,self.scope.as_ref().map(fs::canonicalize).transpose()?)))
+        Ok(world::fingerprint(&(&self.actor,self.scope.as_ref().map(crate::project::canonical).transpose()?)))
     }
     pub(crate) fn path(&self,path:&Path)->Result<PathBuf>{
         ensure!(path.is_absolute(),"an absolute project path is required");
-        let path=if path.exists(){path.canonicalize()?}else{
-            let parent=path.parent().context("new project needs a parent directory")?.canonicalize()?;
+        let path=if path.exists(){crate::project::canonical(path)?}else{
+            let parent=crate::project::canonical(path.parent().context("new project needs a parent directory")?)?;
             parent.join(path.file_name().context("missing folder name")?)
         };
-        if let Some(root)=&self.scope{ensure!(path.starts_with(root.canonicalize()?),"project is outside this service's root")}
+        if let Some(root)=&self.scope{ensure!(path.starts_with(crate::project::canonical(root)?),"project is outside this service's root")}
         Ok(path)
     }
     fn sessions(&self)->Result<PathBuf>{

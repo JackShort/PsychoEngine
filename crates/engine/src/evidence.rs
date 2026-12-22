@@ -267,7 +267,7 @@ fn browser(db:&Db,build:&str,input:&Value,blobs:&mut Vec<Blob>)->Result<Value>{
     let path=project::local(&db.root,&format!(".engine/work/{}",store::token(&db.sql,"probe")?))?;
     fs::create_dir_all(&path)?;
     let outcome=(||->Result<Value>{
-        let root=pack::root().canonicalize()?;
+        let root=crate::project::canonical(pack::root())?;
         let mut child=crate::browser::command()?.current_dir(&root)
             .arg(root.join("tests/runtime/measure.mjs")).arg(&dir).arg(&path)
             .stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::piped()).spawn()

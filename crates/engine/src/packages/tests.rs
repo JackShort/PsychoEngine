@@ -1008,7 +1008,7 @@ fn checkout_default_local_registry_resolution_and_official_coexistence() -> Resu
     };
     assert_eq!(
         catalog::checkout_root_in(&checkout, &service),
-        Some(checkout.canonicalize()?)
+        Some(crate::project::canonical(&checkout)?)
     );
     assert!(catalog::checkout_root_in(&dist, &service).is_none());
     assert!(catalog::checkout_root_in(&sdk, &service).is_none());

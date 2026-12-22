@@ -1,11 +1,9 @@
 //! Only the operator environment selects the allowlist. The project never
 //! supplies a path, command line, environment, lookup key or trust switch.
 use super::*;
-use std::{
-    fs,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::{fs, io::Read, path::Path};
 const POLICY_BYTES: usize = 256 * 1024;
 pub const BINARY_BYTES: usize = 64 * 1024 * 1024;
 

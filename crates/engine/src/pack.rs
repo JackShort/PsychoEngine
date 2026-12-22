@@ -807,7 +807,7 @@ fn encoding(header:&str,has_br:bool)->&'static str{
 }
 pub fn serve(dir:&Path,port:u16)->Result<()>{
    use crate::collection::Encoding;
-   let root=dir.canonicalize()?;
+   let root=crate::project::canonical(dir)?;
    let (_,entries)=crate::collection::inspect(&root)?;
    let server=tiny_http::Server::http(("127.0.0.1",port)).map_err(|e|anyhow::anyhow!("{e}"))?;
    eprintln!("Serving game at http://{}/",server.server_addr());

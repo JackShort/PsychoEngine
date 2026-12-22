@@ -25,7 +25,7 @@ pub(super) struct Worker {
 }
 impl Worker {
     pub fn new(db: &Db, build: &Path, client: &Path) -> Result<Self> {
-        let root = pack::root().canonicalize()?;
+        let root = crate::project::canonical(pack::root())?;
         let work = project::local(
             &db.root,
             &format!(".engine/work/{}", store::token(&db.sql, "cinema")?),

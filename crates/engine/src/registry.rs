@@ -876,7 +876,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
                 args.next().with_context(|| format!("missing value for --{k}"))?
             };
             match key.as_str() {
-                "root" => scope = Some(fs::canonicalize(text)?),
+                "root" => scope = Some(crate::project::canonical(text)?),
                 "actor" => actor = Some(error::id(&text)?.to_string()),
                 "socket" => socket = Some(text.into()),
                 "tools" => domains.extend(text.split(',').map(String::from)),
@@ -1032,10 +1032,12 @@ mod tests{
             assert!(body.contains(needle),"animation guide missing {needle}");
         }
         let crate_dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root=crate_dir.join("../..");
+        // A Git link. Git for Windows writes it as a file that holds the target.
+        let mut copy=crate_dir.join("../../.agents/skills/psychoengine");
+        if copy.is_file(){copy=copy.parent().unwrap().join(fs::read_to_string(&copy).unwrap())}
         for rel in ["SKILL.md","references/diagnostics.md"]{
             let a=fs::read(crate_dir.join("skills/psychoengine").join(rel)).unwrap();
-            let b=fs::read(root.join(".agents/skills/psychoengine").join(rel)).unwrap();
+            let b=fs::read(copy.join(rel)).unwrap();
             assert_eq!(a,b,"skill copy mismatch for {rel}");
         }
     }

@@ -156,7 +156,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         "daemon"=>{transport::listen(client)?;Ok(None)}
         "mcp"=>{Bridge::new(client,domains,output,data.opt("session")).run()?;Ok(None)}
         "serve"|"verify"=>{
-            let dir=Path::new(data.opt("path").unwrap_or_else(||if Path::new("dist/web").is_dir(){"dist/web"}else{"target/play"})).canonicalize()?;
+            let dir=project::canonical(data.opt("path").unwrap_or_else(||if Path::new("dist/web").is_dir(){"dist/web"}else{"target/play"}))?;
             ensure!(client.service.scope.as_ref().is_none_or(|r|dir.starts_with(r)),"game outside service root");
             if op=="verify"{
                 if data.flag("hosted"){
@@ -183,7 +183,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         "play"=>{
             ensure!(client.socket.is_none(),"use runtime.open over a daemon socket");
             ensure!(client.service.allowed.iter().any(|g|g=="execute"),"playing a project needs execute");
-            let root=Path::new(data.opt("project").unwrap_or(".")).canonicalize()?;
+            let root=project::canonical(data.opt("project").unwrap_or("."))?;
             ensure!(client.service.scope.as_ref().is_none_or(|r|root.starts_with(r)),"project outside service root");
             ensure!(root.join("game.json").is_file(),"choose a project directory containing game.json");
             let editable=data.flag("edit");
@@ -234,7 +234,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         "cook"|"export"|"dev.route"=>{
             ensure!(client.socket.is_none()&&data.get("session").is_none(),"use build.create, export.web or route.play for a session");
             ensure!(client.service.allowed.iter().any(|g|g=="execute"),"running a local project needs execute");
-            let root=Path::new(data.opt("project").unwrap_or(".")).canonicalize()?;
+            let root=project::canonical(data.opt("project").unwrap_or("."))?;
             ensure!(client.service.scope.as_ref().is_none_or(|r|root.starts_with(r)),"project outside service root");
             ensure!(root.join("game.json").is_file(),"choose a project directory containing game.json");
             let p=project::read(&root)?;
@@ -289,7 +289,22 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         _=>Ok(Some(client.call(op,data)?))
     }
 }
+/// Windows gives a child every inheritable handle, even when its own output is
+/// discarded. A build worker or preview would then hold this command's output
+/// open, and a caller that reads to the end would wait for it.
+#[cfg(windows)]
+fn keep_output_from_workers(){
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT,SetHandleInformation};
+    for handle in [io::stdin().as_raw_handle(),io::stdout().as_raw_handle(),io::stderr().as_raw_handle()]{
+        // A missing or console handle has nothing to keep open.
+        unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)};
+    }
+}
+
 fn main(){
+    #[cfg(windows)]
+    keep_output_from_workers();
     jobs::enable_cli_workers();
     let mut op=String::new();let mut pretty=false;
     let result=execute(env::args().skip(1).collect(),&mut op,&mut pretty);

@@ -162,7 +162,8 @@ fn copy_item(root: &Path, dest: &Path, name: &str, item: &Value) -> Result<u64> 
         // Never hardlink exports. A subsequent edit must be isolated.
         ensure!(fs::copy(&src, &file)? == expected, "short copy");
         let mut data = vec![];
-        let f = fs::File::open(&file)?;
+        // Windows only flushes a handle that was opened for writing.
+        let f = fs::File::options().read(true).write(true).open(&file)?;
         (&f).take(expected + 1).read_to_end(&mut data)?;
         ensure!(
             data.len() as u64 == expected && hash == &sha(&data),

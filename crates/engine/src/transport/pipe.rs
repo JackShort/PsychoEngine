@@ -337,3 +337,72 @@ pub fn connect(address: &Path, request: &Value) -> Result<Value> {
     let mut stream = Stream::new(file, protocol::CLIENT_TIMEOUT, protocol::SERVER_TIMEOUT)?;
     protocol::exchange(&mut stream, request)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{registry, transport::Client};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    /// Start a daemon for `actor` on a fresh pipe and wait until it answers.
+    fn daemon(label: &str, actor: &str) -> (PathBuf, Client) {
+        let path = PathBuf::from(format!(r"\\.\pipe\pe-test-{label}-{}", std::process::id()));
+        let mut service = Service::local();
+        service.actor = actor.into();
+        let (server, address) = (service.clone(), path.clone());
+        thread::spawn(move || listen(server, &address).unwrap());
+        let client = Client { service, socket: Some(path.clone()) };
+        let start = Instant::now();
+        while client.call("capabilities", json!({})).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the daemon never answered");
+            thread::sleep(Duration::from_millis(10));
+        }
+        (path, client)
+    }
+
+    #[test]
+    fn daemon_pipe_is_claimed_once_and_answers_the_shared_protocol() {
+        let (path, client) = daemon("protocol", "pipe-test");
+        let remote = client.call("capabilities", json!({})).unwrap();
+        assert_eq!(remote["actor"], "pipe-test");
+        assert_eq!(remote["schema"], *registry::DIGEST);
+        assert!(listen(Service::local(), &path).is_err(), "a live pipe name is never shared");
+        // Faults keep their structure across the stream.
+        let error = client.call("describe", json!({"name":"no.such"})).unwrap_err();
+        assert!(error.downcast_ref::<crate::error::Fault>().is_some());
+        // A client configured for another actor is refused by the daemon.
+        let mut stranger = Service::local();
+        stranger.actor = "stranger".into();
+        let other = Client { service: stranger, socket: Some(path.clone()) };
+        assert!(other.call("capabilities", json!({})).is_err());
+        let raw = json!({"api":world::ENGINE_API,"id":7,"actor":"pipe-test","op":"capabilities","args":{}});
+        assert_eq!(connect(&path, &raw).unwrap()["id"], 7);
+    }
+
+    #[test]
+    fn answers_larger_than_the_pipe_buffer_arrive_whole() {
+        let (_, client) = daemon("large", "pipe-large");
+        let expected = client.service.call("sdk.types", json!({})).unwrap();
+        assert!(expected.to_string().len() > BUFFER as usize, "use a larger answer");
+        assert_eq!(client.call("sdk.types", json!({})).unwrap(), expected);
+    }
+
+    #[test]
+    fn concurrent_callers_each_get_their_own_answer() {
+        let (path, client) = daemon("many", "pipe-many");
+        thread::scope(|scope| {
+            for caller in 0..protocol::CONNECTIONS / 2 {
+                let (path, client) = (&path, &client);
+                scope.spawn(move || {
+                    for turn in 0..20 {
+                        let id = format!("{caller}/{turn}");
+                        let request = json!({"api":world::ENGINE_API,"id":id,"actor":client.service.actor,
+                            "op":"capabilities","args":{}});
+                        assert_eq!(connect(path, &request).unwrap()["id"], id);
+                    }
+                });
+            }
+        });
+    }
+}

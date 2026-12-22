@@ -74,17 +74,14 @@ struct Workspace {
 }
 impl Workspace {
     fn init(args: &Value) -> Result<Value> {
-        let home = pack::root().canonicalize()?;
-        let project = Path::new(args.text("project")?).canonicalize()?;
+        let home = crate::project::canonical(pack::root())?;
+        let project = crate::project::canonical(args.text("project")?)?;
         let dir = PathBuf::from(args.text("path")?);
         ensure!(
             dir.is_absolute() && !dir.exists(),
             "choose a new absolute fork path"
         );
-        let parent = dir
-            .parent()
-            .context("expected parent folder")?
-            .canonicalize()?;
+        let parent = crate::project::canonical(dir.parent().context("expected parent folder")?)?;
         ensure!(
             !parent.starts_with(&project)
                 && (!parent.starts_with(&home) || parent.starts_with(home.join("target"))),
@@ -122,7 +119,7 @@ impl Workspace {
         work.status()
     }
     fn open(args: &Value) -> Result<Self> {
-        let dir = Path::new(args.text("path")?).canonicalize()?;
+        let dir = crate::project::canonical(args.text("path")?)?;
         let base: Baseline = json_file(path(&dir, "baseline.json")?)?;
         ensure!(base.schema == SCHEMA, "unsupported fork workspace");
         for k in [
@@ -178,7 +175,7 @@ impl Workspace {
         let manifest = self.verify(id)?;
         Ok(
             json!({"id":id,"source":manifest["source"],"projectHash":self.base.project,"pluginLock":self.base.plugin_lock,
-            "executable":rev.join("home/target/release/engine"),"home":rev.join("home"),
+            "executable":rev.join("home").join(build::HOST),"home":rev.join("home"),
             "project":rev.join("game"),"export":rev.join("game/dist/web"),
             "state":self.dir.join("sessions").join(id),"build":manifest["build"],
             "saveSchema":manifest["saveSchema"],"runtime":manifest["runtime"]}),
