@@ -37,6 +37,10 @@ Slot keys resolve in priority order: `"*"` (wildcard) < piece index (`"0"`..`"31
 | `roughness` | `[0, 1]` | Overrides the piece's roughness factor |
 | `metallic` | `[0, 1]` | Overrides the piece's metallic factor |
 | `wetness` | `[0, 1]` | Explicitly overrides surface wetness independent of global rain (`0` dries in rain, `1` makes surfaces glossy wet indoors) |
+| `coatWeight` | `[0, 1]` | Overrides the top clearcoat slab weight dynamically |
+| `coatRoughness` | `[0, 1]` | Overrides the top clearcoat slab roughness dynamically |
+| `sheenWeight` | `[0, 1]` | Overrides the fuzz / sheen slab weight dynamically |
+| `sheenRoughness` | `[0, 1]` | Overrides the fuzz / sheen slab roughness dynamically |
 | `uvOffset` | `[u, v]` in `[-1000, 1000]` | Adds a UV translation in tiled texture space (`v.uv * repeat * uvScale + uvOffset`) |
 | `uvScale` | `[su, sv]` in `[-1000, 1000]`, `\|s\| >= 1e-4` | Scales piece UVs on top of authored `repeat` |
 
@@ -62,6 +66,28 @@ const stage = {
 
 Each piece uses one family. Weight and layer roughness range from 0 to 1. Defaults are 1 and 0.18. The index of refraction `ior` ranges from 1 to 2.5, default 1.5. The shader uses this value for dielectric reflectance and, on glass, to [bend the view](lighting-depth.md#refraction) of the opaque scene behind it. Layer roughness blurs that view, and the glass colour tints it more along longer paths through the piece. Smooth glass also reflects the opaque scene around it. Retain PBR maps for variation within a surface. All families share one shader.
 glTF scalar `KHR_materials_clearcoat`, `KHR_materials_transmission` and `KHR_materials_ior` are read on import. Transmission takes precedence when both optical layers are active. The report warns about separate coat or transmission maps the importer cannot represent. Override or clear the layer using `settings.materials.<name>.shading` with the desired values or `null`.
+
+## Composable material slabs
+
+Beyond choosing one base `family`, `shading` accepts optional vertically stacked slabs that compose with energy conservation (`base -> sheen -> coat`), packed into the existing dynamic model delta table with zero extra texture or storage buffer bindings:
+
+```js
+const velvetCar = {
+  kind: "model", asset: "seat",
+  shading: {
+    family: "fabric", weight: 0.7, roughness: 0.55,
+    sheen: { weight: 0.65, roughness: 0.4, color: [0.9, 0.85, 0.7] },
+    coat: { weight: 0.85, roughness: 0.08, ior: 1.55, tint: [1.0, 0.25, 0.2], normalScale: 0.15 },
+    blendMask: { mode: "heightSlope", contrast: 0.8, slopeBias: 0.5, slopeSharpness: 0.8, heightBias: -0.1 },
+    displacementScale: 0.04, displacementFrequency: 6.0
+  }
+}
+```
+
+- **Top coat (`coat`)**: `{ weight, roughness, ior, tint?, normalScale? }` sits over any base family (`standard`, `fabric`, `skin`, `foliage`, `hair`). Underlying direct, indirect GI, diffuse tint, and specular lobes are attenuated by energy-conserving Fresnel transmittance `(1 - weight * F_coat) * mix(1, tint, weight)` before adding coat specular, reflections, and indirect G-buffer weights for separated SSR & SSGI. `normalScale` blends the coat normal from the smooth geometric normal (`0`) to the mapped base normal (`1`, default).
+- **Fuzz / sheen (`sheen`)**: `{ weight, roughness, color }` evaluates an Estevez & Kulla Charlie micro-fibre lobe over the base slab and beneath any top coat, attenuating underlying lobes by `1 - weight * max(color) * E_sheen(nv, roughness)` so total reflectance stays `<= 1.0`.
+- **Procedural & height-aware blend masks (`blendMask`)**: `{ mode, contrast, slopeBias, slopeSharpness, heightBias }` controls how a secondary material layer (`layerMap`) blends over the primary layer and composes cleanly with runtime `layerBlend` / `layerBlendOffset` overrides. Modes: `"scalar"`, `"height"` (hollows fill before ridges), `"slope"` (world-up normal `n.y` accumulation for snow/moss/dust), `"heightSlope"`, `"vertexR"` (vertex colour red channel without tinting primary albedo), and `"noise"` (world-space macro variation). Secondary layers with 4K virtual tiles stream and sample from the shared virtual tile cache alongside the primary layer with zero extra bindings.
+- **Self-shadowed steep POM & micro-displacement**: Standard-profile relief parallax refines the steep linear march with 4 binary bisection steps, fades height smoothly at grazing angles (`nv` horizon fade) and near the sub-pixel reach cutoff to prevent silhouette swimming, and evaluates soft horizon occlusion along the sun tangent vector. Opt-in normal-aligned vertex micro-displacement (`displacementScale` in `[0, 0.25]` m, optional `displacementFrequency` in `[0.5, 32]` cycles/m) offsets vertices identically across forward shading, `Equal` depth prepass, and shadow cascades without UV-seam cracks.
 
 ## Tiling and cutouts
 

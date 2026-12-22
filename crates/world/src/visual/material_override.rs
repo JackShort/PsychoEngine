@@ -48,6 +48,18 @@ pub struct MaterialOverride {
     /// Optional authored `RenderTarget` entity ID bound onto this material slot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub render_target: Option<String>,
+    /// Optional runtime override for top clearcoat slab weight in `[0, 1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coat_weight: Option<f32>,
+    /// Optional runtime override for top clearcoat slab roughness in `[0, 1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coat_roughness: Option<f32>,
+    /// Optional runtime override for fuzz / sheen slab weight in `[0, 1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheen_weight: Option<f32>,
+    /// Optional runtime override for fuzz / sheen slab roughness in `[0, 1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheen_roughness: Option<f32>,
 }
 
 /// Validates a material slot selector key (`"*"`, piece index `"0"`..`"31"`,
@@ -118,6 +130,10 @@ impl MaterialOverride {
             && self.uv_offset.is_none()
             && self.uv_scale.is_none()
             && self.render_target.is_none()
+            && self.coat_weight.is_none()
+            && self.coat_roughness.is_none()
+            && self.sheen_weight.is_none()
+            && self.sheen_roughness.is_none()
     }
 
     /// Strips `-0.0` to `+0.0` across all float fields for deterministic
@@ -163,6 +179,18 @@ impl MaterialOverride {
             for c in v {
                 strip_neg_zero(c);
             }
+        }
+        if let Some(v) = &mut self.coat_weight {
+            strip_neg_zero(v);
+        }
+        if let Some(v) = &mut self.coat_roughness {
+            strip_neg_zero(v);
+        }
+        if let Some(v) = &mut self.sheen_weight {
+            strip_neg_zero(v);
+        }
+        if let Some(v) = &mut self.sheen_roughness {
+            strip_neg_zero(v);
         }
     }
 
@@ -239,6 +267,26 @@ impl MaterialOverride {
                 ));
             }
         }
+        if let Some(v) = self.coat_weight {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("coatWeight must be finite in [0, 1]".into());
+            }
+        }
+        if let Some(v) = self.coat_roughness {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("coatRoughness must be finite in [0, 1]".into());
+            }
+        }
+        if let Some(v) = self.sheen_weight {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("sheenWeight must be finite in [0, 1]".into());
+            }
+        }
+        if let Some(v) = self.sheen_roughness {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("sheenRoughness must be finite in [0, 1]".into());
+            }
+        }
         Ok(())
     }
 
@@ -285,6 +333,18 @@ impl MaterialOverride {
         if patch.render_target.is_some() {
             self.render_target = patch.render_target.clone();
         }
+        if patch.coat_weight.is_some() {
+            self.coat_weight = patch.coat_weight;
+        }
+        if patch.coat_roughness.is_some() {
+            self.coat_roughness = patch.coat_roughness;
+        }
+        if patch.sheen_weight.is_some() {
+            self.sheen_weight = patch.sheen_weight;
+        }
+        if patch.sheen_roughness.is_some() {
+            self.sheen_roughness = patch.sheen_roughness;
+        }
     }
 
     /// Smoothly interpolates numeric fields from `old` to `self` at fraction `alpha`;
@@ -307,6 +367,10 @@ impl MaterialOverride {
             uv_offset: lerp_opt_arr(old.uv_offset, self.uv_offset, alpha),
             uv_scale: lerp_opt_arr(old.uv_scale, self.uv_scale, alpha),
             render_target: self.render_target.clone(),
+            coat_weight: lerp_opt_f32(old.coat_weight, self.coat_weight, alpha),
+            coat_roughness: lerp_opt_f32(old.coat_roughness, self.coat_roughness, alpha),
+            sheen_weight: lerp_opt_f32(old.sheen_weight, self.sheen_weight, alpha),
+            sheen_roughness: lerp_opt_f32(old.sheen_roughness, self.sheen_roughness, alpha),
         };
         out.canonicalize();
         out
@@ -450,6 +514,14 @@ pub struct MaterialOverridePatch {
     pub uv_scale: Option<Option<[f32; 2]>>,
     #[serde(default, deserialize_with = "deserialize_patch_field")]
     pub render_target: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub coat_weight: Option<Option<f32>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub coat_roughness: Option<Option<f32>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub sheen_weight: Option<Option<f32>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub sheen_roughness: Option<Option<f32>>,
 }
 
 impl MaterialOverridePatch {
@@ -502,6 +574,18 @@ impl MaterialOverridePatch {
         }
         if let Some(v) = self.render_target {
             target.render_target = v;
+        }
+        if let Some(v) = self.coat_weight {
+            target.coat_weight = v;
+        }
+        if let Some(v) = self.coat_roughness {
+            target.coat_roughness = v;
+        }
+        if let Some(v) = self.sheen_weight {
+            target.sheen_weight = v;
+        }
+        if let Some(v) = self.sheen_roughness {
+            target.sheen_roughness = v;
         }
         target.canonicalize();
         Ok(())
@@ -562,6 +646,10 @@ mod tests {
             uv_offset: Some([-0.0, 12.5]),
             uv_scale: Some([2.0, -1.0]),
             render_target: Some("cctv_cam-1".into()),
+            coat_weight: Some(0.75),
+            coat_roughness: Some(0.1),
+            sheen_weight: Some(0.45),
+            sheen_roughness: Some(0.6),
         };
         ok.validate().unwrap();
         assert!(!ok.is_empty());
@@ -608,6 +696,11 @@ mod tests {
             MaterialOverride { render_target: Some("".into()), ..Default::default() },
             MaterialOverride { render_target: Some("bad space".into()), ..Default::default() },
             MaterialOverride { render_target: Some("a".repeat(65)), ..Default::default() },
+            MaterialOverride { coat_weight: Some(-0.01), ..Default::default() },
+            MaterialOverride { coat_weight: Some(1.01), ..Default::default() },
+            MaterialOverride { coat_roughness: Some(f32::NAN), ..Default::default() },
+            MaterialOverride { sheen_weight: Some(1.5), ..Default::default() },
+            MaterialOverride { sheen_roughness: Some(-0.2), ..Default::default() },
         ];
         for bad in bad_cases {
             assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
@@ -699,6 +792,10 @@ mod tests {
             uv_offset: Some([0.0, 0.0]),
             uv_scale: Some([1.0, 1.0]),
             render_target: Some("cam_a".into()),
+            coat_weight: Some(0.0),
+            coat_roughness: Some(0.6),
+            sheen_weight: Some(0.2),
+            sheen_roughness: Some(0.8),
         };
         let cur = MaterialOverride {
             tint: Some([0.0, 0.5, 0.5]),
@@ -714,6 +811,10 @@ mod tests {
             uv_offset: Some([0.4, -0.2]),
             uv_scale: Some([3.0, 5.0]),
             render_target: Some("cam_b".into()),
+            coat_weight: Some(1.0),
+            coat_roughness: Some(0.2),
+            sheen_weight: Some(1.0),
+            sheen_roughness: Some(0.4),
         };
         let mid = cur.interpolated(&old, 0.25);
         assert_eq!(mid.tint, Some([0.75, 0.875, 0.875]));
@@ -729,6 +830,10 @@ mod tests {
         assert!((mid.uv_offset.unwrap()[1] - -0.05).abs() < 1e-6);
         assert_eq!(mid.uv_scale, Some([1.5, 2.0]));
         assert_eq!(mid.render_target.as_deref(), Some("cam_b"));
+        assert!((mid.coat_weight.unwrap() - 0.25).abs() < 1e-6);
+        assert!((mid.coat_roughness.unwrap() - 0.5).abs() < 1e-6);
+        assert!((mid.sheen_weight.unwrap() - 0.4).abs() < 1e-6);
+        assert!((mid.sheen_roughness.unwrap() - 0.7).abs() < 1e-6);
     }
 
     #[test]

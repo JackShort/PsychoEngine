@@ -215,12 +215,21 @@ fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
     if kind>=29u&&kind<64u{ return virtual_round(v.props.w,v.uv,span); }
     if kind<64u||kind>=192u{ return 0u; }
     let slot=kind-64u;
+    let far=role==1u||role==2u;
+    let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);
     if role==3u{
         let glow=virtual_round(v.props.w&255u,v.uv,span);
         if glow!=0u{ return glow; }
     }
-    let far=role==1u||role==2u;
-    let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);
+    // Virtual-tiled secondary layers: when the slot has a layered second
+    // material (`relief_link(slot) >> 16`) with 4K virtual tiles, emit tile
+    // feedback on alternating pixels (`role == 2` parallax-shifted, `role == 3`
+    // unshifted) so secondary layers stream seamlessly alongside the primary.
+    let second=(relief_link(slot)>>16u)&255u;
+    if second>0u&&(role==2u||role==3u){
+        let sec_tile=virtual_tile(second-1u,uv,ds,dt);
+        if sec_tile!=0u{ return sec_tile; }
+    }
     return virtual_tile(slot,uv,ds,dt);
 }
 fn virtual_request(v:Varying)->u32{

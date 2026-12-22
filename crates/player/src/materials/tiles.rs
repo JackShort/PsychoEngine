@@ -105,6 +105,10 @@ pub(crate) struct Residency {
     /// Per colour slot, its virtual relief map's slot. Feedback names only
     /// the colour map; the relief map wants the tile under it.
     companions: [Option<u32>; MAX_LAYERS],
+    /// Per colour slot, its virtual secondary material layer slot (`layerMap`)
+    /// when both layers stream virtual tiles, so the secondary layer stays
+    /// resident beside the primary layer with zero extra bindings.
+    second_companions: [Option<u32>; MAX_LAYERS],
     /// Per virtual slot, its relief height in metres, so the coverage test
     /// can also ask for the far end of the parallax shift.
     heights: [f32; MAX_LAYERS],
@@ -131,14 +135,26 @@ impl Residency {
             }
         }
         let mut companions = [None; MAX_LAYERS];
+        let mut second_companions = [None; MAX_LAYERS];
         let mut heights = [0f32; MAX_LAYERS];
         for layer in layers {
-            let (Some(colour), Some(relief)) = (layer.virtual_edge, layer.relief) else { continue };
-            let Some(e) = entries.get(relief as usize).copied().flatten() else { continue };
-            if e.edge <= colour && entries[layer.slot as usize].is_some() {
-                companions[layer.slot as usize] = Some(relief);
+            if let Some(colour) = layer.virtual_edge
+                && entries[layer.slot as usize].is_some()
+            {
+                if let Some(relief) = layer.relief
+                    && let Some(e) = entries.get(relief as usize).copied().flatten()
+                    && e.edge <= colour
+                {
+                    companions[layer.slot as usize] = Some(relief);
+                }
+                if let Some(second) = layer.layer
+                    && let Some(e) = entries.get(second as usize).copied().flatten()
+                    && e.edge <= colour
+                {
+                    second_companions[layer.slot as usize] = Some(second);
+                }
+                heights[layer.slot as usize] = layer.height.unwrap_or(0.).max(0.);
             }
-            heights[layer.slot as usize] = layer.height.unwrap_or(0.).max(0.);
         }
         Ok(Self {
             entries,
@@ -155,6 +171,7 @@ impl Residency {
             wanted: vec![],
             needed: HashSet::new(),
             companions,
+            second_companions,
             heights,
             frame: 0,
             stats: Stats::default(),
@@ -188,12 +205,12 @@ impl Residency {
                     let b = first + i;
                     if bits.get((b >> 5) as usize).is_some_and(|w| w & (1 << (b & 31)) != 0) {
                         self.want(&mut needed, slot as u32, level, i % count, i / count);
-                        if let Some(relief) = self.companions[slot] {
-                            // The relief map's grid at the same texel size: as
-                            // many levels finer as its edge is smaller.
-                            let shift = (e.edge / self.entries[relief as usize].map_or(e.edge, |r| r.edge)).ilog2();
+                        for companion in [self.companions[slot], self.second_companions[slot]].into_iter().flatten() {
+                            // Companion maps (relief and secondary layer) request the
+                            // tile at the same texel footprint: shifted up when coarser.
+                            let shift = (e.edge / self.entries[companion as usize].map_or(e.edge, |r| r.edge)).ilog2();
                             let up = shift.saturating_sub(level);
-                            self.want(&mut needed, relief, level.saturating_sub(shift), (i % count) >> up, (i / count) >> up);
+                            self.want(&mut needed, companion, level.saturating_sub(shift), (i % count) >> up, (i / count) >> up);
                         }
                     }
                 }
@@ -821,6 +838,26 @@ mod tests {
         assert_eq!(r.companions[0], None);
         let r = Residency::new(&[colour(0, 1024, 1), Layer { slot: 1, ..Default::default() }], 8).unwrap();
         assert_eq!(r.companions[0], None);
+    }
+
+    #[test]
+    fn a_virtual_secondary_layer_streams_tiles_alongside_its_primary_and_relief() {
+        let primary = Layer {
+            relief: Some(1),
+            layer: Some(2),
+            height: Some(0.015),
+            ..layer(0, 4096)
+        };
+        let mut r = Residency::new(&[primary, layer(1, 2048), layer(2, 4096)], 16).unwrap();
+        tick(&mut r, &[(0, 0, 5, 3)]);
+        // Primary (4K), relief (2K shifted by 1), and secondary layer (4K) all become wanted with ancestors.
+        assert!(r.needed.contains(&key(0, 0, 5, 3)));
+        assert!(r.needed.contains(&key(1, 0, 2, 1)));
+        assert!(r.needed.contains(&key(2, 0, 5, 3)));
+        assert!(r.needed.contains(&key(2, 1, 2, 1)));
+        assert!(r.needed.contains(&key(2, 2, 1, 0)));
+        let offered: Vec<_> = r.requests(|_| false).chunks(5).map(|p| p[0]).collect();
+        assert!(offered.contains(&0) && offered.contains(&1) && offered.contains(&2));
     }
 
     #[test]

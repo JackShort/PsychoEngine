@@ -88,6 +88,37 @@ pub fn link(layer: &Layer) -> u32 {
     (slot + 1).min(255) | steps << 8 | second
 }
 
+/// Decodes the relief map slot from a packed link word (inverse of [`link`]).
+pub fn relief_slot(word: u32) -> Option<u32> {
+    (word & 255).checked_sub(1)
+}
+
+/// Decodes the secondary material layer slot from a non-skin packed link word.
+/// Matches `(relief_link(slot) >> 16u) & 255u` in `main.wgsl` and `material_virtual.wgsl`.
+pub fn second_layer(word: u32) -> Option<u32> {
+    ((word >> 16) & 255).checked_sub(1)
+}
+
+/// Decodes the relief height range in metres from a non-skin packed link word.
+pub fn height_meters(word: u32) -> f32 {
+    ((word >> 8) & 255) as f32 * HEIGHT_STEP_M
+}
+
+/// Height-contrast blend weight matching `BlendMaskMode::Height` in `main.wgsl`:
+/// recessed valleys (`height` near 0) fill before ridges (`height` near 1).
+pub fn height_contrast_blend(drive: f32, height: f32, contrast: f32, height_bias: f32) -> f32 {
+    let c = contrast.clamp(0., 1.);
+    let edge = (1. - 0.96 * c).max(0.04);
+    let raw = drive.clamp(0., 1.) + height_bias.clamp(-1., 1.) * 0.5 + (drive - height) * (0.5 + 0.5 * c);
+    ((raw - 0.5) / edge + 0.5).clamp(0., 1.)
+}
+
+/// World-up normal slope mask matching `BlendMaskMode::Slope` in `main.wgsl`.
+pub fn slope_blend(normal_y: f32, slope_bias: f32, slope_sharpness: f32) -> f32 {
+    let slope_edge = (1. - 0.96 * slope_sharpness.clamp(0., 1.)).max(0.02);
+    ((normal_y - slope_bias.clamp(-1., 1.)) / slope_edge + 0.5).clamp(0., 1.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +162,29 @@ mod tests {
         let (mut color, mut response) = texel(1., 0., 1., [0., 0.], 0.);
         regions(&mut color, &mut response, [0.25, 1., 0.5, 2.]);
         assert_eq!((color, response), ([128, 255, 255, 128], [255, 128, 255, 255]));
+    }
+    #[test]
+    fn link_decoders_and_substrate_blend_helpers_match_shader_layout() {
+        let l = Layer {
+            relief: Some(4),
+            height: Some(0.015),
+            layer: Some(11),
+            layer_edge: Some([0.5, 0.75]),
+            ..Default::default()
+        };
+        let word = link(&l);
+        assert_eq!(relief_slot(word), Some(4));
+        assert_eq!(second_layer(word), Some(11));
+        assert!((height_meters(word) - 0.015).abs() < 1e-6);
+        assert_eq!(relief_slot(0), None);
+        assert_eq!(second_layer(0), None);
+        assert_eq!(height_meters(0), 0.0);
+
+        // Height-contrast favors hollows over peaks.
+        assert!(height_contrast_blend(0.5, 0.1, 0.8, 0.0) > 0.85);
+        assert!(height_contrast_blend(0.5, 0.9, 0.8, 0.0) < 0.15);
+        // World-up slope separates horizontal tops from vertical walls.
+        assert!(slope_blend(1.0, 0.5, 0.8) > 0.95);
+        assert!(slope_blend(0.0, 0.5, 0.8) < 0.05);
     }
 }

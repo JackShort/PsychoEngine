@@ -111,6 +111,8 @@ struct Varying{
    @location(8) vertex_mask:f32,
    @location(9) flow:vec3f,
    @location(10) tangent:vec4f,
+   @location(11) @interpolate(flat) slab:vec4u,
+   @location(12) blend_v:f32,
 }
 struct Pixel{
    @location(0) color:vec4f,
@@ -164,6 +166,8 @@ fn vs_main(v:Vertex,model:mat4x4f,old:mat4x4f,dye:vec4f,state:vec4f)->Varying{
     o.albedo=vec4f(rgb(v.color.rgb),v.color.a);
     o.uv=v.uv;o.props=vec4u(v.props.xyz,card_layer(v));o.dye=dye;o.data=state;
     o.vertex_mask=v.norm.w;
+    o.slab=vec4u(0u);
+    o.blend_v=v.color.r;
     return o;
 }
 const IDENTITY=mat4x4f(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);
@@ -340,6 +344,37 @@ fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
     }
     return point;
 }
+// Composable Substrate slab descriptor packed in `model_deltas` via bit 31 of
+// the morph header's word 2. Zero when unused (zero extra reads or bindings).
+const SLAB_FLAG:u32=0x80000000u;
+fn slab_for(refs:u32)->vec4u{
+    var row=refs>>8u;
+    /*OE_STREAM_MORPH*/
+    if row==0u{return vec4u(0u);}
+    let head=(row-1u)*4u;
+    let tag=model_deltas[head+2u];
+    if (tag&SLAB_FLAG)==0u{return vec4u(0u);}
+    let s=((tag&0x7fffffffu)-1u)*4u;
+    return vec4u(model_deltas[s],model_deltas[s+1u],model_deltas[s+2u],model_deltas[s+3u]);
+}
+fn unpack_slab_rgb5(bits:u32)->vec3f{
+    let s=vec3f(f32(bits&31u),f32((bits>>5u)&31u),f32((bits>>10u)&31u))*(1./31.);
+    return s*s;
+}
+// Opt-in normal-aligned micro-displacement shared identically across `visual`,
+// `visual_depth`, `visual_near`, and `visual_far` so silhouettes and shadow
+// cascades match bit-for-bit without cracks across UV seams.
+fn slab_displacement(local_p:vec3f,world_n:vec3f,slab:vec4u)->vec3f{
+    let scale_bits=slab.w&2047u;
+    if scale_bits==0u{return vec3f(0.);}
+    let scale=f32(scale_bits)*(.25/2047.);
+    let freq=f32(((slab.w>>11u)&63u)+1u)*.5;
+    let q=local_p*freq;
+    let w0=sin(q.x*TAU)*cos(q.z*TAU)+.5*sin((q.y*1.31+q.x*.73)*TAU);
+    let w1=.35*sin((q.x*2.17-q.z*1.83)*TAU)*cos((q.y*1.91+q.z*1.47)*TAU);
+    let h=sat(.5+.33*(w0+w1));
+    return normalize(world_n+vec3f(1e-20))*(h*scale);
+}
 fn affine(x:vec4f,y:vec4f,z:vec4f)->mat4x4f{
     return transpose(mat4x4f(x,y,z,vec4f(0.,0.,0.,1.)));
 }
@@ -450,8 +485,11 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
     let shape=morph_vertex(v,instance.refs.w,index);
-    let rest_p=(m*vec4f(shape.point,1.)).xyz;
-    let rest_old=(old*vec4f(shape.previous,1.)).xyz;
+    let slab=slab_for(instance.refs.w);
+    let disp_n=transform_normal(m,v.norm.xyz);
+    let old_disp_n=transform_normal(old,v.norm.xyz);
+    let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
+    let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
     o.p=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
     o.pos=f.clip*vec4f(o.p,1.);
     let old_p=rest_old+model_wind(rest_old,old[3].xyz,v.norm.w,instance.refs.z,f.view.w);
@@ -473,7 +511,11 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    o.albedo=instance.tint*vec4f(rgb(v.color.rgb),select(v.color.a,1.,mask));
+    o.slab=slab;
+    o.blend_v=v.color.r;
+    let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
+    let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
+    o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
     o.dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
     o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),u32(round(sat(instance.response.y)*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
@@ -504,7 +546,9 @@ struct DepthPoint{
     let instance=model_instances[inst];
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
-    let rest_p=(m*vec4f(point,1.)).xyz;
+    let slab=slab_for(instance.refs.w);
+    let disp_n=transform_normal(m,v.norm.xyz);
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
     /*OE_STREAM_DEPTH*/
     let rtt_tag=instance.refs.x&0x00ffffffu;
@@ -529,7 +573,9 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
         let cosine=abs(dot(normal,f.sun.xyz));
         tint_alpha*=pane_alpha(layer,cosine);
     }
-    let rest_p=(m*vec4f(shape.point,1.)).xyz;
+    let slab=slab_for(instance.refs.w);
+    let disp_n=transform_normal(m,v.norm.xyz);
+    let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let swayed=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
@@ -1113,8 +1159,8 @@ struct Detail{
     blend:f32,      // share of the second layer over the first
     layer:u32,      // the second layer's slot
 }
-// Height is 1 at the top of the relief. Step down the view until the ray
-// passes under it, then interpolate the last step.
+// Height is 1 at the top of the relief. Steep POM linear march followed by
+// 4-step binary bisection refines steep cliffs without stair-step banding.
 fn parallax_search(slot:u32,uv:vec2f,shift:vec2f,lod:f32,steps:f32)->vec3f{
     let step=1./steps;
     var depth=0.;
@@ -1127,24 +1173,87 @@ fn parallax_search(slot:u32,uv:vec2f,shift:vec2f,lod:f32,steps:f32)->vec3f{
         depth+=step;
         gap=1.-surface_color(slot,uv+shift*depth,lod).a;
     }
+    var lo=last_depth;
+    var hi=min(depth,1.);
+    if gap<=depth&&hi>lo{
+        for(var b=0;b<4;b++){
+            let mid=.5*(lo+hi);
+            let h=1.-surface_color(slot,uv+shift*mid,lod).a;
+            if h>mid{lo=mid;}else{hi=mid;}
+        }
+        let t=.5*(lo+hi);
+        return vec3f(uv+shift*t,t);
+    }
     let after=gap-depth;
     let t=mix(last_depth,depth,sat(last_gap/max(1e-5,last_gap-after)));
     return vec3f(uv+shift*t,t);
 }
-// Shadow the point at `depth` by relief between it and the sun, softly:
-// the higher the relief rises over the ray, and the nearer, the darker.
-fn parallax_shadow(slot:u32,uv:vec2f,rise:vec2f,depth:f32,lod:f32)->f32{
+// Self-shadowed steep POM: horizon occlusion along the dominant light tangent
+// vector with proximity-weighted soft penumbra and grazing terminator fade.
+fn parallax_shadow(slot:u32,uv:vec2f,rise:vec2f,depth:f32,lod:f32,toward:f32)->f32{
     var over=0.;
-    for(var k=1.;k<=PARALLAX_STEPS.z;k+=1.){
-        let s=depth*k/PARALLAX_STEPS.z;
+    let n_steps=PARALLAX_STEPS.z;
+    for(var k=1.;k<=n_steps;k+=1.){
+        let s=depth*k/n_steps;
         let ray=1.-depth+s;
-        over=max(over,(surface_color(slot,uv+rise*s,lod).a-ray)*(1.-k/(PARALLAX_STEPS.z+1.)));
+        let sample_h=surface_color(slot,uv+rise*s,lod).a;
+        let diff=max(0.,sample_h-ray);
+        let horizon=diff/max(s,.12);
+        let penumbra=1.-k/(n_steps+1.);
+        over=max(over,max(diff*4.,horizon*.55)*penumbra);
     }
-    return 1.-sat(over*4.);
+    let grazing=smoothstep(.02,.18,toward);
+    return 1.-sat(over)*grazing;
+}
+// Procedural and height-aware blend mask matching `world::shading::BlendMask::evaluate`.
+fn eval_blend_mask(slab_z:u32,mask_map:f32,h:f32,ny:f32,vertex_r:f32,world_p:vec3f,blend_byte:u32,blend_weight_mode:bool)->f32{
+    let mode=slab_z&7u;
+    let contrast=f32((slab_z>>3u)&127u)*(1./127.);
+    let slope_bias=f32((slab_z>>10u)&127u)*(2./127.)-1.;
+    let slope_sharp=f32((slab_z>>17u)&127u)*(1./127.);
+    let height_bias=f32((slab_z>>24u)&127u)*(2./127.)-1.;
+    let edge=max(.04,1.-.96*contrast);
+    let slope_edge=max(.02,1.-.96*slope_sharp);
+    let has_ov=blend_byte!=0u;
+    let ov_weight=select(1.,f32(blend_byte-1u)/254.,has_ov&&blend_weight_mode);
+    let ov_offset=select(0.,(f32(blend_byte)-128.)/127.,has_ov&&!blend_weight_mode);
+    if mode==0u{
+        if has_ov&&blend_weight_mode{return ov_weight;}
+        let m=sat(mask_map+ov_offset);
+        return sat((m+height_bias*.5-.5)/edge+.5);
+    }
+    if mode==1u{
+        let drive=select(sat(mask_map+ov_offset),ov_weight,has_ov&&blend_weight_mode);
+        let raw=drive+height_bias*.5+(drive-h)*(.5+.5*contrast);
+        return sat((raw-.5)/edge+.5);
+    }
+    if mode==2u{
+        let sf=sat((ny-slope_bias)/slope_edge+.5);
+        let raw=select(sat(sf+ov_offset),sf*ov_weight,has_ov&&blend_weight_mode);
+        return sat((raw-.5)/edge+.5);
+    }
+    if mode==3u{
+        let sf=sat((ny-slope_bias)/slope_edge+.5);
+        let cov=select(sat(.5+height_bias*.5+ov_offset),ov_weight,has_ov&&blend_weight_mode);
+        let raw=cov+(cov-h)*(.5+.5*contrast);
+        return sat((raw-.5)/edge+.5)*sf;
+    }
+    if mode==4u{
+        let drive=select(sat(vertex_r+ov_offset),sat(vertex_r)*ov_weight,has_ov&&blend_weight_mode);
+        let raw=drive+height_bias*.5+(drive-h)*(.5*contrast);
+        return sat((raw-.5)/edge+.5);
+    }
+    let np=world_p*.75;
+    let n0=noise(np.xz+vec2f(np.y*.37,-np.y*.29));
+    let n1=noise(np.xz*2.13+vec2f(17.3+np.y*.81,9.7-np.y*.63));
+    let mn=sat(n0*.65+n1*.35);
+    let drive=select(sat(mn+ov_offset),sat(mn+(ov_weight-.5)*2.),has_ov&&blend_weight_mode);
+    let raw=drive+height_bias*.5+(drive-h)*(.35*contrast);
+    return sat((raw-.5)/edge+.5);
 }
 // `gn` is the surface's own normal, `bend_x` and `bend_y` how it turns
 // across the pixel, and `px` the reciprocal clip W.
-fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool)->Detail{
+fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,px:f32,blend_byte:u32,blend_weight_mode:bool,world_p:vec3f,vertex_r:f32,slab_z:u32)->Detail{
     var out=Detail(uv0,1.,1.,vec4f(0.),0.,0.,0.,gn,0.,0u);
     let features=f.shading.x;
     // How u and v change along the surface, in units per metre.
@@ -1199,12 +1308,15 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     let height=f32((link>>8u)&255u)*HEIGHT_STEP_M;
     let nv=dot(V,gn);
     if height>0.&&nv>0.&&(features&SHADE_PARALLAX)!=0u&&layer.family!=7u{
-        // The texture moves by `shift` where the ray reaches the bottom of
-        // the relief. A grazing view moves it no further than at 78°.
-        let tilt=max(nv,.2);
-        let shift=-vec2f(dot(gu,V),dot(gv,V))*height/tilt;
-        let reach=sqrt(max(0.,1.-nv*nv))/tilt*height*f.lens.x*px;
-        if reach>=PARALLAX_PIXELS{
+        // Grazing-angle horizon fade prevents stretching/swimming near silhouettes.
+        let horizon_fade=smoothstep(.06,.32,nv);
+        let eff_height=height*horizon_fade;
+        let tilt=max(nv,.22);
+        let reach=sqrt(max(0.,1.-nv*nv))/tilt*eff_height*f.lens.x*px;
+        var hit_depth=-1.;
+        if reach>=PARALLAX_PIXELS&&eff_height>0.{
+            let reach_fade=smoothstep(PARALLAX_PIXELS,PARALLAX_PIXELS*2.5,reach);
+            let shift=-vec2f(dot(gu,V),dot(gv,V))*(eff_height*reach_fade)/tilt;
             if f.settings.x==1u{
                 // Compact: one step, limited to the relief's own height.
                 out.uv=uv0+shift*tilt*(1.-surface_color(relief,uv0,lod).a);
@@ -1212,10 +1324,24 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
                 let steps=clamp(min(mix(PARALLAX_STEPS.x,PARALLAX_STEPS.y,1.-nv),reach),PARALLAX_STEPS.x,PARALLAX_STEPS.y);
                 let hit=parallax_search(relief,uv0,shift,lod,round(steps));
                 out.uv=hit.xy;
-                let toward=dot(f.sun.xyz,gn);
-                if toward>0.&&hit.z>0.{
-                    let rise=vec2f(dot(gu,f.sun.xyz),dot(gv,f.sun.xyz))*height/max(toward,.2);
-                    out.shadow=parallax_shadow(relief,hit.xy,rise,hit.z,lod);
+                hit_depth=hit.z;
+            }
+        }
+        // Self-shadowed steep POM along the dominant light tangent vector:
+        // evaluates both for view-shifted POM hits and straight-on closeups
+        // where view shift is tiny yet an oblique sun still casts relief shadows.
+        if f.settings.x!=1u&&eff_height>0.{
+            let toward=dot(f.sun.xyz,gn);
+            if toward>0.{
+                let sun_tilt=max(toward,.16);
+                let sun_reach=sqrt(max(0.,1.-toward*toward))/sun_tilt*eff_height*f.lens.x*px;
+                if sun_reach>=PARALLAX_PIXELS{
+                    let depth=select(1.-surface_color(relief,out.uv,lod).a,hit_depth,hit_depth>=0.);
+                    if depth>0.{
+                        let s_fade=smoothstep(PARALLAX_PIXELS,PARALLAX_PIXELS*2.5,sun_reach);
+                        let rise=vec2f(dot(gu,f.sun.xyz),dot(gv,f.sun.xyz))*(eff_height*s_fade)/sun_tilt;
+                        out.shadow=parallax_shadow(relief,out.uv,rise,depth,lod,toward);
+                    }
                 }
             }
         }
@@ -1231,13 +1357,14 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
     }
     let second=(link>>16u)&255u;
     if second>0u&&(features&SHADE_LAYER_BLEND)!=0u&&surfaces.layer[second-1u].x>0.{
-        // The mask places the second layer. Its edge reaches into hollows
-        // before it covers what stands above them, as far as `follow` says.
-        let follow=f32((link>>24u)&15u)/15.;
-        let edge=1.-.98*f32(link>>28u)/15.;
-        if blend_byte!=0u&&blend_weight_mode{
+        if (slab_z&SLAB_FLAG)!=0u{
+            out.blend=eval_blend_mask(slab_z,held.base.g,held.alpha,gn.y,vertex_r,world_p,blend_byte,blend_weight_mode);
+        }else if blend_byte!=0u&&blend_weight_mode{
             out.blend=f32(blend_byte-1u)/254.;
         }else{
+            // Legacy mask path: reaches into hollows before ridges as far as `follow` says.
+            let follow=f32((link>>24u)&15u)/15.;
+            let edge=1.-.98*f32(link>>28u)/15.;
             var mask=held.base.g;
             if blend_byte!=0u{
                 mask=sat(mask+(f32(blend_byte)-128.)/127.);
@@ -1511,7 +1638,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    var veil=1.;
    var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
    if deep&&model_slot&&kind<192u{
-       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode);
+       detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z);
        ao*=detail.occlusion;
    }
    let uv=detail.uv;
@@ -1671,6 +1798,30 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        }
    }
    return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach);
+}
+// Estevez & Kulla (2017) Charlie micro-fibre sheen NDF + smooth visibility
+// and analytic directional albedo matching `world::shading::SheenSlab`.
+fn sheen_albedo(nv:f32,r:f32)->f32{
+    let x=1.-sat(nv);
+    let rc=sat(r);
+    let p=1.5+3.5*(1.-rc);
+    let base=.02+.18*rc*rc;
+    let edge=.35+.38*rc;
+    return clamp(base+(edge-base)*pow(max(x,1e-5),p),0.,.95);
+}
+fn charlie_brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32)->f32{
+    let nl=sat(dot(n,l));
+    if nl<=0.{return 0.;}
+    let nv=sat(dot(n,v));
+    let h=(v+l)*inverseSqrt(max(1e-6,dot(v+l,v+l)));
+    let nh=sat(dot(n,h));
+    let r=sat(rough);
+    let alpha=max(.02,r*r);
+    let inv_r=1./alpha;
+    let sin2_h=max(1.-nh*nh,.0078125);
+    let d=(2.+inv_r)*pow(sin2_h,.5*inv_r)/(2.*PI);
+    let vis=.25/max(.05,nv+nl-nv*nl);
+    return min(4.,d*vis*nl);
 }
 fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
    let V=s.V;let dist=s.dist;let kind=s.kind;
@@ -1869,51 +2020,12 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    var spec_weight=split*ao*spec_scale;
    var ambient_spec=spec_weight*env_ref;
    var spec=brdf*spec_scale+ambient_spec;
-   // Thin layers are evaluated in the lighting pass. Their contributions
-   // stay separate in the direct, indirect and specular diagnostics.
-   // A clearcoat, or the cornea over an eye: a sharp lobe on the eye's own
-   // normal, whose highlight the iris beneath it does not repeat.
-   var coat=layer;
-   var coat_n=n;
-   var coat_nv=nv;
-   var coat_mirror=mirror;
-   var coat_var=spec_var;
-   if detail.cornea>0.{
-       // The cornea lies on the eyeball, smooth under the iris's normal.
-       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
-       coat=Coating(1u,detail.cornea,.02,layer.reflectance);
-       coat_n=gn;
-       coat_nv=sat(dot(gn,V));
-       coat_mirror=reflect(-V,gn);
-       spec*=1.-detail.iris;
-       ambient_spec*=1.-detail.iris;
-       spec_weight*=1.-detail.iris;
-   }
-   if model_slot&&coat.family==1u {
-       lobe_axis.w=0.;
-       let coat_r=sqrt(clamp(coat.rough*coat.rough+min(2.*coat_var,.18),.0016,1.));
-       let coat_f=coat.reflectance+(1.-coat.reflectance)*pow(1.-coat_nv,5.);
-       let beneath=1.-coat.weight*coat_f;
-       var sky_coat=far_env;
-       if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
-       // A cornea mirrors windows and lights as the catchlights that make an
-       // eye look alive. Its Fresnel weight is too small for the faint
-       // reflection cut, so it always traces; eyes cover few pixels.
-       let coat_traced=traced_environment(v.p,gn,coat_mirror,coat_r,v.pos.xy,select(coat_f*coat.weight,1.,detail.cornea>0.));
-       let coat_env=coat_traced+local_environment(v.p,coat_mirror,coat_r)*(1.-coat_traced.a);
-       sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
-       var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat.reflectance));
-       if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat.reflectance));}
-       let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat.reflectance),coat_r)*sun*shade;
-       let coat_floor=select(0.,base_irrad*sat(coat_r*2.),f.settings.z==0u);
-       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat.reflectance),coat_r,0u,skin,coat_r,coat_r,strand,base,coat,1.,coat_floor,v.pos.xy).surface;
-       direct*=beneath;
-       gi*=beneath;
-       diffuse_tint*=beneath;
-       spec=spec*beneath+coat.weight*(highlight+lamps.glossy+sky_coat*coat_weight*ao);
-       ambient_spec=ambient_spec*beneath+coat.weight*sky_coat*coat_weight*ao;
-       spec_weight=spec_weight*beneath+coat.weight*coat_weight*ao;
-   }else if model_slot&&layer.family==2u{
+   // Composable Substrate vertical slab composition:
+   //   Stage 1: Base slab family (Glass, Skin, Hair, legacy Fabric, Standard/Foliage)
+   //   Stage 2: Optional fuzz / sheen slab (`SheenSlab`) attenuating base energy-conservingly
+   //   Stage 3: Optional top clearcoat slab (`CoatSlab`, Eye cornea, or legacy Clearcoat)
+   //            attenuating (base + sheen) by `(1 - w * F_coat) * mix(1, tint, w)`
+   if model_slot&&layer.family==2u{
        // The transparent pipeline uses straight alpha. Preserve the
        // reflected lobe as the destination shows through at grazing angles.
        let pane=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),V)));
@@ -1955,6 +2067,88 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
        spec_weight=spec_weight*(1.-.5*layer.weight);
        direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
+   }
+   // Stage 2: Composable Charlie fuzz / sheen slab (`SheenSlab`).
+   let sheen_w=select(0.,f32(v.slab.y&255u)*(1./255.),model_slot);
+   if sheen_w>0.{
+       let sheen_r=f32((v.slab.y>>8u)&255u)*(1./255.);
+       let sheen_col=unpack_slab_rgb5(v.slab.w>>17u);
+       let e_sheen=sheen_albedo(nv,sheen_r);
+       let max_sc=max(sheen_col.r,max(sheen_col.g,sheen_col.b));
+       let sheen_t=sat(1.-sheen_w*max_sc*e_sheen);
+       direct*=sheen_t;
+       gi*=sheen_t;
+       diffuse_tint*=sheen_t;
+       spec*=sheen_t;
+       ambient_spec*=sheen_t;
+       spec_weight*=sheen_t;
+       let charlie_sun=charlie_brdf(n,V,f.sun.xyz,sheen_r)*sun*shade;
+       let local_sheen=local.diffuse*(e_sheen*.31831);
+       let sheen_gi_w=sheen_col*(sheen_w*e_sheen*ao);
+       spec+=sheen_col*(sheen_w*(charlie_sun+local_sheen));
+       gi+=sheen_gi_w*bounce;
+       diffuse_tint+=sheen_gi_w;
+   }
+   // Stage 3: Composable top dielectric clearcoat slab (Eye cornea, explicit
+   // `CoatSlab` over any base family, or legacy `Family::Clearcoat`).
+   var has_coat=false;
+   var coat_w=0.;
+   var coat_r_base=.18;
+   var coat_f0=.04;
+   var coat_tint=vec3f(1.);
+   var coat_n=n;
+   var coat_var=spec_var;
+   if detail.cornea>0.{
+       has_coat=true;
+       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
+       coat_w=detail.cornea;
+       coat_r_base=.02;
+       coat_f0=layer.reflectance;
+       coat_n=gn;
+       spec*=1.-detail.iris;
+       ambient_spec*=1.-detail.iris;
+       spec_weight*=1.-detail.iris;
+   }else if model_slot&&((v.slab.x&255u)>0u){
+       has_coat=true;
+       coat_w=f32(v.slab.x&255u)*(1./255.);
+       coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
+       let coat_ior=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
+       coat_f0=sq((coat_ior-1.)/(coat_ior+1.));
+       let n_scale=f32((v.slab.x>>24u)&255u)*(1./255.);
+       coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
+       coat_n=normalize(mix(gn,n,n_scale)+vec3f(1e-20));
+       coat_var=mix(.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y)),spec_var,n_scale);
+   }else if model_slot&&layer.family==1u{
+       has_coat=true;
+       coat_w=layer.weight;
+       coat_r_base=layer.rough;
+       coat_f0=layer.reflectance;
+   }
+   if has_coat{
+       lobe_axis.w=0.;
+       let coat_nv=sat(dot(coat_n,V));
+       let coat_mirror=reflect(-V,coat_n);
+       let coat_r=sqrt(clamp(coat_r_base*coat_r_base+min(2.*coat_var,.18),.0016,1.));
+       let coat_f=coat_f0+(1.-coat_f0)*pow(1.-coat_nv,5.);
+       let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
+       var sky_coat=far_env;
+       if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
+       let coat_traced=traced_environment(v.p,gn,coat_mirror,coat_r,v.pos.xy,select(coat_f*coat_w,1.,detail.cornea>0.));
+       let coat_env=coat_traced+local_environment(v.p,coat_mirror,coat_r)*(1.-coat_traced.a);
+       sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
+       var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
+       if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat_f0));}
+       let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
+       let coat_floor=select(0.,base_irrad*sat(coat_r*2.),f.settings.z==0u);
+       let coat_proxy=Coating(1u,coat_w,coat_r_base,coat_f0);
+       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat_f0),coat_r,0u,skin,coat_r,coat_r,strand,base,coat_proxy,1.,coat_floor,v.pos.xy).surface;
+       let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
+       direct*=beneath;
+       gi*=beneath;
+       diffuse_tint*=beneath;
+       spec=spec*beneath+coat_w*(highlight+lamps.glossy)+coat_env_spec;
+       ambient_spec=ambient_spec*beneath+coat_env_spec;
+       spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
    }
    var glow=vec3f(0.);
    if model_slot&&!lightmapped{
@@ -2023,7 +2217,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
       // skin, hair, sheen, foliage, bake or scaled reflection. Then the
       // share of the reflection that traced hits and box probes replace.
       case 24u:{
-         let layered=coat.family==1u||layer.family==2u||layer.family==5u||flesh||hair;
+         let layered=has_coat||sheen_w>0.||layer.family==2u||layer.family==5u||flesh||hair;
          let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||kind==15u);
          c=vec3f(select(0.,1.,modelled),local_env.a,0.);
       }
@@ -2047,7 +2241,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    // Screen reflections are sharp. Rough models use the prefiltered sky.
    var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
    if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
-   if coat.family==1u{reflection=max(reflection,.44*coat.weight*(1.-smoothstep(.075,.29,coat.rough)));}
+   if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
    if flesh{reflection*=layer.rough;}
    o.motion=vec4f(velocity,reactive,reflection);
    /*OE_NORMAL_OUT*/
@@ -2142,6 +2336,8 @@ struct VisPixel{
    v.vertex_mask=1.;
    v.flow=vec3f(0.);
    v.tangent=tangent;
+   v.slab=vec4u(0u);
+   v.blend_v=vcol.r;
 
    let shaded=shade_vis_surface(v,dx,dy,ds,dt);
    var out:VisPixel;

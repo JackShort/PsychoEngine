@@ -729,6 +729,7 @@ struct Stats {
     shared_palettes: usize,
     morph_controls: usize,
     morph_parts: usize,
+    slab_rows: usize,
     missing_clips: usize,
     omitted_proxies: usize,
     fades: usize,
@@ -797,6 +798,8 @@ struct Planner {
     has_wind: bool,
     /// Per colour map slot, the slot of its relief map.
     relief: [Option<u32>; material::MAX_LAYERS],
+    /// Per colour map slot, the slot of its secondary layered material (`layerMap`).
+    second_layer: [Option<u32>; material::MAX_LAYERS],
     /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..4) for dynamic per-slot overrides.
     rtt_slots: BTreeMap<String, u32>,
 }
@@ -900,6 +903,7 @@ impl Planner {
         }
         let mut coverage = [1.; material::MAX_LAYERS];
         let mut relief = [None; material::MAX_LAYERS];
+        let mut second_layer = [None; material::MAX_LAYERS];
         for layer in &manifest.materials {
             if let Some(r) = layer.relief {
                 if !manifest.materials.iter().any(|m| m.slot == r) {
@@ -907,12 +911,40 @@ impl Planner {
                 }
                 *relief.get_mut(layer.slot as usize).ok_or("invalid material slot")? = Some(r);
             }
+            if let Some(sec) = layer.layer
+                && manifest.materials.iter().any(|m| m.slot == sec)
+            {
+                *second_layer.get_mut(layer.slot as usize).ok_or("invalid material slot")? = Some(sec);
+            }
             if let Some(mean) = layer.coverage {
                 if !(0.0..=1.).contains(&mean) { return Err("invalid material coverage".into()); }
                 *coverage.get_mut(layer.slot as usize).ok_or("invalid material slot")? = mean;
             }
         }
-        let mut morphs=MorphRows::new(catalog);
+        let mut morphs = MorphRows::new(catalog);
+        // Reserve space in the dynamic delta prefix for composable Substrate
+        // slab rows (2 rows max per piece: header + 128-bit slab descriptor).
+        // When morphs exist and no piece statically declares slabs, preserve
+        // exact legacy morph row offsets.
+        let mut total_pieces = 0usize;
+        let mut static_slab_pieces = 0usize;
+        for root in &roots {
+            for part in &root.parts {
+                for piece in &catalog.models[part.slot].pieces {
+                    total_pieces += 1;
+                    let s = part.finish.shading.or(piece.material.shading).unwrap_or_default();
+                    if s.has_slab() {
+                        static_slab_pieces += 1;
+                    }
+                }
+            }
+        }
+        let slab_capacity = if morphs.capacity == 0 {
+            total_pieces * 2
+        } else {
+            static_slab_pieces * 2
+        };
+        morphs.capacity += slab_capacity;
         streams.reserve(&mut morphs)?;
         Ok(Self {
             jobs,
@@ -959,6 +991,7 @@ impl Planner {
             wind_clock: 0.,
             has_wind: false,
             relief,
+            second_layer,
             rtt_slots: rtt_slots.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
         })
     }
@@ -1166,6 +1199,11 @@ impl Planner {
                             aabb.hi += Vec3::splat(reach);
                         }
                     }
+                    let piece_shading = part.finish.shading.or(piece.material.shading).unwrap_or_default();
+                    if let Some(disp) = piece_shading.displacement_scale.filter(|&d| d > 0.) {
+                        aabb.lo -= Vec3::splat(disp);
+                        aabb.hi += Vec3::splat(disp);
+                    }
                     current.push((matrix, aabb, offset));
                     bounds.union(aabb);
                 }
@@ -1369,7 +1407,48 @@ impl Planner {
                         eff_layer_blend,
                         eff_layer_blend_offset,
                     );
-                    let shading = part.finish.shading.or(response.shading).unwrap_or_default();
+                    let mut shading = part.finish.shading.or(response.shading).unwrap_or_default();
+                    if let Some(ov) = &piece_override {
+                        if ov.coat_weight.is_some() || ov.coat_roughness.is_some() {
+                            if let Some(coat) = &mut shading.coat {
+                                if let Some(w) = ov.coat_weight {
+                                    coat.weight = w.clamp(0., 1.);
+                                }
+                                if let Some(r) = ov.coat_roughness {
+                                    coat.roughness = r.clamp(0., 1.);
+                                }
+                            } else if shading.family == world::shading::Family::Clearcoat {
+                                if let Some(w) = ov.coat_weight {
+                                    shading.weight = w.clamp(0., 1.);
+                                }
+                                if let Some(r) = ov.coat_roughness {
+                                    shading.roughness = r.clamp(0., 1.);
+                                }
+                            } else if let Some(w) = ov.coat_weight.filter(|&w| w > 0.) {
+                                shading.coat = Some(world::shading::CoatSlab {
+                                    weight: w.clamp(0., 1.),
+                                    roughness: ov.coat_roughness.unwrap_or(0.12).clamp(0., 1.),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        if ov.sheen_weight.is_some() || ov.sheen_roughness.is_some() {
+                            if let Some(sheen) = &mut shading.sheen {
+                                if let Some(w) = ov.sheen_weight {
+                                    sheen.weight = w.clamp(0., 1.);
+                                }
+                                if let Some(r) = ov.sheen_roughness {
+                                    sheen.roughness = r.clamp(0., 1.);
+                                }
+                            } else if let Some(w) = ov.sheen_weight.filter(|&w| w > 0.) {
+                                shading.sheen = Some(world::shading::SheenSlab {
+                                    weight: w.clamp(0., 1.),
+                                    roughness: ov.sheen_roughness.unwrap_or(0.5).clamp(0., 1.),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
                     let transmission=shading.transmission();
                     let piece_tint = piece_override
                         .as_ref()
@@ -1534,6 +1613,7 @@ impl Planner {
                         continue;
                     }
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
+                    let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
                     if piece_visible {
                         self.demand.include(b, travel, opacity, response.texture,
                             if eff_rtt_slot.is_some() {
@@ -1541,15 +1621,16 @@ impl Planner {
                             } else {
                                 response.emissive_map.filter(|_| glow.max_element() > 0.)
                             });
-                        // A relief map is read where its colour map is.
+                        // Relief and secondary layered maps are read where their colour map is.
                         self.demand.include(b, travel, opacity, relief, None);
+                        self.demand.include(b, travel, opacity, second, None);
                     }
                     let joints = piece
                         .skin
                         .map_or(0, |k| (joint_base + part.pose.starts[k] + 1) as u32);
                     let repeat =
                         part.finish.repeat * if part.imported { response.repeat } else { 1. };
-                    let morph = if let Some(shapes) = &gpu.volume[i].shapes {
+                    let mut morph = if let Some(shapes) = &gpu.volume[i].shapes {
                         let now = part.pose.weights(piece.node);
                         let previous = if reset {
                             now
@@ -1560,7 +1641,28 @@ impl Planner {
                     } else {
                         0
                     };
-                    self.stats.morph_parts += usize::from(morph != 0);
+                    let has_morph = morph != 0;
+                    self.stats.morph_parts += usize::from(has_morph);
+                    let slab_words = shading.pack_slab();
+                    let has_slab = shading.has_slab();
+                    if has_slab {
+                        if has_morph {
+                            if self.morphs.rows.len() < self.morphs.capacity {
+                                let head = ((morph >> 8) - 1) as usize;
+                                let slab_row = self.morphs.rows.len();
+                                self.morphs.rows.push(slab_words);
+                                self.morphs.rows[head][2] = 0x8000_0000 | (slab_row as u32 + 1);
+                                self.stats.slab_rows += 1;
+                            }
+                        } else if self.morphs.rows.len() + 2 <= self.morphs.capacity {
+                            let head = self.morphs.rows.len();
+                            let slab_row = head + 1;
+                            self.morphs.rows.push([0, 0, 0x8000_0000 | (slab_row as u32 + 1), 0]);
+                            self.morphs.rows.push(slab_words);
+                            morph = ((head as u32) + 1) << 8;
+                            self.stats.slab_rows += 2;
+                        }
+                    }
                     let meta=self.streams.write(&mut self.morphs,binding,
                         if part.high{gpu.detail_base}else{model.vertex_base},
                         part.high,morph,reset||last_high!=part.high);
@@ -1663,7 +1765,7 @@ impl Planner {
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && wind_cfg.is_none();
+                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && wind_cfg.is_none() && !has_slab;
                             let foliage = cutoff != 0. || shading.family == world::shading::Family::Foliage;
                             // A skinned cluster poses its node bounds on the GPU from
                             // the same `model_joints` slice the vertex shader reads.
@@ -1713,8 +1815,11 @@ impl Planner {
                             let n = model.rig.skins[skin].joints.len();
                             hash.write_u64(stamps.skin(joint_base + a, &part.pose.joints[a..a + n]));
                         }
-                        if morph != 0 {
+                        if has_morph {
                             hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
+                        }
+                        if has_slab {
+                            hash.write(bytemuck::cast_slice(&slab_words));
                         }
                         if wind_moving {
                             hash.write_u32(self.wind.to_bits());
@@ -2621,7 +2726,7 @@ impl Visuals {
             "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
             "skinnedParts":s.skinned,"joints":s.logical_joints,"missingClips":s.missing_clips,
             "morphControls":s.morph_controls,"morphParts":s.morph_parts,
-            "morphTargets":p.morphs.rows.len()-s.morph_parts-p.streams.active*2,
+            "morphTargets":p.morphs.rows.len().saturating_sub(s.morph_parts+s.slab_rows+p.streams.active*2),
             "deformation":self.deformation_report(),
             "morphBytes":self.deltas.size(),"morphUpload":p.morphs.rows.len()*16,
             "fades":s.fades,"layers":s.layers,"lookTargets":s.look,"ikChains":s.ik,"unresolvedTargets":s.unresolved,
@@ -2722,6 +2827,10 @@ mod viewmodel_tests;
 #[cfg(test)]
 #[path = "material_override_tests.rs"]
 mod material_override_tests;
+
+#[cfg(test)]
+#[path = "substrate_tests.rs"]
+mod substrate_tests;
 
 #[cfg(test)]
 mod strand_tests {
