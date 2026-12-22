@@ -1,11 +1,14 @@
 //! SI fluid recipes and deterministic setup calls, independent from engine internals.
+mod detail;
 mod document;
 use crate::host::{Files, Reply};
 use document::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const PRESETS: [&str; 5] = ["fire", "flood", "fountain", "volcano", "vortex"];
+const PRESETS: [&str; 9] = [
+    "fire", "flood", "fountain", "volcano", "vortex", "campfire", "blaze", "burst", "mud",
+];
 const SOLVERS: [&str; 5] = ["gas2d", "gas3d", "shallow", "flip2d", "flip3d"];
 const MODES: [&str; 3] = ["visual", "gameplay", "combined"];
 const INPUTS: [(&str, &str); 5] = [
@@ -29,6 +32,10 @@ fn preset(name: &str) -> Result<Value> {
         "fountain" => include_str!("fixtures/fountain.json"),
         "volcano" => include_str!("fixtures/volcano.json"),
         "vortex" => include_str!("fixtures/vortex.json"),
+        "campfire" => include_str!("fixtures/campfire.json"),
+        "blaze" => include_str!("fixtures/blaze.json"),
+        "burst" => include_str!("fixtures/burst.json"),
+        "mud" => include_str!("fixtures/mud.json"),
         _ => return Err("unknown Fluids preset".into()),
     };
     Ok(serde_json::from_str(text).expect("packaged recipe"))
@@ -107,7 +114,10 @@ fn translate(source: &mut Value, offset: &Value) -> Result<()> {
             for (k, _) in INPUTS {
                 if let Some(entries) = row.get_mut(k).and_then(Value::as_array_mut) {
                     for v in entries {
-                        apply(v)?
+                        apply(v)?;
+                        if let Some(nozzle) = v.get_mut("nozzle") {
+                            apply(nozzle)?
+                        }
                     }
                 }
             }
@@ -425,6 +435,8 @@ fn prepare(source: &Value, args: &Value) -> Result<(Value, Value)> {
     }
     let shared = list(source, "sharedFields", "source", 4)?;
     let mut ground = false;
+    let mut shares = Vec::new();
+    let mut detailed = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let path = format!("regions[{i}]");
         object(r, &path)?;
@@ -480,6 +492,7 @@ fn prepare(source: &Value, args: &Value) -> Result<(Value, Value)> {
             "id",
             "response",
             "radiator",
+            "detail",
             "requires",
             "emitters",
             "drains",
@@ -529,6 +542,21 @@ fn prepare(source: &Value, args: &Value) -> Result<(Value, Value)> {
             params["region"] = json!(region);
             calls.push(json!({"method":"radiator","args":params}));
         }
+        let mut fine = Value::Null;
+        if let Some(config) = r.get("detail") {
+            let label = format!("{path}.detail");
+            detail::check(config, &fields["detail"], solver, mode, &label)?;
+            if config["enabled"] == true {
+                let share = detail::share(config, &mut shares, &label)?;
+                let capacity = real(config, "capacity", 0.);
+                fine = detail::plan(d.size, solver >= 3, share, capacity, d.initial);
+                fine["region"] = json!(region);
+                detailed.push(fine.clone());
+            }
+            let mut params = config.clone();
+            params["region"] = json!(region);
+            calls.push(json!({"method":"detail","args":params}));
+        }
         let streams = list(r, "emitters", &path, 4)?.len();
         if streams + list(r, "drains", &path, 4)?.len() > 4 {
             return Err(format!("{path}.emitters and drains share four slots"));
@@ -565,6 +593,12 @@ fn prepare(source: &Value, args: &Value) -> Result<(Value, Value)> {
                     return Err(format!("{key}.region is set by the parent region"));
                 }
                 let mut row = raw.clone();
+                let nozzle = row.as_object_mut().and_then(|o| o.remove("nozzle"));
+                if nozzle.is_some() && (method != "emitter" || r.get("detail").is_none()) {
+                    return Err(format!(
+                        "{key}.nozzle shapes the detailed stream of an emitter. Set detail on its region"
+                    ));
+                }
                 row["id"] = json!(handle);
                 row["region"] = json!(region);
                 typed(&row, &fields[method], &key, false)?;
@@ -593,12 +627,41 @@ fn prepare(source: &Value, args: &Value) -> Result<(Value, Value)> {
                 if method == "drain" {
                     outlet += real(&row, "flowM3s", 0.)
                 }
+                if method == "emitter" && detail::covered(r, &row, d.solver) == Some(0) {
+                    warnings.push(format!("{key} covers no cell center, so its whole flow becomes overflow. Raise half to at least half a cell or use shape 1. A nozzle can keep the detailed stream small"));
+                }
                 calls.push(json!({"method":method,"args":row}));
+                if let Some(mut nozzle) = nozzle {
+                    let label = format!("{key}.nozzle");
+                    if nozzle.get("region").is_some() || nozzle.get("source").is_some() {
+                        return Err(format!(
+                            "{label} takes its region and source from the emitter"
+                        ));
+                    }
+                    if nozzle["remove"] == true {
+                        return Err(format!(
+                            "{label}.remove cannot remove a nozzle during setup"
+                        ));
+                    }
+                    typed(&nozzle, &fields["nozzle"], &label, false)?;
+                    nozzle["region"] = json!(region);
+                    nozzle["source"] = json!(handle);
+                    calls.push(json!({"method":"nozzle","args":nozzle}));
+                }
             }
         }
         let volume = d.size.iter().product::<f64>();
         let fill = (d.solver == 3 && inlet > outlet && (volume - d.initial) > 0.)
             .then(|| (volume - d.initial) / (inlet - outlet));
+        if !fine.is_null() && d.solver >= 3 && inlet > outlet {
+            let room = real(&fine["standard"], "capacityM3", 0.);
+            let compact = real(&fine["compact"], "capacityM3", 0.);
+            let seconds = (room.min(compact) - d.initial).max(0.) / (inlet - outlet);
+            fine["secondsToCapacity"] = json!(seconds);
+            if seconds < 5. {
+                warnings.push(format!("{path}.detail draws all of the liquid for {seconds:.1} s at full rate. Raise capacity for coarser particles that hold more"));
+            }
+        }
         let interval = whole(r, "interval", 1);
         let density = real(&response, "density", 1000.);
         diagnostics.push(json!({"name":label,"solver":r["solver"],"boxVolumeM3":volume,
@@ -608,6 +671,9 @@ fn prepare(source: &Value, args: &Value) -> Result<(Value, Value)> {
        "firstReturnSupplyM3":inlet*(d.delay as f64/60.),
        "courantSpeedLimitMps":d.speed_at_limit,"stepSeconds":interval as f64/(60.*d.substeps as f64),
        "resolvedHz":60./interval as f64}));
+        if !fine.is_null() {
+            diagnostics.last_mut().unwrap()["detail"] = fine;
+        }
     }
     if !targets.is_empty() && args.get("entities").is_none() {
         warnings.push("Supply entities to verify target names before installation".into())
@@ -616,6 +682,9 @@ fn prepare(source: &Value, args: &Value) -> Result<(Value, Value)> {
     allocation["particles"] = json!(particles);
     allocation["work"] = json!(work);
     allocation["remaining"]["work"] = json!(WORK - work);
+    if !detailed.is_empty() {
+        allocation["detail"] = json!(detailed);
+    }
     let fingerprint = digest(source);
     let mut plan = json!({"version":1,"ok":true,"issues":[],"ids":ids,"regions":regions,"calls":calls,"allocation":allocation,
     "documentSha256":fingerprint,"requiredEntities":targets,"requiresTerrain":ground});
@@ -643,6 +712,7 @@ pub fn handle(method: &str, args: &Value, files: &Files) -> Reply {
             json!({"id":"fluids","documents":notes(),"presets":PRESETS,"example":preset("flood")?,
     "materials":stock(),"fields":schema(),"resources":allocations(&json!({}))?,"solvers":SOLVERS,"modes":MODES,
     "thermal":"Optional region.radiator requires explicit enabled, a combined gas layer, and lights.write. Heat is normalized and fullHeatK sets the temperature at 1.0.",
+    "detail":"Optional region.detail requires explicit enabled and gas3d, shallow or flip3d. It adds a presentation-only GPU simulation that follows the committed region. An emitter's nozzle places its detailed stream. Two detailed regions both need share 2. report.diagnostics shows the grid and capacity for Standard and Compact.",
     "units":"SI world XYZ in metres. A linked center is local to its target. Solver interval and return delay use 60 Hz ticks.",
     "limits":{"regions":2,"perRegion":{"particles":96,"cells":320,"emittersPlusDrains":4,"colliders":4,"fields":4,"watchers":4},"work":WORK},
     "context":"entities optionally verifies target names. Supply providers for declared requirements and active for existing GPU allocations. Override materials using source.materials, then region.response.",
@@ -710,10 +780,16 @@ mod tests {
     #[test]
     fn stock_inputs() {
         for name in PRESETS {
+            let detailed = PRESETS.iter().position(|x| *x == name) > Some(4);
             let (r, p) = prepare(&preset(name).unwrap(), &json!({"entities":["baffle"]})).unwrap();
             assert_eq!(r["ok"], true);
             assert_eq!(p["probe"].is_object(), name != "fire");
             assert!(p["allocation"]["work"].as_u64().unwrap() <= WORK);
+            assert_eq!(p["allocation"].get("detail").is_some(), detailed);
+            assert!(
+                !r["warnings"].to_string().contains("covers no cell"),
+                "{name}"
+            );
         }
     }
     #[test]

@@ -9,9 +9,58 @@ const encode=s=>{
  for(let i=0;i<s.length;i++)h=Math.imul(h^s.charCodeAt(i),16777619)>>>0
  return (h&16777215)||1
 }
+// Repeat the guest's f32 grid choice, so these numbers match detailInfo.
+const f=Math.fround
+function fit(size,bricks,particles,volume,rows){
+ const root=v=>{
+   if(!(v>0))return 0
+   let y=f(Math.cbrt(v))
+   for(let i=0;i<2;i++)y=f(f(f(2*y)+f(v/f(y*y)))/3)
+   return y
+ }
+ const whole=f(f(size[0]*size[1])*size[2])
+ let h=Math.max(root(f(whole/(512*bricks))),root(f(f(8*volume)/particles))),n=[1,1,1]
+ for(let i=0;i<96;i++){
+   n=size.map(v=>Math.min(16,Math.max(1,Math.floor(f(f(v/f(8*h))+.5)))))
+   const columns=Math.floor(64/n[0]),cell=f(whole/(512*n[0]*n[1]*n[2]))
+   const full=f(cell*particles)>=f(f(7.999)*volume)||n[0]*n[1]*n[2]===1
+   if(n[0]*n[1]*n[2]<=bricks&&Math.ceil(8*n[2]/columns)*8*n[1]<=rows&&Math.ceil(4*n[2]/columns)*16*n[1]<=rows&&full)break
+   h=f(h*f(1.03))
+ }
+ return n.map(k=>8*k)
+}
+function detailedPlan(raw,liquid){
+ const share=raw.detail.share||1,size=raw.size.map(v=>f(v))
+ const volume=liquid?Math.max(f(raw.detail.capacity||0),f(f(1.15)*f(raw.initialVolume||0))):0
+ const row=(bricks,particles)=>{
+   const cells=fit(size,bricks/share,particles/share,volume,640/share),cellSize=cells.map((n,i)=>size[i]/n)
+   const count=liquid?particles/share:0
+   return {cells,cellSize,particles:count,capacityM3:cellSize[0]*cellSize[1]*cellSize[2]/8*count}
+ }
+ return {standard:row(512,131072),compact:row(128,32768)}
+}
+// The committed solver feeds the cells whose center lies inside a source.
+function covered(raw,row,solver){
+ if(solver>3||row.target||![2,3].includes(row.shape||2))return -1
+ const turn=(q,v)=>{
+   const c=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+   const t=c(q,v).map(x=>2*x),s=c(q,t)
+   return v.map((x,i)=>x+q[3]*t[i]+s[i])
+ }
+ const q=row.rotation||[0,0,0,1],n=raw.resolution,half=row.half||[.5,.5,.5]
+ let hits=0
+ for(let i=0;i<n[0]*n[1]*n[2];i++){
+   const c=[i%n[0],Math.floor(i/n[0])%n[1],Math.floor(i/n[0]/n[1])]
+   const p=turn(raw.rotation||[0,0,0,1],c.map((k,j)=>raw.size[j]*((k+.5)/n[j]-.5)))
+   const d=p.map((v,j)=>v+(raw.center?raw.center[j]:0)-(row.center?row.center[j]:0))
+   if(solver===3||row.shape===3)d[1]=0
+   if(turn([-q[0],-q[1],-q[2],q[3]],d).every((v,j)=>Math.abs(v)<=half[j]))hits++
+ }
+ return hits
+}
 function plan(recipe){
- const issues=[],ids={},used={},regions=[],calls=[]
- let work=0,requested=0,particles=0,detailed=0
+ const issues=[],ids={},used={},regions=[],calls=[],warnings=[],fine=[]
+ let work=0,requested=0,particles=0,shared=0
  const issue=(path,message,alternative)=>issues.push({path,message,alternative})
  function id(name,path){
    if(typeof name!=="string"||!/^[a-zA-Z][a-zA-Z0-9_]{0,47}$/.test(name)){
@@ -101,8 +150,9 @@ function plan(recipe){
             issue(label+"."+k,"Unknown setting or value out of range","Inspect the detail method contract")
       }
       if(detail?.enabled){
-         if(detailed&&(detailed!==2||detail.share!==2))issue(label+".share","Two detailed regions share one pool","Set share to 2 on both")
-         detailed=detail.share===2?2:1
+         if(shared&&(shared!==2||detail.share!==2))issue(label+".share","Two detailed regions share one pool","Set share to 2 on both")
+         shared=detail.share===2?2:1
+         fine.push({...detailedPlan(raw,solver>=3),region})
       }
       add("detail",{...detail,region})
     }
@@ -128,6 +178,8 @@ function plan(recipe){
            !(raw.initialVolume>=row.flowM3s*raw.returnTicks/60)))
            issue(key+".supply","Return delay exceeds available supply","Increase the reservoir or shorten the delay")
         const {nozzle,...input}=row
+        if(label==="emitter"&&covered(raw,row,solver)===0)
+           warnings.push({path:key,message:"Covers no cell center, so its whole flow becomes overflow",alternative:"Raise half to at least half a cell or use shape 1"})
         add(label,{...input,region,id:handle})
         if(nozzle!==undefined){
            if(label!=="emitter"||detail===undefined)issue(key+".nozzle","A nozzle moves the detailed stream of an emitter","Enable detail on this region")
@@ -144,7 +196,10 @@ function plan(recipe){
  for(const [key,value]of Object.entries({bytes:192*1024*1024,passes:128,invocations:134217728,vertices:16777216})){
     if(counts[key]>value)issue("allocation."+key,"Project exceeds "+value,"Remove another effect or bake a passive region without changing gameplay")
  }
- const allocation={cells:requested,particles,work,stateBytes:40960,channelBytes:27264,fieldBytes:27136,lightBytes:128,lightCapacity:2,project:counts,...data.graphics}
- return {ok:issues.length===0,issues,ids,regions,calls,allocation,version:1,recipe:encode(JSON.stringify(recipe))}
+ const allocation={cells:requested,particles,work,stateBytes:40960,channelBytes:38016,fieldBytes:27136,lightBytes:128,lightCapacity:2,project:counts,...data.graphics}
+ // Only projects that use these gain the extra keys.
+ if(fine.length)allocation.detail=fine
+ const extra=warnings.length?{warnings}:{}
+ return {...extra,ok:issues.length===0,issues,ids,regions,calls,allocation,version:1,recipe:encode(JSON.stringify(recipe))}
 }
 return plan(data.recipe)

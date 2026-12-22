@@ -141,7 +141,7 @@ def build(p,*,cpu=False,write=True):
     # Capture the graph before guestbuild converts inline programs to files.
     if write:
         sim=schema()
-        methods=('create','material','emitter','drain','field','watch','collider','radiator')
+        methods=('create','material','emitter','drain','field','watch','collider','radiator','detail','nozzle')
         derived={'fields':{name:sim['methods'][name]['params'] for name in methods},
                  'resources':dict(gpu=gpu['budget'] if gpu else None,passes=len(gpu['passes']) if gpu else 0,
                     stateBytes=sim['stateBytes'],channelBytes=sum(c['maxBytes'] for c in sim['channels'].values()),

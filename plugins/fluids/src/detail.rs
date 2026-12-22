@@ -130,7 +130,11 @@ impl State {
         self.detail[n] = Detail {
             enabled: 1,
             share,
-            generation: if same { old.generation } else { old.generation % 65536 + 1 },
+            generation: if same {
+                old.generation
+            } else {
+                old.generation % 65536 + 1
+            },
             ground: (a.solver == SHALLOW) as u32,
             follow: f("follow"),
             shadow: f("shadow"),
@@ -171,9 +175,11 @@ impl State {
             return Ok(());
         }
         let geo = edit::geometry(u("shape"))?;
-        let i = slot
-            .or(rows.iter().position(|r| r.id == 0))
-            .ok_or((4, key("source"), INPUTS as u32))?;
+        let i = slot.or(rows.iter().position(|r| r.id == 0)).ok_or((
+            4,
+            key("source"),
+            INPUTS as u32,
+        ))?;
         rows[i] = Nozzle { id, geo };
         Ok(())
     }
@@ -209,10 +215,7 @@ impl State {
             "compactParticles",
             if liquid { PARTICLES[1] / d.share } else { 0 },
         );
-        out(
-            "channelBytes",
-            (2 * (ROWS * 16 + GRID * GRID * 4)) as u32,
-        );
+        out("channelBytes", (2 * (ROWS * 16 + GRID * GRID * 4)) as u32);
     }
 
     pub fn publish_detail(&mut self, t: u32) {
@@ -324,17 +327,19 @@ fn describe(r: &mut [Row; ROWS], l: &Layer, d: &Detail, slot: usize, t: u32) {
     let mut unit = [0f64; 2];
     for q in 0..2 {
         let n = d.dims[q];
-        r[4 + q] = pack(
-            n.map(|k| 8. * k as f32),
-            (first * BRICKS[q] / 2) as f32,
-        );
+        r[4 + q] = pack(n.map(|k| 8. * k as f32), (first * BRICKS[q] / 2) as f32);
         unit[q] =
             a.size.iter().map(|x| *x as f64).product::<f64>() / (4096 * n[0] * n[1] * n[2]) as f64;
     }
     let wind = l.boundary.provider != 0 && l.boundary.provider < 3;
     r[6] = pack(a.gravity, d.follow);
     r[7] = pack(turn(l.boundary.wind), wind as u32 as f32);
-    r[8] = [m.buoyancy * d.lift, m.spin, m.dissipation, m.cooling * d.chill];
+    r[8] = [
+        m.buoyancy * d.lift,
+        m.spin,
+        m.dissipation,
+        m.cooling * d.chill,
+    ];
     r[9] = [d.burn, d.release, d.expansion, d.soot];
     r[10] = [d.ignition, d.turbulence, d.kelvin, d.shadow];
     r[11] = [m.nu, d.yields / m.rho, d.cohesion, d.splash];
@@ -342,7 +347,11 @@ fn describe(r: &mut [Row; ROWS], l: &Layer, d: &Detail, slot: usize, t: u32) {
         unit[0] as f32,
         unit[1] as f32,
         d.foam,
-        if liquid { l.ledger.contained as f32 } else { 0. },
+        if liquid {
+            l.ledger.contained as f32
+        } else {
+            0.
+        },
     ];
     r[13] = pack(m.tint, m.sigma);
     r[14] = pack(m.absorption, m.glow);
@@ -350,12 +359,7 @@ fn describe(r: &mut [Row; ROWS], l: &Layer, d: &Detail, slot: usize, t: u32) {
     // liquid resolves the bed and its viscosity, so drag would count twice.
     let drag = if a.solver == SHALLOW { 0. } else { m.drag };
     r[15] = [m.ior, m.rough, m.scatter, drag];
-    r[16] = [
-        a.open as f32,
-        d.fuel,
-        d.ground as f32,
-        a.limit,
-    ];
+    r[16] = [a.open as f32, d.fuel, d.ground as f32, a.limit];
     // Source, solid and field records stay sorted by their stable IDs.
     for (i, s) in l.sources.iter().enumerate() {
         if s.id == 0 {
@@ -407,7 +411,11 @@ fn describe(r: &mut [Row; ROWS], l: &Layer, d: &Detail, slot: usize, t: u32) {
         } else {
             ZERO
         };
-        let live = if s.geo.missing != 0 { 0. } else { s.geo.shape as f32 };
+        let live = if s.geo.missing != 0 {
+            0.
+        } else {
+            s.geo.shape as f32
+        };
         b[0] = pack(a.local(s.geo.center), live);
         b[1] = pack(s.geo.half, 0.);
         b[2] = local_q(a, s.geo.q);

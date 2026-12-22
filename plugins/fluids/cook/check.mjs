@@ -20,7 +20,8 @@ assert.equal(desc.id,'fluids')
 assert.deepEqual(desc.materials,fixture('materials'))
 for(const [method,{example}]of Object.entries(desc.methods))run(method,example)
 let calls=0
-const knownWork={fire:3070000,flood:692800,fountain:3205600,volcano:3102800,vortex:3109900}
+const knownWork={fire:3070000,flood:692800,fountain:3205600,volcano:3102800,vortex:3109900,
+ campfire:3283000,blaze:3283000,burst:1096000,mud:1398400}
 const context={entities:['baffle']}
 for(const preset of desc.presets){
   const {files,hashes,report}=run('create',{preset,...context})
@@ -42,12 +43,30 @@ for(const preset of desc.presets){
     const mat=files.plan.calls[index++]
     assert.equal(mat.method,'material')
     assert.deepEqual(mat.args,{region:base.args.region,...desc.materials[row.material],...row.response})
+    for(const method of ['radiator','detail'])if(row[method]){
+      const entry=files.plan.calls[index++]
+      assert.equal(entry.method,method)
+      assert.deepEqual(entry.args,{...row[method],region:base.args.region})
+    }
+    const fine=(report.allocation.detail||[]).find(x=>x.region===base.args.region)
+    assert.equal(!!fine,row.detail?.enabled===true)
+    if(fine)for(const [profile,bricks] of [['standard',512],['compact',128]]){
+      const {cells,capacityM3}=fine[profile]
+      assert(cells[0]*cells[1]*cells[2]<=512*bricks)
+      if(row.detail.capacity)assert(capacityM3>.999*row.detail.capacity)
+    }
     for(const group of ['emitters','drains','colliders','fields','watchers']){
       const common=group==='fields'?(files.source.sharedFields||[]):[]
       for(const input of [...common,...(row[group]||[])]){
         const entry=files.plan.calls[index++]
         assert.equal(entry.method,group==='watchers'?'watch':group.slice(0,-1))
-        assert.deepEqual(entry.args,{...input,region:base.args.region,id:files.plan.ids[input.id]})
+        const {nozzle,...plain}=input,owner={region:base.args.region}
+        assert.deepEqual(entry.args,{...plain,...owner,id:files.plan.ids[input.id]})
+        if(nozzle){
+          const next=files.plan.calls[index++]
+          assert.equal(next.method,'nozzle')
+          assert.deepEqual(next.args,{...nozzle,...owner,source:files.plan.ids[input.id]})
+        }
       }
     }
   }
@@ -58,13 +77,15 @@ for(const preset of desc.presets){
   assert.deepEqual(shifted.report.ids,report.ids)
   assert.deepEqual(moved.regions[0].center,files.source.regions[0].center.map((v,i)=>v+[2,-1,5][i]))
   if(preset==='fire') assert.deepEqual(moved.regions[0].colliders,files.source.regions[0].colliders)
+  const spot=files.source.regions[0].emitters[0].nozzle?.center
+  if(spot)assert.deepEqual(moved.regions[0].emitters[0].nozzle.center,spot.map((v,i)=>v+[2,-1,5][i]))
   if(preset==='vortex')assert.deepEqual(moved.sharedFields[0].center,[2,.8,5])
   const again=run('compile',{source:moved,...context})
   assert.equal(shifted.hashes.source,again.report.documentSha256)
   assert.equal(shifted.hashes.plan,again.hashes.plan)
   assert.equal(shifted.report.allocation.work,report.allocation.work)
 }
-assert.equal(calls,28)
+assert.equal(calls,59)
 const flood=run('create',{preset:'flood'}),source=flood.files.source
 const {report,files}=run('edit',{
  expected:flood.hashes.source,
@@ -115,6 +136,27 @@ for(const [patch,where] of [
  [{response:{tint:[100,0,0]}},/tint/]
 ])bad('fire',patch,where)
 bad('fire',{},/missing/,{entities:[]})
+for(const [patch,where] of [
+ [{detail:{}},/explicit enabled/],
+ [{detail:{enabled:true,share:3}},/share/],
+ [{detail:{enabled:true,flameK:20}},/flameK/],
+ [{detail:{enabled:true,sparkle:1}},/unknown/],
+ [{mode:'gameplay',detail:{enabled:true}},/detail requires/],
+ [{solver:'gas2d',resolution:[4,5,1],detail:{enabled:true}},/detail requires/],
+ [{emitters:[{id:'a',nozzle:{half:[.1,.1,.1]}}]},/nozzle/]
+])bad('fire',patch,where)
+bad('campfire',{emitters:[{id:'a',nozzle:{source:3}}]},/nozzle/)
+{
+  const pair=fixture('campfire')
+  pair.regions.push({...pair.regions[0],id:'second',emitters:[],resolution:[2,2,2]})
+  pair.regions[0].resolution=[4,4,4]
+  assert.match(run('validate',{source:pair}).report.issues[0],/share/)
+  for(const r of pair.regions)r.detail.share=2
+  assert.equal(run('validate',{source:pair}).report.allocation.detail.length,2)
+  const lost=fixture('campfire')
+  Object.assign(lost.regions[0].emitters[0],{center:[.2,.5,.2],half:[.05,.05,.05]})
+  assert.match(run('validate',{source:lost}).report.warnings[0],/covers no cell/)
+}
 bad('flood',{openFaces:12},/openFaces/)
 bad('flood',{fields:[{id:'gas',kind:7}]},/gas/)
 bad('flood',{slope:[4,0,0]},/slope/)
