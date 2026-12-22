@@ -9,7 +9,7 @@ import sys
 
 from gpu_fixture import Client, root, key, digest
 
-# All faces cover the screen. The first pass writes depth on its right
+# All faces cover the screen, nearer than the world. Depth one is the nearest. The first pass writes depth on its right
 # quarter only. The second draws four overlapping layers, with one carrying
 # no blend weight. The last two layers discard the right half.
 SOURCE="""
@@ -30,7 +30,7 @@ struct In {
 def definition():
     doc=json.loads((root/"tests/fixtures/extension-grid.data.json").read_bytes())
     def layer(name,n,depth,blend,body):
-        src=SOURCE.replace('DEPTH','0.' if depth=='write' else '0.000001').replace('BODY',body)
+        src=SOURCE.replace('DEPTH','1.' if depth=='write' else '0.999999').replace('BODY',body)
         return dict(id=name,stage='draw',vertices=3,instances=n,depth=depth,blend=blend,bindings=[],source=src)
     occluder=layer("edge",1,"write","replace","""
         if u<.75{discard;}
