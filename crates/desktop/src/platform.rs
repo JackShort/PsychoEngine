@@ -357,7 +357,7 @@ impl Platform {
             cadence = Cadence::new(compact, limit);
             view = measure(&window, compact, &video, &mut resolution);
         }
-        let loading = runtime.startup.as_ref().is_some_and(|s| s.waiting());
+        let loading = runtime.opening() || runtime.startup.as_ref().is_some_and(|s| s.waiting());
         let game = world.game;
         let presentation = if world.presentation.is_object() { world.presentation } else { json!({}) };
         let mut binding_state = Map::new();
@@ -1573,10 +1573,14 @@ impl Platform {
         self.input.hub.stop();
         self.ready = false;
         self.phase = "failure".into();
+        let _ = crate::storage::last_error(&self.data, reason, &self.build);
+        // A failed launch has nothing to recover, and may follow a run that has.
+        if self.presented.is_empty() {
+            return;
+        }
         let s = self.runtime.checkpoint();
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"selection":self.selection,"camera":self.camera,"nextId":self.next_id});
         let _ = self.saves.commit("recovery", &data);
-        let _ = crate::storage::last_error(&self.data, reason, &self.build);
     }
     pub fn title(&self) -> String {
         self.game["name"].as_str().unwrap_or("PsychoEngine").to_string()

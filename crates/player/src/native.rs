@@ -200,17 +200,15 @@ impl Renderer {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
     }
-    /// Create the device, pipelines and resident world for a window.
+    /// Create the device for a window and start compiling the pipelines.
     /// Arguments match `Renderer.connect` on the page, `options` included.
-    /// A backend that fails gives way to the next: see backend.rs.
+    /// `interface` is a packed interface to draw meanwhile. A backend that
+    /// cannot open a device gives way to the next: see backend.rs.
     #[allow(clippy::too_many_arguments)]
-    pub fn open(
+    pub fn begin(
         canvas: impl Into<Canvas> + Clone,
         game: &Game,
         manifest_text: &str,
-        base: &[u8],
-        human: &[u8],
-        horse: &[u8],
         compact: bool,
         width: u32,
         height: u32,
@@ -218,30 +216,20 @@ impl Renderer {
         fixed_products: bool,
         resolve: Option<[u32; 2]>,
         options: Option<String>,
-    ) -> JsResult<Self> {
-        let (rw, rh) = resolve.map_or((None, None), |[x, y]| (Some(x), Some(y)));
-        crate::backend::open(|attempt| {
+        interface: Option<&[u8]>,
+    ) -> JsResult<Opening> {
+        let (plan, recipe) = crate::backend::open(|attempt| {
+            let canvas = canvas.clone().into();
             wait(
                 None,
-                Self::assemble(
-                    canvas.clone().into(),
-                    game,
-                    manifest_text.into(),
-                    base.into(),
-                    human.into(),
-                    horse.into(),
-                    compact,
-                    width,
-                    height,
-                    scale,
-                    Some(fixed_products),
-                    rw,
-                    rh,
-                    options.clone(),
-                    attempt,
-                ),
+                Plan::new(canvas, game, manifest_text.into(), compact, width, height, scale, Some(fixed_products), resolve, options.clone(), attempt),
             )
-        })
+        })?;
+        Opening::new(plan, recipe, interface)
+    }
+    /// Whether an interface is loaded, as one that drew the loading screen is.
+    pub fn has_interface(&self) -> bool {
+        self.overlay.is_some()
     }
     /// When the device was ready and when its pipelines were, by `timestamp`.
     pub fn opened(&self) -> [f64; 2] {
@@ -297,6 +285,134 @@ impl Renderer {
     /// The frame copied since `request_capture`, if it has been presented.
     pub fn take_capture(&mut self) -> JsResult<Option<Image8>> {
         read_presented(&self.device, &mut self.capture)
+    }
+}
+
+/// A renderer whose pipelines are still compiling. A first launch can spend
+/// ten seconds there, so it happens on another thread and the window's thread
+/// stays free to answer events and draw a loading screen.
+pub struct Opening {
+    plan: Plan,
+    overlay: Option<crate::ui::Overlay>,
+    /// The interface tests scene depth. There is no scene yet.
+    depth: w::TextureView,
+    presentation: presentation::Presentation,
+    device_ready: f64,
+    /// The pipelines and when they were ready, or the compiler's reason.
+    programs: std::thread::JoinHandle<JsResult<(Programs, f64)>>,
+}
+
+impl Opening {
+    fn new(plan: Plan, recipe: Recipe, interface: Option<&[u8]>) -> JsResult<Self> {
+        let Context { device, config, output_mode, .. } = &plan.context;
+        let device_ready = crate::timestamp();
+        // The interface's own small pipeline comes first, so that it does not
+        // wait behind the large ones. A pack that fails here is loaded again
+        // with the finished renderer, which reports why.
+        let overlay = interface
+            .and_then(|pack| {
+                let white = crate::output::shader_white(config.format, config.color_space, output_mode.white());
+                let made = || crate::ui::Overlay::create(device, config.format, white, pack).ok();
+                match crate::ray_query::caught(device, made) {
+                    (layer, None) => layer,
+                    _ => None,
+                }
+            })
+            .filter(|layer| !layer.planar());
+        let depth = device.create_texture(&w::TextureDescriptor {
+            label: Some("loading depth"),
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: DEPTH,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let d = device.clone();
+        let programs = std::thread::Builder::new()
+            .name("renderer".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                // Error scopes belong to a thread. A driver's compiler reports
+                // failures as internal errors, not validation.
+                match crate::ray_query::caught(&d, || crate::pipeline_batch::try_together(&d, || recipe.build(&d))) {
+                    (Ok(programs), None) => Ok((programs, crate::timestamp())),
+                    (_, Some(failure)) | (Err(failure), _) => Err(failure),
+                }
+            })
+            .map_err(err)?;
+        Ok(Self {
+            depth: depth.create_view(&Default::default()),
+            overlay,
+            presentation: Default::default(),
+            device_ready,
+            programs,
+            plan,
+        })
+    }
+    pub fn tier_name(&self) -> &'static str {
+        self.plan.choice.tier.name()
+    }
+    /// Whether `finish` can go on without waiting for a pipeline.
+    pub fn ready(&self) -> bool {
+        self.programs.is_finished()
+    }
+    pub fn resize(&mut self, width: u32, height: u32, scale: f32, resolve: Option<[u32; 2]>) {
+        self.plan.scale = scale;
+        self.plan.resolve = resolve;
+        let Context { device, output, config, .. } = &mut self.plan.context;
+        let [width, height] = display_dims(width, height);
+        if [width, height] != [config.width, config.height] {
+            (config.width, config.height) = (width, height);
+            output.configure(device, config);
+        }
+    }
+    /// Present the interface over black, or black alone without a frame for it.
+    /// `Ok(false)` means that the surface was not available.
+    pub fn draw(&mut self, game: &Game, interface: Option<&str>) -> JsResult<bool> {
+        let Context { device, queue, output, config, fault, .. } = &self.plan.context;
+        if let Some(reason) = fault.lock().unwrap().as_ref() {
+            return Err(err(reason));
+        }
+        let Some(frame) = self.presentation.acquire(output, device, config)? else {
+            return Ok(false);
+        };
+        let view = frame.texture().create_view(&Default::default());
+        let mut commands = device.create_command_encoder(&Default::default());
+        commands.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("loading"),
+            color_attachments: &[attach(&view, false)],
+            ..Default::default()
+        });
+        if let (Some(layer), Some(data)) = (&mut self.overlay, interface) {
+            let flat = glam::Mat4::IDENTITY.to_cols_array();
+            let drawn = layer
+                .frame(data)
+                .and_then(|_| layer.record(game, device, queue, &mut commands, &view, &self.depth, flat, 1., None));
+            if drawn.is_err() {
+                // The finished renderer loads it again and reports why.
+                self.overlay = None;
+            }
+        }
+        let submission = queue.submit([commands.finish()]);
+        self.presentation.finish(frame, queue, submission)?;
+        Ok(true)
+    }
+    /// Wait for the pipelines, then create the rest of the renderer. `Ok(None)`
+    /// when this backend could not: `Renderer::begin` then takes the next one,
+    /// or gives every reason once none is left.
+    pub fn finish(self, game: &Game, base: Vec<u8>, human: Vec<u8>, horse: Vec<u8>) -> JsResult<Option<Renderer>> {
+        let attempt = crate::backend::Attempt::resumed(self.plan.context.device.adapter_info().backend);
+        let compiled = self.programs.join().map_err(|_| err("the renderer's pipelines could not be created"))?;
+        let made = compiled.map_err(|reason| attempt.blame(reason)).and_then(|(programs, compiled)| {
+            let mut renderer = wait(None, self.plan.finish(game, programs, base, human, horse, &attempt))?;
+            renderer.overlay = self.overlay;
+            renderer.opened = [self.device_ready, compiled];
+            Ok(renderer)
+        });
+        crate::backend::finish(&attempt, made)
     }
 }
 

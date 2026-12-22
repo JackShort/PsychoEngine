@@ -5,7 +5,7 @@
 use crate::bundle::{Bundle, Res};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
-use player::{CameraController, Game, Packet, PlanarRenderer, Renderer};
+use player::{CameraController, Game, Opening, Packet, PlanarRenderer, Renderer};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -236,6 +236,15 @@ impl Startup {
         self.update(resident);
     }
 
+    /// Count the layers for the loading screen before a renderer exists.
+    /// Only a renderer can say that none of them is missing.
+    fn expect(&mut self, layers: &[(u32, u32, u32, bool)], compact: bool) {
+        if !self.done {
+            self.queue(layers, compact, &[]);
+            self.done = false;
+        }
+    }
+
     fn update(&mut self, resident: &[u32]) {
         let before = self.pending.len();
         self.pending.retain(|&slot, edge| {
@@ -301,6 +310,9 @@ impl Startup {
 #[derive(Default)]
 struct Launch {
     ends: Vec<(&'static str, f64)>,
+    /// When the loading screen first appeared, if the pipelines took long
+    /// enough to need one.
+    loading: Option<f64>,
     done: bool,
 }
 impl Launch {
@@ -322,7 +334,7 @@ impl Launch {
             stages.insert(stage.into(), json!(crate::input::round3(at - from)));
             from = at;
         }
-        json!({"firstFrameMs":self.done.then_some(crate::input::round3(from)),"stagesMs":stages})
+        json!({"loadingFrameMs":self.loading.map(crate::input::round3),"firstFrameMs":self.done.then_some(crate::input::round3(from)),"stagesMs":stages})
     }
 }
 
@@ -1640,6 +1652,8 @@ pub struct Runtime {
     pub source: Value,
     pub game: Game,
     pub view: Option<View>,
+    /// The next renderer, while its pipelines compile.
+    opening: Option<Opening>,
     scenery: Value,
     scenery_text: String,
     base: Vec<u8>,
@@ -1812,6 +1826,7 @@ impl Runtime {
             source,
             game,
             view: None,
+            opening: None,
             carry: 0.,
             control_key: None,
             cut_tick: -1,
@@ -1905,13 +1920,12 @@ impl Runtime {
             "Preparing lighting"
         });
         this.launch.end("world", player::timestamp());
-        this.connect()?;
-        if let Some(View::Spatial(r)) = &this.view {
-            let [device, pipelines] = r.opened();
-            this.launch.end("device", device);
-            this.launch.end("pipelines", pipelines);
+        this.begin()?;
+        // A window keeps answering while its pipelines compile, and `frame`
+        // finishes the renderer. A script counts frames, so it waits here.
+        if planar || render_when_occluded {
+            this.complete(None)?;
         }
-        this.launch.end("scene", player::timestamp());
         Ok((this, world))
     }
     /// How long each part of the launch took, before the first frame.
@@ -2004,51 +2018,82 @@ impl Runtime {
     /// Create the device and every resident resource. Also used after a
     /// lost device and when the quality profile changes.
     pub fn connect(&mut self) -> Res<()> {
-        self.next_generation();
-        self.held.clear();
-        self.failed.clear();
         let restore = match (&self.interface, &self.view) {
             (Some(_), Some(view)) => Some(view.interface_snapshot()),
             _ => None,
         };
+        self.begin()?;
+        while !self.complete(restore.clone())? {}
+        Ok(())
+    }
+    /// Create the device and leave the pipelines compiling.
+    fn begin(&mut self) -> Res<()> {
+        self.next_generation();
+        self.held.clear();
+        self.failed.clear();
         self.arm = None;
         self.arm_active = false;
         // Release the old surface before another one is made for the window.
         self.view = None;
-        let s = self.size;
-        let mut next = if self.planar {
+        self.opening = None;
+        if self.planar {
             // A flat scene needs little of the card, whichever it is.
             self.compact = self.quality.compact();
             self.tier = if self.compact { "compact" } else { "standard" };
-            View::Planar(PlanarRenderer::open(
+            return Ok(());
+        }
+        let s = self.size;
+        let opening = Renderer::begin(
+            self.window.clone(),
+            &self.game,
+            &self.scenery_text,
+            false,
+            s.width,
+            s.height,
+            s.scale as f32,
+            true,
+            Some([s.resolve_width, s.resolve_height]),
+            Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
+            // Only a game with a startup gate knows the loading phase.
+            self.interface.as_deref().filter(|_| self.startup.is_some()),
+        )?;
+        self.tier = opening.tier_name();
+        self.compact = matches!(self.tier, "compact" | "mobile");
+        self.opening = Some(opening);
+        let layers = self.layers();
+        if let Some(startup) = &mut self.startup {
+            startup.expect(&layers, self.compact);
+        }
+        Ok(())
+    }
+    /// Wait for the pipelines, then create the renderer and its resources.
+    /// `Ok(false)` when the graphics backend failed and another one has begun.
+    fn complete(&mut self, restore: Option<String>) -> Res<bool> {
+        let s = self.size;
+        let mut next = match self.opening.take() {
+            Some(opening) => {
+                let Some(r) = opening.finish(&self.game, self.base.clone(), self.humans.clone(), self.horses.clone())? else {
+                    self.begin()?;
+                    return Ok(false);
+                };
+                let [device, pipelines] = r.opened();
+                self.launch.end("device", device);
+                self.launch.end("pipelines", pipelines);
+                View::Spatial(r)
+            }
+            None => View::Planar(PlanarRenderer::open(
                 self.window.clone(),
                 self.compact,
                 s.width,
                 s.height,
-            )?)
-        } else {
-            let r = Renderer::open(
-                self.window.clone(),
-                &self.game,
-                &self.scenery_text,
-                &self.base,
-                &self.humans,
-                &self.horses,
-                false,
-                s.width,
-                s.height,
-                s.scale as f32,
-                true,
-                Some([s.resolve_width, s.resolve_height]),
-                Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
-            )?;
-            self.tier = r.tier_name();
-            self.compact = matches!(self.tier, "compact" | "mobile");
-            View::Spatial(r)
+            )?),
         };
         both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {
-            next.interface_load(pack)?;
+            // The one that drew the loading screen carries on.
+            if !next.spatial().is_some_and(|r| r.has_interface()) {
+                next.interface_load(pack)?;
+            }
             // A host drawing just the scene never submitted a UI model.
             if let Some(saved) = restore.filter(|s| !parse(s)["model"].is_null()) {
                 next.interface_restore(&saved)?;
@@ -2070,7 +2115,27 @@ impl Runtime {
         self.view = Some(next);
         self.held.insert(0);
         self.must_refresh = true;
-        Ok(())
+        self.launch.end("scene", player::timestamp());
+        Ok(true)
+    }
+    /// Whether the pipelines are still compiling, so that nothing is playable.
+    pub fn opening(&self) -> bool {
+        self.opening.is_some()
+    }
+    /// Draw the loading screen while the pipelines compile, then create the
+    /// renderer. Returns whether there is one.
+    fn open_frame(&mut self, size: Size, interface: Option<&Value>) -> Res<bool> {
+        self.resize(size);
+        let Some(opening) = &mut self.opening else {
+            return Ok(self.view.is_some());
+        };
+        if opening.ready() {
+            return self.complete(None);
+        }
+        if opening.draw(&self.game, interface.map(Value::to_string).as_deref())? {
+            self.launch.loading.get_or_insert_with(player::timestamp);
+        }
+        Ok(false)
     }
     /// Present in another output mode: a new surface configuration and
     /// pipelines, so it reconnects as a profile change does.
@@ -2124,6 +2189,22 @@ impl Runtime {
             Err(_) => false,
         }
     }
+    /// Slot, flags, detail edge and early mark of each material.
+    fn layers(&self) -> Vec<(u32, u32, u32, bool)> {
+        self.scenery["materials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| {
+                Some((
+                    l["slot"].as_u64()? as u32,
+                    l["flags"].as_u64().unwrap_or(0) as u32,
+                    l["detailEdge"].as_u64().unwrap_or(0) as u32,
+                    l["loadEarly"].as_bool().unwrap_or(false),
+                ))
+            })
+            .collect()
+    }
     fn queue_materials(&mut self, resident: Option<Vec<u32>>) {
         let edge = if self.compact { 256 } else { 512 };
         let have = |slot: u32| {
@@ -2139,19 +2220,7 @@ impl Runtime {
         self.background = self.sky.as_ref().is_some_and(|s| !s.is_empty())
             && !self.compact
             && self.scenery["backgroundWidth"].as_f64().is_some_and(|w| w != 0.);
-        let layers: Vec<(u32, u32, u32, bool)> = self.scenery["materials"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| {
-                Some((
-                    l["slot"].as_u64()? as u32,
-                    l["flags"].as_u64().unwrap_or(0) as u32,
-                    l["detailEdge"].as_u64().unwrap_or(0) as u32,
-                    l["loadEarly"].as_bool().unwrap_or(false),
-                ))
-            })
-            .collect();
+        let layers = self.layers();
         if let Some(startup) = &mut self.startup {
             startup.queue(&layers, self.compact, resident.as_deref().unwrap_or_default());
         }
@@ -2800,16 +2869,21 @@ impl Runtime {
                 );
             }
             Some(View::Planar(r)) => r.resize(size.width, size.height),
-            None => {}
+            None => {
+                if let Some(opening) = &mut self.opening {
+                    opening.resize(size.width, size.height, size.scale as f32, Some([size.resolve_width, size.resolve_height]));
+                }
+            }
         }
     }
     /// Advance the fixed clock by the elapsed real time, then draw. `None`
     /// means the surface was not available and nothing was presented.
     pub fn frame(&mut self, size: Size, args: FrameArgs) -> Res<Option<FrameOut>> {
-        self.times.begin(args.target_ms);
-        if self.view.is_none() || self.suspended {
+        if self.suspended || (self.view.is_none() && !self.open_frame(size, args.interface.as_ref())?) {
             return Ok(None);
         }
+        // Frames of the loading screen are not measured.
+        self.times.begin(args.target_ms);
         let rate = clamp(args.speed, 0., 2.);
         if rate != 0. && !self.game.ended() {
             self.carry += clamp(args.elapsed, 0., 0.24) * 60. * rate;
@@ -3525,11 +3599,12 @@ mod tests {
         let mut launch = Launch::default();
         launch.end("window", 200.);
         launch.end("files", 350.5);
-        assert_eq!(launch.report(), json!({"firstFrameMs":null,"stagesMs":{"window":200.0,"files":150.5}}));
+        assert_eq!(launch.report(), json!({"loadingFrameMs":null,"firstFrameMs":null,"stagesMs":{"window":200.0,"files":150.5}}));
+        launch.loading = Some(360.);
         launch.presented(400.);
         // A replaced device connects again, long after the launch.
         launch.end("device", 90000.);
-        assert_eq!(launch.report(), json!({"firstFrameMs":400.0,"stagesMs":{"window":200.0,"files":150.5,"firstFrame":49.5}}));
+        assert_eq!(launch.report(), json!({"loadingFrameMs":360.0,"firstFrameMs":400.0,"stagesMs":{"window":200.0,"files":150.5,"firstFrame":49.5}}));
     }
 
     #[test]
@@ -3547,6 +3622,14 @@ mod tests {
         startup.queue(&LAYERS[..1], false, &[64]);
         assert!(!startup.waiting());
         assert_eq!(startup.report(), json!({"ready":0,"total":0,"elapsedMs":0.0,"timedOut":false}));
+        // Counted before there is a renderer, even when nothing is marked.
+        let mut early = Startup::new(&options).unwrap();
+        early.expect(&[(1, 0, 1024, true), (2, 0, 0, false)], false);
+        assert_eq!(early.progress(), json!({"ready":0,"total":1}));
+        early.expect(&[], false);
+        assert!(early.waiting());
+        early.queue(&[], false, &[]);
+        assert!(!early.waiting());
         let mut compact = Startup::new(&options).unwrap();
         compact.queue(&LAYERS, true, &[64, 256, 256]);
         assert!(!compact.waiting());

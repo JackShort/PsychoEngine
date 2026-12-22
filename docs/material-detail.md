@@ -58,7 +58,7 @@ By itself, the hint only reorders downloads. It adds no bandwidth, and a player 
 
 ### Wait for selected materials in the opening screen
 
-The portable desktop and web players can keep gameplay and menu input disabled until marked layers reach the GPU. Add the following to the portable interface configuration (`ui.set` source) and draw a screen for `u.game.phase === "loading"`. The player still prepares the main graphics pipelines first. The interface is available once the renderer can present frames.
+The portable desktop and web players can keep gameplay and menu input disabled until marked layers reach the GPU. Add the following to the portable interface configuration (`ui.set` source) and draw a screen for `u.game.phase === "loading"`. The browser player prepares the main graphics pipelines first and then shows the interface. The desktop player shows it while they [compile](native-player.md), with `ready` at 0, so keep the loading screen free of anything that needs the scene.
 
 ```json
 {
