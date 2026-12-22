@@ -89,9 +89,9 @@ fn file_path(db: &Db, raw: &str) -> Result<(String, PathBuf)> {
         suffix.components().next().is_some(),
         "choose a subdirectory under dist"
     );
-    let rel = path.to_str().context("invalid network package path")?;
-    let dest = project::local(&db.root, rel)?;
-    Ok((rel.into(), dest))
+    let rel = project::portable(path)?;
+    let dest = project::local(&db.root, &rel)?;
+    Ok((rel, dest))
 }
 fn read_exact(base: &Path, name: &str, expected: &Value) -> Result<Vec<u8>> {
     let file = project::local(base, name)?;

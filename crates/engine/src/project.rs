@@ -58,6 +58,19 @@ fn canonical_paths_are_ordinary_and_name_the_same_folder(){
     assert_eq!(canonical(&path).unwrap(),path);
     assert!(canonical(dir.join("psychoengine-missing-folder")).is_err());
 }
+#[cfg(test)]
+#[test]
+fn portable_paths_use_forward_slashes(){
+    assert_eq!(portable(&Path::new("assets").join("textures").join("tile.png")).unwrap(),"assets/textures/tile.png");
+    #[cfg(windows)]
+    assert_eq!(portable(Path::new(r"assets\textures\tile.png")).unwrap(),"assets/textures/tile.png");
+}
+/// A relative path as projects and receipts store it, with `/` on every
+/// system. Windows callers may pass `\`, which separates folders only there.
+pub fn portable(rel:&Path)->Result<String>{
+    let parts=rel.components().map(|c|c.as_os_str().to_str()).collect::<Option<Vec<_>>>().context("path is not UTF-8")?;
+    Ok(parts.join("/"))
+}
 pub fn local(base:&Path,rel:&str)->Result<PathBuf>{
     let part=Path::new(rel);
     ensure!(!rel.is_empty()&&part.components().all(|p|matches!(p,std::path::Component::Normal(_))),"relative project path required");

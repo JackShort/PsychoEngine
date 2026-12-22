@@ -236,10 +236,11 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let key=id(a.text("id")?)?;
     let path=a.text("path")?;
     let source=if Path::new(path).is_absolute(){
-        Path::new(path).strip_prefix(root).context("source must be in this project's assets/ folder")?.to_str().context("source path")?
-    }else{path};
+        Path::new(path).strip_prefix(root).context("source must be in this project's assets/ folder")?
+    }else{Path::new(path)};
+    let source=project::portable(source)?;
     ensure!(source.starts_with("assets/")&&!source.starts_with("assets/data/"),"place local sources beneath assets/ outside the immutable data folder");
-    let path=project::local(root,source)?;
+    let path=project::local(root,&source)?;
     let format=path.extension().and_then(|s|s.to_str()).context("missing file extension")?.to_ascii_lowercase();
     let surface=a["settings"].opt("kind")==Some("surface");
     let profile=a["settings"].opt("kind")==Some("profile");
