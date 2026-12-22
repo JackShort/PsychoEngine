@@ -597,3 +597,45 @@ export class CellFeed {
     }
   }
 }
+
+// Offline capture has no later frame in which to finish a request. The
+// worker supplies a manifest-checked reader. Keep at most one page bundle
+// in memory at a time and install only the cells the renderer asked for.
+export async function finishCellFrame(renderer,game,eye,read){
+  if(!Array.isArray(eye)||eye.length!==3||!eye.every(Number.isFinite))
+    throw Error('missing streamed film camera')
+  const query=()=>{
+    const w=JSON.parse(renderer.cellWantsAt(game,...eye))
+    if(!w||!['inline','paged'].includes(w.mode)||!Array.isArray(w.cells)||!Array.isArray(w.pages))
+      throw Error('missing streamed film region')
+    return w
+  }
+  const want=query()
+  if(!want.cells.length&&!want.pages.length)return
+  for(const path of want.manifests||[])renderer.cellData(text(await read(path)))
+  for(const path of want.pages)renderer.cellData(text(await read(path)))
+  if(want.mode==='inline'){
+    for(const path of want.cells)renderer.cellData(text(await read(path)))
+  }else{
+    const groups=new Map()
+    for(const path of want.cells){
+      const info=cellKeyToPage(path)
+      if(!info)throw Error('invalid film cell '+path)
+      if(!groups.has(info.pageName))groups.set(info.pageName,[])
+      groups.get(info.pageName).push(info)
+    }
+    for(const [name,items] of groups){
+      const bytes=await read('stream/bundles/'+name+'.json')
+      const slices=extractBundleCellSlices(bytes)
+      for(const {cellId,page,y} of items){
+        const part=slices?.get(cellId)
+        if(!part)throw Error('missing film cell '+cellId)
+        // Keep exact member bytes for the renderer's per-cell digest check.
+        const prefix=JSON.stringify({version:1,partial:true,page,y,name}).slice(0,-1)
+        renderer.cellData(prefix+',"cells":{'+JSON.stringify(cellId)+':'+text(part)+'}}')
+      }
+    }
+  }
+  const after=query()
+  if(after.cells.length||after.pages.length)throw Error('incomplete streamed film frame')
+}

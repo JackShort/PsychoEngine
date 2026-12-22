@@ -1030,6 +1030,14 @@ impl Renderer {
     /// Pages, manifests, bundles and cell packages the cell renderer would draw now.
     #[wasm_bindgen(js_name = cellWants)]
     pub fn cell_wants(&mut self, game: &Game) -> String {
+        let eye = self.frame.eye;
+        self.cell_wants_at(game, eye.x, eye.y, eye.z)
+    }
+
+    /// A film camera may cut to a new position before a frame has been drawn.
+    /// Query that eye without changing the renderer history or advancing time.
+    #[wasm_bindgen(js_name = cellWantsAt)]
+    pub fn cell_wants_at(&mut self, game: &Game, x: f32, y: f32, z: f32) -> String {
         let (Some(region), Some(live)) = (
             game.run.stream_region(),
             game.run.active_level().and_then(|a| a.stream.as_ref()),
@@ -1038,7 +1046,7 @@ impl Renderer {
         };
         let w = &region.world;
         let origin = live.origin;
-        let focus = world::levels::cells::Address::new(origin, self.frame.eye.truncate().to_array(), w.size())
+        let focus = world::levels::cells::Address::new(origin, [x, y, z], w.size())
             .map(|a| a.cell)
             .unwrap_or(origin);
         let r = w.stream.far.cells as i32;

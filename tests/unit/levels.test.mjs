@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {LevelStream, CellFeed, extractBundleCellSlices} from '../../web/levels.mjs'
+import {LevelStream, CellFeed, extractBundleCellSlices, finishCellFrame} from '../../web/levels.mjs'
 
 const index = {
   version: 1,
@@ -320,6 +320,26 @@ function makePage(page, y) {
   assert.equal(rep.manifestsLoaded, 1)
   assert.equal(rep.bundlesLoaded, 1)
   assert.equal(rep.installed, 3, '2 cells + 1 page installed')
+
+  // A film seek has no spare frames for the live feedback loop. A shared
+  // bundle is fetched once per demand, with all requested cells installed.
+  residentPage=false
+  residentCells.clear()
+  fetched.length=0
+  renderer.cellWantsAt=(game,...eye)=>{
+    assert.deepEqual(eye,[-33,12,7])
+    const req=JSON.parse(renderer.cellWants())
+    if(!residentPage)req.manifests=['stream/manifests/p0_0_0.json']
+    return JSON.stringify(req)
+  }
+  const read=async key=>{fetched.push(key);return store[key]}
+  await finishCellFrame(renderer,{},[-33,12,7],read)
+  assert.equal(fetched.length,3)
+  assert.equal(residentCells.size,2)
+  await finishCellFrame(renderer,{},[-33,12,7],read)
+  assert.equal(fetched.length,3)
+  residentCells.clear()
+  await assert.rejects(finishCellFrame(renderer,{},[-33,12,7],async ()=>enc.encode('{"cells":{}}')),/missing film cell/)
   assert.ok(installedPayloads.some(p => p.pageFile && p.mode === 'paged'), 'manifest forwarded to renderer')
 }
 
@@ -456,6 +476,15 @@ function makePage(page, y) {
   assert.deepEqual([...installed].sort(), ['cell', 'page'])
   assert.equal(feed.report().installed, 2)
   assert.equal(feed.report().failed, 0)
+  installed.clear()
+  renderer.cellWantsAt=renderer.cellWants
+  const eye=[0,1,0]
+  await finishCellFrame(renderer,{},eye,async key=>store[key])
+  assert.deepEqual([...installed].sort(), ['cell','page'])
+  installed.clear()
+  await assert.rejects(finishCellFrame(renderer,{},eye,async ()=>{throw Error('hash mismatch')}),/hash mismatch/)
+  await assert.rejects(finishCellFrame({...renderer,cellData(){}},{},eye,async key=>store[key]),/incomplete streamed film frame/)
+  await assert.rejects(finishCellFrame(renderer,{},[NaN,1,2],async key=>store[key]),/missing streamed film camera/)
 }
 
 console.log('PASS CellFeed inline, paged manifest/bundle verification, tamper handling and retry caps')

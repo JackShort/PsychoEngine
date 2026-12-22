@@ -8,14 +8,28 @@ const read=async (path,text=false)=>{
 }
 // A replay seek can jump over any number of clocks and both directions
 // through a scene transition. Only the committed level may reach a draw.
-let levels,active
+let levels,active,finishCells
+function named(id){
+  return Object.hasOwn(finishCells?scene.game.play.levels.scenes:levels.scenes,id)
+}
 async function catalog(){
   const authored=scene.game.play?.levels
   if(!authored)return
   if(r.filmLevelVersion?.()!==1)throw Error('rebuild the film player with level support')
   levels=JSON.parse(await read('levels.json',true))
   const prefixes=Object.values(levels.scenes)
-  if(levels.version!==1||levels.initial!==authored.initial||levels.scenes[levels.initial]!==''||
+  if(levels.version!==1||levels.initial!==authored.initial||levels.scenes[levels.initial]!=='')
+    throw Error('invalid film level catalog')
+  if(authored.cells?.stream){
+    const stream=levels.stream
+    if(prefixes.length!==1||!stream||stream.size!==authored.cells.size||
+       stream.named!==Object.keys(authored.cells.origins).length||stream.cells<stream.named||
+       !Object.hasOwn(authored.scenes,levels.initial)||
+       JSON.stringify(stream.initialCell)!==JSON.stringify(authored.cells.origins[levels.initial]))
+      throw Error('invalid streamed film catalog')
+    if(!r.cellWantsAt||!r.cellData)throw Error('rebuild the film player with streamed level support')
+    finishCells=(await import('./levels.mjs')).finishCellFrame
+  }else if(levels.stream||
     prefixes.length!==Object.keys(authored.scenes).length||new Set(prefixes).size!==prefixes.length||
     Object.keys(authored.scenes).some(id=>!Object.hasOwn(levels.scenes,id)||
       id!==levels.initial&&!/^levels\/[0-9a-f]{20}\/$/.test(levels.scenes[id])))
@@ -52,13 +66,21 @@ async function seek(sample){
   if(settings.tickHashes[tick]!==g.digest())throw Error('seek mismatch at tick '+tick)
   if(!levels)return false
   const status=JSON.parse(g.levelStatus())
-  if(!Object.hasOwn(levels.scenes,level)||!Number.isInteger(levelSince)||levelSince>tick||
+  if(!named(level)||!Number.isInteger(levelSince)||levelSince>tick||
      status.id!==level||status.entered!==levelSince)throw Error('replay level mismatch at tick '+tick)
+  if(finishCells&&sample.camera)await finishCells(r,g,sample.camera.eye,read)
   if(active.level===level&&active.levelSince===levelSince)return false
   const prefix=levels.scenes[level]
   const header=JSON.parse(g.levelHeader())
   if(header.scene!==level)throw Error('stale presentation at tick '+tick)
   const sky=!!header.environment.sky?.asset
+  if(finishCells){
+    // A new named region is a cut in the replay, but its root resources
+    // are shared. Never replace the shell or retain old history across it.
+    cache=undefined
+    active={...active,level,levelSince,sky}
+    return true
+  }
   const raw=await read(prefix+'scenery.json',true)
   const graph=JSON.parse(raw)
   const [base,coarse,panorama]=await Promise.all([
@@ -89,7 +111,9 @@ export async function start(config){
   const {width,height,shadows,recording,tickHashes}=config
   scene=JSON.parse(world)
   const graph=JSON.parse(meta)
-  g=new Game(world,orders)
+  levels=active=finishCells=undefined
+  const files=scene.game.play?.levels?.cells?.stream?JSON.parse(await read('manifest.json',true)).files:null
+  g=files?.['navigation.tiles']?Game.with_navigation(world,orders,await read('navigation.tiles')):new Game(world,orders)
   const canvas=new OffscreenCanvas(width,height)
   const [human,horse]=await Promise.all(['human','horse'].map(kind=>
     graph.actors?.includes(kind)?read('actors/'+kind+'.act'):new Uint8Array()))
@@ -121,7 +145,7 @@ export async function start(config){
       const {id:level,entered}=JSON.parse(g.levelStatus())
       if(cuts.at(-1)?.tick!==entered){
         const expected=config.levels?.[cuts.length]
-        if(entered!==tick||expected?.tick!==tick||expected?.level!==level||!Object.hasOwn(levels.scenes,level))
+        if(entered!==tick||expected?.tick!==tick||expected?.level!==level||!named(level))
           throw Error('native / WebAssembly level mismatch at tick '+tick)
         cuts.push({tick,level})
       }
