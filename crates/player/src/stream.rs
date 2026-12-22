@@ -34,7 +34,7 @@ pub struct Resources{
  /// Pages that left residency, or were refused room, since the client
  /// last asked. The client forgets it fetched them.
  pub released:Vec<u32>,
- pub vertex_count:usize,pub index_count:usize,pub bytes:usize,pub pending:usize,pub max_extent:f32,
+ pub vertex_count:usize,pub index_count:usize,bytes:usize,pub pending:usize,pub max_extent:f32,
  pub checks:u32,pub misses:u32,pub peak_error:f32,
 }
 impl Resources{
@@ -98,11 +98,13 @@ impl Resources{
     let rig_vertices=if merged.verts.is_empty(){empty(d,"empty cast vertices",B::VERTEX,4)}else{upload(d,"cast vertices",B::VERTEX|B::COPY_SRC,&merged.verts)};
     let rig_indices=if merged.indices.is_empty(){empty(d,"empty cast indices",B::INDEX,4)}else{upload(d,"cast indices",B::INDEX|B::STORAGE|B::COPY_SRC,&merged.indices)};
     let poses=empty(d,"rig palettes",B::STORAGE|B::COPY_DST,(c.soldiers+c.horses+c.siege+c.groups+c.players).max(1)*std::mem::size_of::<Skin>());
-    let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&rig_vertices,&rig_indices,&poses,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()+visuals.as_ref().map_or(0,|v|v.bytes)
+    let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&rig_vertices,&rig_indices,&poses,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()
         +instances.cuts.as_ref().map_or(0,|v|v.bytes);
     Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,sorted,commands,clusters,rig_vertices,rig_indices,parts,poses,
        ranges:g.clusters,part_vertices,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
  }
+ /// Models count as they are now. Fine cloth, hair and instance lists add buffers while the game runs.
+ pub fn gpu_bytes(&self)->usize{self.bytes+self.visuals.as_ref().map_or(0,|v|v.bytes)}
  /// Rows of the traced scene from absolute row `base` of the occluder buffer.
  pub fn trace(&self,base:u32)->crate::traced::Mesh{
     let empty=crate::traced::Library::default();
@@ -282,7 +284,7 @@ impl Resources{
        "directInstancedTriangles":self.instances.triangles,
        "opaqueTriangles":visual_opaque+instanced_triangles+self.index_count/3,
        "transparentTriangles":transparent_triangles,
-       "residentVertices":self.vertex_count,"residentIndices":self.index_count,"bytes":self.bytes,
+       "residentVertices":self.vertex_count,"residentIndices":self.index_count,"bytes":self.gpu_bytes(),
        "parentCandidates":self.pending,"projectedDiameter":self.max_extent,"peakMissDiameter":self.peak_error,"missingCandidates":self.misses,"frames":self.checks})
  }
  pub fn draw_actors(&self,p:&mut w::RenderPass<'_>,cast:&Cast){

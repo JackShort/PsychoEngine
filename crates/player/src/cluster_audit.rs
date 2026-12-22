@@ -259,7 +259,7 @@ impl Renderer {
         let fingerprint=world::fingerprint(&(&manifest.proxies,models));
         Ok(json!({"domains":domains,"pages":page_rows,"clusters":rows,"count":count,"offset":from,"omitted":count.saturating_sub(rows.len()),
             "frame":self.frames,"valid":errors.is_empty(),"errors":errors,"selected":selected,"pageMisses":misses,
-            "residentPageBytes":resident_bytes,"geometryBufferBytes":geo.bytes,"cutBufferBytes":capacity,
+            "residentPageBytes":resident_bytes,"geometryBufferBytes":geo.gpu_bytes(),"cutBufferBytes":capacity,
             "proxies":{"count":manifest.proxies.len()+models.len(),"digest":fingerprint},
             "residency":geo.visuals.as_ref().map(|v|v.residency_report()),
             "conventional":manifest.visuals.conventional,"advice":crate::refinement::advice(&manifest.visuals)}))

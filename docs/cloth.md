@@ -169,7 +169,8 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 `PresentationSim` (`crates/player/src/gpu_sim.rs`) wires `XpbdClothSim`, `HairStrandGroomSim`, and `GpuXpbdRunner` live into `Visuals` and `Renderer::draw` with zero overhead on ordinary scenes:
 
 - **Automatic discovery & explicit opt-in:** Non-clustered, non-viewmodel pieces not already bound to an external `gpu.deformation` plugin activate automatically for `Tress::Strands` hair-strand grooms (both base and streamed detail LODs when `allow_strands` is enabled) and for cloth. Cloth is every piece of a model whose settings have [`liveCloth`](#settingslivecloth), and any `Family::Fabric` piece with a cloth material tag (`cape`, `cloak`, `mantle`, `drape`, `banner`, `flag`, `curtain`, `cloth_sim`, `live_cloth`, `xpbd_cloth`). Pieces with blend shapes and pieces of fewer than 8 triangles are left out. Static `Family::Fabric` meshes without opt-in stay rigid at rest with zero live-sim allocations. Native callers can also attach simulations explicitly via `Visuals::register_cloth` and `Visuals::register_groom`.
-- **Zero extra forward bindings & `SLAB_FLAG` coexistence:** Live displacements and recomputed cloth normals are emitted directly by `sim_xpbd.wgsl` (`xpbd_sync_pose`, `xpbd_emit_cloth_deltas`, `xpbd_emit_hair_deltas`) into ping-pong `Sample::Frame` / `Space::Offset` banks inside the existing `@binding(26) model_deltas` buffer during `Pass::Deformation` (before shadow cascades, Reverse-Z depth prepass, and forward shading). Stream descriptors chain their inner morph/slab word (`refs.w` -> word 3), preserving full coexistence with morph targets and Wave 3A `SLAB_FLAG` Substrate descriptors as well as exact current/previous motion vectors.
+- **Zero extra forward bindings & `SLAB_FLAG` coexistence:** Live displacements and recomputed cloth normals are emitted directly by `sim_xpbd.wgsl` (`xpbd_sync_pose`, `xpbd_emit_hair_deltas`) and `cloth_wrap.wgsl` (`wrap_normals`, `wrap_vertices`) into ping-pong `Sample::Frame` / `Space::Offset` banks inside the existing `@binding(26) model_deltas` buffer during `Pass::Deformation` (before shadow cascades, Reverse-Z depth prepass, and forward shading). Stream descriptors chain their inner morph/slab word (`refs.w` -> word 3), preserving full coexistence with morph targets and Wave 3A `SLAB_FLAG` Substrate descriptors as well as exact current/previous motion vectors.
+- **Detail levels of cloth:** Each piece has one simulation, always on the coarse mesh. `cloth_wrap.rs` binds every vertex of the coarse and the fine mesh to the coarse triangle closest to it at rest, and the GPU moves the vertices with those triangles. Triangles are rounded by the normals of their corners, so a fine mesh does not show the edges of the coarse one. A fine mesh that arrives is bound at 1,024 vertices a frame, and the moving coarse mesh stays in view until that is done. A change of level neither stops nor resets the simulation. The first frame after it also gets the pose of the frame before, for its motion vectors.
 - **Determinism & cuts:** Timesteps clamp to `[0, 1/30]` s, camera cuts/resets snap all nodes cleanly back to rest with `old == now` (zero motion streaks), `replaceModels`/`replaceScene` reset simulation state cleanly via `Visuals::new`, and offline film captures (`film.is_some()`) step deterministically on the CPU reference solver.
 - **Telemetry (`report().geometry.presentationSim` and `report().geometry.visuals.presentationSim`):**
 
@@ -178,13 +179,17 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 | `activeCloth` | Number of active live XPBD cloth pieces submitted this frame. |
 | `activeGrooms` | Number of active live hair-strand groom pieces submitted this frame. |
 | `vertices` | Total simulated render vertices across active cloth and groom pieces. |
+| `fineVertices` | How many of them belong to fine cloth meshes. |
+| `stiffFine` | Fine cloth meshes that stay stiff, because the delta buffer had no room for them. |
 | `tears` | Cumulative torn edge count across active cloth instances. |
 | `bytes` | Total GPU bytes allocated for XPBD compute buffers and ping-pong delta banks (`0` when unused). |
 | `gpuDispatches` | Cumulative GPU compute dispatches encoded by `PresentationSim`. |
 
 #### `settings.liveCloth`
 
-Give it in the `settings` of `models.prepare`, or of `asset.import` for a model. `true` uses the defaults, `false` keeps a tagged piece stiff and an object sets values. Only the coarse mesh moves. When the player switches to the fine mesh near the camera, the cloth goes stiff. To avoid that, also set `threshold:8192`, which keeps the coarse mesh in use up to that size in pixels, and give it enough triangles with `coarseTriangles`.
+Give it in the `settings` of `models.prepare`, or of `asset.import` for a model. `true` uses the defaults, `false` keeps a tagged piece stiff and an object sets values. The coarse mesh is simulated, and the fine mesh follows it near the camera. `coarseTriangles` therefore sets how small the folds can be and what the simulation costs. Folds that only the fine mesh has keep their shape and turn with the cloth.
+
+All live cloth and hair of a scene share 32 MiB, and each placed fine mesh takes 64 bytes per vertex of it. A fine mesh that no longer fits stays stiff near the camera and counts in `stiffFine`. Then use fewer `triangles`, or set `threshold:8192` to keep the moving coarse mesh in use.
 
 | Field | Default | Meaning |
 | --- | --- | --- |

@@ -254,8 +254,6 @@ impl Renderer {
         );
         let before = world.visuals.as_ref().map_or(0, |v| v.bytes) + self.steady.materials.bytes;
         let after = visuals.as_ref().map_or(0, |v| v.bytes) + materials.bytes;
-        world.bytes = world.bytes - world.visuals.as_ref().map_or(0, |v| v.bytes)
-            + visuals.as_ref().map_or(0, |v| v.bytes);
         world.visuals = visuals;
         let traced = world.trace(crate::lighting::TRACE_BASE);
         if !coarse.is_empty() && !self.compact {
