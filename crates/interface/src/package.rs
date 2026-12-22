@@ -1,6 +1,7 @@
 //! Checked binary envelope. Fonts and rasterized images are separate from the
 //! stylesheet and portable, stripped Psychoscript program. No browser fonts.
 use super::*;
+const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAGIC: &[u8] = b"PUI0001\n";
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -30,6 +31,7 @@ pub struct Package {
     pub code: Vec<u8>,
     pub fonts: text::Fonts,
     pub images: Map<String, Image>,
+    pub atlas_edge: u32,
     pub digest: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,7 +54,7 @@ fn take<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 impl Package {
     pub fn open(data: &[u8]) -> Result<Self> {
-        if data.len() > 32 * 1024 * 1024 {
+        if data.len() > MAX_PACKAGE_BYTES {
             return Err("UI package exceeds 32 MiB".into());
         }
         let mut bytes = data
@@ -96,6 +98,7 @@ impl Package {
             sheet: meta.sheet,
             code,
             fonts,
+            atlas_edge: draw::image_edge(images.values().map(|i| i.size))?,
             images,
             digest: blake3::hash(data).to_hex().to_string(),
         })
@@ -212,13 +215,19 @@ pub mod compiler {
         let mut pixels = 0;
         for (name, id) in &config.images {
             let item = image(id)?;
+            if !item.size.iter().all(|n| (1..=2048).contains(n))
+                || item.pixels.len() != (4 * item.size[0] * item.size[1]) as usize
+            {
+                return Err(format!("invalid UI image {id}, expected RGBA up to 2048 x 2048"));
+            }
             pixels += item.pixels.len();
-            if pixels > 12 * 1024 * 1024 {
-                return Err("UI images exceed 12 MiB atlas input".into());
+            if pixels > MAX_PACKAGE_BYTES {
+                return Err("UI package exceeds 32 MiB".into());
             }
             images.push((name.clone(), item.size));
             blobs.push(item.pixels);
         }
+        draw::image_edge(images.iter().map(|(_, size)| *size))?;
         if let Some(plane) = &config.plane {
             plane.check_sizes(|id| images.iter().find(|v| v.0 == id).map(|v| v.1))?;
         }
@@ -234,7 +243,7 @@ pub mod compiler {
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&data);
         }
-        if out.len() > 32 * 1024 * 1024 {
+        if out.len() > MAX_PACKAGE_BYTES {
             return Err("UI package exceeds 32 MiB".into());
         }
         Ok(out)

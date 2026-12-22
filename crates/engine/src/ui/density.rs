@@ -7,7 +7,7 @@
 //! reach from the menu and lays each out through the ordinary `Surface` and
 //! `Atlas`. The answer is the `dropCount` that `ui.test` reports for it.
 use super::{Surface, Viewport, model};
-use interface::draw::{Atlas, EDGE, MAX_QUADS};
+use interface::draw::{Atlas, MAX_QUADS};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use world::Project;
@@ -263,15 +263,16 @@ pub(crate) fn check(project: &Project, packed: &[u8]) -> Option<Report> {
         .collect::<Vec<_>>()
         .join(", ");
     let count = largest.len();
+    let edge = check.surface.package.atlas_edge;
     if fits.is_err() {
         return Some(Report {
             screens: vec![],
-            cause: format!("The {count} interface images do not fit the {EDGE} x {EDGE} atlas, so the interface cannot be drawn. Largest: {list}."),
+            cause: format!("The {count} interface images do not fit the {edge} x {edge} atlas, so the interface cannot be drawn. Largest: {list}."),
             images: json!({"count":count}),
         });
     }
     // Glyphs go below the lowest image of each column.
-    let mut bottoms = vec![0; EDGE as usize];
+    let mut bottoms = vec![0; edge as usize];
     let mut area = 0;
     for (_, tile) in check.atlases[0].placed() {
         let [x, y, w, h] = tile.coords().map(|v| v as u32);
@@ -279,15 +280,15 @@ pub(crate) fn check(project: &Project, packed: &[u8]) -> Option<Report> {
         area += (w + 2) * (h + 2);
     }
     let rows = bottoms.iter().max().copied().unwrap_or(0);
-    let percent = |area: u32| area * 100 / (EDGE * EDGE);
+    let percent = |area: u32| area * 100 / (edge * edge);
     let covered = percent(area);
-    let open = percent(bottoms.iter().map(|b| EDGE - b).sum());
+    let open = percent(bottoms.iter().map(|b| edge - b).sum());
     let mut cause = if count == 0 {
-        format!("No images are in the {EDGE} x {EDGE} atlas, so its text alone is too large.")
+        format!("No images are in the {edge} x {edge} atlas, so its text alone is too large.")
     } else {
         format!(
-            "The {count} interface images cover {covered}% of the {EDGE} x {EDGE} atlas and leave {open}% open for text, with {} full rows. Largest: {list}.",
-            EDGE - rows
+            "The {count} interface images cover {covered}% of the {edge} x {edge} atlas and leave {open}% open for text, with {} full rows. Largest: {list}.",
+            edge - rows
         )
     };
     if screens.iter().any(|s| s.quads) {
@@ -296,6 +297,6 @@ pub(crate) fn check(project: &Project, packed: &[u8]) -> Option<Report> {
     Some(Report {
         screens,
         cause,
-        images: json!({"count":count,"atlas":[EDGE,EDGE],"rows":rows,"freeRows":EDGE-rows,"coveredPercent":covered,"openPercent":open}),
+        images: json!({"count":count,"atlas":[edge,edge],"rows":rows,"freeRows":edge-rows,"coveredPercent":covered,"openPercent":open}),
     })
 }

@@ -4,7 +4,7 @@ use crate::render::{Renderer, planar::PlanarRenderer};
 use crate::{Game, JsResult, err, gpu::*};
 use interface::{
     Surface, Viewport,
-    draw::{Atlas, EDGE, MAX_QUADS, Quad},
+    draw::{Atlas, MAX_QUADS, Quad},
 };
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -46,9 +46,11 @@ pub struct Overlay {
     pub elapsed: f64,
 }
 const DISPLAY_BYTES: usize = 32;
-pub const MEMORY: usize =
-    MAX_QUADS * std::mem::size_of::<Quad>() + (EDGE * EDGE * 4) as usize + DISPLAY_BYTES;
 impl Overlay {
+    pub(crate) fn memory(&self) -> usize {
+        let buffers = MAX_QUADS * std::mem::size_of::<Quad>() + DISPLAY_BYTES;
+        buffers * (1 + self.view_buffers.len()) + (self.texture.width() * self.texture.height() * 4) as usize
+    }
     fn ui_pipeline(d: &w::Device, format: w::TextureFormat, panels: bool) -> w::RenderPipeline {
         let source = if panels {
             concat!(
@@ -93,14 +95,16 @@ impl Overlay {
             cache: None,
         })
     }
-    pub fn create(d: &w::Device, format: w::TextureFormat, white: f32, packed: &[u8]) -> JsResult<Self> {
-        let surface = Surface::load(packed).map_err(err)?;
-        let pipeline = Self::ui_pipeline(d, format, false);
-        let texture = d.create_texture(&w::TextureDescriptor {
+    fn atlas_texture(d: &w::Device, edge: u32) -> JsResult<w::Texture> {
+        let limit = d.limits().max_texture_dimension_2d;
+        if edge > limit {
+            return Err(err(format!("UI atlas needs {edge} x {edge}, device supports {limit}")));
+        }
+        Ok(d.create_texture(&w::TextureDescriptor {
             label: Some("UI atlas"),
             size: w::Extent3d {
-                width: EDGE,
-                height: EDGE,
+                width: edge,
+                height: edge,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -110,7 +114,13 @@ impl Overlay {
             usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
             texture_binding_view_dimension: None,
             view_formats: &[],
-        });
+        }))
+    }
+    pub fn create(d: &w::Device, format: w::TextureFormat, white: f32, packed: &[u8]) -> JsResult<Self> {
+        let surface = Surface::load(packed).map_err(err)?;
+        let atlas = Atlas::from_package(&surface.package).map_err(err)?;
+        let texture = Self::atlas_texture(d, atlas.edge())?;
+        let pipeline = Self::ui_pipeline(d, format, false);
         let view = texture.create_view(&Default::default());
         let sampler = d.create_sampler(&w::SamplerDescriptor {
             mag_filter: w::FilterMode::Linear,
@@ -130,7 +140,7 @@ impl Overlay {
             depth_offset: [0.; 2],
             plane_report: Value::Null,
             surface,
-            atlas: Atlas::default(),
+            atlas,
             pipeline,
             surface_pipeline: None,
             format,
@@ -158,7 +168,7 @@ impl Overlay {
         })
     }
     pub fn report(&self) -> Value {
-        json!({"pass":"interface","gpuBytes":MEMORY,"cpuMs":self.elapsed,"draw":self.atlas.report(),"package":self.surface.package.digest,
+        json!({"pass":"interface","gpuBytes":self.memory(),"cpuMs":self.elapsed,"draw":self.atlas.report(),"package":self.surface.package.digest,
           "projection":self.projection,"sceneDepthOffset":self.depth_offset,
        "nodes":self.surface.tree.nodes.len(),"timing":{"gpu":null,"reason":"No resolved timestamp sample"}})
     }
@@ -308,7 +318,14 @@ impl Overlay {
         self.result = packet.to_string();
         Ok(())
     }
-    fn upload_patches(&mut self, q: &w::Queue) {
+    fn upload_patches(&mut self, d: &w::Device, q: &w::Queue) -> JsResult<()> {
+        // A hot replacement (or rollback) may change the packing. Atlas
+        // reset queues every sprite, so resize before uploading any patch.
+        if self.texture.width() != self.atlas.edge() {
+            self.texture = Self::atlas_texture(d, self.atlas.edge())?;
+            self.view = self.texture.create_view(&Default::default());
+            self.uploaded_draw_version = None;
+        }
         for update in self.atlas.patches.drain(..) {
             let [width, height] = update.size;
             q.write_texture(
@@ -335,6 +352,7 @@ impl Overlay {
                 },
             );
         }
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     fn draw_batch(
@@ -464,7 +482,7 @@ impl Overlay {
             .cloned();
         self.surface.set_diegetic(world_diegetic).map_err(err)?;
         self.prepare(game, projection, alpha)?;
-        self.upload_patches(q);
+        self.upload_patches(d, q)?;
         if !self.atlas.quads.is_empty() && !self.hidden {
             let logical = self.viewport.logical();
             let offset = self.depth_offset;
@@ -518,7 +536,7 @@ impl Overlay {
             transform_xr_events(&mut self.events, rig);
         }
         self.prepare(game, views[0].vp, alpha)?;
-        self.upload_patches(q);
+        self.upload_patches(d, q)?;
         let density = (self.viewport.pixel_ratio * self.viewport.scale).max(0.25);
         let mut next_slot = 0usize;
         if stereo || self.surface.tree.has_spatial() {
@@ -535,7 +553,7 @@ impl Overlay {
                         interface::DrawFilter::WorldOnly,
                     )
                     .map_err(err)?;
-                self.upload_patches(q);
+                self.upload_patches(d, q)?;
                 if !self.atlas.quads.is_empty() {
                     let ts = timestamp_writes.take();
                     self.draw_batch(
@@ -558,7 +576,7 @@ impl Overlay {
             self.atlas
                 .prepare_filtered(&self.surface, interface::DrawFilter::ScreenOnly)
                 .map_err(err)?;
-            self.upload_patches(q);
+            self.upload_patches(d, q)?;
             if !self.atlas.quads.is_empty() {
                 let logical = self.viewport.logical();
                 let offset = self.depth_offset;
