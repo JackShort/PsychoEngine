@@ -24,6 +24,7 @@ use bundle::{Bundle, Res};
 use input::{Pad, RumbleBatch};
 use journey::Journey;
 use platform::{Mods, Options, Platform};
+use runtime::PROFILES;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -44,7 +45,10 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   content              A native export's content folder, or a web export.
                        Defaults to the content beside this executable.
   --data DIR           Keep saves and preferences in DIR.
-  --profile NAME       compact or standard.
+  --profile NAME       auto, mobile, compact, standard, high or ultra. auto
+                       (default) suits the graphics card. A --script run
+                       defaults to the project's tier, or standard.
+  --graphics-memory N  Size the memory pools as if the card had N MiB.
   --output MODE        auto (default), sdr or hdr. auto presents HDR where
                        the display has it. A --script run defaults to sdr.
   --size WxH           Window size in logical pixels. Default 1280x720.
@@ -61,6 +65,7 @@ struct Cli {
     content: Option<PathBuf>,
     data: Option<PathBuf>,
     profile: Option<String>,
+    graphics_memory: Option<u32>,
     output: Option<String>,
     window_mode: Option<String>,
     size: (f64, f64),
@@ -70,7 +75,7 @@ struct Cli {
     report: Option<PathBuf>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
+    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -84,7 +89,8 @@ fn arguments() -> Res<Option<Cli>> {
                 return Ok(None);
             }
             "--data" => cli.data = Some(value()?.into()),
-            "--profile" => cli.profile = Some(value()?).filter(|p| p == "compact" || p == "standard").ok_or("--profile is compact or standard")?.into(),
+            "--profile" => cli.profile = Some(value()?).filter(|p| p == "auto" || PROFILES.contains(&p.as_str())).ok_or("--profile is auto, mobile, compact, standard, high or ultra")?.into(),
+            "--graphics-memory" => cli.graphics_memory = Some(value()?.parse().ok().filter(|v| (64..=1 << 20).contains(v)).ok_or("--graphics-memory is a number of MiB, 64 or more")?),
             "--output" => cli.output = Some(value()?).filter(|m| matches!(m.as_str(), "auto" | "sdr" | "hdr")).ok_or("--output is auto, sdr or hdr")?.into(),
             "--window-mode" => {
                 let mode = value()?;
@@ -416,6 +422,7 @@ impl Host {
             data: self.cli.data.clone(),
             audio: self.cli.audio.clone(),
             profile: self.cli.profile.clone(),
+            graphics_memory: self.cli.graphics_memory,
             output: self.cli.output.clone(),
             window_mode: self.cli.window_mode.clone(),
             scripted: self.cli.script.is_some(),

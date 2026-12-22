@@ -40,18 +40,16 @@ pub struct Memory {
     pub budget: Option<f64>,
     /// The part that grows and shrinks with the render scale.
     pub scalable: f64,
-    /// Optional shadow copies it drops as soon as space is short.
-    pub reclaim: f64,
 }
 impl Memory {
     pub fn read(report: &Value) -> Self {
-        let cache = &report["sunCascadeRefresh"]["staticCache"];
+        // Textures, models and shadows have pools of their own. Only what is
+        // outside them can call for a smaller frame.
+        let rest = &report["memoryPools"]["other"];
         Self {
-            bytes: report["memoryEstimate"].as_f64().unwrap_or(0.),
-            budget: report["tier"]["gpuBudgetMiB"].as_f64().filter(|v| *v > 0.).map(|v| v * 1048576.),
+            bytes: rest["used"].as_f64().unwrap_or(0.),
+            budget: rest["limit"].as_f64().filter(|v| *v > 0.),
             scalable: report["scalableTargetBytes"].as_f64().unwrap_or(0.),
-            // A fixed cache is an explicit reservation.
-            reclaim: if cache["mode"] == "auto" { cache["usedBytes"].as_f64().unwrap_or(0.) } else { 0. },
         }
     }
 }
@@ -197,7 +195,7 @@ impl Resolution {
     /// little it frees, because its devices are the likeliest to run out.
     fn weigh(&mut self, m: Memory) -> bool {
         self.memory_budget = m.budget.unwrap_or(self.memory_budget);
-        let least = m.bytes - m.reclaim - m.scalable * (1. - (self.floor / self.scale).powi(2));
+        let least = m.bytes - m.scalable * (1. - (self.floor / self.scale).powi(2));
         // Streaming moves the estimate a little all the time. Ask for 5% of
         // room before memory takes over again.
         let room = if self.memory_stuck { 0.95 } else { 1. };
@@ -278,7 +276,7 @@ impl Resolution {
         let growth = held.scalable * ((goal / self.scale).powi(2) - 1.);
         let fits = growth == 0.
             || self.memory_stuck
-            || held.bytes - held.reclaim + growth <= self.memory_budget;
+            || held.bytes + growth <= self.memory_budget;
         let headroom = p90.map(|p| (self.gpu_budget - p) / self.gpu_budget);
         self.last = json!({
             "frame": frame,
@@ -583,12 +581,12 @@ mod tests {
 
     const MIB: f64 = 1048576.;
     fn plain(mib: f64) -> Memory {
-        Memory { bytes: mib * MIB, budget: None, scalable: 0., reclaim: 0. }
+        Memory { bytes: mib * MIB, budget: None, scalable: 0. }
     }
     /// Render targets follow the pixel count, everything else stays put.
     fn held(r: &Resolution, fixed: f64, targets: f64) -> Memory {
         let scalable = targets * r.scale.powi(2) * MIB;
-        Memory { bytes: fixed * MIB + scalable, budget: None, scalable, reclaim: 0. }
+        Memory { bytes: fixed * MIB + scalable, budget: None, scalable }
     }
     fn hold(r: &mut Resolution, frame: &mut u32, windows: u32, ms: f32, load: impl Fn(&Resolution, u32) -> Memory) {
         for i in 0..windows {
@@ -748,16 +746,19 @@ mod tests {
     }
 
     #[test]
-    fn the_reported_budget_replaces_the_default() {
-        let mib = |v: u32| v * 1048576;
-        let mut report = json!({"memoryEstimate":mib(600),"scalableTargetBytes":mib(90),"tier":{"gpuBudgetMiB":1024},
-            "sunCascadeRefresh":{"staticCache":{"mode":"auto","usedBytes":mib(16)}}});
+    fn full_pools_leave_the_scale_alone_and_a_full_card_lowers_it() {
+        let mib = |v: u64| v * 1048576;
+        // Textures over the whole of the old 384 MiB, and room for the frame.
+        let mut report = json!({"memoryEstimate":mib(3600),"scalableTargetBytes":mib(90),
+            "memoryPools":{"textures":{"limit":mib(3000),"used":mib(3000)},"other":{"limit":mib(1024),"used":mib(600)}}});
         let m = Memory::read(&report);
-        assert_eq!((m.bytes, m.budget, m.scalable, m.reclaim), (600. * MIB, Some(1024. * MIB), 90. * MIB, 16. * MIB));
+        assert_eq!((m.bytes, m.budget, m.scalable), (600. * MIB, Some(1024. * MIB), 90. * MIB));
         let mut r = Resolution::new(false, None);
         hold(&mut r, &mut 0, 24, 3., |_, _| m);
         assert_eq!(r.scale, 1.);
-        report["sunCascadeRefresh"]["staticCache"]["mode"] = json!("fixed");
-        assert_eq!(Memory::read(&report).reclaim, 0.);
+        report["memoryPools"]["other"]["limit"] = json!(mib(560));
+        let m = Memory::read(&report);
+        hold(&mut r, &mut 768, 24, 3., |_, _| m);
+        assert!(r.scale < 0.9);
     }
 }

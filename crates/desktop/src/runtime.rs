@@ -92,6 +92,28 @@ impl View {
     }
 }
 
+/// Quality tiers a player can name. `auto` leaves the choice to the project
+/// or the graphics card.
+pub const PROFILES: [&str; 5] = ["mobile", "compact", "standard", "high", "ultra"];
+
+/// Which quality tier to ask the renderer for.
+#[derive(Clone, Default)]
+pub struct Quality {
+    /// A tier, `auto`, or nothing for the project's own tier or Standard.
+    pub tier: Option<String>,
+    /// Pretend the graphics card has this many MiB.
+    pub graphics_memory: Option<u32>,
+}
+impl Quality {
+    /// A compact tier by name. `auto` is only known once the device is open.
+    pub fn compact(&self) -> bool {
+        matches!(self.tier.as_deref(), Some("compact" | "mobile"))
+    }
+    pub fn name(&self) -> &str {
+        self.tier.as_deref().unwrap_or("project")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Size {
     pub width: u32,
@@ -1610,6 +1632,9 @@ pub struct Runtime {
     sky: Option<Vec<u8>>,
     interface: Option<Vec<u8>>,
     pub planar: bool,
+    /// What was asked for, the tier in use and whether it is a compact one.
+    pub quality: Quality,
+    pub tier: &'static str,
     pub compact: bool,
     /// Display output requested of the renderer: auto, sdr or hdr.
     pub output: String,
@@ -1702,7 +1727,7 @@ impl Runtime {
     pub fn start(
         bundle: Bundle,
         window: Arc<Window>,
-        compact: bool,
+        quality: Quality,
         size: Size,
         output: &str,
         render_when_occluded: bool,
@@ -1757,7 +1782,9 @@ impl Runtime {
             sky,
             interface,
             planar,
-            compact,
+            compact: quality.compact(),
+            tier: "standard",
+            quality,
             output: output.to_string(),
             size,
             render_when_occluded,
@@ -1968,6 +1995,9 @@ impl Runtime {
         self.view = None;
         let s = self.size;
         let mut next = if self.planar {
+            // A flat scene needs little of the card, whichever it is.
+            self.compact = self.quality.compact();
+            self.tier = if self.compact { "compact" } else { "standard" };
             View::Planar(PlanarRenderer::open(
                 self.window.clone(),
                 self.compact,
@@ -1975,21 +2005,24 @@ impl Runtime {
                 s.height,
             )?)
         } else {
-            View::Spatial(Renderer::open(
+            let r = Renderer::open(
                 self.window.clone(),
                 &self.game,
                 &self.scenery_text,
                 &self.base,
                 &self.humans,
                 &self.horses,
-                self.compact,
+                false,
                 s.width,
                 s.height,
                 s.scale as f32,
                 true,
                 Some([s.resolve_width, s.resolve_height]),
-                Some(serde_json::json!({"output": self.output}).to_string()),
-            )?)
+                Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
+            )?;
+            self.tier = r.tier_name();
+            self.compact = matches!(self.tier, "compact" | "mobile");
+            View::Spatial(r)
         };
         both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {
@@ -2028,6 +2061,28 @@ impl Runtime {
         self.connect()?;
         self.suspended = false;
         Ok(())
+    }
+    /// Another quality tier, with a new renderer. A tier that fails to open
+    /// gives way to the last one that worked.
+    pub fn set_quality(&mut self, tier: &str) -> Res<()> {
+        if self.quality.tier.as_deref() == Some(tier) {
+            return Ok(());
+        }
+        let before = self.quality.tier.replace(tier.to_string());
+        self.suspended = true;
+        let result = self.connect();
+        if result.is_err() {
+            self.quality.tier = before;
+            self.connect()?;
+        }
+        self.suspended = false;
+        result
+    }
+    pub fn pretend_memory(&mut self, mib: Option<u32>) {
+        self.quality.graphics_memory = mib;
+        if let Some(r) = self.view.as_mut().and_then(View::spatial) {
+            r.pretend_memory(mib);
+        }
     }
     /// One retry on a lost device, as on the page. `Ok(false)` is fatal.
     pub fn recover(&mut self, reason: &str) -> bool {

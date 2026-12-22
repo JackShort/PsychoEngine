@@ -209,7 +209,8 @@ psychoengine-player [content] [options]
   content              A native export's content folder, or a web export.
                        Defaults to the content beside the executable.
   --data DIR           Keep saves and preferences in DIR.
-  --profile NAME       compact or standard.
+  --profile NAME       auto, mobile, compact, standard, high or ultra.
+  --graphics-memory N  Behave as if the card had N MiB.
   --size WxH           Window size in logical pixels. Default 1280x720.
   --window-mode MODE   windowed, borderless or fullscreen.
   --output MODE        auto, sdr or hdr. Default auto, or sdr with --script.
@@ -222,6 +223,8 @@ psychoengine-player [content] [options]
 ```
 
 The exit status is zero after a normal close and non-zero with a message on standard error otherwise.
+
+`--profile` overrides the player's stored quality and the project's tier. Without either the player [chooses from the graphics card](graphics-memory.md#the-tier). A `--script` run uses the project's tier or Standard instead, so captures match between computers.
 
 `--output` chooses between an SDR window and one with [HDR output](hdr-output.md). Without it the player uses the stored preference `game.renderer.output`, else `auto`, which presents HDR where the display reports a high range. A `--script` run uses `sdr` unless `--output` is given. A scripted capture of an HDR frame clips at white in its PNG and writes `<name>.hdr.json` beside it.
 
