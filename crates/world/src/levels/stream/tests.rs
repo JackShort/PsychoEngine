@@ -1428,3 +1428,67 @@ fn failed_streamed_script_discards_only_the_staged_copy() {
     assert_eq!(r.recording(), log);
     assert!(r.state.play.is_some());
 }
+
+#[test]
+fn a_stream_change_restarts_a_pending_walk_even_when_the_origin_cell_stays() {
+    use crate::navigation::walk::Agents;
+
+    let mut p = walker(IDLE, 12);
+    let play = p.game.play.as_mut().unwrap();
+    play.navigation.as_mut().unwrap().expansions_per_tick = 2;
+    play.levels
+        .as_mut()
+        .unwrap()
+        .cells
+        .as_mut()
+        .unwrap()
+        .stream
+        .as_mut()
+        .unwrap()
+        .stamps
+        .clear();
+    let cfg = p.game.play.as_ref().unwrap().navigation.as_ref().unwrap();
+    let r = run(&p);
+    let w = r.stream_world().unwrap();
+    let physics = &r.state.play.as_ref().unwrap().physics;
+    let terrain = &r.nav.stage.as_ref().unwrap().terrain;
+    let goals =
+        serde_json::from_value(json!({"hero":{"to":[3.,0.,-4.],"cell":[1,0,0],"speed":2.}}))
+            .unwrap();
+    // Joined spans are numbered in tile order. Dropping the middle tile
+    // changes the target's number without moving either endpoint.
+    let mut cells = live(&r).clone();
+    cells
+        .cells
+        .retain(|e| [[0, 0, 0], [0, 0, 1], [1, 0, 0]].contains(&e.cell));
+    assert_eq!(cells.cells.len(), 3);
+    let a = content::assemble(&w, &cells, cfg).unwrap().unwrap();
+    cells.cells.retain(|e| e.cell != [0, 0, 1]);
+    let b = content::update_with_terrain(&a, &w, &cells, cfg, None)
+        .unwrap()
+        .unwrap();
+    let mut nav = Agents::default();
+    for tick in 1..=4 {
+        nav.moves(&a, terrain, physics, tick, &goals).unwrap();
+    }
+    let prior = nav.report("hero").unwrap();
+    assert_eq!(prior["status"], "planning", "{prior}");
+    assert_eq!(prior["plans"], 1);
+    let mut other: Agents = serde_json::from_value(json!(nav)).unwrap();
+    for tick in 5..=1200 {
+        let first = nav.moves(&b, terrain, physics, tick, &goals).unwrap();
+        assert_eq!(
+            first,
+            other.moves(&b, terrain, physics, tick, &goals).unwrap()
+        );
+        assert_eq!(nav, other);
+        let state = nav.report("hero").unwrap();
+        assert_eq!(state["plans"], 2);
+        assert_eq!(state["invalidated"]["reason"], "meshChanged");
+        assert!(state["expansions"].as_u64().unwrap() <= 2);
+        if state["status"] == "moving" {
+            return;
+        }
+    }
+    panic!("did not resume the walk: {:?}", nav.report("hero"));
+}

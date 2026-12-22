@@ -582,6 +582,14 @@ impl Agent {
         } else {
             self.goal.clone_from(goal);
         }
+        // Streaming can renumber a destination or just one open cell while
+        // the cell under the actor keeps its index. Drop old indices before
+        // looking up the next step, including during traversal of a link.
+        if self.search.as_ref().is_some_and(|s| !s.matches_tiles(v.mesh))
+            || self.route.as_ref().is_some_and(|r| r.mesh_revision != v.mesh.revision)
+        {
+            self.invalidate(Block::new("meshChanged", None, None));
+        }
         self.steer.free = false;
         let actor = v.actor.as_deref().unwrap();
         let at = v.profile().check_actor(v.physics, actor)?;
