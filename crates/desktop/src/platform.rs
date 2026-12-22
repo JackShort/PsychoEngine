@@ -156,7 +156,6 @@ enum Op {
     Order(Value),
 }
 struct Sent {
-    tick: u32,
     phase: String,
     events: Vec<Value>,
     pulse: Option<Map<String, Value>>,
@@ -1361,7 +1360,7 @@ impl Platform {
         // actual menu frame has been presented, even if a surface skips one.
         let loading = self.runtime.startup.as_ref().filter(|s| s.waiting());
         let phase = if self.phase == "loading" && loading.is_none() { "menu".to_owned() } else { self.phase.clone() };
-        let sent = Sent { tick: self.tick, phase, events: ui, pulse, values, ms };
+        let sent = Sent { phase, events: ui, pulse, values, ms };
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
         let menu = self.phase == "menu" || self.phase == "loading";
@@ -1409,7 +1408,7 @@ impl Platform {
                 sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
                 self.cursor.release();
                 // The lost frame's tick may have committed and delivered its records.
-                if self.runtime.game.tick() > tick {
+                if self.runtime.game.tick() > before {
                     self.input.menu.clear();
                 }
                 self.reset_input();
@@ -1425,8 +1424,15 @@ impl Platform {
         };
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
+        // The tick has used its input either way.
         if playing && self.runtime.game.tick() > before {
-            self.input.commit_look();
+            let signature = Value::Object(sent.values.clone()).to_string();
+            if sent.pulse.is_some() || signature != self.sent_controls {
+                let shown = out.as_ref().map(|o| o.frame);
+                sample(&mut self.action_trace, json!({"tick":before+1,"frame":shown,"levels":sent.values,"pulse":sent.pulse}), 64);
+                self.sent_controls = if sent.pulse.is_some() { String::new() } else { signature };
+            }
+            self.input.commit();
         }
         self.cut = false;
         self.drain();
@@ -1444,14 +1450,6 @@ impl Platform {
         let active = self.phase == "playing" || self.phase == "replay";
         if sent.phase == self.phase && active {
             self.resolution.present(frame, sent.ms, self.cadence.refresh);
-        }
-        if tick > sent.tick && sent.phase == "playing" {
-            let signature = Value::Object(sent.values.clone()).to_string();
-            if sent.pulse.is_some() || signature != self.sent_controls {
-                sample(&mut self.action_trace, json!({"tick":sent.tick+1,"frame":frame,"levels":sent.values,"pulse":sent.pulse}), 64);
-                self.sent_controls = if sent.pulse.is_some() { String::new() } else { signature };
-            }
-            self.input.commit();
         }
         let waiting = interface.as_ref().is_some_and(|i| truthy(&i["autofocusPending"]));
         if self.phase == "loading" && sent.phase == "menu" {

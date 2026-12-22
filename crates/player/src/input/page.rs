@@ -163,7 +163,6 @@ impl InputRules {
     /// A tick used the last sample.
     pub fn commit(&mut self) {
         self.input.commit();
-        self.input.commit_look();
     }
 
     #[wasm_bindgen(js_name = menuInput)]

@@ -232,17 +232,14 @@ impl PlayerInput {
         self.pulsed = pulse.is_some();
         Sample { values, pulse }
     }
-    /// A tick used the last sample's transitions, rate and menu choices.
+    /// A tick used the last sample, whether or not its frame is shown.
     pub fn commit(&mut self) {
         self.queue.commit();
         self.aim.commit();
+        self.look_delta.commit();
         if std::mem::take(&mut self.pulsed) {
             self.menu.clear();
         }
-    }
-    /// A tick used the last sample's captured displacement.
-    pub fn commit_look(&mut self) {
-        self.look_delta.commit();
     }
 
     /// Play the rumble cues among a tick's events.
@@ -533,10 +530,7 @@ mod tests {
         input.controls.look_delta = true;
         input.look(50., -20., Motion::Captured, true);
         assert_eq!(input.sample(HELD).pulse, json!({"lookDX":0.05,"lookDY":0.02}).as_object().cloned());
-        // The two commits are separate, since a tick can run without being shown.
         input.commit();
-        assert_eq!(input.sample(HELD).pulse, json!({"lookDX":0.05,"lookDY":0.02}).as_object().cloned());
-        input.commit_look();
         assert_eq!(input.sample(HELD).pulse, None);
         // A finger still turns as a rate while the mouse is held.
         input.look(10., 0., Motion::Touch, true);
