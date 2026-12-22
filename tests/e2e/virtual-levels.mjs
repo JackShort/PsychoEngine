@@ -47,6 +47,9 @@ try{
   page.on('console',m=>{if(m.type()==='error')errors.push(m.text())})
   const fetched=[]
   page.on('request',r=>{const u=new URL(r.url());if(/-v\d+-\d+-\d+\.mat$/.test(u.pathname))fetched.push(u.pathname)})
+  // A busy machine lowers the automatic resolution, where the 512 array is
+  // enough and no tile is wanted.
+  await page.addInitScript(()=>localStorage.setItem('game.renderer.resolution','1'))
   await page.goto(server.url)
   await page.evaluate(async()=>{
     const {inspect}=await import(document.querySelector('script[type=module]').src)

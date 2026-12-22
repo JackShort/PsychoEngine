@@ -196,10 +196,11 @@ def walls(path):
                  pbrMetallicRoughness=dict(metallicFactor=0, roughnessFactor=.7, baseColorTexture=dict(index=2))),
         ]
     else:
-        # Two 4 m walls facing +z and a floor in front of the grid wall.
+        # Two 4 m walls facing +z and a floor in front of the grid wall. The
+        # floor sits just above the flat terrain, which would flicker through it.
         quad([(-4.2, 0, 0), (-.2, 0, 0), (-.2, 4, 0), (-4.2, 4, 0)], (0, 0, 1), 0)
         quad([(.2, 0, 0), (4.2, 0, 0), (4.2, 4, 0), (.2, 4, 0)], (0, 0, 1), 1)
-        quad([(-4.2, 0, 4.2), (-.2, 0, 4.2), (-.2, 0, .2), (-4.2, 0, .2)], (0, 1, 0), 0)
+        quad([(-4.2, .02, 4.2), (-.2, .02, 4.2), (-.2, .02, .2), (-4.2, .02, .2)], (0, 1, 0), 0)
         images = [view(grid()), view(smooth()), view(bumps())]
         materials = [dict(name=name, pbrMetallicRoughness=dict(metallicFactor=0, roughnessFactor=.8,
                                                                baseColorTexture=dict(index=i)))
@@ -347,8 +348,11 @@ def play_levels(c, state, out, native):
         exported = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
         work = out / "levels-desktop"
         work.mkdir(exist_ok=True)
-        steps = [{"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}},
-                 {"wait": {"frames": 40}}, {"inspect": "hall.json"}, {"wait": {"frames": 700}},
+        # A busy machine draws few frames per tick and lowers the automatic
+        # resolution, where the 512 array is enough and no tile is wanted.
+        full = {"command": {"kind": "platform", "name": "resolution", "data": {"scale": 1}}}
+        steps = [{"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, full, {"tap": "Enter"}, {"wait": {"phase": "playing"}},
+                 {"wait": {"tick": TRAVEL // 3}}, {"inspect": "hall.json"}, {"wait": {"frames": 700}},
                  {"capture": "vault.png"}, {"inspect": "vault.json"}, {"exit": True}]
         (work / "script.json").write_text(json.dumps(steps))
         proc = subprocess.run([exported["executable"], "--size", "960x540", "--audio", "null", "--data", str(work / "data"),
