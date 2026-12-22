@@ -2094,6 +2094,12 @@ impl Runtime {
             Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
             // Only a game with a startup gate knows the loading phase.
             self.interface.as_deref().filter(|_| self.startup.is_some()),
+            player::Level {
+                base: self.base.clone(),
+                human: self.humans.clone(),
+                horse: self.horses.clone(),
+                coarse: self.coarse.clone(),
+            },
         )?;
         self.tier = opening.tier_name();
         self.compact = matches!(self.tier, "compact" | "mobile");
@@ -2110,7 +2116,7 @@ impl Runtime {
         let s = self.size;
         let mut next = match self.opening.take() {
             Some(opening) => {
-                let Some(r) = opening.finish(&self.game, self.base.clone(), self.humans.clone(), self.horses.clone())? else {
+                let Some(r) = opening.finish(&self.game)? else {
                     self.begin()?;
                     return Ok(false);
                 };
@@ -2142,9 +2148,6 @@ impl Runtime {
             r.set_anti_aliasing(s.anti_aliasing);
             if let Some(sky) = &self.sky {
                 r.sky(sky)?;
-            }
-            if let Some(coarse) = &self.coarse {
-                r.materials(coarse)?;
             }
             // The coarse packet can already contain full Compact layers.
             resident = Some(r.resident_materials());

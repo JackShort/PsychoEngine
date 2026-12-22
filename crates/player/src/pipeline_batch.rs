@@ -94,7 +94,7 @@ fn stand_ins(d: &w::Device) -> (w::RenderPipeline, w::ComputePipeline) {
 /// Somebody is watching a loading screen until this thread is done. A macOS
 /// thread otherwise compiles at default priority, behind any build that runs in
 /// the background, and Metal's compiler process works at the caller's priority.
-fn awaited() {
+pub(crate) fn awaited() {
     #[cfg(target_os = "macos")]
     {
         const USER_INITIATED: u32 = 0x19;
