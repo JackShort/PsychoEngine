@@ -227,7 +227,7 @@ fn duplicate_models_keep_one_geometry_and_stable_preorder_slots() {
     // against the same limits, and posed ones give way until they fit.
     let mut streamed = Catalog { slots: catalog.slots.clone(), ..Default::default() };
     streamed.models = (0..3).map(|_| Model { pieces: vec![Piece::default()], ..Default::default() }).collect();
-    streamed.models[2].rig.nodes = vec![Node::default(); 3];
+    streamed.models[2].rig.nodes = (0..3).map(|_| Node::default()).collect();
     let places = BTreeMap::from([("still".to_string(), 1_000_000), ("posed".to_string(), 1_000_000)]);
     streamed.bind_cells(&["still".into(), "posed".into()], &places).unwrap();
     assert_eq!(streamed.slots, [0, 1]);
