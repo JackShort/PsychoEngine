@@ -298,7 +298,7 @@ import * as observedPlayerTypes from './player.js'
       sunCascadeRefresh:report.sunCascadeRefresh,
     }
     if(want.has('memory'))result.memory={source:'WebGPU allocation estimates and Wasm linear memory lengths',
-      gpuEstimate:report.memoryEstimate,allocations:report.allocations,wasm:wasm.memory.buffer.byteLength,decoderBytes,
+      gpuEstimate:report.memoryEstimate,allocations:report.allocations,wasm:wasm.memory.buffer.byteLength,decoderBytes:decoders.reduce((sum,d)=>sum+d.bytes,0),
       materialBytes:report.materialBytes,geometry:report.geometry,materials:report.materials,
       sky:report.sky,streaming:{active:activeLoads,loaded:[...held],errors:[...failed]}}
     if(want.has('passes')){
