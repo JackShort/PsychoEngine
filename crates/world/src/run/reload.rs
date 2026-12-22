@@ -146,7 +146,7 @@ impl Run{
         Ok((state,rules))
     }
 
-    fn apply_scene_edition(&self,next_project:&Project,pose_mode:PoseMode)->Result<(Project,Navigation,State,State,Vec<Value>)>{
+    fn apply_scene_edition(&self,next_project:&Project,pose_mode:PoseMode)->Result<(Arc<Project>,Navigation,State,State,Vec<Value>)>{
         next_project.validate()?;
         if self.template.game.id!=next_project.game.id
             || self.template.game.scene!=next_project.game.scene
@@ -171,7 +171,8 @@ impl Run{
                 }
             }
         }
-        let (fresh_initial,next_nav)=crate::levels::start(&effective,self.initial.seed,self.initial.player)?;
+        let effective=Arc::new(effective);
+        let (fresh_initial,next_nav)=crate::levels::start(&effective,self.initial.seed,self.initial.player,None)?;
         let mut candidate=self.state.clone();
         if let (Some(cur_play),Some(fresh_play))=(candidate.play.as_mut(),fresh_initial.play.as_ref()){
             if effective.game.environment!=self.template.game.environment{
@@ -325,7 +326,7 @@ impl Run{
         let next_sim=fingerprint(&(effective.simulation_id(),digest(&self.code),"world-6"));
         let rules=Rules::new(&self.code)?;
         let next=Edition{
-            template:Arc::new(effective),
+            template:effective,
             nav:next_nav,
             code:Arc::new(self.code.clone()),
             simulation:next_sim,

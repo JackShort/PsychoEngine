@@ -1541,8 +1541,7 @@ impl Platform {
         let s = self.runtime.checkpoint();
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"selection":self.selection,"camera":self.camera,"nextId":self.next_id});
         let _ = self.saves.commit("recovery", &data);
-        let _ = std::fs::create_dir_all(&self.data);
-        let _ = std::fs::write(self.data.join("last-error.txt"), format!("{reason}\nBuild {}\n", self.build));
+        let _ = crate::storage::last_error(&self.data, reason, &self.build);
     }
     pub fn title(&self) -> String {
         self.game["name"].as_str().unwrap_or("PsychoEngine").to_string()

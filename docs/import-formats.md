@@ -37,7 +37,7 @@ Texture paths resolve relative to the library inside the archive, then by a uniq
 
 Lines, points, curves and free-form surfaces are skipped with a warning. Specular, displacement, decal and reflection maps have no cooked channel. An OBJ has no hierarchy, skin, blend shape or animation, and `lightmap` needs a glTF source.
 
-Limits: 1 MiB per logical line, 9 million entries per `v`, `vt` and `vn` list, 4,096 objects and groups, and the shared 3 million triangle and 4.5 million vertex budgets. Errors name the line, for example `OBJ line 812: face index 9 is outside the 8 elements defined so far`.
+Limits: 1 MiB per logical line, 200 million entries per `v`, `vt` and `vn` list, 4,096 objects and groups, and the shared limits of 100 million triangles and 200 million vertices. Errors name the line, for example `OBJ line 812: face index 9 is outside the 8 elements defined so far`.
 
 ```sh
 cargo test --locked -p engine --lib model::pipeline::tests::obj

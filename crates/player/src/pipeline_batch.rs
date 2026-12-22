@@ -10,10 +10,13 @@
 //!
 //! A pipeline that fails is left out and created again in the second run, on
 //! the calling thread, so its error reaches that thread's error scopes.
+//! `try_together` instead stops at the first failure the group cannot do
+//! without, and leaves behind the compiles still running: a slow compiler can
+//! take minutes, and no compiler can be interrupted.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex, mpsc},
 };
 use wgpu as w;
 
@@ -25,17 +28,34 @@ pub enum Pipeline {
 /// The module, and everything else that tells two of its pipelines apart.
 type Key = (w::ShaderModule, String);
 type Make = Box<dyn FnOnce() -> Pipeline + Send>;
+struct Job {
+    key: Key,
+    make: Make,
+    /// The caller catches this pipeline's failure and has another way.
+    optional: bool,
+}
 
 struct Batch {
     /// Modules by source, so that both runs name the same ones.
     modules: HashMap<String, w::ShaderModule>,
     stand_ins: (w::RenderPipeline, w::ComputePipeline),
-    jobs: Vec<(Key, Make)>,
+    jobs: Vec<Job>,
+    /// How deep in `recoverable` the group itself runs.
+    depth: u32,
     /// The compiled pipelines, once the first run is over.
     ready: Option<HashMap<Key, Pipeline>>,
 }
 thread_local! {
     static BATCH: RefCell<Option<Batch>> = const { RefCell::new(None) };
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Run `f`, whose failed pipelines the caller catches and replaces.
+pub fn recoverable<T>(f: impl FnOnce() -> T) -> T {
+    DEPTH.set(DEPTH.get() + 1);
+    let value = f();
+    DEPTH.set(DEPTH.get() - 1);
+    value
 }
 
 fn stand_ins(d: &w::Device) -> (w::RenderPipeline, w::ComputePipeline) {
@@ -71,46 +91,67 @@ fn stand_ins(d: &w::Device) -> (w::RenderPipeline, w::ComputePipeline) {
     (render, compute)
 }
 
-fn compile(d: &w::Device, jobs: Vec<(Key, Make)>) -> HashMap<Key, Pipeline> {
+fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool) -> Result<HashMap<Key, Pipeline>, String> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
-    let queue = Mutex::new(jobs.into_iter());
-    let ready = Mutex::new(HashMap::new());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            // Shader translation recurses deeply in unoptimized builds.
-            let worker = std::thread::Builder::new().name("pipelines".into()).stack_size(16 << 20);
-            // Without a thread the second run creates what is left.
-            let _ = worker.spawn_scoped(scope, || loop {
-                let Some((key, make)) = queue.lock().unwrap().next() else { break };
-                // Error scopes belong to a thread, so each job has its own.
-                if let (pipeline, None) = crate::ray_query::caught(d, make) {
-                    ready.lock().unwrap().insert(key, pipeline);
-                }
-            });
+    let queue = Arc::new(Mutex::new(jobs.into_iter()));
+    let (sender, results) = mpsc::channel();
+    for _ in 0..threads {
+        let (d, queue, sender) = (d.clone(), queue.clone(), sender.clone());
+        // Shader translation recurses deeply in unoptimized builds.
+        let worker = std::thread::Builder::new().name("pipelines".into()).stack_size(16 << 20);
+        // Without a thread the second run creates what is left.
+        let _ = worker.spawn(move || loop {
+            let Some(job) = queue.lock().unwrap().next() else { break };
+            // Error scopes belong to a thread, so each job has its own.
+            let (pipeline, failure) = crate::ray_query::caught(&d, job.make);
+            if sender.send((job.key, job.optional, pipeline, failure)).is_err() {
+                break;
+            }
+        });
+    }
+    drop(sender);
+    let mut ready = HashMap::new();
+    for (key, optional, pipeline, failure) in results {
+        match failure {
+            None => _ = ready.insert(key, pipeline),
+            Some(reason) if strict && !optional => {
+                queue.lock().unwrap().by_ref().for_each(drop);
+                return Err(reason);
+            }
+            Some(_) => {}
         }
-    });
-    ready.into_inner().unwrap()
+    }
+    Ok(ready)
 }
 
+fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool) -> Result<T, String> {
+    if BATCH.with_borrow(Option::is_some) {
+        return Ok(build());
+    }
+    BATCH.set(Some(Batch { modules: HashMap::new(), stand_ins: stand_ins(d), jobs: vec![], depth: DEPTH.get(), ready: None }));
+    drop(build());
+    let jobs = BATCH.with_borrow_mut(|b| b.as_mut().map(|b| std::mem::take(&mut b.jobs))).unwrap_or_default();
+    let value = compile(d, jobs, strict).map(|ready| {
+        BATCH.with_borrow_mut(|b| {
+            if let Some(b) = b {
+                b.ready = Some(ready);
+            }
+        });
+        build()
+    });
+    BATCH.set(None);
+    value
+}
 /// Run `build` with its pipelines compiled together. It runs twice, so it
 /// must only create device objects, and must not read from the pipelines.
 /// Inside another call it runs once, as part of that group.
 pub fn together<T>(d: &w::Device, build: impl Fn() -> T) -> T {
-    if BATCH.with_borrow(Option::is_some) {
-        return build();
-    }
-    BATCH.set(Some(Batch { modules: HashMap::new(), stand_ins: stand_ins(d), jobs: vec![], ready: None }));
-    drop(build());
-    let jobs = BATCH.with_borrow_mut(|b| b.as_mut().map(|b| std::mem::take(&mut b.jobs))).unwrap_or_default();
-    let ready = compile(d, jobs);
-    BATCH.with_borrow_mut(|b| {
-        if let Some(b) = b {
-            b.ready = Some(ready);
-        }
-    });
-    let value = build();
-    BATCH.set(None);
-    value
+    run(d, build, false).unwrap_or_else(|_| unreachable!("only a strict group fails"))
+}
+/// `together`, stopping at the first pipeline that fails outside
+/// `recoverable`. The error is the compiler's.
+pub fn try_together<T>(d: &w::Device, build: impl Fn() -> T) -> Result<T, String> {
+    run(d, build, true)
 }
 
 /// A shader module, shared by both runs of a group.
@@ -135,7 +176,8 @@ fn get(module: &w::ShaderModule, recipe: String, stand_in: impl Fn(&Batch) -> Pi
             return ready.get(&key).cloned();
         }
         // Nothing is created while the batch is borrowed.
-        Some(stand_in(batch)).inspect(|_| batch.jobs.push((key, Box::new(make.clone()))))
+        let optional = DEPTH.get() > batch.depth;
+        Some(stand_in(batch)).inspect(|_| batch.jobs.push(Job { key, make: Box::new(make.clone()), optional }))
     });
     held.unwrap_or_else(make)
 }
@@ -160,7 +202,6 @@ pub fn compute(d: &w::Device, module: &w::ShaderModule, recipe: String, make: im
 mod tests {
     use super::*;
     use std::{
-        cell::Cell,
         sync::atomic::{AtomicU32, Ordering},
     };
 
@@ -212,6 +253,12 @@ mod tests {
         let bad = || one(&module(&d, "group", code.into()), "missing");
         let (_, failure) = crate::ray_query::caught(&d, || together(&d, bad));
         assert!(failure.is_some_and(|e| e.contains("missing")));
+        assert_eq!(MADE.swap(0, Ordering::Relaxed), 2);
+        // A strict group ends there instead, unless the caller can recover.
+        assert!(try_together(&d, bad).is_err_and(|e| e.contains("missing")));
+        assert_eq!(MADE.swap(0, Ordering::Relaxed), 1);
+        let kept = || crate::ray_query::caught(&d, bad).1;
+        assert!(try_together(&d, kept).unwrap().is_some_and(|e| e.contains("missing")));
         assert_eq!(MADE.swap(0, Ordering::Relaxed), 2);
         // Outside a group a pipeline is created at once.
         one(&module(&d, "alone", code.into()), "a");

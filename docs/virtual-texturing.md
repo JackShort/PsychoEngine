@@ -27,7 +27,7 @@ Request `textureEdge: 4096` on a model import, globally or per named material, a
 
 The import report adds `virtualTexture` with one entry per streamed layer: `layer`, `edge`, `pages` and `bytes`, plus `tile` and `border`. Each layer also appears in `textureDetail.layers` with `virtual: true` and `gpuBytes: 0`, because tiles take no space of their own outside the shared cache. A `surface` import reports `virtualTexture` with `edge`, `pages`, `tiles`, `bytes`, `tile` and `border`.
 
-A cooked model is stored like any source, at most 24 MiB, and its tiles count toward that. Over the limit, the import fails with a message that gives the cooked size and the bytes its tiles take, and suggests 2048 for some materials. Measured tile bytes:
+A cooked model is stored like any source. Its size is not limited by default. With `game.budgets.assets.maxFileBytes`, which the `web` profile sets to 24 MiB, its tiles count toward that limit. Over the limit, the import fails with a message that gives the cooked size and the bytes its tiles take, and suggests 2048 for some materials. Measured tile bytes:
 
 | Source maps | Edge | Tile bytes |
 | --- | ---: | ---: |
@@ -171,7 +171,7 @@ Before this round both swaps were broken. The development host refused page name
 * Compact and Mobile have no cache. Their 256 arrays hold every material whole.
 * A level change, live model swap or material swap that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. Rolling back keeps the feedback attachment and empties the cache. Swaps were tested in Chromium only, not in the desktop player.
 * When skin light and all three plugin signals fill the forward attachments, feedback is left out and virtual layers draw their arrays.
-* A cooked model, tiles included, must fit in 24 MiB.
+* A cooked model, tiles included, must fit in `game.budgets.assets.maxFileBytes` when the project sets it. The `web` profile sets 24 MiB.
 * The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.
 * Feedback runs three frames behind and covers the screen in four, so new tiles appear over a few frames. The fallback is always a coarser tile or the array.
 * Decoding is the slowest step: about 1.6 ms per tile for BC7 in WebAssembly on this Mac. Phones were not measured.

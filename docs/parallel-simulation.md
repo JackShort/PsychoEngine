@@ -29,14 +29,14 @@ return sweep.variants.map(v => [v.name, v.status, v.summary.height.firstMatchTic
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `variants` | required | 1 to 256 variant objects, described below. |
+| `variants` | required | One or more variant objects, described below. |
 | `probes` | required | What to read at each sampled tick. |
 | `tick` | the run's current tick | Fork tick of each variant. At most the run's recorded tick. |
-| `ticks` | 0 | Ticks to advance after the fork, 0 to 36000. |
+| `ticks` | 0 | Ticks to advance after the fork. The run stops at the game's tick limit. |
 | `from` | each variant's fork tick | First sampled tick. It may precede the fork. |
 | `every` | 1 | Sample cadence in ticks. |
 | `keepInputs` | false | Keep the stored run's commands after the fork tick. |
-| `workers` | one per core | Worker threads, 1 to 16. |
+| `workers` | one per core | Worker threads, 1 to 1,024. |
 | `persist` | false | Keep each variant as an experimental run. |
 | `background` | false | Queue the sweep as a job whatever its size. |
 | `requestKey` | required | Reuse it for an identical retry. The first result is returned again. |
@@ -114,22 +114,14 @@ A job is pinned to the base run it was checked against. If that run is stepped, 
 
 | Limit | Value |
 | --- | --- |
-| Variants per sweep | 256 |
-| Variants per persisting sweep | 32 less the session's active runs |
-| Worker threads | 16, at most one per variant |
+| Worker threads | 1,024, at most one per variant |
 | Finished variants waiting for the collector | one per worker |
 | Simulated ticks per inline sweep | 144000 |
-| Simulated ticks per sweep | 9216000, which is 256 variants at the 36000 tick limit |
-| Inputs per variant | 2048 |
-| Interventions per variant | 32, and 128 with those inherited from the base run |
-| Samples per variant | 300000 across all probes |
-| Events and receipts per variant | 250000 |
-| Report per variant | 16 KiB, or 3 MiB divided by the variant count if that is less |
-| Stored ledger per persisted variant | 4 MiB |
-| Request | 1 MiB |
-| Estimated memory of live runs | 2 GiB |
+| Estimated memory of live runs | 64 GiB, only for the default worker count |
 
-A worker holds one run at a time. Its size is estimated as 52 copies of the serialized state, for the checkpoint cache, plus the ledger, and reported as `execution.workerBytes`. The worker count is lowered until that estimate times the count fits the memory limit. One worker always runs.
+The number of variants, simulated ticks, inputs, interventions, samples, events and active runs is not limited, nor is the size of a request, report or stored ledger. A larger sweep than the inline one runs as a job.
+
+A worker holds one run at a time. Its size is estimated as 52 copies of the serialized state, for the checkpoint cache, plus the ledger, and reported as `execution.workerBytes`. Without `workers`, the count is lowered until that estimate times the count fits 64 GiB. An explicit `workers` is not lowered. Neither looks at the memory the computer has, so set `workers` yourself for a large world on a small computer. One worker always runs.
 
 ## Threads and panics
 

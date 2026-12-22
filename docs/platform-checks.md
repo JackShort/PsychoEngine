@@ -15,11 +15,23 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
 | `tests/e2e/live-play-edit.test.mjs` | **One of two tests fails.** The first switch to a debug view compiles the lighting shader again inside one frame, and the page draws nothing for longer than an observation waits. `pe play --edit` passes. |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
-| Direct3D 12 with `dxcompiler.dll` beside the player | Rendered correctly, with half precision and ray queries. |
-| Direct3D 12 without it | **Failed.** FXC refuses the probe shader: `error X3500: array reference cannot be used as an l-value` in `update_probes`. The menu had not opened after 85 seconds. |
+| `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. |
+| Direct3D 12 with the `dxcompiler.dll` of the export | Rendered correctly, with half precision and ray queries. |
+| Direct3D 12 without it | A 3D game goes to Vulkan at once and says why. |
 | Frame rate in a small scene | 60 frames per second on a 60 Hz display, with about 4.5 ms of GPU time. |
 
-**First start.** The NVIDIA driver compiles the shaders the first time each executable runs. The seven lighting pipelines took 32 of 36 seconds when built one after another. Building those seven at the same time brought the first start from about 40 seconds to about 20. The player now compiles all its startup pipelines together on every system, which has not been timed on Windows yet. Windows can mark the window as not responding until it is done. Later starts took about a second. Chrome compiles the same shaders with its own compiler, and took about a minute the first time.
+**First start.** The NVIDIA driver compiles the shaders the first time each executable runs. The seven lighting pipelines took 32 of 36 seconds when built one after another. Building those seven at the same time brought the first start from about 40 seconds to about 20. The player now compiles all its startup pipelines together on every system. Windows can mark the window as not responding until it is done. Later starts took about a second. Chrome compiles the same shaders with its own compiler, and took about a minute the first time.
+
+**Vulkan and Direct3D 12.** The same small battle game on both, at 1920 × 1080 with the scale fixed, on 2026-12-22. Launches alternated between the two while other builds ran on the PC, so the times are upper bounds.
+
+| | Vulkan | Direct3D 12 |
+| --- | --- | --- |
+| First launch, to the first frame | 16 to 20 s | 25 to 34 s |
+| Later launches | 1.3 to 2.9 s | 1.9 to 3.0 s |
+| Startup pipelines in a later launch | 0.2 to 0.4 s | 0.5 to 0.8 s |
+| GPU time of a frame, last series of three | 3.6 to 5.2 ms | 3.3 ms |
+
+The card changes its clock with the load, so GPU times differ between launches more than between backends. In one early series Direct3D 12 took 11 to 19 ms, nearly all of it more in the forward pass. It did not happen again in more than a dozen further launches, and the cause is not known. Direct3D 12 starts slower the first time because DXC compiles each shader before the driver does. Before the player [kept DXC's output](native-player.md#direct3d-12-and-its-shader-compiler), every launch paid for that, about 28 seconds. These times are with DXC 1.6 from the Windows SDK. A newer release has not been tried.
 
 **Stack.** Windows gives a program's main thread 1 MiB of stack, where a Mac gives 8 MiB. The player overflowed it before opening its menu. MSVC builds of the engine and player now ask for 8 MiB. The stack size of the binaries cross-built with Zig has not been checked.
 
@@ -46,8 +58,8 @@ Two link fixes made the Windows player link. rustc passes a DLL's export list as
 
 Read from the code. On Windows the backend, block compression and ray queries matched it:
 
-* **Backend.** The player enables Vulkan, Metal and Direct3D 12, with no OpenGL. wgpu lists Vulkan adapters first, and its sort by device type keeps that order. With both drivers installed, Windows gets Vulkan. Direct3D 12 is used only without a Vulkan driver or with `WGPU_BACKEND=dx12`, which the native player reads. Linux without a Vulkan driver has no adapter, and the player cannot start.
-* **Direct3D 12 shaders.** wgpu looks for `dxcompiler.dll` and uses FXC without it. The export does not ship the DLL. FXC cannot compile the probe shader (see the results above), so Direct3D 12 needs the DLL.
+* **Backend.** The player enables Vulkan, Metal and Direct3D 12, with no OpenGL. wgpu lists Vulkan adapters first, and its sort by device type keeps that order. With both drivers installed, Windows gets Vulkan. Direct3D 12 is used without a Vulkan driver, when Vulkan fails, or with `WGPU_BACKEND=dx12`. If the first backend cannot open its device or compile the shaders, the player [tries the other](native-player.md#graphics-backends). Linux without a Vulkan driver has no adapter, and the player cannot start.
+* **Direct3D 12 shaders.** They need Microsoft's DXC, which [the export carries](native-player.md#direct3d-12-and-its-shader-compiler). FXC, the compiler in Windows, does not work for a 3D game. In a test of 72 shader entry points on this PC, FXC rejected three composition shaders (`contact_half`, `compose_lit` and `compose`) and had not finished the four surface shaders after 100 seconds each. The probe shader `update_probes` had not finished either, once its rejected statement was rewritten. So the player does not try FXC there.
 * **SDR surface.** `Bgra8Unorm`, or `Rgba8Unorm`, as on the Mac. The present pass encodes sRGB itself.
 * **HDR surface.** Direct3D 12 and most Vulkan drivers offer `Rgba16Float` only in linear extended sRGB (scRGB). There the player writes linear values. On Windows it scales them by the desktop's SDR white level over 80 nits, because scRGB 1.0 is 80 nits there. The report gives `colorSpace: "extended-srgb-linear"` and the scale as `surfaceWhite`. On this Mac the same path ran with `PSYCHOENGINE_HDR_ENCODING=linear` ([HDR output](hdr-output.md)).
 * **Display range and headroom.** wgpu reads them from DXGI on Windows, on both backends. On Linux it reports neither. So `auto` gives SDR there, and `hdr` assumes a headroom of 3.
@@ -73,7 +85,7 @@ Each check names what to look at. "Report" means `metrics.graphics` in a desktop
 7. With Windows HDR on: `--output auto` gives `hdr`, `colorSpace` `extended-srgb-linear`, and `surfaceWhite` equal to the SDR content brightness setting in nits over 80. Put the game's menu beside a Notepad window. Its white must match Notepad's white, not be brighter or dimmer. Move the SDR content brightness slider: within half a second `surfaceWhite` follows and the menu still matches.
 8. `headroom` against the display's peak over its SDR white. A highlight test, such as the output-switch fixture's white boxes, should brighten above the menu's white without clipping early.
 9. `--output hdr` with Windows HDR off. Record what the picture does. Windows composites scRGB to an SDR display, and nothing here was tested.
-10. Force Direct3D 12 with `WGPU_BACKEND=dx12`, without `dxcompiler.dll` beside the player and then with it. Time the start-up to the first frame. Check `f16Enabled` and `rayQueries` in each case.
+10. Run `tests/e2e/desktop_backends.py`, on an AMD and an Intel GPU too. It plays an export on Direct3D 12 and Vulkan, and without `dxcompiler.dll`. Its report has the start-up times, `rayQueries` and half precision for each. Then start an export by double-click with `PSYCHOENGINE_BACKEND_FAIL=vulkan,dx12` set for the user. A message box must give the reasons.
 11. The controller rumble, the audio device and the icons in [the desktop player](native-player.md).
 
 ### Linux

@@ -58,6 +58,14 @@ The Windows player links. Its build loads ALSA and udev through `pkg-config`, wh
 
 Two Windows link inputs reach Zig as files rather than flags. rustc passes a DLL's export list as `-Wl,<file>.def`, which Zig refuses as an argument but accepts as an input file. The `windows` and `winapi` crates ship import libraries as `lib<name>.a` and name them with `-l`, under which Zig does not look for them. The wrapper passes each archive's path from the `-L` folders.
 
+A Windows player also needs Microsoft's `dxcompiler.dll` beside it for Direct3D 12. A Mac has no copy of it. Unpack a DXC release and stage it with the player. The script reads the DLL without running it.
+
+```sh
+python3 -B scripts/shader_compiler.py --from path/to/unpacked-dxc --output target/windows-x64
+```
+
+Add `--notices FILE` with the player's notice file, so the export carries the DLL's terms. Without the DLL a 3D game runs only through Vulkan. [The desktop player](native-player.md#direct3d-12-and-its-shader-compiler) says which release to use.
+
 Results from this Mac on 2026-12-19, with Rust 1.99.1 and Zig 0.17.1:
 
 | Package | `linux-x64` | `windows-x64` |

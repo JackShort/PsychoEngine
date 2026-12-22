@@ -156,6 +156,15 @@ pub(crate) fn cook_scope(p:&Project,root:&Path,dir:&Path)->Result<()>{
     atomic(dir.join("scenery.json"),serde_json::to_vec(&cooked.index)?)?;
     Ok(())
 }
+/// Cloth and hair settings that the player reads while the game runs. An import
+/// stores the author's settings directly and a prepared model stores them as its
+/// recipe, so look in both. The player finds them at the top level.
+fn live_simulation(settings:&Value)->Vec<(&'static str,Value)>{
+    ["liveCloth","cloth","liveGroom","groomSim"].into_iter().filter_map(|key|{
+        let value=[Some(settings),settings.get("recipe")].into_iter().flatten().find_map(|v|v.get(key))?;
+        (value.is_boolean()||value.is_object()).then(||(key,value.clone()))
+    }).collect()
+}
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     crate::native_extensions::web(p)?;
     let bytes=compile(p)?;
@@ -179,6 +188,7 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     let poses=world::plugins::simulation::bones::required(p);
     for asset in c.assets.values_mut(){
         let binding=crate::plugins::animation::retain(root,asset,poses)?;
+        let live=live_simulation(&asset.settings);
         asset.source.clear();asset.settings=if asset.format=="wav"{
             let mut meta=serde_json::json!({"cue":asset.settings["cue"],"caption":asset.settings["caption"]});
             // Tracked voices reconstruct source frames and rate in the player.
@@ -191,6 +201,7 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
         else if asset.format=="profile"{serde_json::json!({"profile":asset.settings["profile"]})}
         else if let Some(m)=asset.settings.get("motion"){serde_json::json!({"motion":m})}else{Value::Null};
         if let Some(data)=binding{asset.settings[world::plugins::simulation::bones::asset::FIELD]=data;}
+        for(key,value) in live{asset.settings[key]=value;}
     }
     atomic(dir.join("world.json"),serde_json::to_vec(&c)?)?;
     atomic(dir.join("orders.psbc"),&bytes)?;

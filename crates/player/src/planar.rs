@@ -46,7 +46,19 @@ impl PlanarRenderer {
         compact: bool,
         width: u32,
         height: u32,
+        #[cfg(not(target_arch = "wasm32"))] attempt: &crate::backend::Attempt,
     ) -> JsResult<PlanarRenderer> {
+        let context = connect_surface(
+            canvas,
+            width,
+            height,
+            &Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            attempt,
+        )
+        .await;
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = context.map_err(|e| attempt.blame(e));
         let Context {
             device,
             queue,
@@ -56,7 +68,7 @@ impl PlanarRenderer {
             clock,
             fault,
             ..
-        } = connect_surface(canvas, width, height, &Default::default()).await?;
+        } = context?;
         // Depth is not sampled for a planar projection. The binding keeps
         // planar and spatial interfaces on the exact same shader and layout.
         let depth = Image::new(&device, "unused depth binding", 1, 1, DEPTH);

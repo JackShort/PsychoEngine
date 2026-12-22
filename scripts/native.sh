@@ -9,5 +9,12 @@ mkdir -p "$out"
 name=psychoengine-player
 if [ -f "target/release/$name.exe" ]; then name="$name.exe"; fi
 cp "target/release/$name" "$out/$name"
-scripts/with-env python3 -B scripts/native_notices.py --output "$out/NATIVE-THIRD-PARTY-NOTICES.txt"
+notices="$out/NATIVE-THIRD-PARTY-NOTICES.txt"
+scripts/with-env python3 -B scripts/native_notices.py --output "$notices"
+case "$name" in
+  *.exe)
+    # Direct3D 12 compiles its shaders with Microsoft's DXC, when it has it.
+    case "$(uname -m)" in arm64|aarch64) arch=arm64 ;; *) arch=x64 ;; esac
+    scripts/with-env python3 -B scripts/shader_compiler.py --output "$out" --arch "$arch" --notices "$notices" ;;
+esac
 wc -c "$out/$name"

@@ -1045,6 +1045,116 @@ mod tests {
         }
     }
 
+    /// Decks that carry their crates in a moving reference frame, one per roll
+    /// angle, beside a tilted ramp and loose tilted boxes in world space. Past
+    /// about 57 degrees a crate stands on its deck only by the deck's own up.
+    fn build_tilted_frames(rolls: &[f64]) -> crate::Physics {
+        use crate::physics::{Body, BodyKind, Physics, PhysicsConfig, Shape};
+        let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+        let rotation = |q: glam::DQuat| q.normalize().to_array().map(|x| x as f32);
+        let slab = |kind| Body {
+            kind,
+            shape: Shape::Box { half_extents: [6., 0.25, 6.] },
+            terrain: false,
+            ..Default::default()
+        };
+        let small = |frame: Option<String>| Body {
+            shape: Shape::Box { half_extents: [0.4; 3] },
+            mass: 5.,
+            friction: 0.8,
+            terrain: false,
+            frame,
+            ..Default::default()
+        };
+        for (deck, &roll) in rolls.iter().enumerate() {
+            let q = glam::DQuat::from_rotation_z(roll);
+            let base = glam::dvec3(40. * deck as f64, 60., 0.);
+            let id = format!("deck{deck}");
+            w.insert(&id, &slab(BodyKind::Kinematic), base.as_vec3().to_array(), rotation(q))
+                .unwrap();
+            // Four stacks of two: separate islands with crate-on-crate contacts.
+            for stack in 0..4 {
+                for level in 0..2 {
+                    let local = glam::dvec3(
+                        f64::from(stack % 2) * 4. - 2.,
+                        0.65 + 0.8 * f64::from(level),
+                        f64::from(stack / 2) * 4. - 2.,
+                    );
+                    let at = (base + q * local).as_vec3().to_array();
+                    w.insert(&format!("{id}_crate{stack}{level}"), &small(Some(id.clone())), at, rotation(q))
+                        .unwrap();
+                }
+            }
+        }
+        let ramp = glam::DQuat::from_rotation_z(0.35);
+        w.insert("ramp", &slab(BodyKind::Static), [0., 10., 60.], rotation(ramp)).unwrap();
+        for k in 0..4 {
+            let at = glam::dvec3(0., 10., 60.) + ramp * glam::dvec3(0., 0.9, f64::from(k) * 3. - 4.5);
+            let lean = ramp * glam::DQuat::from_rotation_x(0.2 * f64::from(k));
+            w.insert(&format!("ramp_box{k}"), &small(None), at.as_vec3().to_array(), rotation(lean))
+                .unwrap();
+        }
+        w
+    }
+
+    #[test]
+    fn tilted_reference_frames_keep_bit_parity_across_thread_counts() {
+        let rolls = [0., 0.5, 1.2, 2.2, std::f64::consts::PI];
+        let template = build_tilted_frames(&rolls);
+        let terrain = crate::Terrain::default();
+        let run_with = |threads: usize| {
+            with_threads(threads, || {
+                let mut w = template.clone();
+                let before = crate::physics::parallel_splits().1;
+                let mut digests = vec![];
+                for tick in 1..=240u32 {
+                    let time = f64::from(tick) / f64::from(crate::HZ);
+                    for (deck, &roll) in rolls.iter().enumerate() {
+                        let turn = glam::DQuat::from_rotation_y(0.6 * time)
+                            * glam::DQuat::from_rotation_z(roll);
+                        w.apply(
+                            &format!("deck{deck}"),
+                            crate::BodyAction::KinematicTarget {
+                                translation: [40. * deck as f32 + 3. * time as f32, 60., 0.],
+                                rotation: turn.normalize().to_array().map(|x| x as f32),
+                            },
+                        )
+                        .unwrap();
+                        // Wake the crates again after they had time to settle.
+                        if tick == 120 {
+                            w.apply(
+                                &format!("deck{deck}_crate01"),
+                                crate::BodyAction::Impulse((turn * glam::DVec3::Y * 8.).as_vec3().to_array()),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    w.step_at(&terrain, -100., tick).unwrap();
+                    digests.push(crate::fingerprint(&w));
+                }
+                (w, digests, crate::physics::parallel_splits().1 - before)
+            })
+        };
+        let (base, digests, splits) = run_with(1);
+        assert_eq!(splits, 0, "1 thread must not split islands");
+        // Without this the scene could stop reaching the rule it is here for.
+        for deck in 0..rolls.len() {
+            let pose = base.pose(&format!("deck{deck}_crate10")).unwrap();
+            assert_eq!(pose.support.as_deref(), Some(format!("deck{deck}").as_str()));
+        }
+        for threads in [2, 4, 8] {
+            let (other, found, splits) = run_with(threads);
+            assert!(splits > 50, "{threads} threads split only {splits} island solves");
+            let first = digests.iter().zip(&found).position(|(a, b)| a != b);
+            assert_eq!(first, None, "first tick index that differs at {threads} threads");
+            assert_eq!(
+                serde_json::to_vec(&other).unwrap(),
+                serde_json::to_vec(&base).unwrap(),
+                "snapshot diverged at {threads} threads"
+            );
+        }
+    }
+
     fn build_articulated_rig() -> (crate::visual::evaluator::Rig, Vec<crate::visual::evaluator::Key>) {
         use crate::visual::evaluator::{
             Channel, Clip, Curve, ExpressionInput, ExpressionRule, Key, Local, MorphDrive,

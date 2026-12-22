@@ -88,18 +88,18 @@ Coordinates are world metres, Y up. `from` and `to` use `[x,y,z]` at the feet, i
 
 | Field | Default and constraints |
 | --- | --- |
-| `bounds` | Required `[minX,minZ,maxX,maxZ]` within ±10,000 metres. The grid fits these bounds exactly. |
-| `cell` | 0.5 m. Range 0.125–4. Use smaller cells for narrow turns or stairs. |
-| `profiles` | A map of 1–4 agent configurations. The default profile is `walk`. |
-| `blockers` | IDs of up to 512 additional live bodies. Declare static solids that may move or toggle here. |
-| `links` | Up to 64 named passages, doors, platform connections, jumps, drops, climbs or ladders. |
-| `expansionsPerTick` | 768. Range 1–4,096. All gameplay route queries and followers share this expansion budget. |
+| `bounds` | Required `[minX,minZ,maxX,maxZ]` in metres. Any finite values with room for at least one cell on each axis. The grid fits these bounds exactly. |
+| `cell` | 0.5 m. Range 0.05–64. Use smaller cells for narrow turns or stairs. |
+| `profiles` | A map of one or more agent configurations. The default profile is `walk`. |
+| `blockers` | IDs of additional live bodies. Declare static solids that may move or toggle here. |
+| `links` | Named passages, doors, platform connections, jumps, drops, climbs or ladders. |
+| `expansionsPerTick` | 768. At least 1, with no upper limit. A larger value finds long routes sooner and can make single ticks slower. All gameplay route queries and followers share this expansion budget. |
 | `avoidance` | `{enabled:true, horizon:1, range:3, neighbors:8}`. Steering among followers. `horizon` is 0.1–5 s, `range` 0.25–20 m, `neighbors` 1–16. |
-| `rebakePerTick` | 32. Range 0–1,024. Grid columns repaired each tick after a baked body moves. Zero turns the repair off. |
+| `rebakePerTick` | 32. Zero or more. Grid columns repaired each tick after a baked body moves. Zero turns the repair off. |
 
 Each profile sets `radius` (0.3 m), full `height` (1.8 m), `stepHeight` (0.3 m), `maxSlopeDegrees` (45), clearance `padding` (0.015 m), `terrain` (true), `layer` (1) and `mask` (all bits). `wadeDepth` defaults to the terrain setting and uses still water, independent of passing waves. `supportRadius` defaults to half the body radius and sets an eight-point footing check on static solids. Use the full body radius for wider footing or zero to permit balancing on a rail. A profile can also carry a `traversal` block that generates links and a `medium` with a `volume` block. Both are described below.
 
-An actor must be an enabled solid kinematic upright capsule or sphere. Dimensions, collision filters and `terrain` must match the chosen profile. Shape clearance uses a capsule swept above the step band. The bake samples intervening supports, slope and clearance, rejects unsupported corners and merges connected coplanar cells on the same support. The mesh covers up to 65,536 XZ samples across profiles, 1,024 columns per axis, eight stacked walkable floors per column and 65,536 total walkable floor spans. Floors may come from different triangles of one static mesh or exposed parts of one static [compound body](compound.md). The bake retains separated levels of the same body. Specify a physical connection or an explicit link to travel between levels.
+An actor must be an enabled solid kinematic upright capsule or sphere. Dimensions, collision filters and `terrain` must match the chosen profile. Shape clearance uses a capsule swept above the step band. The bake samples intervening supports, slope and clearance, rejects unsupported corners and merges connected coplanar cells on the same support. A column holds up to eight stacked walkable floors, and up to 128 surfaces may overlap in it. The number of columns and floors is not limited, so bake time and memory grow with the area divided by the square of `cell`. Floors may come from different triangles of one static mesh or exposed parts of one static [compound body](compound.md). The bake retains separated levels of the same body. Specify a physical connection or an explicit link to travel between levels.
 
 Kinematic and dynamic bodies, explicitly declared blockers, initially disabled solids, doors and platforms remain in a live obstacle index. Sensors never block routes. A baked fixed body that moves or is disabled during a run is [repaired in place](#when-baked-geometry-moves). For an object that moves often, make it kinematic or declare it in `blockers`. A live blocker costs a sweep on each edge it is near but never changes the mesh.
 
@@ -125,7 +125,7 @@ A `platform` names a solid kinematic deck. Without `ride` the deck must bridge t
 | --- | --- |
 | `navigation.inspect` | Bake and profile counts, bounds, rejections, available links, the profile's `medium`, the count of generated `traversals`, the `avoidance` settings and limits. In a level of a cell grid, `exits` names the level beyond each side. Include `source:true` to read the configuration. |
 | `navigation.inspect {table}` | Page `polygons`, `portals`, `cells`, `blockers`, `traversals` or `regions`. Use `offset` and `limit` (1–256) and send `expectedRevision` with the previous page's `navigationRevision`. |
-| `navigation.route` | Supply `actor` or `from`, `to`, optional `profile` and `budget` (1–65,536). A ready result includes a compressed path, polygon IDs, links, estimated cost, expansion counts and a ticket. With `toLevel` the result is `partial` and carries a `handoff`. |
+| `navigation.route` | Supply `actor` or `from`, `to`, optional `profile` and `budget` (search expansions, at least 1, unlimited by default). A ready result includes a compressed path, polygon IDs, links, estimated cost, expansion counts and a ticket. With `toLevel` the result is `partial` and carries a `handoff`. |
 | `navigation.check` | Supply the complete ticket and optional zero-based `fromIndex`. Read `valid`, `changed`, `invalidatedAt`, `reason` and `blocked`. |
 | `navigation.prove` | Supply `actor` and `goal`. Step a private physical copy for up to `ticks` (360 by default, maximum 1,200) at 60 Hz. The maximum is 400,000 body steps. |
 | `navigation.query` | Supply `run` and `query` with `type` set to `inspect`, `route`, `routeCheck` or `prove` and the corresponding fields. Reads the committed level and tick. |
@@ -136,7 +136,7 @@ Paths use integer millimetre edge costs with stable ties and refine the chosen c
 
 In a proof, `changes` accepts up to 512 scheduled actions on other live bodies. Each relative tick begins at 1. Valid actions are `enabled`, `velocity`, `angularVelocity`, `rotation`, `teleport` and `kinematicTarget`. Physical changes occur after the controller reads its start-of-tick scene. A proof runs no gameplay scripts. Inspect `agent`, `phases`, support IDs, unsupported ticks, steps, penetration, travelled 3D distance, horizontal `remaining` and `verticalError`. The trace samples every `stride` ticks and includes transitions and exceptional steps, up to 256 rows. `controllerVerified` requires arrival with continuous ground support. Run the actual game separately to verify its scripted motion.
 
-In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goal remains active, either through the actor change or SDK `c.change` with Body write permission. Defaults are 3 m/s, a 0.04 m horizontal acceptance radius and profile `walk`. Y is checked against the selected floor. Facing may be set alongside navigation. Keep other movement commands separate. Omitting the goal releases it. Each active follower keeps up to 8,192 search labels and a path of up to 1,024 cells. Up to 128 followers get a rotating deterministic turn order. The expansion budget bounds planning work. It excludes obstacle checks, physics and scripted decision cost.
+In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goal remains active, either through the actor change or SDK `c.change` with Body write permission. Defaults are 3 m/s, a 0.04 m horizontal acceptance radius and profile `walk`. Y is checked against the selected floor. Facing may be set alongside navigation. Keep other movement commands separate. Omitting the goal releases it. Followers get a rotating deterministic turn order. Their number, search size and path length are not limited. The expansion budget bounds planning work. It excludes obstacle checks, physics and scripted decision cost.
 
 Read `actor.navigation` for current status, target, next point, active link, plan and invalidation counts and the last blocker. `status` is one of `planning`, `moving`, `waiting`, `boarding`, `riding`, `departing`, `jumping`, `dropping`, `climbing`, `falling`, `handoff`, `arrived` or `blocked`. The live inspect query with `actor` also returns the current `follower.path`, ticket and search counts. Its `runtime` block lists every follower and, after a repair, the `rebake` state. Use `f.request` or SDK `c.request` with `type:"route"` or `type:"routeCheck"` for one-shot queries. These consume the shared expansion budget before held goals and have a 16-query per tick limit.
 
@@ -236,7 +236,7 @@ A flyer keeps above the ground and above any water surface. A swimmer keeps betw
 
 `from`, `to` and reported points are still foot positions: the centre minus half the height. Routes, tickets, live blockers, avoidance, the runtime repair and travel into another level work unchanged. A volume follower steers in three dimensions, arrives when it is within `acceptance` of the target in space and needs no ground. Two flyers avoid each other in plan where their heights overlap.
 
-A volume layer has cells but no polygons or portals, and authored links do not apply to it. Each lattice cell counts against the 65,536 span limit, so choose `cell` and the height range to fit the space. A guest sees the profile flagged `NAV_VOLUME`.
+A volume layer has cells but no polygons or portals, and authored links do not apply to it. A layer has at most 64 height levels and no limit on its total number of cells. Memory and bake time grow with that number, so choose `cell` and the height range to fit the space. A guest sees the profile flagged `NAV_VOLUME`.
 
 ## Destinations in another level
 

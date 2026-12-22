@@ -153,7 +153,7 @@ impl Run {
         if self.loading.as_ref().is_some_and(|l| l.id() == target) {
             return;
         }
-        self.loading = Some(Loader::begin(&self.template, target));
+        self.loading = Some(Loader::begin(&self.template, target, self.stream_world()));
     }
     pub(super) fn step_level(&mut self, next: u32) -> Result<Step> {
         let commands = self.inputs.get(&next).map(Vec::as_slice).unwrap_or(&[]);
@@ -193,11 +193,7 @@ impl Run {
             Some(
                 loader
                     .map_or_else(
-                        || match self.stream_world() {
-                            Some(world) => levels::stream::region::open_in(&world, to)
-                                .and_then(|(p, nav, live)| levels::stream::region::arcade(&p, nav, live)),
-                            None => levels::load(&self.template, to),
-                        },
+                        || levels::load_with(&self.template, to, self.stream_world().as_ref()),
                         |task| task.finish(&self.template),
                     )
                     .and_then(|(mut game, nav)| {
