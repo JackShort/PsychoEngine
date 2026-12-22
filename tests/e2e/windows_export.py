@@ -204,6 +204,8 @@ def session(p):
     folder = Path(dxc["path"])
     check_folder(folder, dxc, {exe.name, "THIRD-PARTY-NOTICES.txt", "dxcompiler.dll"})
     assert "made-up terms" in (folder / "THIRD-PARTY-NOTICES.txt").read_text()
+    shutil.rmtree(home)
+    link_folder(home, CROSS)
     return dict(files=files, warnings=win.get("warnings", []), program=program)
 
 
@@ -217,7 +219,7 @@ def example(p):
     out = json.loads(proc.stdout)
     folder, exe = Path(out["path"]), Path(out["executable"])
     assert out["target"] == "windows-x64" and exe == folder / "lantern-road.exe", out
-    files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt"})
+    files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt", *out.get("shaderCompiler", {})})
     program = check_program(exe, "Lantern Road")
     if "WINDOWS_KEEP" in os.environ:
         shutil.copytree(folder, os.environ["WINDOWS_KEEP"])
