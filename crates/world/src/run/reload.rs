@@ -246,7 +246,47 @@ impl Run{
                     cur_play.previous_material_params.retain(|k,_|m_ids.contains(k.as_str()));
                     cur_play.pass_params.retain(|k,_|p_ids.contains(k.as_str()));
                     cur_play.previous_pass_params.retain(|k,_|p_ids.contains(k.as_str()));
+                }else{
+                    cur_play.material_params.clear();
+                    cur_play.previous_material_params.clear();
+                    cur_play.pass_params.clear();
+                    cur_play.previous_pass_params.clear();
                 }
+            }
+            if effective.materials!=self.template.materials
+                || effective.material_instances!=self.template.material_instances
+                || effective.assets!=self.template.assets
+            {
+                let surface_assets:std::collections::BTreeSet<&str>=effective.assets.iter()
+                    .filter(|(_,a)|a.format=="surface")
+                    .map(|(k,_)|k.as_str())
+                    .collect();
+                let prune=|map:&mut BTreeMap<String,BTreeMap<String,crate::materials::ParamValue>>|{
+                    map.retain(|mat_id,params|{
+                        let Some(resolved)=crate::materials::resolve(&effective,mat_id) else{
+                            return false;
+                        };
+                        params.retain(|pname,val|{
+                            let Some(spec)=resolved.master.params.get(pname) else{
+                                return false;
+                            };
+                            if val.validate_as(spec.kind,spec.min,spec.max).is_err(){
+                                return false;
+                            }
+                            if spec.kind==crate::materials::ParamKind::Surface
+                                && let crate::materials::ParamValue::Text(s)=val
+                                && !s.is_empty()
+                                && !surface_assets.contains(s.as_str())
+                            {
+                                return false;
+                            }
+                            true
+                        });
+                        !params.is_empty()
+                    });
+                };
+                prune(&mut cur_play.named_material_params);
+                prune(&mut cur_play.previous_named_material_params);
             }
             if let (Some(cur_sdk),Some(fresh_sdk))=(cur_play.sdk.as_mut(),fresh_play.sdk.as_ref()){
                 cur_sdk.members.retain(|id,_|fresh_sdk.members.contains_key(id));

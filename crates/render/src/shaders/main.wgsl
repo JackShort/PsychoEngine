@@ -72,6 +72,7 @@ fn axis_uv(p:vec3f,n:vec3f)->vec2f{
     if abs(n.y)>.84{return p.xz;}
     return vec2f(select(p.z,p.x,abs(n.z)>abs(n.x)),-p.y);
 }
+/*OE_CUSTOM_MATERIAL_DECLS*/
 
 struct Vertex{
     @location(0) pos:vec3f,
@@ -112,6 +113,7 @@ struct Varying{
    @location(10) tangent:vec4f,
    @location(11) @interpolate(flat) slab:vec4u,
    @location(12) blend_v:f32,
+   @location(13) @interpolate(flat) custom_mat:vec4u,
 }
 struct Pixel{
    @location(0) color:vec4f,
@@ -167,6 +169,7 @@ fn vs_main(v:Vertex,model:mat4x4f,old:mat4x4f,dye:vec4f,state:vec4f)->Varying{
     o.vertex_mask=v.norm.w;
     o.slab=vec4u(0u);
     o.blend_v=v.color.r;
+    o.custom_mat=vec4u(0u);
     return o;
 }
 const IDENTITY=mat4x4f(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);
@@ -250,6 +253,7 @@ struct ModelInstance {
     response:vec4f,
     refs:vec4u,
     uv_xform:vec4f,
+    custom_mat:vec4u,
 }
 struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
@@ -546,6 +550,7 @@ fn metal_and_glow(y:f32)->u32{
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.slab=slab;
     o.blend_v=v.color.r;
+    o.custom_mat=instance.custom_mat;
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
@@ -593,6 +598,8 @@ struct ModelShadow {
     @location(0) uv:vec2f,
     @location(1) @interpolate(flat) kind:u32,
     @location(2) opacity:vec4f,
+    @location(3) @interpolate(flat) custom_mat:vec4u,
+    @location(4) p:vec3f,
 }
 fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->ModelShadow{
     let m=deform(v,instance,false);
@@ -613,7 +620,8 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+(instance.refs.z&255u),
-        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)));
+        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
+        instance.custom_mat,swayed);
 }
 @vertex fn visual_near(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_near,i);}
 @vertex fn visual_far(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_far,i);}
@@ -643,6 +651,7 @@ fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     if coverage<v.opacity.y{discard;}
     let opacity=v.opacity.x*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<hash2(floor(v.pos.xy)){discard;}
+    /*OE_CUSTOM_SHADOW_MASK*/
 }
 
 fn symbol(p:vec2f,emblem:u32)->f32{
@@ -1015,6 +1024,7 @@ fn coverage_test(v:Varying){
            // A strand: its cover is the share of the pixel it fills.
            if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
        } else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
+       /*OE_CUSTOM_MATERIAL_MASK*/
    }
    if kind>=29u&&kind<64u{
        let slot=fixed_layer(kind);
@@ -1446,6 +1456,7 @@ struct SurfaceState{
    veil:f32, detail:Detail,
    custom_emission:vec3f, repaint:vec3f, painted_glow:vec3f,
    cavity:f32, relief:f32, skin_reach:f32,
+   custom_alpha:f32, custom_coat:vec2f, custom_sheen:vec2f,
 }
 fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->SurfaceState{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
@@ -1760,8 +1771,12 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        let weave=detail_tex(uv,select(lod+2.6,log2(max(1.,span*214.)),kind==20u));
        base*=select(.944+.121*weave.a,.648+.31*weave.a+.39*weave.b,kind==20u);
    }
+   var custom_alpha=-1.;
+   var custom_coat=vec2f(-1.);
+   var custom_sheen=vec2f(-1.);
    var custom_emission=vec3f(0.);
    // authored surface evaluation
+   /*OE_CUSTOM_MATERIAL_SURFACE*/
    if f.storm.w>.0001{
        let grain=noise(v.p.xz*4.2+v.p.y*.92);
        let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
@@ -1830,7 +1845,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            cavity*=held.metal;
        }
    }
-   return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach);
+   return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach,custom_alpha,custom_coat,custom_sheen);
 }
 // Estevez & Kulla (2017) Charlie micro-fibre sheen NDF + smooth visibility
 // and analytic directional albedo matching `world::shading::SheenSlab`.
@@ -2102,10 +2117,13 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
    }
    // Stage 2: Composable Charlie fuzz / sheen slab (`SheenSlab`).
-   let sheen_w=select(0.,f32(v.slab.y&255u)*(1./255.),model_slot);
+   let slab_sheen_w=select(0.,f32(v.slab.y&255u)*(1./255.),model_slot);
+   var sheen_w=slab_sheen_w;
+   var sheen_r=select(.5,f32((v.slab.y>>8u)&255u)*(1./255.),slab_sheen_w>0.);
+   let sheen_col=select(vec3f(1.),unpack_slab_rgb5(v.slab.w>>17u),slab_sheen_w>0.);
+   if s.custom_sheen.x>=0.{sheen_w=sat(s.custom_sheen.x);}
+   if s.custom_sheen.y>=0.{sheen_r=sat(s.custom_sheen.y);}
    if sheen_w>0.{
-       let sheen_r=f32((v.slab.y>>8u)&255u)*(1./255.);
-       let sheen_col=unpack_slab_rgb5(v.slab.w>>17u);
        let e_sheen=sheen_albedo(nv,sheen_r);
        let max_sc=max(sheen_col.r,max(sheen_col.g,sheen_col.b));
        let sheen_t=sat(1.-sheen_w*max_sc*e_sheen);
@@ -2156,6 +2174,13 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        coat_w=layer.weight;
        coat_r_base=layer.rough;
        coat_f0=layer.reflectance;
+   }
+   if s.custom_coat.x>=0.{
+       coat_w=sat(s.custom_coat.x);
+       has_coat=coat_w>.001;
+   }
+   if s.custom_coat.y>=0.{
+       coat_r_base=sat(s.custom_coat.y);
    }
    if has_coat{
        lobe_axis.w=0.;
@@ -2378,6 +2403,7 @@ struct VisPixel{
    v.tangent=tangent;
    v.slab=vec4u(0u);
    v.blend_v=vcol.r;
+   v.custom_mat=instance.custom_mat;
 
    let shaded=shade_vis_surface(v,dx,dy,ds,dt);
    var out:VisPixel;
@@ -2519,9 +2545,14 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
-   var out=shade_surface(v,true,true,true);
+   let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny);
+   let dndu=dpdx(state.n);
+   let dndv=dpdy(state.n);
+   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));
+   var out=finish_surface_lighting(v,state,true,true,true,px,py,ux,uy,nx,ny,spec_var);
    let layer=coating(v.props.w);
    var alpha=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
+   if state.custom_alpha>=0.{alpha=sat(state.custom_alpha);}
    var pane=1.;
    if layer.family==2u{
        let eye=normalize(f.eye.xyz-v.p+vec3f(1e-15));

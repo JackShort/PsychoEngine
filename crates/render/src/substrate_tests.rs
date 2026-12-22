@@ -95,7 +95,7 @@ fn single_quad_project(shading: Option<Shading>) -> (Project, Manifest, Stream) 
 
 #[test]
 fn planner_packs_composable_slabs_runtime_overrides_and_displacement_bounds() {
-    assert_eq!(std::mem::size_of::<Object>(), 176);
+    assert_eq!(std::mem::size_of::<Object>(), 192);
 
     // 1. Static Substrate shading (coat + sheen + blend mask + displacement) packs into `morphs.rows`.
     let shading = Shading {
@@ -750,6 +750,7 @@ fn gpu_coat_over_fabric_and_standard_reflects_grazing_specular_and_attenuates_ba
         response: vec4(0.85, 0.0, 1.0, 0.0),
         meta: [pack_tag_wetness(2001, 0.0), 0, NO_LAYER | (shading.packed() << 8), NO_LAYER | meta_hi],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+        custom_mat: [0; 4],
     };
 
     // Grazing view from (+3.4, 0, 0.9) looking at origin; sun on mirror reflection side (-3.4, 0, 0.9).
@@ -917,6 +918,7 @@ fn gpu_height_contrast_slope_and_vertex_r_blend_masks_separate_regions() {
             response: vec4(0.5, 0.0, 1.0, 0.0),
             meta: [pack_tag_wetness(2001, 0.0), pack_joints_material(0, flags), 0, NO_LAYER | meta_hi],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0; 4],
         };
         gpu.render(PipeKind::Deep, eye, Vec3::ZERO, sun, 7, &[inst], &rows_buf, draws)
     };
@@ -1033,6 +1035,7 @@ fn gpu_self_shadowed_steep_pom_and_normal_aligned_micro_displacement() {
         response: vec4(0.6, 0.0, 1.0, 0.0),
         meta: [pack_tag_wetness(2001, 0.0), 0, 0, NO_LAYER],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+        custom_mat: [0; 4],
     };
     let eye = vec3(0.0, 0.0, 0.85);
     let draws = [(0..6u32, 0..1u32)];
@@ -1118,6 +1121,7 @@ fn gpu_self_shadowed_steep_pom_and_normal_aligned_micro_displacement() {
         response: vec4(0.6, 0.0, 1.0, 0.0),
         meta: [pack_tag_wetness(2001, 0.0), 0, NO_LAYER, NO_LAYER | m_hi],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+        custom_mat: [0; 4],
     };
 
     // Debug mode 9 outputs `v.p + 96.0`. Because color_pipe uses `Equal` depth compare

@@ -9,6 +9,7 @@ impl Graph {
     pub(super) fn domains(&mut self, p: &Project) {
         self.planes(p);
         self.graphics(p);
+        self.materials(p);
         self.behaviors(p);
         self.audio(p);
         self.levels(p);
@@ -135,6 +136,119 @@ impl Graph {
                 }
             }
             outputs.insert(pass.output.clone(), key);
+        }
+    }
+
+    fn materials(&mut self, p: &Project) {
+        for (id, func) in &p.material_functions {
+            let key = format!("material-function:{id}");
+            let shader = format!("wgsl:{}", digest(func.body.as_bytes()));
+            self.node(
+                shader.clone(),
+                "wgsl",
+                &digest(func.body.as_bytes()),
+                json!({"bytes": func.body.len()}),
+            );
+            self.node(
+                key.clone(),
+                "materialFunction",
+                &fingerprint(func),
+                json!({"returns": func.returns, "params": func.params.len()}),
+            );
+            self.edge(&key, &file(&format!("material-functions/{id}.json")), "material function source");
+            self.edge(&key, &shader, "WGSL helper body");
+        }
+        for (id, mat) in &p.materials {
+            let key = format!("material:{id}");
+            self.node(
+                key.clone(),
+                "material",
+                &fingerprint(mat),
+                json!({"blend": mat.blend, "programmable": mat.is_programmable(), "params": mat.params.len()}),
+            );
+            self.edge("scene", &key, "project material");
+            self.edge(&key, &file(&format!("materials/{id}.json")), "material definition");
+            for fn_name in &mat.functions {
+                self.edge(&key, &format!("material-function:{fn_name}"), "imports material function");
+            }
+            for surf in mat.referenced_surfaces() {
+                if p.assets.contains_key(&surf) {
+                    self.edge(&key, &asset(&surf), "material surface texture");
+                }
+            }
+            for (reason, src) in [("surface shader", &mat.surface), ("mask shader", &mat.mask)] {
+                if let Some(code) = src {
+                    let shader = format!("wgsl:{}", digest(code.as_bytes()));
+                    self.node(
+                        shader.clone(),
+                        "wgsl",
+                        &digest(code.as_bytes()),
+                        json!({"bytes": code.len()}),
+                    );
+                    self.edge(&key, &shader, reason);
+                }
+            }
+        }
+        for (id, inst) in &p.material_instances {
+            let key = format!("material-instance:{id}");
+            self.node(
+                key.clone(),
+                "materialInstance",
+                &fingerprint(inst),
+                json!({"parent": inst.parent, "overrides": inst.params.len()}),
+            );
+            self.edge("scene", &key, "project material instance");
+            self.edge(&key, &file(&format!("material-instances/{id}.json")), "material instance definition");
+            self.edge(&key, &format!("material:{}", inst.parent), "parent material");
+            if let Some(surf) = &inst.base_surface
+                && p.assets.contains_key(surf)
+            {
+                self.edge(&key, &asset(surf), "instance base surface");
+            }
+            if let Some(parent) = p.materials.get(&inst.parent) {
+                for (name, val) in &inst.params {
+                    if parent
+                        .params
+                        .get(name)
+                        .is_some_and(|s| s.kind == world::materials::ParamKind::Surface)
+                        && let world::materials::ParamValue::Text(surf) = val
+                        && !surf.is_empty()
+                        && p.assets.contains_key(surf)
+                    {
+                        self.edge(&key, &asset(surf), "instance surface parameter");
+                    }
+                }
+            }
+        }
+        if let Some(surfaces) = &p.game.terrain().surfaces {
+            for id in p.materials.keys() {
+                for reason in surfaces.users(id) {
+                    self.edge("scene", &format!("material:{id}"), &reason);
+                }
+            }
+            for id in p.material_instances.keys() {
+                for reason in surfaces.users(id) {
+                    self.edge("scene", &format!("material-instance:{id}"), &reason);
+                }
+            }
+        }
+        for (asset_id, a) in &p.assets {
+            if !matches!(a.format.as_str(), "model" | "glb" | "gltf") {
+                continue;
+            }
+            if let Some(refs) = a.settings["report"]["materialRefs"].as_object() {
+                for (slot, val) in refs {
+                    let Some(target) = val.as_str() else { continue };
+                    let reason = format!("model slot {slot}");
+                    if p.materials.contains_key(target) {
+                        self.edge(&asset(asset_id), &format!("material:{target}"), &reason);
+                    } else if p.material_instances.contains_key(target) {
+                        self.edge(&asset(asset_id), &format!("material-instance:{target}"), &reason);
+                    } else if p.assets.contains_key(target) {
+                        self.edge(&asset(asset_id), &asset(target), &reason);
+                    }
+                }
+            }
         }
     }
 

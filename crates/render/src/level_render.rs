@@ -14,6 +14,8 @@ pub struct PreparedLevel {
     bind: SteadyBindings,
     detail_program: bool,
     rtt_program: bool,
+    custom_program: [u8; 32],
+    custom_spec: crate::materials::CustomShaderSpec,
     select: scene_order::Selection,
     compose: [BindGroup; 2],
     dust: ParticleGroups,
@@ -66,6 +68,8 @@ impl Renderer {
             transport.ingest_material_albedo(q, coarse);
         }
         let fx = crate::effects::Effects::new(d, project, self.compact);
+        let custom_materials = crate::materials::CustomMaterials::new(d, project);
+        let custom_spec = crate::materials::CustomShaderSpec::from_project(project);
         let steady = Persistent {
             local:local_shadow::Atlas::new_with_edge(d,project,self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
             // A new world has new casters, so its distant cascades start empty.
@@ -79,6 +83,7 @@ impl Renderer {
             fx,
             transport,
             materials,
+            custom_materials,
             world,
             shadow: self.steady.shadow.clone(),
             uniform: self.steady.uniform.clone(),
@@ -112,6 +117,8 @@ impl Renderer {
             bind,
             detail_program: p.detail,
             rtt_program: p.rtt,
+            custom_program: p.custom.fingerprint,
+            custom_spec,
             select,
             compose,
             dust,
@@ -225,27 +232,53 @@ impl Renderer {
         self.steady = level.steady;
         self.rtt_slots = Default::default();
         if !level.catalog {
+            let bind_matches = level.detail_program == self.program.detail
+                && level.rtt_program == self.program.rtt
+                && level.custom_program == self.program.custom.fingerprint;
             self.reconcile_surface_programs(
                 &game.project,
-                Some(level.bind),
+                bind_matches.then_some(level.bind),
                 Some((level.select, level.dust)),
-                false,
+                !bind_matches,
             );
         } else {
-            self.bind = if level.detail_program == self.program.detail && level.rtt_program == self.program.rtt {
+            let custom_changed = level.custom_spec.fingerprint != self.program.custom.fingerprint;
+            if custom_changed {
+                let p = &mut self.program;
+                p.surface = SurfacePrograms::new(
+                    &self.device,
+                    p.visuals.is_some(),
+                    p.graph.spec.as_ref(),
+                    &level.custom_spec,
+                    p.signals,
+                    p.forward,
+                    p.detail,
+                    p.rtt,
+                );
+            }
+            self.bind = if !custom_changed
+                && level.detail_program == self.program.detail
+                && level.rtt_program == self.program.rtt
+                && level.custom_program == self.program.custom.fingerprint
+            {
                 level.bind
             } else {
                 SteadyBindings::new(&self.device, &self.program, &self.steady)
             };
             self.targets.select = level.select;
-            if level.detail_program == self.program.detail
+            if !custom_changed
+                && level.detail_program == self.program.detail
                 && level.rtt_program == self.program.rtt
+                && level.custom_program == self.program.custom.fingerprint
                 && self.targets.clouds.active == self.steady.clouds.is_allocated()
             {
                 self.targets.compose = level.compose;
                 self.targets.dust = level.dust;
             } else {
                 self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+            }
+            if custom_changed {
+                self.rebind_subs();
             }
             self.admit_tiles();
             self.admit_rtt();

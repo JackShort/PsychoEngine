@@ -16,7 +16,7 @@ fn traceable(part: &Part, piece: &Piece) -> bool {
     if !rigid_piece(piece) {
         return false;
     }
-    let mut response = if part.imported { piece.material } else { part.finish };
+    let mut response = if part.imported { piece.material.clone() } else { part.finish.clone() };
     if part.override_layer.is_some() {
         response.cutoff = part.finish.cutoff;
     }

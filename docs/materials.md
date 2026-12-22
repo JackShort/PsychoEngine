@@ -2,6 +2,16 @@
 
 The renderer shares a material table across browser play and offline frames. Slots run from 0 to 247. The base arrays allocate through the highest occupied slot. Optional 1024 and 2048 maps take two slices each in separate arrays per resolution. A device supporting 256 slices can hold 128 such pairs at each resolution. One texture stores base colour and coverage, another stores tangent-space normal XY, roughness and metal. Emissive maps are independent. Smooth opacity, coverage and instance fades have separate meanings.
 
+## Custom programmable materials & baking
+
+For authored procedural shaders, reusable PBR presets, and texture baking, PsychoEngine provides first-class **`Material`** (Master Material), zero-compile **`MaterialInstance`** (data-only child variant), and reusable WGSL **`MaterialFunction`** assets managed through `material.set`, `material.instance`, `material.function`, `material.presets`, `material.validate`, `material.inspect`, and `material.remove`.
+
+- Bind any `"surface"`, `Material`, or `MaterialInstance` ID via `Visual.material`, per-slot `Visual.materials` (`"*"`, piece index, or authored `material_name`), procedural geometry (`geometry.generate`, `geometry.interior`, `geometry.instance`, `geometry.pcg`), terrain (`Terrain.surfaces`), or at model import time via `settings.materials.<slot>.material` (authored slot names stay stable across rebuilds).
+- Bake static procedural materials or instances into standard `"surface"` texture assets (512–4096, optional `virtual: true` tile streaming and cutout flags) with `material.bake` to eliminate runtime ALU cost and reuse them across all profiles.
+- Animate named custom material parameters at 60 Hz globally via `materialParams` or per actor/slot via `actors.<id>.materials.<slot>.params`.
+
+See [Custom programmable materials](custom-materials.md) (or run `pe guide materials`) for the complete WGSL contract, built-in `oe_*` stdlib, starter presets, and budgets.
+
 ## Setting a layer
 
 Attach `shading` to a non-group `Visual`. Set `settings.shading` on an import for all materials or `settings.materials.<name>.shading` for one region. The instance takes precedence. An explicit `{"family":"standard"}` resets a previously layered surface.
@@ -43,6 +53,7 @@ Slot keys resolve in priority order: `"*"` (wildcard) < piece index (`"0"`..`"31
 | `sheenRoughness` | `[0, 1]` | Overrides the fuzz / sheen slab roughness dynamically |
 | `uvOffset` | `[u, v]` in `[-1000, 1000]` | Adds a UV translation in tiled texture space (`v.uv * repeat * uvScale + uvOffset`) |
 | `uvScale` | `[su, sv]` in `[-1000, 1000]`, `\|s\| >= 1e-4` | Scales piece UVs on top of authored `repeat` |
+| `params` | `{ <name>: value \| null }` (up to 16) | Overrides declared named parameters on a bound custom `Material` / `MaterialInstance` for this actor slot (see [Custom programmable materials](custom-materials.md#60-hz-gameplay-overrides)) |
 
 All numeric override fields interpolate smoothly between simulation ticks and round-trip deterministically through snapshots, recordings, seek and replay.
 

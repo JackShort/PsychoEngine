@@ -635,6 +635,7 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
         response: vec4(0.85, 0.0, 1.0, 0.0),
         meta: [pack_tag_wetness(2001, 1.0), 0, NO_LAYER, NO_LAYER],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+        custom_mat: [0; 4],
     };
 
     let eye = Vec3::ZERO;

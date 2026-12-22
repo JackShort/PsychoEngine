@@ -74,3 +74,16 @@ pub fn link_rtt(source: String, rtt: bool) -> String {
         }"#,
         )
 }
+
+/// Injects custom programmable WGSL materials and `@group(0) @binding(16)`
+/// `oe_mat_params` when the project defines at least one programmable
+/// `MaterialAsset`. Returns `source` unchanged otherwise.
+#[allow(dead_code)]
+pub fn link_custom(source: String, project: Option<&world::Project>) -> String {
+    match project {
+        Some(p) if world::materials::has_programmable_materials(p) => {
+            world::materials::apply_custom_materials(p, &source)
+        }
+        _ => source,
+    }
+}

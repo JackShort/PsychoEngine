@@ -71,7 +71,7 @@ pub fn local(base:&Path,rel:&str)->Result<PathBuf>{
     ensure!(canonical(probe)?.starts_with(root),"out of project path");
     Ok(path)
 }
-fn files<T>(base:&Path,name:&str,ext:&str,load:impl Fn(&Path)->Result<T>)->Result<BTreeMap<String,T>>{
+fn files_checked<T>(base:&Path,name:&str,ext:&str,valid:impl Fn(&str)->bool,load:impl Fn(&Path)->Result<T>)->Result<BTreeMap<String,T>>{
     let dir=local(base,name)?;
     if !dir.is_dir(){return Ok(BTreeMap::new())}
     let mut map=BTreeMap::new();
@@ -79,10 +79,13 @@ fn files<T>(base:&Path,name:&str,ext:&str,load:impl Fn(&Path)->Result<T>)->Resul
         let entry=entry?;
         let file=entry.file_name();
         let Some(id)=file.to_str().and_then(|s|s.strip_suffix(ext)) else{continue};
-        ensure!(valid_id(id)&&entry.file_type()?.is_file(),"invalid project record {id}");
+        ensure!(valid(id)&&entry.file_type()?.is_file(),"invalid project record {id}");
         map.insert(id.into(),load(&entry.path())?);
     }
     Ok(map)
+}
+fn files<T>(base:&Path,name:&str,ext:&str,load:impl Fn(&Path)->Result<T>)->Result<BTreeMap<String,T>>{
+    files_checked(base,name,ext,valid_id,load)
 }
 pub fn read(base:&Path)->Result<Project>{
     let game:world::Game=json_file(local(base,"game.json")?)?;
@@ -99,6 +102,9 @@ pub fn read(base:&Path)->Result<Project>{
         routes:files(base,"routes",".json",|p|json_file(p))?,
         documents:files(base,"documents",".json",|p|json_file(p))?,
         assets:files(base,"assets",".asset.json",|p|json_file(p))?,
+        material_functions:files_checked(base,"material-functions",".json",world::materials::valid_wgsl_ident,|p|json_file(p))?,
+        materials:files(base,"materials",".json",|p|json_file(p))?,
+        material_instances:files(base,"material-instances",".json",|p|json_file(p))?,
     };
     Ok(p)
 }
@@ -172,6 +178,8 @@ pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
     for kit in c.kits.values_mut(){
         *kit=Value::Null;
     }
+    // First-class materials, instances and functions are retained verbatim on `c`
+    // into world.json, and assets::users(p, k) transitively keeps surfaces they reference.
     c.assets.retain(|k,_|!crate::assets::users(p,k).is_empty());
     let poses=world::plugins::simulation::bones::required(p);
     for asset in c.assets.values_mut(){

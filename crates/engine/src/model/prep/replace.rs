@@ -304,7 +304,7 @@ fn proposal(root: &DiskPath, p: &Project, a: &Value, review: &mut Review) -> Res
             "mesh" => {
                 let mut imported = other.imported;
                 for (source, dest) in geo.model.pieces.iter().zip(&mut imported.model.pieces) {
-                    dest.material = source.material;
+                    dest.material = source.material.clone();
                 }
                 imported.model.rig.clips = std::mem::take(&mut geo.model.rig.clips);
                 imported.stream.keys = std::mem::take(&mut geo.stream.keys);
@@ -337,7 +337,7 @@ fn proposal(root: &DiskPath, p: &Project, a: &Value, review: &mut Review) -> Res
                     .zip(&other.imported.model.pieces)
                 {
                     if mode == "materials" {
-                        dst.material = src.material;
+                        dst.material = src.material.clone();
                     } else {
                         dst.material.texture = src.material.texture;
                         dst.material.emissive_map = src.material.emissive_map;
@@ -353,6 +353,13 @@ fn proposal(root: &DiskPath, p: &Project, a: &Value, review: &mut Review) -> Res
                 }
                 current.maps = other.maps;
                 current.report["materials"] = other.report["materials"].clone();
+                if mode == "materials" {
+                    if let Some(refs) = other.report.get("materialRefs") {
+                        current.report["materialRefs"] = refs.clone();
+                    } else if let Some(obj) = current.report.as_object_mut() {
+                        obj.remove("materialRefs");
+                    }
+                }
             }
             _ => unreachable!(),
         }

@@ -57,7 +57,7 @@ impl View {
             ],
         }
     }
-    fn triangle(&mut self, points: [Vec3; 3], v: [&ModelVertex; 3], mat: Finish, maps: &Maps) {
+    fn triangle(&mut self, points: [Vec3; 3], v: [&ModelVertex; 3], mat: &Finish, maps: &Maps) {
         let [a, b, c] = points.map(|p| self.basis.project(p));
         let ab = (b - a).truncate();
         let ac = (c - a).truncate();
@@ -118,7 +118,7 @@ impl View {
 struct Batch<'a> {
     vertices: &'a [ModelVertex],
     indices: &'a [u32],
-    material: Finish,
+    material: &'a Finish,
     node: Option<usize>,
     skin: Option<usize>,
 }
@@ -184,7 +184,7 @@ impl Sample {
             Batch {
                 vertices: &p.vertices,
                 indices: &p.indices,
-                material: p.material,
+                material: &p.material,
                 node: p.node,
                 skin: p.skin,
             }
@@ -213,7 +213,7 @@ impl Sample {
             Batch {
                 vertices: &g.vertices,
                 indices,
-                material: p.material,
+                material: &p.material,
                 node: p.node,
                 skin: p.skin,
             }

@@ -787,7 +787,7 @@ impl Source {
             .map(|(order, part)| (part, order))
             .collect::<BTreeMap<_, _>>();
         let multiple = mesh.materials.len() > 1;
-        let mut finishes = BTreeMap::new();
+        let mut finishes: BTreeMap<_, Finish> = BTreeMap::new();
         let mut nodes = BTreeMap::new();
         let mut missing_uv = false;
         for (&(part, slot), corners) in &mesh.faces {
@@ -797,7 +797,7 @@ impl Source {
             }
             let id = &mesh.materials[slot];
             let finish = match finishes.get(&slot) {
-                Some(&finish) => finish,
+                Some(finish) => finish.clone(),
                 None => {
                     let mtl = library_data.get(id);
                     if mtl.is_none() && id != "default" && !mesh.libraries.is_empty() {
@@ -807,7 +807,7 @@ impl Source {
                         ));
                     }
                     let finish = material(self, id, mtl, multiple, files, file, settings)?;
-                    finishes.insert(slot, finish);
+                    finishes.insert(slot, finish.clone());
                     finish
                 }
             };

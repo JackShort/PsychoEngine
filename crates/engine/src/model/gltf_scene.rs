@@ -472,7 +472,7 @@ fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Valu
     for (key, value) in fields {
         match key.as_str() {
             "version" | "height" | "layer" | "scattering" | "cavity" | "wrinkles" => {}
-            "shading" | "groom" | "wind" | "wetness" | "loadEarly" | "relief" | "heightMm" => {
+            "shading" | "groom" | "wind" | "wetness" | "loadEarly" | "relief" | "heightMm" | "material" => {
                 if settings["materials"].get(name).and_then(|m| m.get(key)).is_none() {
                     merged["materials"][name][key] = value.clone();
                 }
@@ -794,8 +794,8 @@ fn primitive(
                 .map(|v| v.into_f32().map(Vec2::from_array).collect::<Vec<_>>())
         };
         let uv1 = coords(1).context("missing TEXCOORD_1 lightmap UVs")?;
-        let material = if let Some(&finish) = materials.cache.get(&key) {
-            finish
+        let material = if let Some(finish) = materials.cache.get(&key) {
+            finish.clone()
         } else {
             let uv0 = coords(0);
             let atlas = lightmap::Atlas {
@@ -810,16 +810,16 @@ fn primitive(
             source
                 .lightmaps
                 .push(atlas.layout.report(&name, mesh, p.index()));
-            materials.cache.insert(key, finish);
+            materials.cache.insert(key, finish.clone());
             finish
         };
         (material, uv1)
     } else {
-        let material = if let Some(&finish) = materials.cache.get(&key) {
-            finish
+        let material = if let Some(finish) = materials.cache.get(&key) {
+            finish.clone()
         } else {
             let finish = material(source, mat.clone(), materials, buffers, None)?;
-            materials.cache.insert(key, finish);
+            materials.cache.insert(key, finish.clone());
             finish
         };
         // One UV stream is shared by the packed response channels. Select the

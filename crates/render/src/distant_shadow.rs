@@ -171,10 +171,11 @@ impl Distant {
         &self,
         d: &Device,
         p: &Programs,
+        r: &Persistent,
         maps: &crate::materials::Materials,
         models: Option<&crate::visual::Visuals>,
     ) -> Vec<local_shadow::Binding> {
-        self.uniforms.iter().map(|u| local_shadow::Binding::new(d, p, maps, models, u)).collect()
+        self.uniforms.iter().map(|u| local_shadow::Binding::new(d, p, r, maps, models, u)).collect()
     }
     /// Computes the exact orthographic light-space frustum for every active sun
     /// cascade BEFORE scene extraction so casters are culled and hashed against

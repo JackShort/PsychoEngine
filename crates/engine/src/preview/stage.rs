@@ -394,6 +394,9 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
         &p.game.terrain().surfaces,
         &level_surfaces,
         &plugin_material_bindings,
+        &p.materials,
+        &p.material_instances,
+        &p.material_functions,
     ))?;
 
     // 4. Sky: environment.sky + per-level sky + referenced sky asset digests.

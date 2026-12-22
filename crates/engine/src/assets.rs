@@ -50,6 +50,50 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     if p.assets.get(id).is_some_and(|v|v.format=="wav"){
         out.extend(crate::audio::file_users(p,id));
     }
+    for (mat_id, mat) in &p.materials {
+        if mat.referenced_surfaces().contains(id) {
+            out.push(format!("material:{mat_id}"));
+        }
+    }
+    for (inst_id, inst) in &p.material_instances {
+        let uses_direct = inst.base_surface.as_deref() == Some(id)
+            || p.materials.get(&inst.parent).is_some_and(|parent| {
+                inst.params.iter().any(|(name, val)| {
+                    parent
+                        .params
+                        .get(name)
+                        .is_some_and(|spec| spec.kind == world::materials::ParamKind::Surface)
+                        && matches!(val, world::materials::ParamValue::Text(s) if s == id)
+                })
+            });
+        if uses_direct {
+            out.push(format!("materialInstance:{inst_id}"));
+        }
+    }
+    for (asset_id, asset) in &p.assets {
+        if !matches!(asset.format.as_str(), "model" | "glb" | "gltf") {
+            continue;
+        }
+        let mut refs = BTreeSet::new();
+        if let Some(map) = asset.settings["report"]["materialRefs"].as_object() {
+            for val in map.values().filter_map(Value::as_str) {
+                refs.insert(val);
+            }
+        }
+        if let Some(map) = asset.settings["materials"].as_object() {
+            for entry in map.values() {
+                if let Some(val) = entry.opt("material") {
+                    refs.insert(val);
+                }
+            }
+        }
+        if let Some(val) = asset.settings.opt("material") {
+            refs.insert(val);
+        }
+        if refs.into_iter().any(|mref| mref == id || world::materials::surfaces_used_by(p, mref).contains(id)) {
+            out.push(format!("model:{asset_id}"));
+        }
+    }
     out
 }
 pub fn source_name(hash:&str,format:&str)->String{format!("assets/data/{hash}.{format}")}

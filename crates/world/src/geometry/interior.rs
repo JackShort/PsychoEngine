@@ -46,6 +46,12 @@ pub struct SurfaceStyle {
     pub material: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uv_meters: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shading: Option<crate::shading::Shading>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emission: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -211,7 +217,7 @@ fn styled_box(
     size: [f32; 3],
     role: &str,
     materials: &BTreeMap<String, SurfaceStyle>,
-    opacity: f32,
+    default_opacity: f32,
 ) -> Result<Visual> {
     let (def_color, def_rough, def_metal) = default_style(role);
     let custom = materials.get(role);
@@ -223,8 +229,20 @@ fn styled_box(
     }
     let roughness = custom.and_then(|s| s.roughness).unwrap_or(def_rough);
     let metallic = custom.and_then(|s| s.metallic).unwrap_or(def_metal);
-    if !(0.0..=1.).contains(&roughness) || !(0.0..=1.).contains(&metallic) {
-        return Err(format!("interior material {role}: roughness/metallic out of [0,1]"));
+    let opacity = custom.and_then(|s| s.opacity).unwrap_or(default_opacity);
+    let emission = custom.and_then(|s| s.emission).unwrap_or(0.0);
+    let shading = custom.and_then(|s| s.shading);
+    if !(0.0..=1.).contains(&roughness)
+        || !(0.0..=1.).contains(&metallic)
+        || !(0.0..=1.).contains(&opacity)
+    {
+        return Err(format!("interior material {role}: roughness/metallic/opacity out of [0,1]"));
+    }
+    if !(0.0..=128.).contains(&emission) {
+        return Err(format!("interior material {role}: emission out of [0,128]"));
+    }
+    if shading.is_some_and(|s| !s.valid()) {
+        return Err(format!("interior material {role}: invalid shading"));
     }
     Ok(Visual {
         kind: "box".into(),
@@ -232,6 +250,8 @@ fn styled_box(
         color,
         roughness,
         metallic,
+        shading,
+        emission,
         opacity,
         material: custom.and_then(|s| s.material.clone()),
         uv_meters: custom.and_then(|s| s.uv_meters),

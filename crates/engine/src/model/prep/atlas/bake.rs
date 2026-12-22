@@ -128,7 +128,7 @@ impl Baker {
             budget: 256_000_000,
         })
     }
-    fn sample(&mut self, i: usize, finish: Finish, uv: Vec2, reorient: Option<glam::Mat2>) {
+    fn sample(&mut self, i: usize, finish: &Finish, uv: Vec2, reorient: Option<glam::Mat2>) {
         let (mut color, mut response) = self.original.sample(finish.texture, uv);
         for (value, factor) in color.iter_mut().zip(finish.color).take(3) {
             *value = byte((*value as f32 / 255.) * factor.sqrt());
@@ -160,7 +160,7 @@ impl Baker {
     }
     pub fn face(
         &mut self,
-        finish: Finish,
+        finish: &Finish,
         points: [Vec3; 3],
         from: [Vec2; 3],
         to: [Vec2; 3],
@@ -209,7 +209,7 @@ impl Baker {
         }
         Ok(())
     }
-    pub fn close(&mut self, region: pack::Rect, finish: Finish, centroid: Vec2, source_uv: Vec2) {
+    pub fn close(&mut self, region: pack::Rect, finish: &Finish, centroid: Vec2, source_uv: Vec2) {
         self.coverage += self.active.len();
         if self.active.is_empty() {
             let q = (centroid * SS as f32).floor().as_uvec2();

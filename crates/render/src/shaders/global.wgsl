@@ -57,7 +57,7 @@ struct Frame {
     storm: vec4f,     // snowfall, flash, surface moisture, snow accumulation
     air_counts:vec4u,
     air:array<AirCell,8>,
-    material_ids:array<vec4u,4>,
+    material_ids:array<vec4u,64>,
     ground_layers:array<vec4u,2>, // +1 encoded. ground trail variation rock / shore and 3 cover species
     ground_rates:array<vec4f,2>,
     ground_albedo:array<vec4f,5>,
@@ -100,8 +100,8 @@ struct Frame {
     cloud_shadow_v:vec4f,// orthographic sun-aligned shadow projection V row
     clip_planes:vec4f,   // near, far, 1/near, 1/far (metres, Reverse-Z)
     camera_dir:vec4f,    // unit-axial view center ray xyz, directed clip flag w
-    material_params:array<vec4f,4>, // per-tick runtime game.gpu.materials[].params
-    pass_params:array<vec4f,4>,     // per-tick runtime game.gpu.passes[].params
+    material_params:array<vec4f,64>, // per-tick runtime game.gpu.materials[].params
+    pass_params:array<vec4f,64>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
     bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then how much each moved, 4 bits a row

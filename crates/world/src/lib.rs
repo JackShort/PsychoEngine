@@ -13,6 +13,8 @@ pub mod geometry;
 pub mod physics;
 pub use physics::{Body,BodyKind,Shape,Physics,PhysicsConfig,BodyAction};
 pub mod shading;
+pub mod materials;
+pub use materials::{MaterialAsset,MaterialFunction,MaterialInstance};
 pub mod visual;
 pub use visual::Visual;
 pub mod sdk;

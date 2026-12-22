@@ -147,7 +147,7 @@ fn raw_piece(imported:&Imported, fine:bool, i:usize, lookup:&mut [u32]) -> RawPi
         indices,
         node: part.node,
         skin: part.skin,
-        material: part.material,
+        material: part.material.clone(),
         material_name: part.material_name.clone(),
         tress: part.tress,
     }
@@ -183,14 +183,39 @@ impl Source {
         {
             source.material_names.insert(name.to_owned());
         }
+        for piece in &source.pieces {
+            if let Some(mref) = &piece.material.material_ref {
+                let slot = piece.material_name.as_deref().unwrap_or("default");
+                source.material_refs.insert(slot.to_owned(), mref.clone());
+            }
+        }
+        if let Some(refs) = data.report["materialRefs"].as_object() {
+            for (slot, val) in refs {
+                if let Some(mref) = val.as_str() {
+                    source.material_refs.insert(slot.clone(), mref.to_owned());
+                }
+            }
+        }
         Ok(source)
     }
 
-    fn inline(&mut self, v: &Visual, parent: Mat4, opacity: f32) -> Result<()> {
+    fn inline(&mut self, p: &Project, v: &Visual, parent: Mat4, opacity: f32) -> Result<()> {
         ensure!(
-            v.asset.is_none() && v.material.is_none(),
+            v.asset.is_none(),
             "inline geometry accepts primitives and indexed meshes. Assign a surface in settings"
         );
+        let material_ref = match v.material.as_deref() {
+            None => None,
+            Some(mat_id)
+                if p.materials.contains_key(mat_id)
+                    || p.material_instances.contains_key(mat_id) =>
+            {
+                Some(mat_id.to_owned())
+            }
+            Some(_) => {
+                bail!("inline geometry accepts primitives and indexed meshes. Assign a surface in settings")
+            }
+        };
         let local = parent
             * Mat4::from_scale_rotation_translation(
                 Vec3::from_array(v.scale),
@@ -219,12 +244,18 @@ impl Source {
                 repeat: v.repeat,
                 blend: alpha < 1.,
                 wetness: v.wetness.unwrap_or(1.),
+                material_ref: material_ref.clone(),
                 ..Default::default()
             };
+            if let Some(ref mref) = material_ref {
+                self.material_names.insert(mref.clone());
+                self.material_refs.insert(mref.clone(), mref.clone());
+            }
             let mut part = RawPiece {
                 vertices: g.vertices,
                 indices: g.indices,
                 material,
+                material_name: material_ref,
                 ..Default::default()
             };
             part.bake(local * Mat4::from_scale(Vec3::from_array(v.size)))?;
@@ -232,7 +263,7 @@ impl Source {
         }
         if v.visible {
             for child in &v.parts {
-                self.inline(child, local, alpha)?;
+                self.inline(p, child, local, alpha)?;
             }
         }
         Ok(())
@@ -635,13 +666,37 @@ pub fn prepare(root: &DiskPath, p: &mut Project, a: &Value) -> Result<Value> {
             if recipe["rig"].get("weightCopies").is_some() {
                 source.inline_indices = Some(BTreeMap::new());
             }
-            source.inline(&vis, Mat4::IDENTITY, 1.)?;
+            source.inline(p, &vis, Mat4::IDENTITY, 1.)?;
             source
         }
         _ => bail!(
             "provide either source asset ID or inline geometry with author, license and distribute"
         ),
     };
+    if recipe.get("material").is_some() || recipe.get("materials").is_some() {
+        for piece in &mut source.pieces {
+            let slot = piece.material_name.as_deref().unwrap_or("default");
+            if let Some(value) = maps::material_option(&recipe, slot, "material") {
+                if value.is_null() {
+                    piece.material.material_ref = None;
+                    source.material_refs.remove(slot);
+                } else {
+                    let mat_id = value
+                        .as_str()
+                        .filter(|s| world::valid_id(s))
+                        .with_context(|| {
+                            format!(
+                                "materials.{slot}.material must be a valid material or surface ID, or null"
+                            )
+                        })?;
+                    piece.material.material_ref = Some(mat_id.to_owned());
+                    source
+                        .material_refs
+                        .insert(slot.to_owned(), mat_id.to_owned());
+                }
+            }
+        }
+    }
     select_tracks(&mut source, &recipe, &mut inherited)?;
     if let Some(name) = recipe.opt("surface").filter(|_|cloth.is_none()) {
         source.use_surface(root, inputs.read(p, name)?)?;

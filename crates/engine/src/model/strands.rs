@@ -180,7 +180,7 @@ pub(super) fn grow(card: &RawPiece, setting: &Setting, unit: f32, share: f32, pi
         })
         .collect::<Vec<_>>();
     // The strands carry the texture's colour themselves and need no test.
-    let mut material = card.material;
+    let mut material = card.material.clone();
     material.texture = None;
     material.emissive_map = None;
     material.relief_map = None;
@@ -208,7 +208,7 @@ pub(super) fn grow(card: &RawPiece, setting: &Setting, unit: f32, share: f32, pi
         indices: vec![0, 0, 0],
         node: card.node,
         skin: card.skin,
-        material,
+        material: material.clone(),
         material_name: card.material_name.clone(),
         tress: Some(Tress::Strands),
     };

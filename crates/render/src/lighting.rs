@@ -29,7 +29,7 @@ pub struct Frame {
     pub grid0:Vec4,pub grid1:Vec4,pub old_grid1:Vec4,
     pub dims0:[u32;4],pub dims1:[u32;4],pub grid_params:Vec4,
     pub counts:[u32;4],pub settings:[u32;4],pub trace:[u32;4],pub aux:Vec4,pub mask:[u32;4],pub land:Vec4,pub trail:Vec4,pub lake:Vec4,pub sky:Vec4,pub zenith:Vec4,
-    pub storm:Vec4,pub air_counts:[u32;4],pub air:[AirCell;world::climate::MAX_VOLUMES],pub material_ids:[[u32;4];4],
+    pub storm:Vec4,pub air_counts:[u32;4],pub air:[AirCell;world::climate::MAX_VOLUMES],pub material_ids:[[u32;4];world::graphics::MAX_MATERIALS],
     pub ground_layers:[[u32;4];2],pub ground_rates:[[f32;4];2],pub ground_albedo:[Vec4;5],pub sky_diffuse:[Vec4;9],
     pub reflection_counts:[u32;4],pub reflections:[ReflectionBox;world::reflections::MAX_PROBES],
     pub shadow_slots:[[[u32;4];32];clusters::MAX_LAMPS/128],pub shadow_clip:[Mat4;crate::shadows::LEGACY],pub shadow_pitch:Vec4,
@@ -49,7 +49,7 @@ pub struct Frame {
     /// Reverse-Z camera clip planes (near, far, 1/near, 1/far) and center ray (dir.xyz, directed).
     pub clip_planes:Vec4,pub camera_dir:Vec4,
     /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.
-    pub material_params:[Vec4;4],pub pass_params:[Vec4;4],
+    pub material_params:[Vec4;world::graphics::MAX_MATERIALS],pub pass_params:[Vec4;world::graphics::MAX_SCREEN_PASSES],
     /// Render-to-texture pass state: x = 0 display / (r+1) during RTT pass r,
     /// y = populated layer mask, z/w = optional hidden entity tags.
     pub rtt:[u32;4],

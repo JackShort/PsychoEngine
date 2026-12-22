@@ -60,6 +60,9 @@ pub struct MaterialOverride {
     /// Optional runtime override for fuzz / sheen slab roughness in `[0, 1]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheen_roughness: Option<f32>,
+    /// Optional runtime overrides for custom material named parameters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, crate::materials::ParamValue>,
 }
 
 /// Validates a material slot selector key (`"*"`, piece index `"0"`..`"31"`,
@@ -134,6 +137,7 @@ impl MaterialOverride {
             && self.coat_roughness.is_none()
             && self.sheen_weight.is_none()
             && self.sheen_roughness.is_none()
+            && self.params.is_empty()
     }
 
     /// Strips `-0.0` to `+0.0` across all float fields for deterministic
@@ -191,6 +195,9 @@ impl MaterialOverride {
         }
         if let Some(v) = &mut self.sheen_roughness {
             strip_neg_zero(v);
+        }
+        for v in self.params.values_mut() {
+            v.canonicalize();
         }
     }
 
@@ -287,6 +294,20 @@ impl MaterialOverride {
                 return Err("sheenRoughness must be finite in [0, 1]".into());
             }
         }
+        if self.params.len() > crate::materials::MAX_PARAMS_PER_MATERIAL {
+            return Err(format!(
+                "at most {} custom material params per slot (got {})",
+                crate::materials::MAX_PARAMS_PER_MATERIAL,
+                self.params.len()
+            ));
+        }
+        for (name, val) in &self.params {
+            if !crate::materials::valid_wgsl_ident(name) {
+                return Err(format!("params.{name}: invalid material parameter name"));
+            }
+            val.validate_untyped()
+                .map_err(|e| format!("params.{name}: {e}"))?;
+        }
         Ok(())
     }
 
@@ -345,6 +366,9 @@ impl MaterialOverride {
         if patch.sheen_roughness.is_some() {
             self.sheen_roughness = patch.sheen_roughness;
         }
+        for (k, v) in &patch.params {
+            self.params.insert(k.clone(), v.clone());
+        }
     }
 
     /// Smoothly interpolates numeric fields from `old` to `self` at fraction `alpha`;
@@ -353,6 +377,26 @@ impl MaterialOverride {
         if alpha >= 1.0 {
             return self.clone();
         }
+        let params = if self.params.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.params
+                .iter()
+                .map(|(k, cur)| {
+                    let val = match old.params.get(k) {
+                        Some(prev) => {
+                            crate::materials::ParamValue::interpolate_untyped(prev, cur, alpha)
+                        }
+                        None => {
+                            let mut c = cur.clone();
+                            c.canonicalize();
+                            c
+                        }
+                    };
+                    (k.clone(), val)
+                })
+                .collect()
+        };
         let mut out = MaterialOverride {
             tint: lerp_opt_arr(old.tint, self.tint, alpha),
             emission: lerp_opt_f32(old.emission, self.emission, alpha),
@@ -371,6 +415,7 @@ impl MaterialOverride {
             coat_roughness: lerp_opt_f32(old.coat_roughness, self.coat_roughness, alpha),
             sheen_weight: lerp_opt_f32(old.sheen_weight, self.sheen_weight, alpha),
             sheen_roughness: lerp_opt_f32(old.sheen_roughness, self.sheen_roughness, alpha),
+            params,
         };
         out.canonicalize();
         out
@@ -522,6 +567,8 @@ pub struct MaterialOverridePatch {
     pub sheen_weight: Option<Option<f32>>,
     #[serde(default, deserialize_with = "deserialize_patch_field")]
     pub sheen_roughness: Option<Option<f32>>,
+    #[serde(default)]
+    pub params: Option<BTreeMap<String, Option<crate::materials::ParamValue>>>,
 }
 
 impl MaterialOverridePatch {
@@ -587,6 +634,21 @@ impl MaterialOverridePatch {
         if let Some(v) = self.sheen_roughness {
             target.sheen_roughness = v;
         }
+        if let Some(params) = self.params {
+            for (k, v) in params {
+                if !crate::materials::valid_wgsl_ident(&k) {
+                    return Err(format!("params.{k}: invalid material parameter name"));
+                }
+                match v {
+                    Some(val) => {
+                        target.params.insert(k, val);
+                    }
+                    None => {
+                        target.params.remove(&k);
+                    }
+                }
+            }
+        }
         target.canonicalize();
         Ok(())
     }
@@ -650,6 +712,7 @@ mod tests {
             coat_roughness: Some(0.1),
             sheen_weight: Some(0.45),
             sheen_roughness: Some(0.6),
+            params: BTreeMap::new(),
         };
         ok.validate().unwrap();
         assert!(!ok.is_empty());
@@ -796,6 +859,7 @@ mod tests {
             coat_roughness: Some(0.6),
             sheen_weight: Some(0.2),
             sheen_roughness: Some(0.8),
+            params: BTreeMap::new(),
         };
         let cur = MaterialOverride {
             tint: Some([0.0, 0.5, 0.5]),
@@ -815,6 +879,7 @@ mod tests {
             coat_roughness: Some(0.2),
             sheen_weight: Some(1.0),
             sheen_roughness: Some(0.4),
+            params: BTreeMap::new(),
         };
         let mid = cur.interpolated(&old, 0.25);
         assert_eq!(mid.tint, Some([0.75, 0.875, 0.875]));

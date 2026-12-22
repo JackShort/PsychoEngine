@@ -120,24 +120,33 @@ impl Surfaces {
         Ok(())
     }
     pub fn check_assets(&self, p: &Project) -> Result<()> {
-        for id in self
-            .tiles()
-            .into_iter()
-            .flatten()
-            .map(|t| &t.material)
-            .chain(self.cover.iter().map(|c| &c.material))
-        {
-            if !p.assets.get(id).is_some_and(|a| a.format == "surface") {
+        for t in self.tiles().into_iter().flatten() {
+            let id = &t.material;
+            let is_surface = p.assets.get(id).is_some_and(|a| a.format == "surface");
+            let is_material = crate::materials::resolve(p, id).is_some();
+            if !is_surface && !is_material {
                 return Err(format!("Missing terrain surface {id}"));
             }
         }
         for c in &self.cover {
-            let flags = &p.assets[&c.material].settings["flags"];
-            if flags.as_u64().is_some_and(|v| v & 1 == 0) {
-                return Err(format!(
-                    "Cover {} needs an alpha cutout surface",
-                    c.material
-                ));
+            let id = &c.material;
+            if let Some(asset) = p.assets.get(id).filter(|a| a.format == "surface") {
+                let flags = &asset.settings["flags"];
+                if flags.as_u64().is_some_and(|v| v & 1 == 0) {
+                    return Err(format!(
+                        "Cover {} needs an alpha cutout surface",
+                        c.material
+                    ));
+                }
+            } else if let Some(resolved) = crate::materials::resolve(p, id) {
+                if resolved.blend != crate::materials::BlendMode::Masked {
+                    return Err(format!(
+                        "Cover {} needs an alpha cutout surface or Masked material",
+                        c.material
+                    ));
+                }
+            } else {
+                return Err(format!("Missing terrain surface {id}"));
             }
         }
         Ok(())

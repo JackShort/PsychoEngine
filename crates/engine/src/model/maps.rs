@@ -679,6 +679,25 @@ impl Textures {
         if let Some(value) = option("loadEarly") {
             finish.load_early = value.as_bool().context("loadEarly must be a boolean")?;
         }
+        if let Some(value) = option("material") {
+            if value.is_null() {
+                finish.material_ref = None;
+                source.material_refs.remove(name);
+            } else {
+                let mat_id = value
+                    .as_str()
+                    .filter(|s| world::valid_id(s))
+                    .with_context(|| {
+                        format!(
+                            "materials.{name}.material must be a valid material or surface ID, or null"
+                        )
+                    })?;
+                finish.material_ref = Some(mat_id.to_owned());
+                source
+                    .material_refs
+                    .insert(name.to_string(), mat_id.to_owned());
+            }
+        }
         if let Some(value) = option("cutoff") {
             let value = value
                 .as_f64()
@@ -1010,13 +1029,13 @@ impl Textures {
             )?)?);
         }
         if let Some(setting) = groom {
-            source.grooms.push((finish, setting));
+            source.grooms.push((finish.clone(), setting));
         }
         if let Some(spec) = wind_setting {
             if !spec.enabled {
-                source.wind_disabled.push(finish);
+                source.wind_disabled.push(finish.clone());
             } else if finish.wind.is_some() {
-                source.wind_specs.push((finish, spec));
+                source.wind_specs.push((finish.clone(), spec));
             } else if wind_compatible {
                 source.wind_fallback = Some(spec);
             }

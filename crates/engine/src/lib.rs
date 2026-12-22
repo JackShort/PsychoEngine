@@ -42,6 +42,7 @@ pub mod grading;
 pub mod image;
 pub mod fab;
 pub mod assets;
+pub mod materials;
 pub mod surfaces;
 pub mod ktx;
 pub mod fbx;

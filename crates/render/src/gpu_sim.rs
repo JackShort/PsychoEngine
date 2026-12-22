@@ -4522,7 +4522,7 @@ mod tests {
         visuals.allow_strands(true);
         visuals.set_wind(2.0, 0.0);
         visuals.set_presentation_sim(0.0, false, true);
-        visuals.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
+        visuals.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64, None);
         assert!(visuals.presentation_sim_bank_range(fine_cape_key).is_some());
         // The memory report counts the buffers of the fine cape.
         assert!(sim_bytes(&visuals) > before.1);
@@ -4574,7 +4574,7 @@ mod tests {
             }
             visuals.set_wind(2.5, t);
             visuals.set_presentation_sim(1.0 / 60.0, false, false);
-            visuals.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64);
+            visuals.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64, None);
             let mut enc = d.create_command_encoder(&Default::default());
             visuals.encode_presentation_sim(&mut enc);
             q.submit([enc.finish()]);
@@ -4692,7 +4692,7 @@ mod tests {
             }
             for _ in 0..if what == "next frame" { 20 } else { 1 } {
                 visuals.set_presentation_sim(1.0 / 60.0, false, restart);
-                visuals.update(&q, &manifest.visuals, state, sight, 1.0, what != "next frame", false, 64);
+                visuals.update(&q, &manifest.visuals, state, sight, 1.0, what != "next frame", false, 64, None);
                 let mut enc = d.create_command_encoder(&Default::default());
                 visuals.encode_presentation_sim(&mut enc);
                 q.submit([enc.finish()]);
@@ -4713,11 +4713,11 @@ mod tests {
         let run_offline = |v: &mut crate::visual::Visuals| -> Vec<f32> {
             v.set_wind(2.0, 0.0);
             v.set_presentation_sim(0.0, true, true);
-            v.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
+            v.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64, None);
             for k in 1..=5 {
                 v.set_wind(2.0, k as f32 / 60.0);
                 v.set_presentation_sim(1.0 / 60.0, true, false);
-                v.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64);
+                v.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64, None);
             }
             let (off, bytes) = v.presentation_sim_bank_range(fine_cape_key).unwrap();
             let buf: Vec<f32> = read_buf(&d, &q, &v.deltas, (v.deltas.size() / 4) as usize);
@@ -4817,7 +4817,7 @@ mod tests {
         let sight = crate::rig::Sight::new(std::slice::from_ref(&view));
         visuals.set_wind(3.0, 0.5);
         visuals.set_presentation_sim(1.0 / 60.0, false, false);
-        visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64);
+        visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64, None);
 
         assert!(!visuals.has_gpu_presentation_sim());
         assert_eq!(visuals.presentation_sim_report(), PresentationSim::empty_report());
@@ -4921,10 +4921,10 @@ mod tests {
         let view = test_sight();
         let sight = crate::rig::Sight::new(std::slice::from_ref(&view));
         visuals.set_presentation_sim(0.0, false, true);
-        visuals.update(&q, &manifest.visuals, &state, sight, 1.0, true, false, 64);
+        visuals.update(&q, &manifest.visuals, &state, sight, 1.0, true, false, 64, None);
         for _ in 0..15 {
             visuals.set_presentation_sim(1.0 / 60.0, false, false);
-            visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64);
+            visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64, None);
         }
         let rep = visuals.presentation_sim_report();
         assert_eq!(rep["activeCloth"], 1);

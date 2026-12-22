@@ -7,17 +7,22 @@ pub fn link(src: &str, lighting: bool) -> String {
 }
 
 pub fn link_with_f16(src: &str, lighting: bool, f16: bool) -> String {
-    let prec = if f16 {
-        "enable f16;\nalias hp = f16;\nalias hp2 = vec2<f16>;\nalias hp3 = vec3<f16>;\nalias hp4 = vec4<f16>;"
+    let diag = if src.contains("oe_mat_params") {
+        "diagnostic(off, derivative_uniformity);\n"
     } else {
-        "alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;"
+        ""
+    };
+    let prec = if f16 {
+        format!("enable f16;\n{diag}alias hp = f16;\nalias hp2 = vec2<f16>;\nalias hp3 = vec3<f16>;\nalias hp4 = vec4<f16>;")
+    } else {
+        format!("{diag}alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;")
     };
     let (local, sun, trace) = if lighting {
         (NATIVE_LOCAL, NATIVE_SUN, include_str!("shaders/trace.wgsl"))
     } else {
         ("", "", "")
     };
-    [prec, include_str!("shaders/global.wgsl"), local, sun, trace, src].join("\n")
+    [prec.as_str(), include_str!("shaders/global.wgsl"), local, sun, trace, src].join("\n")
 }
 
 /// `link(src, true)` with traced rays through the adapter's ray queries in

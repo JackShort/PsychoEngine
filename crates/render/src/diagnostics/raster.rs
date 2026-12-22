@@ -220,6 +220,9 @@ impl Stages {
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
+                if p.custom.surface_needs_params() || p.custom.mask_needs_params() {
+                    list.push(buf(16, &s.custom_materials.buffer));
+                }
                 if p.rtt {
                     list.extend([tex(52, s.rtt.view()), sample(53, s.rtt.sampler())]);
                 }
@@ -229,8 +232,21 @@ impl Stages {
                 if let Some(storage) = cost {
                     list.push(buf(25, storage));
                 }
+                if p.custom.mask_needs_orm() {
+                    list.push(tex(11, &s.materials.maps[1]));
+                }
+                if p.custom.mask_needs_params() {
+                    list.push(buf(16, &s.custom_materials.buffer));
+                }
             }
-            Step::Sight => {}
+            Step::Sight => {
+                if p.custom.mask_needs_orm() {
+                    list.push(tex(11, &s.materials.maps[1]));
+                }
+                if p.custom.mask_needs_params() {
+                    list.push(buf(16, &s.custom_materials.buffer));
+                }
+            }
         }
         super::super::material_group(&r.device, p, &s.materials, program, &list)
     }
@@ -364,7 +380,7 @@ pub(super) async fn pixels(r: &Renderer, image: &Image, bpp: u32) -> JsResult<Ve
 fn observation(r: &Renderer) -> w::ShaderModule {
     // Match vertex displacement in the main pass without adding its
     // optional G-buffer outputs to the diagnostic fragment targets.
-    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), r.program.detail, r.program.signals.feedback, r.program.rtt);
+    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), Some(&r.program.custom), r.program.detail, r.program.signals.feedback, r.program.rtt);
     if r.program.signals.deformation {
         forward = world::extension_gpu::deformation::link(forward);
     }

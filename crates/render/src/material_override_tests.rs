@@ -110,8 +110,8 @@ fn front_camera() -> crate::rig::View {
 }
 
 #[test]
-fn object_layout_is_176_bytes_and_override_priority_merges_cleanly() {
-    assert_eq!(std::mem::size_of::<Object>(), 176);
+fn object_layout_is_192_bytes_and_override_priority_merges_cleanly() {
+    assert_eq!(std::mem::size_of::<Object>(), 192);
 
     let mut map = BTreeMap::new();
     map.insert(
@@ -890,6 +890,7 @@ fn gpu_dynamic_wetness_darkens_and_boosts_specular_in_dry_room_and_dries_in_rain
             response: vec4(0.92, 0.0, 1.0, 0.0),
             meta: [pack_tag_wetness(2010, wet_val), pack_joints_material(0, mat_flags), NO_LAYER, NO_LAYER],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0; 4],
         };
         let px = gpu.render(storm_wetness, debug_mode, &[inst], &[(0..6, 0..1)]);
         gpu.pixel(&px, mid, mid)

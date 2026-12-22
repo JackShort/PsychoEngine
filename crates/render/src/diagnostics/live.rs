@@ -190,6 +190,7 @@ pub(crate) struct LiveInspector {
     surface_format: Format,
     detail: bool,
     rtt: bool,
+    custom_fingerprint: [u8; 32],
     has_models: bool,
     diag_module: w::ShaderModule,
     present_module: w::ShaderModule,
@@ -264,6 +265,7 @@ impl LiveInspector {
         let has_models = r.program.visuals.is_some();
         let mut forward = super::super::graphics::forward(
             r.program.graph.spec.as_ref(),
+            Some(&r.program.custom),
             r.program.detail,
             r.program.signals.feedback,
             r.program.rtt,
@@ -316,6 +318,7 @@ impl LiveInspector {
             surface_format: r.config.format,
             detail: r.program.detail,
             rtt: r.program.rtt,
+            custom_fingerprint: r.program.custom.fingerprint,
             has_models,
             diag_module,
             present_module,
@@ -420,6 +423,9 @@ impl LiveInspector {
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
+                if p.custom.surface_needs_params() || p.custom.mask_needs_params() {
+                    list.push(buf(16, &s.custom_materials.buffer));
+                }
                 if p.rtt {
                     list.extend([tex(52, s.rtt.view()), sample(53, s.rtt.sampler())]);
                 }
@@ -429,8 +435,21 @@ impl LiveInspector {
                 if let Some(storage) = cost_buf {
                     list.push(buf(25, storage));
                 }
+                if p.custom.mask_needs_orm() {
+                    list.push(tex(11, &s.materials.maps[1]));
+                }
+                if p.custom.mask_needs_params() {
+                    list.push(buf(16, &s.custom_materials.buffer));
+                }
             }
-            _ => {}
+            _ => {
+                if p.custom.mask_needs_orm() {
+                    list.push(tex(11, &s.materials.maps[1]));
+                }
+                if p.custom.mask_needs_params() {
+                    list.push(buf(16, &s.custom_materials.buffer));
+                }
+            }
         }
         super::super::material_group(&r.device, p, &s.materials, pipeline, &list)
     }
@@ -745,6 +764,7 @@ impl Renderer {
             l.surface_format != self.config.format
                 || l.detail != self.program.detail
                 || l.rtt != self.program.rtt
+                || l.custom_fingerprint != self.program.custom.fingerprint
                 || l.has_models != self.program.visuals.is_some()
         });
         if rebuild {

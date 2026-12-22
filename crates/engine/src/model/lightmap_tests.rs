@@ -59,7 +59,7 @@ fn mirrored_atlas_preserves_repeated_color_lighting_and_tangent_response() {
         assert_eq!(v.uv, [1. - v.pos[0], 1. - v.pos[1]]);
         assert_eq!(v.weights, [191, 64, 0, 0]);
     }
-    let finish = model.pieces[0].material;
+    let finish = &model.pieces[0].material;
     assert_eq!(finish.glow, [0.3, 0.6, 1.2]);
     let tiles = |slot: Option<u32>| {
         material::parse(&package.maps[slot.unwrap() as usize])
@@ -190,7 +190,7 @@ fn asset_import_persists_uv1_and_stages_high_resolution_materials() {
     assert_eq!(lighting["emissive"], true);
     assert_eq!(lighting["occlusion"], false);
     let package = Package::read(&assets::bytes(&base, asset).unwrap()).unwrap();
-    let finish = package.imported.model.pieces[0].material;
+    let finish = &package.imported.model.pieces[0].material;
     let tiles = material::parse(&package.maps[finish.texture.unwrap() as usize]).unwrap();
     assert_eq!(material::detail::stack(&tiles).unwrap(), Some(1024));
     for v in &package.imported.stream.vertices {

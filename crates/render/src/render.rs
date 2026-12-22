@@ -145,6 +145,7 @@ mod opaque;
 struct SurfacePrograms{
     detail:bool,
     rtt:bool,
+    custom:crate::materials::CustomShaderSpec,
     #[cfg_attr(target_arch="wasm32",allow(dead_code))]
     ray_queries:bool,
     visuals:Option<VisualPrograms>,
@@ -154,8 +155,9 @@ struct SurfacePrograms{
     gather:Option<ComputePipeline>,
 }
 impl SurfacePrograms{
- fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
-    let src=signals.link(graphics::forward(spec,detail,signals.feedback,rtt));
+ #[allow(clippy::too_many_arguments)]
+ fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
+    let src=signals.link(graphics::forward(spec,Some(custom),detail,signals.feedback,rtt));
     let attachments=signals.formats();
     let coverage_writes=signals.ids||signals.material_ids||signals.feedback;
     let build=|lighting:&w::ShaderModule|{
@@ -182,7 +184,7 @@ impl SurfacePrograms{
     #[cfg(target_arch="wasm32")]
     let ((visuals,fixed,coverage,sky,scenery),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
     let gather=signals.feedback.then(||crate::materials::tiles::gather(d));
-    Self{detail,rtt,ray_queries,visuals,fixed,coverage,sky,scenery,gather}
+    Self{detail,rtt,custom:custom.clone(),ray_queries,visuals,fixed,coverage,sky,scenery,gather}
  }
 }
 impl std::ops::Deref for Programs{
@@ -209,7 +211,8 @@ struct Programs{
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
- fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
+ #[allow(clippy::too_many_arguments)]
+ fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
     #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
@@ -220,7 +223,7 @@ impl Programs{
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
     let tile=d.create_sampler(&tile_sampler());
     Self{
-       surface:SurfacePrograms::new(d,models,spec,signals,forward,detail,rtt),
+       surface:SurfacePrograms::new(d,models,spec,custom,signals,forward,detail,rtt),
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&emission_mod,"emit_particles"),simulate_stateful:crate::emission::StatefulPipelines::new(d,&emission_mod),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
@@ -306,19 +309,19 @@ impl ParticleLayer{
 }
 
 /// Everything `Programs::new` reads, owned so that another thread can compile it.
-struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool}
+struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:crate::materials::CustomShaderSpec,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool}
 impl Recipe{
     fn build(&self,d:&Device)->Programs{
         #[cfg(not(target_arch="wasm32"))]
         if self.broken{cs(d,&module(d,"broken on purpose","@compute @workgroup_size(1) fn broken(){let x:u32=1.5;}".into()),"broken");}
-        Programs::new(d,self.format,self.models,self.graph.as_ref(),self.demand,self.forward,self.detail,self.rtt)
+        Programs::new(d,self.format,self.models,self.graph.as_ref(),&self.custom,self.demand,self.forward,self.detail,self.rtt)
     }
 }
 struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,bends:Vec<world::BendSample>,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
-    fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
+    fx:super::effects::Effects,materials:super::materials::Materials,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
 }
 struct ViewmodelBindings{
     pub(super) uniform:Buffer,
@@ -379,6 +382,7 @@ impl SteadyBindings{
                 list.push(buf(26,&m.deltas));
             }
         }
+        if p.custom.surface_needs_params(){list.push(buf(16,&r.custom_materials.buffer));}
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         #[cfg(not(target_arch="wasm32"))]
         if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
@@ -390,12 +394,16 @@ impl SteadyBindings{
     let coverage=std::array::from_fn(|i|{
         let mut bindings=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)];
         if i==0{bindings.extend(decals.clone())}
+        if p.custom.mask_needs_orm(){bindings.push(tex(11,&maps.maps[1]));}
+        if p.custom.mask_needs_params(){bindings.push(buf(16,&r.custom_materials.buffer));}
         material_group(d,p,maps,&p.coverage[i],&bindings)
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
         let visibility=|uniform:&Buffer,pass:&RenderPipeline,feedback:bool|{
             let mut list=vec![buf(0,uniform),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
             if feedback{list.extend(decals.clone())}
+            if p.custom.mask_needs_orm(){list.push(tex(11,&maps.maps[1]));}
+            if p.custom.mask_needs_params(){list.push(buf(16,&r.custom_materials.buffer));}
             material_group(d,p,maps,pass,&list)
         };
         let make_solid_coverage=|uniform:&Buffer|{
@@ -425,7 +433,7 @@ impl SteadyBindings{
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
-    Self{local:r.local.bind(d,p,maps,models),distant:r.distant.bind(d,p,maps,models),
+    Self{local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),
          medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile),
          medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
@@ -542,6 +550,7 @@ impl Targets{
             buf(15,&models.instances),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),
             tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),
             tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter),tex(50,&gbuf0.view),tex(51,&gbuf1.view)];
+        if p.custom.surface_needs_params(){list.push(buf(16,&r.custom_materials.buffer));}
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         #[cfg(not(target_arch="wasm32"))]
         if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
@@ -1042,7 +1051,8 @@ fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transp
       transport.hardware=None;
       program.update=crate::ray_query::probe_pipeline(device);
       if program.surface.ray_queries{
-          program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),program.signals,program.forward,program.detail,program.rtt);
+          let custom=program.custom.clone();
+          program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),&custom,program.signals,program.forward,program.detail,program.rtt);
       }
       true
 }
@@ -1191,7 +1201,8 @@ impl Plan{
       let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
-      let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),demand,forward,detail,rtt};
+      let custom=crate::materials::CustomShaderSpec::from_project(&game.project);
+      let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt};
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
    async fn finish(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Programs,contents:Contents,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
@@ -1216,7 +1227,8 @@ impl Plan{
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
       let exposure=views::exposure_buffer(&device);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,world};
+      let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
@@ -1297,7 +1309,8 @@ impl Renderer{
       let next=p.signals.with_indirect(false).with_feedback(held).with_indirect(!self.compact);
       if p.signals.feedback||!next.feedback{return false}
       p.signals=next;
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt);
+      let custom=p.custom.clone();
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
       self.extensions.targets_changed();
@@ -1312,7 +1325,8 @@ impl Renderer{
       let p=&mut self.program;
       if p.signals.deformation||p.signals.presentation_sim||!self.steady.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim()){return false}
       p.signals.presentation_sim=true;
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt);
+      let custom=p.custom.clone();
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.rebind_subs();
@@ -1325,7 +1339,8 @@ impl Renderer{
    pub(crate) fn admit_rtt(&mut self)->bool{
       let p=&mut self.program;
       if p.rtt||!self.steady.rtt.has_targets(){return false}
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,true);
+      let custom=p.custom.clone();
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,true);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.rebind_subs();
@@ -1364,7 +1379,8 @@ impl Renderer{
          if !self.program.detail {
             // A new level or live model replacement introduced detail.
             let p=&mut self.program;
-            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,true,p.rtt);
+            let custom=p.custom.clone();
+            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,true,p.rtt);
          }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
@@ -1661,7 +1677,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.invalidate_live_inspector();
       }
       self.extensions.atmosphere(&self.queue,field,scripted,sky.incident.to_array());
-      self.steady.materials.terrain(&mut f,t).map_err(err)?;
+      self.steady.materials.terrain(&mut f,t,&game.project).map_err(err)?;
       self.program.graph.targets(&game.project.scene,&game.run.state,camera.alpha.clamp(0.,1.),&mut f);
       // Tick-only extension graphs need the exact camera and atmospheric
       // uniforms, but no meshes, rasterization, shadow maps, GI or resolve.
@@ -1720,7 +1736,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
-      r.world.update(&self.queue,sight,layered.as_ref().unwrap_or(&game.run.state),alpha,reset,camera.audit,camera.boxes.len());
+      let posed_state=layered.as_ref().unwrap_or(&game.run.state);
+      r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
+      r.world.update(&self.queue,sight,posed_state,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
+      r.custom_materials.upload(&self.queue);
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
       // neither the mark nor the pass costs anything.
@@ -2012,6 +2031,7 @@ impl Renderer{
       let cloud_bytes=r.clouds.bytes()+self.targets.clouds.bytes+r.dome.cloud_sky_bytes();
       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()
           +r.distant.live_bytes()+r.dome.bytes+r.materials.bytes+r.world.gpu_bytes()+r.transport.bytes
+          +if r.custom_materials.enabled{r.custom_materials.buffer.size()as usize}else{0}
           +r.fx.bytes()+r.hydrology.size()as usize+349524+std::mem::size_of::<Frame>();
       if let Some(a)=list.as_deref_mut(){
           a.push(json!({"id":"localShadows","bytes":r.local.bytes()}));

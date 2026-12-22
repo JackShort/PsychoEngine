@@ -387,7 +387,7 @@ pub(super) fn extract_chunk_piece(
         indices: local_indices,
         node: template.node,
         skin: template.skin,
-        material: template.material,
+        material: template.material.clone(),
         material_name: template.material_name.clone(),
         tress: template.tress,
     }

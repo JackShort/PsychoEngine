@@ -187,7 +187,7 @@ impl Resources{
     self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions))
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){
+ pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize,custom:Option<&mut crate::materials::CustomMaterials>){
     self.rewind(q);
     self.instances.update(q,&self.manifest.prototypes,&self.ranges,sight);
     self.requests.clone_from(&self.instances.requests);self.pending=self.instances.deferred;self.max_extent=self.instances.peak;self.checks+=1;
@@ -206,7 +206,7 @@ impl Resources{
     }
     if let Some(visuals)=&mut self.visuals{
         let budget=4096usize.saturating_sub(self.manifest.proxies.len()+extra);
-        visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget);
+        visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget,custom);
         self.requests.extend(visuals.requests());
     }
     self.misses+=self.pending as u32;

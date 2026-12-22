@@ -38,6 +38,12 @@ pub fn records(p:&Project)->Result<Records>{
     for(k,v)in &p.documents{entries.insert(format!("documents/{}.json",id(k)?),pretty(v)?);}
     for(k,v)in &p.routes{entries.insert(format!("routes/{}.json",id(k)?),pretty(v)?);}
     for(k,v)in &p.assets{entries.insert(format!("assets/{}.asset.json",id(k)?),pretty(v)?);}
+    for(k,v)in &p.material_functions{
+        ensure!(world::materials::valid_wgsl_ident(k),"invalid material function identifier {k}");
+        entries.insert(format!("material-functions/{k}.json"),pretty(v)?);
+    }
+    for(k,v)in &p.materials{entries.insert(format!("materials/{}.json",id(k)?),pretty(v)?);}
+    for(k,v)in &p.material_instances{entries.insert(format!("material-instances/{}.json",id(k)?),pretty(v)?);}
     Ok(entries)
 }
 pub fn ui(base:&Path)->Result<Value>{
@@ -71,13 +77,18 @@ fn file_digest(path:&Path)->Result<String>{
 }
 pub fn inspect(dir:&Path)->Result<Snapshot>{
     let mut names=["game.json","game.lock","ui/game.jsx","ui/game.css","ui/config.json"].map(str::to_string).to_vec();
-    for (sub,ext) in [("scenes",".scene.json"),("kits",".json"),("scripts",".psy"),("routes",".json"),("documents",".json"),("assets",".asset.json")]{
+    for (sub,ext) in [("scenes",".scene.json"),("kits",".json"),("scripts",".psy"),("routes",".json"),("documents",".json"),("assets",".asset.json"),("material-functions",".json"),("materials",".json"),("material-instances",".json")]{
         let path=local(dir,sub)?;
         if path.is_dir(){
             for e in fs::read_dir(&path)?{
                 let file=e?.file_name();let Some(f)=file.to_str() else{continue};
                 if let Some(k)=f.strip_suffix(ext){
-                    id(k)?;names.push(format!("{sub}/{f}"));
+                    if sub=="material-functions"{
+                        ensure!(world::materials::valid_wgsl_ident(k),"invalid material function identifier {k}");
+                    }else{
+                        id(k)?;
+                    }
+                    names.push(format!("{sub}/{f}"));
                 }
             }
         }

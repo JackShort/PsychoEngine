@@ -3,10 +3,12 @@ use art::material::{self,Layer,MAX_LAYERS,block::Format};
 use crate::tier::RenderBudgets;
 use wgpu as w;
 mod retain;
+pub(crate) mod custom;
 mod detail;
 mod link;
 mod pool;
 pub(crate) mod tiles;
+pub(crate) use custom::{CustomMaterials, CustomShaderSpec};
 pub(crate) use link::{link, link_rtt, link_virtual};
 pub struct Materials{
     detail: detail::Detail,
@@ -167,18 +169,39 @@ impl Materials{
     pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
     /// Tile IDs are resolved after allocating this level's material set.
     /// Zero means absent, 1..=MAX_LAYERS are the one-based slot numbers.
-    pub fn terrain(&self,frame:&mut crate::lighting::Frame,t:&world::Terrain)->Result<(),String>{
+    /// Terrain entries that name a `MaterialAsset` or `MaterialInstance`
+    /// resolve their `base_surface` slot (or `0` when purely procedural).
+    pub fn terrain(&self,frame:&mut crate::lighting::Frame,t:&world::Terrain,project:&world::Project)->Result<(),String>{
         let Some(looks)=&t.surfaces else{return Ok(())};
-        let slot=|id:&str|self.names.get(id).map(|v|v.0+1).ok_or_else(||format!("Missing level surface {id}"));
+        let resolve_surface=|id:&str|->Result<(u32,[f32;3]),String>{
+            if let Some(&(s,avg))=self.names.get(id){
+                return Ok((s+1,avg));
+            }
+            if let Some(resolved)=world::materials::resolve(project,id){
+                if let Some(base)=resolved.base_surface{
+                    if let Some(&(s,avg))=self.names.get(base){
+                        return Ok((s+1,avg));
+                    }
+                    return Err(format!("Missing level surface {base}"));
+                }
+                let avg=resolved.color
+                    .and_then(|hex|world::visual::parse_hex_color(hex).ok())
+                    .unwrap_or([0.18;3]);
+                return Ok((0,avg));
+            }
+            Err(format!("Missing level surface {id}"))
+        };
         for (i,tile) in looks.tiles().into_iter().enumerate(){
             if let Some(tile)=tile{
-                frame.ground_layers[i/4][i%4]=slot(&tile.material)?;
+                let (layer,avg)=resolve_surface(&tile.material)?;
+                frame.ground_layers[i/4][i%4]=layer;
                 frame.ground_rates[i/4][i%4]=tile.meters.recip();
-                frame.ground_albedo[i]=art::Vec3::from_array(self.names[&tile.material].1).extend(1.);
+                frame.ground_albedo[i]=art::Vec3::from_array(avg).extend(1.);
             }
         }
         for (i,c) in looks.cover.iter().enumerate(){
-            frame.ground_layers[1][i+1]=slot(&c.material)?;
+            let (layer,_)=resolve_surface(&c.material)?;
+            frame.ground_layers[1][i+1]=layer;
         }
         Ok(())
     }

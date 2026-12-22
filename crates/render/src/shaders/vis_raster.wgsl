@@ -42,6 +42,7 @@ struct ModelInstance {
     response: vec4f,
     refs: vec4u,
     uv_xform: vec4f,
+    custom_mat: vec4u,
 }
 struct ModelJoint {
     current: mat4x4f,

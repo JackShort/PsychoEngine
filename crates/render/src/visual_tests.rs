@@ -281,7 +281,7 @@ fn animation_previous_pose_script_override_detail_and_camera_seek() {
 
 #[test]
 fn many_textured_models_batch_by_geometry_and_keep_stable_instance_ids() {
-    assert_eq!(std::mem::size_of::<Object>(), 176);
+    assert_eq!(std::mem::size_of::<Object>(), 192);
     assert_eq!(std::mem::size_of::<Joint>(), 128);
     let mut manifest = Manifest::default();
     let mut stream = Stream::default();
@@ -1330,6 +1330,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             response: vec4(0.5, 0., 1., 0.),
             meta: [1, 0, NO_LAYER | shading_bits, NO_LAYER],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0; 4],
         }
     };
     let instances_buf = upload(&d, "wind test instances", B::STORAGE, &[make_inst(0.0), make_inst(10.0)]);
@@ -1989,6 +1990,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             response: vec4(0.92, 0.0, 1.0, 0.0),
             meta: [pack_tag_wetness(tag, mat_wetness), 0, NO_LAYER | shading_bits, NO_LAYER],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0; 4],
         };
         q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
 
@@ -2507,7 +2509,7 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
             (crate::lighting::clusters::WORDS + crate::decals::GRID_WORDS) as u32,
             0,
         ];
-        fr.material_ids = [[u32::MAX; 4]; 4];
+        fr.material_ids = [[u32::MAX; 4]; world::graphics::MAX_MATERIALS];
         fr.material_ids[0][0] = custom_tag;
         fr.material_params[0] = mat_param0;
         fr.settings = [0, 0, debug_mode, 0];
@@ -2581,6 +2583,7 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
         response: vec4(rough, metal, 1.0, 0.0),
         meta: [pack_tag_wetness(tag, wet), pack_joints_material(0, mat_flags), layer, NO_LAYER],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+        custom_mat: [0; 4],
     };
 
     // 1. Roughness & metallic override replace ORM map (0.8 rough, 0.2 metal) instead of multiplying.
@@ -2820,6 +2823,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
         response: vec4(0.9, 0.0, 1.0, 0.0),
         meta: [pack_tag_wetness(2000, 0.0), 0, NO_LAYER, NO_LAYER],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+        custom_mat: [0; 4],
     };
     let ibuf = upload(&d, "inst", B::STORAGE, &[inst]);
 

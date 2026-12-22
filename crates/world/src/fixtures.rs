@@ -59,6 +59,9 @@ pub fn example()->Project{
         scripts,
         routes:Default::default(),
         kits:Default::default(),
+        material_functions:Default::default(),
+        materials:Default::default(),
+        material_instances:Default::default(),
     }
 }
 #[cfg(test)]

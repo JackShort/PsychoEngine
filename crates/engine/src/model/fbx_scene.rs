@@ -517,7 +517,7 @@ fn mesh(
             .get(slot)
             .or_else(|| materials.first())
             .context("missing FBX material")?;
-        let material = *material;
+        let material = material.clone();
         let mut remap = HashMap::new();
         let mut vertices = vec![];
         let mut origins = Vec::new();
@@ -631,7 +631,7 @@ impl Source {
         );
         let mut mapping = BTreeMap::new();
         nodes(&mut self.rig, &scene.root_node, None, &mut mapping)?;
-        let mut mats = BTreeMap::new();
+        let mut mats: BTreeMap<_, Finish> = BTreeMap::new();
         let mut skins = BTreeMap::new();
         for node in &scene.nodes {
             let Some(geometry) = node.mesh.as_deref() else {
@@ -651,11 +651,11 @@ impl Source {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 if let Some(m) = mats.get(&key) {
-                    materials.push((*m, mat_name));
+                    materials.push((m.clone(), mat_name));
                     continue;
                 }
                 let finish = material(self, mat, scene.materials.len() > 1, files, file, settings)?;
-                mats.insert(key, finish);
+                mats.insert(key, finish.clone());
                 materials.push((finish, mat_name));
             }
             let slot = if let Some(d) = geometry.skin_deformers.first() {

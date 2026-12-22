@@ -335,3 +335,114 @@ fn forward_with_rtt_stays_within_portable_limits() {
         );
     }
 }
+
+/// Programmable custom materials bind ONLY a single 32 KiB uniform buffer
+/// (`@group(0) @binding(16) oe_mat_params`) and ZERO storage buffers, keeping
+/// `vis_resolve` strictly at <= 6 storage buffers (<= 7 with `+rays`), keeping
+/// `oe_mat_params` well below the 49,152 B uniform headroom ceiling, and leaving
+/// `solid_depth`, `solid_coverage`, `cutout`, and `sky` with zero custom bindings.
+#[test]
+fn forward_with_custom_materials_stays_within_portable_limits() {
+    let mut project = world::fixtures::example();
+    project.material_functions = world::materials::presets::starter_functions();
+    project.materials = world::materials::presets::starter_materials();
+
+    let build_forward = |tiles: bool, rtt: bool, rays: bool| -> String {
+        let main = detail::link_custom(
+            include_str!("../src/shaders/main.wgsl").to_owned(),
+            Some(&project),
+        );
+        let main = detail::link(main, true);
+        let main = detail::link_virtual(main, tiles);
+        let main = detail::link_rtt(main, rtt);
+        let src = lit(&[main.as_str(), include_str!("../src/shaders/diagnostics.wgsl")].join("\n"));
+        if rays {
+            let walk = "fn mesh_trace(o:vec3f";
+            assert_eq!(src.matches(walk).count(), 1);
+            [
+                "enable wgpu_ray_query;",
+                "diagnostic(off, derivative_uniformity);",
+                &src.replace(walk, "fn mesh_trace_walk(o:vec3f"),
+                include_str!("../src/shaders/trace_native.wgsl"),
+            ]
+            .join("\n")
+        } else {
+            ["diagnostic(off, derivative_uniformity);", &src].join("\n")
+        }
+    };
+
+    for (label, tiles, rtt, rays) in [
+        ("forward+custom+tiles", true, false, false),
+        ("forward+custom+tiles+rtt", true, true, false),
+        ("forward+custom+tiles+rays", true, false, true),
+        ("forward+custom+tiles+rtt+rays", true, true, true),
+    ] {
+        let src = build_forward(tiles, rtt, rays);
+        let entries = survey(label, &src);
+        for (name, (c, _)) in &entries {
+            assert!(c.sampled <= 16, "{name}: {c:?}");
+            assert!(c.samplers <= 16, "{name}: {c:?}");
+            assert!(c.storage <= 8, "{name}: {c:?}");
+            assert!(c.storage_textures <= 4, "{name}: {c:?}");
+            assert!(c.uniforms <= 12, "{name}: {c:?}");
+            assert!(
+                c.largest_uniform < 49_152,
+                "{name} uniform exceeds 49,152 B headroom: {c:?}"
+            );
+        }
+
+        // Verify oe_mat_params is exactly 32,768 B uniform at @binding(16).
+        for ep in [
+            "surface:Fragment",
+            "model_surface:Fragment",
+            "deep_surface:Fragment",
+            "living_surface:Fragment",
+            "transparent:Fragment",
+            "vis_resolve:Fragment",
+            "coverage:Fragment",
+            "id_coverage:Fragment",
+            "visual_cutout:Fragment",
+            "diagnostic_shaded:Fragment",
+        ] {
+            let key = format!("{label}/{ep}");
+            let (_, list) = &entries[&key];
+            let entry16 = list
+                .iter()
+                .find(|(b, _)| *b == 16)
+                .unwrap_or_else(|| panic!("{key} should bind @binding(16) oe_mat_params: {list:?}"));
+            assert_eq!(
+                entry16.1, "oe_mat_params uniform 32768 B",
+                "{key} unexpected binding 16 description: {entry16:?}"
+            );
+        }
+
+        // Critical storage buffer invariant on vis_resolve: ZERO storage buffers added!
+        let (vr, _) = &entries[&format!("{label}/vis_resolve:Fragment")];
+        let max_vis_storage = if rays { 7 } else { 6 };
+        assert!(
+            vr.storage <= max_vis_storage,
+            "{label}/vis_resolve storage count exceeded {max_vis_storage}: {vr:?}"
+        );
+        assert_eq!(vr.storage_textures, 0, "{label}/vis_resolve storage_textures: {vr:?}");
+        assert!(vr.uniforms <= 12, "{label}/vis_resolve uniforms: {vr:?}");
+
+        // Non-custom / early-Z depth passes must remain untouched (no @binding(16)).
+        for ep in [
+            "solid_coverage:Fragment",
+            "solid_depth:Fragment",
+            "cutout:Fragment",
+            "sky:Fragment",
+            "visual:Vertex",
+            "visual_depth:Vertex",
+            "visual_near:Vertex",
+            "scenery:Vertex",
+        ] {
+            let key = format!("{label}/{ep}");
+            let (_, list) = &entries[&key];
+            assert!(
+                !list.iter().any(|(b, _)| *b == 16),
+                "{key} must not bind @binding(16): {list:?}"
+            );
+        }
+    }
+}

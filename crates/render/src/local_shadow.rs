@@ -108,6 +108,7 @@ impl Binding {
     pub fn new(
         d: &Device,
         p: &Programs,
+        r: &Persistent,
         maps: &crate::materials::Materials,
         models: Option<&crate::visual::Visuals>,
         u: &Buffer,
@@ -124,19 +125,22 @@ impl Binding {
                 ],
             ),
             models: p.visuals.as_ref().zip(models).map(|(g, m)| {
-                super::material_group(
-                    d,p,maps,
-                    &g.shadow[0],
-                    &[
-                        buf(0, u),
-                        sample(9, &p.tile),
-                        tex(10, &maps.maps[0]),
-                        buf(12, &maps.settings),
-                        buf(14, &m.joints),
-                        buf(15, &m.instances),
-                        buf(26, &m.deltas),
-                    ],
-                )
+                let mut list = vec![
+                    buf(0, u),
+                    sample(9, &p.tile),
+                    tex(10, &maps.maps[0]),
+                    buf(12, &maps.settings),
+                    buf(14, &m.joints),
+                    buf(15, &m.instances),
+                    buf(26, &m.deltas),
+                ];
+                if p.custom.mask_needs_orm() {
+                    list.push(tex(11, &maps.maps[1]));
+                }
+                if p.custom.mask_needs_params() {
+                    list.push(buf(16, &r.custom_materials.buffer));
+                }
+                super::material_group(d, p, maps, &g.shadow[0], &list)
             }),
         }
     }
@@ -306,10 +310,11 @@ impl Atlas {
         &self,
         d: &Device,
         p: &Programs,
+        r: &Persistent,
         maps: &crate::materials::Materials,
         models: Option<&crate::visual::Visuals>,
     ) -> Vec<Binding> {
-        self.uniforms.iter().map(|u| Binding::new(d, p, maps, models, u)).collect()
+        self.uniforms.iter().map(|u| Binding::new(d, p, r, maps, models, u)).collect()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(

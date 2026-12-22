@@ -281,7 +281,7 @@ pub fn maps(files:&BTreeMap<String,Vec<u8>>,a:&Value)->Result<Maps>{
 }
 /// A surface name owns its slot until explicitly moved. New automatic
 /// bindings are visual-only, even when the first free slot is a terrain role.
-fn binding(p:&Project,key:&str,request:&Value,settings:&Value,default_flags:u32)->Result<(u32,u32)>{
+pub(crate) fn binding(p:&Project,key:&str,request:&Value,settings:&Value,default_flags:u32)->Result<(u32,u32)>{
     let used=p.assets.iter().filter(|(id,a)|a.format=="surface"&&*id!=key)
         .map(|(_,a)|a.settings.int("slot",255)).collect::<Result<BTreeSet<_>>>()?;
     let old=p.assets.get(key).filter(|a|a.format=="surface");
@@ -342,7 +342,7 @@ pub fn stage(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,conten
     let hash=world::digest(content);let mut settings=settings.clone();
     settings["provenance"]=source.clone();
     let license=match source.opt("license"){
-        Some("CC-BY")=>"CC BY 4.0",Some("CC0"|"CC-0")=>"CC0 1.0",_=>"Fab Standard"
+        Some("CC-BY")=>"CC BY 4.0",Some("CC0"|"CC-0")=>"CC0 1.0",Some("MIT")=>"MIT",_=>"Fab Standard"
     };
     let record=Asset{digest:hash.clone(),format:format.into(),source:assets::source_name(&hash,format),license:license.into(),
         author:source.text("seller")?.into(),distribute:true,bytes:content.len(),settings};

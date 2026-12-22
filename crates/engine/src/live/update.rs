@@ -465,9 +465,6 @@ fn scene_swap_compatible(old: &Snapshot, next: &Snapshot) -> std::result::Result
     {
         return Err("Game identity, scene ID or simulation mode changed; restart required".into());
     }
-    if old.project.game.gpu != next.project.game.gpu {
-        return Err("Custom GPU pipeline graph changed; restart required".into());
-    }
     if old.project.game.package_lock != next.project.game.package_lock {
         return Err("Installed plugin package lock changed; restart required".into());
     }
@@ -704,9 +701,13 @@ pub(super) fn plan_between_with_pose(
     if let Some(w) = model_report["warnings"].as_array() {
         warnings.extend(w.iter().cloned());
     }
+    let materials_changed = old.project.materials != next.project.materials
+        || old.project.material_instances != next.project.material_instances
+        || old.project.material_functions != next.project.material_functions
+        || old.project.game.gpu != next.project.game.gpu;
     let same_foundation = old.manifest["files"]["scenery/foundation.mesh"]["sha256"]
         == next.manifest["files"]["scenery/foundation.mesh"]["sha256"];
-    if model_report.flag("compatible") {
+    if !materials_changed && model_report.flag("compatible") {
         if let Some(changed) = model_report["changed"].as_array()
             && !changed.is_empty()
         {
@@ -740,7 +741,7 @@ pub(super) fn plan_between_with_pose(
                 .collect();
             steps.push(PlannedStep::MaterialSwap { changed });
         }
-    } else if old_models != next_models {
+    } else if materials_changed || old_models != next_models {
         match scene_swap_compatible(old, next) {
             Ok(()) => {
                 let changed_entities = changed_entity_ids(&old.project, &next.project);
@@ -2109,5 +2110,33 @@ mod tests {
         assert_eq!(partial.recovery.len(), 2);
         assert_eq!(partial.recovery[0]["rolledBack"], json!(false));
         assert_eq!(partial.recovery[1]["rolledBack"], json!(true));
+    }
+
+    #[test]
+    fn materials_edit_plans_live_scene_swap_without_restart() {
+        let p1 = project::template("blank").unwrap();
+        let mut p2 = p1.clone();
+        let brick = world::materials::presets::starter_materials()
+            .remove("procedural_brick")
+            .unwrap();
+        p2.materials.insert("brick_wall".into(), brick);
+
+        let s1 = snapshot_for(p1, "b1", "r1", "ui-1", "prog-1");
+        let s2 = snapshot_for(p2, "b2", "r2", "ui-1", "prog-1");
+        let plan = plan_between(
+            std::path::Path::new("."),
+            "b1",
+            "b2",
+            &s1,
+            &s2,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(plan.compatible, "issues: {:?}", plan.issues);
+        assert!(!plan.restart_required);
+        let kinds: Vec<_> = plan.steps.iter().map(PlannedStep::kind).collect();
+        assert_eq!(kinds, vec!["sceneSwap"]);
     }
 }

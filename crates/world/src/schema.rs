@@ -13,6 +13,9 @@ pub struct Project {
     #[serde(default)] pub scripts:BTreeMap<String,String>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub documents:BTreeMap<String,serde_json::Value>,
     #[serde(default)] pub assets:BTreeMap<String,Asset>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub material_functions:BTreeMap<String,crate::materials::MaterialFunction>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub materials:BTreeMap<String,crate::materials::MaterialAsset>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub material_instances:BTreeMap<String,crate::materials::MaterialInstance>,
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
@@ -1048,6 +1051,17 @@ impl Project {
         if let Some(graph)=&self.game.gpu{
             if let Err(message)=graph.check_project(self){check(false,"gpu.program","game.gpu",&message)}
         }
+        match crate::materials::validate_structure(self){
+            Ok(())=>{
+                #[cfg(feature="compiler")]
+                if !self.materials.is_empty()||!self.material_functions.is_empty(){
+                    if let Err(message)=crate::materials::validate_project_materials(self){
+                        check(false,"material.shader","materials",&message);
+                    }
+                }
+            }
+            Err(message)=>check(false,"material.invalid","materials",&message),
+        }
         let entity_limit = resolved_budgets.world.entities;
         if self.scene.entities.len() > entity_limit {
             let msg = format!(
@@ -1261,6 +1275,12 @@ impl Project {
             .map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.plugin_data))
             .collect();
         let base=if !plugin_data.is_empty(){fingerprint(&(base,"plugin-data.v1",plugin_data))}else{base};
+        let base=if !self.materials.is_empty()||!self.material_instances.is_empty()||!self.material_functions.is_empty(){
+            let m_specs:Vec<(&str,&BTreeMap<String,crate::materials::ParamSpec>)>=self.materials.iter().map(|(id,m)|(id.as_str(),&m.params)).collect();
+            let i_parents:Vec<(&str,&str)>=self.material_instances.iter().map(|(id,i)|(id.as_str(),i.parent.as_str())).collect();
+            let f_ids:Vec<&str>=self.material_functions.keys().map(String::as_str).collect();
+            fingerprint(&(base,"materials.v1",m_specs,i_parents,f_ids))
+        }else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }
 }

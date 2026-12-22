@@ -127,9 +127,29 @@ fn record_asset(
     id: &str,
     role: &'static str,
 ) -> Option<String> {
-    let info = w.project.assets.get(id);
-    let digest = info.map(|a| a.digest.clone()).unwrap_or_default();
-    let format = info.map(|a| a.format.clone()).unwrap_or_default();
+    let (format, digest) = if let Some(info) = w.project.assets.get(id) {
+        (info.format.clone(), info.digest.clone())
+    } else if role == "material"
+        && let Some(resolved) = crate::materials::resolve(&w.project, id)
+    {
+        let fmt = if resolved.instance.is_some() {
+            "materialInstance"
+        } else {
+            "material"
+        };
+        let funcs: Vec<(&str, Option<&crate::materials::MaterialFunction>)> = resolved
+            .master
+            .functions
+            .iter()
+            .map(|f| (f.as_str(), w.project.material_functions.get(f)))
+            .collect();
+        (
+            fmt.to_string(),
+            crate::fingerprint(&(resolved.master, resolved.instance, funcs)),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let entry = assets.entry(id.to_string()).or_insert_with(|| AssetRef {
         role,
         format,
@@ -171,6 +191,9 @@ fn collect_visual_tree(
             .material
             .as_deref()
             .and_then(|id| record_asset(w, assets, id, "material"));
+        for mat_id in v.materials.values() {
+            record_asset(w, assets, mat_id, "material");
+        }
         out.push(VisualRef {
             entity: entity_id.to_string(),
             actor: actor.map(str::to_string),

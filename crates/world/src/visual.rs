@@ -2,6 +2,7 @@
 //! nested without adding gameplay entities, IDs, rigid bodies or script state.
 use crate::{Project, Result, valid_color};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -55,6 +56,8 @@ pub struct Visual {
     pub bevel: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub material: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub materials: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub render_target: Option<String>,
     #[serde(skip_serializing_if = "one")]
@@ -149,6 +152,7 @@ impl Default for Visual {
             tube: 0.12,
             bevel: 0.,
             material: None,
+            materials: BTreeMap::new(),
             render_target: None,
             repeat: 1.,
             uv_meters: None,
@@ -170,6 +174,7 @@ impl Visual {
     pub fn uses(&self, id: &str) -> bool {
         self.asset.as_deref() == Some(id)
             || self.material.as_deref() == Some(id)
+            || self.materials.values().any(|v| v == id)
             || self.parts.iter().any(|p| p.uses(id))
     }
 
@@ -243,16 +248,41 @@ impl Visual {
         }) {
             return Err("uvMeters needs two positive distances in [0.001,4096] on a box, plane, cylinder, cone or tube".into());
         }
-        if let Some(id) = &self.material {
-            if !project
+        let valid_material_ref = |id: &str| {
+            project
                 .assets
                 .get(id)
                 .is_some_and(|asset| asset.format == "surface")
-                || self.kind == "group"
-            {
+                || project.materials.contains_key(id)
+                || project.material_instances.contains_key(id)
+        };
+        if let Some(id) = &self.material {
+            if !valid_material_ref(id) || self.kind == "group" {
                 return Err(format!(
-                    "material requires a surface asset on geometry, got {id}"
+                    "material requires a surface asset, material, or materialInstance on geometry, got {id}"
                 ));
+            }
+        }
+        if !self.materials.is_empty() {
+            if self.kind == "group" {
+                return Err("materials belongs on geometry, not a group".into());
+            }
+            if self.materials.len() > material_override::MAX_MATERIAL_OVERRIDES_PER_ACTOR {
+                return Err(format!(
+                    "materials allows at most {} slot bindings (got {})",
+                    material_override::MAX_MATERIAL_OVERRIDES_PER_ACTOR,
+                    self.materials.len()
+                ));
+            }
+            for (slot, id) in &self.materials {
+                if !material_override::valid_material_slot(slot) {
+                    return Err(format!("invalid material slot {slot:?}"));
+                }
+                if !valid_material_ref(id) {
+                    return Err(format!(
+                        "materials.{slot} requires a surface asset, material, or materialInstance, got {id}"
+                    ));
+                }
             }
         }
         if let Some(id) = &self.render_target {

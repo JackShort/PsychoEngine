@@ -142,6 +142,8 @@ struct Source {
     maps: Vec<Vec<u8>>,
     warnings: BTreeSet<String>,
     material_names: BTreeSet<String>,
+    /// Material or surface references assigned per material slot via `settings.materials.<slot>.material`.
+    material_refs: BTreeMap<String, String>,
     /// Materials asked to grow strands, by their cooked finish.
     grooms: Vec<(Finish, strands::Setting)>,
     /// Opt-in wind weight recipes, by cooked finish.
@@ -583,13 +585,9 @@ impl Source {
                 && !fine.material.blend
                 && fine.material.color[3] >= 1.;
             if mergeable {
-                let key = serde_json::to_vec(&fine.material)?;
+                let key = serde_json::to_vec(&(&fine.material, &fine.material_name))?;
                 let slot = *seen.entry(key).or_insert(batches.len());
                 if let Some(batch) = batches.get_mut(slot) {
-                    if batch.fine.material_name != fine.material_name {
-                        batch.fine.material_name = None;
-                        batch.lite.material_name = None;
-                    }
                     batch.lite.combine(lite);
                     batch.fine.combine(fine);
                     batch.combined = true;
@@ -905,6 +903,9 @@ impl Source {
             // Occlusion, height and anisotropy held apart from the colour map.
             report["relief"] = json!({"materials":self.relief});
         }
+        if !self.material_refs.is_empty() {
+            report["materialRefs"] = json!(self.material_refs);
+        }
         if wind_summary.pieces > 0 {
             report["wind"] = json!({
                 "pieces": wind_summary.pieces,
@@ -1060,7 +1061,7 @@ fn append_shared(
         let mut piece = Piece::measure(stream, first).map_err(anyhow::Error::msg)?;
         piece.node = template.node;
         piece.skin = template.skin;
-        piece.material = template.material;
+        piece.material = template.material.clone();
         piece.material_name = template.material_name.clone();
         piece.tress = template.tress;
         out.push(piece);
@@ -1233,7 +1234,7 @@ fn simplify_piece_with(
         indices,
         node: piece.node,
         skin: piece.skin,
-        material: piece.material,
+        material: piece.material.clone(),
         material_name: piece.material_name.clone(),
     })
 }

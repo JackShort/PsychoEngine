@@ -18,7 +18,9 @@ struct Graph{
 fn file_role(path:&str)->&'static str{
     match path.split('/').next().unwrap_or(""){
         "game.json"=>"settings","game.lock"=>"lock","assets"=>"asset descriptor","scripts"=>"psychoscript",
-        "documents"=>"plugin source","kits"=>"kit","ui"=>"interface","routes"=>"replay","scenes"=>"scene",_=>"source"
+        "documents"=>"plugin source","kits"=>"kit","ui"=>"interface","routes"=>"replay","scenes"=>"scene",
+        "materials"=>"material","material-instances"=>"material instance","material-functions"=>"material function",
+        _=>"source"
     }
 }
 fn members(v:&Value)->impl Iterator<Item=&Value>{v.as_array().into_iter().flatten()}
@@ -133,6 +135,8 @@ impl Graph{
         if let Some(id)=c.prop.as_ref().and_then(|v|v.asset.as_ref()){self.edge(key,&asset(id),"Prop.asset")}
         if let Some(v)=&c.visual{
             for name in p.assets.keys().filter(|n|v.uses(n)){self.edge(key,&asset(name),"Visual model or material")}
+            for name in p.materials.keys().filter(|n|v.uses(n)){self.edge(key,&format!("material:{name}"),"Visual material")}
+            for name in p.material_instances.keys().filter(|n|v.uses(n)){self.edge(key,&format!("material-instance:{name}"),"Visual material instance")}
         }
         if let Some(driver)=&c.driver{
             for (k,b)in &driver.bindings{

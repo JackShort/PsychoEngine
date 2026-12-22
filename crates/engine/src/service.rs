@@ -151,6 +151,17 @@ impl Service{
                 return Ok(out)
             }
             "gpu.validate"=>return serde_json::from_value::<world::graphics::Graph>(a["graph"].clone())?.report().map_err(anyhow::Error::msg),
+            "material.presets"=>return crate::materials::presets(&a),
+            "material.validate"=>{
+                if let Some(sid)=a.opt("session"){
+                    let (db,s)=self.connect(sid)?;
+                    s.require("read")?;
+                    let rev=a.opt("revision").unwrap_or(&s.head);
+                    let p=store::read(&db.sql,rev)?;
+                    return crate::materials::validate(Some((&p,rev)),&a);
+                }
+                return crate::materials::validate(None,&a);
+            }
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
                 "protocol":world::ENGINE_API,"commands":registry::all_commands().len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
                 "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":crate::network::MAX_SEATS},
@@ -261,6 +272,7 @@ impl Service{
                     "models.prepare"=>crate::model::pipeline::prep::prepare(&db.root,p,&a),
                     "models.assemble"=>crate::model::pipeline::prep::character::assemble(&db.root,p,&a),
                     "asset.import"=>crate::assets::import(&db.root,p,&a),
+                    "material.bake"=>crate::materials::bake(&db.root,p,&a),
                     _=>author::patch(p,op,&a)
                 })
             },
@@ -318,10 +330,13 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             let report=p.game.gpu.as_ref().map(|g|g.report()).transpose().map_err(anyhow::Error::msg)?;
             Ok(json!({"revision":rev,"enabled":report.is_some(),"graph":p.game.gpu,"analysis":report}))
         },
+        "material.inspect"=>crate::materials::inspect(p,rev,a),
         "project.inspect"=>Ok(json!({"game":p.game,"scene":p.scene.scene,"revision":rev,
             "entities":p.scene.entities.len(),"tree":world::fingerprint(p),
             "scripts":p.scripts.keys().collect::<Vec<_>>(),"routes":p.routes.keys().collect::<Vec<_>>(),
             "recipes":p.scene.recipes.keys().collect::<Vec<_>>(),"assets":p.assets.keys().collect::<Vec<_>>(),
+            "materials":p.materials.keys().collect::<Vec<_>>(),"materialInstances":p.material_instances.keys().collect::<Vec<_>>(),
+            "materialFunctions":p.material_functions.keys().collect::<Vec<_>>(),
             "kits":p.kits.keys().collect::<Vec<_>>(),"prefabs":p.scene.prefabs.keys().collect::<Vec<_>>() })),
         "project.validate"=>{
             let mut issues:Vec<Value>=p.issues().into_iter()

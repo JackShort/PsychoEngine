@@ -133,6 +133,16 @@ impl State {
  pub fn pass_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
     self.play.as_ref().map_or(default,|g|g.pass_param(id,default,alpha))
  }
+ pub fn named_material_params(&self,id:&str,master:&crate::materials::MaterialAsset,base_values:&BTreeMap<String,crate::materials::ParamValue>,alpha:f32)->BTreeMap<String,crate::materials::ParamValue>{
+    match self.play.as_ref(){
+        Some(g)=>g.named_material_params(id,master,base_values,alpha),
+        None=>master.params.iter().map(|(k,spec)|{
+            let mut v=base_values.get(k).unwrap_or(&spec.default).clone();
+            v.canonicalize();
+            (k.clone(),v)
+        }).collect(),
+    }
+ }
 }
 use glam::{Quat,Vec3};
 use physics::{PhysicsQuery,ContactPhase};
@@ -443,6 +453,8 @@ pub struct Stage{
     pub has_gpu:bool,
     pub gpu_materials:std::collections::BTreeSet<String>,
     pub gpu_passes:std::collections::BTreeSet<String>,
+    pub material_param_specs:BTreeMap<String,BTreeMap<String,crate::materials::ParamSpec>>,
+    pub material_surface_assets:std::collections::BTreeSet<String>,
     /// Evaluable models of the actors linked to physics ragdolls.
     pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
     /// Evaluable bound models for animated hit regions and bone/socket queries.
@@ -470,7 +482,17 @@ impl Stage{
         let has_gpu=p.game.gpu.is_some();
         let gpu_materials=p.game.gpu.as_ref().map(|g|g.materials.iter().map(|m|m.id.clone()).collect()).unwrap_or_default();
         let gpu_passes=p.game.gpu.as_ref().map(|g|g.passes.iter().map(|p|p.id.clone()).collect()).unwrap_or_default();
-        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
+        let mut material_param_specs=BTreeMap::new();
+        for (id,mat) in &p.materials{
+            material_param_specs.insert(id.clone(),mat.params.clone());
+        }
+        for (id,inst) in &p.material_instances{
+            if let Some(parent)=p.materials.get(&inst.parent){
+                material_param_specs.insert(id.clone(),parent.params.clone());
+            }
+        }
+        let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
+        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -625,6 +647,9 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_material_params:BTreeMap<String,[f32;4]>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub pass_params:BTreeMap<String,[f32;4]>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_pass_params:BTreeMap<String,[f32;4]>,
+    /// Per-tick runtime named parameter overrides for authored `Project.materials` and `material_instances`.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub named_material_params:BTreeMap<String,BTreeMap<String,crate::materials::ParamValue>>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_named_material_params:BTreeMap<String,BTreeMap<String,crate::materials::ParamValue>>,
     /// Deterministic dynamically spawned projected decals.
     #[serde(default,skip_serializing_if="RuntimeDecals::is_empty")]pub decals:RuntimeDecals,
     /// Volumes pressing foliage down, authored and scripted. Visual only.
@@ -669,6 +694,8 @@ struct Changes{
     render_targets:BTreeMap<String,RenderTargetChange>,
     queries:BTreeMap<String,Value>,
     materials:BTreeMap<String,Option<[f32;4]>>,
+    #[serde(default,rename="materialParams")]
+    material_params:BTreeMap<String,BTreeMap<String,Option<crate::materials::ParamValue>>>,
     passes:BTreeMap<String,Option<[f32;4]>>,
     decals:Option<decals::DecalChanges>,
     bends:Option<bends::BendChanges>,
@@ -982,7 +1009,7 @@ impl Arcade{
         let previous_render_targets=render_targets.clone();
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -1608,6 +1635,26 @@ impl Arcade{
         let prev=self.previous_pass_params.get(id).copied().unwrap_or(default);
         std::array::from_fn(|k|prev[k]+(cur[k]-prev[k])*a)
     }
+    pub fn named_material_params(&self,id:&str,master:&crate::materials::MaterialAsset,base_values:&BTreeMap<String,crate::materials::ParamValue>,alpha:f32)->BTreeMap<String,crate::materials::ParamValue>{
+        let a=alpha.clamp(0.,1.);
+        let cur_map=self.named_material_params.get(id);
+        let prev_map=self.previous_named_material_params.get(id);
+        let mut out=BTreeMap::new();
+        for (pname,spec) in &master.params{
+            let fallback=base_values.get(pname).unwrap_or(&spec.default);
+            let cur=cur_map.and_then(|m|m.get(pname)).unwrap_or(fallback);
+            let val=if a>=1.{
+                let mut v=cur.clone();
+                v.canonicalize();
+                v
+            }else{
+                let prev=prev_map.and_then(|m|m.get(pname)).unwrap_or(fallback);
+                crate::materials::ParamValue::interpolate(prev,cur,spec.kind,a)
+            };
+            out.insert(pname.clone(),val);
+        }
+        out
+    }
     pub(crate) fn validate_gpu_params(&self)->Result<()>{
         for (kind,limit,map) in [
             ("materials",crate::graphics::MAX_MATERIALS,&self.material_params),
@@ -1621,6 +1668,80 @@ impl Arcade{
                     return Err(format!("{kind}.{k}: requires a valid ID and four finite parameters within ±1e6"))
                 }
             }
+        }
+        for map in [&self.named_material_params,&self.previous_named_material_params]{
+            if map.len()>crate::materials::MAX_MATERIAL_PARAMS_VEC4{
+                return Err(format!("materialParams: at most {} material entries",crate::materials::MAX_MATERIAL_PARAMS_VEC4));
+            }
+            for (mat_id,params) in map{
+                if !valid_id(mat_id){
+                    return Err(format!("materialParams.{mat_id}: invalid material ID"));
+                }
+                if params.len()>crate::materials::MAX_PARAMS_PER_MATERIAL{
+                    return Err(format!("materialParams.{mat_id}: at most {} parameters",crate::materials::MAX_PARAMS_PER_MATERIAL));
+                }
+                for (pname,val) in params{
+                    if !crate::materials::valid_wgsl_ident(pname){
+                        return Err(format!("materialParams.{mat_id}.{pname}: invalid parameter name"));
+                    }
+                    val.validate_untyped().map_err(|e|format!("materialParams.{mat_id}.{pname}: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn commit_named_material_params(&mut self,stage:&Stage,edits:BTreeMap<String,BTreeMap<String,Option<crate::materials::ParamValue>>>)->Result<()>{
+        self.previous_named_material_params.clone_from(&self.named_material_params);
+        if edits.is_empty(){return Ok(())}
+        let known=!stage.material_param_specs.is_empty();
+        for (mat_id,param_edits) in edits{
+            if !valid_id(&mat_id){return Err(format!("materialParams.{mat_id}: invalid material ID"))}
+            let specs=if known{
+                Some(stage.material_param_specs.get(&mat_id)
+                    .ok_or_else(||format!("materialParams.{mat_id}: unknown material or materialInstance"))?)
+            }else{None};
+            for (pname,opt_val) in param_edits{
+                if !crate::materials::valid_wgsl_ident(&pname){
+                    return Err(format!("materialParams.{mat_id}.{pname}: invalid parameter name"));
+                }
+                let spec=match specs{
+                    Some(s)=>Some(s.get(&pname).ok_or_else(||format!("materialParams.{mat_id}.{pname}: unknown parameter"))?),
+                    None=>None,
+                };
+                match opt_val{
+                    Some(mut val)=>{
+                        val.canonicalize();
+                        if let Some(spec)=spec{
+                            val.validate_as(spec.kind,spec.min,spec.max)
+                                .map_err(|e|format!("materialParams.{mat_id}.{pname}: {e}"))?;
+                            if spec.kind==crate::materials::ParamKind::Surface
+                                && let crate::materials::ParamValue::Text(s)=&val
+                                && !s.is_empty()
+                                && !stage.material_surface_assets.contains(s)
+                            {
+                                return Err(format!("materialParams.{mat_id}.{pname}: unknown surface asset {s}"));
+                            }
+                        }else{
+                            val.validate_untyped()
+                                .map_err(|e|format!("materialParams.{mat_id}.{pname}: {e}"))?;
+                        }
+                        let entry=self.named_material_params.entry(mat_id.clone()).or_default();
+                        entry.insert(pname,val);
+                        if entry.len()>crate::materials::MAX_PARAMS_PER_MATERIAL{
+                            return Err(format!("materialParams.{mat_id}: at most {} parameters",crate::materials::MAX_PARAMS_PER_MATERIAL));
+                        }
+                    }
+                    None=>{
+                        if let Some(entry)=self.named_material_params.get_mut(&mat_id){
+                            entry.remove(&pname);
+                            if entry.is_empty(){self.named_material_params.remove(&mat_id);}
+                        }
+                    }
+                }
+            }
+        }
+        if self.named_material_params.len()>crate::materials::MAX_MATERIAL_PARAMS_VEC4{
+            return Err(format!("materialParams: at most {} material entries",crate::materials::MAX_MATERIAL_PARAMS_VEC4));
         }
         Ok(())
     }
@@ -1826,6 +1947,7 @@ impl State{
         if locks.has("audio"){changes.sounds.clear()}
         game.commit_npc(stage,changes.npc.take())?;
         game.commit_gpu_params(stage,std::mem::take(&mut changes.materials),std::mem::take(&mut changes.passes))?;
+        game.commit_named_material_params(stage,std::mem::take(&mut changes.material_params))?;
         game.decals.expire(tick);
         if let Some(dc)=changes.decals.take(){
             let poses=&game.poses;

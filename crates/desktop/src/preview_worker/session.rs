@@ -283,6 +283,9 @@ fn strip_dynamic_world(world: &Value) -> Value {
         root.remove("scripts");
         root.remove("assets");
         root.remove("ui");
+        root.remove("materials");
+        root.remove("materialInstances");
+        root.remove("materialFunctions");
     }
     if let Some(game) = copy.get_mut("game").and_then(Value::as_object_mut) {
         game.remove("seed");
@@ -506,6 +509,9 @@ fn derive_fingerprints(
         json!({
             "manifest": scenery_val["materials"],
             "files": mat_files,
+            "materials": world_val["materials"],
+            "materialInstances": world_val["materialInstances"],
+            "materialFunctions": world_val["materialFunctions"],
         })
         .to_string()
         .as_bytes(),

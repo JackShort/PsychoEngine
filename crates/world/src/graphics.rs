@@ -111,7 +111,7 @@ impl Graph {
             || self.passes.len() > MAX_SCREEN_PASSES
             || self.materials.is_empty() && self.passes.is_empty()
         {
-            return Err("gpu v1 needs 1..4 material and/or 1..4 screen passes".into());
+            return Err("gpu v1 needs 1..64 material and/or 1..64 screen passes".into());
         }
         if b.width == 0
             || b.height == 0

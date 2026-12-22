@@ -1046,7 +1046,7 @@ fn split_teeth_on_face(
             let (h_verts, h_targets) = piece.compact(&mut head_indices);
             let (t_verts, t_targets) = piece.compact(&mut teeth_indices);
             let teeth_finish = match cached_teeth_finish {
-                Some(f) => f,
+                Some(ref f) => f.clone(),
                 None => {
                     let f = cook_part_finish(
                         source,
@@ -1060,7 +1060,7 @@ fn split_teeth_on_face(
                         notes,
                         file_label,
                     )?;
-                    cached_teeth_finish = Some(f);
+                    cached_teeth_finish = Some(f.clone());
                     f
                 }
             };
@@ -1103,7 +1103,7 @@ fn split_teeth_on_face(
             let (h_verts, h_targets) = piece.compact(&mut head_indices);
             let (t_verts, t_targets) = piece.compact(&mut teeth_indices);
             let head_finish = match cached_head_finish {
-                Some(f) => f,
+                Some(ref f) => f.clone(),
                 None => {
                     let f = cook_part_finish(
                         source,
@@ -1117,7 +1117,7 @@ fn split_teeth_on_face(
                         notes,
                         file_label,
                     )?;
-                    cached_head_finish = Some(f);
+                    cached_head_finish = Some(f.clone());
                     f
                 }
             };
@@ -1158,7 +1158,7 @@ fn split_teeth_on_face(
         } else if p_kind == Part::Teeth && teeth_indices.is_empty() && !has_head_piece {
             // Teeth material erroneously assigned to the entire face skin section (zero teeth-skinned tris).
             let head_finish = match cached_head_finish {
-                Some(f) => f,
+                Some(ref f) => f.clone(),
                 None => {
                     let f = cook_part_finish(
                         source,
@@ -1172,7 +1172,7 @@ fn split_teeth_on_face(
                         notes,
                         file_label,
                     )?;
-                    cached_head_finish = Some(f);
+                    cached_head_finish = Some(f.clone());
                     f
                 }
             };

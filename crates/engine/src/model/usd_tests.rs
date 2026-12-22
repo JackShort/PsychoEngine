@@ -613,7 +613,7 @@ fn references_instances_variants_and_layer_relative_maps() {
     assert!(warned(&package, "Subdivision surfaces import as their control mesh"));
     let model = &package.imported.model;
     assert_eq!(model.rig.nodes[3].rest.translation, [5., 0., 0.]);
-    let painted = model.pieces.iter().find(|p| p.material.texture.is_some()).unwrap().material;
+    let painted = &model.pieces.iter().find(|p| p.material.texture.is_some()).unwrap().material;
     // Opacity from the color map's alpha with a threshold is a cutout, and
     // the green channel of the second map is the roughness.
     assert_eq!((painted.cutoff, painted.blend, painted.roughness), (0.5, false, 1.));
@@ -897,7 +897,7 @@ fn sublayers_payloads_inherits_ops_holes_and_texture_inputs() {
     let holed = model.pieces.iter().find(|p| p.node == Some(4)).unwrap();
     assert!(vertices(holed).iter().all(|v| v.pos[2] == 0.));
     // The binding on Root reaches the mesh two levels down.
-    let plain = holed.material;
+    let plain = &holed.material;
     assert_eq!(&plain.color[..3], &[0.2, 0.4, 0.6]);
     assert!(plain.emissive_map.is_some());
     assert_eq!(plain.glow, [1.; 3]);

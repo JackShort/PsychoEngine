@@ -34,6 +34,8 @@ fn plan_surface_reconcile(
     want_tiles: bool,
     want_detail: bool,
     want_rtt: bool,
+    custom_shader_changed: bool,
+    graph_shader_changed: bool,
 ) -> SurfaceProgramPlan {
     let next_visuals = has_visuals || want_visuals;
     let next_detail = has_detail || (!compact && want_detail);
@@ -49,7 +51,9 @@ fn plan_surface_reconcile(
     let pipelines_rebuilt = targets_rebuilt
         || next_visuals != has_visuals
         || next_detail != has_detail
-        || next_rtt != has_rtt;
+        || next_rtt != has_rtt
+        || custom_shader_changed
+        || graph_shader_changed;
     let add_skin_pipeline = !current_signals.scatter && next_signals.scatter;
     SurfaceProgramPlan {
         next_signals,
@@ -95,6 +99,11 @@ impl Renderer {
             .iter()
             .any(|m| m.detail_edge.is_some());
         let want_rtt = self.steady.rtt.has_targets();
+        let next_custom = crate::materials::CustomShaderSpec::from_project(project);
+        let custom_shader_changed = next_custom.fingerprint != self.program.custom.fingerprint;
+        self.steady.custom_materials.refresh(project);
+        let graph_shader_changed =
+            graphics::graph_shader_changed(self.program.graph.spec.as_ref(), project.game.gpu.as_ref());
 
         let plan = plan_surface_reconcile(
             self.program.signals,
@@ -107,7 +116,15 @@ impl Renderer {
             want_tiles,
             want_detail,
             want_rtt,
+            custom_shader_changed,
+            graph_shader_changed,
         );
+
+        if graph_shader_changed {
+            self.program.graph = graphics::Modules::new(&self.device, project.game.gpu.as_ref());
+        } else {
+            self.program.graph.spec = project.game.gpu.clone();
+        }
 
         if plan.pipelines_rebuilt {
             let p = &mut self.program;
@@ -119,6 +136,7 @@ impl Renderer {
                 &self.device,
                 plan.next_visuals,
                 p.graph.spec.as_ref(),
+                &next_custom,
                 p.signals,
                 p.forward,
                 plan.next_detail,
@@ -145,6 +163,14 @@ impl Renderer {
             if let Some((select, dust)) = staged_targets {
                 self.targets.select = select;
                 self.targets.dust = dust;
+            }
+            if graph_shader_changed {
+                self.targets.custom = graphics::Scratch::new(
+                    &self.device,
+                    &self.program.graph,
+                    &self.steady.uniform,
+                    &self.targets.water,
+                );
             }
             self.targets.rebind_steady(&self.device, &self.program, &self.steady);
         }
@@ -380,6 +406,9 @@ impl Renderer {
                 != world::fingerprint(&manifest.materials);
         self.steady.materials = materials;
         self.steady.world.manifest.materials = manifest.materials;
+        if let Some(vis) = &mut self.steady.world.visuals {
+            vis.refresh_materials(&game.project, &self.steady.world.manifest).map_err(err)?;
+        }
         self.steady.world.model_generation = self.steady.world.model_generation.saturating_add(1);
         let generation = self.steady.world.model_generation;
         let mat_count = self.steady.world.manifest.materials.len();
@@ -390,7 +419,16 @@ impl Renderer {
         self.steady.local.plan.clear();
         self.steady.distant.invalidate();
         let outcome = self.reconcile_surface_programs(&game.project, Some(bindings), None, false);
-        if materials_changed || outcome.targets_rebuilt {
+        if self.steady.custom_materials.enabled {
+            let r = &mut self.steady;
+            r.custom_materials.begin_frame(&game.project, &game.run.state, 1.0, &r.materials);
+            r.custom_materials.upload(&self.queue);
+        }
+        if materials_changed
+            || outcome.pipelines_rebuilt
+            || outcome.targets_rebuilt
+            || self.steady.custom_materials.enabled
+        {
             self.generation = 0;
             self.light_frame = 0;
             self.box_signature = "changed materials".into();
@@ -487,6 +525,7 @@ impl Renderer {
             }
             world.model_generation = next_gen;
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
+            let custom_materials = crate::materials::CustomMaterials::new(d, &game.project);
             let steady = Persistent {
                 local: local_shadow::Atlas::new_with_edge(d, &game.project, self.tier, self.render_budgets.local_shadow_atlas, &p.blits),
                 // A new world has new casters, so its distant cascades start empty.
@@ -501,6 +540,7 @@ impl Renderer {
                 fx,
                 transport,
                 materials,
+                custom_materials,
                 world,
                 shadow: self.steady.shadow.clone(),
                 uniform: self.steady.uniform.clone(),
@@ -568,38 +608,90 @@ mod tests {
         assert!(base.indirect && !base.scatter && !base.feedback);
 
         // 1. Hot-swapping models/materials with no new features rebuilds neither pipelines nor targets.
-        let noop = plan_surface_reconcile(base, true, false, false, false, true, false, false, false, false);
+        let noop = plan_surface_reconcile(base, true, false, false, false, true, false, false, false, false, false, false);
         assert!(!noop.pipelines_rebuilt && !noop.targets_rebuilt && !noop.add_skin_pipeline);
         assert!(noop.next_signals == base);
 
         // 2. Introducing skin AND virtual tiles simultaneously coalesces into ONE single rebuild
         //    (instead of compiling shaders and reallocating Targets twice).
-        let both = plan_surface_reconcile(base, true, false, false, false, true, true, true, false, false);
+        let both = plan_surface_reconcile(base, true, false, false, false, true, true, true, false, false, false, false);
         assert!(both.pipelines_rebuilt && both.targets_rebuilt && both.add_skin_pipeline);
         assert!(both.next_signals.scatter && both.next_signals.feedback && !both.next_signals.indirect);
         // A second identical swap after admission is a clean zero-hitch no-op.
-        let steady = plan_surface_reconcile(both.next_signals, true, false, false, false, true, true, true, false, false);
+        let steady = plan_surface_reconcile(both.next_signals, true, false, false, false, true, true, true, false, false, false, false);
         assert!(!steady.pipelines_rebuilt && !steady.targets_rebuilt && !steady.add_skin_pipeline);
 
         // 3. Introducing visuals + detail + RTT without changing forward MRT formats rebuilds
         //    pipelines ONCE and preserves warm Targets/history/exposure/scene_copy.
-        let prog_only = plan_surface_reconcile(base, false, false, false, false, true, false, false, true, true);
+        let prog_only = plan_surface_reconcile(base, false, false, false, false, true, false, false, true, true, false, false);
         assert!(prog_only.pipelines_rebuilt && !prog_only.targets_rebuilt);
         assert!(prog_only.next_visuals && prog_only.next_detail && prog_only.next_rtt);
         assert!(prog_only.next_signals == base);
 
         // 4. Plugin signals consuming 28 B leave room for tile feedback (4 B) but not skin (8 B).
         let crowded = opaque::Demand { normals: true, ids: true, ..Default::default() };
-        let capped = plan_surface_reconcile(crowded, true, false, false, false, true, true, true, false, false);
+        let capped = plan_surface_reconcile(crowded, true, false, false, false, true, true, true, false, false, false, false);
         assert!(!capped.next_signals.scatter && capped.next_signals.feedback && !capped.next_signals.indirect);
         assert!(capped.pipelines_rebuilt && capped.targets_rebuilt && !capped.add_skin_pipeline);
         // Every plugin signal at once fills the 32 B, so feedback has no room either.
         let full = opaque::Demand { material_ids: true, ..crowded };
-        assert!(!plan_surface_reconcile(full, true, false, false, false, true, true, true, false, false).next_signals.feedback);
+        assert!(!plan_surface_reconcile(full, true, false, false, false, true, true, true, false, false, false, false).next_signals.feedback);
 
         // 5. Compact profile never admits skin scatter, virtual tile feedback, detail banks, or indirect G-buf.
-        let compact = plan_surface_reconcile(opaque::Demand::default(), true, false, false, true, true, true, true, true, false);
+        let compact = plan_surface_reconcile(opaque::Demand::default(), true, false, false, true, true, true, true, true, false, false, false);
         assert!(!compact.pipelines_rebuilt && !compact.targets_rebuilt);
         assert!(!compact.next_signals.scatter && !compact.next_signals.feedback && !compact.next_signals.indirect);
+
+        // 6. Editing ONLY MaterialInstance parameter values keeps shader_fingerprint identical
+        //    (pipelines_rebuilt = false); editing Master Material WGSL changes shader_fingerprint
+        //    and rebuilds pipelines ONCE while preserving warm Targets.
+        let mut proj = world::fixtures::example();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "tint".into(),
+            world::materials::ParamSpec {
+                kind: world::materials::ParamKind::Color,
+                default: world::materials::ParamValue::Text("#ff2244".into()),
+                min: None,
+                max: None,
+                description: None,
+            },
+        );
+        proj.materials.insert(
+            "glow".into(),
+            world::materials::MaterialAsset {
+                params,
+                surface: Some("var o = oe_surface(p); o.base = params.tint; return o;".into()),
+                ..Default::default()
+            },
+        );
+        proj.material_instances.insert(
+            "glow_a".into(),
+            world::materials::MaterialInstance {
+                parent: "glow".into(),
+                params: std::collections::BTreeMap::from([(
+                    "tint".into(),
+                    world::materials::ParamValue::Text("#00ff00".into()),
+                )]),
+                ..Default::default()
+            },
+        );
+        let fp_initial = crate::materials::custom::shader_fingerprint(&proj);
+        proj.material_instances
+            .get_mut("glow_a")
+            .unwrap()
+            .params
+            .insert("tint".into(), world::materials::ParamValue::Text("#0044ff".into()));
+        let fp_instance_edit = crate::materials::custom::shader_fingerprint(&proj);
+        assert_eq!(fp_initial, fp_instance_edit, "instance param edit must not change shader fingerprint");
+        let no_recompile = plan_surface_reconcile(base, true, false, false, false, true, false, false, false, false, fp_initial != fp_instance_edit, false);
+        assert!(!no_recompile.pipelines_rebuilt && !no_recompile.targets_rebuilt);
+
+        proj.materials.get_mut("glow").unwrap().surface =
+            Some("var o = oe_surface(p); o.base = params.tint * 0.5; return o;".into());
+        let fp_wgsl_edit = crate::materials::custom::shader_fingerprint(&proj);
+        assert_ne!(fp_initial, fp_wgsl_edit, "master WGSL edit must change shader fingerprint");
+        let recompile = plan_surface_reconcile(base, true, false, false, false, true, false, false, false, false, fp_initial != fp_wgsl_edit, false);
+        assert!(recompile.pipelines_rebuilt && !recompile.targets_rebuilt);
     }
 }

@@ -42,6 +42,7 @@ struct Object {
     response: Vec4,
     meta: [u32; 4],
     uv_xform: Vec4,
+    custom_mat: [u32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -368,6 +369,154 @@ struct SourceModel {
     loaded: Option<u32>,
     detail_base:u32,
 }
+struct PieceMaterial {
+    id: Option<String>,
+    fallback_master_id: u32,
+    programmable: bool,
+    blend: Option<world::materials::BlendMode>,
+    cutoff: f32,
+    flags: u32,
+    surface_layer: Option<(u32, [f32; 3], f32)>,
+    from_slot_map: bool,
+    color: Option<[f32; 3]>,
+    roughness: Option<f32>,
+    metallic: Option<f32>,
+    opacity: Option<f32>,
+    emission: Option<f32>,
+    wetness: Option<f32>,
+    repeat: Option<f32>,
+    shading: Option<world::shading::Shading>,
+}
+
+fn surface_layer_info(surface: &material::Layer) -> (u32, [f32; 3], f32) {
+    let cutoff = if surface.flags & material::ALPHA != 0 {
+        if surface.flags & material::CUTOUT != 0 {
+            material::cutoff(surface.flags)
+        } else {
+            0.4
+        }
+    } else {
+        0.0
+    };
+    (surface.slot, surface.average.unwrap_or([1.; 3]), cutoff)
+}
+
+fn resolve_slot_material_id<'a>(
+    map: &'a BTreeMap<String, String>,
+    piece_index: usize,
+    material_name: Option<&str>,
+) -> Option<&'a str> {
+    if map.is_empty() {
+        return None;
+    }
+    let mut out = map.get("*").map(String::as_str);
+    let mut idx_buf = [0u8; 20];
+    let idx_str = {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(&mut idx_buf[..]);
+        let _ = write!(cursor, "{piece_index}");
+        let len = cursor.position() as usize;
+        std::str::from_utf8(&idx_buf[..len]).unwrap_or("")
+    };
+    if let Some(by_idx) = map.get(idx_str) {
+        out = Some(by_idx.as_str());
+    }
+    if let Some(name) = material_name
+        && let Some(by_name) = map.get(name)
+    {
+        out = Some(by_name.as_str());
+    }
+    out
+}
+
+fn resolve_piece_materials(
+    v_material: Option<&str>,
+    v_materials: &BTreeMap<String, String>,
+    model: &Model,
+    project: &Project,
+    manifest: &Manifest,
+) -> Result<Vec<Option<PieceMaterial>>, String> {
+    let masters = world::materials::master_indices(project);
+    let mut out = Vec::with_capacity(model.pieces.len());
+    for (i, piece) in model.pieces.iter().enumerate() {
+        let from_slot = resolve_slot_material_id(v_materials, i, piece.material_name.as_deref());
+        let (eff_id, from_slot_map, strict_surface) = if let Some(id) = from_slot {
+            (Some(id), true, true)
+        } else if let Some(id) = v_material {
+            (Some(id), false, true)
+        } else if let Some(id) = piece.material.material_ref.as_deref() {
+            (Some(id), false, false)
+        } else {
+            (None, false, false)
+        };
+        let Some(id) = eff_id else {
+            out.push(None);
+            continue;
+        };
+        if let Some(resolved) = world::materials::resolve(project, id) {
+            let surface_layer = resolved.base_surface.and_then(|surf_id| {
+                manifest
+                    .materials
+                    .iter()
+                    .find(|m| m.id == surf_id)
+                    .map(surface_layer_info)
+            });
+            let programmable = resolved.is_programmable();
+            let fallback_master_id = if programmable {
+                masters.get(resolved.master_id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            out.push(Some(PieceMaterial {
+                id: Some(resolved.id.to_owned()),
+                fallback_master_id,
+                programmable,
+                blend: Some(resolved.blend),
+                cutoff: resolved.cutoff,
+                flags: crate::materials::custom::material_flags(&resolved),
+                surface_layer,
+                from_slot_map,
+                color: resolved.color.map(|hex| linear(to_rgb(hex)).to_array()),
+                roughness: resolved.roughness,
+                metallic: resolved.metallic,
+                opacity: resolved.opacity,
+                emission: resolved.emission,
+                wetness: resolved.wetness,
+                repeat: resolved.repeat,
+                shading: resolved.shading,
+            }));
+        } else if let Some(surface) = manifest.materials.iter().find(|m| m.id == id) {
+            if from_slot_map {
+                out.push(Some(PieceMaterial {
+                    id: None,
+                    fallback_master_id: 0,
+                    programmable: false,
+                    blend: None,
+                    cutoff: 0.0,
+                    flags: 0,
+                    surface_layer: Some(surface_layer_info(surface)),
+                    from_slot_map: true,
+                    color: None,
+                    roughness: None,
+                    metallic: None,
+                    opacity: None,
+                    emission: None,
+                    wetness: None,
+                    repeat: None,
+                    shading: None,
+                }));
+            } else {
+                out.push(None);
+            }
+        } else if strict_surface {
+            return Err("model surface missing".into());
+        } else {
+            out.push(None);
+        }
+    }
+    Ok(out)
+}
+
 struct Part {
     slot: usize,
     part_key: u32,
@@ -383,7 +532,14 @@ struct Part {
     finish: Finish,
     wetness: Option<f32>,
     emission: f32,
+    explicit_roughness: bool,
+    explicit_metallic: bool,
+    explicit_emission: bool,
+    explicit_repeat: bool,
     override_layer: Option<u32>,
+    visual_material: Option<String>,
+    visual_materials: BTreeMap<String, String>,
+    piece_materials: Vec<Option<PieceMaterial>>,
     rtt_slot: Option<u32>,
     speed: f32,
     looping: bool,
@@ -491,17 +647,24 @@ impl Root {
             if !local.is_finite() {
                 return Err("nonfinite model placement".into());
             }
-            let layer = v
-                .material
-                .as_ref()
-                .map(|id| {
+            let layer = match v.material.as_deref() {
+                Some(id) if world::materials::resolve(project, id).is_some() => None,
+                Some(id) => Some(
                     manifest
                         .materials
                         .iter()
-                        .find(|m| &m.id == id)
-                        .ok_or("model surface missing")
-                })
-                .transpose()?;
+                        .find(|m| m.id == id)
+                        .ok_or("model surface missing")?,
+                ),
+                None => None,
+            };
+            let piece_materials = resolve_piece_materials(
+                v.material.as_deref(),
+                &v.materials,
+                model,
+                project,
+                manifest,
+            )?;
             let mut material = Finish {
                 color: linear(to_rgb(&v.color)).extend(alpha).to_array(),
                 roughness: v.roughness,
@@ -561,7 +724,14 @@ impl Root {
                 finish: material,
                 wetness: v.wetness,
                 emission: v.emission,
+                explicit_roughness: (v.roughness - 0.55).abs() >= 1e-6,
+                explicit_metallic: v.metallic != 0.0,
+                explicit_emission: v.emission != 0.0,
+                explicit_repeat: (v.repeat - 1.0).abs() >= 1e-6,
                 override_layer: layer.map(|m| m.slot),
+                visual_material: v.material.clone(),
+                visual_materials: v.materials.clone(),
+                piece_materials,
                 rtt_slot,
                 speed: v.speed,
                 looping: v.looping,
@@ -845,6 +1015,8 @@ struct Planner {
     second_layer: [Option<u32>; material::MAX_LAYERS],
     /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..4) for dynamic per-slot overrides.
     rtt_slots: BTreeMap<String, u32>,
+    /// Manifest surface asset ID -> layer slot (used when resolving dynamic `ParamKind::Surface` overrides).
+    surface_slots: BTreeMap<String, u32>,
 }
 impl Planner {
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
@@ -973,9 +1145,14 @@ impl Planner {
         let mut static_slab_pieces = 0usize;
         for root in &roots {
             for part in &root.parts {
-                for piece in &catalog.models[part.slot].pieces {
+                for (piece_idx, piece) in catalog.models[part.slot].pieces.iter().enumerate() {
                     total_pieces += 1;
-                    let s = part.finish.shading.or(piece.material.shading).unwrap_or_default();
+                    let pm_shading = part
+                        .piece_materials
+                        .get(piece_idx)
+                        .and_then(|m| m.as_ref())
+                        .and_then(|m| m.shading);
+                    let s = part.finish.shading.or(pm_shading).or(piece.material.shading).unwrap_or_default();
                     if s.has_slab() {
                         static_slab_pieces += 1;
                     }
@@ -1070,9 +1247,32 @@ impl Planner {
             relief,
             second_layer,
             rtt_slots: rtt_slots.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            surface_slots: manifest.materials.iter().map(|m| (m.id.clone(), m.slot)).collect(),
         })
     }
 
+    fn refresh_materials(&mut self, project: &Project, manifest: &Manifest) -> Result<(), String> {
+        self.surface_slots = manifest
+            .materials
+            .iter()
+            .map(|m| (m.id.clone(), m.slot))
+            .collect();
+        for root in &mut self.roots {
+            for part in &mut root.parts {
+                let model = &manifest.visuals.models[part.slot];
+                part.piece_materials = resolve_piece_materials(
+                    part.visual_material.as_deref(),
+                    &part.visual_materials,
+                    model,
+                    project,
+                    manifest,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn extract<'a>(
         &mut self,
@@ -1083,6 +1283,22 @@ impl Planner {
         audit: bool,
         proxy_limit: usize,
         joints: Option<(&world::visual::joints::History, f32)>,
+        lookup: impl FnMut(&str) -> Option<world::Presentation>,
+    ) {
+        self.extract_with_custom(catalog, sight, seconds, reset, audit, proxy_limit, joints, None, lookup);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_with_custom<'a>(
+        &mut self,
+        catalog: &Catalog,
+        sight: impl Into<Sight<'a>>,
+        seconds: f32,
+        reset: bool,
+        audit: bool,
+        proxy_limit: usize,
+        joints: Option<(&world::visual::joints::History, f32)>,
+        mut custom: Option<&mut crate::materials::CustomMaterials>,
         mut lookup: impl FnMut(&str) -> Option<world::Presentation>,
     ) {
         let sight = sight.into();
@@ -1447,9 +1663,9 @@ impl Planner {
                         Some(Tress::Cards) | None => (true, true),
                     };
                     let mut response = if part.imported {
-                        piece.material
+                        piece.material.clone()
                     } else {
-                        part.finish
+                        part.finish.clone()
                     };
                     if let Some(layer) = part.override_layer {
                         response.texture = Some(layer);
@@ -1457,6 +1673,82 @@ impl Planner {
                         response.roughness = 1.;
                         response.metallic = 1.;
                         response.cutoff = part.finish.cutoff;
+                    }
+                    let mut mat_color = Vec3::ONE;
+                    let mut mat_opacity = 1.0_f32;
+                    let mut mat_emission: Option<f32> = None;
+                    let mut mat_repeat: Option<f32> = None;
+                    let mut mat_shading: Option<world::shading::Shading> = None;
+                    let mut custom_mat = [0u32; 4];
+                    let mut custom_masked = false;
+                    let piece_mat = part.piece_materials.get(i).and_then(Option::as_ref);
+                    if let Some(pm) = piece_mat {
+                        if let Some((slot, avg, surf_cutoff)) = pm.surface_layer {
+                            response.texture = Some(slot);
+                            response.average = avg;
+                            response.roughness = 1.;
+                            response.metallic = 1.;
+                            if surf_cutoff > 0. {
+                                response.cutoff = surf_cutoff;
+                            }
+                        } else if pm.from_slot_map && part.override_layer.is_some() {
+                            response.texture = None;
+                            response.cutoff = 0.;
+                        }
+                        if let Some(c) = pm.color {
+                            if part.imported {
+                                response.color[0] = c[0];
+                                response.color[1] = c[1];
+                                response.color[2] = c[2];
+                            } else {
+                                mat_color = Vec3::from_array(c);
+                            }
+                        }
+                        if let Some(r) = pm.roughness
+                            && (part.imported || !part.explicit_roughness)
+                        {
+                            response.roughness = r.clamp(0., 1.);
+                        }
+                        if let Some(m) = pm.metallic
+                            && (part.imported || !part.explicit_metallic)
+                        {
+                            response.metallic = m.clamp(0., 1.);
+                        }
+                        if let Some(w) = pm.wetness
+                            && part.wetness.is_none()
+                        {
+                            response.wetness = w.clamp(0., 1.);
+                        }
+                        if let Some(o) = pm.opacity {
+                            mat_opacity = o.clamp(0., 1.);
+                        }
+                        if let Some(em) = pm.emission
+                            && !part.explicit_emission
+                        {
+                            mat_emission = Some(em);
+                        }
+                        if let Some(rep) = pm.repeat
+                            && !part.explicit_repeat
+                        {
+                            mat_repeat = Some(rep);
+                        }
+                        mat_shading = pm.shading;
+                        if let Some(blend) = pm.blend {
+                            match blend {
+                                world::materials::BlendMode::Opaque => {
+                                    response.blend = false;
+                                }
+                                world::materials::BlendMode::Masked => {
+                                    response.blend = false;
+                                    response.cutoff = pm.cutoff.max(0.001);
+                                    custom_masked = true;
+                                }
+                                world::materials::BlendMode::Translucent => {
+                                    response.blend = true;
+                                    response.cutoff = 0.;
+                                }
+                            }
+                        }
                     }
                     if let Some(wetness) = part.wetness {
                         response.wetness = wetness;
@@ -1466,6 +1758,24 @@ impl Planner {
                         i,
                         piece.material_name.as_deref(),
                     );
+                    if let Some(pm) = piece_mat
+                        && pm.programmable
+                    {
+                        let ov_params = piece_override.as_ref().map(|o| &o.params);
+                        if let Some(cm) = custom.as_deref_mut()
+                            && let Some(mat_id) = pm.id.as_deref()
+                            && let Some(slot) = cm.resolve_slot(mat_id, ov_params, |surf_id| {
+                                self.surface_slots
+                                    .get(surf_id)
+                                    .copied()
+                                    .unwrap_or(crate::materials::custom::UNBOUND_SURFACE_SLOT)
+                            })
+                        {
+                            custom_mat = slot;
+                        } else if pm.fallback_master_id != 0 {
+                            custom_mat = [pm.fallback_master_id, 0, pm.flags, 0];
+                        }
+                    }
                     let eff_roughness = piece_override
                         .as_ref()
                         .and_then(|o| o.roughness)
@@ -1519,7 +1829,7 @@ impl Planner {
                         eff_layer_blend,
                         eff_layer_blend_offset,
                     );
-                    let mut shading = part.finish.shading.or(response.shading).unwrap_or_default();
+                    let mut shading = part.finish.shading.or(mat_shading).or(response.shading).unwrap_or_default();
                     if let Some(ov) = &piece_override {
                         if ov.coat_weight.is_some() || ov.coat_roughness.is_some() {
                             if let Some(coat) = &mut shading.coat {
@@ -1569,12 +1879,14 @@ impl Planner {
                     let color = (if part.imported {
                         tint * Vec3::from_slice(&response.color[..3])
                     } else {
-                        tint
+                        tint * mat_color
                     }) * piece_tint;
                     // MASK multiplies material, vertex and texture alpha before
                     // thresholding. Keep the separate actor fade continuous.
                     let mask = part.imported && response.cutoff > 0. && !response.blend;
-                    let cutoff = if mask {
+                    let cutoff = if custom_masked {
+                        response.cutoff
+                    } else if mask {
                         response.cutoff / response.color[3].max(1e-8)
                     } else {
                         response.cutoff
@@ -1585,6 +1897,7 @@ impl Planner {
                         .unwrap_or(1.);
                     let opacity = state.opacity
                         * part.finish.color[3]
+                        * mat_opacity
                         * if part.imported && !mask {
                             response.color[3]
                         } else {
@@ -1598,6 +1911,7 @@ impl Planner {
                     // shader what it is and how far it has faded in.
                     let strand = piece.tress == Some(Tress::Strands);
                     let cutoff = if strand { -part.tress.clamp(1. / 64., 1.) } else { cutoff };
+                    let eff_part_emission = mat_emission.unwrap_or(part.emission);
                     let override_emission = piece_override
                         .as_ref()
                         .and_then(|o| o.emission)
@@ -1606,11 +1920,11 @@ impl Planner {
                         Vec3::from_array(ec) * override_emission * state.emission
                     } else if eff_rtt_slot.is_some() {
                         tint * piece_tint
-                            * (if part.emission > 0. { part.emission } else { 1. })
+                            * (if eff_part_emission > 0. { eff_part_emission } else { 1. })
                             * state.emission
                             * override_emission
                     } else {
-                        (tint * piece_tint * Vec3::from_array(response.glow) + color * part.emission)
+                        (tint * piece_tint * Vec3::from_array(response.glow) + color * eff_part_emission)
                             * state.emission
                             * override_emission
                     };
@@ -1749,8 +2063,9 @@ impl Planner {
                     let joints = piece
                         .skin
                         .map_or(0, |k| (joint_base + part.pose.starts[k] + 1) as u32);
-                    let repeat =
-                        part.finish.repeat * if part.imported { response.repeat } else { 1. };
+                    let repeat = mat_repeat.unwrap_or_else(|| {
+                        part.finish.repeat * if part.imported { response.repeat } else { 1. }
+                    });
                     let mut morph = if let Some(shapes) = &gpu.volume[i].shapes {
                         let now = part.pose.weights(piece.node);
                         let previous = if reset {
@@ -1907,6 +2222,7 @@ impl Planner {
                             glow_map | meta,
                         ],
                         uv_xform,
+                        custom_mat,
                     };
                     let (start, count) = if part.high {
                         let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
@@ -1922,7 +2238,7 @@ impl Planner {
                             distance: bc.distance_squared(view.eye),
                             object,
                             program,
-                            masked: cutoff != 0. || gpu.volume[i].has_low_alpha,
+                            masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
                         };
                         self.stats.families[shading.family as usize] += 1;
                         if strand {
@@ -1956,7 +2272,7 @@ impl Planner {
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && !has_pres_sim && wind_cfg.is_none() && !has_slab;
+                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && !has_pres_sim && wind_cfg.is_none() && !has_slab && custom_mat[0] == 0;
                             let foliage = cutoff != 0. || shading.family == world::shading::Family::Foliage;
                             // A skinned cluster poses its node bounds on the GPU from
                             // the same `model_joints` slice the vertex shader reads.
@@ -2027,6 +2343,11 @@ impl Planner {
                         for v in [opacity, cutoff, repeat, object.response.w] {
                             hash.write_u32(v.to_bits());
                         }
+                        if object.custom_mat[0] != 0 {
+                            for w in object.custom_mat {
+                                hash.write_u32(w);
+                            }
+                        }
                         hash.finish()
                     };
                     if piece_shadow {
@@ -2052,7 +2373,8 @@ impl Planner {
                         }
                     }
                     if sun_frustums.is_some() && piece_any_sun {
-                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving || has_pres_sim || (bent && self.bends_moving);
+                        let custom_masked_prog = custom_mat[0] != 0 && (custom_mat[2] & 2) != 0;
+                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving || has_pres_sim || (bent && self.bends_moving) || custom_masked_prog;
                         let mut sun_stamp = 0u64;
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -2628,6 +2950,10 @@ impl Visuals {
         self.index_count += stream.indices.len();
         Ok(true)
     }
+    pub fn refresh_materials(&mut self, project: &Project, manifest: &Manifest) -> Result<(), String> {
+        self.planner.refresh_materials(project, manifest)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -2639,6 +2965,7 @@ impl Visuals {
         reset: bool,
         audit: bool,
         limit: usize,
+        custom: Option<&mut crate::materials::CustomMaterials>,
     ) {
         let frame = &mut self.planner;
         self.bytes += frame.pres_sim.fit_fine(&self.device, &self.deltas, frame.sim_offline);
@@ -2647,7 +2974,7 @@ impl Visuals {
         let joints = state.play.as_ref()
             .filter(|game| !game.joint_layers.is_empty())
             .map(|game| (&game.joint_layers,alpha));
-        frame.extract(catalog, sight, seconds, reset, audit, limit, joints, |id| {
+        frame.extract_with_custom(catalog, sight, seconds, reset, audit, limit, joints, custom, |id| {
             state.presentation(id, alpha)
         });
         if frame.sun_frustums.is_none() && !frame.instances.is_empty() {
@@ -3226,6 +3553,10 @@ mod material_override_tests;
 #[cfg(test)]
 #[path = "substrate_tests.rs"]
 mod substrate_tests;
+
+#[cfg(test)]
+#[path = "custom_material_tests.rs"]
+mod custom_material_tests;
 
 #[cfg(test)]
 mod strand_tests {

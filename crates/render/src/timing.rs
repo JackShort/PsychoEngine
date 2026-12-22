@@ -223,8 +223,21 @@ const LOCAL_QUERIES: u32 = TIMELINE_QUERIES + 2 + 2 * crate::shadows::UPDATES as
 // and the visibility buffer compute rasterizer + unpack.
 // Read them with `lighting`.
 pub(crate) const LIGHTING_PAIRS: usize = 12;
-const QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
+const LIGHTING_QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
+// Passes 0..4 stay in their original public timeline slots (pairs 11..15);
+// passes 4..MAX_SCREEN_PASSES occupy dedicated pairs after `LIGHTING_PAIRS`
+// so they never collide with particles (15), volumetric lighting (16), depth
+// prepass (17), local shadows (18..20), or lighting pairs.
+const LEGACY_SCREEN_PASS_PAIRS: usize = 4;
+const EXTRA_SCREEN_PASS_PAIRS: usize = world::graphics::MAX_SCREEN_PASSES - LEGACY_SCREEN_PASS_PAIRS;
+const QUERIES: u32 = LIGHTING_QUERIES + 2 * EXTRA_SCREEN_PASS_PAIRS as u32;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
+struct ExtraScreenPasses([Option<(u32, f32)>; EXTRA_SCREEN_PASS_PAIRS]);
+impl Default for ExtraScreenPasses {
+    fn default() -> Self {
+        Self([None; EXTRA_SCREEN_PASS_PAIRS])
+    }
+}
 pub(crate) struct Timer {
     set: QuerySet,
     range: Buffer,
@@ -233,6 +246,7 @@ pub(crate) struct Timer {
     period: f32,
     overlay: Shared<Option<(u32, f32)>>,
     extensions: Shared<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>,
+    extra_passes: Shared<ExtraScreenPasses>,
     lighting: Shared<[Option<(u32, f32)>; LIGHTING_PAIRS]>,
     ready: Shared<Vec<f32>>,
     summary: Shared<Option<FrameTimingSummary>>,
@@ -266,6 +280,7 @@ impl Timer {
             detail: None,
             overlay: Shared::default(),
             extensions: Shared::default(),
+            extra_passes: Shared::default(),
             lighting: Shared::default(),
             prev_begin: Shared::default(),
         })
@@ -283,6 +298,12 @@ impl Timer {
             beginning_of_pass_write_index: Some(i * 2),
             end_of_pass_write_index: Some(i * 2 + 1),
         }
+    }
+    pub fn try_compute(&self, i: u32) -> Option<w::ComputePassTimestampWrites<'_>> {
+        (u64::from(i) * 2 + 1 < u64::from(QUERIES)).then(|| self.compute(i))
+    }
+    pub fn try_render(&self, i: u32) -> Option<w::RenderPassTimestampWrites<'_>> {
+        (u64::from(i) * 2 + 1 < u64::from(QUERIES)).then(|| self.render(i))
     }
     pub fn resolve(
         &mut self,
@@ -315,6 +336,7 @@ impl Timer {
     pub fn collect(&mut self, buf: Buffer) {
         let overlay = self.overlay.clone();
         let extensions = self.extensions.clone();
+        let extra_passes = self.extra_passes.clone();
         let lighting = self.lighting.clone();
         let result = self.ready.clone();
         let summary = self.summary.clone();
@@ -412,6 +434,12 @@ impl Timer {
                         .filter(|&(a, b)| a >= start && b > a && b <= end)
                         .map(|(a, b)| (n, (b - a) as f32 * scale));
                 }
+                for (i, slot) in extra_passes.borrow_mut().0.iter_mut().enumerate() {
+                    let pair = LIGHTING_QUERIES as usize / 2 + i;
+                    *slot = fresh(pair, &prev)
+                        .filter(|&(a, b)| a >= start && b > a && b <= end)
+                        .map(|(a, b)| (n, (b - a) as f32 * scale));
+                }
                 if end > start {
                     let interval = |i: usize| {
                         let (a, b) = (t(2 * i), t(2 * i + 1));
@@ -499,6 +527,30 @@ impl Timer {
     }
     pub fn extension(&self, i: usize) -> Option<(u32, f32)> {
         self.extensions.borrow().get(i).copied().flatten()
+    }
+    /// Timestamp pair index for authored screen pass `i` (`0..MAX_SCREEN_PASSES`).
+    pub const fn screen_pass_pair(i: usize) -> Option<u32> {
+        if i < LEGACY_SCREEN_PASS_PAIRS {
+            Some(11 + i as u32)
+        } else if i < world::graphics::MAX_SCREEN_PASSES {
+            Some(LIGHTING_QUERIES / 2 + (i - LEGACY_SCREEN_PASS_PAIRS) as u32)
+        } else {
+            None
+        }
+    }
+    /// Last completed GPU timing for authored screen pass `i`, safely returning
+    /// `None` for any out-of-range pass index.
+    pub fn screen_pass(&self, i: usize) -> Option<(u32, f32)> {
+        if i < LEGACY_SCREEN_PASS_PAIRS {
+            self.extension(i)
+        } else {
+            self.extra_passes
+                .borrow()
+                .0
+                .get(i - LEGACY_SCREEN_PASS_PAIRS)
+                .copied()
+                .flatten()
+        }
     }
     /// Last completed public trace row, if the caller has not drained it.
     /// No readback, timer reset or attribution to the current frame.
@@ -610,5 +662,32 @@ mod tests {
         assert!((s.pass_sum_ms - 7.0).abs() < 1e-5);
         let attr_sum: f32 = s.passes.iter().map(|p| p.attributed_ms).sum();
         assert!((attr_sum - 7.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn screen_pass_timing_pairs_cover_all_64_without_colliding() {
+        use std::collections::BTreeSet;
+        let mut reserved = BTreeSet::new();
+        for p in 0..11u32 {
+            reserved.insert(p); // core passes + UI
+        }
+        for p in 15..21u32 {
+            reserved.insert(p); // particles, medium, depth prepass, local shadows
+        }
+        for i in 0..LIGHTING_PAIRS {
+            reserved.insert(Timer::lighting_pair(i));
+        }
+        let mut seen = BTreeSet::new();
+        for i in 0..world::graphics::MAX_SCREEN_PASSES {
+            let pair = Timer::screen_pass_pair(i).expect("valid screen pass timing pair");
+            assert!(pair * 2 + 1 < QUERIES, "pair {pair} exceeds QUERIES {QUERIES}");
+            assert!(!reserved.contains(&pair), "screen pass {i} collided with reserved pair {pair}");
+            assert!(seen.insert(pair), "duplicate pair {pair} for screen pass {i}");
+        }
+        assert_eq!(Timer::screen_pass_pair(0), Some(11));
+        assert_eq!(Timer::screen_pass_pair(3), Some(14));
+        assert_eq!(Timer::screen_pass_pair(4), Some(LIGHTING_QUERIES / 2));
+        assert_eq!(Timer::screen_pass_pair(world::graphics::MAX_SCREEN_PASSES), None);
+        assert_eq!(Timer::screen_pass_pair(1000), None);
     }
 }

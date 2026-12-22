@@ -84,7 +84,10 @@ pub fn component(name:&str)->Result<Value>{
         }),json!([])),
         "Visual"=>("presentation",json!({
             "kind":{"enum":["group","box","sphere","capsule","cylinder","cone","torus","tube","plane","mesh","model"]},
-            "asset":{"type":["string","null"]},"material":{"type":["string","null"]},"renderTarget":{"type":["string","null"],"description":"Entity ID carrying a RenderTarget component whose live camera image paints this geometry surface."},"clip":{"type":["string","null"]},
+            "asset":{"type":["string","null"]},
+            "material":{"type":["string","null"],"description":"Surface asset ID, first-class Material ID, or MaterialInstance ID painted on this Visual (or default material for untextured model pieces)."},
+            "materials":{"type":"object","additionalProperties":{"type":"string"},"description":"Per-slot material overrides mapping model material slot name (or piece index string) to a surface asset ID, Material ID, or MaterialInstance ID."},
+            "renderTarget":{"type":["string","null"],"description":"Entity ID carrying a RenderTarget component whose live camera image paints this geometry surface."},"clip":{"type":["string","null"]},
             "size":point,"translation":point,"scale":point,"rotation":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
             "color":color,"tint":color,"opacity":range(0.,1.,"fraction"),"emission":range(0.,128.,"multiplier"),"roughness":range(0.,1.,"fraction"),"metallic":range(0.,1.,"fraction"),
             "wetness":range(0.,1.,"rain wetness response multiplier, 0 keeps surface matte in rain, default 1"),

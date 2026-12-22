@@ -206,7 +206,7 @@ pub(super) fn generate(source: &mut Source, settings: &Value) -> Result<Value> {
             if let Some(baker) = &mut baker {
                 let uv = original
                     .map(|j| Vec2::from_array(p.vertices[j as usize].uv) * p.material.repeat);
-                baker.face(p.material, points, uv, target)?;
+                baker.face(&p.material, points, uv, target)?;
                 if n == 0 {
                     fallback = (
                         target.into_iter().sum::<Vec2>() / 3.,
@@ -218,7 +218,7 @@ pub(super) fn generate(source: &mut Source, settings: &Value) -> Result<Value> {
         ensure!(total <= MAX_VERTICES, "too many seam vertices");
         let region = layout.regions[i];
         if let Some(baker) = &mut baker {
-            baker.close(region, p.material, fallback.0, fallback.1);
+            baker.close(region, &p.material, fallback.0, fallback.1);
         }
         if i < detail_charts {
             area += chart.area;

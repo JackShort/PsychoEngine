@@ -83,6 +83,9 @@ pub fn invalidated(a:&Project,b:&Project)->Result<Value>{
         if path.starts_with("/game/environment/"){affected.extend(["landscape","light","history"]);}
         if path.contains("/Light/")||path.ends_with("/Light"){affected.extend(["light","history"]);}
         else if path.starts_with("/scene/")||path.starts_with("/assets/"){affected.extend(["geometry","light","history"]);}
+        if path.starts_with("/materials/")||path.starts_with("/materialInstances/")||path.starts_with("/materialFunctions/"){
+            affected.extend(["materials","light","history"]);
+        }
         if path=="/ui"||path.starts_with("/ui/"){affected.insert("interface");}
         if path.starts_with("/kits/"){affected.insert("registry");}
         if !path.starts_with("/scene/prefabs/"){affected.insert("package");}

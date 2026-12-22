@@ -606,13 +606,13 @@ fn paints_only_named_regions_and_keeps_live_surface_permissions() {
     assert_eq!(made["distribute"], false);
     let kit = load(&dir.0, &p.assets["costume"]).unwrap();
     let pieces = &kit.imported.model.pieces;
-    let chest = pieces[0].material;
+    let chest = &pieces[0].material;
     assert!(chest.texture.is_some() && chest.average[1] > 0.55);
     assert_eq!(chest.roughness, 0.625);
     assert_eq!(chest.repeat, 4.);
     assert!(pieces[1].material.texture.is_none());
     assert_eq!(pieces[1].material.metallic, 0.625);
-    let prop = pieces.last().unwrap().material;
+    let prop = &pieces.last().unwrap().material;
     assert_eq!(prop.glow, [1., 2., 3.]);
     assert_eq!(prop.texture, chest.texture);
     assert_eq!(kit.maps.len(), 1);

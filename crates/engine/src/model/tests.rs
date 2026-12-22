@@ -197,7 +197,7 @@ fn animated_glb_materials_inverse_bind_and_packets() {
         assert_eq!(v.color, [128, 255, 255, 255]);
         assert!(v.uv.iter().all(|x| [0.25, 2.25].contains(x)));
     }
-    let m = model.pieces[0].material;
+    let m = &model.pieces[0].material;
     assert_eq!(m.cutoff, 0.43);
     assert_eq!(m.texture, Some(0));
     assert_eq!((m.relief_map, m.height), (Some(1), 0.));
@@ -256,7 +256,7 @@ fn relief_maps_hold_occlusion_carried_height_and_khr_anisotropy() {
     doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,"height":{"index":3},"heightMm":4}});
     let bytes = glb((doc, bin));
     let package = convert("panel.glb", &bytes, &json!({})).unwrap();
-    let m = package.imported.model.pieces[0].material;
+    let m = &package.imported.model.pieces[0].material;
     assert_eq!((m.relief_map, m.height), (Some(1), 0.004));
     assert_eq!(
         package.report["relief"]["materials"]["alloy"],
@@ -270,7 +270,7 @@ fn relief_maps_hold_occlusion_carried_height_and_khr_anisotropy() {
     assert!(tile.response[0].abs_diff(128) < 4 && tile.response[1] > 250 && tile.response[2].abs_diff(153) < 4);
     // Settings win over the file, and relief:false keeps occlusion in the colour.
     let flat = convert("panel.glb", &bytes, &json!({"relief":false})).unwrap();
-    let f = flat.imported.model.pieces[0].material;
+    let f = &flat.imported.model.pieces[0].material;
     assert_eq!((f.relief_map, f.height, flat.report["textureLayers"].as_u64()), (None, 0., Some(2)));
     let base = |p: &Package| material::parse(&p.maps[0]).unwrap()[0].decode().unwrap().color[1];
     assert!(base(&flat) < base(&package), "occlusion darkens the colour only without a relief map");
@@ -301,7 +301,7 @@ fn a_second_layer_cooks_its_own_maps_and_a_mask_in_the_relief_map() {
     let archive = zip.finish().unwrap().into_inner();
     let layer = json!({"color":"moss.png","mask":"mask.png","roughness":0.9,"sharpness":1});
     let package = convert("panel.zip", &archive, &json!({"materials":{"alloy":{"layer":layer}}})).unwrap();
-    let m = package.imported.model.pieces[0].material;
+    let m = &package.imported.model.pieces[0].material;
     // Colour, relief, the second layer and emission.
     assert_eq!(package.report["textureLayers"], 4);
     assert_eq!((m.texture, m.relief_map), (Some(0), Some(1)));
@@ -343,7 +343,7 @@ fn a_second_layer_cooks_its_own_maps_and_a_mask_in_the_relief_map() {
     doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,
         "layer":{"color":{"index":0},"mask":{"index":3},"metallic":0.25,"sharpness":0.2}}});
     let carried = convert("panel.glb", &glb((doc, bin)), &json!({})).unwrap();
-    let c = carried.imported.model.pieces[0].material;
+    let c = &carried.imported.model.pieces[0].material;
     assert_eq!((c.layer_map, c.layer_edge), (Some(2), [0., 0.2]));
     assert_eq!(carried.report["relief"]["materials"]["alloy"]["layer"]["metallic"], 0.25);
 }
@@ -364,7 +364,7 @@ fn skin_keeps_its_scattering_and_cavity_in_a_relief_map_of_its_own() {
     let skin = json!({"family":"skin","weight":1,"roughness":0.5,"ior":1.4});
     let settings = json!({"shading":skin,"maps":{"scattering":"reach.png","cavity":"cavity.png"}});
     let package = convert("panel.zip", &archive, &settings).unwrap();
-    let m = package.imported.model.pieces[0].material;
+    let m = &package.imported.model.pieces[0].material;
     assert_eq!((m.relief_map, m.height, m.layer_map), (Some(1), 0., None));
     assert_eq!(
         package.report["relief"]["materials"]["alloy"],
@@ -416,7 +416,7 @@ fn skin_wrinkle_maps_cook_beside_their_regions_and_blend_shapes_carry_their_weig
         "shapes":{"frown":[0,-1],"raise":[1,0,0,0.5]}});
     let settings = json!({"shading":skin,"materials":{"alloy":{"wrinkles":wrinkles}}});
     let package = convert("panel.zip", &archive, &settings).unwrap();
-    let m = package.imported.model.pieces[0].material;
+    let m = &package.imported.model.pieces[0].material;
     assert_eq!((m.texture, m.relief_map, m.stretched_map, m.compressed_map), (Some(0), Some(1), Some(2), Some(3)));
     assert_eq!(
         package.report["relief"]["materials"]["alloy"]["wrinkles"],
@@ -464,7 +464,7 @@ fn skin_wrinkle_maps_cook_beside_their_regions_and_blend_shapes_carry_their_weig
     doc["materials"][0]["extras"] = json!({"psychoengine":{"version":1,"shading":skin,
         "wrinkles":{"compressed":{"index":1},"shapes":{"raise":[0.5]}}}});
     let carried = convert("panel.glb", &glb((doc, f.data)), &json!({})).unwrap();
-    let c = carried.imported.model.pieces[0].material;
+    let c = &carried.imported.model.pieces[0].material;
     assert_eq!((c.stretched_map, c.compressed_map), (None, Some(2)));
     assert!(carried.imported.model.rig.morphs.values().flatten().any(|t| t.name == "raise" && t.wrinkle == [0.5, 0., 0., 0.]));
 }
@@ -972,7 +972,7 @@ fn skin_preserves_optics_and_textured_roughness_through_the_package() {
     let bytes = glb((doc, data));
     let cook = |settings: Value| convert("panel.glb", &bytes, &settings).unwrap();
     let inherited = cook(json!({"shading":{"family":"hair"}}));
-    let surface = inherited.imported.model.pieces[0].material;
+    let surface = &inherited.imported.model.pieces[0].material;
     let skin = surface.shading.unwrap();
     assert_eq!(surface.roughness, 0.49);
     assert_eq!((skin.ior, skin.skin_specular), (1.42, Some(0.58)));
@@ -980,7 +980,7 @@ fn skin_preserves_optics_and_textured_roughness_through_the_package() {
     let override_layer = |layer: Value| cook(json!({"materials":{"alloy":{"shading":layer}}}));
     let authored = override_layer(json!({"family":"skin","roughness":0.58}));
     let decoded = Package::read(&authored.encode().unwrap()).unwrap();
-    let surface = decoded.imported.model.pieces[0].material;
+    let surface = &decoded.imported.model.pieces[0].material;
     assert_eq!(surface.roughness, 0.58);
     assert_eq!(surface.shading.unwrap().skin_specular, Some(0.58));
     assert_eq!(decoded.maps, inherited.maps);
@@ -995,7 +995,7 @@ fn skin_preserves_optics_and_textured_roughness_through_the_package() {
         json!({"family":"skin","weight":0.,"roughness":0.87}),
         json!({"family":"hair","roughness":0.87}),
     ] {
-        let other = override_layer(layer).imported.model.pieces[0].material;
+        let other = override_layer(layer).imported.model.pieces[0].material.clone();
         assert_eq!(other.roughness, 0.49);
         assert!(other.shading.and_then(|s| s.skin_specular).is_none());
     }
@@ -1009,7 +1009,7 @@ fn skin_defaults_and_unsupported_specular_inputs_are_explicit() {
     };
     let skin = json!({"family":"skin"});
     let plain = cook(&doc, skin.clone()).unwrap();
-    let surface = plain.imported.model.pieces[0].material;
+    let surface = &plain.imported.model.pieces[0].material;
     assert_eq!(surface.roughness, 0.8);
     assert_eq!(surface.shading.unwrap().skin_specular, None);
     let spec = "KHR_materials_specular";
@@ -1017,7 +1017,7 @@ fn skin_defaults_and_unsupported_specular_inputs_are_explicit() {
         "specularFactor":0.,"specularTexture":{"index":2},"specularColorFactor":[0.7,0.8,0.9]
     });
     let tinted = cook(&doc, skin.clone()).unwrap();
-    let surface = tinted.imported.model.pieces[0].material;
+    let surface = &tinted.imported.model.pieces[0].material;
     assert_eq!(surface.shading.unwrap().skin_specular, Some(0.));
     assert!(tinted.report["warnings"].to_string().contains("Specular textures"));
     assert!(cook(&doc, json!({"family":"skin","skinSpecular":1.1})).is_err());

@@ -79,6 +79,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [model-mesh.md](model-mesh.md) | Read cooked vertex, triangle, joint, morph, and bind-pose tables via `models.mesh`. |
 | [model-lod-advice.md](model-lod-advice.md) | Measure and choose startup coarse LOD budgets with `models.prepare`. |
 | [materials.md](materials.md) | Shared PBR material table, surface families (glass, skin, hair, foliage, coat, sheen), relief maps, and 60 Hz actor/per-slot `materials` overrides. |
+| [custom-materials.md](custom-materials.md) | First-class programmable Master Materials (`Material`), zero-compile `MaterialInstance`s, reusable WGSL `MaterialFunction`s, built-in `oe_*` stdlib, 60 Hz named params, and `material.bake` texture baking. |
 | [material-detail.md](material-detail.md) | Optional 1K and 2K material detail streaming (`settings.textureEdge`) for hero models and terrain. |
 | [graphics-memory.md](graphics-memory.md) | Separate memory pools for textures, geometry and shadows, and how the quality tier is chosen. |
 | [virtual-texturing.md](virtual-texturing.md) | On-demand GPU tile streaming for 4K material sources via virtual texturing. |
@@ -118,7 +119,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
-| [graphics.md](graphics.md) | Author custom WGSL material, compute, and linear post-processing passes (`gpu.validate`, `gpu.install`). |
+| [graphics.md](graphics.md) | Author custom WGSL compute and linear post-processing screen chains (up to 64 passes via `gpu.validate`/`gpu.install`); see `custom-materials.md` for programmable materials. |
 | [forward-lighting.md](forward-lighting.md) | WebGPU forward shading architecture, WGSL specialization overrides, and lighting pipeline stages. |
 | [first-person.md](first-person.md) | Dedicated first-person viewmodel pass (`Visual.viewmodel`, `viewmodelFov`, `viewmodelNearMeters`), anti-wall-clipping depth, world PBR lighting, and per-view visibility. |
 | [environment.md](environment.md) | Procedural and HDRI sky lighting, ambient/glossy IBL, and box-projected local reflection probes. |

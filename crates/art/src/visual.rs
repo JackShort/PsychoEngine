@@ -528,7 +528,7 @@ impl Piece {
 }
 
 /// All factors are linear. Texture indices refer to the streamed material table.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Finish {
     pub color: [f32; 4],
@@ -580,6 +580,10 @@ pub struct Finish {
     /// Export moves the hint to the texture layers.
     #[serde(skip_serializing_if = "is_false")]
     pub load_early: bool,
+    /// Optional first-class `Material` or `MaterialInstance` ID assigned at
+    /// import time via `settings.materials.<slot>.material`.
+    #[serde(default, rename = "materialRef", skip_serializing_if = "Option::is_none")]
+    pub material_ref: Option<String>,
 }
 impl Default for Finish {
     fn default() -> Self {
@@ -605,6 +609,7 @@ impl Default for Finish {
             wind: None,
             wetness: 1.,
             load_early: false,
+            material_ref: None,
         }
     }
 }
@@ -636,3 +641,29 @@ pub struct Imported {
 
 #[cfg(all(test, feature = "cook"))]
 mod tests;
+
+#[cfg(test)]
+mod finish_material_ref_tests {
+    use super::*;
+
+    #[test]
+    fn finish_material_ref_omitted_when_none_and_roundtrips_as_camel_case() {
+        let bare = Finish::default();
+        assert!(bare.is_default());
+        let bare_json = serde_json::to_string(&bare).unwrap();
+        assert!(!bare_json.contains("materialRef"), "{bare_json}");
+        let parsed: Finish = serde_json::from_str(&bare_json).unwrap();
+        assert_eq!(parsed, bare);
+        assert_eq!(parsed.material_ref, None);
+
+        let with_ref = Finish {
+            material_ref: Some("chrome_inst".into()),
+            ..Default::default()
+        };
+        assert!(!with_ref.is_default());
+        let ref_json = serde_json::to_string(&with_ref).unwrap();
+        assert!(ref_json.contains("\"materialRef\":\"chrome_inst\""), "{ref_json}");
+        let parsed_ref: Finish = serde_json::from_str(&ref_json).unwrap();
+        assert_eq!(parsed_ref, with_ref);
+    }
+}

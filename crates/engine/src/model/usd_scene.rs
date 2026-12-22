@@ -1932,7 +1932,7 @@ impl<'a> Scene<'a> {
                 indices: part.indices,
                 node: Some(item.node),
                 skin,
-                material: look.finish,
+                material: look.finish.clone(),
                 material_name: look.material_name.clone(),
             })?;
         }
