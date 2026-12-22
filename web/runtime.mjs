@@ -437,6 +437,12 @@ function earlyMaterials(){
   }
   return {ready,total,...(failed&&{failed})}
 }
+// Whether a base map in nextMaterial's first tier is still waiting.
+function awaitingVisibleBase(){
+  if(!materialRequests.some(l=>!l.extra))return false
+  const coverage=renderer.materialDemand?.()
+  return materialRequests.some(l=>!l.extra&&(l.early||!(l.flags&32)||coverage?.[l.slot]>0))
+}
 // Mobile is Compact's content (256 px materials, no extra detail or photographed
 // sky) with smaller renderer targets. Standard and Compact pass no tier, so
 // their Renderer.connect call is the same as before the Mobile tier existed.
@@ -604,8 +610,9 @@ function stream(earlyOnly=false) {
       .catch(e=>{if(job===loadGeneration)backgroundError(e)})
       .finally(()=>activeLoads--)
   }
-  // Virtual tiles follow the base maps, which stand in for them meanwhile.
-  if(renderer.virtualRequests&&!materialRequests.some(m=>!m.extra)){
+  // Virtual tiles follow the visible base maps, which stand in for them
+  // meanwhile. Offscreen base maps and extra detail stream beside them.
+  if(renderer.virtualRequests&&!awaitingVisibleBase()){
     const page=virtualPages.take()
     if(page)try{renderer.virtualTiles(page.slot,page.packet)}catch(e){
       recordDetailFailure(`virtual:${page.slot}`,{kind:'virtual',id:page.slot,name:`virtual-${page.slot}`,url:'',reason:message(e)},'Virtual material tiles unavailable. Keeping the resident maps.')

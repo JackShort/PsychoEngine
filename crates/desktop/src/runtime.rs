@@ -2048,6 +2048,21 @@ impl Runtime {
         }
         best.map(|i| self.requests.remove(i))
     }
+    /// Whether a base map in `next_material`'s first tier is still waiting.
+    fn awaiting_visible_base(&self) -> bool {
+        const MODEL: u32 = 32;
+        if !self.requests.iter().any(|l| !l.extra) {
+            return false;
+        }
+        let coverage = match &self.view {
+            Some(View::Spatial(r)) => r.material_demand(),
+            _ => vec![],
+        };
+        self.requests.iter().any(|l| {
+            let seen = || coverage.get(l.slot as usize).is_some_and(|c| *c > 0.);
+            !l.extra && (l.early || l.flags & MODEL == 0 || seen())
+        })
+    }
     fn load(&mut self, name: String, kind: Loaded) {
         self.active += 1;
         let tx = self.tx.clone();
@@ -2238,8 +2253,9 @@ impl Runtime {
             let name = format!("{}background.sky", self.level_prefix);
             self.load(name, Loaded::Background);
         }
-        // Virtual tiles follow the base maps, which stand in for them meanwhile.
-        if !self.requests.iter().any(|r| !r.extra) {
+        // Virtual tiles follow the visible base maps, which stand in for them
+        // meanwhile. Offscreen base maps and extra detail stream beside them.
+        if !self.awaiting_visible_base() {
             self.stream_virtual();
         }
         // An evicted hierarchy page, or one refused room, may be fetched again.
