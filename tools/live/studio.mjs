@@ -1106,7 +1106,10 @@ export function installStudio() {
         xrayBtn.classList.toggle('on', st.xray)
         historyBtn.classList.toggle('on', st.historyOpen)
         for (const [ov, b] of ovBtns) b.classList.toggle('on', st.overlays.includes(ov))
-        for (const [m, b] of modeBtns) b.classList.toggle('on', st.viewMode === m)
+        for (const [m, b] of modeBtns) {
+          b.classList.toggle('on', st.viewMode === m)
+          b.textContent = st.viewMode === m && st.viewCompiling ? m + ' (compiling…)' : m
+        }
         const h = st.hover
         if (h?.hit) {
           const xyz = h.worldPos ? h.worldPos.map(v => Number(v).toFixed(2)).join(', ') : '-'

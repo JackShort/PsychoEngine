@@ -167,6 +167,25 @@ impl Overlay {
             elapsed: 0.,
         })
     }
+    /// Whether this interface draws a planar world rather than over a scene.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn planar(&self) -> bool {
+        self.plane.is_some()
+    }
+    /// Take the next frame's model, viewport and events.
+    pub(crate) fn frame(&mut self, data: &str) -> JsResult<()> {
+        let f: Frame = world::parse_json(data).map_err(err)?;
+        if !f.model.is_object() || f.events.len() + self.events.len() > 128 {
+            return Err(err("invalid UI frame"));
+        }
+        self.events.extend(f.events);
+        self.time = f.time_ms;
+        self.viewport = f.viewport;
+        self.model = f.model;
+        self.diegetic = f.diegetic;
+        self.has_input = true;
+        Ok(())
+    }
     pub fn report(&self) -> Value {
         json!({"pass":"interface","gpuBytes":self.memory(),"cpuMs":self.elapsed,"draw":self.atlas.report(),"package":self.surface.package.digest,
           "projection":self.projection,"sceneDepthOffset":self.depth_offset,
@@ -666,18 +685,7 @@ macro_rules! interface_api {
                 Ok(info.to_string())
             }
             pub fn interface_frame(&mut self, data: &str) -> JsResult<()> {
-                let layer = self.overlay.as_mut().ok_or_else(|| err("no UI loaded"))?;
-                let f: Frame = world::parse_json(data).map_err(err)?;
-                if !f.model.is_object() || f.events.len() + layer.events.len() > 128 {
-                    return Err(err("invalid UI frame"));
-                }
-                layer.events.extend(f.events);
-                layer.time = f.time_ms;
-                layer.viewport = f.viewport;
-                layer.model = f.model;
-                layer.diegetic = f.diegetic;
-                layer.has_input = true;
-                Ok(())
+                self.overlay.as_mut().ok_or_else(|| err("no UI loaded"))?.frame(data)
             }
             /// Fast-path frame update when platform `model`, `viewport`,
             /// `diegetic` are unchanged and `events` is empty.

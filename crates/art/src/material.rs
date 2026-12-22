@@ -184,53 +184,99 @@ pub fn downsample(data:&mut Vec<u8>,n:usize,linearize:bool){
     }}
     data.truncate(dst*dst*4);
 }
+/// Edge of the colour copy that an encoded pyramid carries for indirect light.
+pub const ALBEDO_EDGE:u32=32;
 /// Local worker transfer with explicit format, byte counts and a complete mip pyramid.
-/// This representation is never sent over the wire.
-pub fn prepare(raw:&[u8])->Result<Vec<u8>,String>{
+/// This representation is never sent over the wire. `format` is the renderer's,
+/// so that uploading is a copy: an encoded pyramid is `MLB1`, one of plain
+/// texels `MLV1`.
+/// With `limit` it leaves out the levels finer than that edge, for a texture
+/// pool that has no room for the whole of it.
+pub fn prepare(raw:&[u8],format:block::Format,limit:Option<u32>)->Result<Vec<u8>,String>{
     let layers=parse(raw)?;
     if layers.len()!=1{return Err("expected one streamed tile".into())}
     let tile=layers[0].decode()?;
-    let mut out=Vec::with_capacity(16+11*tile.edge.pow(2)as usize);
-    out.extend_from_slice(b"MLV1");
-    for i in [tile.slot,tile.edge,tile.flags]{out.extend_from_slice(&i.to_le_bytes())}
-    let total=(0..=tile.edge.ilog2()).map(|i|4*(tile.edge>>i).pow(2)as usize).sum::<usize>();
-    out.resize(16+total*2,0);
-    let mut offset=16;
-    tile.levels(|_,color,response|{
-        let end=offset+color.len();
-        out[offset..end].copy_from_slice(color);
-        out[offset+total..end+total].copy_from_slice(response);
+    let edge=limit.map_or(tile.edge,|n|n.min(tile.edge));
+    if edge<tile.edge&&!detail::DETAIL_EDGES.contains(&edge){return Err("expected 1024 or 2048 material detail".into())}
+    let total=pyramid_bytes(format,edge);
+    let albedo=if format.compressed(){4*edge.min(ALBEDO_EDGE).pow(2)as usize}else{0};
+    let mut out=Vec::with_capacity(20+2*total+albedo);
+    out.extend_from_slice(if format.compressed(){b"MLB1"}else{b"MLV1"});
+    for i in [tile.slot,edge,tile.flags]{out.extend_from_slice(&i.to_le_bytes())}
+    if format.compressed(){out.extend_from_slice(&tiled::format_code(format).to_le_bytes())}
+    let mut offset=out.len();
+    out.resize(offset+2*total+albedo,0);
+    tile.levels(|n,color,response|{
+        if n>edge{return}
+        let end=offset+format.bytes(n,n);
+        for (map,at) in [(color,offset),(response,offset+total)]{
+            let to=&mut out[at..at+end-offset];
+            match format.encode(map,n,n){
+                Some(blocks)=>to.copy_from_slice(&blocks),
+                None=>to.copy_from_slice(map),
+            }
+        }
+        if albedo>0&&n==edge.min(ALBEDO_EDGE){
+            let at=out.len()-albedo;
+            out[at..].copy_from_slice(color);
+        }
         offset=end;
     });
     Ok(out)
 }
-/// The same packet without the levels finer than `edge`, for a texture pool
-/// that has no room for the whole of it.
-pub fn prepare_at(raw:&[u8],edge:u32)->Result<Vec<u8>,String>{
-    let full=prepare(raw)?;
-    let (slot,own,flags,data)=pyramid(&full)?;
-    if edge>=own{return Ok(full)}
-    if !detail::DETAIL_EDGES.contains(&edge){return Err("expected 1024 or 2048 material detail".into())}
-    let bytes=|n:u32|(0..=n.ilog2()).map(|i|4*((n>>i) as usize).pow(2)).sum::<usize>();
-    let (total,kept)=(bytes(own),bytes(edge));
-    let mut out=Vec::with_capacity(16+2*kept);
-    out.extend_from_slice(b"MLV1");
-    for i in [slot,edge,flags]{out.extend_from_slice(&i.to_le_bytes())}
-    for map in 0..2{out.extend_from_slice(&data[(map+1)*total-kept..(map+1)*total])}
-    Ok(out)
+/// Bytes of one map with all its mips.
+fn pyramid_bytes(format:block::Format,edge:u32)->usize{
+    (0..=edge.ilog2()).map(|i|format.bytes(edge>>i,edge>>i)).sum()
 }
-pub fn pyramid(raw:&[u8])->Result<(u32,u32,u32,&[u8]),String>{
-    let (slot,edge,flags)=pyramid_header(raw,raw.len())?;
-    Ok((slot,edge,flags,&raw[16..]))
+/// What `prepare` returned, checked. The colour levels come first, largest to
+/// smallest, then the response levels.
+pub struct Prepared<'a>{pub head:PreparedHeader,pub levels:&'a [u8],albedo:&'a [u8]}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct PreparedHeader{
+    pub slot:u32,pub edge:u32,pub flags:u32,pub format:block::Format,
+    /// Where the levels start and end in the packet.
+    pub start:usize,pub end:usize,
+}
+pub fn is_prepared(raw:&[u8])->bool{raw.starts_with(b"MLV1")||raw.starts_with(b"MLB1")}
+pub fn prepared(raw:&[u8])->Result<Prepared<'_>,String>{
+    let head=prepared_header(raw,raw.len())?;
+    Ok(Prepared{head,levels:&raw[head.start..head.end],albedo:&raw[head.end..]})
 }
 /// The upload worker can validate a complete JS-owned packet without
 /// copying its entire payload into the presentation instance of Wasm.
-pub fn pyramid_header(raw:&[u8],bytes:usize)->Result<(u32,u32,u32),String>{
-    if raw.len()<16||&raw[..4]!=b"MLV1"{return Err("invalid material upload".into())}
+/// `raw` is the packet or its first `PREPARED_HEADER` bytes.
+pub const PREPARED_HEADER:usize=20;
+pub fn prepared_header(raw:&[u8],bytes:usize)->Result<PreparedHeader,String>{
+    if raw.len()<PREPARED_HEADER||!is_prepared(raw){return Err("invalid material upload".into())}
     let part=|i:usize|u32::from_le_bytes(raw[i*4..(i+1)*4].try_into().unwrap());
     let (slot,edge,flags)=(part(1),part(2),part(3));
     if slot>=MAX_LAYERS as u32||!(EDGES.contains(&edge)||detail::DETAIL_EDGES.contains(&edge))||!valid_flags(flags){return Err("invalid material details".into())}
-    let len=(0..=edge.ilog2()).map(|i|8*(edge>>i).pow(2)).sum::<u32>();
-    if bytes!=16+len as usize{return Err("bad texture pyramid size".into())}
-    Ok((slot,edge,flags))
+    let encoded=&raw[..4]==b"MLB1";
+    let format=if encoded{tiled::format_from(part(4))?}else{block::Format::Rgba8};
+    if encoded!=format.compressed(){return Err("invalid material format".into())}
+    let start=if encoded{20}else{16};
+    let end=start+2*pyramid_bytes(format,edge);
+    if bytes!=end+if encoded{4*edge.min(ALBEDO_EDGE).pow(2)as usize}else{0}{return Err("bad texture pyramid size".into())}
+    Ok(PreparedHeader{slot,edge,flags,format,start,end})
+}
+impl Prepared<'_>{
+    /// Each level's map (0 colour, 1 response), side and bytes.
+    pub fn levels(&self,mut take:impl FnMut(u32,u32,&[u8])){
+        let mut data=self.levels;
+        for map in 0..2{
+            for i in 0..=self.head.edge.ilog2(){
+                let side=self.head.edge>>i;
+                let (level,rest)=data.split_at(self.head.format.bytes(side,side));
+                take(map,side,level);
+                data=rest;
+            }
+        }
+    }
+    /// The colour at `ALBEDO_EDGE`, or whole when the map is smaller.
+    pub fn albedo(&self)->(u32,&[u8]){
+        let side=self.head.edge.min(ALBEDO_EDGE);
+        if self.head.format.compressed(){return (side,self.albedo)}
+        let skip=(0..).map(|i|self.head.edge>>i).take_while(|n|*n>side).map(|n|4*(n*n)as usize).sum::<usize>();
+        (side,&self.levels[skip..skip+4*(side*side)as usize])
+    }
 }

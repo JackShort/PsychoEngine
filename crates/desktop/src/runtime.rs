@@ -5,7 +5,7 @@
 use crate::bundle::{Bundle, Res};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
-use player::{CameraController, Game, Packet, PlanarRenderer, Renderer};
+use player::{CameraController, Game, Opening, Packet, PlanarRenderer, Renderer};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -195,6 +195,19 @@ struct MaterialRequest {
     early: bool,
 }
 
+/// Under the loading screen nobody plays, and frames come 30 times a second
+/// at most. One upload a frame, the rule during play, left most of each frame
+/// idle and made the wait a count of frames. Upload for this long instead.
+const STARTUP_UPLOADS: std::time::Duration = std::time::Duration::from_millis(12);
+/// Reads at once, and the decoded bytes they may hold. That is several 1K
+/// pairs, but still one 2K pair at a time.
+const STARTUP_READS: usize = 4;
+/// How long a frame during play may go on uploading maps whose blocks are
+/// ready, and how many are read at once.
+const PLAY_UPLOADS: std::time::Duration = std::time::Duration::from_millis(2);
+const PLAY_READS: usize = 3;
+const STARTUP_BYTES: usize = 64 << 20;
+
 /// A single startup barrier, independent of simulation time. The target is
 /// the profile's final conventional mip pyramid, not just a completed read:
 /// preparing a packet and uploading its last row can be many frames apart.
@@ -236,6 +249,15 @@ impl Startup {
         self.update(resident);
     }
 
+    /// Count the layers for the loading screen before a renderer exists.
+    /// Only a renderer can say that none of them is missing.
+    fn expect(&mut self, layers: &[(u32, u32, u32, bool)], compact: bool) {
+        if !self.done {
+            self.queue(layers, compact, &[]);
+            self.done = false;
+        }
+    }
+
     fn update(&mut self, resident: &[u32]) {
         let before = self.pending.len();
         self.pending.retain(|&slot, edge| {
@@ -267,6 +289,19 @@ impl Startup {
     fn next(requests: &[MaterialRequest], allow_extra: bool) -> Option<usize> {
         // All base requests precede the detail requests in queue_materials.
         requests.iter().position(|r| r.early && (!r.extra || allow_extra))
+    }
+
+    /// The next request to read, given how many reads are running and the
+    /// edges of the maps being read or waiting for their upload.
+    fn start(requests: &[MaterialRequest], active: usize, edges: &[u32]) -> Option<usize> {
+        if active >= STARTUP_READS {
+            return None;
+        }
+        // Two maps of RGBA8 with their mips, as `prepare_tile` returns them.
+        let bytes = |edge: u32| edge as usize * edge as usize * 32 / 3;
+        let index = Self::next(requests, edges.iter().all(|&edge| edge > 512))?;
+        let held: usize = edges.iter().map(|&edge| bytes(edge)).sum();
+        (edges.is_empty() || held + bytes(requests[index].edge) <= STARTUP_BYTES).then_some(index)
     }
 
     fn unavailable(&mut self, slot: u32, edge: u32) {
@@ -301,6 +336,9 @@ impl Startup {
 #[derive(Default)]
 struct Launch {
     ends: Vec<(&'static str, f64)>,
+    /// When the loading screen first appeared, if the pipelines took long
+    /// enough to need one.
+    loading: Option<f64>,
     done: bool,
 }
 impl Launch {
@@ -322,8 +360,16 @@ impl Launch {
             stages.insert(stage.into(), json!(crate::input::round3(at - from)));
             from = at;
         }
-        json!({"firstFrameMs":self.done.then_some(crate::input::round3(from)),"stagesMs":stages})
+        json!({"loadingFrameMs":self.loading.map(crate::input::round3),"firstFrameMs":self.done.then_some(crate::input::round3(from)),"stagesMs":stages})
     }
+}
+
+/// Whether `prepare_tile` made this packet, and whether it holds blocks.
+fn prepared(packet: &[u8]) -> bool {
+    packet.starts_with(b"MLV1") || encoded(packet)
+}
+fn encoded(packet: &[u8]) -> bool {
+    packet.starts_with(b"MLB1")
 }
 
 enum Loaded {
@@ -1640,6 +1686,8 @@ pub struct Runtime {
     pub source: Value,
     pub game: Game,
     pub view: Option<View>,
+    /// The next renderer, while its pipelines compile.
+    opening: Option<Opening>,
     scenery: Value,
     scenery_text: String,
     base: Vec<u8>,
@@ -1700,6 +1748,8 @@ pub struct Runtime {
     virtual_pages: VirtualPageStream,
     background: bool,
     active: usize,
+    /// Edges of the material maps among the active reads.
+    reading: Vec<(u32, u32)>,
     tx: Sender<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     rx: Receiver<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     events: Vec<Event>,
@@ -1812,6 +1862,7 @@ impl Runtime {
             source,
             game,
             view: None,
+            opening: None,
             carry: 0.,
             control_key: None,
             cut_tick: -1,
@@ -1845,6 +1896,7 @@ impl Runtime {
             virtual_pages: VirtualPageStream::default(),
             background: false,
             active: 0,
+            reading: vec![],
             tx,
             rx,
             events: vec![],
@@ -1905,13 +1957,13 @@ impl Runtime {
             "Preparing lighting"
         });
         this.launch.end("world", player::timestamp());
-        this.connect()?;
-        if let Some(View::Spatial(r)) = &this.view {
-            let [device, pipelines] = r.opened();
-            this.launch.end("device", device);
-            this.launch.end("pipelines", pipelines);
+        this.begin()?;
+        // A window keeps answering while its pipelines compile, and `frame`
+        // finishes the renderer. A script counts frames, so it waits here, also
+        // for the next graphics backend when one fails.
+        if planar || render_when_occluded {
+            while !this.complete(None)? {}
         }
-        this.launch.end("scene", player::timestamp());
         Ok((this, world))
     }
     /// How long each part of the launch took, before the first frame.
@@ -2004,51 +2056,82 @@ impl Runtime {
     /// Create the device and every resident resource. Also used after a
     /// lost device and when the quality profile changes.
     pub fn connect(&mut self) -> Res<()> {
-        self.next_generation();
-        self.held.clear();
-        self.failed.clear();
         let restore = match (&self.interface, &self.view) {
             (Some(_), Some(view)) => Some(view.interface_snapshot()),
             _ => None,
         };
+        self.begin()?;
+        while !self.complete(restore.clone())? {}
+        Ok(())
+    }
+    /// Create the device and leave the pipelines compiling.
+    fn begin(&mut self) -> Res<()> {
+        self.next_generation();
+        self.held.clear();
+        self.failed.clear();
         self.arm = None;
         self.arm_active = false;
         // Release the old surface before another one is made for the window.
         self.view = None;
-        let s = self.size;
-        let mut next = if self.planar {
+        self.opening = None;
+        if self.planar {
             // A flat scene needs little of the card, whichever it is.
             self.compact = self.quality.compact();
             self.tier = if self.compact { "compact" } else { "standard" };
-            View::Planar(PlanarRenderer::open(
+            return Ok(());
+        }
+        let s = self.size;
+        let opening = Renderer::begin(
+            self.window.clone(),
+            &self.game,
+            &self.scenery_text,
+            false,
+            s.width,
+            s.height,
+            s.scale as f32,
+            true,
+            Some([s.resolve_width, s.resolve_height]),
+            Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
+            // Only a game with a startup gate knows the loading phase.
+            self.interface.as_deref().filter(|_| self.startup.is_some()),
+        )?;
+        self.tier = opening.tier_name();
+        self.compact = matches!(self.tier, "compact" | "mobile");
+        self.opening = Some(opening);
+        let layers = self.layers();
+        if let Some(startup) = &mut self.startup {
+            startup.expect(&layers, self.compact);
+        }
+        Ok(())
+    }
+    /// Wait for the pipelines, then create the renderer and its resources.
+    /// `Ok(false)` when the graphics backend failed and another one has begun.
+    fn complete(&mut self, restore: Option<String>) -> Res<bool> {
+        let s = self.size;
+        let mut next = match self.opening.take() {
+            Some(opening) => {
+                let Some(r) = opening.finish(&self.game, self.base.clone(), self.humans.clone(), self.horses.clone())? else {
+                    self.begin()?;
+                    return Ok(false);
+                };
+                let [device, pipelines] = r.opened();
+                self.launch.end("device", device);
+                self.launch.end("pipelines", pipelines);
+                View::Spatial(r)
+            }
+            None => View::Planar(PlanarRenderer::open(
                 self.window.clone(),
                 self.compact,
                 s.width,
                 s.height,
-            )?)
-        } else {
-            let r = Renderer::open(
-                self.window.clone(),
-                &self.game,
-                &self.scenery_text,
-                &self.base,
-                &self.humans,
-                &self.horses,
-                false,
-                s.width,
-                s.height,
-                s.scale as f32,
-                true,
-                Some([s.resolve_width, s.resolve_height]),
-                Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
-            )?;
-            self.tier = r.tier_name();
-            self.compact = matches!(self.tier, "compact" | "mobile");
-            View::Spatial(r)
+            )?),
         };
         both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {
-            next.interface_load(pack)?;
+            // The one that drew the loading screen carries on.
+            if !next.spatial().is_some_and(|r| r.has_interface()) {
+                next.interface_load(pack)?;
+            }
             // A host drawing just the scene never submitted a UI model.
             if let Some(saved) = restore.filter(|s| !parse(s)["model"].is_null()) {
                 next.interface_restore(&saved)?;
@@ -2070,7 +2153,50 @@ impl Runtime {
         self.view = Some(next);
         self.held.insert(0);
         self.must_refresh = true;
+        self.launch.end("scene", player::timestamp());
+        Ok(true)
+    }
+    /// Whether the pipelines are still compiling, so that nothing is playable.
+    pub fn opening(&self) -> bool {
+        self.opening.is_some()
+    }
+    /// Whether the game cannot be played yet: its pipelines are compiling or
+    /// its menu waits for materials.
+    pub fn loading(&self) -> bool {
+        self.opening() || self.startup.as_ref().is_some_and(Startup::waiting)
+    }
+    /// Carry on with that while nothing can be drawn. The deadline for the
+    /// materials still counts from the first frame that somebody could see.
+    pub fn load_unseen(&mut self) -> Res<()> {
+        if self.suspended {
+            return Ok(());
+        }
+        if self.opening.as_ref().is_some_and(|o| o.ready()) {
+            self.complete(None)?;
+        }
+        if self.view.is_some() && self.startup.as_ref().is_some_and(Startup::waiting) {
+            self.stream();
+            if let (Some(startup), Some(View::Spatial(r))) = (&mut self.startup, &self.view) {
+                startup.update(&r.resident_materials());
+                r.flush();
+            }
+        }
         Ok(())
+    }
+    /// Draw the loading screen while the pipelines compile, then create the
+    /// renderer. Returns whether there is one.
+    fn open_frame(&mut self, size: Size, interface: Option<&Value>) -> Res<bool> {
+        self.resize(size);
+        let Some(opening) = &mut self.opening else {
+            return Ok(self.view.is_some());
+        };
+        if opening.ready() {
+            return self.complete(None);
+        }
+        if opening.draw(&self.game, interface.map(Value::to_string).as_deref())? {
+            self.launch.loading.get_or_insert_with(player::timestamp);
+        }
+        Ok(false)
     }
     /// Present in another output mode: a new surface configuration and
     /// pipelines, so it reconnects as a profile change does.
@@ -2124,6 +2250,22 @@ impl Runtime {
             Err(_) => false,
         }
     }
+    /// Slot, flags, detail edge and early mark of each material.
+    fn layers(&self) -> Vec<(u32, u32, u32, bool)> {
+        self.scenery["materials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| {
+                Some((
+                    l["slot"].as_u64()? as u32,
+                    l["flags"].as_u64().unwrap_or(0) as u32,
+                    l["detailEdge"].as_u64().unwrap_or(0) as u32,
+                    l["loadEarly"].as_bool().unwrap_or(false),
+                ))
+            })
+            .collect()
+    }
     fn queue_materials(&mut self, resident: Option<Vec<u32>>) {
         let edge = if self.compact { 256 } else { 512 };
         let have = |slot: u32| {
@@ -2139,19 +2281,7 @@ impl Runtime {
         self.background = self.sky.as_ref().is_some_and(|s| !s.is_empty())
             && !self.compact
             && self.scenery["backgroundWidth"].as_f64().is_some_and(|w| w != 0.);
-        let layers: Vec<(u32, u32, u32, bool)> = self.scenery["materials"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| {
-                Some((
-                    l["slot"].as_u64()? as u32,
-                    l["flags"].as_u64().unwrap_or(0) as u32,
-                    l["detailEdge"].as_u64().unwrap_or(0) as u32,
-                    l["loadEarly"].as_bool().unwrap_or(false),
-                ))
-            })
-            .collect();
+        let layers = self.layers();
         if let Some(startup) = &mut self.startup {
             startup.queue(&layers, self.compact, resident.as_deref().unwrap_or_default());
         }
@@ -2239,37 +2369,37 @@ impl Runtime {
     /// Reconsider outstanding layers at dispatch, after the actual camera
     /// and poses have been submitted.
     fn next_material(&mut self, allow_extra: bool) -> Option<MaterialRequest> {
-        if self.startup.as_ref().is_some_and(Startup::waiting) {
-            let index = Startup::next(&self.requests, allow_extra)?;
-            return Some(self.requests.remove(index));
-        }
         let coverage = self
             .view
             .as_mut()
             .and_then(View::spatial)
             .map(|r| r.material_demand())
             .unwrap_or_default();
+        let reading_extra = self.reading.iter().any(|r| r.1 > 512);
+        let staged = self.complete.iter().filter(|i| i.id < 0 && i.edge <= 512).map(|i| (-1 - i.id) as u32);
+        let bases: Vec<u32> = self.reading.iter().filter(|r| r.1 <= 512).map(|r| r.0).chain(staged).collect();
+        Self::pick(&self.requests, &coverage, allow_extra, reading_extra, &bases).map(|i| self.requests.remove(i))
+    }
+    /// `bases` are the slots whose base map is on its way. Detail follows it,
+    /// so that it never replaces its own detail.
+    fn pick(requests: &[MaterialRequest], coverage: &[f32], allow_extra: bool, reading_extra: bool, bases: &[u32]) -> Option<usize> {
         const MODEL: u32 = 32;
         const FUR: u32 = 8;
         const ARMOUR: u32 = 16;
         const LEAVES: u32 = 2;
-        let pending: HashSet<u32> = self
-            .requests
+        let seen = |slot: u32| coverage.get(slot as usize).copied().unwrap_or(0.) as f64;
+        let pending: HashSet<u32> = requests
             .iter()
             .filter(|l| !l.extra)
             .map(|l| l.slot)
             .collect();
         let (mut best, mut tier, mut score, mut tie) = (None::<usize>, -1i32, -1f64, -1i32);
-        for (i, layer) in self.requests.iter().enumerate() {
-            if layer.extra && (!allow_extra || pending.contains(&layer.slot)) {
+        for (i, layer) in requests.iter().enumerate() {
+            if layer.extra && (!allow_extra || pending.contains(&layer.slot) || bases.contains(&layer.slot)) {
                 continue;
             }
             // `loadEarly` counts as filling the screen before its model is drawn.
-            let projected = if layer.early {
-                1.
-            } else {
-                coverage.get(layer.slot as usize).copied().unwrap_or(0.) as f64
-            };
+            let projected = if layer.early { 1. } else { seen(layer.slot) };
             let shared = layer.flags & MODEL == 0;
             let area = if shared { projected.max(1. / 64.) } else { projected };
             let layer_tier = if layer.extra {
@@ -2296,13 +2426,36 @@ impl Runtime {
                 (best, tier, score, tie) = (Some(i), layer_tier, area, category);
             }
         }
-        // Detail starts on an idle queue. Let it drain for hinted detail instead
-        // of refilling it with offscreen base layers.
-        let waiting = |l: &MaterialRequest| l.early && l.extra && !pending.contains(&l.slot);
-        if !allow_extra && tier < 2 && self.requests.iter().any(waiting) {
+        // Detail starts on an idle queue. Let it drain for hinted or visible
+        // detail instead of refilling it with offscreen base layers. One of
+        // those may still use the time another detail map takes to read.
+        let waiting = |l: &MaterialRequest| l.extra && (l.early || seen(l.slot) > 0.) && !pending.contains(&l.slot);
+        if !allow_extra && !reading_extra && tier < 2 && requests.iter().any(waiting) {
             return None;
         }
-        best.map(|i| self.requests.remove(i))
+        best
+    }
+    /// Start reading the next early layers. Base maps go first, and detail
+    /// waits for the last of them, so none can replace its own detail.
+    fn start_early(&mut self) {
+        self.follow_goals();
+        loop {
+            let staged = self.complete.iter().map(|i| i.edge);
+            let edges: Vec<u32> = self.reading.iter().map(|r| r.1).chain(staged).collect();
+            let Some(index) = Startup::start(&self.requests, self.active, &edges) else {
+                return;
+            };
+            let request = self.requests.remove(index);
+            self.load_material(request);
+        }
+    }
+    fn load_material(&mut self, MaterialRequest { slot, edge, file, extra, .. }: MaterialRequest) {
+        let name = format!("{}materials/{slot}-{file}.mat", self.level_prefix);
+        if extra {
+            self.detail_jobs.insert(slot);
+        }
+        self.reading.push((slot, edge));
+        self.load(name, Loaded::Material { slot, edge, file, extra });
     }
     /// Whether a base map in `next_material`'s first tier is still waiting.
     fn awaiting_visible_base(&self) -> bool {
@@ -2319,18 +2472,27 @@ impl Runtime {
             !l.extra && (l.early || l.flags & MODEL == 0 || seen())
         })
     }
+    /// Zero when the graphics card takes no block format.
+    fn block_format(&self) -> u32 {
+        match &self.view {
+            Some(View::Spatial(r)) => r.virtual_format(),
+            _ => 0,
+        }
+    }
     fn load(&mut self, name: String, kind: Loaded) {
         self.active += 1;
         let tx = self.tx.clone();
         let generation = self.generation;
         let job = self.bundle.job(&name);
+        let format = self.block_format();
         std::thread::spawn(move || {
             let result = job.and_then(|(reader, name, pin)| {
                 let bytes = reader.read(&name, &pin)?;
-                // Decompress textures and build mips off the presentation thread.
+                // Decompress textures, build mips and encode blocks off the
+                // presentation thread.
                 match kind {
                     Loaded::Material { edge, file, .. } => {
-                        player::prepare_tile(&bytes, (edge < file).then_some(edge))
+                        player::prepare_tile(&bytes, format, (edge < file).then_some(edge))
                     }
                     Loaded::Background => player::prepare_background(&bytes),
                     Loaded::Page(_) => Ok(bytes),
@@ -2403,6 +2565,11 @@ impl Runtime {
                 continue;
             }
             self.active = self.active.saturating_sub(1);
+            if let Loaded::Material { slot, edge, .. } = kind
+                && let Some(i) = self.reading.iter().position(|r| *r == (slot, edge))
+            {
+                self.reading.swap_remove(i);
+            }
             if generation != self.generation {
                 continue;
             }
@@ -2456,71 +2623,103 @@ impl Runtime {
             }
         }
     }
+    /// Hand the oldest finished read, or its next rows, to the renderer.
+    /// Returns whether there was one.
+    fn upload(&mut self) -> bool {
+        let Some(View::Spatial(r)) = &mut self.view else {
+            return false;
+        };
+        let Some(mut item) = self.complete.pop_front() else {
+            return false;
+        };
+        let p = &item.packet;
+        let applied = if item.background {
+            r.background_slice(p, item.offset)
+        } else if item.id >= 0 {
+            r.page(item.id as u32, p).map(|_| 0)
+        } else if item.edge > 512 && prepared(p) {
+            // Keep one prepared packet and yield to ready mesh pages
+            // between bounded whole-row uploads.
+            r.material_slice((-1 - item.id) as u32, item.edge, p, item.offset)
+        } else {
+            r.materials(p).map(|_| 0) // Conventional maps or MAT1 fallback.
+        };
+        if item.edge > 512 && !matches!(applied, Ok(1..)) {
+            let slot = (-1 - item.id) as u32;
+            self.detail_jobs.remove(&slot);
+            if applied.is_err() {
+                self.detail_failed.insert(slot);
+            }
+        }
+        match applied {
+            Ok(0) => {}
+            Ok(offset) => {
+                item.offset = offset;
+                // The renderer takes one map's rows at a time.
+                let sliced = |i: &Item| !i.background && i.id < 0 && i.edge > 512;
+                if sliced(&item) && self.complete.iter().any(sliced) {
+                    self.complete.push_front(item);
+                } else {
+                    self.complete.push_back(item);
+                }
+            }
+            Err(e) if item.background => {
+                self.notice("Extra sky detail unavailable. Keeping the base sky.", e)
+            }
+            Err(e) => {
+                self.failed.insert(item.id);
+                if item.id < 0 && let Some(startup) = &mut self.startup {
+                    startup.unavailable((-1 - item.id) as u32, item.edge);
+                }
+                self.notice("Detail unavailable. Keeping distant scenery.", e);
+            }
+        }
+        true
+    }
     fn stream(&mut self) {
         self.collect();
         let Some(View::Spatial(_)) = &self.view else {
             return;
         };
-        if let Some(mut item) = self.complete.pop_front() {
-            let Some(View::Spatial(r)) = &mut self.view else {
-                return;
-            };
-            let p = &item.packet;
-            let applied = if item.background {
-                r.background_slice(p, item.offset)
-            } else if item.id >= 0 {
-                r.page(item.id as u32, p).map(|_| 0)
-            } else if item.edge > 512 && p.len() > 4 && p[..4] == *b"MLV1" {
-                // Keep one prepared packet and yield to ready mesh pages
-                // between bounded whole-row uploads.
-                r.material_slice((-1 - item.id) as u32, item.edge, p, item.offset)
-            } else {
-                r.materials(p).map(|_| 0) // Conventional maps or MAT1 fallback.
-            };
-            if item.edge > 512 && !matches!(applied, Ok(1..)) {
-                let slot = (-1 - item.id) as u32;
-                self.detail_jobs.remove(&slot);
-                if applied.is_err() {
-                    self.detail_failed.insert(slot);
-                }
-            }
-            match applied {
-                Ok(0) => {}
-                Ok(offset) => {
-                    item.offset = offset;
-                    self.complete.push_back(item);
-                }
-                Err(e) if item.background => {
-                    self.notice("Extra sky detail unavailable. Keeping the base sky.", e)
-                }
-                Err(e) => {
-                    self.failed.insert(item.id);
-                    if item.id < 0 && let Some(startup) = &mut self.startup {
-                        startup.unavailable((-1 - item.id) as u32, item.edge);
-                    }
-                    self.notice("Detail unavailable. Keeping distant scenery.", e);
-                }
-            }
-        }
-        // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
-        // stream first and keep at most one large decoded packet in flight.
-        self.follow_goals();
-        if !self.requests.is_empty() && self.active < 2 && self.complete.len() < 2 {
-            let allow_extra = self.active == 0 && self.complete.is_empty();
-            if let Some(MaterialRequest { slot, edge, file, extra, .. }) = self.next_material(allow_extra)
-            {
-                let name = format!("{}materials/{slot}-{file}.mat", self.level_prefix);
-                if extra {
-                    self.detail_jobs.insert(slot);
-                }
-                self.load(name, Loaded::Material { slot, edge, file, extra });
-            }
-        }
-        // Leave room for the next large priority upload. Otherwise the mesh
-        // and background jobs can indefinitely prevent an idle queue.
+        // Leave bandwidth and memory to the maps the menu waits for.
         if self.startup.as_ref().is_some_and(Startup::waiting) {
-            return;
+            let begin = Instant::now();
+            loop {
+                let more = self.upload();
+                self.start_early();
+                if !more || begin.elapsed() >= STARTUP_UPLOADS {
+                    return;
+                }
+                self.collect();
+            }
         }
+        self.follow_goals();
+        // One upload a frame, and more while the next is only a copy.
+        let begin = Instant::now();
+        while self.upload() && begin.elapsed() < PLAY_UPLOADS && self.complete.front().is_some_and(|i| encoded(&i.packet)) {}
+        // A graphics card without block formats takes a 2048 pair as 42.7 MiB
+        // with mips. Then one map starts a frame, detail waits for an idle
+        // queue, and at most one large packet is in flight. In blocks a pair
+        // is a quarter of that, so only the reads are bounded.
+        let blocks = self.block_format() != 0;
+        let reads = if blocks { PLAY_READS } else { 2 };
+        while !self.requests.is_empty() && self.active < reads && self.complete.len() < reads {
+            let allow_extra = if blocks {
+                let mut detail = self.reading.iter().filter(|r| r.1 > 512);
+                detail.next().is_none_or(|r| r.1 < 2048) && detail.next().is_none()
+            } else {
+                self.active == 0 && self.complete.is_empty()
+            };
+            let Some(request) = self.next_material(allow_extra) else {
+                break;
+            };
+            self.load_material(request);
+            if !blocks {
+                break;
+            }
+        }
+        // Materials leave one more read for mesh pages.
+        let reads = if blocks { PLAY_READS + 1 } else { 2 };
         if self.background && self.requests.is_empty() && self.active == 0 && self.complete.is_empty() {
             self.background = false;
             let name = format!("{}background.sky", self.level_prefix);
@@ -2537,7 +2736,7 @@ impl Runtime {
                 self.held.remove(&id);
             }
         }
-        if self.active >= 2 {
+        if self.active >= reads {
             return;
         }
         let wanted = match &self.view {
@@ -2545,8 +2744,8 @@ impl Runtime {
             _ => return,
         };
         for id in wanted {
-            // At most one staged packet and two additional page jobs.
-            if self.active >= 2 || self.active + self.complete.len() >= 3 {
+            // At most one staged packet beside the running jobs.
+            if self.active >= reads || self.active + self.complete.len() > reads {
                 break;
             }
             if self.held.contains(&id) || self.failed.contains(&(id as i64)) {
@@ -2800,16 +2999,21 @@ impl Runtime {
                 );
             }
             Some(View::Planar(r)) => r.resize(size.width, size.height),
-            None => {}
+            None => {
+                if let Some(opening) = &mut self.opening {
+                    opening.resize(size.width, size.height, size.scale as f32, Some([size.resolve_width, size.resolve_height]));
+                }
+            }
         }
     }
     /// Advance the fixed clock by the elapsed real time, then draw. `None`
     /// means the surface was not available and nothing was presented.
     pub fn frame(&mut self, size: Size, args: FrameArgs) -> Res<Option<FrameOut>> {
-        self.times.begin(args.target_ms);
-        if self.view.is_none() || self.suspended {
+        if self.suspended || (self.view.is_none() && !self.open_frame(size, args.interface.as_ref())?) {
             return Ok(None);
         }
+        // Frames of the loading screen are not measured.
+        self.times.begin(args.target_ms);
         let rate = clamp(args.speed, 0., 2.);
         if rate != 0. && !self.game.ended() {
             self.carry += clamp(args.elapsed, 0., 0.24) * 60. * rate;
@@ -2888,6 +3092,7 @@ impl Runtime {
         let frame = view.frame_number();
         self.times.draw(start, Instant::now(), view.take_handoff(), matches!(drawn, Ok(true)).then_some(frame));
         if !drawn? {
+            self.load_unseen()?;
             return Ok(None);
         }
         if let (Some(feed), Some(renderer)) = (&mut self.cells, view.spatial()) {
@@ -3525,11 +3730,12 @@ mod tests {
         let mut launch = Launch::default();
         launch.end("window", 200.);
         launch.end("files", 350.5);
-        assert_eq!(launch.report(), json!({"firstFrameMs":null,"stagesMs":{"window":200.0,"files":150.5}}));
+        assert_eq!(launch.report(), json!({"loadingFrameMs":null,"firstFrameMs":null,"stagesMs":{"window":200.0,"files":150.5}}));
+        launch.loading = Some(360.);
         launch.presented(400.);
         // A replaced device connects again, long after the launch.
         launch.end("device", 90000.);
-        assert_eq!(launch.report(), json!({"firstFrameMs":400.0,"stagesMs":{"window":200.0,"files":150.5,"firstFrame":49.5}}));
+        assert_eq!(launch.report(), json!({"loadingFrameMs":360.0,"firstFrameMs":400.0,"stagesMs":{"window":200.0,"files":150.5,"firstFrame":49.5}}));
     }
 
     #[test]
@@ -3547,6 +3753,14 @@ mod tests {
         startup.queue(&LAYERS[..1], false, &[64]);
         assert!(!startup.waiting());
         assert_eq!(startup.report(), json!({"ready":0,"total":0,"elapsedMs":0.0,"timedOut":false}));
+        // Counted before there is a renderer, even when nothing is marked.
+        let mut early = Startup::new(&options).unwrap();
+        early.expect(&[(1, 0, 1024, true), (2, 0, 0, false)], false);
+        assert_eq!(early.progress(), json!({"ready":0,"total":1}));
+        early.expect(&[], false);
+        assert!(early.waiting());
+        early.queue(&[], false, &[]);
+        assert!(!early.waiting());
         let mut compact = Startup::new(&options).unwrap();
         compact.queue(&LAYERS, true, &[64, 256, 256]);
         assert!(!compact.waiting());
@@ -3603,6 +3817,45 @@ mod tests {
         startup.settle(&[0, 0, 0], &[64, 1024, 512]);
         assert!(!startup.waiting());
         assert_eq!(startup.report()["failed"], Value::Null);
+    }
+
+    #[test]
+    fn startup_reads_several_maps_within_a_memory_bound_and_base_maps_first() {
+        let request = |slot, edge, early| MaterialRequest { slot, edge, file: edge, extra: edge > 512, flags: 0, early };
+        let base = [request(9, 512, false), request(1, 512, true), request(1, 1024, true)];
+        assert_eq!(Startup::start(&base, 0, &[]), Some(1));
+        assert_eq!(Startup::start(&base, STARTUP_READS - 1, &[512; 3]), Some(1));
+        assert_eq!(Startup::start(&base, STARTUP_READS, &[512; 4]), None);
+        // Detail waits for the last base map, read or not yet uploaded.
+        let detail = [request(9, 512, false), request(1, 1024, true), request(2, 2048, true)];
+        assert_eq!(Startup::start(&detail, 0, &[512]), None);
+        assert_eq!(Startup::start(&detail, 1, &[1024]), Some(1));
+        // One 2K pair at a time, and always one map when nothing is held.
+        assert_eq!(Startup::start(&detail[2..], 1, &[1024]), Some(0));
+        assert_eq!(Startup::start(&detail[2..], 1, &[2048]), None);
+        assert_eq!(Startup::start(&[request(2, 4096, true)], 0, &[]), Some(0));
+        assert_eq!(Startup::start(&detail[..1], 0, &[]), None);
+    }
+
+    #[test]
+    fn visible_detail_goes_ahead_of_offscreen_base_maps() {
+        let model = |slot, edge| MaterialRequest { slot, edge, file: edge, extra: edge > 512, flags: 32, early: false };
+        let requests = [model(1, 512), model(3, 1024), model(2, 2048), model(4, 1024)];
+        let coverage = [0., 0., 0.4, 0.1];
+        assert_eq!(Runtime::pick(&requests, &coverage, true, false, &[]), Some(2));
+        // It waits for an idle queue, which offscreen maps must not refill.
+        assert_eq!(Runtime::pick(&requests, &coverage, false, false, &[]), None);
+        // One may go beside a detail map that is still being read.
+        assert_eq!(Runtime::pick(&requests, &coverage, false, true, &[]), Some(0));
+        // A visible base map need not wait, nor does its own detail go first.
+        let base = [model(1, 512), model(2, 2048), model(2, 512)];
+        assert_eq!(Runtime::pick(&base, &coverage, false, false, &[]), Some(2));
+        // With nothing visible left, offscreen base maps go before detail.
+        assert_eq!(Runtime::pick(&requests, &[], false, false, &[]), Some(0));
+        assert_eq!(Runtime::pick(&requests, &[], true, false, &[]), Some(0));
+        // Detail waits for its own base map only.
+        assert_eq!(Runtime::pick(&requests, &coverage, true, false, &[requests[0].slot]), Some(2));
+        assert_ne!(Runtime::pick(&requests, &coverage, true, false, &[requests[2].slot]), Some(2));
     }
 
     #[test]

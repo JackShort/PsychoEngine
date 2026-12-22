@@ -48,7 +48,7 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
     }else{""};
     let head=format!(r#"{lib_prelude}{}return function(input, frame) {{
       const api = (() => {{
-"#,names::lock_builtins());
+"#,names::lock_builtins(text));
     let wrapped=format!(r#"{head}{text}
       }})();
       if (frame) {{

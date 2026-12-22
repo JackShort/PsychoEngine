@@ -13,7 +13,7 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | Workspace Rust tests | Passed. |
 | `tests/e2e/reference.py`, `agent.py --socket --browser`, `sdk.py --native`, Echo with `--browser` | Passed. |
 | `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
-| `tests/e2e/live-play-edit.test.mjs` | **One of two tests fails.** The first switch to a debug view compiles the lighting shader again inside one frame, and the page draws nothing for longer than an observation waits. `pe play --edit` passes. |
+| `tests/e2e/live-play-edit.test.mjs` | **One of two tests fails.** The first switch to a debug view compiles the lighting shader again inside one frame, and the page draws nothing for longer than an observation waits. `pe play --edit` passes. Debug views have since moved their compile off the frame, which fixed the same failure on a Mac with an empty shader cache. The test has not been run on Windows again. |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
 | `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. |
 | Direct3D 12 with the `dxcompiler.dll` of the export | Rendered correctly, with half precision and ray queries. |
@@ -97,7 +97,7 @@ About ten minutes on a Windows 10 or 11 PC. On the Mac:
 Copy `examples/lantern-road/dist/windows` to the PC, to a folder such as `C:\Games\lantern-road`.
 
 1. In Explorer, `lantern-road.exe` has the PsychoEngine seal as its icon, at small and large sizes. Properties, Details gives the name Lantern Road.
-2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds.
+2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds. A loading screen shows during it, and Windows should not call the window unresponsive.
 3. Play with the keyboard. Check the picture and the sound, then close the window. Start it again: it opens in about a second.
 4. In Task Manager the process is called Lantern Road.
 5. In Command Prompt, in that folder: `start /wait lantern-road.exe --version` prints the engine version in the same window. `lantern-road.exe --version > out.txt` writes it to the file.

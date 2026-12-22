@@ -367,6 +367,11 @@ render=async function(data){
             return
           }
           const raw=JSON.parse(await renderer.livePick(g,u,v))
+          // A click waits for the picker's shaders. The next hover asks again.
+          if(raw.compiling&&kind!=='hover'){
+            setTimeout(()=>self.onmessage(e),50)
+            return
+          }
           if(raw.entity&&source?.scene?.entities){
             const ent=source.scene.entities.find(x=>x.id===raw.entity)
             if(ent)raw.components=ent.components
@@ -442,6 +447,8 @@ render=async function(data){
     work=task.catch(()=>{})
     return task
   }
+  let viewCompiling=false,lastDraw=0
+  const waitsForView=job=>viewCompiling&&job.args.capture&&!job.args.measureDraw
   for(const type of renderTypes){
   const original=type.prototype.draw
   type.prototype.draw=function(game,text){
@@ -477,6 +484,11 @@ render=async function(data){
     }
     const ok=original.call(this,game,text)
     if(!ok||!request)return ok
+    // A new debug view shows the game until its shaders have compiled. Leave
+    // a capture pending until the picture is the one it asked for.
+    viewCompiling=!!request.liveEdit?.liveView?.active&&!!this.liveCompiling?.()
+    lastDraw=Date.now()
+    const due=[...pending].filter(job=>!waitsForView(job))
     try{
       const {alpha,seconds,...camera}=JSON.parse(text)
       const sampling=observeCost()
@@ -492,7 +504,7 @@ render=async function(data){
         delete stats.rows
         entry.instrumentation={...stats,ticks,markers}
       }
-      const full=pending.size>0
+      const full=due.length>0
       const ledger=full||(watch.size&&!selected.length)?JSON.parse(g.ledger()):null
       const report=full?JSON.parse(this.report()):null
       entry.alpha=alpha
@@ -515,10 +527,12 @@ render=async function(data){
       }
       if(full){entry.gpuFrame=report.frame;entry.detailed=true}
       entry.observerMs=observeCost()-sampling
+      entry.viewCompiling=viewCompiling
       meta=entry
-      for(const job of pending){
+      for(const job of due){
         if(job.args.measureDraw&&job!==measured)continue
         pending.delete(job)
+        job.taken=Date.now()
         try{
           const value=inspectNow(job.args,entry,ledger,report)
           if(job.args.capture||job.args.hdrPoints||job.args.gpuRanges||job.args.measureDraw){
@@ -535,8 +549,7 @@ render=async function(data){
       }
     }catch(e){
       if(!runtimeErrors++)console.warn('Development observer could not sample this frame',String(e))
-      for(const job of pending)job.fail(String(e))
-      pending.clear()
+      for(const job of due){pending.delete(job);job.fail(String(e))}
     }
     return ok
   }
@@ -557,7 +570,16 @@ render=async function(data){
   globalThis.__observeFrame=args=>new Promise((resolve,reject)=>{
     if(pending.size>=8)return reject(Error('development observation capacity reached'))
     const job={args,ok:x=>{clearTimeout(timer);resolve(x)},fail:x=>{clearTimeout(timer);reject(Error(x))}}
-    const timer=setTimeout(()=>{pending.delete(job);reject(Error('No WebGPU frame was submitted before the observation deadline'))},6000)
+    const started=Date.now()
+    const expire=()=>{
+      const drawing=waitsForView(job)&&Date.now()-lastDraw<6000
+      // A frame taken late still has time to be read back and encoded.
+      const reading=job.taken>started+5000&&Date.now()-job.taken<6000
+      if(reading||(drawing&&Date.now()-started<80000)){timer=setTimeout(expire,1000);return}
+      pending.delete(job)
+      reject(Error(drawing?'The debug view is still compiling its shaders. Try again.':'No WebGPU frame was submitted before the observation deadline'))
+    }
+    let timer=setTimeout(expire,6000)
     pending.add(job)
   })
   globalThis.__watchEntities=({ids,motion,coverage,profile})=>{

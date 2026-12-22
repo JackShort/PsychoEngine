@@ -8,24 +8,22 @@ use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, TABLE_BYTES, 
 use wgpu as w;
 
 /// Depth copies between the atlas, the static cache and plugin layers.
-struct Blits {
+#[derive(Clone)]
+pub(super) struct Blits {
     clear: w::RenderPipeline,
     restore: w::RenderPipeline,
     export: w::RenderPipeline,
     moved: w::RenderPipeline,
 }
 impl Blits {
-    fn new(d: &Device) -> Self {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("local shadow copies"),
-            source: w::ShaderSource::Wgsl(include_str!("shaders/local_blit.wgsl").into()),
-        });
-        let pipeline = |fs: &str| {
-            d.create_render_pipeline(&w::RenderPipelineDescriptor {
+    pub(super) fn new(d: &Device) -> Self {
+        let module = crate::gpu::module(d, "local shadow copies", include_str!("shaders/local_blit.wgsl").into());
+        let pipeline = |fs: &'static str| {
+            crate::gpu::render(d, &module, fs.into(), move |d, module| d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: None,
-                vertex: w::VertexState { module: &module, entry_point: Some("cover"), compilation_options: Default::default(), buffers: &[] },
-                fragment: Some(w::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &[] }),
+                vertex: w::VertexState { module, entry_point: Some("cover"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(w::FragmentState { module, entry_point: Some(fs), compilation_options: Default::default(), targets: &[] }),
                 primitive: Default::default(),
                 depth_stencil: Some(w::DepthStencilState {
                     format: DEPTH,
@@ -37,7 +35,7 @@ impl Blits {
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,
-            })
+            }))
         };
         Self { clear: pipeline("clear_tile"), restore: pipeline("restore_tile"), export: pipeline("export_tile"), moved: pipeline("move_tile") }
     }
@@ -269,7 +267,7 @@ fn load(view: &w::TextureView) -> Option<w::RenderPassDepthStencilAttachment<'_>
     })
 }
 impl Atlas {
-    pub fn new_with_edge(d: &Device, project: &world::Project, tier: crate::tier::Tier, max_edge: u32) -> Self {
+    pub fn new_with_edge(d: &Device, project: &world::Project, tier: crate::tier::Tier, max_edge: u32, blits: &Blits) -> Self {
         let lights = project.scene.entities.iter().filter_map(|e| e.components.light.as_ref().map(|l| (e.id.clone(), l)));
         let ids = lights.clone().map(|(id, l)| (id, l.shadow.unwrap_or_default())).collect();
         // A spot has one face, a rectangle five and every other light six.
@@ -302,7 +300,6 @@ impl Atlas {
         let tables = Tables { lobes: crate::shadows::lobe_cells(), gains: profiles.gains() };
         let tables = upload(d, "lamp tables", w::BufferUsages::UNIFORM, std::slice::from_ref(&tables));
         let legacy_sources = empty(d, "local shadow plugin sources", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, 16 * crate::shadows::LEGACY);
-        let blits = Blits::new(d);
         let legacy_group = (!plan.legacy.is_empty()).then(|| group(d, &blits.export, &[tex(1, &image.view), buf(2, &legacy_sources)]));
         Self {
             image,
@@ -317,7 +314,7 @@ impl Atlas {
             profiles,
             uniforms,
             plan,
-            blits,
+            blits: blits.clone(),
         }
     }
     pub fn cache_bytes(&self) -> usize {

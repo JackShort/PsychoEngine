@@ -61,12 +61,34 @@ fn masked_pair_preserves_legacy_packets_and_prepares_one_complete_stream() {
     let flags = tiles[0].flags;
     assert!(flags & material::ALPHA != 0);
     assert!(flags & material::MODEL != 0);
-    assert!(material::prepare(&raw).is_err());
-    let streamed = material::prepare(tiles[3].bytes).unwrap();
-    let (slot, edge, bits, pyramid) = material::pyramid(&streamed).unwrap();
+    use material::block::Format;
+    assert!(material::prepare(&raw, Format::Rgba8, None).is_err());
+    let streamed = material::prepare(tiles[3].bytes, Format::Rgba8, None).unwrap();
+    let packet = material::prepared(&streamed).unwrap();
+    let material::PreparedHeader { slot, edge, flags: bits, .. } = packet.head;
+    let pyramid = packet.levels;
     assert_eq!((slot, edge, bits), (0, 1024, flags));
     assert_eq!(pyramid.len(), material::detail::paired_bytes(1024));
-    assert!(material::pyramid(&streamed[..streamed.len() - 4]).is_err());
+    assert!(material::prepared(&streamed[..streamed.len() - 4]).is_err());
+    // In the renderer's block format each level holds what an upload of the
+    // plain texels would have encoded, and the small colour copy is the same.
+    for format in [Format::Bc7, Format::Astc4x4, Format::Etc2Rgba8] {
+        let raw = material::prepare(tiles[3].bytes, format, None).unwrap();
+        let blocks = material::prepared(&raw).unwrap();
+        assert_eq!((blocks.head.slot, blocks.head.edge, blocks.head.flags, blocks.head.format), (0, 1024, flags, format));
+        assert_eq!(blocks.levels.len(), material::detail::paired_bc7_bytes(1024));
+        assert_eq!(blocks.albedo(), packet.albedo());
+        let mut levels = vec![];
+        packet.levels(|map, side, texels| levels.push((map, side, format.encode(texels, side, side).unwrap())));
+        assert_eq!(levels.len(), 22);
+        let mut at = 0;
+        blocks.levels(|map, side, data| {
+            assert!((map, side, data) == (levels[at].0, levels[at].1, &levels[at].2[..]));
+            at += 1;
+        });
+        assert_eq!(at, 22);
+        assert!(material::prepared(&raw[..raw.len() - 4]).is_err());
+    }
     assert!(material::detail::stack(&tiles[..2]).is_err());
     tiles.swap(0, 1);
     assert!(material::detail::stack(&tiles).is_err());

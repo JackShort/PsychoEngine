@@ -289,6 +289,16 @@ struct Live {
     dragging_window: bool,
     composing: bool,
     occluded: bool,
+    /// When to ask whether the window opened covered, unless an event says so
+    /// first. macOS calls every new window covered until events have run.
+    ask_covered: Option<Instant>,
+}
+impl Live {
+    fn occlude(&mut self, occluded: bool) {
+        self.ask_covered = None;
+        self.occluded = occluded;
+        self.shell.visible(!occluded);
+    }
 }
 struct Host {
     cli: Cli,
@@ -396,6 +406,24 @@ fn png(path: &Path, image: &player::Image8) -> Res<()> {
     encoder.write_header().and_then(|mut w| w.write_image_data(&image.rgba)).map_err(|e| e.to_string())
 }
 
+/// Whether nobody can see any of the window. Winit reports only changes, so a
+/// window that opens behind another one needs this. `None` where the system
+/// has no answer.
+#[cfg(target_os = "macos")]
+fn covered(window: &Window) -> Option<bool> {
+    use objc2_app_kit::{NSView, NSWindowOcclusionState};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
+    // SAFETY: winit's view lives as long as the window, and its handle is only
+    // given out on the main thread.
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    Some(!view.window()?.occlusionState().contains(NSWindowOcclusionState::Visible))
+}
+#[cfg(not(target_os = "macos"))]
+fn covered(_: &Window) -> Option<bool> {
+    None
+}
+
 impl Host {
     fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
         self.awake.set(true);
@@ -434,7 +462,7 @@ impl Host {
         let shell = Shell::open(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
-        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false })
+        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -736,10 +764,7 @@ impl ApplicationHandler for Host {
                 live.dragging_window = false;
                 live.shell.focus(focused);
             }
-            WindowEvent::Occluded(occluded) => {
-                live.occluded = occluded;
-                live.shell.visible(!occluded);
-            }
+            WindowEvent::Occluded(occluded) => live.occlude(occluded),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => live.shell.resized(),
             WindowEvent::RedrawRequested => {
                 let begin = Instant::now();
@@ -787,11 +812,18 @@ impl ApplicationHandler for Host {
     }
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
         if let Some(live) = &mut self.live {
-            if live.occluded {
+            if live.ask_covered.take_if(|at| Instant::now() >= *at).is_some() && covered(&live.window) == Some(true) {
+                live.occlude(true);
+            }
+            let loading = live.shell.runtime().loading();
+            if live.shell.runtime().opening() || live.occluded && loading {
+                // Leave this core to the shader compiler between frames.
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            } else if live.occluded {
                 // Nothing presents while hidden. Do not spin.
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            self.awake.set(awake::needed(self.script.is_some(), live.occluded, live.shell.state().0));
+            self.awake.set(awake::needed(self.script.is_some(), live.occluded, loading));
             live.window.request_redraw();
             live.shell.runtime().times.idle(Instant::now());
         }

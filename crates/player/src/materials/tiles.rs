@@ -482,7 +482,6 @@ pub(crate) struct Tiles {
     pub sampler: w::Sampler,
     bits: w::Buffer,
     step: w::Buffer,
-    gather: Option<w::ComputePipeline>,
     ring: [w::Buffer; DEPTH],
     readback: Arc<Mutex<Readback>>,
     staged: Vec<(u32, Vec<u8>, Vec<u8>)>,
@@ -523,6 +522,12 @@ pub fn side_for_limit(budget: usize, format: Format, max_tex_2d: u32) -> u32 {
     ((budget / pair) as f64).sqrt().floor().min(max_side as f64) as u32
 }
 
+/// The pass that `Tiles::encode` records.
+pub(crate) fn gather(d: &w::Device) -> w::ComputePipeline {
+    let module = crate::gpu::module(d, "virtual tile feedback", include_str!("../shaders/virtual_gather.wgsl").into());
+    crate::gpu::cs(d, &module, "gather")
+}
+
 impl Tiles {
     /// `budget` is zero on profiles that keep the array path.
     pub fn new(d: &w::Device, layers: &[Layer], format: Format, budget: usize) -> Result<Self, String> {
@@ -539,13 +544,6 @@ impl Tiles {
         let pages = crate::gpu::upload(d, "virtual page table", w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST, &table);
         let usage = w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
         let active = state.active();
-        let gather = active.then(|| {
-            let module = d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("virtual tile feedback"),
-                source: w::ShaderSource::Wgsl(include_str!("../shaders/virtual_gather.wgsl").into()),
-            });
-            crate::gpu::cs(d, &module, "gather")
-        });
         let words = state.words as usize;
         Ok(Self {
             format,
@@ -564,7 +562,6 @@ impl Tiles {
             }),
             bits: crate::gpu::empty(d, "virtual tile requests", usage, words * 4),
             step: crate::gpu::empty(d, "virtual feedback step", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, 16),
-            gather,
             ring: std::array::from_fn(|_| {
                 crate::gpu::empty(d, "virtual request readback", w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST, if active { words * 4 } else { 4 })
             }),
@@ -646,8 +643,11 @@ impl Tiles {
     /// attachment of the view that just drew. Every view of a frame adds
     /// its requests to the same bits: the first clears them and the last
     /// starts their readback.
-    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, feedback: &w::TextureView, size: [u32; 2], timer: Option<w::ComputePassTimestampWrites<'_>>, first: bool, last: bool) {
-        let Some(gather) = &self.gather else { return };
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, gather: &w::ComputePipeline, feedback: &w::TextureView, size: [u32; 2], timer: Option<w::ComputePassTimestampWrites<'_>>, first: bool, last: bool) {
+        if !self.active() {
+            return;
+        }
         if first {
             q.write_buffer(&self.step, 0, bytemuck::cast_slice(&[self.state.frame as u32, STRIDE, self.state.words, 0]));
             e.clear_buffer(&self.bits, 0, None);

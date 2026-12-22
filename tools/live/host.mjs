@@ -965,6 +965,7 @@ async function dispatch({op,args:a={},token}){
         frame:edit?.frame??st.frame??0,
         gpuFrame:edit?.gpuFrame??0,
         viewMode:edit?.viewMode??'presented',
+        viewCompiling:!!edit?.viewCompiling,
         overlays:edit?.overlays??[],
         xray:!!edit?.xray,
         isolate:!!edit?.isolate,
@@ -1032,6 +1033,7 @@ async function dispatch({op,args:a={},token}){
         base.png=png
         base.width=shot.width
         base.height=shot.height
+        base.viewCompiling=!!shot.stamp?.viewCompiling
         base.annotated=Boolean(a.annotate&&base.selection.length)
       }
       return base
@@ -1186,7 +1188,8 @@ const ipc=net.createServer(client=>{
     busy=true
     try{
       const packet=JSON.parse(request)
-      if(packet.op==='captureClip')client.setTimeout(100000,()=>client.destroy())
+      // A capture of a new debug view waits for its shaders.
+      if(packet.op==='captureClip'||packet.op==='capture'||packet.op==='selection')client.setTimeout(100000,()=>client.destroy())
       const result=await dispatch(packet)
       client.end(JSON.stringify({ok:true,instance,build,result})+'\n')
     }catch(e){client.end(JSON.stringify({ok:false,error:String(e).slice(0,1350)})+'\n')}

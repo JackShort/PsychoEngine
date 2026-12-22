@@ -45,6 +45,25 @@ fn texture_format(format:Format)->w::TextureFormat{
         Format::Etc2Rgba8=>w::TextureFormat::Etc2Rgba8Unorm,
     }
 }
+/// `Format::encode`, with a large level split over the processor cores. A map
+/// uploads on the thread that presents, which waits for this. Every block
+/// stands alone, so strips of whole block rows join to the same bytes.
+fn encode(format:Format,rgba:&[u8],width:u32,height:u32)->Option<Vec<u8>>{
+    #[cfg(not(target_arch="wasm32"))]
+    if format.compressed()&&height%4==0&&width*height>=256*256{
+        let cores=std::thread::available_parallelism().map_or(1,|n|n.get()).min(8) as u32;
+        let strip=(height/4).div_ceil(cores)*4;
+        return std::thread::scope(|scope|{
+            let parts:Vec<_>=rgba.chunks((width*4*strip) as usize)
+                .map(|part|scope.spawn(move||format.encode(part,width,part.len() as u32/(width*4))))
+                .collect();
+            let mut out=Vec::with_capacity(format.bytes(width,height));
+            for part in parts{out.extend(part.join().expect("block encoder")?)}
+            Some(out)
+        });
+    }
+    format.encode(rgba,width,height)
+}
 pub(super) fn write_mip(
     q:&w::Queue,
     texture:&w::Texture,
@@ -56,15 +75,8 @@ pub(super) fn write_mip(
     rgba:&[u8],
     format:Format,
 ){
-    if let Some(encoded)=format.encode(rgba,width,height){
-        let bx=width.div_ceil(4);
-        let by=height.div_ceil(4);
-        q.write_texture(
-            w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
-            &encoded,
-            w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(bx*16),rows_per_image:Some(by)},
-            w::Extent3d{width:width.max(4),height:height.max(4),depth_or_array_layers:1},
-        );
+    if let Some(encoded)=encode(format,rgba,width,height){
+        write_blocks(q,texture,mip_level,y,layer,width,height,&encoded);
     }else{
         q.write_texture(
             w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
@@ -73,6 +85,34 @@ pub(super) fn write_mip(
             w::Extent3d{width,height,depth_or_array_layers:1},
         );
     }
+}
+/// The same for texels that a reading job already encoded.
+pub(super) fn write_blocks(
+    q:&w::Queue,
+    texture:&w::Texture,
+    mip_level:u32,
+    y:u32,
+    layer:u32,
+    width:u32,
+    height:u32,
+    blocks:&[u8],
+){
+    q.write_texture(
+        w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
+        blocks,
+        w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(width.div_ceil(4)*16),rows_per_image:Some(height.div_ceil(4))},
+        w::Extent3d{width:width.max(4),height:height.max(4),depth_or_array_layers:1},
+    );
+}
+/// Part of a prepared level, in the packet's format.
+pub(super) fn write_prepared(q:&w::Queue,texture:&w::Texture,mip_level:u32,y:u32,layer:u32,width:u32,height:u32,data:&[u8],packet:Format,format:Format){
+    if packet.compressed(){write_blocks(q,texture,mip_level,y,layer,width,height,data)}
+    else{write_mip(q,texture,mip_level,y,layer,width,height,data,format)}
+}
+/// Whether this device's arrays take a packet of that format.
+pub(super) fn accepts(packet:Format,format:Format)->Result<(),String>{
+    if packet.compressed()&&packet!=format{return Err("material was prepared for another texture format".into())}
+    Ok(())
 }
 /// How the texture pool divides between virtual tiles and the 1K and 2K
 /// arrays. Neither gets more than the level's layers need. When both do not
@@ -156,20 +196,17 @@ impl Materials{
         Ok((view,first))
     }
     pub fn install(&mut self,q:&w::Queue,stream:&[u8])->Result<(),String>{
-        if stream.starts_with(b"MLV1"){
-            let (slot,edge,flags,mut data)=material::pyramid(stream)?;
+        if material::is_prepared(stream){
+            let packet=material::prepared(stream)?;
+            let material::PreparedHeader{slot,edge,flags,..}=packet.head;
+            accepts(packet.head.format,self.format)?;
             if slot>=self.count||edge>self.dim{return Err("tile exceeds material allocation".into())}
             if self.base_state(slot)[0]>=edge as f32{return Ok(())}
             let first=self.dim.ilog2()-edge.ilog2();
-            let format=self.format;
-            for texture in &self.textures{
-                for level in first..=self.dim.ilog2(){
-                    let n=self.dim>>level;
-                    let (src,next)=data.split_at((n*n*4)as usize);
-                    write_mip(q,texture,level,0,slot,n,n,src,format);
-                    data=next;
-                }
-            }
+            packet.levels(|map,n,data|{
+                let level=self.dim.ilog2()-n.ilog2();
+                write_prepared(q,&self.textures[map as usize],level,0,slot,n,n,data,packet.head.format,self.format);
+            });
             // The shader reads the eight semantic bits. A cutout's test
             // level above them only steers the mip filter.
             let dim=self.dim as f32;
@@ -232,5 +269,23 @@ impl Materials{
     pub fn virtual_receive(&mut self,slot:u32,packet:&[u8])->Result<usize,String>{
         if !self.tiles.active(){return Err("this profile streams no virtual tiles".into())}
         self.tiles.receive(slot,packet)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn a_level_split_over_cores_encodes_to_the_same_blocks(){
+        for (width,height) in [(256,256),(512,508),(1024,512),(2048,36)]{
+            let rgba:Vec<u8>=(0..width*height).flat_map(|i:u32|{
+                let (x,y)=(i%width,i/width);
+                [(x*y/7) as u8,(x^y) as u8,(i.wrapping_mul(2_654_435_761)>>24) as u8,if y%64<40{255}else{(x+y) as u8}]
+            }).collect();
+            for format in [Format::Bc7,Format::Astc4x4,Format::Etc2Rgba8]{
+                assert!(encode(format,&rgba,width,height)==format.encode(&rgba,width,height),"{format:?} {width}x{height}");
+            }
+            assert!(encode(Format::Rgba8,&rgba,width,height).is_none());
+        }
     }
 }

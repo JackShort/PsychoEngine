@@ -64,28 +64,51 @@ fn words(text: &str) -> impl DoubleEndedIterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
 }
 
-/// Everything the VM shares between calls: its globals, what they reach, the
-/// prototypes that only syntax reaches, and the engine's own functions.
-const SHARED_VALUES: &str = "function*(){},(function*(){})(),[].values(),[].values().map(x=>x),\
-Iterator.from({next(){}}),''[Symbol.iterator](),'a'.matchAll(/a/g),new Map().keys(),new Set().keys(),\
-new URLSearchParams().keys(),new Headers().keys(),Promise.resolve(),\
+/// What a script reaches without naming it: by syntax, through a value it holds
+/// or an error it catches, and the engine's own functions.
+const ALWAYS_SHARED: &str = "Object.getPrototypeOf(Object),Object,Array,String,Number,Boolean,BigInt,Symbol,RegExp,Iterator,Promise,Map,Set,\
+Error,TypeError,RangeError,SyntaxError,ReferenceError,EvalError,URIError,AggregateError,\
+function*(){},(function*(){})(),[].values(),[].values().map(x=>x),Iterator.from({next(){}}),\
+''[Symbol.iterator](),'a'.matchAll(/a/g),new Map().keys(),new Set().keys(),\
 __engineTelemetry,__engineScene,__engineWorld,__engineFreeze,__engineUiRead,__engineUiWrite";
 /// Globals that are not objects, or that `check` keeps out of reach.
-const NOT_LOCKED: &[&str] = &["undefined", "NaN", "Infinity", "require", "Date", "console", "crypto"];
+const NOT_LOCKED: &[&str] = &["undefined", "NaN", "Infinity", "require", "Date", "console", "crypto", "Function"];
+/// Globals that give out one another's objects.
+const BYTES: &[&str] = &["Array", "Buffer", "DataView", "TextEncoder", "TextDecoder"];
+const LINKS: &[&str] = &["URL", "URLSearchParams"];
 
-/// Make all of it read-only, so that a script can keep no value there. Runs
-/// once when the module loads, on one line so that script line numbers stay
-/// the same. An object can still override what it inherits. Most built-ins are
-/// functions with nothing but a name and a length, which need no walk.
-pub(super) fn lock_builtins() -> String {
-    let globals: Vec<_> = psychoscript::global_names().iter().filter(|n| !NOT_LOCKED.contains(n)).copied().collect();
+/// Make what the VM shares between calls read-only, so that a script can keep
+/// no value there. Any other global must be named in `source` to be reached.
+/// Runs once when the module loads, on one line so that script line numbers
+/// stay the same. An object can still override what it inherits.
+pub(super) fn lock_builtins(source: &str) -> String {
+    let named: std::collections::HashSet<_> = words(source).collect();
+    let family = |name: &str| {
+        BYTES.iter().any(|b| name.ends_with(b) && name != "Array").then_some(0).or(LINKS.contains(&name).then_some(1))
+    };
+    let families: std::collections::HashSet<_> = named.iter().filter_map(|n| family(n)).collect();
+    let mut shared = String::from(ALWAYS_SHARED);
+    for name in psychoscript::global_names() {
+        if !NOT_LOCKED.contains(name) && (named.contains(name) || family(name).is_some_and(|f| families.contains(&f))) {
+            shared.push(',');
+            shared.push_str(name);
+        }
+    }
+    if families.contains(&1) {
+        shared.push_str(",new URLSearchParams().keys()");
+    }
+    if named.contains("Headers") {
+        shared.push_str(",new Headers().keys()");
+    }
+    // A built-in that is no constructor holds only its name and length, so it
+    // needs no walk. `isFrozen` also passes over what is not an object.
     format!(
-        "{{const all=[{},{SHARED_VALUES}],seen=new Set(all),\
-add=v=>{{if((typeof v==='function'||typeof v==='object'&&v!==null)&&!seen.has(v)){{seen.add(v);all.push(v)}}}};\
-for(const o of all){{Object.freeze(o);add(Object.getPrototypeOf(o));const names=Object.getOwnPropertyNames(o);\
-if(typeof o!=='function'||names.length>2)for(const k of names.concat(Object.getOwnPropertySymbols(o))){{\
-const d=Object.getOwnPropertyDescriptor(o,k);add(d.value);add(d.get);add(d.set)}}}}}}",
-        globals.join(",")
+        "{{const {{freeze,isFrozen,hasOwn,getPrototypeOf,getOwnPropertyDescriptors,getOwnPropertySymbols,values}}=Object,\
+all=[{shared}],own=all.length,add=d=>all.push(d.value,d.get,d.set);\
+for(let i=0;i<all.length;i++){{const o=all[i];if(isFrozen(o))continue;freeze(o);\
+if(i>=own&&typeof o==='function'&&!hasOwn(o,'prototype'))continue;\
+all.push(getPrototypeOf(o));const every=getOwnPropertyDescriptors(o);for(const d of values(every))add(d);\
+for(const k of getOwnPropertySymbols(o))add(every[k])}}}}"
     )
 }
 
@@ -155,7 +178,7 @@ fn parse_and_check(script: &(impl Source + ?Sized), source: &str, head: usize) -
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
     let shown = |at| script.shown((at as usize).wrapping_sub(head));
-    let mut uses = Uses { shown: &shown, semantic: &semantic, first: None };
+    let mut uses = Uses { own: head as u32.., shown: &shown, semantic: &semantic, first: None };
     uses.visit_program(&parsed.program);
     let Some((at, refusal)) = uses.first else {
         return Ok(());
@@ -173,6 +196,8 @@ enum Refusal {
     State(String),
 }
 struct Uses<'s, 'a> {
+    /// Past the engine's own start.
+    own: std::ops::RangeFrom<u32>,
     shown: &'s dyn Fn(u32) -> bool,
     semantic: &'s Semantic<'a>,
     /// The first refused use, and where it starts.
@@ -187,7 +212,9 @@ impl<'a> Uses<'_, 'a> {
         }
     }
     fn report(&mut self, at: u32, refusal: Refusal) {
-        self.first.get_or_insert((at, refusal));
+        if self.own.contains(&at) {
+            self.first.get_or_insert((at, refusal));
+        }
     }
     /// What a write to `object` would change, when that is a built-in.
     fn change(&mut self, at: u32, object: &Expression<'a>, key: Option<&str>) {
