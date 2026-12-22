@@ -39,6 +39,7 @@ def schema():
     point=arg(V,[0]*3,-10000,10000)
     velocity=arg(V,[0]*3,-120,120)
     unit=arg(F,0,0,1)
+    unit1=arg(F,1,0,1)
     ext=arg(V,[.5]*3,.001,10000)
     rate=arg(F,0,0,10000)
     slot=fields(region=region,id=ident)
@@ -77,6 +78,17 @@ def schema():
       'radiation':query(fields(region=region),found=B,enabled=B,published=B,limited=B,outOfBounds=B,
                 tick=U,lightId=U,cells=U,powerW=F,effectiveAreaM2=F,peakK=F,rawLumens=F,lumens=F,
                 color=V,position=V,previous=V,previousLumens=F,radius=F,priority=U,scattering=F),
+      # Presentation only. No query and no force ever reads the detailed state.
+      'detail':command(90000,region=region,enabled=arg(B,True),share=arg(U,1,1,2),follow=arg(F,.6,0,20),
+                shadow=unit1,turbulence=arg(F,0,0,40),fuelRatio=arg(F,0,0,20),ignition=arg(F,.15,0,1),
+                burnRate=arg(F,3,0,60),coolingGain=arg(F,1,0,50),heatRelease=arg(F,1.6,0,20),expansion=arg(F,.8,0,10),
+                soot=arg(F,.6,0,10),flameK=arg(F,1900,800,6000),cohesion=arg(F,0,0,50),
+                yieldStress=arg(F,0,0,5000),splash=arg(F,.95,0,1),foam=arg(F,.6,0,4),
+                capacity=arg(F,0,0,1e6)),
+      'nozzle':command(region=region,source=ident,**box,shape=arg(U,2,1,4),remove=B),
+      'detailInfo':query(fields(region=region),found=B,enabled=B,liquid=B,share=U,generation=U,cells=V,
+                compactCells=V,cellSize=V,compactCellSize=V,particles=U,compactParticles=U,capacityM3=F,
+                compactCapacityM3=F,channelBytes=U),
       'emitter':command(**emitter),'drain':command(**emitter),
       'setFlow':command(region=region,source=ident,flowM3s=rate),
       'collider':command(**slot,**box,shape=arg(U,1,1,3),remove=B),
@@ -114,7 +126,8 @@ def schema():
                    found=B,tick=U,available=B,rate=F,area=F,samples=U),
       'slice':query(fields(region=region,start=arg(U,0),particles=B),100000,**head,count=U,next=U,more=B,
                     values=arg(W,count=16),detail=arg(W,count=16))}
-    return dict(systems=['postPhysics'],stateBytes=STATE,channels={'field':dict(maxBytes=CHANNEL),'lamps':dict(maxBytes=128)},
+    return dict(systems=['postPhysics'],stateBytes=STATE,channels={'field':dict(maxBytes=CHANNEL),'lamps':dict(maxBytes=128),
+                          'detail':dict(maxBytes=2*80*16),'ground':dict(maxBytes=2*1024*4)},
                 lights=dict(version=1,channel='lamps',capacity=2),methods=methods)
 
 def build(p,*,cpu=False,write=True):

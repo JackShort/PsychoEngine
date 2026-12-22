@@ -50,7 +50,13 @@ def settings(name):
     e=dict(sun=[-.43,.59,.79],sunStrength=3.9,exposure=1.02,vegetation=0,fog=.09,clouds=.21)
     if name in ('fire','volcano','vortex'):
         e.update(sky=dict(tint='#324568' if name!='volcano' else '#875859',ambient=1.34,brightness=.51),sunStrength=.66)
-    if name=='fountain': c=[camera([1.58,1.49,2.94],[0,.57,0]),camera([.93,.78,1.52],[.08,.54,.09]),camera([.01,3.51,.03],[0,.2,0],48)]
+    if name=='campfire':
+        e=dict(sun=[-.62,.16,.55],sunStrength=.5,exposure=1.05,vegetation=0,fog=.12,clouds=.1,sky=dict(tint='#3a4a72',ambient=.62,brightness=.4))
+        c=[camera([1.9,1.25,3.0],[0,.85,0],44),camera([.75,.62,1.35],[0,.5,0],46),camera([-2.6,2.3,2.4],[0,.7,0],44)]
+    elif name=='blaze':
+        e=dict(sun=[-.52,.62,.45],sunStrength=3.4,exposure=.95,vegetation=0,fog=.1,clouds=.15)
+        c=[camera([15,6.5,24],[1.4,8.2,0],50),camera([5.5,3.2,10.5],[-.2,5.2,1],52),camera([-19,21,21],[3,5.5,0],52)]
+    elif name=='fountain': c=[camera([1.58,1.49,2.94],[0,.57,0]),camera([.93,.78,1.52],[.08,.54,.09]),camera([.01,3.51,.03],[0,.2,0],48)]
     elif name=='flood':c=[camera([3.61,3.15,4.97],[0,.39,0],55),camera([1.23,.94,1.86],[-.39,.49,-.12],55),camera([0,6.1,.01],[0,.12,0],58)]
     elif name=='fire':c=[camera([1.65,1.78,4.29],[0,1.37,0],46),camera([.02,.9,.28],[0,1.28,-.9],68),camera([-2.7,1.52,2.19],[0,1.16,0],42)]
     elif name=='volcano':c=[camera([3.01,2.78,5.85],[-.43,1.06,0],48),camera([2.62,1.48,1.72],[-.5,1.16,0],53),camera([.1,7.32,.17],[0,.4,0],52)]

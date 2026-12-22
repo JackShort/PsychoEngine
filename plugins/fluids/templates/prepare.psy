@@ -11,7 +11,7 @@ const encode=s=>{
 }
 function plan(recipe){
  const issues=[],ids={},used={},regions=[],calls=[]
- let work=0,requested=0,particles=0
+ let work=0,requested=0,particles=0,detailed=0
  const issue=(path,message,alternative)=>issues.push({path,message,alternative})
  function id(name,path){
    if(typeof name!=="string"||!/^[a-zA-Z][a-zA-Z0-9_]{0,47}$/.test(name)){
@@ -29,7 +29,7 @@ function plan(recipe){
  if(!list.length||list.length>2)issue("regions","One or two simultaneous regions fit this guest","Bake passive regions separately")
  for(const [index,raw]of list.entries()){
     const path="regions["+index+"]"
-    const {id:name,solver:key,material,mode:run,response,radiator,emitters,drains,fields,colliders,watchers,requires,...options}=raw
+    const {id:name,solver:key,material,mode:run,response,radiator,detail,emitters,drains,fields,colliders,watchers,requires,...options}=raw
     const solver=names.indexOf(key)+1,mode=modes.indexOf(run||"combined")+1
     const region=id(name,path+".id"),kind=id(material,path+".material")
     if(regions.some(x=>x.region===region))issue(path+".id","Repeated region","Use a unique region name")
@@ -87,6 +87,25 @@ function plan(recipe){
       }
       add("radiator",{...radiator,region})
     }
+    if(detail!==undefined){
+      const label=path+".detail"
+      if(![2,3,5].includes(solver)||mode===2)issue(label,"A detailed layer needs gas3d, shallow or flip3d with visuals","Choose a 3D solver in visual or combined mode")
+      if(typeof detail?.enabled!=="boolean")issue(label+".enabled","Explicit opt-in required","Set enabled to true or false")
+      const bounds={share:[1,2],follow:[0,20],shadow:[0,1],turbulence:[0,40],fuelRatio:[0,20],ignition:[0,1],burnRate:[0,60],coolingGain:[0,50],
+         heatRelease:[0,20],expansion:[0,10],soot:[0,10],flameK:[800,6000],cohesion:[0,50],yieldStress:[0,5000],
+         splash:[0,1],foam:[0,4],capacity:[0,1e6]}
+      for(const [k,v] of Object.entries(detail||{})){
+         if(k==="enabled")continue
+         const b=bounds[k]
+         if(!b||!Number.isFinite(v)||v<b[0]||v>b[1]||(k==="share"&&!Number.isInteger(v)))
+            issue(label+"."+k,"Unknown setting or value out of range","Inspect the detail method contract")
+      }
+      if(detail?.enabled){
+         if(detailed&&(detailed!==2||detail.share!==2))issue(label+".share","Two detailed regions share one pool","Set share to 2 on both")
+         detailed=detail.share===2?2:1
+      }
+      add("detail",{...detail,region})
+    }
     const set={emitters,drains,colliders,fields:[...(recipe.sharedFields||[]),...(fields||[])],watchers}
     if(set.fields.filter(f=>f.kind===9).length>1)issue(path+".fields","One custom field fits the presentation record","Use one custom field and built-in fields together")
     const usedInputs={}
@@ -108,7 +127,12 @@ function plan(recipe){
         if(row.supply===1&&(!raw.returnTicks||raw.returnTicks>limit||interval!==1||
            !(raw.initialVolume>=row.flowM3s*raw.returnTicks/60)))
            issue(key+".supply","Return delay exceeds available supply","Increase the reservoir or shorten the delay")
-        add(label,{...row,region,id:handle})
+        const {nozzle,...input}=row
+        add(label,{...input,region,id:handle})
+        if(nozzle!==undefined){
+           if(label!=="emitter"||!detail?.enabled)issue(key+".nozzle","A nozzle moves the detailed stream of an emitter","Enable detail on this region")
+           add("nozzle",{...nozzle,region,source:handle})
+        }
       }
     }
     if((emitters?.length||0)+(drains?.length||0)>4)issue(path+".emitters","Four shared source and drain slots","Merge inputs")

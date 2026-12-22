@@ -215,11 +215,21 @@ impl State {
             return self.release();
         }
         let n = self.slot(u("region")).ok_or(missing("region"))?;
+        if t == key("detail") {
+            return self.configure_detail(n);
+        }
+        if t == key("nozzle") {
+            return self.configure_nozzle(n);
+        }
+        let detailed = self.detail[n].on();
         let l = &mut self.layer[n];
         let a = l.a;
         if t == key("cacheFrame") {
             if a.mode != 1 {
                 return Err((5, key("mode"), 1));
+            }
+            if detailed {
+                return Err((5, key("detail"), 0));
             }
             let display = &mut self.display[n];
             // Decode fixed arrays before replacing a single frame. The
@@ -579,7 +589,7 @@ impl State {
         )
     }
 }
-fn geometry(shape: u32) -> Result<Geom, Error> {
+pub fn geometry(shape: u32) -> Result<Geom, Error> {
     let g = Geom {
         center: v("center"),
         offset: v("center"),

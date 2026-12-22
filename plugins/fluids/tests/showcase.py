@@ -7,6 +7,8 @@ ROUTES={
     'flood':[(2,'empty'),(350,'resident'),(600,'full'),(600,'inside',1),(600,'plan',2),(601,'requested'),(602,'ack'),(878,'draining'),(1240,'dry')],
     'fire':[(12,'ignition'),(68,'plume'),(102,'baffle'),(102,'inside',1),(102,'hearth',2),(146,'draft'),(201,'hot'),(378,'cool')],
     'volcano':[(10,'vent'),(54,'rush'),(171,'slope'),(171,'close',1),(171,'top',2),(302,'flow')],
+    'campfire':[(30,'kindle'),(90,'flame'),(180,'steady'),(180,'close',1),(180,'side',2),(300,'late')],
+    'blaze':[(40,'ignite'),(150,'spread'),(300,'rolling'),(300,'close',1),(300,'aerial',2),(420,'late')],
     'vortex':[(14,'source'),(74,'outbound'),(115,'prograde'),(115,'inclined',1),(115,'interior',2),(123,'polarity'),(194,'retrograde')]
 }
 def launch(p,key,quick=False,definition=None):

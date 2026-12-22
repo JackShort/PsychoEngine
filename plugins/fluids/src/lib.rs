@@ -1,6 +1,7 @@
 //! Deterministic local liquid and gas. All persistent values are plain words
 //! with an initialized zero representation. Render channels are write-only.
 #![no_std]
+mod detail;
 mod edit;
 mod radiation;
 mod exitance;
@@ -286,6 +287,9 @@ struct State {
     seq: u32,
     published: u32,
     terms: [ReleaseTerms; 16],
+    // Zero until a region opts in, so earlier takes keep their digests.
+    detailed: u32,
+    detail: [detail::Detail; N],
 }
 #[repr(C)]
 struct Saved {

@@ -171,6 +171,10 @@ impl State {
             out("lightBytes", (N * 64) as u32);
             return true;
         }
+        if t == key("detailInfo") {
+            self.detail_info();
+            return true;
+        }
         if t == key("radiation") {
             self.radiation();
             return true;

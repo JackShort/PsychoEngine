@@ -1,6 +1,7 @@
 fn compact() -> bool {return (oe.ids.w & 6u)==4u;}
 fn windowSize() -> vec2u {return select(vec2u(512,288),vec2u(256,144),compact());}
-fn enabled(b:u32) -> bool {return flow[b].x>0. && flow[b].z!=2.;}
+// Row 15 hands a region to the detailed passes, which draw it instead.
+fn enabled(b:u32) -> bool {return flow[b].x>0. && flow[b].z!=2. && flow[b+15u].x==0.;}
 fn toPixel(i:vec3u) -> vec2u {return i.xy+64u*vec2u(i.z%8u,i.z/8u);}
 fn volumeIndex(i:vec3u) -> u32 {return i.x+64u*(i.y+64u*i.z);}
 fn rotate(q:vec4f,v:vec3f) -> vec3f {return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);}

@@ -16,7 +16,7 @@ pub struct Work {
 static mut TEMP: Work = unsafe { core::mem::zeroed() };
 
 impl Geom {
-    fn update(&mut self, motion: bool, dt: f32) {
+    pub fn update(&mut self, motion: bool, dt: f32) {
         if self.target != 0 {
             self.missing = 1;
             if let Some(pose) = psy::pose(self.target) {
@@ -493,9 +493,12 @@ impl State {
                 l.finish(d, t, &mut self.seq);
             }
             l.present(d, t);
+            // Hand the region to the detailed passes. Zero otherwise.
+            d.meta[15][0] = self.detail[i].on() as u32 as f32;
             active |= a.mode != 2;
         }
         self.radiate(t);
+        self.publish_detail(t);
         if active {
             let packet = &self.display;
             unsafe {
