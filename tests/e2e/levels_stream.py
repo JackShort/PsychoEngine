@@ -137,7 +137,7 @@ def exercise(project, graphical):
     if os.environ.get("STREAM_DIST"):
         shutil.copytree(project.dist, os.environ["STREAM_DIST"], dirs_exist_ok=True)
     if graphical:
-        proc = subprocess.run(["node", ROOT / "tests" / "levels_stream_browser.mjs", project.dist, out],
+        proc = subprocess.run(["node", ROOT / "tests" / "e2e" / "levels_stream_browser.mjs", project.dist, out],
                               env=project.env, text=True, capture_output=True, cwd=ROOT, timeout=600)
         assert not proc.returncode, (proc.stdout[-1200:], proc.stderr[-4000:])
         report["player"] = json.loads(proc.stdout.strip().splitlines()[-1])
