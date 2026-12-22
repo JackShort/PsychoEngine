@@ -334,6 +334,10 @@ fn variant(shared: &Shared, i: usize) -> Result<Option<Outcome>> {
             status = "paused";
             break;
         }
+        #[cfg(test)]
+        if v.name.starts_with(super::sweep_tests::STOPPED) && shared.stop.load(Ordering::Relaxed) {
+            super::sweep_tests::LATE.fetch_add(1, Ordering::Relaxed);
+        }
         ensure!(
             run.events.len() + run.receipts.len() <= MAX_JOURNAL,
             "variant exceeded {MAX_JOURNAL} events and receipts at tick {}",

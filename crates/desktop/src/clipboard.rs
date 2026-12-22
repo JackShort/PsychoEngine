@@ -654,14 +654,14 @@ mod tests {
             OsStr::new("/bin/sh"),
             &["-c", &write_cmd],
             "hello 🦀 clipboard\nline2".as_bytes(),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         ));
         let read_cmd = format!("cat \"{}\"", file_str);
         let got = run_bounded_read(
             OsStr::new("/bin/sh"),
             &["-c", &read_cmd],
             1024,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         );
         assert_eq!(got.as_deref(), Some("hello 🦀 clipboard\nline2"));
 
@@ -670,7 +670,7 @@ mod tests {
             OsStr::new("/bin/sh"),
             &["-c", &read_cmd],
             8,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         );
         assert_eq!(oversized, None);
 
@@ -679,10 +679,10 @@ mod tests {
             OsStr::new("/bin/sh"),
             &["-c", "exit 1"],
             b"ignored",
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         ));
         assert_eq!(
-            run_bounded_read(OsStr::new("/bin/sh"), &["-c", "exit 1"], 1024, Duration::from_secs(2)),
+            run_bounded_read(OsStr::new("/bin/sh"), &["-c", "exit 1"], 1024, Duration::from_secs(60)),
             None
         );
 
@@ -692,25 +692,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bounded_subprocess_kills_hung_helper_within_timeout() {
+        // The helper alone would take 300 s, so returning well before that shows
+        // it was killed, however busy the machine is.
         let start = Instant::now();
         assert!(!run_bounded_write(
             OsStr::new("/bin/sh"),
-            &["-c", "sleep 10"],
+            &["-c", "exec sleep 300"],
             b"abc",
             Duration::from_millis(80),
         ));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(120));
 
         let start = Instant::now();
         assert_eq!(
             run_bounded_read(
                 OsStr::new("/bin/sh"),
-                &["-c", "sleep 10"],
+                &["-c", "exec sleep 300"],
                 1024,
                 Duration::from_millis(80),
             ),
             None
         );
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(120));
     }
 }

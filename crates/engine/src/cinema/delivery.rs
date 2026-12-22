@@ -21,6 +21,7 @@ fn invoke(
     settings: Option<&Value>,
     work: &Path,
     label: &str,
+    watch: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
     let report = work.join("adapter.log");
     let errors = work.join("adapter.err");
@@ -45,6 +46,7 @@ fn invoke(
             .write_all(&serde_json::to_vec(v)?)?;
     }
     let start = Instant::now();
+    let mut asked = start;
     loop {
         if let Some(status) = child.try_wait()? {
             let text = fs::read_to_string(&report)?;
@@ -65,6 +67,14 @@ fn invoke(
             let _ = child.wait();
             bail!("{label} timed out. Masters are intact")
         }
+        if asked.elapsed() > Duration::from_millis(500) {
+            asked = Instant::now();
+            if let Err(stopped) = watch() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(stopped);
+            }
+        }
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -82,7 +92,11 @@ pub(crate) struct ClipSpec<'a> {
     pub audio_samples: Option<u64>,
 }
 
-fn external(work: &Path, spec: &ClipSpec<'_>) -> Result<Value> {
+fn external(
+    work: &Path,
+    spec: &ClipSpec<'_>,
+    watch: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
     let [p, q] = spec.fps;
     let fmt = spec.format;
     let width = spec.width;
@@ -92,10 +106,10 @@ fn external(work: &Path, spec: &ClipSpec<'_>) -> Result<Value> {
     let ffprobe = std::env::var_os("ENGINE_FFPROBE").unwrap_or_else(|| "ffprobe".into());
     let mut preflight = Command::new(&ffprobe);
     preflight.arg("-version");
-    invoke(preflight, None, work, "ffprobe")?;
+    invoke(preflight, None, work, "ffprobe", watch)?;
     let mut capabilities = Command::new(&ffmpeg);
     capabilities.args(["-hide_banner", "-encoders"]);
-    let codecs = invoke(capabilities, None, work, "ffmpeg")?;
+    let codecs = invoke(capabilities, None, work, "ffmpeg", watch)?;
     let (video, audio) = if fmt == "mp4" {
         ("libx264", "aac")
     } else {
@@ -149,11 +163,11 @@ fn external(work: &Path, spec: &ClipSpec<'_>) -> Result<Value> {
     }
     let name = format!("delivery.{fmt}");
     cmd.arg(&name);
-    invoke(cmd, None, work, "ffmpeg")?;
+    invoke(cmd, None, work, "ffmpeg", watch)?;
     let mut probe = Command::new(ffprobe);
     probe.args(["-v","error","-count_frames","-show_entries",
         "stream=width,height,codec_name,codec_type,nb_read_frames,channels,sample_rate,duration:format=duration","-of","json",&name]);
-    let report: Value = serde_json::from_str(&invoke(probe, None, work, "ffprobe")?)?;
+    let report: Value = serde_json::from_str(&invoke(probe, None, work, "ffprobe", watch)?)?;
     let streams = report["streams"].as_array().context("no encoded streams")?;
     let stream = streams
         .iter()
@@ -199,7 +213,7 @@ fn external(work: &Path, spec: &ClipSpec<'_>) -> Result<Value> {
             "s16le",
             "decoded.raw",
         ]);
-        invoke(decode, None, work, "ffmpeg audio decoder")?;
+        invoke(decode, None, work, "ffmpeg audio decoder", watch)?;
         samples = Some(fs::metadata(work.join("decoded.raw"))?.len() / 4);
     }
     Ok(
@@ -210,10 +224,13 @@ fn external(work: &Path, spec: &ClipSpec<'_>) -> Result<Value> {
     )
 }
 
+/// `watch` is called twice a second while an encoder runs. An error from it
+/// stops the encoder.
 pub(crate) fn encode_clip(
     db: &Db,
     spec: &ClipSpec<'_>,
     dest: &Path,
+    watch: &mut dyn FnMut() -> Result<()>,
     active: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     let fmt = spec.format;
@@ -272,7 +289,7 @@ pub(crate) fn encode_clip(
                 .arg(spec.input_dir)
                 .arg(&work.0);
             let value: Value =
-                serde_json::from_str(&invoke(cmd, Some(&settings), &work.0, "WebCodecs")?)?;
+                serde_json::from_str(&invoke(cmd, Some(&settings), &work.0, "WebCodecs", watch)?)?;
             ensure!(value["ok"] == true, "delivery decoder rejected video");
             value
         }
@@ -294,12 +311,17 @@ pub(crate) fn encode_clip(
             if has_audio {
                 cmd.arg(spec.input_dir.join("mix.wav"));
             }
-            let value: Value =
-                serde_json::from_str(&invoke(cmd, Some(&settings), &work.0, "AVFoundation")?)?;
+            let value: Value = serde_json::from_str(&invoke(
+                cmd,
+                Some(&settings),
+                &work.0,
+                "AVFoundation",
+                watch,
+            )?)?;
             ensure!(value["ok"] == true, "AVFoundation rejected video");
             value
         }
-        "ffmpeg" => external(&work.0, spec)?,
+        "ffmpeg" => external(&work.0, spec, watch)?,
         _ => bail!(
             "unsupported encoder. Choose webcodecs, avfoundation on macOS or ffmpeg. Masters are intact"
         ),
@@ -407,7 +429,7 @@ pub(super) fn encode_checked(
         fps: plan.sequence.fps,
         audio_samples: s.has("wav").then_some(samples),
     };
-    let mut report = encode_clip(db, &spec, &dest, active)?;
+    let mut report = encode_clip(db, &spec, &dest, &mut || Ok(()), active)?;
     report["sourceSize"] = json!([s.width, s.height]);
     report["downsampled"] = json!(reduced);
     report["plan"] = json!(id);

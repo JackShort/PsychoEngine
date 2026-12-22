@@ -164,7 +164,8 @@ fn clearance_only(p: &Project, terrain: &crate::Terrain) -> Option<Arc<crate::na
 }
 
 impl Region {
-    /// Projected project and stage for a stream record.
+    /// Projected project and stage for a stream record. `initial` names the
+    /// level whose opening state a new runtime starts with.
     /// When `initial` is `None` and a prior region is cached on `w`, updates
     /// stage, terrain, and joined navigation incrementally while producing
     /// bit-identical simulation state to `build_fresh`.
@@ -372,7 +373,9 @@ pub(crate) fn open_in(world: &Arc<World>, at: &str) -> Result<(Project, Navigati
             .unwrap_or([0.; 3]),
     };
     let live = Live::open(world, origin, &[Address::new(origin, focus, size)?]);
-    let (project, nav) = Region::build(world, &live, Some(&world.levels.initial))?;
+    // The named cell's own opening state, as in a world without streaming. An
+    // implicit cell has none and opens with the project's.
+    let (project, nav) = Region::build(world, &live, Some(&world.name(origin)))?;
     Ok((project, nav, live))
 }
 

@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 /// A variant with this name panics inside its worker.
 pub(super) const PANIC: &str = "__panic__";
+/// Variants whose names start with this count their ticks after a stop.
+pub(super) const STOPPED: &str = "__stopped__";
+pub(super) static LATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A seeded walk, a held input, a sensor and two falling bodies.
 const LOGIC: &str = r#"
@@ -511,10 +514,9 @@ fn a_stopped_sweep_joins_its_workers_and_a_moved_base_is_refused() -> Result<()>
     let db = Db::open(&lab.root.join("game"), "ada")?;
     let s = db.session("ada", &lab.session)?;
     let request = json!({"run":base,"tick":0,"ticks":36000,"probes":probes(),"workers":4,"requestKey":"direct",
-        "variants":(0..16).map(|i|json!({"seed":i})).collect::<Vec<_>>()});
+        "variants":(0..16).map(|i|json!({"name":format!("{STOPPED}{i}"),"seed":i})).collect::<Vec<_>>()});
     let pin = lab.call("run.inspect", json!({"run":base}))?;
     let args = json!({"request":request,"base":{"run":base,"version":pin["version"],"tick":pin["tick"],"digest":pin["digest"]}});
-    let start = std::time::Instant::now();
     let mut calls = 0;
     let stopped = sweep::background(&db, &s, &args, &mut |done, total| {
         calls += 1;
@@ -523,8 +525,10 @@ fn a_stopped_sweep_joins_its_workers_and_a_moved_base_is_refused() -> Result<()>
     });
     assert_eq!(format!("{:#}", stopped.err().unwrap()), "stop now");
     assert_eq!(calls, 1);
-    // 576000 ticks would take minutes here. Returning means every worker was joined.
-    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    // Returning means every worker was joined. Each may finish the tick it was
+    // on, out of 36000 a variant.
+    let late = LATE.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(late <= 4, "{late} ticks after the stop");
     lab.put("run.step", json!({"run":base,"expectedTick":3,"ticks":1}))?;
     let moved = sweep::background(&db, &s, &args, &mut |_, _| Ok(()));
     assert!(format!("{:#}", moved.err().unwrap()).contains("base run changed since scheduling"));
