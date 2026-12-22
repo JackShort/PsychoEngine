@@ -39,6 +39,7 @@ mod slab;
 mod datagram;
 mod dedicated;
 mod standby;
+mod stop;
 mod tcp;
 #[cfg(any(test, feature = "test-hooks"))]
 #[cfg_attr(feature = "test-hooks", allow(dead_code))]

@@ -278,7 +278,7 @@ In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared `WsMux` list
 | `--interval-ticks N` | 3600 | Ticks in each clock interval, 1 to 3,600. |
 | `--empty-seconds N` | 60 | Close a started match after no player has been connected this long, 5 to 3,600. |
 | `--linger-seconds N` | 30 | Keep a finished match readable this long before closing, 0 to 600. |
-| `--drain-seconds N` | 15 | Graceful drain window (0 to 300 s) on `SIGTERM`/`SIGINT` in multi-room mode while active rooms close cleanly. |
+| `--drain-seconds N` | 15 | Graceful drain window (0 to 300 s) on `SIGTERM`/`SIGINT` (`Ctrl+C`/`Ctrl+Break` on Windows) in multi-room mode while active rooms close cleanly. |
 
 The page goes to `dist/host-<room>` in the project and is removed when the server ends.
 
@@ -292,7 +292,7 @@ The listener loop decides on every pass, with the same clock that `network.play`
 - A game with a result, or at its tick limit, stays readable for `--linger-seconds` and closes with reason `ended`.
 - A clock that failed, for example on a full journal, cannot be continued. The room closes with reason `stopped` after the linger time. So does a room whose grant was refused five times in a row.
 - A listener that reaches its lifetime closes the room with reason `expired`.
-- `SIGTERM` or `SIGINT` closes the room with reason `closed`, so players are told the game ended. A second signal ends the process at once with status 130. A killed server gives no notice, and a standby treats that as a lost host.
+- `SIGTERM` or `SIGINT` closes the room with reason `closed`, so players are told the game ended. A second signal ends the process at once with status 130. A killed server gives no notice, and a standby treats that as a lost host. On Windows, which has no `SIGTERM`, `Ctrl+C`, `Ctrl+Break`, closing the console window, logging off and shutting down ask for the same. Windows ends the process a few seconds after the last three, and `taskkill /F` gives no notice.
 
 The server never writes to a seat. Players' inputs reach the journal exactly as on any host.
 

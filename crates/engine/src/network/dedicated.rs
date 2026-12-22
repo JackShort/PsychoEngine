@@ -521,31 +521,10 @@ fn close_on_signal(session: String, network: String, run: String) {
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            #[cfg(unix)]
-            {
-                use std::task::Poll;
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut terminate = signal(SignalKind::terminate())?;
-                let mut interrupt = signal(SignalKind::interrupt())?;
-                for first in [true, false] {
-                    std::future::poll_fn(|cx| {
-                        // Poll both, so each registers this task for wakeup.
-                        let a = terminate.poll_recv(cx).is_ready();
-                        let b = interrupt.poll_recv(cx).is_ready();
-                        if a || b { Poll::Ready(()) } else { Poll::Pending }
-                    })
-                    .await;
-                    if first {
-                        close(&session, &network, &run);
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                tokio::signal::ctrl_c().await?;
-                close(&session, &network, &run);
-                tokio::signal::ctrl_c().await?;
-            }
+            let mut stop = super::stop::Stop::listen()?;
+            stop.next().await;
+            close(&session, &network, &run);
+            stop.next().await;
             eprintln!("pe host: stopped before the room finished closing");
             std::process::exit(130)
         })
@@ -745,30 +724,10 @@ fn drain_multi_on_signal(
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            #[cfg(unix)]
-            {
-                use std::task::Poll;
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut terminate = signal(SignalKind::terminate())?;
-                let mut interrupt = signal(SignalKind::interrupt())?;
-                for first in [true, false] {
-                    std::future::poll_fn(|cx| {
-                        let a = terminate.poll_recv(cx).is_ready();
-                        let b = interrupt.poll_recv(cx).is_ready();
-                        if a || b { Poll::Ready(()) } else { Poll::Pending }
-                    })
-                    .await;
-                    if first {
-                        start_drain(&mux, &targets, &draining, &run, drain_seconds);
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                tokio::signal::ctrl_c().await?;
-                start_drain(&mux, &targets, &draining, &run, drain_seconds);
-                tokio::signal::ctrl_c().await?;
-            }
+            let mut stop = super::stop::Stop::listen()?;
+            stop.next().await;
+            start_drain(&mux, &targets, &draining, &run, drain_seconds);
+            stop.next().await;
             eprintln!("pe host: stopped before all rooms finished draining");
             std::process::exit(130)
         })

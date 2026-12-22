@@ -854,31 +854,10 @@ fn install_shutdown_flag() -> Arc<AtomicBool> {
                 return;
             };
             runtime.block_on(async {
-                #[cfg(unix)]
-                {
-                    use std::task::Poll;
-                    use tokio::signal::unix::{SignalKind, signal};
-                    let Ok(mut term) = signal(SignalKind::terminate()) else {
-                        return;
-                    };
-                    let Ok(mut intr) = signal(SignalKind::interrupt()) else {
-                        return;
-                    };
-                    std::future::poll_fn(|cx| {
-                        let a = term.poll_recv(cx).is_ready();
-                        let b = intr.poll_recv(cx).is_ready();
-                        if a || b {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    })
-                    .await;
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
+                let Ok(mut stop) = crate::network::stop::Stop::listen() else {
+                    return;
+                };
+                stop.next().await;
                 flag.store(true, Ordering::SeqCst);
             });
         });

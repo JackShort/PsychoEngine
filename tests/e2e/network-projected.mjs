@@ -14,9 +14,9 @@ import readline from 'node:readline'
 import {fileURLToPath, pathToFileURL} from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const defaultEngine = fs.existsSync(path.join(root, 'target/release/engine'))
-  ? path.join(root, 'target/release/engine')
-  : path.join(root, 'target/debug/engine')
+const built = ['release', 'debug'].map(kind =>
+  path.join(root, 'target', kind, process.platform === 'win32' ? 'engine.exe' : 'engine'))
+const defaultEngine = built.find(file => fs.existsSync(file)) || built[1]
 const engine = path.resolve(process.env.ENGINE_BIN || defaultEngine)
 const key = 'netproj/' + randomUUID()
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-proj-state-'))
@@ -74,6 +74,15 @@ function workers() {
       .filter(line => / __network( |$)/.test(line) && ` ${line} `.includes(` ENGINE_STATE=${stateDir} `))
       .map(line => Number(line.trim().split(/\s+/)[0]))
   }
+  if (process.platform === 'win32') {
+    // Another process's environment is not readable, so match this engine file.
+    const query = "Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%__network%'\" | " +
+      'ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }'
+    const listing = spawnSync('powershell', ['-NoProfile', '-Command', query], {encoding: 'utf8'}).stdout || ''
+    return listing.split(/\r?\n/).map(line => line.trim())
+      .filter(line => line.toLowerCase().endsWith(` ${engine.toLowerCase()}`))
+      .map(line => Number(line.split(' ')[0]))
+  }
   if (process.platform !== 'linux') return []
   const found = []
   for (const pid of fs.readdirSync('/proc')) {
@@ -85,6 +94,29 @@ function workers() {
     } catch {}
   }
   return found
+}
+
+// A server that `stop` asks to close. Windows has no SIGTERM: a parent in the
+// same console sends Ctrl+Break to the server's process group instead.
+const BREAK = `import signal, subprocess, sys
+server = subprocess.Popen(sys.argv[1:], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+if sys.stdin.read() == "stop":
+    server.send_signal(signal.CTRL_BREAK_EVENT)
+else:
+    server.kill()
+sys.exit(server.wait())`
+
+function startServer(args) {
+  const windows = process.platform === 'win32'
+  const command = windows ? ['python', '-c', BREAK, engine, ...args] : [engine, ...args]
+  const proc = spawn(command[0], command.slice(1), {
+    cwd: root,
+    env: {...process.env, ENGINE_HOME: root, ENGINE_STATE: stateDir},
+    stdio: [windows ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  })
+  proc.stop = () => windows ? proc.stdin.end('stop') : proc.kill('SIGTERM')
+  proc.end = () => windows ? proc.stdin.end() : proc.kill('SIGKILL')
+  return proc
 }
 
 function projectedProjectOps() {
@@ -265,26 +297,18 @@ async function testProjectedAndBinaryDeltas(ctx, sdk) {
 }
 
 async function testMultiRoomPeHost(ctx, sdk) {
-  console.log('2) Multi-room `pe host` routing, isolation, /rooms.json and graceful SIGTERM drain...')
-  const proc = spawn(
-    engine,
-    [
-      'host',
-      '--project', ctx.project,
-      '--build', ctx.build,
-      '--rooms', '2',
-      '--mode', 'projected',
-      '--bind', '127.0.0.1:0',
-      '--no-page',
-      '--empty-seconds', '60',
-      '--drain-seconds', '10',
-    ],
-    {
-      cwd: root,
-      env: {...process.env, ENGINE_HOME: root, ENGINE_STATE: stateDir},
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  )
+  console.log('2) Multi-room `pe host` routing, isolation, /rooms.json and graceful drain...')
+  const proc = startServer([
+    'host',
+    '--project', ctx.project,
+    '--build', ctx.build,
+    '--rooms', '2',
+    '--mode', 'projected',
+    '--bind', '127.0.0.1:0',
+    '--no-page',
+    '--empty-seconds', '60',
+    '--drain-seconds', '10',
+  ])
   servers.push(proc)
   const lines = []
   let stderr = ''
@@ -322,8 +346,8 @@ async function testMultiRoomPeHost(ctx, sdk) {
   l1.close()
   l2.close()
 
-  // Graceful SIGTERM drain
-  proc.kill('SIGTERM')
+  // A request to stop drains the rooms
+  proc.stop()
   const ended = await until('multi-room drained summary', () =>
     lines.find(l => l.ended === true && l.multiRoom === true && Array.isArray(l.rooms))
   )
@@ -498,7 +522,7 @@ try {
   await main()
 } finally {
   for (const proc of servers) {
-    try { proc.kill('SIGKILL') } catch {}
+    try { proc.end() } catch {}
   }
   for (const session of sessions) {
     try { cli('session.close', {session, requestKey: `${key}/close-${++seq}`}) } catch {}
