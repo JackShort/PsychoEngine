@@ -316,6 +316,7 @@ impl Platform {
         let library = Library::new(&bundle);
         let size = Size { ..view.size };
         let (mut runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, &mut progress)?;
+        let loading = runtime.startup.as_ref().is_some_and(|s| s.waiting());
         let game = world.game;
         let presentation = if world.presentation.is_object() { world.presentation } else { json!({}) };
         let mut binding_state = Map::new();
@@ -376,7 +377,7 @@ impl Platform {
             cameras,
             follows_default: true,
             camera_arm: None,
-            phase: "menu".into(),
+            phase: if loading { "loading" } else { "menu" }.into(),
             previous_mode: "playing".into(),
             replay_until: 0,
             last_saved: stored.as_ref().map_or(Value::Null, |s| s["tick"].clone()),
@@ -498,7 +499,7 @@ impl Platform {
         self.reset_input();
     }
     fn route(&mut self, mut event: Value) {
-        if !self.ready {
+        if !self.ready || self.phase == "loading" {
             return;
         }
         let moving = event["type"] == "pointermove";
@@ -578,6 +579,9 @@ impl Platform {
     }
     /// A recording dropped on the window stands in for the page's file picker.
     pub fn import(&mut self, path: &std::path::Path) {
+        if self.phase == "loading" {
+            return;
+        }
         let replay = self.import.take().unwrap_or(false);
         let result = std::fs::metadata(path)
             .map_err(|e| e.to_string())
@@ -590,6 +594,9 @@ impl Platform {
         }
     }
     pub fn command(&mut self, c: &Value) {
+        if self.phase == "loading" {
+            return;
+        }
         let name = c["name"].as_str().unwrap_or_default();
         match c["kind"].as_str() {
             Some("input") => {
@@ -1379,16 +1386,23 @@ impl Platform {
             self.aim = [0.; 2];
         }
         self.sequence += 1;
-        let sent = Sent { tick: self.tick, phase: self.phase.clone(), events: ui, pulse, values, movement, ms };
+        // Do not advertise a menu to scripts or accept its input until an
+        // actual menu frame has been presented, even if a surface skips one.
+        let loading = self.runtime.startup.as_ref().filter(|s| s.waiting());
+        let phase = if self.phase == "loading" && loading.is_none() { "menu".to_owned() } else { self.phase.clone() };
+        let sent = Sent { tick: self.tick, phase, events: ui, pulse, values, movement, ms };
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
-        let menu = self.phase == "menu";
-        let model = json!({"phase":self.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
+        let menu = self.phase == "menu" || self.phase == "loading";
+        let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
             "selected":self.selection,"teams":self.game["armies"],"cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
             "display":{"profile":self.profile,"resolution":self.resolution.mode(),"scale":self.view.size.scale,"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
             "persistence":self.persistence,"touch":false});
+        if let Some(startup) = loading {
+            model["loading"] = startup.progress();
+        }
         let args = FrameArgs {
             elapsed: if active { (ms * 0.001).min(0.2) } else { 0. },
             speed: if active { self.speed } else { 0. },
@@ -1397,8 +1411,8 @@ impl Platform {
             time: time * 0.001,
             sequence: self.sequence,
             menu,
-            // Close-up detail waits until the opening controls are usable,
-            // then streams, as on the page.
+            // Optional priority textures can stream under the loading screen.
+            // Other detail still waits until the opening controls are usable.
             defer_detail: !self.started,
             interface: Some(json!({"model":model,"viewport":self.viewport(),"timeMs":time,"events":sent.events})),
             stop_at_tick: (self.phase == "replay").then_some(self.replay_until),
@@ -1470,6 +1484,9 @@ impl Platform {
             }
         }
         let waiting = interface.as_ref().is_some_and(|i| truthy(&i["autofocusPending"]));
+        if self.phase == "loading" && sent.phase == "menu" {
+            self.phase = "menu".into();
+        }
         if sent.phase == self.phase {
             self.feedback_received(interface, &sent.events);
         }
@@ -1479,7 +1496,7 @@ impl Platform {
         if self.phase == "replay" && tick >= self.replay_until {
             self.change("paused");
         }
-        if !self.started {
+        if !self.started && sent.phase != "loading" {
             let first = *self.first_menu_at.get_or_insert(arrival);
             if !waiting || sent.phase != "menu" || arrival - first >= 1500. {
                 self.started = true;
@@ -1512,7 +1529,7 @@ impl Platform {
         let mut frames: Vec<f64> = self.intervals.iter().copied().collect();
         frames.sort_by(f64::total_cmp);
         let pct = |p: f64| frames.get((p * frames.len() as f64) as usize).copied().unwrap_or(0.);
-        let menu = self.phase == "menu";
+        let menu = self.phase == "menu" || self.phase == "loading";
         let camera = if menu {
             self.menu_camera.clone()
         } else {
@@ -1523,13 +1540,17 @@ impl Platform {
         input.extend(json!({"cursor":self.cursor.read(),"padConnected":self.hub.connected(),"pads":self.hub.inspect(),"haptics":self.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
             "levels":self.last_input,"dropped":self.input.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
         let output = self.output.state.clone();
-        json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,
+        let mut report = json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,
             "errors":self.errors,"failure":null,"persistence":self.persistence,
             "metrics":{"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics,
                 "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
             "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":self.semantics},
-            "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()})
+            "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()});
+        if let Some(startup) = &self.runtime.startup {
+            report["startup"] = startup.report();
+        }
+        report
     }
 }
 fn text(v: &Value) -> String {

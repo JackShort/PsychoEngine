@@ -102,6 +102,26 @@ const send=(op,fields={},buffers)=>worker.postMessage({op,...fields},buffers||[]
 // Keep only the last batch in the Performance timeline. A passive observer
 // can collect longer traces without a development endpoint or a readback.
 let timings=[],lastDisplay=0,firstMenuAt
+let startupGate,playable=false
+// The portable loading screen runs on the opening camera, with no gameplay
+// ticks. Its clock begins on the first presented frame, after pipeline setup.
+function materialGate(config,initial){
+  if(config?.waitForEarlyMaterials!==true||!initial)return
+  const limit=Number.isFinite(config.timeoutMs)?Math.min(60000,Math.max(100,config.timeoutMs)):12000
+  let first
+  return {
+    status:{...initial,elapsedMs:0,timedOut:false},
+    get waiting(){
+      const {ready,total,failed=0,timedOut}=this.status
+      return !timedOut&&ready+failed<total
+    },
+    update(counts,arrival){
+      first??=arrival
+      this.status={...counts,elapsedMs:arrival-first,timedOut:false}
+      this.status.timedOut=this.waiting&&this.status.elapsedMs>=limit
+    }
+  }
+}
 function mark(name,detail){
   performance.clearMarks(name)
   performance.mark(name,{detail})
@@ -151,7 +171,7 @@ function bind(mapping){
    controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
 }
 function route(event){
-  if(!ready)return
+  if(!ready||(startupGate&&!playable))return
   if(events.length>=100){if(event.type==='pointermove')return;events.shift()}
   if(event.type==='pointermove'&&events.at(-1)?.type==='pointermove'&&events.at(-1).id===event.id)events.pop()
   events.push({source:'device',...event})
@@ -649,7 +669,7 @@ function feedbackReceived(packet,list){
        if(event.type==='pointerup'||!packet.input?.[i])input.set(key,b,event.type==='pointerdown')
      }
    }
-   for(const c of packet.commands||[])command(c)
+   if(phase!=='loading')for(const c of packet.commands||[])command(c)
    cursorSync()
 }
 function receive({data:d}){
@@ -694,7 +714,10 @@ function receive({data:d}){
       break
    }
    case 'bindingError':bindingState={...bindingState,error:d.reason};break
-   case 'ready':ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed});break
+   case 'ready':
+      startupGate=materialGate(presentation.startup,d.earlyMaterials)
+      if(startupGate?.waiting)phase='loading'
+      ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed});break
    case 'recovered':
       if(recovering)sample(recoveries,{event:'recovered',tick:d.tick,frame:sequence,quality:d.quality},8)
       resetPresentation(0);recovering=false;ready=true;busy=false;cut=true;previous=0;break
@@ -783,17 +806,23 @@ function receive({data:d}){
       if(frame.phase===phase)feedbackReceived(d.interface,frame.events)
       if(hud?.outcome&&(phase==='playing'||phase==='replay'))change('result')
       if(phase==='replay'&&tick>=replayUntil)change('paused')
-      if(startup.hidden!==true){
+      if(frame.phase==='loading'){
+        // Replace the HTML boot indicator with the game's portable loading UI.
+        // Publish menu readiness only after a subsequent menu frame has drawn.
+        startup.hidden=true
+        startupGate.update(d.earlyMaterials,arrival)
+        if(!startupGate.waiting)phase='menu'
+      }else if(!playable){
         firstMenuAt??=arrival
         // Keep the initial loading indicator until animated autofocus can
         // receive the first key. An invisible button cannot strand a player.
         if(!d.interface?.autofocusPending||frame.phase!=='menu'||arrival-firstMenuAt>=1500){
-          startup.hidden=true;surface.focus({preventScroll:true})
+          playable=startup.hidden=true;surface.focus({preventScroll:true})
           mark('first-playable',{tick,frame:d.frame,waitingForFocus:!!d.interface?.autofocusPending})
           audio?.preload().catch(e=>sample(errors,e.message))
         }
       }
-      if(startup.hidden)document.body.dataset.phase=frame.phase
+      if(playable)document.body.dataset.phase=frame.phase
       sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode,...(d.views&&{views:d.views})},120)
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
@@ -860,16 +889,18 @@ function step(time,eyes){
    ...(xrPendingGesture&&{pending:true}),
  }
  const shading=resolution.shading
+ const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
+    ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
     cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
  const shape=eyes?headsetShape(eyes.size):view
  const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
-    speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu:phase==='menu',deferDetail:!startup.hidden,
+    speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
     interface:uiPacket,
     shadowCacheMiB:shadowLimit,gpuBudgetMiB:resolution.memoryBudget/1048576,
     ...(shading&&{shading}),
-    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:phase==='menu'?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
+    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false
  return sequence
 }
@@ -929,8 +960,9 @@ export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
+    ...(startupGate&&{startup:{...startupGate.status}}),
     persistence,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
-    camera:phase==='menu'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
+    camera:phase==='menu'||phase==='loading'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     xr:{...xr,pendingGesture:!!xrPendingGesture,diegetic:xrDiegeticAnchor,comfort:{...xrComfort},pointer:xrInput.lastPointer,...(stereo&&{session:stereo.inspect()})},
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},

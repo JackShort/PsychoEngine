@@ -43,14 +43,58 @@ pub fn describe_asset(format: &str, raw: &[u8]) -> Result<Value> {
         Ok(json!({"kind":"image","size":img.size,"bytes":raw.len()}))
     }
 }
+fn validate_startup(options: &Value) -> Result<()> {
+    let settings = options.as_object().context("presentation.startup must be an object")?;
+    ensure!(
+        settings.keys().all(|k| matches!(k.as_str(), "waitForEarlyMaterials" | "timeoutMs")),
+        "presentation.startup accepts waitForEarlyMaterials and timeoutMs"
+    );
+    ensure!(
+        settings.get("waitForEarlyMaterials").is_none_or(Value::is_boolean),
+        "presentation.startup.waitForEarlyMaterials must be a boolean"
+    );
+    ensure!(
+        settings.get("timeoutMs").is_none_or(|v| v.as_u64().is_some_and(|ms| (100..=60_000).contains(&ms))),
+        "presentation.startup.timeoutMs must be an integer from 100 to 60000"
+    );
+    Ok(())
+}
+
+#[test]
+fn startup_requires_a_bounded_wait() {
+    for valid in [
+        json!({}),
+        json!({"waitForEarlyMaterials":false}),
+        json!({"waitForEarlyMaterials":true,"timeoutMs":100}),
+        json!({"timeoutMs":60000}),
+    ] {
+        validate_startup(&valid).unwrap();
+    }
+    for invalid in [
+        Value::Null,
+        json!(true),
+        json!({"waitForEarlyMaterials":"true"}),
+        json!({"waitForEarlyMaterial":true}),
+        json!({"timeoutMs":99}),
+        json!({"timeoutMs":60001}),
+        json!({"timeoutMs":200.5}),
+        json!({"timeoutMs":"12000"}),
+    ] {
+        assert!(validate_startup(&invalid).is_err(), "{invalid}");
+    }
+}
+
 pub fn validate(p: &Project) -> Result<Value> {
     let (config, sheet, code) = convert(compiler::compile(&p.ui))?;
     convert(interface::controls::resolve(interface::controls::source(p),&Value::Null))?;
     if let Some(plane)=&config.plane{convert(plane.check_project(p))?;}
     if !config.presentation.is_null(){
         let settings=config.presentation.as_object().context("presentation must be an object")?;
-        ensure!(settings.keys().all(|k|matches!(k.as_str(),"openingCamera"|"camera"|"audio"|"controls"|"workload"))&&config.presentation.to_string().len()<32768,
-            "presentation accepts openingCamera, camera, audio, controls, workload and up to 32 KiB");
+        ensure!(settings.keys().all(|k|matches!(k.as_str(),"openingCamera"|"camera"|"audio"|"controls"|"workload"|"startup"))&&config.presentation.to_string().len()<32768,
+            "presentation accepts openingCamera, camera, audio, controls, workload, startup and up to 32 KiB");
+        if let Some(options) = settings.get("startup") {
+            validate_startup(options)?;
+        }
         for name in ["openingCamera","camera"]{
             if let Some(value)=settings.get(name){
                 ensure!(p.scene.entities.iter().any(|e|value==&e.id&&e.components.camera.is_some()),"no {name} entity named {value}");
@@ -113,6 +157,8 @@ pub fn cook(p: &Project, root: &Path) -> Result<Vec<u8>> {
 }
 fn schema() -> Value {
     json!({"properties":interface::css::PROPERTIES.split_whitespace().collect::<Vec<_>>(),"lengths":["px","em","rem","vw","vh","%","auto"],
+    "startup":{"field":"presentation.startup","waitForEarlyMaterials":false,"timeoutMs":12000,
+        "rangeMs":[100,60000],"model":"When enabled, handle phase loading with loading.ready and loading.total before the menu. Mark materials with loadEarly."},
     "plane":{"axis":"xy or xz","height":18,"center":[0,0],"follow":"optional root id","clear":"#10141c","snap":true,"sortY":true,"nearest":true,"sprites":{"entityId":{"image":"alias in images","layer":1,"anchor":[0.5,1],"size":[2,2],"region":[0,0,16,16],"frames":2,"fps":8}},"tiles":[{"image":"sheet","origin":[-2,0],"cell":[16,16],"size":[1,1],"columns":4,"cells":[1,0,1,2]}]},
     "selectors":["element","#id",".class","descendant",":root",":selected",":hover",":focus",":active",":disabled",":dragging",":dragover"],
     "media":["min-width","max-width","min-height","max-height","prefers-contrast: more | no-preference","prefers-reduced-motion: reduce | no-preference"],

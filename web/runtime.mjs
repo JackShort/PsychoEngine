@@ -392,7 +392,7 @@ function queueMaterials(resident){
 }
 // Reconsider outstanding layers at dispatch, after the actual camera and poses
 // have been submitted. No slot implies a character, landscape or other role.
-function nextMaterial(allowExtra=true){
+function nextMaterial(allowExtra=true,earlyOnly=false){
   const coverage=renderer.materialDemand?.()
   const model=32,fur=8,armour=16,leaves=2
   const pendingBase=new Set()
@@ -400,6 +400,7 @@ function nextMaterial(allowExtra=true){
   let best=-1,tier=-1,score=-1,tie=-1
   for(let i=0;i<materialRequests.length;i++){
     const layer=materialRequests[i]
+    if(earlyOnly&&!layer.early)continue
     if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)))continue
     // `loadEarly` counts as filling the screen before its model is drawn.
     const projected=layer.early?1:coverage?.[layer.slot]||0
@@ -420,6 +421,21 @@ function nextMaterial(allowExtra=true){
   // refilling it with offscreen base layers.
   if(!allowExtra&&tier<2&&materialRequests.some(l=>l.early&&l.extra&&!pendingBase.has(l.slot)))return null
   return best<0?null:materialRequests.splice(best,1)[0]
+}
+// A request leaving the queue does not make its texture visible. The renderer
+// updates a slot's edge only when all rows and mip levels are resident.
+function earlyMaterials(){
+  const resident=renderer.residentMaterials?.()
+  let ready=0,total=0,failed=0
+  for(const layer of scenery.materials||[]){
+    if(!layer.loadEarly)continue
+    const edge=reduced()?256:layer.detailEdge||512
+    total++
+    if(resident?.[layer.slot]>=edge)ready++
+    // A failed base packet can still be replaced by the full pyramid.
+    else if(failedDetails.has('mat:'+layer.slot+'-'+edge))failed++
+  }
+  return {ready,total,...(failed&&{failed})}
 }
 // Mobile is Compact's content (256 px materials, no extra detail or photographed
 // sky) with smaller renderer targets. Standard and Compact pass no tier, so
@@ -520,6 +536,7 @@ async function start(data) {
   const ready = now()
   const report = JSON.parse(renderer.report())
   send('ready',{embed:1,build:manifest.build,device:report.device,profile:quality,roster:manifest.counts,
+       ...(interfacePack&&manifest.presentation?.startup?.waitForEarlyMaterials===true&&{earlyMaterials:earlyMaterials()}),
        metrics:{load:loaded-start,wasm:boot-loaded,graphics:ready-boot,total:ready-start,memory:wasm.memory.buffer.byteLength}})
 }
 function backgroundError(e){
@@ -529,7 +546,7 @@ function recordDetailFailure(key, entry, text) {
   if (typeof failedDetails !== 'undefined') failedDetails.set(key, entry)
   send('notice', {text, reason: entry.reason, kind: entry.kind, id: entry.id, name: entry.name, url: entry.url})
 }
-function stream() {
+function stream(earlyOnly=false) {
   if (complete.length) {
     const item = complete.shift()
     const {id,bytes,edge,extra} = item
@@ -563,7 +580,7 @@ function stream() {
   // Camera demand can move an upgrade ahead of offscreen base layers.
   // Gate the selected job, including retries, while a sliced packet is live.
   const layer=materialRequests.length && activeLoads<2 && complete.length<2
-    && nextMaterial(activeLoads===0 && complete.length===0)
+    && nextMaterial(activeLoads===0 && complete.length===0,earlyOnly)
   if(layer) {
     const {slot,edge,extra}=layer
     const job=loadGeneration
@@ -574,6 +591,9 @@ function stream() {
       .catch(e=>{if(job===loadGeneration)recordDetailFailure(`mat:${slot}-${edge}`,{kind:'material',id:slot,name:`${slot}-${edge}.mat`,url,edge,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
       .finally(()=>activeLoads--)
   }
+  // Leave bandwidth and the large-packet slot to the requested maps until
+  // startup finishes, then use the normal camera-driven stream.
+  if(earlyOnly)return
   if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!complete.length){
     const job=loadGeneration
     backgroundRequest=false
@@ -736,13 +756,12 @@ async function render(data) {
   }
   if(cameraArm){cameraArm.tick=g.tick();cameraArm.frame=renderer.frame_number()}
   const submitted=now()
-  // The complete coarse scene is already present. Wait for the opening
-  // controls to be usable before fetching or decoding close-up detail.
+  // Before opening controls are usable, only opted-in startup maps may load.
   // A completed upload affects the next draw. Sample before and after dispatch
   // so this frame cannot claim detail while applying or requesting more work.
   const settled=()=>!materialRequests.length&&!activeLoads&&!complete.length&&!backgroundRequest
   const detail=!data.deferDetail&&settled()
-  if(!data.deferDetail)stream()
+  if(!data.deferDetail)stream(data.earlyOnly)
   const streamed=now()
   if (mustRefresh || (g.tick()!==lastHud && (Math.abs(lastHud-g.tick())>=(source.game.play?1:3) || g.ended() || !rate))) state(!!timeline&&g.tick()<lastHud,cameraArm?.resolved)
   mustRefresh = false
@@ -766,6 +785,7 @@ async function render(data) {
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
+      ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
       detail:settledNow,detailComplete:settledNow&&failedDetail.length===0,...(failedDetail.length&&{failedDetail}),

@@ -54,7 +54,35 @@ A held item that has not been raised yet covers no pixels, so on a cold start it
 
 Hinted 512 maps go first. Hinted 1K and 2K packets follow once every visible material has its 512 map, ahead of other high packets and all offscreen maps. Models that share a pooled texture layer share the hint, so one hinted model is enough. The order is the same in the browser and the desktop player, after a level change and after `retryDetail()`.
 
-The hint only reorders downloads. It adds no bandwidth, and a player who raises the item before its files arrive still sees the lower level. Every hinted map delays the others, so keep it to a few materials. Virtual tiles still follow the camera; the hint covers only their 512 map. Reimport a model to change the setting. To hold the start until detail has loaded, use `readyWhen: 'detail-strict'` when [embedding](embed.md), at the cost of a longer cold start for the whole scene.
+By itself, the hint only reorders downloads. It adds no bandwidth, and a player who raises the item before its files arrive still sees the lower level. Every hinted map delays the others, so keep it to a few materials. Virtual tiles still follow the camera; the hint covers only their 512 map. Reimport a model to change the setting. To hold the start until detail has loaded, use `readyWhen: 'detail-strict'` when [embedding](embed.md), at the cost of a longer cold start for the whole scene.
+
+### Wait for selected materials in the opening screen
+
+The portable desktop and web players can keep gameplay and menu input disabled until marked layers reach the GPU. Add the following to the portable interface configuration (`ui.set` source) and draw a screen for `u.game.phase === "loading"`. The player still prepares the main graphics pipelines first. The interface is available once the renderer can present frames.
+
+```json
+{
+  "presentation": {
+    "startup": { "waitForEarlyMaterials": true, "timeoutMs": 12000 }
+  }
+}
+```
+
+```jsx
+function view(u) {
+  if (u.game.phase === "loading") {
+    const p = u.game.loading
+    return <screen id="loading"><text role="status">{'Loading '+p.ready+' / '+p.total}</text></screen>
+  }
+  return <Menu/>
+}
+```
+
+Each marked layer counts once. Standard waits for its configured 1K or 2K pyramid if present, otherwise 512. Compact and mobile use 256. Virtual surfaces wait for their conventional base. Higher virtual tiles still depend on camera visibility. A decoded packet only counts as ready once all its rows have uploaded. Other scene detail resumes streaming after the opening wait.
+
+The wait starts at the first presented frame. It ends as soon as all requested layers are ready or have failed, or the timeout expires. The default is 12,000 ms and the allowed range is 100 to 60,000 integer milliseconds. Unavailable layers keep the best resident map. Omit the option, set it to false or mark no materials to retain immediate startup. Returning to the menu and changing levels do not repeat the wait.
+
+Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. Test both rendering profiles with cold caches before choosing which layers to mark.
 
 ## Reuse an embedded material
 

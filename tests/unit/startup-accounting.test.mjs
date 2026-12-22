@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import vm from 'node:vm'
 import {startupTransfer} from '../runtime/profile.mjs'
 
 const entry={path:'index.html',bytes:60,transfer:30}
@@ -9,6 +11,69 @@ const music={path:'app-xyz/music',bytes:999,transfer:960,startup:false}
 const m={build:'xyz',entry,files:{data,camera,music}}
 const file=(path,size,encoding='identity')=>({name:'/'+path,size,encoding})
 const start=[file(entry.path,30,'gzip'),file('app-xyz/manifest.json',56,'gzip')]
+
+// Exercise the stock portable host's handshake without a device. The worker
+// tests in material-slices cover the actual upload and residency accounting.
+const host=readFileSync(new URL('../../web/platform.mjs',import.meta.url),'utf8')
+function player(config,initial={ready:0,total:2}){
+  const ctx={
+    presentation:{startup:config},game:{},ready:false,playable:false,phase:'menu',hud:{},
+    events:[],feedback:{},startup:{hidden:false},document:{body:{dataset:{phase:'loading'}}},
+    commands:[],command:c=>ctx.commands.push(c),now:()=>ctx.time,firstMenuAt:undefined,
+    audio:null,mark(){},cursorSync(){},accessibility(){},settleStereo(){},surface:{focus(){}},
+    sample(){},presented:[],timings:[]
+  }
+  const block=(a,b)=>host.slice(host.indexOf(a),host.indexOf(b,host.indexOf(a)))
+  const api=vm.runInNewContext([
+    block('function materialGate(','function mark('),block('function route(','function change('),
+    block('function feedbackReceived(','// Counts are callback'),';({receive,route})'
+  ].join('\n'),ctx)
+  api.receive({data:{type:'ready',earlyMaterials:initial}})
+  const frame=(time,earlyMaterials,commands=[])=>{
+    ctx.time=time
+    ctx.frame={phase:ctx.phase,sequence:1,tick:0,events:[]}
+    api.receive({data:{type:'frame',sequence:1,tick:0,breakdown:[],earlyMaterials,interface:{commands}}})
+    return ctx.document.body.dataset.phase
+  }
+  return {ctx,frame,route:api.route}
+}
+
+test('early materials hold input and menu readiness through the last loading frame',()=>{
+  const {ctx,frame,route}=player({waitForEarlyMaterials:true})
+  assert.equal(ctx.phase,'loading')
+  route({type:'key',key:'Enter'})
+  assert.equal(frame(5000,{ready:1,total:2},[{kind:'platform',name:'start'}]),'loading')
+  assert.equal(ctx.startup.hidden,true)
+  assert.equal(ctx.commands.length,0)
+  assert.equal(frame(5120,{ready:2,total:2}),'loading')
+  assert.deepEqual({...ctx.startupGate.status},{ready:2,total:2,elapsedMs:120,timedOut:false})
+  route({type:'key',key:'Enter'})
+  assert.equal(ctx.events.length,0)
+  assert.equal(frame(5150),'menu')
+  route({type:'key',key:'Enter'})
+  assert.equal(ctx.events.length,1)
+})
+
+test('early loading is optional, has no minimum duration and falls back on failure or timeout',()=>{
+  assert.equal(player().frame(0),'menu')
+  const config={waitForEarlyMaterials:true}
+  assert.equal(player(config,{ready:0,total:0}).frame(0),'menu')
+  assert.equal(player(config,{ready:2,total:2}).frame(0),'menu')
+  const lost=player(config)
+  lost.frame(0,{ready:1,total:2,failed:1})
+  assert.equal(lost.frame(16),'menu')
+  assert.equal(lost.ctx.startupGate.status.timedOut,false)
+  for(const [timeoutMs,limit] of [[undefined,12000],[5,100],[1300,1300],[90000,60000]]){
+    const {ctx,frame}=player({...config,timeoutMs})
+    const partial={ready:1,total:2}
+    frame(4000,partial)
+    frame(3999+limit,partial)
+    assert.equal(ctx.phase,'loading')
+    frame(4000+limit,partial)
+    assert.equal(ctx.startupGate.status.timedOut,true)
+    assert.equal(frame(4016+limit),'menu')
+  }
+})
 
 test('sidecars count only on the routes where the server sent them',()=>{
   const inputs=[...start,file(data.path+'.br',300)]

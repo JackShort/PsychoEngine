@@ -35,9 +35,9 @@ function stream(requests,{pages=0,prepare=decoded}={}){
   }
   const api=vm.runInNewContext([
     functions('nextGeneration','selectLevel'),
-    functions('nextMaterial','reduced'),
+    functions('nextMaterial','connectOptions'),
     functions('backgroundError','state'),
-    ';({tick:stream,reset:nextGeneration})'
+    ';({tick:stream,reset:nextGeneration,status:earlyMaterials})'
   ].join('\n'),ctx)
   return {ctx,...api,events,packets,warnings}
 }
@@ -205,4 +205,48 @@ test('failed priority download remembers the selected upgrade for retry',async()
   await settle()
   const entry=t.ctx.failedDetails.get('mat:16-1024')
   assert.deepEqual([entry.id,entry.edge,entry.extra],[16,1024,true])
+})
+
+test('startup waits for the last row of hinted detail and leaves ordinary work queued',async()=>{
+  const t=stream([layer(7,512),{...layer(1,512),early:true},{...layer(1),early:true}],{pages:1})
+  const {ctx}=t
+  ctx.quality='standard'
+  ctx.scenery.materials=[{slot:7},{slot:1,loadEarly:true,detailEdge:2048}]
+  const edges=[64,64]
+  ctx.renderer.residentMaterials=()=>edges
+  ctx.renderer.materials=()=>{edges[1]=512}
+  const part=ctx.renderer.materialSlice
+  ctx.renderer.materialSlice=(slot,edge,...args)=>{
+    const offset=part(slot,edge,...args)
+    if(!offset)edges[slot]=edge
+    return offset
+  }
+  for(let i=0;i<5;i++){
+    assert.equal(t.status().ready,0)
+    t.tick(true)
+    await settle()
+  }
+  assert.deepEqual({...t.status()},{ready:1,total:1})
+  const gets=()=>t.events.filter(e=>e[0]==='get').map(e=>e[1])
+  assert.deepEqual(gets(),['materials/1-512.mat','materials/1-2048.mat'])
+  t.tick()
+  assert.deepEqual(gets().slice(2),['materials/7-512.mat','scenery/page0.mesh'])
+})
+
+test('startup counts resident profile edges and only terminal failures',()=>{
+  const t=stream([]),{ctx}=t
+  ctx.scenery.materials=[{slot:1,loadEarly:true,detailEdge:2048},{slot:2,loadEarly:true},{slot:3}]
+  const edges=[0,256,512]
+  ctx.renderer.residentMaterials=()=>edges
+  for(const quality of ['compact','mobile']){
+    ctx.quality=quality
+    assert.deepEqual({...t.status()},{ready:2,total:2})
+  }
+  ctx.quality='standard'
+  ctx.failedDetails.set('mat:1-512',{})
+  assert.deepEqual({...t.status()},{ready:1,total:2})
+  ctx.failedDetails.set('mat:1-2048',{})
+  assert.deepEqual({...t.status()},{ready:1,total:2,failed:1})
+  edges[1]=2048
+  assert.deepEqual({...t.status()},{ready:2,total:2})
 })

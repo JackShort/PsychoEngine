@@ -160,6 +160,94 @@ struct MaterialRequest {
     flags: u32,
     early: bool,
 }
+
+/// A single startup barrier, independent of simulation time. The target is
+/// the profile's final conventional mip pyramid, not just a completed read:
+/// preparing a packet and uploading its last row can be many frames apart.
+pub struct Startup {
+    pending: BTreeMap<u32, u32>,
+    ready: usize,
+    failed: usize,
+    timeout_ms: f64,
+    first_frame: Option<f64>,
+    elapsed_ms: f64,
+    done: bool,
+}
+
+impl Startup {
+    fn new(options: &Value) -> Option<Self> {
+        (options["waitForEarlyMaterials"] == true).then(|| Self {
+            pending: BTreeMap::new(),
+            ready: 0,
+            failed: 0,
+            timeout_ms: options["timeoutMs"].as_f64().unwrap_or(12000.).clamp(100., 60000.),
+            first_frame: None,
+            elapsed_ms: 0.,
+            done: false,
+        })
+    }
+
+    /// A lost graphics device can replace the entire queue during startup.
+    /// Recompute the targets, but preserve the original deadline. Later level
+    /// changes and live edits must never reopen the loading screen.
+    fn queue(&mut self, layers: &[(u32, u32, u32, bool)], compact: bool, resident: &[u32]) {
+        if self.done {
+            return;
+        }
+        self.pending = layers.iter().filter(|l| l.3).map(|&(slot, _, detail, _)| {
+            (slot, if compact { 256 } else { detail.max(512) })
+        }).collect();
+        self.ready = 0;
+        self.failed = 0;
+        self.update(resident);
+    }
+
+    fn update(&mut self, resident: &[u32]) {
+        let before = self.pending.len();
+        self.pending.retain(|&slot, edge| {
+            resident.get(slot as usize).copied().unwrap_or(0) < *edge
+        });
+        self.ready += before - self.pending.len();
+        self.done = self.pending.is_empty() || self.elapsed_ms >= self.timeout_ms;
+    }
+
+    fn presented(&mut self, now: f64, resident: &[u32]) {
+        self.elapsed_ms = now - *self.first_frame.get_or_insert(now);
+        self.update(resident);
+    }
+
+    fn next(requests: &[MaterialRequest], allow_extra: bool) -> Option<usize> {
+        // All base requests precede the detail requests in queue_materials.
+        requests.iter().position(|r| r.early && (!r.extra || allow_extra))
+    }
+
+    fn unavailable(&mut self, slot: u32, edge: u32) {
+        // A failed base layer may still have a usable high-resolution packet.
+        if !self.done && self.pending.get(&slot) == Some(&edge) {
+            self.pending.remove(&slot);
+            self.failed += 1;
+        }
+    }
+
+    pub fn waiting(&self) -> bool {
+        !self.done
+    }
+
+    pub fn progress(&self) -> Value {
+        json!({"ready":self.ready,"total":self.ready+self.failed+self.pending.len()})
+    }
+
+    pub fn report(&self) -> Value {
+        let mut report = self.progress();
+        report["elapsedMs"] = json!(self.elapsed_ms);
+        report["timedOut"] = json!(self.done && !self.pending.is_empty());
+        if self.failed > 0 {
+            report["failed"] = json!(self.failed);
+        }
+        report
+    }
+}
+
 enum Loaded {
     Page(u32),
     Material { slot: u32, edge: u32, extra: bool },
@@ -1472,6 +1560,7 @@ pub struct Runtime {
     failed: HashSet<i64>,
     complete: VecDeque<Item>,
     requests: Vec<MaterialRequest>,
+    pub startup: Option<Startup>,
     /// Virtual material page streamer (LRU compressed cache + generation fencing).
     virtual_pages: VirtualPageStream,
     background: bool,
@@ -1596,6 +1685,7 @@ impl Runtime {
             failed: HashSet::new(),
             complete: VecDeque::new(),
             requests: vec![],
+            startup: Startup::new(&manifest["presentation"]["startup"]),
             virtual_pages: VirtualPageStream::default(),
             background: false,
             active: 0,
@@ -1652,7 +1742,11 @@ impl Runtime {
                 .unwrap_or_default()
                 .to_string(),
         };
-        progress(0.66, if planar { "Preparing sprites" } else { "Preparing lighting" });
+        progress(0.66, if planar { "Preparing sprites" } else if this.startup.is_some() {
+            "Preparing shaders and lighting"
+        } else {
+            "Preparing lighting"
+        });
         this.connect()?;
         Ok((this, world))
     }
@@ -1858,6 +1952,9 @@ impl Runtime {
                 ))
             })
             .collect();
+        if let Some(startup) = &mut self.startup {
+            startup.queue(&layers, self.compact, resident.as_deref().unwrap_or_default());
+        }
         for &(slot, flags, _, early) in &layers {
             if have(slot) < edge {
                 self.requests.push(MaterialRequest {
@@ -1886,6 +1983,10 @@ impl Runtime {
     /// Reconsider outstanding layers at dispatch, after the actual camera
     /// and poses have been submitted.
     fn next_material(&mut self, allow_extra: bool) -> Option<MaterialRequest> {
+        if self.startup.as_ref().is_some_and(Startup::waiting) {
+            let index = Startup::next(&self.requests, allow_extra)?;
+            return Some(self.requests.remove(index));
+        }
         let coverage = self
             .view
             .as_mut()
@@ -2052,14 +2153,19 @@ impl Runtime {
                     offset: 0,
                     background: false,
                 }),
-                (Loaded::Material { extra, .. }, Err(e)) => self.notice(
-                    if extra {
-                        "Extra material detail unavailable. Keeping the resident maps."
-                    } else {
-                        "Using base material detail."
-                    },
-                    e,
-                ),
+                (Loaded::Material { slot, edge, extra }, Err(e)) => {
+                    if let Some(startup) = &mut self.startup {
+                        startup.unavailable(slot, edge);
+                    }
+                    self.notice(
+                        if extra {
+                            "Extra material detail unavailable. Keeping the resident maps."
+                        } else {
+                            "Using base material detail."
+                        },
+                        e,
+                    );
+                }
                 (Loaded::Background, Ok(bytes)) => self.complete.push_back(Item {
                     id: 0,
                     edge: 0,
@@ -2105,6 +2211,9 @@ impl Runtime {
                 }
                 Err(e) => {
                     self.failed.insert(item.id);
+                    if item.id < 0 && let Some(startup) = &mut self.startup {
+                        startup.unavailable((-1 - item.id) as u32, item.edge);
+                    }
                     self.notice("Detail unavailable. Keeping distant scenery.", e);
                 }
             }
@@ -2118,6 +2227,11 @@ impl Runtime {
                 let name = format!("{}materials/{slot}-{edge}.mat", self.level_prefix);
                 self.load(name, Loaded::Material { slot, edge, extra });
             }
+        }
+        // Leave room for the next large priority upload. Otherwise the mesh
+        // and background jobs can indefinitely prevent an idle queue.
+        if self.startup.as_ref().is_some_and(Startup::waiting) {
+            return;
         }
         if self.background && self.requests.is_empty() && self.active == 0 && self.complete.is_empty() {
             self.background = false;
@@ -2483,9 +2597,15 @@ impl Runtime {
             arm["tick"] = json!(tick);
             arm["frame"] = json!(frame);
         }
-        // The complete coarse scene is already present. Wait for the opening
-        // controls to be usable before reading or decoding close-up detail.
-        if !args.defer_detail {
+        // The first successful draw starts the deadline. GPU initialization
+        // and skipped presentations before that first frame don't consume it.
+        if self.startup.as_ref().is_some_and(Startup::waiting) {
+            let now = self.now();
+            self.stream();
+            if let (Some(startup), Some(View::Spatial(r))) = (&mut self.startup, &self.view) {
+                startup.presented(now, &r.resident_materials());
+            }
+        } else if !args.defer_detail {
             self.stream();
         }
         let step = if self.scripted { 1 } else { 3 };
@@ -3099,6 +3219,97 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::path::PathBuf;
+
+    const LAYERS: [(u32, u32, u32, bool); 3] = [
+        (0, 0, 2048, false), (1, 32, 2048, true), (2, 32, 0, true),
+    ];
+
+    #[test]
+    fn startup_needs_an_explicit_opt_in_and_unresident_priority_slots() {
+        for options in [
+            Value::Null,
+            json!({"timeoutMs":500}),
+            json!({"waitForEarlyMaterials":false}),
+            json!({"waitForEarlyMaterials":"true"}),
+        ] {
+            assert!(Startup::new(&options).is_none());
+        }
+        let options = json!({"waitForEarlyMaterials":true});
+        let mut startup = Startup::new(&options).unwrap();
+        startup.queue(&LAYERS[..1], false, &[64]);
+        assert!(!startup.waiting());
+        assert_eq!(startup.report(), json!({"ready":0,"total":0,"elapsedMs":0.0,"timedOut":false}));
+        let mut compact = Startup::new(&options).unwrap();
+        compact.queue(&LAYERS, true, &[64, 256, 256]);
+        assert!(!compact.waiting());
+        assert_eq!(compact.progress(), json!({"ready":2,"total":2}));
+        // A later level or live edit cannot resurrect a loading screen.
+        compact.queue(&LAYERS, false, &[64; 3]);
+        assert!(!compact.waiting());
+    }
+
+    #[test]
+    fn startup_waits_for_the_last_detail_row_and_counts_slots_once() {
+        let mut startup = Startup::new(&json!({"waitForEarlyMaterials":true})).unwrap();
+        startup.queue(&LAYERS, false, &[64, 64, 512]);
+        assert_eq!(startup.progress(), json!({"ready":1,"total":2}));
+        startup.presented(52000., &[64, 512, 512]);
+        assert!(startup.waiting());
+        assert_eq!(startup.report()["elapsedMs"], 0.);
+        startup.presented(52110., &[64, 512, 512]);
+        assert!(startup.waiting());
+        startup.presented(52430., &[64, 2048, 512]);
+        assert!(!startup.waiting());
+        assert_eq!(startup.report(), json!({"ready":2,"total":2,"elapsedMs":430.0,"timedOut":false}));
+    }
+
+    #[test]
+    fn startup_drains_the_queue_for_priority_detail_before_background_work() {
+        let layer = |slot, edge, early| MaterialRequest { slot, edge, extra: edge > 512, flags: 0, early };
+        let mut requests = vec![
+            layer(0, 512, false), layer(1, 512, true), layer(2, 512, true),
+            layer(0, 2048, false), layer(1, 2048, true),
+        ];
+        for slot in [1, 2] {
+            let index = Startup::next(&requests, false).unwrap();
+            assert_eq!(requests.remove(index).slot, slot);
+        }
+        assert_eq!(Startup::next(&requests, false), None);
+        let index = Startup::next(&requests, true).unwrap();
+        assert_eq!(requests.remove(index).edge, 2048);
+        assert_eq!(Startup::next(&requests, true), None);
+        assert!(requests.iter().all(|r| !r.early));
+    }
+
+    #[test]
+    fn startup_only_releases_an_unavailable_slot_on_a_terminal_failure() {
+        let mut startup = Startup::new(&json!({"waitForEarlyMaterials":true})).unwrap();
+        startup.queue(&LAYERS, false, &[64; 3]);
+        startup.unavailable(1, 512);
+        startup.presented(100., &[64, 64, 512]);
+        assert!(startup.waiting());
+        assert_eq!(startup.report()["failed"], Value::Null);
+        startup.unavailable(1, 2048);
+        startup.presented(160., &[64, 64, 512]);
+        assert!(!startup.waiting());
+        assert_eq!(startup.report(), json!({"ready":1,"total":2,"failed":1,"elapsedMs":60.0,"timedOut":false}));
+    }
+
+    #[test]
+    fn startup_deadline_is_bounded_and_survives_a_device_reconnect() {
+        for (option, deadline) in [(Value::Null, 12000.), (json!(-2), 100.), (json!(98765), 60000.), (json!(333), 333.)] {
+            let mut startup = Startup::new(&json!({"waitForEarlyMaterials":true,"timeoutMs":option})).unwrap();
+            startup.queue(&LAYERS, true, &[64; 3]);
+            startup.presented(50000., &[64, 256, 64]);
+            assert_eq!(startup.progress(), json!({"ready":1,"total":2}));
+            startup.queue(&LAYERS, true, &[64; 3]);
+            startup.presented(50000. + deadline - 1., &[64; 3]);
+            assert!(startup.waiting());
+            startup.presented(50000. + deadline, &[64; 3]);
+            assert!(!startup.waiting());
+            assert_eq!(startup.report(), json!({"ready":0,"total":2,"elapsedMs":deadline,"timedOut":true}));
+        }
+    }
 
     fn sha(bytes: &[u8]) -> String {
         Sha256::digest(bytes)

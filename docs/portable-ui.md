@@ -4,6 +4,8 @@ Start from the blank template. The authoring surface is a project revision and t
 
 The compiler transforms JSX to Psychoscript, compiles the stylesheet and checks input bindings. It rasterizes supported SVGs, validates PNGs and bundles selected fonts into `interface.pui`. Rust computes layout with Taffy, resolves input and focus, shapes text with rustybuzz and submits a shared WebGPU atlas. The browser supplies device events, an accessibility mirror, text composition, startup messages, local storage and audio. The engine provides no visual editor. Native desktop adapters have not been qualified.
 
+If the opening view requires higher-resolution textures, the [startup loading phase](material-detail.md#wait-for-selected-materials-in-the-opening-screen) can hold the menu while the stock player uploads selected materials. Use the `loading` model to show progress in the same portable interface.
+
 ## A working button
 
 ```jsx
