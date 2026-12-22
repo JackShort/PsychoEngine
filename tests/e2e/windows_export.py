@@ -207,6 +207,7 @@ if __name__ == "__main__":
     for path in (HOST, CROSS / "psychoengine-player.exe"):
         assert path.is_file(), "build both players: scripts/native.sh, then scripts/native.sh --target windows-x64"
     with fixture("windows-export") as (p, _):
+        assert "ENGINE_HOME" in p.env, "pass --client target/client, so the test has an engine folder of its own without a Windows player"
         p.env["ENGINE_NATIVE_PLAYER"] = str(HOST)
         report = dict(session=session(p), example=example(p))
         if "WINDOWS_PROOF" in os.environ:

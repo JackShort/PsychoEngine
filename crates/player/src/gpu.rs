@@ -49,7 +49,7 @@ impl Image{
       size:w::Extent3d{width,height,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:w::TextureDimension::D2,
       format,usage,view_formats:&[],texture_binding_view_dimension:None});
    let view=texture.create_view(&Default::default());
-   let bpp=match format{F::Rgba32Uint|F::Rgba32Float=>16,HDR|F::Rgba16Uint=>8,_=>4};
+   let bpp=match format{F::Rgba32Uint|F::Rgba32Float=>16,HDR|F::Rgba16Uint=>8,F::R8Unorm=>1,_=>4};
    Self{texture,view,bytes:(width*height*bpp)as usize,name,width,height}
  }
 }
@@ -143,7 +143,7 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
 }
 fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
  let shadow=matches!(vs,"terrain_near"|"terrain_far"|"figure_near"|"figure_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
- let particles=fs==Some("dust");
+ let layer=fs==Some("dust_layer");let particles=layer||fs==Some("dust");
  let depth_only=fs==Some("solid_depth");
  let vis_resolve=fs==Some("vis_resolve");
  let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
@@ -157,13 +157,17 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
      // normals. Transparency cannot blend over or replace either signal.
      // Visibility buffer resolve writes color, motion, and all active signals
      // when a SW-rasterized pixel passes the Reverse-Z Greater depth test.
+     let hides=layer&&slot==1;
      let writes=if depth_only{false}else if vis_resolve{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
      // The opaque colour's alpha holds the share that ambient occlusion may
      // darken. A blended surface scales it by what it lets through, so the
      // composite darkens only the opaque light seen behind it.
-     let share=transparent&&slot==0;
+     // The particle layer's alpha holds the same share, for the scene behind it.
+     let share=(transparent||layer)&&slot==0;
      let alpha=w::BlendComponent{src_factor:w::BlendFactor::Zero,dst_factor:w::BlendFactor::OneMinusSrcAlpha,operation:w::BlendOperation::Add};
-     Some(w::ColorTargetState{format,blend:blend.then_some(if share{w::BlendState{alpha,..w::BlendState::ALPHA_BLENDING}}else{w::BlendState::ALPHA_BLENDING}),
+     // The second target gathers the opacity that things in front hide.
+     let gather=w::BlendComponent{src_factor:w::BlendFactor::OneMinusDst,dst_factor:w::BlendFactor::One,operation:w::BlendOperation::Add};
+     Some(w::ColorTargetState{format,blend:blend.then_some(if hides{w::BlendState{color:gather,alpha:gather}}else if share{w::BlendState{alpha,..w::BlendState::ALPHA_BLENDING}}else{w::BlendState::ALPHA_BLENDING}),
         write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
  }).collect();
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,

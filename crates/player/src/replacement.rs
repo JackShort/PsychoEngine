@@ -81,7 +81,7 @@ impl Renderer {
         &mut self,
         project: &world::Project,
         staged_bind: Option<SteadyBindings>,
-        staged_targets: Option<(scene_order::Selection, BindGroup)>,
+        staged_targets: Option<(scene_order::Selection, ParticleGroups)>,
         traced_grown: bool,
     ) -> ReconcileOutcome {
         let want_visuals = self.steady.world.visuals.is_some();
@@ -415,7 +415,7 @@ impl Renderer {
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
-        let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, BindGroup, extensions::Runtime), String> {
+        let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, extensions::Runtime), String> {
             check_manifest(&manifest)?;
             let d = &self.device;
             let q = &self.queue;
@@ -475,7 +475,7 @@ impl Renderer {
             let u = &steady.uniform;
             let s = &steady.world;
             let select = p.select.bind(d, u, s, &t.hiz.view);
-            let dust = Targets::dust_group(d, p, &steady, &t.depth);
+            let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
             let extensions = extensions::Runtime::new(d, q, &game.project, t, p, &steady)?;
             Ok((steady, bind, select, dust, extensions))
         })();

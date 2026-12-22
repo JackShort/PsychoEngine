@@ -17,9 +17,6 @@
 use psychoscript::{HostCtx, HostFunction, Val};
 use std::collections::HashSet;
 
-#[cfg(any(feature = "compiler", test))]
-use crate::Result;
-
 /// Recursively freeze an object/array/function graph in place using `HostCtx`.
 /// Handles cycles via `object_id` deduplication. Runs in native/WASM host code
 /// so freezing large static tables consumes a single VM step.
@@ -52,6 +49,12 @@ pub(crate) fn deep_freeze<'a>(cx: &mut HostCtx<'a>, root: Val<'a>) {
                     stack.push(prop);
                 }
             }
+            // Not enumerable, but it would keep state between calls.
+            if cx.type_of(v) == "function"
+                && let Ok(prototype) = cx.get(v, "prototype")
+            {
+                stack.push(prototype);
+            }
         }
         cx.freeze(v);
     }
@@ -83,43 +86,38 @@ pub(crate) enum LibraryKind {
     Stateful,
 }
 
-#[cfg(any(feature = "compiler", test))]
-pub(crate) fn reject_internal_names(script: &str, label: &str) -> Result<()> {
-    for word in script.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if matches!(word, "__engineLibrary" | "__engineFreeze") {
-            return Err(format!("{label}: unsupported gameplay identifier {word}"));
-        }
-    }
-    Ok(())
-}
-
 /// Emit one `if(name==="..."){...}` dispatch arm inside `useLibrary(name)`.
 #[cfg(any(feature = "compiler", test))]
-pub(crate) fn emit_arm(id: &str, script: &str) -> String {
+pub(crate) fn emit_arm(text: &mut crate::Program, id: &str, file: &str, script: &str) {
     match classify(script) {
         LibraryKind::JsonData(json_text) => {
             let escaped = single_quoted_js(&json_text);
-            format!(
+            text.push_str(&format!(
                 "if(name==={id:?}){{return __engineLibrary({id:?},()=>JSON.parse({escaped}))}}\n"
-            )
+            ));
         }
         LibraryKind::Stateless {
             const_bindings,
             return_offset,
         } => {
             let (head, tail) = script.split_at(return_offset);
-            let mut freezes = String::new();
+            text.push_str(&format!(
+                "if(name==={id:?}){{return __engineLibrary({id:?},function(){{\n"
+            ));
+            text.open(file, script);
+            text.copy(head, 0);
+            text.push_str("\n");
             for name in &const_bindings {
-                freezes.push_str("__engineFreeze(");
-                freezes.push_str(name);
-                freezes.push_str(");");
+                text.push_str(&format!("__engineFreeze({name});"));
             }
-            format!(
-                "if(name==={id:?}){{return __engineLibrary({id:?},function(){{\n{head}\n{freezes}\n{tail}\n}})}}\n"
-            )
+            text.push_str("\n");
+            text.copy(tail, return_offset);
+            text.push_str("\n})}\n");
         }
         LibraryKind::Stateful => {
-            format!("if(name==={id:?}){{return (function(){{\n{script}\n}})()}}\n")
+            text.push_str(&format!("if(name==={id:?}){{return (function(){{\n"));
+            text.push_script(file, script);
+            text.push_str("\n})()}\n");
         }
     }
 }
@@ -147,18 +145,17 @@ fn single_quoted_js(s: &str) -> String {
 
 /// Validate any `__engineLibrary(...)` calls present in code passed to
 /// `cook_rules`, guaranteeing that untrusted non-SDK scripts can never use
-/// `__engineLibrary` to cache a stateful closure across ticks.
+/// `__engineLibrary` to cache a stateful closure across ticks. The error is the
+/// byte where a refused call starts.
 #[cfg(any(feature = "compiler", test))]
-pub(crate) fn verify_cooked_cache_calls(text: &str) -> Result<bool> {
+pub(crate) fn verify_cooked_cache_calls(text: &str) -> std::result::Result<bool, usize> {
     let Some(tokens) = tokenize(text) else {
         // Fallback: if tokenizer rejects exotic syntax, forbid __engineLibrary outright.
-        if text
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|w| w == "__engineLibrary")
-        {
-            return Err("unsupported gameplay identifier __engineLibrary".into());
-        }
-        return Ok(false);
+        let mut words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        return match words.find(|w| *w == "__engineLibrary") {
+            Some(w) => Err(w.as_ptr() as usize - text.as_ptr() as usize),
+            None => Ok(false),
+        };
     };
     let mut found = false;
     let mut i = 0;
@@ -172,13 +169,13 @@ pub(crate) fn verify_cooked_cache_calls(text: &str) -> Result<bool> {
                 || !matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokKind::String))
                 || tokens.get(i + 3).map(|t| &t.kind) != Some(&TokKind::Comma)
             {
-                return Err("unsupported gameplay identifier __engineLibrary".into());
+                return Err(tokens[i].start);
             }
             let close = find_matching_close(&tokens, i + 1, TokKind::LParen, TokKind::RParen)
-                .ok_or("unsupported gameplay identifier __engineLibrary")?;
+                .ok_or(tokens[i].start)?;
             let factory = &tokens[i + 4..close];
             if !verify_factory_tokens(factory, text) {
-                return Err("unsupported gameplay identifier __engineLibrary".into());
+                return Err(tokens[i].start);
             }
             i = close + 1;
             continue;
@@ -1330,6 +1327,8 @@ mod tests {
                 if (b.extra !== undefined) throw new Error("top-level property leaked")
                 if (!Object.isFrozen(a.TABLE) || !Object.isFrozen(a.TABLE.hero))
                     throw new Error("expected frozen nested tables")
+                if (!Object.isFrozen(a.hpOf[["proto", "type"].join("")]))
+                    throw new Error("expected a frozen function prototype")
                 let threw = false
                 try { a.TABLE.hero.hp = 999 } catch (e) { threw = true }
                 if (!threw || a.TABLE.hero.hp !== 34) throw new Error("expected freeze on const table")

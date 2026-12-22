@@ -166,3 +166,142 @@ fn gameplay_refuses_ambient_time_random_and_async_interfaces() {
     // Large gameplay scripts beyond the legacy 288 KiB ceiling cook cleanly.
     assert!(cook_rules(&format!("{source}{}", " ".repeat(crate::MAX_COOKED_GAMEPLAY_BYTES))).is_ok());
 }
+
+#[test]
+fn gameplay_accepts_forbidden_words_as_plain_text() {
+    for expression in [
+        r#"'console-'+'tab'"#,
+        r#"["console","import","Promise","random",'async'].join()"#,
+        r#""the constructor's prototype""#,
+        r#""\"Date\" \\""#,
+        r#"`console ${1+1} Date ${`await ${2}`} eval`"#,
+        "1 // console.log, it's a `Date\n",
+        "1 /* import ` ' ${ constructor */",
+        "1 /* export\n * the rules */",
+        "[3,1]\n// not a random pick: the nearest chain wins\n.map(x=>x)\n/* no Date */ .filter(x=>x>1)",
+        "`${1 /* console */}${2 // eval\n}`",
+        r#""é console 日本 🚀""#,
+        r#"{label:"random",é:"console"}"#,
+        r#"/['"`]/.test("x") ? "console" : 'Date'"#,
+        r#"f.key==="eval""#,
+    ] {
+        let source = format!("return {{step(f){{return {{v:{expression}}}}}}}");
+        let code = cook_rules(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        Rules::new(&code).unwrap().frame(&json!({})).unwrap();
+    }
+}
+
+#[test]
+fn gameplay_refuses_forbidden_names_reached_through_text() {
+    for (expression, identifier) in [
+        ("`${Date.now()}`", "Date"),
+        ("`a${`b${console}`}`", "console"),
+        ("`${(x)=>x}// `+Date.now()", "Date"),
+        ("`${(a)}//`+Date.now()+`${(a)}`", "Date"),
+        ("/[`'\"/*]/.test(Date)", "Date"),
+        ("f['constructor']", "constructor"),
+        ("f?.[\"constructor\"]", "constructor"),
+        ("f[`constructor`]", "constructor"),
+        ("f['__proto__']", "__proto__"),
+        ("f['\\x63onstructor']", "constructor"),
+        ("f['\\u{63}onstructor']", "constructor"),
+        ("f['con\\\nstructor']", "constructor"),
+        ("f['construc'+'tor']", "constructor"),
+        ("f['con'+('struc'+`t${'o'}r`)]", "constructor"),
+        ("Math['ran'+'dom']()", "random"),
+        ("f['Date']", "Date"),
+        ("{'__proto__':f}", "__proto__"),
+        ("{['proto'+'type']:f}", "prototype"),
+        ("(({'constructor':c})=>c)(f)", "constructor"),
+        ("(({['construc'+'tor']:c})=>c)(f)", "constructor"),
+        ("(k=>f[k])('constructor')", "constructor"),
+        ("'constructor' in f", "constructor"),
+        ("class{'constructor'(){}}", "constructor"),
+        ("class{#prototype=1}", "prototype"),
+        ("f.c\\u006fnstructor", "escapes"),
+        ("D\\u{61}te.now()", "escapes"),
+        ("__engineLibr\\u0061ry", "escapes"),
+        ("import('x')", "import"),
+        ("(async()=>1)()", "async"),
+        ("éDate", "Date"),
+    ] {
+        let source = format!("return {{step(f){{return {{v:{expression}}}}}}}");
+        let error = cook_rules(&source).expect_err(&source);
+        assert!(
+            error.contains("unsupported gameplay identifier") && error.contains(identifier),
+            "{source}: {error}"
+        );
+    }
+}
+
+/// Line and column count characters in the author's own file, from one.
+#[test]
+fn a_refused_name_is_reported_where_its_author_wrote_it() {
+    let project = |game: &str, behavior: &str, library: &str| {
+        let mut p = build(game, behavior, false);
+        p.scripts.insert("helpers".into(), library.into());
+        let sdk = p.game.play.as_mut().unwrap().sdk.as_mut().unwrap();
+        sdk.libraries.insert("m".into(), "helpers".into());
+        cook_rules(&sdk::link(&p, game).unwrap())
+    };
+    let game = "// export random\nreturn {step(){return {}}}";
+    let behavior = "/* a random Date */\nreturn {}";
+    let library = "// __engineFreeze, import\nconst a = 1\nreturn {a}";
+    project(game, behavior, library).unwrap();
+    for (name, place, result) in [
+        ("Date", "scripts/orders.psy:2:30", project("// random\nreturn {step(){return {v:`é${Date}`}}}", behavior, library)),
+        ("random", "scripts/motion.psy:3:12", project(game, "// eval\n\nlet a=Math.random\nreturn {}", library)),
+        ("console", "scripts/helpers.psy:2:9", project(game, behavior, "const a=1\nreturn {console,a}")),
+        ("eval", "scripts/helpers.psy:1:9", project(game, behavior, "const a=eval\nreturn {a}")),
+        ("Date", "scripts/helpers.psy:2:6", project(game, behavior, "let n=0\nn=n+ Date\nreturn {n}")),
+        ("export", "scripts/motion.psy:2:1", project(game, "return {}\nexport const a=1", library)),
+        ("await", "scripts/motion.psy:2:9", project(game, "// await\nconst a=await  go()\nreturn {}", library)),
+        ("import", "scripts/helpers.psy:1:1", project(game, behavior, "import a from 'b'\nreturn {}")),
+        ("prototype", "scripts/orders.psy:1:19", project("return {step(f){f['proto'+'type']}}", behavior, library)),
+        ("__engineFreeze", "scripts/orders.psy:1:17", project("return {step(f){__engineFreeze(f)}}", behavior, library)),
+        ("random", "line 2:11", cook_rules("// Date\nreturn {v:random}")),
+    ] {
+        let error = result.unwrap_err();
+        assert!(error.starts_with(&format!("{place} unsupported gameplay identifier {name}")), "{error}");
+    }
+    let error = project(game, "return {}\nlet = = 1", library).unwrap_err();
+    assert!(error.starts_with("scripts/motion.psy:2:") && error.contains("SyntaxError"), "{error}");
+    // Nor is the author blamed for a call that the linker wrote.
+    let error = project("return {step(){return {}}", behavior, library).unwrap_err();
+    assert!(error.contains("SyntaxError") && !error.contains("identifier"), "{error}");
+}
+
+/// No reading of the source can see these keys, so they must lead nowhere.
+#[test]
+fn a_key_assembled_at_run_time_cannot_reach_shared_state() {
+    const KEYS: &str = "const C=['construc','tor'].join(''),P=['proto','type'].join('');";
+    for (body, reason) in [
+        ("Math[['ran','dom'].join('')]()", "Gameplay randomness"),
+        ("f.step[C]('return 1')()", "Function constructor"),
+        ("f[C][P].n=1", "not extensible"),
+        ("f[C].n=1", "not extensible"),
+        ("[][C][P].push=1", "read only"),
+        ("''[C][P].n=1", "not extensible"),
+        ("(()=>1)[C][P].n=1", "not extensible"),
+        ("/./[C][P].n=1", "not extensible"),
+        ("(function*(){})()[C][P].n=1", "not extensible"),
+        ("[].values()[C][P].n=1", "not extensible"),
+        ("new Map()[C][P].n=1", "not extensible"),
+        ("new Uint8Array(1).buffer[C][P].n=1", "not extensible"),
+        ("Error()[C][P].n=1", "not extensible"),
+        ("f[['__pro','to__'].join('')].n=1", "undefined"),
+    ] {
+        let source = format!(
+            "return {{step(f){{if(!f.go)return{{}};f.step=()=>1;{KEYS}return {{v:{body}}}}}}}"
+        );
+        let code = cook_rules(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let error = Rules::new(&code).unwrap().frame(&json!({"go":true})).unwrap_err();
+        assert!(error.contains(reason), "{body}: {error}");
+    }
+    // Overriding what an object inherits still works.
+    let source = "return {step(){const e=Error('m');e.name='Mine';const o={};o.toString=()=>'own';\
+        class A{get n(){return 2}} class B extends A{} return {v:[String(e),String(o),new B().n]}}}";
+    let code = cook_rules(source).unwrap();
+    let out = Rules::new(&code).unwrap().frame(&json!({})).unwrap();
+    assert_eq!(out["v"], json!(["Mine: m", "own", 2]));
+}

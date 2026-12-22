@@ -386,7 +386,7 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
         }
     }
     for (script_id, src) in &p.scripts {
-        if let Err(err) = world::cook_rules(src) {
+        if let Err(err) = world::cook_rules(&world::Program::script(&world::sdk::script_file(script_id), src)) {
             audit.push(
                 "error",
                 "script_compile_error",

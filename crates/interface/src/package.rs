@@ -147,12 +147,14 @@ pub mod compiler {
         }
         let sheet = css::Sheet::parse(&css)?;
         let src = jsx::transform(&jsx)?;
-        let program = format!(
-            "{}\n{}\nreturn {{step:__frame}}",
-            include_str!("ui.psy"),
-            src
-        );
-        let code = world::cook_rules(&program).map_err(|e| format!("ui/game.jsx {e}"))?;
+        let mut program = world::Program::default();
+        program.push_str(concat!(include_str!("ui.psy"), "\n"));
+        program.append(src);
+        program.push_str("\nreturn {step:__frame}");
+        let code = world::cook_rules(&program).map_err(|e| match e.strip_prefix(jsx::FILE) {
+            Some(_) => e,
+            None => format!("{} {e}", jsx::FILE),
+        })?;
         Ok((config, sheet, code))
     }
     pub fn svg(bytes: &[u8]) -> Result<Image> {
@@ -260,5 +262,60 @@ pub mod compiler {
             .frame(&json!({"state":p.config.initial,"local":{},"events":[]}))
             .unwrap();
         assert_eq!(out["tree"][0]["children"][0]["text"], "Buy 24");
+    }
+    #[test]
+    fn forbidden_words_are_free_in_interface_text() {
+        let view = |body: &str| {
+            compile(&json!({"css":"","jsx":format!("function view(u){{return <screen>{body}</screen>}}")}))
+        };
+        let (_, _, code) = view(
+            "<button id={'console-'+'tab'} onPress=\"done\" title='import'>Don't await a random Date {/* eval */}</button>",
+        )
+        .unwrap();
+        use world::OrderPolicy;
+        let out = world::Rules::new(&code)
+            .unwrap()
+            .frame(&json!({"state":{},"local":{},"events":[]}))
+            .unwrap();
+        let button = &out["tree"][0]["children"][0];
+        assert_eq!(button["props"]["id"], "console-tab");
+        assert_eq!(button["text"], "Don't await a random Date ");
+        // Shown text may be any word. Read back as a key, it leads nowhere.
+        let run = |jsx: &str| {
+            let (_, _, code) = compile(&json!({"css":"","jsx":jsx})).unwrap();
+            world::Rules::new(&code).unwrap().frame(&json!({"state":{},"local":{},"events":[{}]}))
+        };
+        let out = run("function view(u){return <screen><text>\n prototype </text><text>constructor</text></screen>}").unwrap();
+        assert_eq!(out["tree"][0]["children"][0]["text"], "prototype");
+        assert_eq!(out["tree"][0]["children"][1]["text"], "constructor");
+        for (body, reason) in [
+            ("u[c][p].n=1", "not extensible"),
+            ("[][c][p].push=1", "read only"),
+            ("view[c]('return 1')()", "Function constructor"),
+        ] {
+            let error = run(&format!(
+                "function Key(k){{return k.children[0]}} function view(u){{return <screen/>}}
+                function handle(e,s,u){{const c=<Key>constructor</Key>, p=<Key>prototype</Key>; {body}}}"
+            ))
+            .unwrap_err();
+            assert!(error.contains(reason), "{body}: {error}");
+        }
+        // The body starts at column 33 of the first line.
+        for (body, name, place) in [
+            ("<text>console {Date.now()}</text>", "Date", "1:48"),
+            ("\n<text id={`a${console}`}/>", "console", "2:15"),
+            ("<row/>\n{/* é */}<text {...u['constructor']}/>", "constructor", "2:22"),
+            ("{1 // eval\n}<text>\n  {'prototype'}</text>", "prototype", "3:4"),
+            ("<text id='constructor'>a</text>", "constructor", "1:42"),
+            ("<text>{u['constructor']}</text>", "constructor", "1:42"),
+            ("<text random/>", "random", "1:39"),
+            ("<row/>\n<Date/>", "Date", "2:2"),
+        ] {
+            let error = view(body).err().unwrap();
+            assert!(
+                error.starts_with(&format!("ui/game.jsx:{place} unsupported gameplay identifier {name}")),
+                "{error}"
+            );
+        }
     }
 }

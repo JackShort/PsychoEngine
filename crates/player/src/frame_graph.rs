@@ -23,6 +23,7 @@ pub(super) enum Pass {
     Volume,
     Pyramid,
     Particles,
+    ParticleLayer,
     Occlusion,
     Clouds,
     Compose,
@@ -229,6 +230,12 @@ impl Renderer {
             out.image(map.name, map, false);
         }
         out.image("wide", &t.wide, true);
+        if let Some(layer) = &t.particles {
+            out.image("particleLayer", &layer.image, false);
+            out.image("particleHidden", &layer.hidden, false);
+            out.image("particleOutlinesPrevious", &layer.open[1 - i], true);
+            out.image("particleOutlines", &layer.open[i], true);
+        }
         out.image("previous", &t.history[1 - i], true);
         out.image("current", &t.history[i], true);
         if self.film.is_none() {
@@ -252,6 +259,7 @@ impl Renderer {
             }
         };
         let mut final_scene = "scene".to_owned();
+        let mut shown = "current";
         let mut prepass = false;
         for pass in self.journal.order.iter().take(self.journal.used) {
             match *pass {
@@ -499,11 +507,22 @@ impl Renderer {
                     &[],
                 ),
                 Pass::Spatial => out.stage("spatialResolve", "render", &[&final_scene], &["current"], &[]),
-                Pass::Bloom => out.stage("bloom", "compute", &["current"], &["bloom"], &[]),
+                Pass::ParticleLayer => {
+                    out.stage("particleLayer", "render", &["scene", "depth"], &["particleLayer", "particleHidden"], &["particles"]);
+                    out.stage(
+                        "particleOverlay",
+                        "render",
+                        &["current", "motion", "particleLayer", "particleHidden", "particleOutlinesPrevious"],
+                        &["previous", "particleOutlines"],
+                        &[],
+                    );
+                    shown = "previous";
+                }
+                Pass::Bloom => out.stage("bloom", "compute", &[shown], &["bloom"], &[]),
                 Pass::Present => out.stage(
                     "transfer",
                     "render",
-                    &["current", "bloom"],
+                    &[shown, "bloom"],
                     &["display"],
                     &[],
                 ),

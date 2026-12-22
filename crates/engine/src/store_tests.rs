@@ -181,3 +181,29 @@ fn large_scene_sync_retains_byte_conflicts_and_ordinary_record_limits() -> Resul
     assert!(source::inspect(&dir.0).is_err());
     Ok(())
 }
+
+#[test]
+fn cooked_world_is_separate_from_small_metadata() -> Result<()> {
+    let dir = Temp::new()?;
+    let path = dir.0.join("world.json");
+    let expected = world::fixtures::example();
+    let mut bytes = serde_json::to_vec(&expected)?;
+    // A normal cook stores the scene and physics in the world. Whitespace
+    // crosses the small-record threshold without a giant mesh in the test.
+    bytes.resize(32 * 1024 * 1024 + 1, b' ');
+    fs::write(&path, &bytes)?;
+    assert!(project::json_file::<Value>(&path).is_err());
+    let decoded: world::Project = project::cooked_world(&dir.0)?;
+    assert_eq!(decoded, expected);
+    // A reader that only wants the game must still consume the entire document.
+    #[derive(serde::Deserialize)]
+    struct Header { game: Value }
+    let header: Header = project::cooked_world(&dir.0)?;
+    // Compare with the wire representation. Serializing an f32 directly into
+    // a Value instead widens it to f64 before writing the short JSON decimal.
+    let game: Value = serde_json::from_slice(&serde_json::to_vec(&expected.game)?)?;
+    assert_eq!(header.game, game);
+    fs::write(&path, br#"{"game":{}, "scene":{} }[]"#)?;
+    assert!(project::cooked_world::<Header>(&dir.0).is_err());
+    Ok(())
+}

@@ -1576,6 +1576,55 @@ fn mb_cyl(dist:f32,speed:f32)->f32{
     return 1.-smoothstep(.95*speed,1.05*speed+.001,dist);
 }
 // Stage 3: depth-aware per-object + camera reconstruction motion blur.
+struct Overlaid{@location(0) color:vec4f,@location(1) open:vec4f}
+// Lays the airborne particles over the resolved image, which itself stays free of
+// them so the next frame cannot repeat them. `image` is that image, `bloom` the
+// layer (light, and in alpha the share of the scene that shows through), `vel_tiles`
+// the opacity hidden by things in front, and `history` the last frame's `open`.
+@fragment fn particle_overlay(v:Quad)->Overlaid{
+    let scene=textureLoad(image,vec2i(v.pos.xy),0);
+    var layer=textureSampleLevel(bloom,interpolate_color,v.uv,0.);
+    // What hides the particles moved with the jitter; the particles did not.
+    let at=v.uv+f.lens.yz*vec2f(.5,-.5);
+    let last=vec2i(f.screen.xy)-1;
+    let here=clamp(vec2i(at*f.screen.xy),vec2i(0),last);
+    var least=2.;var most=-1.;
+    var clear=layer;var front=here;
+    for(var y=-1;y<=1;y++){
+        for(var x=-1;x<=1;x++){
+            let p=clamp(here+vec2i(x,y),vec2i(0),last);
+            let hidden=textureLoad(vel_tiles,p,0).r;
+            let near=textureLoad(bloom,p,0);
+            let sum=1.-near.w+hidden;
+            if sum<.004{continue;}
+            let open=(1.-near.w)/sum;
+            if open<least{least=open;front=p;}
+            if open>most{most=open;clear=near;}
+        }
+    }
+    // Zero marks a place with no particles, so that an outline starts afresh there.
+    if most<0.{return Overlaid(scene,vec4f(0.));}
+    var open=most;
+    let outline=smoothstep(.05,.25,most-least);
+    if outline>0.{
+        // An outline in front of particles shifts with the jitter. Hold how open it
+        // is, never its colour. One texel further out the neighborhood is even, so
+        // what is held cannot trail behind something that moves.
+        let hidden=textureSampleLevel(vel_tiles,interpolate_color,at,0.).r;
+        let shown=1.-textureSampleLevel(bloom,interpolate_color,at,0.).w;
+        open=sat(shown/max(.004,shown+hidden));
+        // Follow what hides them, or its old outline stays on the ground it leaves.
+        // Motion runs from this frame's jittered position to the last one's.
+        let was=at-textureLoad(vectors,front,0).xy-f.aux.zw*vec2f(.5,-.5);
+        if f.settings.y==0u&&all(was>=vec2f(0.))&&all(was<=vec2f(1.)){
+            let held=textureSampleLevel(history,interpolate_color,was,0.).r;
+            if held>0.{open=mix(open,held,.92);}
+        }
+        let share=min(open/most,1.);
+        layer=mix(layer,vec4f(clear.rgb*share,1.-(1.-clear.w)*share),outline);
+    }
+    return Overlaid(vec4f(scene.rgb*layer.w+layer.rgb,scene.w),vec4f(max(open,.004)));
+}
 @fragment fn motion_blur(v:Quad)->@location(0) vec4f{
     let uv=v.uv;
     let center=textureSampleLevel(image,interpolate_color,uv,0.);

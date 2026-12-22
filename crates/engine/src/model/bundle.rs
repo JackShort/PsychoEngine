@@ -324,6 +324,8 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
             ));
         }
         let mut asset = data.imported;
+        asset.compact_morphs().map_err(anyhow::Error::msg)
+            .with_context(|| format!("packing blend shapes on Visual asset {name:?}"))?;
         for piece in &mut asset.model.pieces {
             for slot in [
                 &mut piece.material.texture,
@@ -396,7 +398,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
         deltas += asset.stream.deltas.len() + asset.detail.deltas.len();
         ensure!(
             deltas <= MAX_MORPH_DELTAS,
-            "blend shape geometry exceeds scene capacity"
+            "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored deltas > {MAX_MORPH_DELTAS}"
         );
         models.insert(name.clone(), asset);
     }

@@ -725,9 +725,13 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     let top:Value=super::project::json_file(local(dir,"manifest.json")?)?;
     let app=format!("app-{}",top["build"].as_str().context("missing ID")?);
     let sealed:Value=super::project::json_file(local(dir,&format!("{app}/manifest.json"))?)?;
-    let world:Value=super::project::json_file(local(dir,&format!("{app}/world.json"))?)?;
+    // Desktop packaging only needs game settings. Let serde consume the
+    // scene without constructing a second geometry tree.
+    #[derive(serde::Deserialize)]
+    struct WorldHeader { game: Value }
+    let WorldHeader {game}=super::project::cooked_world(&local(dir,&app)?)?;
     if sealed["files"].get("interface.pui").is_none(){
-        ensure!(world["game"]["play"].is_null()&&world["game"]["armies"].as_array().is_none_or(|a|a.is_empty()),
+        ensure!(game["play"].is_null()&&game["armies"].as_array().is_none_or(|a|a.is_empty()),
             "a native export needs a game with an engine interface, or a single-character journey. The arcade and battle page shells exist only in the browser");
     }
     let id=crate::error::id(sealed["project"].as_str().context("missing project ID")?)?.to_string();
@@ -777,7 +781,7 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     for key in ["build","project","version","renderer","presentation","counts","gameplay","scene"]{manifest[key]=sealed[key].clone()}
     let text=serde_json::to_vec_pretty(&manifest)?;
     fs::write(content.join("manifest.json"),&text)?;
-    let name=world["game"]["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
+    let name=game["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
     let version=sealed["version"].as_str().unwrap_or_default();
     let used=if icon.is_some(){"game"}else{"default"};
     let image=match icon{Some(i)=>i,None=>icon_image(SEAL)?};
