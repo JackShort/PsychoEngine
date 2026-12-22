@@ -89,6 +89,10 @@ async function prepare({args,recording,shots,folder,resources}) {
   await draw(camera)
   const refinement=r.clusterSnapshot?JSON.parse(await r.clusterSnapshot(0,8192)):null
   if(refinement&&!refinement.valid)throw Error(refinement.errors.join('; '))
+  // Tile feedback from the draws above maps back on its own, and a scene
+  // without clusters has awaited nothing yet. A readback queued last lets
+  // it all land before the baseline, so every counter stays compared.
+  await r.linearPixels(0,0,1,1)
   const committed=r.report()
   const frame=JSON.parse(committed)
   if(frame.debug!==0||frame.tick!==tick)throw Error('No committed frame at the requested tick')
