@@ -31,7 +31,7 @@ The eleven domain packages below (part of the [catalog](CATALOG.md)'s fourteen f
 | [Crowds](plugins/crowds/README.md) | Formation, steering, grouped movement and route selection |
 | [Vehicles](plugins/vehicles/README.md) | Power, control, contacts and detachable modules |
 | [Destruction](plugins/destruction/README.md) | Fracture, support paths, physical separation and debris |
-| [Fluids](plugins/fluids/README.md) | Fluid volumes, transfers, gas transport and effects |
+| [Fluids](plugins/fluids/README.md) | Fluid volumes, transfers, gas transport and effects, with an optional [detailed GPU layer](plugins/fluids/DETAIL.md) for fire, smoke, water and mud |
 
 The `harbour` group in [compositions.json](compositions.json) exercises multi-package installation, export, seek and restore against the generated archives in a blank project.
 

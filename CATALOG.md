@@ -11,7 +11,7 @@ Generated from the source manifests. Release hashes are SHA-256 checksums of ind
 | [cloth](plugins/cloth/README.md) | 0.6.12 | &gt;=0.1.0, &lt;0.3.0 | animation.read, body.actuate, body.read, channel.write, components.read, components.write, gpu.channels, gpu.compute, gpu.deform, gpu.frame, gpu.render, gpu.scene, gpu.storage, method.read, method.write, scene.query, terrain.sample, time.tick, transform.read, weather.sample | cloth-v0.6.12 |
 | [crowds](plugins/crowds/README.md) | 0.5.3 | &gt;=0.1.0, &lt;0.3.0 | body.actuate, body.read, channel.write, components.read, components.write, controller.read, controller.write, gpu.channels, gpu.compute, gpu.frame, gpu.render, gpu.scene, gpu.storage, method.read, method.write, navigation.read, time.tick, transform.read | crowds-v0.5.3 |
 | [destruction](plugins/destruction/README.md) | 0.11.3 | &gt;=0.1.0, &lt;0.3.0 | body.actuate, body.read, channel.write, components.read, components.write, contacts.read, gpu.channels, gpu.compute, gpu.frame, gpu.render, gpu.scene, gpu.storage, method.read, method.write, scene.query, time.tick | destruction-v0.11.3 |
-| [fluids](plugins/fluids/README.md) | 0.3.4 | &gt;=0.1.0, &lt;0.3.0 | body.read, channel.write, gpu.channels, gpu.compute, gpu.frame, gpu.render, gpu.scene, gpu.storage, lights.write, method.read, method.write, terrain.sample, time.tick, transform.read | fluids-v0.3.4 |
+| [fluids](plugins/fluids/README.md) | 0.4.0 | &gt;=0.1.0, &lt;1.0.0 | body.read, channel.write, gpu.channels, gpu.compute, gpu.frame, gpu.render, gpu.scene, gpu.storage, lights.write, method.read, method.write, terrain.sample, time.tick, transform.read | fluids-v0.4.0 |
 | [ocean](plugins/ocean/README.md) | 0.5.3 | &gt;=0.1.0, &lt;0.3.0 | body.actuate, body.mesh, body.read, channel.write, components.read, components.write, gpu.channels, gpu.compute, gpu.frame, gpu.particles, gpu.render, gpu.scene, gpu.storage, gpu.terrain, method.read, method.write, terrain.sample, time.tick, transform.read, water.render, water.surface, weather.sample, world.seed | ocean-v0.5.3 |
 | [phase](plugins/phase/README.md) | 1.2.2 | &gt;=0.1.0, &lt;0.3.0 | request.read, time.tick | phase-v1.2.2 |
 | [rhythm](plugins/rhythm/README.md) | 1.0.2 | &gt;=0.1.0, &lt;0.3.0 | request.read, result.write | rhythm-v1.0.2 |
@@ -77,9 +77,9 @@ SHA-256 79d857ef40c75da78740db4f40449a2aefe9439068576a8d19c1e60ff74ac7d7
 
 ## Fluids
 
-Local grid gas, shallow water and FLIP liquid with deterministic point, volume and visibility queries.
+Local grid gas, shallow water and FLIP liquid with deterministic queries, plus optional detailed GPU fire, smoke, water and mud.
 
-SHA-256 05a7307315a36b1f48bd15c3536f82e2a8e9ddde3de8a9e7290db070b6cf77fe
+SHA-256 13206d29c767293f40ae12294c99d32457d5ad85c607c6535f8eb8e20fff20f9
 
 [examples/use.psy](plugins/fluids/examples/use.psy) · [tests/cases.json](plugins/fluids/tests/cases.json)
 
