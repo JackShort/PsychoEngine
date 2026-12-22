@@ -63,11 +63,31 @@ List up to 256 actors under `game.play.physics.hitRegions`. Each link maps one a
 | --- | --- | --- |
 | `name` | Required | Unique per-link hit region identifier (`1–64` ASCII alphanumeric/`-`/`_`/`.`, e.g. `"head"`, `"torso"`, `"weakspot"`). Reported on `Hit.region`. |
 | `bone` | Required | Rig node/bone name (`1–128` bytes, e.g. `"mixamorig:Head"` or `"#4"`) in the actor's bound model, or `"root"` on actors without a pose binding. Reported on `Hit.bone`. |
-| `shape` | Required | Primitive shape in absolute metres: `sphere`, `capsule`, `box`, or `cylinder`. `mesh`, `compound`, `convex`, and `cone` are rejected to keep queries fast and bounded. Planar (`plane: "xy" \| "xz"`) worlds support `sphere`, `box`, and `capsule`. |
-| `offset` | `[0, 0, 0]` | Bone-local translation in metres (within ±1,000 m), rotated by the bone's world orientation. |
+| `shape` | Required | Primitive shape in metres, unscaled unless `inheritScale` is set: `sphere`, `capsule`, `box`, or `cylinder`. `mesh`, `compound`, `convex`, and `cone` are rejected to keep queries fast and bounded. Planar (`plane: "xy" \| "xz"`) worlds support `sphere`, `box`, and `capsule`. |
+| `offset` | `[0, 0, 0]` | Bone-local translation in metres (within ±1,000 m), rotated by the bone's world orientation. Unscaled unless `inheritScale` is set. |
 | `rotation` | `[0, 0, 0, 1]` | Bone-local unit XYZW quaternion applied after the bone's world orientation. |
+| `inheritScale` | `false` | Scale the region's `offset` and `shape` with its actor. See [Scale with the actor](#scale-with-the-actor). |
 | `surface` | None | Optional per-region physical surface override. Resolution order is `region.surface` → `link.surface` → `Body.surface`. |
 | `layer` | None | Optional nonzero per-region layer override replacing `link.layer` for this region. |
+
+### Scale with the actor
+
+A bone follows its actor's scale, but by default a region's `offset` and `shape` stay in world metres at any scale. Set `inheritScale: true` on a region to scale them too, then author it once for an actor at scale 1:
+
+```json
+{ "name": "head", "bone": "head", "shape": { "type": "sphere", "radius": 0.145 }, "offset": [0, 0.067, -0.046], "inheritScale": true }
+```
+
+The scale is the actor's current `Transform` or `actors[id].scale`, including any parent's. It is read with the pose, so a change applies to the next tick's queries. `Visual.scale`, `Visual.size` and import scaling fit the model to the actor and do not count.
+
+With a uniform scale, everything is multiplied by it. When the three axes differ:
+
+- **Offset and centre** go through the full scale, so the region stays on the same spot of the drawn model.
+- **Capsule and cylinder length** is multiplied by the stretch along the shape's own axis, and that axis turns with the scaled model. Capsule segment ends match the drawn limb exactly.
+- **Radius** of a sphere, capsule or cylinder is multiplied by the largest of the actor's three axis scales, whatever the pose. A round shape is therefore never thinner than the drawn one. With scale `[1.1, 1, 1]` a 0.1 m radius becomes 0.11 m in every direction. With `[0.9, 1, 1]` it stays 0.1 m.
+- **Box half extents** are each multiplied by the stretch along that edge. The box stays rectangular, with its local Y edge exact.
+
+Actor scales are always positive (zero and negative values are rejected). Scaled dimensions are held within the usual 0.001–1000 m shape limits. `{ type: "hitRegions" }` returns the scaled shape.
 
 ## Pose bindings (`plugin.animation.bind`) and `"root"` fallback
 

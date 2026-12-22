@@ -47,6 +47,10 @@ pub struct Region {
     pub offset: [f32; 3],
     #[serde(default = "identity")]
     pub rotation: [f32; 4],
+    /// Size the offset and shape with the actor's scale. Both are otherwise
+    /// world metres at any scale.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_scale: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

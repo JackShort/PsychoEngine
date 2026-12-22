@@ -157,6 +157,7 @@ fn sample_hit_region_link(actor: &str, replace_body: bool) -> Link {
                 shape: Shape::Sphere { radius: 0.14 },
                 offset: [0., 0.08, 0.],
                 rotation: IDENTITY,
+                inherit_scale: false,
                 surface: Some("bone".into()),
                 layer: None,
             },
@@ -169,6 +170,7 @@ fn sample_hit_region_link(actor: &str, replace_body: bool) -> Link {
                 },
                 offset: [0., 0., 0.],
                 rotation: IDENTITY,
+                inherit_scale: false,
                 surface: Some("armor".into()),
                 layer: None,
             },
@@ -180,6 +182,7 @@ fn sample_hit_region_link(actor: &str, replace_body: bool) -> Link {
                 },
                 offset: [0., 0., 0.],
                 rotation: IDENTITY,
+                inherit_scale: false,
                 surface: None, // inherits link.surface ("flesh")
                 layer: None,
             },
@@ -194,6 +197,7 @@ fn sample_hit_region_link(actor: &str, replace_body: bool) -> Link {
                 },
                 offset: [0., 0., 0.],
                 rotation: IDENTITY,
+                inherit_scale: false,
                 surface: None,
                 layer: Some(8), // per-region layer override
             },
@@ -447,6 +451,7 @@ fn regions_surfaces_replace_body_wall_occlusion_and_layers() {
             },
             offset: [0., 0.45, 0.],
             rotation: IDENTITY,
+            inherit_scale: false,
             surface: None, // falls back to crate's Body.surface ("wood")
             layer: None,
         }],
@@ -971,6 +976,7 @@ fn hit_region_validation_checkpoint_canonicalization_and_stage_errors() {
             shape: Shape::Sphere { radius: 0.1 },
             offset: [0.; 3],
             rotation: IDENTITY,
+            inherit_scale: false,
             surface: None,
             layer: None,
         })
@@ -1109,6 +1115,7 @@ fn hit_region_validation_checkpoint_canonicalization_and_stage_errors() {
             shape: Shape::Sphere { radius: 0.2 },
             offset: [0.; 3],
             rotation: IDENTITY,
+            inherit_scale: false,
             surface: None,
             layer: None,
         }],

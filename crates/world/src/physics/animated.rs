@@ -4,11 +4,11 @@
 //! clip, graph, layer, look, IK, FBIK, constraint, and ragdoll evaluator as
 //! presentation (less plugin joint writes).
 use super::hit_region::{self, ActorRegions, BoneTransform, PosedHitRegion};
-use super::{FrameQueries, Hit, Physics, PhysicsQuery, QueryFilter};
+use super::{FrameQueries, Hit, Physics, PhysicsQuery, QueryFilter, Shape};
 use crate::visual::evaluator::{Key, Playback, Pose, Rig};
 use crate::visual::placement;
 use crate::{Entity, Presentation, Project, Result, Stage, Terrain, valid_id};
-use glam::{Mat4, Quat, Vec3};
+use glam::{DMat3, DQuat, Mat4, Quat, Vec3};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -225,6 +225,8 @@ impl std::fmt::Debug for Catalog {
 }
 
 struct EvaluatedPose {
+    /// The actor's own placement, before its model is fitted to it.
+    actor: Mat4,
     world: Vec<Mat4>,
     visible: bool,
 }
@@ -587,7 +589,11 @@ impl Catalog {
             && state.visible
             && (model.direct || model.anchor.visible)
             && state.opacity > 0.;
-        let evaluated = Arc::new(EvaluatedPose { world, visible });
+        let evaluated = Arc::new(EvaluatedPose {
+            actor: parent,
+            world,
+            visible,
+        });
         cache
             .poses
             .borrow_mut()
@@ -676,9 +682,8 @@ impl Catalog {
                         .world
                         .get(node_idx)
                         .ok_or("the animated pose lacks a linked hit-region bone")?;
-                    let (bone_t, bone_r) = world_pose(world)?;
-                    let (translation, rotation) =
-                        compose_region_pose(bone_t, bone_r, region.offset, region.rotation);
+                    let (translation, rotation, shape) =
+                        pose_region(region, evaluated.actor, world)?;
                     out.push(PosedHitRegion {
                         name: region.name.clone(),
                         bone: region.bone.clone(),
@@ -691,7 +696,7 @@ impl Catalog {
                         layer: region.layer.unwrap_or(link.layer),
                         translation,
                         rotation,
-                        shape: region.shape.clone(),
+                        shape,
                     });
                 }
             }
@@ -701,10 +706,8 @@ impl Catalog {
                     Some(p) => placement::driven(p, anchor.relative),
                     None => anchor.fallback,
                 };
-                let (root_t, root_r) = world_pose(parent)?;
                 for region in &link.regions {
-                    let (translation, rotation) =
-                        compose_region_pose(root_t, root_r, region.offset, region.rotation);
+                    let (translation, rotation, shape) = pose_region(region, parent, parent)?;
                     out.push(PosedHitRegion {
                         name: region.name.clone(),
                         bone: region.bone.clone(),
@@ -717,7 +720,7 @@ impl Catalog {
                         layer: region.layer.unwrap_or(link.layer),
                         translation,
                         rotation,
-                        shape: region.shape.clone(),
+                        shape,
                     });
                 }
             }
@@ -808,6 +811,87 @@ fn compose_region_pose(
         super::arr(p),
         q.to_array().map(|x| super::zero(x as f32)),
     )
+}
+
+/// World-space centre, rotation and shape of one region on a posed bone.
+///
+/// With `inherit_scale`, the offset, the shape's axes and the lengths along them
+/// go through the actor's full scale, so they stay on the drawn skeleton. A radius
+/// cannot become an ellipse. It takes the largest of the actor's three axis
+/// scales, which covers the drawn shape and does not change with the pose.
+fn pose_region(
+    region: &hit_region::Region,
+    actor: Mat4,
+    bone: Mat4,
+) -> Result<([f32; 3], [f32; 4], Shape)> {
+    let (origin, turn) = world_pose(bone)?;
+    if !region.inherit_scale {
+        let (translation, rotation) =
+            compose_region_pose(origin, turn, region.offset, region.rotation);
+        return Ok((translation, rotation, region.shape.clone()));
+    }
+    // Shape limits, so an extreme scale still poses a valid shape.
+    let size = |x: f64| x.clamp(0.001, 1000.) as f32;
+    let actor = actor.as_dmat4();
+    // The bone's rotation before the actor's scale, free of any model units.
+    let (_, rest, _) = (actor.inverse() * bone.as_dmat4()).to_scale_rotation_translation();
+    let actor = DMat3::from_mat4(actor);
+    let bone = actor * DMat3::from_quat(rest.normalize());
+    let axes = bone * DMat3::from_quat(super::quat(region.rotation));
+    let [x, y, z] = [axes.x_axis, axes.y_axis, axes.z_axis];
+    // Uneven scale can skew the axes. Local Y stays exact for capsules.
+    let up = y.normalize();
+    let side = x.reject_from_normalized(up).normalize();
+    let frame = DMat3::from_cols(side, up, side.cross(up));
+    let widest = (actor.x_axis.length())
+        .max(actor.y_axis.length())
+        .max(actor.z_axis.length());
+    let round = |r: f32| size(f64::from(r) * widest);
+    let shape = match &region.shape {
+        Shape::Sphere { radius } => Shape::Sphere {
+            radius: round(*radius),
+        },
+        Shape::Capsule {
+            radius,
+            half_height,
+        } => Shape::Capsule {
+            radius: round(*radius),
+            half_height: (f64::from(*half_height) * y.length()).min(1000.) as f32,
+        },
+        Shape::Box { half_extents: h } => Shape::Box {
+            half_extents: [
+                size(f64::from(h[0]) * x.length()),
+                size(f64::from(h[1]) * y.length()),
+                size(f64::from(h[2]) * z.length()),
+            ],
+        },
+        Shape::Cylinder {
+            radius,
+            half_height,
+            center,
+            axis,
+        } => {
+            let local = frame.transpose() * axes;
+            let along = local * super::vec(*axis);
+            Shape::Cylinder {
+                radius: round(*radius),
+                half_height: size(f64::from(*half_height) * along.length()),
+                center: super::arr(local * super::vec(*center)).map(|x| x.clamp(-1000., 1000.)),
+                axis: super::arr(along.normalize()),
+            }
+        }
+        other => other.clone(),
+    };
+    let translation = super::arr(super::vec(origin) + bone * super::vec(region.offset));
+    let rotation = DQuat::from_mat3(&frame).normalize();
+    if !Vec3::from_array(translation).is_finite() || !rotation.is_finite() {
+        return Err("the scaled pose of a hit region is not finite".into());
+    }
+    Ok((
+        translation,
+        rotation.to_array().map(|x| super::zero(x as f32)),
+        shape,
+    ))
 }
 
 /// Shared entry point for `{ type: "bone", actor, bone }` across SDK, world queries, and host tools.
