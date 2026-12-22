@@ -24,7 +24,7 @@ pub use art::trace::{MODEL_TRIANGLES, SCENERY_ROWS};
 
 /// Maximum edge of CPU coarse diffuse thumbnails kept for traced triangle
 /// colour sampling. 32x32 linear RGB = 12 KiB per textured slot.
-const MAX_ALBEDO_EDGE: u32 = 32;
+const MAX_ALBEDO_EDGE: u32 = art::material::ALBEDO_EDGE;
 
 /// Coarse linear-RGB thumbnail of one material slot's diffuse colour map,
 /// sampled in repeat-wrap mode to enrich traced triangle albedos.
@@ -130,24 +130,15 @@ impl SurfaceAlbedoCache {
         self.maps.insert(slot, map);
         true
     }
-    /// Decode coarse diffuse thumbnails from a `MAT1` or `MLV1` material stream
+    /// Decode coarse diffuse thumbnails from a `MAT1` or prepared material stream
     /// (matching `materials.rs::Materials::install`). Returns updated slot IDs.
     pub fn ingest_stream(&mut self, stream: &[u8]) -> Vec<u32> {
         let mut updated = Vec::new();
-        if stream.starts_with(b"MLV1") {
-            if let Ok((slot, edge, _flags, data)) = art::material::pyramid(stream) {
-                // Walk down the colour mip chain directly to <= MAX_ALBEDO_EDGE.
-                let mut offset = 0usize;
-                let mut side = edge;
-                while side > MAX_ALBEDO_EDGE {
-                    offset += (side as usize) * (side as usize) * 4;
-                    side >>= 1;
-                }
-                let bytes = (side as usize) * (side as usize) * 4;
-                if let Some(slice) = data.get(offset..offset + bytes)
-                    && self.insert_rgba(slot, side, slice)
-                {
-                    updated.push(slot);
+        if art::material::is_prepared(stream) {
+            if let Ok(packet) = art::material::prepared(stream) {
+                let (side, texels) = packet.albedo();
+                if self.insert_rgba(packet.head.slot, side, texels) {
+                    updated.push(packet.head.slot);
                 }
             }
             return updated;

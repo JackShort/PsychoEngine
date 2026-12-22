@@ -357,7 +357,7 @@ impl Platform {
             cadence = Cadence::new(compact, limit);
             view = measure(&window, compact, &video, &mut resolution);
         }
-        let loading = runtime.startup.as_ref().is_some_and(|s| s.waiting());
+        let loading = runtime.opening() || runtime.startup.as_ref().is_some_and(|s| s.waiting());
         let game = world.game;
         let presentation = if world.presentation.is_object() { world.presentation } else { json!({}) };
         let mut binding_state = Map::new();
@@ -580,14 +580,19 @@ impl Platform {
     fn set_quality(&mut self, mode: &str) -> Res<()> {
         let before = self.runtime.compact;
         self.runtime.set_quality(mode)?;
+        self.suit_tier(before);
+        self.resized();
+        self.cut = true;
+        Ok(())
+    }
+    /// Size the frame and its rate for the tier in use, when `before` (whether
+    /// it was a compact one) no longer holds.
+    fn suit_tier(&mut self, before: bool) {
         if self.runtime.compact != before {
             self.resolution = Resolution::new(self.runtime.compact, self.video.scale());
             let limit = self.store.get("game.renderer.cadence").and_then(|v| v.parse().ok());
             self.cadence = Cadence::new(self.runtime.compact, limit);
         }
-        self.resized();
-        self.cut = true;
-        Ok(())
     }
     fn measure(&mut self) {
         self.view = measure(&self.window, self.runtime.compact, &self.video, &mut self.resolution);
@@ -1427,6 +1432,12 @@ impl Platform {
         for op in std::mem::take(&mut self.ops) {
             self.run(op);
         }
+        if self.ready && self.hidden {
+            let before = self.runtime.game.tick();
+            if let Err(reason) = self.runtime.load_unseen() {
+                self.recover(reason, before)?;
+            }
+        }
         if !self.ready || self.hidden {
             return Ok(false);
         }
@@ -1490,27 +1501,20 @@ impl Platform {
         };
         let size = Size { ..self.view.size };
         let before = self.runtime.game.tick();
+        let compact = self.runtime.compact;
         let out = match self.runtime.frame(size, args) {
             Ok(out) => out,
             Err(reason) => {
-                let tick = self.tick;
-                sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
-                self.cursor.release();
-                // The lost frame's tick may have committed and delivered its records.
-                if self.runtime.game.tick() > before {
-                    self.input.menu.clear();
-                }
-                self.reset_input();
-                if !self.runtime.recover(&reason) {
-                    return Err(reason);
-                }
-                sample(&mut self.recoveries, json!({"event":"recovered","tick":tick,"frame":self.sequence}), 8);
-                self.reset_presentation(Some(0));
-                self.cut = true;
-                self.previous = 0.;
+                self.recover(reason, before)?;
                 return Ok(false);
             }
         };
+        // Under the loading screen another graphics backend can take over,
+        // with another graphics card.
+        if self.runtime.compact != compact {
+            self.suit_tier(compact);
+            self.measure();
+        }
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
         // The tick has used its input either way.
@@ -1530,6 +1534,25 @@ impl Platform {
         };
         self.presented_frame(out, sent, time);
         Ok(true)
+    }
+    /// Reconnect after a lost device. `before` is the tick the step began at.
+    fn recover(&mut self, reason: String, before: u32) -> Res<()> {
+        let tick = self.tick;
+        sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
+        self.cursor.release();
+        // The lost frame's tick may have committed and delivered its records.
+        if self.runtime.game.tick() > before {
+            self.input.menu.clear();
+        }
+        self.reset_input();
+        if !self.runtime.recover(&reason) {
+            return Err(reason);
+        }
+        sample(&mut self.recoveries, json!({"event":"recovered","tick":tick,"frame":self.sequence}), 8);
+        self.reset_presentation(Some(0));
+        self.cut = true;
+        self.previous = 0.;
+        Ok(())
     }
     fn presented_frame(&mut self, out: FrameOut, sent: Sent, time: f64) {
         let FrameOut { tick, frame, alpha, interface, camera_arm, views, .. } = out;
@@ -1573,10 +1596,14 @@ impl Platform {
         self.input.hub.stop();
         self.ready = false;
         self.phase = "failure".into();
+        let _ = crate::storage::last_error(&self.data, reason, &self.build);
+        // A failed launch has nothing to recover, and may follow a run that has.
+        if self.presented.is_empty() {
+            return;
+        }
         let s = self.runtime.checkpoint();
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"selection":self.selection,"camera":self.camera,"nextId":self.next_id});
         let _ = self.saves.commit("recovery", &data);
-        let _ = crate::storage::last_error(&self.data, reason, &self.build);
     }
     pub fn title(&self) -> String {
         self.game["name"].as_str().unwrap_or("PsychoEngine").to_string()

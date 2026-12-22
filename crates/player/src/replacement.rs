@@ -450,7 +450,7 @@ impl Renderer {
             world.model_generation = next_gen;
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
             let steady = Persistent {
-                local: local_shadow::Atlas::new_with_edge(d, &game.project, self.tier, self.render_budgets.local_shadow_atlas),
+                local: local_shadow::Atlas::new_with_edge(d, &game.project, self.tier, self.render_budgets.local_shadow_atlas, &p.blits),
                 // A new world has new casters, so its distant cascades start empty.
                 distant: distant_shadow::Distant::new(d, self.steady.distant.image.width),
                 lamps: crate::lamps::Lamps::new(&game.project),

@@ -132,7 +132,7 @@ export function installLiveEdit(config = {}) {
       const timer = setTimeout(() => {
         pendingPicks.delete(id)
         resolve({ hit: false, reason: 'pick timeout' })
-      }, 2000)
+      }, kind === 'hover' ? 2000 : 15000)
       pendingPicks.set(id, result => { clearTimeout(timer); resolve(result) })
       workerRef.postMessage({ op: 'livePick', id, u: cu, v: cv, kind, shift })
     })
@@ -282,6 +282,7 @@ export function installLiveEdit(config = {}) {
       frame: latestMeta?.frame ?? 0,
       gpuFrame: latestMeta?.gpuFrame ?? 0,
       viewMode: state.viewMode,
+      viewCompiling: !!latestMeta?.viewCompiling,
       overlays: [...state.overlays],
       xray: state.xray,
       isolate: state.isolate,
@@ -471,7 +472,9 @@ export function installLiveEdit(config = {}) {
         if (d?.type === 'frame') {
           if (d.matrix) lastMatrix = d.matrix
           if (d.observed) {
+            const compiling = latestMeta?.viewCompiling
             latestMeta = d.observed
+            if (!compiling !== !latestMeta.viewCompiling) emit()
             if (!state.paused && d.observed.camera?.eye && d.observed.camera?.target) {
               lastGameCamera = {
                 eye: [...d.observed.camera.eye],

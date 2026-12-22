@@ -91,6 +91,20 @@ fn stand_ins(d: &w::Device) -> (w::RenderPipeline, w::ComputePipeline) {
     (render, compute)
 }
 
+/// Somebody is watching a loading screen until this thread is done. A macOS
+/// thread otherwise compiles at default priority, behind any build that runs in
+/// the background, and Metal's compiler process works at the caller's priority.
+fn awaited() {
+    #[cfg(target_os = "macos")]
+    {
+        const USER_INITIATED: u32 = 0x19;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+        }
+        // Safety: it only changes how this thread is scheduled.
+        unsafe { pthread_set_qos_class_self_np(USER_INITIATED, 0) };
+    }
+}
 fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool) -> Result<HashMap<Key, Pipeline>, String> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
@@ -100,12 +114,15 @@ fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool) -> Result<HashMap<Key, P
         // Shader translation recurses deeply in unoptimized builds.
         let worker = std::thread::Builder::new().name("pipelines".into()).stack_size(16 << 20);
         // Without a thread the second run creates what is left.
-        let _ = worker.spawn(move || loop {
-            let Some(job) = queue.lock().unwrap().next() else { break };
-            // Error scopes belong to a thread, so each job has its own.
-            let (pipeline, failure) = crate::ray_query::caught(&d, job.make);
-            if sender.send((job.key, job.optional, pipeline, failure)).is_err() {
-                break;
+        let _ = worker.spawn(move || {
+            awaited();
+            loop {
+                let Some(job) = queue.lock().unwrap().next() else { break };
+                // Error scopes belong to a thread, so each job has its own.
+                let (pipeline, failure) = crate::ray_query::caught(&d, job.make);
+                if sender.send((job.key, job.optional, pipeline, failure)).is_err() {
+                    break;
+                }
             }
         });
     }

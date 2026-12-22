@@ -263,6 +263,9 @@ impl Journey {
             self.keys.remove(code);
             return;
         }
+        if self.runtime.opening() {
+            return;
+        }
         if display::shortcut(code, mods) {
             if !repeat {
                 self.display.toggle();
@@ -326,7 +329,7 @@ impl Journey {
             "pointerdown" if self.mode == "playing" && self.dialogue.is_empty() => {
                 self.drag = Some(Drag { x, y, yaw: self.goal.yaw, pitch: self.goal.pitch, moved: false });
             }
-            "pointerdown" if matches!(self.mode, "menu" | "result") => self.begin(),
+            "pointerdown" if matches!(self.mode, "menu" | "result") && !self.runtime.opening() => self.begin(),
             "pointermove" => {
                 if let Some(drag) = &mut self.drag {
                     let (dx, dy) = (x - drag.x, y - drag.y);
@@ -493,6 +496,11 @@ impl Journey {
         }
         self.sound.output.pump();
         if self.hidden {
+            if let Err(reason) = self.runtime.load_unseen()
+                && !self.runtime.recover(&reason)
+            {
+                return Err(reason);
+            }
             return Ok(false);
         }
         let dt = if self.stamp != 0. { (time - self.stamp) / 1000. } else { 0. };

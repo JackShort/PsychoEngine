@@ -8,9 +8,13 @@ mod audio;
 mod dome;
 mod clouds;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
+/// `format` is the renderer's block format (`Renderer.virtualFormat`), so
+/// that the presenting thread only copies the blocks. `edge` leaves out finer
+/// levels.
 #[wasm_bindgen]
-pub fn prepare_tile(data:&[u8],edge:Option<u32>)->JsResult<Vec<u8>>{
-    match edge{Some(n)=>art::material::prepare_at(data,n),None=>art::material::prepare(data)}.map_err(err)
+pub fn prepare_tile(data:&[u8],format:u32,edge:Option<u32>)->JsResult<Vec<u8>>{
+    let format=art::material::tiled::format_from(format).map_err(err)?;
+    art::material::prepare(data,format,edge).map_err(err)
 }
 /// Decode the tiles of a virtual page named in `mask` and encode them in
 /// the renderer's block format (`Renderer.virtualFormat`). Worker side.
@@ -52,7 +56,7 @@ mod gpu_sim;
 mod timing;
 mod shared;
 #[cfg(not(target_arch="wasm32"))]
-pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Handoff,Image8}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
+pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Handoff,Image8,Opening}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
 /// Milliseconds since first use, like `performance.now()` on the page. It
 /// labels presentation and profiling samples and never reaches the simulation.
 /// The desktop player calls it first thing, so its launch stages start there.

@@ -1,11 +1,11 @@
-//! A prepared MLV1 packet holds the color pyramid followed by the response
+//! A prepared packet holds the color pyramid followed by the response
 //! pyramid. Keep its buffer in JS. Copy only complete rows into Wasm each turn.
-use super::material;
+use super::material::{self, block::Format};
 use super::{Layout, Materials, w};
 use crate::shared::{Packet as Uint8Array, same};
 
 const BUDGET: u32 = 2 * 1024 * 1024;
-const HEADER: u32 = 16;
+const HEADER: u32 = material::PREPARED_HEADER as u32;
 
 struct Cursor {
     edge: u32,
@@ -13,7 +13,9 @@ struct Cursor {
     map: u32,
     y: u32,
     offset: u32,
+    end: u32,
     total: u32,
+    format: Format,
 }
 
 struct Rows {
@@ -26,8 +28,8 @@ struct Rows {
 
 impl Cursor {
     fn begin(header: &[u8], total: u32, slot: u32, edge: u32) -> Result<(Self, u32), String> {
-        let (s, n, flags) = material::pyramid_header(header, total as usize)?;
-        if slot != s || edge != n || edge <= 512 {
+        let head = material::prepared_header(header, total as usize)?;
+        if slot != head.slot || edge != head.edge || edge <= 512 {
             return Err("prepared detail does not match the requested slot and edge".into());
         }
         Ok((
@@ -36,26 +38,26 @@ impl Cursor {
                 side: edge,
                 map: 0,
                 y: 0,
-                offset: HEADER,
+                offset: head.start as u32,
+                end: head.end as u32,
                 total,
+                format: head.format,
             },
-            flags,
+            head.flags,
         ))
     }
 
     fn next(&mut self, budget: u32) -> Option<Rows> {
         let left = self.side - self.y;
-        let mut count = (budget / (self.side * 4)).min(left);
         // A block format takes whole blocks, four rows high. Only the strip
         // that ends a level may be shorter.
-        if count < left {
-            count -= count % 4;
-        }
+        let strip = self.format.bytes(self.side, 4.min(left)) as u32;
+        let count = (budget / strip * 4).min(left);
         if count == 0 || self.map == 2 {
             return None;
         }
         let start = self.offset;
-        self.offset += count * self.side * 4;
+        self.offset += self.format.bytes(self.side, count) as u32;
         let rows = Rows {
             map: self.map,
             side: self.side,
@@ -109,6 +111,7 @@ impl Materials {
             let mut header = [0; HEADER as usize];
             packet.subarray(0, HEADER).copy_to(&mut header);
             let (cursor, flags) = Cursor::begin(&header, total, slot, edge)?;
+            super::super::accepts(cursor.format, self.format)?;
             if !self.check_detail(slot, edge, flags)? {
                 return Ok((0, false));
             }
@@ -160,7 +163,7 @@ impl Materials {
             packet
                 .subarray(rows.bytes.start, rows.bytes.end)
                 .copy_to(data);
-            super::super::write_mip(
+            super::super::write_prepared(
                 queue,
                 texture,
                 edge.ilog2() - rows.side.ilog2(),
@@ -169,11 +172,12 @@ impl Materials {
                 rows.side,
                 rows.count,
                 data,
+                p.cursor.format,
                 format,
             );
             budget -= n;
         }
-        if p.cursor.offset < total {
+        if p.cursor.offset < p.cursor.end {
             return Ok((p.cursor.offset, false));
         }
         debug_assert_eq!(p.cursor.map, 2);
@@ -189,29 +193,37 @@ mod tests {
 
     fn header(slot: u32, edge: u32, flags: u32) -> Vec<u8> {
         let mut data = b"MLV1".to_vec();
-        for n in [slot, edge, flags] {
+        // The last word is the first texel of a packet without blocks.
+        for n in [slot, edge, flags, 0] {
             data.extend(n.to_le_bytes())
         }
         data
     }
     #[test]
     fn bounded_rows_cover_both_pyramids_exactly_once() {
-        for edge in [1024, 2048] {
-            let total = HEADER + material::detail::paired_bytes(edge) as u32;
-            let (mut cursor, flags) =
-                Cursor::begin(&header(127, edge, 255), total, 127, edge).unwrap();
+        for (edge, format) in [(1024, Format::Rgba8), (2048, Format::Rgba8), (1024, Format::Bc7), (2048, Format::Astc4x4)] {
+            let mut head = header(127, edge, 255);
+            let (mut end, mut total) = (16 + material::detail::paired_bytes(edge) as u32, 0);
+            if format.compressed() {
+                head[..4].copy_from_slice(b"MLB1");
+                head[16..].copy_from_slice(&material::tiled::format_code(format).to_le_bytes());
+                end = 20 + material::detail::paired_bc7_bytes(edge) as u32;
+                total = 4 * material::ALBEDO_EDGE.pow(2);
+            }
+            total += end;
+            let (mut cursor, flags) = Cursor::begin(&head, total, 127, edge).unwrap();
             assert_eq!(flags, 255);
             let mut frames = 0;
-            let mut next = HEADER;
+            let mut next = head.len() as u32 - if format.compressed() { 0 } else { 4 };
             let (mut map, mut side, mut y) = (0, edge, 0);
-            while cursor.offset < cursor.total {
+            while cursor.offset < cursor.end {
                 let mut budget = BUDGET;
                 while let Some(r) = cursor.next(budget) {
                     assert_eq!((r.map, r.side, r.y), (map, side, y));
                     assert_eq!(r.bytes.start, next);
                     assert!(r.count > 0 && r.count <= side - y);
                     assert!(r.y % 4 == 0 && (r.count % 4 == 0 || r.y + r.count == side));
-                    next += side * 4 * r.count;
+                    next += format.bytes(side, r.count) as u32;
                     assert_eq!(r.bytes.end, next);
                     budget -= r.bytes.end - r.bytes.start;
                     y += r.count;
@@ -227,8 +239,8 @@ mod tests {
                 assert!(budget < BUDGET);
                 frames += 1;
             }
-            assert_eq!(frames, if edge == 2048 { 22 } else { 6 });
-            assert_eq!(next, total);
+            assert_eq!(frames, match (edge, format) { (2048, Format::Rgba8) => 22, (_, Format::Rgba8) | (2048, _) => 6, _ => 2 });
+            assert_eq!(next, end);
             assert_eq!(map, 2);
             assert!(cursor.next(BUDGET).is_none());
         }
@@ -236,7 +248,7 @@ mod tests {
     #[test]
     fn rejects_mismatched_shape_before_allocation() {
         let h = header(1, 2048, 3);
-        let n = HEADER + material::detail::paired_bytes(2048) as u32;
+        let n = 16 + material::detail::paired_bytes(2048) as u32;
         assert!(Cursor::begin(&h[..15], n, 1, 2048).is_err());
         assert!(Cursor::begin(&h, n - 1, 1, 2048).is_err());
         assert!(Cursor::begin(&h, n + 1, 1, 2048).is_err());
@@ -246,7 +258,7 @@ mod tests {
         assert!(
             Cursor::begin(
                 &header(1, 512, 3),
-                HEADER + material::detail::paired_bytes(512) as u32,
+                16 + material::detail::paired_bytes(512) as u32,
                 1,
                 512
             )

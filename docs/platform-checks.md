@@ -13,7 +13,7 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | Workspace Rust tests | Passed. |
 | `tests/e2e/reference.py`, `agent.py --socket --browser`, `sdk.py --native`, Echo with `--browser` | Passed. |
 | `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
-| `tests/e2e/live-play-edit.test.mjs` | **One of two tests fails.** The first switch to a debug view compiles the lighting shader again inside one frame, and the page draws nothing for longer than an observation waits. `pe play --edit` passes. |
+| `tests/e2e/live-play-edit.test.mjs` | **One of two tests fails.** The first switch to a debug view compiles the lighting shader again inside one frame, and the page draws nothing for longer than an observation waits. `pe play --edit` passes. Debug views have since moved their compile off the frame, which fixed the same failure on a Mac with an empty shader cache. The test has not been run on Windows again. |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
 | `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. |
 | Direct3D 12 with the `dxcompiler.dll` of the export | Rendered correctly, with half precision and ray queries. |

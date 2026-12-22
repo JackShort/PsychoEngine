@@ -3,6 +3,7 @@
 //! so standalone exports and normal gameplay pay zero memory or runtime cost.
 use super::*;
 use bytemuck::{Pod, Zeroable};
+use std::{cell::RefCell, rc::Rc};
 use wgpu::{BufferUsages as Usage, TextureFormat as Format};
 
 const MAX_SELECTED: usize = 64;
@@ -99,6 +100,44 @@ fn expand_indirect(@builtin(global_invocation_id) gid:vec3u){
 }
 "#;
 
+/// Pipelines that compile while frames go on without them. Creating them in the
+/// frame that first needs them would hold the picture until they are done, which
+/// for the lighting shader can take many seconds.
+struct Later<T>(Option<Rc<RefCell<Option<T>>>>);
+impl<T> Default for Later<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+impl<T: Clone + 'static> Later<T> {
+    /// What `make` creates, once it has compiled. The first call starts that.
+    /// `make` runs twice, and must only create pipelines.
+    fn get(&mut self, host: Option<&PipelineBatch>, make: impl Fn() -> T + 'static) -> Option<T> {
+        let cell = self.0.get_or_insert_with(|| {
+            let cell = Rc::new(RefCell::new(None));
+            let Some(batch) = host.map(PipelineBatch::again) else {
+                cell.replace(Some(make()));
+                return cell;
+            };
+            batch.collect();
+            drop(make());
+            // Frames in between create their own pipelines the usual way.
+            batch.finish();
+            let out = cell.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                batch.compile().await;
+                batch.replay();
+                let made = make();
+                batch.finish();
+                out.replace(Some(made));
+            });
+            cell
+        });
+        cell.borrow().clone()
+    }
+}
+
+#[derive(Clone)]
 struct LiveStagePipelines {
     scenery: RenderPipeline,
     actors: RenderPipeline,
@@ -121,6 +160,13 @@ impl LiveStagePipelines {
             models: has_models.then(|| build("visual")),
         }
     }
+}
+
+#[derive(Clone)]
+struct WirePipelines {
+    stages: LiveStagePipelines,
+    expand_static: ComputePipeline,
+    expand_indirect: ComputePipeline,
 }
 
 struct WireCache {
@@ -159,17 +205,19 @@ pub(crate) struct LiveInspector {
     wire: Image,
     cost_dummy: Buffer,
     cost_buf: Option<Buffer>,
-    sight_pipes: LiveStagePipelines,
-    shade_pipes: Option<LiveStagePipelines>,
-    wire_pipes: Option<LiveStagePipelines>,
-    cost_pipes: Option<LiveStagePipelines>,
-    present_pipe: Option<RenderPipeline>,
-    outline_pipe: RenderPipeline,
-    stroke_pipe: Option<RenderPipeline>,
-    edge_expand_static: Option<ComputePipeline>,
-    edge_expand_indirect: Option<ComputePipeline>,
+    sight_pipes: Later<LiveStagePipelines>,
+    shade_pipes: Later<LiveStagePipelines>,
+    wire_pipes: Later<WirePipelines>,
+    cost_pipes: Later<LiveStagePipelines>,
+    present_pipe: Later<RenderPipeline>,
+    outline_pipe: Later<RenderPipeline>,
+    stroke_pipe: Later<RenderPipeline>,
     wire_cache: Option<WireCache>,
     stroke_cache: Option<StrokeCache>,
+    /// `sight` holds a drawn frame.
+    sighted: bool,
+    /// The last frame showed all that was asked for.
+    complete: bool,
     last_mode: String,
     last_shaded: bool,
     last_frame: u32,
@@ -243,18 +291,7 @@ impl LiveInspector {
             ),
         });
 
-        let fmt = r.config.format;
-        let depth = Image::new(d, "live sight depth", width, height, DEPTH);
-        let sight = Image::new(d, "live sight", width, height, Format::Rgba32Uint);
-        let shaded = Image::with_usage(
-            d,
-            "live shaded",
-            width,
-            height,
-            HDR,
-            w::TextureUsages::STORAGE_BINDING,
-        );
-        let wire = Image::new(d, "live wire", width, height, Format::Rgba8Unorm);
+        let [depth, sight, shaded, wire] = Self::images(d, width, height);
 
         let filter_buf = empty(
             d,
@@ -276,22 +313,10 @@ impl LiveInspector {
         );
         let cost_dummy = empty(d, "live cost dummy", Usage::STORAGE | Usage::COPY_DST, 16);
 
-        // Compile only the lightweight sight + selection outline pipelines upfront;
-        // heavy diagnostic channels (PBR shaded, wire, cost, overlays) compile lazily on first use.
-        let sight_pipes = LiveStagePipelines::new(
-            d,
-            &diag_module,
-            "live_sight",
-            Format::Rgba32Uint,
-            true,
-            has_models,
-        );
-        let outline_pipe = alpha_pipeline(d, &present_module, "fullscreen", "live_outline", fmt);
-
         Self {
             width,
             height,
-            surface_format: fmt,
+            surface_format: r.config.format,
             detail: r.program.detail,
             rtt: r.program.rtt,
             has_models,
@@ -306,21 +331,42 @@ impl LiveInspector {
             wire,
             cost_dummy,
             cost_buf: None,
-            sight_pipes,
-            shade_pipes: None,
-            wire_pipes: None,
-            cost_pipes: None,
-            present_pipe: None,
-            outline_pipe,
-            stroke_pipe: None,
-            edge_expand_static: None,
-            edge_expand_indirect: None,
+            sight_pipes: Default::default(),
+            shade_pipes: Default::default(),
+            wire_pipes: Default::default(),
+            cost_pipes: Default::default(),
+            present_pipe: Default::default(),
+            outline_pipe: Default::default(),
+            stroke_pipe: Default::default(),
             wire_cache: None,
             stroke_cache: None,
+            sighted: false,
+            complete: false,
             last_mode: "presented".into(),
             last_shaded: false,
             last_frame: 0,
         }
+    }
+
+    fn images(d: &Device, width: u32, height: u32) -> [Image; 4] {
+        [
+            Image::new(d, "live sight depth", width, height, DEPTH),
+            Image::new(d, "live sight", width, height, Format::Rgba32Uint),
+            Image::with_usage(d, "live shaded", width, height, HDR, w::TextureUsages::STORAGE_BINDING),
+            Image::new(d, "live wire", width, height, Format::Rgba8Unorm),
+        ]
+    }
+    /// Follow the render size. The pipelines do not depend on it.
+    fn resize(&mut self, d: &Device, width: u32, height: u32) {
+        [self.depth, self.sight, self.shaded, self.wire] = Self::images(d, width, height);
+        (self.width, self.height) = (width, height);
+        self.cost_buf = None;
+        self.sighted = false;
+    }
+    /// The pipelines of one geometry pass.
+    fn stage(&self, d: &Device, fragment: &'static str, format: Format, depth: bool) -> impl Fn() -> LiveStagePipelines + 'static {
+        let (d, module, models) = (d.clone(), self.diag_module.clone(), self.has_models);
+        move || LiveStagePipelines::new(&d, &module, fragment, format, depth, models)
     }
 
     pub(crate) fn invalidate_geometry(&mut self) {
@@ -443,26 +489,9 @@ impl LiveInspector {
         }
     }
 
-    fn ensure_wire_cache(&mut self, e: &mut w::CommandEncoder, r: &Renderer) {
+    fn ensure_wire_cache(&mut self, e: &mut w::CommandEncoder, r: &Renderer, pipes: &WirePipelines) {
         let d = &r.device;
-        if self.edge_expand_static.is_none() {
-            let m = d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("live wire static expand"),
-                source: w::ShaderSource::Wgsl(
-                    include_str!("../shaders/diagnostic_edges.wgsl").into(),
-                ),
-            });
-            self.edge_expand_static = Some(cs(d, &m, "expand"));
-        }
-        if self.edge_expand_indirect.is_none() {
-            let m = d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("live wire indirect expand"),
-                source: w::ShaderSource::Wgsl(EXPAND_INDIRECT_WGSL.into()),
-            });
-            self.edge_expand_indirect = Some(cs(d, &m, "expand_indirect"));
-        }
-        let expand_static_pipe = self.edge_expand_static.as_ref().unwrap();
-        let expand_indirect_pipe = self.edge_expand_indirect.as_ref().unwrap();
+        let (expand_static_pipe, expand_indirect_pipe) = (&pipes.expand_static, &pipes.expand_indirect);
         let geo = &r.steady.world;
         let model_indices = geo.visuals.as_ref().map_or(0, |v| v.index_count());
         let sorted_cap = geo.sorted.size();
@@ -748,9 +777,7 @@ impl Renderer {
             mode_spec(&view.mode).map_err(err)?;
         let [w, h, _, _] = self.targets.dimensions();
         let rebuild = self.live.as_ref().is_none_or(|l| {
-            l.width != w
-                || l.height != h
-                || l.surface_format != self.config.format
+            l.surface_format != self.config.format
                 || l.detail != self.program.detail
                 || l.rtt != self.program.rtt
                 || l.has_models != self.program.visuals.is_some()
@@ -761,6 +788,9 @@ impl Renderer {
 
         // Take ownership temporarily so we can pass `&*self` into helper methods cleanly.
         let mut live = self.live.take().unwrap();
+        if [live.width, live.height] != [w, h] {
+            live.resize(&self.device, w, h);
+        }
         let (tag_count, packed_tags) = pack_tags(&view.selected_tags);
         let isolate = view.isolate && tag_count > 0;
         let filter = LiveFilterUniform {
@@ -776,6 +806,55 @@ impl Renderer {
             shaded_channel
         };
 
+        // Start every compile this view needs, then draw with the finished ones.
+        // Until the view has all of them, the game's own picture stays.
+        let d = &self.device;
+        let host = self.pipelines.as_ref();
+        let sight_pipes = live.sight_pipes.get(host, live.stage(d, "live_sight", Format::Rgba32Uint, true));
+        let needs_shade = effective_channel.is_some_and(|c| c != 25);
+        let shade_pipes = if needs_shade { live.shade_pipes.get(host, live.stage(d, "live_shaded", HDR, true)) } else { None };
+        let wire_pipes = if needs_wire {
+            let stages = live.stage(d, "diagnostic_wire", Format::Rgba8Unorm, false);
+            let d = d.clone();
+            live.wire_pipes.get(host, move || {
+                let expand = |label, code: &str, entry| {
+                    let source = w::ShaderSource::Wgsl(code.into());
+                    cs(&d, &d.create_shader_module(w::ShaderModuleDescriptor { label: Some(label), source }), entry)
+                };
+                WirePipelines {
+                    stages: stages(),
+                    expand_static: expand("live wire static expand", include_str!("../shaders/diagnostic_edges.wgsl"), "expand"),
+                    expand_indirect: expand("live wire indirect expand", EXPAND_INDIRECT_WGSL, "expand_indirect"),
+                }
+            })
+        } else {
+            None
+        };
+        let cost_pipes = if needs_cost { live.cost_pipes.get(host, live.stage(d, "live_cost", Format::Rgba8Unorm, false)) } else { None };
+        let screen_pipe = |fragment: &'static str| {
+            let (d, module, format) = (d.clone(), live.present_module.clone(), live.surface_format);
+            move || match fragment {
+                "live_outline" => alpha_pipeline(&d, &module, "fullscreen", fragment, format),
+                _ => screen(&d, &module, fragment, format),
+            }
+        };
+        let full = present_mode != 0 || isolate;
+        let outlined = view.highlight_selected && tag_count > 0;
+        let present_pipe = if full { live.present_pipe.get(host, screen_pipe("live_present")) } else { None };
+        let outline_pipe = if outlined { live.outline_pipe.get(host, screen_pipe("live_outline")) } else { None };
+        let ready = sight_pipes.is_some()
+            && (!needs_shade || shade_pipes.is_some())
+            && (!needs_wire || wire_pipes.is_some())
+            && (!needs_cost || cost_pipes.is_some())
+            && (!full || present_pipe.is_some());
+        live.complete = ready && (full || !outlined || outline_pipe.is_some());
+        let Some(sight_pipes) = sight_pipes else {
+            self.live = Some(live);
+            return Ok(());
+        };
+        let effective_channel = effective_channel.filter(|_| ready);
+        let present_mode = if ready { present_mode } else { 0 };
+
         let mut f = self.frame;
         f.mask = [0, 0, 0, view.xray as u32];
         f.settings[2] = effective_channel.unwrap_or(0);
@@ -783,7 +862,8 @@ impl Renderer {
             .write_buffer(&live.frame_buf, 0, bytemuck::bytes_of(&f));
 
         // 1. Always render sight + depth (fast GPU-only pass for instant 1-pixel hover/pick & outlines).
-        live.draw_geometry(e, self, &live.sight_pipes, 0, &live.sight, true, None);
+        live.draw_geometry(e, self, &sight_pipes, 0, &live.sight, true, None);
+        live.sighted = true;
 
         // 2. Render shaded diagnostic channel when needed (including presented+isolate).
         if effective_channel == Some(25) {
@@ -808,56 +888,18 @@ impl Renderer {
                 h.div_ceil(8),
                 None,
             );
-        } else if effective_channel.is_some() {
-            if live.shade_pipes.is_none() {
-                live.shade_pipes = Some(LiveStagePipelines::new(
-                    &self.device,
-                    &live.diag_module,
-                    "live_shaded",
-                    HDR,
-                    true,
-                    live.has_models,
-                ));
-            }
-            live.draw_geometry(
-                e,
-                self,
-                live.shade_pipes.as_ref().unwrap(),
-                1,
-                &live.shaded,
-                true,
-                None,
-            );
+        } else if let Some(pipes) = shade_pipes.as_ref().filter(|_| ready) {
+            live.draw_geometry(e, self, pipes, 1, &live.shaded, true, None);
         }
 
         // 3. Wireframe expansion + rasterization (zero CPU readback).
-        if needs_wire {
-            if live.wire_pipes.is_none() {
-                live.wire_pipes = Some(LiveStagePipelines::new(
-                    &self.device,
-                    &live.diag_module,
-                    "diagnostic_wire",
-                    Format::Rgba8Unorm,
-                    false,
-                    live.has_models,
-                ));
-            }
-            live.ensure_wire_cache(e, self);
-            live.draw_wireframe(e, self, live.wire_pipes.as_ref().unwrap());
+        if let Some(pipes) = wire_pipes.as_ref().filter(|_| ready) {
+            live.ensure_wire_cache(e, self, pipes);
+            live.draw_wireframe(e, self, &pipes.stages);
         }
 
         // 4. Fragment cost counters.
-        if needs_cost {
-            if live.cost_pipes.is_none() {
-                live.cost_pipes = Some(LiveStagePipelines::new(
-                    &self.device,
-                    &live.diag_module,
-                    "live_cost",
-                    Format::Rgba8Unorm,
-                    false,
-                    live.has_models,
-                ));
-            }
+        if let Some(pipes) = cost_pipes.as_ref().filter(|_| ready) {
             let size = (w as usize) * (h as usize) * 16;
             let limit = self.device.limits().max_storage_buffer_binding_size as usize;
             if size <= limit {
@@ -874,7 +916,7 @@ impl Renderer {
                     live.draw_geometry(
                         e,
                         self,
-                        live.cost_pipes.as_ref().unwrap(),
+                        pipes,
                         3,
                         &live.wire,
                         false,
@@ -902,17 +944,7 @@ impl Renderer {
         self.queue
             .write_buffer(&live.present_buf, 0, bytemuck::bytes_of(&present_u));
 
-        let need_full_present = present_mode != 0 || isolate;
-        if need_full_present {
-            if live.present_pipe.is_none() {
-                live.present_pipe = Some(screen(
-                    &self.device,
-                    &live.present_module,
-                    "live_present",
-                    live.surface_format,
-                ));
-            }
-            let present_pipe = live.present_pipe.as_ref().unwrap();
+        if let Some(present_pipe) = present_pipe.as_ref().filter(|_| ready) {
             let cost_ref = live.cost_buf.as_ref().unwrap_or(&live.cost_dummy);
             let bg = group(
                 &self.device,
@@ -926,10 +958,10 @@ impl Renderer {
                 ],
             );
             quad(e, "live diagnostic present", present_pipe, &bg, display, None);
-        } else if view.highlight_selected && tag_count > 0 {
+        } else if let Some(outline_pipe) = &outline_pipe {
             let bg = group(
                 &self.device,
-                &live.outline_pipe,
+                outline_pipe,
                 &[buf(0, &live.present_buf), tex(1, &live.sight.view)],
             );
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
@@ -937,7 +969,7 @@ impl Renderer {
                 color_attachments: &[attach(display, true)],
                 ..Default::default()
             });
-            pass.set_pipeline(&live.outline_pipe);
+            pass.set_pipeline(outline_pipe);
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -949,44 +981,36 @@ impl Renderer {
             .as_ref()
             .is_some_and(|c| c.count > 0 && c.buffer.is_some())
         {
-            if live.stroke_pipe.is_none() {
-                let stroke_module = shader(
-                    &self.device,
-                    "live diagnostic strokes",
-                    include_str!("../shaders/diagnostic_overlay.wgsl"),
-                    false,
-                );
-                live.stroke_pipe = Some(alpha_pipeline(
-                    &self.device,
-                    &stroke_module,
-                    "diagnostic_stroke",
-                    "paint",
-                    live.surface_format,
-                ));
-            }
-            let stroke_pipe = live.stroke_pipe.as_ref().unwrap();
-            let cache = live.stroke_cache.as_ref().unwrap();
-            let buf_ref = cache.buffer.as_ref().unwrap();
-            let bg = group(
-                &self.device,
-                stroke_pipe,
-                &[
-                    buf(0, &live.frame_buf),
-                    buf(1, buf_ref),
-                    tex(2, &live.depth.view),
-                ],
-            );
-            let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("live spatial overlays"),
-                color_attachments: &[attach(display, true)],
-                ..Default::default()
+            let (d, format) = (self.device.clone(), live.surface_format);
+            let stroke_pipe = live.stroke_pipe.get(self.pipelines.as_ref(), move || {
+                let module = shader(&d, "live diagnostic strokes", include_str!("../shaders/diagnostic_overlay.wgsl"), false);
+                alpha_pipeline(&d, &module, "diagnostic_stroke", "paint", format)
             });
-            pass.set_pipeline(stroke_pipe);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.draw(0..6, 0..cache.count);
+            live.complete &= stroke_pipe.is_some();
+            if let Some(stroke_pipe) = &stroke_pipe {
+                let cache = live.stroke_cache.as_ref().unwrap();
+                let buf_ref = cache.buffer.as_ref().unwrap();
+                let bg = group(
+                    &self.device,
+                    stroke_pipe,
+                    &[
+                        buf(0, &live.frame_buf),
+                        buf(1, buf_ref),
+                        tex(2, &live.depth.view),
+                    ],
+                );
+                let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some("live spatial overlays"),
+                    color_attachments: &[attach(display, true)],
+                    ..Default::default()
+                });
+                pass.set_pipeline(stroke_pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..6, 0..cache.count);
+            }
         }
 
-        live.last_mode = if view.mode.is_empty() {
+        live.last_mode = if view.mode.is_empty() || !ready {
             "presented".into()
         } else {
             view.mode.clone()
@@ -1032,6 +1056,12 @@ fn resolve_tag_entity(r: &Renderer, game: &Game, tag: u32) -> (Option<String>, &
 
 #[wasm_bindgen]
 impl Renderer {
+    /// Whether the last frame left out part of the live view, whose shaders
+    /// are still compiling.
+    #[wasm_bindgen(js_name=liveCompiling)]
+    pub fn live_compiling(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| !live.complete)
+    }
     /// Read a single 1x1 pixel from the GPU live sight & active buffer textures
     /// (256-byte row copy) to resolve exact entity ID, material slot, world XYZ,
     /// axial/device depth, and active buffer value without colliders.
@@ -1040,6 +1070,9 @@ impl Renderer {
         let Some(live) = &self.live else {
             return Ok(json!({"hit":false,"reason":"live inspector is not active"}).to_string());
         };
+        if !live.sighted {
+            return Ok(json!({"hit":false,"compiling":true,"reason":"the picker's shaders are still compiling"}).to_string());
+        }
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return Ok(json!({"hit":false,"reason":"coordinates out of bounds"}).to_string());
         }

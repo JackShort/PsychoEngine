@@ -71,7 +71,7 @@ impl Host {
         stream.set_write_timeout(Some(Duration::from_secs(4)))?;
         stream.set_read_timeout(Some(Duration::from_secs(if op == "status" {
             3
-        } else if op == "captureClip" {
+        } else if matches!(op, "captureClip" | "capture" | "selection") {
             90
         } else {
             20

@@ -13,12 +13,15 @@ function functions(start,end){
 const settle=()=>new Promise(resolve=>setImmediate(resolve))
 const layer=(slot,edge=2048)=>({slot,edge,extra:edge>512})
 const decoded=()=>Uint8Array.of(77,76,86,49,0)
-function stream(requests,{pages=0,prepare=decoded}={}){
+// `slow` spends a loading frame's whole upload time on each upload.
+function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
   const events=[],packets=[],warnings=[]
+  let clock=0
   const ctx={
-    activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
+    now:()=>slow?clock+=100:clock,
+    reading:[],activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
-    decoder:null,complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
+    decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
     renderer:{
       requests:()=>Uint32Array.from(ctx.scenery.pages,r=>r.id),
@@ -112,6 +115,32 @@ test('ordinary maps, MAT1 fallback and older players keep the complete upload pa
     assert.equal(t.ctx.complete.length,0)
     assert.deepEqual(t.warnings,[])
   }
+})
+
+test('maps that arrive as blocks upload several a frame, and detail waits only for its own base map',async()=>{
+  const blocks=()=>Uint8Array.of(77,76,66,49,0)
+  const t=stream([layer(1,512),layer(2,512),layer(3,512),layer(4,512),layer(4),layer(2,1024),layer(5,1024)],{prepare:blocks,pages:2})
+  const {ctx,events}=t
+  ctx.renderer.virtualFormat=()=>1
+  const demand=new Float32Array(8)
+  demand[2]=.5;demand[4]=.4
+  ctx.renderer.materialDemand=()=>demand
+  t.tick()
+  // Both visible base maps and one more, but no detail of theirs, and a page.
+  const got=()=>events.filter(e=>e[0]==='get').map(e=>e[1])
+  assert.deepEqual(got(),['materials/2-512.mat','materials/4-512.mat','materials/1-512.mat','scenery/page0.mesh'])
+  await settle()
+  const before=events.length
+  t.tick()
+  // One page a frame as before, and every staged map beside it.
+  assert.deepEqual(events.slice(before).filter(e=>e[0]!=='get').map(e=>e[0]),['page','full','full','full'])
+  assert.deepEqual(got().slice(4,7),['materials/3-512.mat','materials/2-1024.mat','materials/4-2048.mat'])
+  for(let i=0;i<12;i++){await settle();t.tick()}
+  assert.equal(events.filter(e=>e[0]==='page').length,2)
+  assert.equal(events.filter(e=>e[0]==='full').length,4)
+  assert.equal(events.filter(e=>e[0]==='part'&&e[3]===20).length,3)
+  assert.equal(ctx.complete.length+ctx.activeLoads+ctx.materialRequests.length,0)
+  assert.deepEqual(t.warnings,[])
 })
 
 test('a failed partial upload leaves no dangling job and the next packet can proceed',async()=>{
@@ -208,7 +237,7 @@ test('failed priority download remembers the selected upgrade for retry',async()
 })
 
 test('startup waits for the last row of hinted detail and leaves ordinary work queued',async()=>{
-  const t=stream([layer(7,512),{...layer(1,512),early:true},{...layer(1),early:true}],{pages:1})
+  const t=stream([layer(7,512),{...layer(1,512),early:true},{...layer(1),early:true}],{pages:1,slow:true})
   const {ctx}=t
   ctx.quality='standard'
   ctx.scenery.materials=[{slot:7},{slot:1,loadEarly:true,detailEdge:2048}]
@@ -231,6 +260,48 @@ test('startup waits for the last row of hinted detail and leaves ordinary work q
   assert.deepEqual(gets(),['materials/1-512.mat','materials/1-2048.mat'])
   t.tick()
   assert.deepEqual(gets().slice(2),['materials/7-512.mat','scenery/page0.mesh'])
+})
+
+test('a loading frame uploads for its time, reads ahead within a bound and keeps base maps first',async()=>{
+  const early=(slot,edge)=>({...layer(slot,edge),early:true})
+  const base=[1,2,3,4,5].map(slot=>early(slot,512))
+  const t=stream([layer(7,512),...base,early(1,1024),early(2,2048),early(3,2048)],{pages:1})
+  const {ctx,events}=t
+  const gets=()=>events.filter(e=>e[0]==='get').map(e=>e[1].slice(10,-4))
+  t.tick(true)
+  assert.deepEqual(gets(),['1-512','2-512','3-512','4-512'])
+  await settle()
+  // Every staged base map lands in one frame. Detail waits for the last one.
+  t.tick(true)
+  assert.equal(events.filter(e=>e[0]==='full').length,4)
+  assert.deepEqual(gets().slice(4),['5-512'])
+  await settle()
+  // One 2K pair fits beside the 1K pair, a second does not.
+  t.tick(true)
+  assert.deepEqual(gets().slice(5),['1-1024','2-2048'])
+  await settle()
+  // Each packet's rows are finished before the next packet's begin.
+  t.tick(true)
+  assert.deepEqual(events.filter(e=>e[0]==='part').map(e=>e.slice(1)),[
+    [1,1024,0],[1,1024,10],[1,1024,20],[2,2048,0],[2,2048,10],[2,2048,20]
+  ])
+  assert.deepEqual(gets().slice(7),['3-2048'])
+  await settle()
+  t.tick(true)
+  assert.equal(ctx.complete.length+ctx.activeLoads+ctx.reading.length,0)
+  assert.deepEqual(ctx.materialRequests.map(r=>r.slot),[7])
+  assert.deepEqual(t.warnings,[])
+})
+
+test('packets staged by a startup that timed out still upload one after another',async()=>{
+  const t=stream([{...layer(1,1024),early:true},{...layer(2,1024),early:true}],{slow:true})
+  t.tick(true)
+  await settle()
+  for(let i=0;i<6;i++)t.tick()
+  assert.deepEqual(t.events.filter(e=>e[0]==='part').map(e=>e.slice(1)),[
+    [1,1024,0],[1,1024,10],[1,1024,20],[2,1024,0],[2,1024,10],[2,1024,20]
+  ])
+  assert.deepEqual(t.warnings,[])
 })
 
 test('startup counts resident profile edges and only terminal failures',()=>{

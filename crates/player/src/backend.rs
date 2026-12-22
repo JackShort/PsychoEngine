@@ -35,6 +35,10 @@ impl Attempt {
     fn new(backends: Backends) -> Self {
         Self { backends, used: Cell::new(backends), blamed: Cell::new(false) }
     }
+    /// The attempt that opened a device on `backend`, once `open` has returned.
+    pub fn resumed(backend: Backend) -> Self {
+        Self::new(backend.into())
+    }
     pub fn chose(&self, backend: Backend) {
         self.used.set(backend.into());
     }
@@ -82,19 +86,42 @@ fn attempts<T>(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, Str
             Err(reason) if attempt.blamed.get() => reason,
             done => return done,
         };
-        let used = attempt.used.get();
-        eprintln!("{} could not start: {reason}", name(used));
-        failed.lock().unwrap().push((used, reason));
-        let rest = next(first, all, known | used);
-        if !rest.is_empty() {
-            eprintln!("Trying {}", name(rest));
-        }
+        record(first, all, failed, attempt.used.get(), reason);
     }
+}
+fn record(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, used: Backends, reason: String) {
+    eprintln!("{} could not start: {reason}", name(used));
+    let mut failed = failed.lock().unwrap();
+    failed.push((used, reason));
+    let rest = next(first, all, failed.iter().fold(Backends::empty(), |sum, (b, _)| sum | *b));
+    if !rest.is_empty() {
+        eprintln!("Trying {}", name(rest));
+    }
+}
+/// The backends to start with, and all there are.
+fn allowed() -> (Backends, Backends) {
+    let all = w::Instance::enabled_backend_features();
+    (Backends::from_env().unwrap_or(all), all)
 }
 /// Open on the preferred backend, then on the others.
 pub fn open<T>(open: impl Fn(&Attempt) -> Result<T, String>) -> Result<T, String> {
-    let all = w::Instance::enabled_backend_features();
-    attempts(Backends::from_env().unwrap_or(all), all, &FAILED, open)
+    let (first, all) = allowed();
+    attempts(first, all, &FAILED, open)
+}
+/// Finish what `open` began, such as pipelines that compiled on another thread
+/// meanwhile. `Ok(None)` when the backend failed: the next `open` avoids it.
+pub fn finish<T>(attempt: &Attempt, result: Result<T, String>) -> Result<Option<T>, String> {
+    let (first, all) = allowed();
+    finished(first, all, &FAILED, attempt, result)
+}
+fn finished<T>(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, attempt: &Attempt, result: Result<T, String>) -> Result<Option<T>, String> {
+    match result {
+        Err(reason) if attempt.blamed.get() => {
+            record(first, all, failed, attempt.used.get(), reason);
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
 }
 
 /// The backends that failed before this one, for the renderer's report.
@@ -162,6 +189,20 @@ mod tests {
         assert_eq!(tried, [Backends::DX12, Backends::VULKAN]);
         let text = result.unwrap_err();
         assert!(text.contains("\nDirect3D 12: no shaders\nVulkan: no shaders\n"), "{text}");
+    }
+    #[test]
+    fn a_failure_after_opening_leaves_the_next_open_the_other_backends() {
+        let failed = Default::default();
+        let end = |a: &Attempt, result| finished(BOTH, BOTH, &failed, a, result);
+        let vulkan = Attempt::resumed(Backend::Vulkan);
+        assert_eq!(end(&vulkan, Ok(1)), Ok(Some(1)));
+        assert_eq!(end(&vulkan, Err("bad manifest".into())), Err("bad manifest".into()));
+        assert_eq!(end(&vulkan, Err(vulkan.blame("no shaders"))), Ok(None));
+        assert_eq!(run(BOTH, Backends::empty(), &failed), (vec![Backends::DX12], Ok(Backends::DX12)));
+        let dx12 = Attempt::resumed(Backend::Dx12);
+        assert_eq!(end(&dx12, Err(dx12.blame("none here either"))), Ok(None));
+        let (tried, result) = run(BOTH, Backends::empty(), &failed);
+        assert!(tried.is_empty() && result.unwrap_err().contains("Vulkan: no shaders\nDirect3D 12: none here either"));
     }
     #[test]
     fn a_fault_in_the_game_is_not_tried_on_another_backend() {
