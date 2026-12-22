@@ -1098,6 +1098,38 @@ pub(super) fn param_rollback_payload(applied_res: &Value, preview: bool) -> Valu
     json!({"values": prior, "preview": preview, "clearPreview": clear})
 }
 
+/// Arguments that undo a completed update when sent back to `runtime.apply`
+/// with a new request key. That call plans the reverse from the two builds, so
+/// virtual pages are found again there and need no field of their own.
+fn rollback_arguments(
+    plan: &UpdatePlan,
+    attachment: &str,
+    keep_collider: bool,
+    preview: bool,
+    applied: &[AppliedStep],
+) -> Value {
+    let mut out = json!({
+        "attachment": attachment,
+        "fromBuild": plan.build,
+        "build": plan.from_build,
+        "keepCollider": keep_collider,
+    });
+    if applied.iter().any(|item| item.kind == "sceneSwap") {
+        out["poseMode"] = json!("preserve");
+    }
+    if let Some(item) = applied.iter().find(|item| item.kind == "paramSwap") {
+        let params = param_rollback_payload(&item.result, preview);
+        if params["values"].as_object().is_some_and(|m| !m.is_empty()) {
+            out["params"] = params["values"].clone();
+        }
+        if params["clearPreview"].as_array().is_some_and(|a| !a.is_empty()) {
+            out["clearPreview"] = params["clearPreview"].clone();
+        }
+        out["preview"] = json!(preview);
+    }
+    out
+}
+
 pub(super) fn preflight(db: &Db, a: &Value) -> Result<Value> {
     let from = a.text("fromBuild")?;
     let build = a.text("build")?;
@@ -1342,29 +1374,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                     })
                 })
                 .collect();
-            let param_step = applied.iter().find(|item| item.kind == "paramSwap");
-            let mut rollback = json!({
-                "attachment": attachment,
-                "fromBuild": build,
-                "build": from,
-                "keepCollider": keep,
-            });
-            if applied.iter().any(|item| item.kind == "sceneSwap") {
-                rollback["poseMode"] = json!("preserve");
-            }
-            if plan.virtual_texture.active() {
-                rollback["virtualTexture"] = plan.virtual_texture.route_meta(true);
-            }
-            if let Some(item) = param_step {
-                let rb = param_rollback_payload(&item.result, preview);
-                if rb["values"].as_object().is_some_and(|m| !m.is_empty()) {
-                    rollback["params"] = rb["values"].clone();
-                }
-                if rb["clearPreview"].as_array().is_some_and(|a| !a.is_empty()) {
-                    rollback["clearPreview"] = rb["clearPreview"].clone();
-                }
-                rollback["preview"] = json!(preview);
-            }
+            let rollback = rollback_arguments(&plan, attachment, keep, preview, &applied);
             let mut out = plan.to_json();
             out["instance"] = json!(host.instance);
             out["unchanged"] = json!(false);
@@ -1666,6 +1676,17 @@ mod tests {
         assert!(admit.virtual_texture.cache_reset_required);
         assert_eq!(admit.virtual_texture.added, 2);
         assert_eq!(admit.to_json()["virtualTexture"]["nextPages"], json!(2));
+        // The returned rollback is a complete call once the caller adds its own
+        // session and a new request key.
+        let applied = [AppliedStep { index: 0, kind: "materialSwap", result: json!({}) }];
+        let mut undo = rollback_arguments(&admit, "a1", false, false, &applied);
+        assert_eq!(
+            undo,
+            json!({"attachment": "a1", "fromBuild": "b2", "build": "b1", "keepCollider": false})
+        );
+        undo["session"] = json!("s1");
+        undo["requestKey"] = json!("undo");
+        crate::registry::get("runtime.apply").unwrap().validate(&undo).unwrap();
 
         // 2. 4096 v1 -> 4096 v2 modifies slot 3 page -> detects slot collision & cache reset.
         let mut s_4k_v2 = snapshot_for(p.clone(), "b3", "r3", "ui-1", "prog-1");
