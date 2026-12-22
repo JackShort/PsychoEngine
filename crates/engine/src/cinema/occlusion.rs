@@ -10,7 +10,7 @@ const PACKET: [&str; 14] = ["cue", "instance", "stop", "parameter", "value", "ga
 
 /// The bank of the browser's film mixer: the game's play.audio under the
 /// sequence's audio, with cues and graphs merged by name as soundtrack() does.
-fn bank(p: &Project, film: &Value) -> Result<Option<Bank>> {
+pub(super) fn bank(p: &Project, film: &Value) -> Result<Option<Bank>> {
     let base = p.game.play.as_ref().map_or(&Value::Null, |v| &v.audio);
     let mut config = base.as_object().cloned().unwrap_or_default();
     config.extend(film.as_object().cloned().unwrap_or_default());
@@ -22,7 +22,8 @@ fn bank(p: &Project, film: &Value) -> Result<Option<Bank>> {
         }
     }
     let config = Value::Object(config);
-    if !config["graphMix"]["spatial"].is_object() {
+    if !config["graphMix"]["spatial"].is_object() && !config["graphs"].as_object()
+        .is_some_and(|graphs| graphs.values().any(|g| g["continuous"] == true)) {
         return Ok(None);
     }
     let linked = crate::audio::linked(p, &config)?;
@@ -61,10 +62,10 @@ impl Lane {
 /// Name each positional clip that soundtrack() sends to the stream (its
 /// `voice`) and return the rows `{voice, sample, obstruction}` with a report.
 /// Nothing when the bank has no spatial block or occlusion is disabled.
-pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32, u32)], eyes: &[DVec3])
+pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], windows: &[(&Shot, u32, u32)], eyes: &[DVec3])
     -> Result<Option<(Vec<Value>, Value)>> {
-    let Some(bank) = bank(d.p, &d.seq.audio)? else { return Ok(None) };
-    if Probe::live(&bank).is_none() {
+    let Some(bank) = bank else { return Ok(None) };
+    if Probe::live(bank).is_none() {
         return Ok(None);
     }
     let mut voices = Vec::new();
@@ -111,7 +112,7 @@ pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32
             steps.push((tick, s, eyes[i].as_vec3().to_array()));
             s += u64::from(TICK);
         }
-        lanes.push(Lane { probe: Probe::live(&bank).context("occlusion probe")?, steps, next: 0, fed: 0, end: b });
+        lanes.push(Lane { probe: Probe::live(bank).context("occlusion probe")?, steps, next: 0, fed: 0, end: b });
     }
     let mut rows = Vec::new();
     let last = lanes.iter().filter_map(|l| l.steps.last()).map(|s| s.0).max();
@@ -131,7 +132,7 @@ pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32
                     && t == tick
                 {
                     lane.next += 1;
-                    lane.step(&bank, &voices, (s, eye), scene, &mut rows)?;
+                    lane.step(bank, &voices, (s, eye), scene, &mut rows)?;
                 }
             }
         }

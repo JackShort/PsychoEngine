@@ -65,7 +65,11 @@ pub fn link_rtt(source: String, rtt: bool) -> String {
             gi=vec3f(0.);
             if f.rtt.x!=rtt_idx+1u&&(f.rtt.y&(1u<<rtt_idx))!=0u{
                 let rtt_uv=clamp(v.uv,vec2f(0.),vec2f(1.));
-                glow=v.dye.xyz*textureSampleGrad(rtt_targets,rtt_sampler,rtt_uv,i32(rtt_idx),ds,dt).rgb;
+                let picture=textureSampleGrad(rtt_targets,rtt_sampler,rtt_uv,i32(rtt_idx),ds,dt);
+                glow=v.dye.xyz*picture.rgb;
+                // Bits 4 to 7 say whose picture was drawn since the last frame.
+                // One that waits for its next turn is still until then.
+                picture_change=select(0.,picture.a,(f.rtt.y&(16u<<rtt_idx))!=0u);
             }
         }"#,
         )

@@ -155,7 +155,8 @@ pub fn inspect(p: &Project, rev: &str, op: &str, a: &Value) -> Result<Value> {
 
 /// Opaque folders keep case-distinct level IDs separate on every filesystem.
 pub(super) fn prefix(c: &levels::Config, name: &str) -> String {
-    if c.initial == name {
+    // Named visits in a streamed world share a single exported shell.
+    if c.initial == name || c.cells.as_ref().is_some_and(|g| g.stream.is_some()) {
         String::new()
     } else {
         format!("levels/{}/", &world::digest(name.as_bytes())[..20])

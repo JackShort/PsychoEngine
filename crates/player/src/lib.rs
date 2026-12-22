@@ -112,6 +112,7 @@ pub struct Game{
     renderer_epoch:u32,
     base_revision:String,
     project:Project,run:Run,metrics:Vec<f32>,monitoring:bool,spans:Vec<f64>,
+    shell_source:std::sync::Weak<world::levels::stream::World>,
     preview_params:std::collections::BTreeMap<String,world::ParamValue>,
     sequence:Option<world::sequence::SequencePlayer>,
 }
@@ -165,7 +166,7 @@ impl Game{
         let project:Project=world::parse_json(project).map_err(err)?;
         let mut run=Run::new_with_navigation(&project,code,project.game.seed,PLAYER_NONE,tiles).map_err(err)?;
         run.rules.preflight().map_err(err)?;
-        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
+        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),shell_source:Default::default(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
         game.sync_level()?;
         Ok(game)
     }
@@ -339,6 +340,7 @@ impl Game{
         let mode=world::PoseMode::parse(pose_mode).map_err(err)?;
         let (epoch,baked_ops)=self.run.swap_scene(&next_project,from_rev,to_rev,mode).map_err(err)?;
         self.project=self.run.template().clone();
+        self.shell_source=Default::default();
         self.renderer_epoch=scene_epoch();
         self.sync_level()?;
         Ok(json!({"tick":self.tick(),"epoch":epoch,"poseMode":mode,"bakedOps":baked_ops}).to_string())
@@ -348,6 +350,7 @@ impl Game{
         let next_project:Project=world::parse_json(project_json).map_err(err)?;
         let epoch=self.run.reload_program(&next_project,code,from_rev,to_rev).map_err(err)?;
         self.project=self.run.template().clone();
+        self.shell_source=Default::default();
         self.sync_level()?;
         Ok(json!({"tick":self.tick(),"epoch":epoch}).to_string())
     }
@@ -494,6 +497,7 @@ mod param_preview_tests {
         let mut game = Game {
             renderer_epoch: scene_epoch(),
             base_revision: String::new(),
+            shell_source: Default::default(),
             project: p,
             run,
             metrics: Vec::new(),

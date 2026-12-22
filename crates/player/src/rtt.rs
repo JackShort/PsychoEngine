@@ -369,6 +369,7 @@ impl RttSlot {
         stamp: BindGroup,
         dims: [u32; 2],
         taa_enabled: bool,
+        last_picture: &w::TextureView,
     ) -> Self {
         let [w, h] = dims;
         let u = &r.uniform;
@@ -460,7 +461,7 @@ impl RttSlot {
         let blit_water = group(
             d,
             &p.rtt_blit,
-            &[buf(0, u), tex(1, &water.view), sample(4, &p.sampler)],
+            &[buf(0, u), tex(1, &water.view), sample(4, &p.sampler), tex(5, last_picture)],
         );
         let (history, taa, blit_taa) = if taa_enabled {
             let hist = [
@@ -484,7 +485,7 @@ impl RttSlot {
                 group(
                     d,
                     &p.rtt_blit,
-                    &[buf(0, u), tex(1, &hist[i].view), sample(4, &p.sampler)],
+                    &[buf(0, u), tex(1, &hist[i].view), sample(4, &p.sampler), tex(5, last_picture)],
                 )
             });
             (Some(hist), Some(taa_bg), Some(blit_bg))
@@ -814,6 +815,7 @@ impl Renderer {
                     stamp.clone(),
                     plan.dims,
                     plan.taa,
+                    &self.steady.rtt.layer_mips(plan.slot)[0].0,
                 ));
             } else if let Some(s) = slot.as_mut()
                 && (s.stamp != stamp || s.clouds.active != self.steady.clouds.is_allocated())
@@ -829,7 +831,7 @@ impl Renderer {
     }
 
     /// Render every due RTT camera into `self.steady.rtt` before display views run.
-    /// Returns the updated populated bitmask.
+    /// Returns the updated populated bitmask, with the slots drawn now in bits 4 to 7.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_rtt_views(
         &mut self,
@@ -984,7 +986,7 @@ impl Renderer {
             slot.last_rendered_frame = Some(self.frames);
             slot.last_refresh_serial = plan.state.refresh_serial;
             slot.populated = true;
-            populated_mask |= 1u32 << plan.slot;
+            populated_mask |= 0x11u32 << plan.slot;
             self.rtt_slots[plan.slot] = Some(slot);
             journal.add(Pass::Rtt(plan.slot));
         }
@@ -1594,7 +1596,10 @@ mod tests {
             texture_binding_view_dimension: None,
         });
         let src_view = src_tex.create_view(&Default::default());
-        let blit_bg = group(&d, &rtt_blit_pipe, &[buf(0, &frame_buf), tex(1, &src_view), sample(4, &linear_sampler)]);
+        let blit_bg = |layer: u32| {
+            let last = rtt_layer_view(layer, 1);
+            group(&d, &rtt_blit_pipe, &[buf(0, &frame_buf), tex(1, &src_view), sample(4, &linear_sampler), tex(5, &last)])
+        };
 
         let write_src_split = |left: [f32; 3], right: [f32; 3]| {
             let mut raw = Vec::with_capacity((edge * edge * 8) as usize);
@@ -1631,7 +1636,7 @@ mod tests {
             fr.display[0].w = 0.0; // Optical
             q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
             let mut enc = d.create_command_encoder(&Default::default());
-            quad(&mut enc, "rtt blit optical", &rtt_blit_pipe, &blit_bg, &rtt_layer_view(1, 0), None);
+            quad(&mut enc, "rtt blit optical", &rtt_blit_pipe, &blit_bg(1), &rtt_layer_view(1, 0), None);
             for mip in 1..mips {
                 let prev = rtt_layer_view(1, mip - 1);
                 let next = rtt_layer_view(1, mip);
@@ -1646,6 +1651,21 @@ mod tests {
             "Optical blit must preserve linear * exposure, got {opt_m0:?}");
         assert!((opt_m1[0] - 1.0).abs() < 0.02 && (opt_m1[1] - 0.2).abs() < 0.01,
             "scene_mip must populate mip 1, got {opt_m1:?}");
+        assert!(opt_m0[3] > 0.99, "a first picture is all new, got {opt_m0:?}");
+
+        // Drawn again, only the half that differs from the last picture is marked as changed.
+        let redraw = || {
+            let mut enc = d.create_command_encoder(&Default::default());
+            quad(&mut enc, "rtt blit again", &rtt_blit_pipe, &blit_bg(1), &rtt_layer_view(1, 0), None);
+            q.submit([enc.finish()]);
+        };
+        write_src_split([2.0, 0.4, 0.1], [2.0, 0.6, 0.1]);
+        redraw();
+        let same = read_hdr_texel(&rtt_tex, 1, 0, edge, edge, 2, edge / 2);
+        let changed = read_hdr_texel(&rtt_tex, 1, 0, edge, edge, edge - 3, edge / 2);
+        assert!(same[3] < 0.01 && changed[3] > 0.99, "same {same:?}, changed {changed:?}");
+        write_src_split([2.0, 0.4, 0.1], [2.0, 0.4, 0.1]);
+        redraw();
 
         // Test B: Monitor mode into layer 2 — soft Neutral highlight shoulder on bright half,
         // untouched shadow values on dark half (no black crush).
@@ -1656,7 +1676,7 @@ mod tests {
             fr.display[0].w = 1.0; // Monitor
             q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
             let mut enc = d.create_command_encoder(&Default::default());
-            quad(&mut enc, "rtt blit monitor", &rtt_blit_pipe, &blit_bg, &rtt_layer_view(2, 0), None);
+            quad(&mut enc, "rtt blit monitor", &rtt_blit_pipe, &blit_bg(2), &rtt_layer_view(2, 0), None);
             q.submit([enc.finish()]);
         }
         let mon_hi = read_hdr_texel(&rtt_tex, 2, 0, edge, edge, 2, edge / 2);

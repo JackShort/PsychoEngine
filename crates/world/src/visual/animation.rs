@@ -1162,6 +1162,14 @@ impl Presentation {
                 gait.jumped = true;
                 gait.decision = None;
             }
+            // A cut made on this tick leads to where the clip now starts.
+            if let Some(cut) = self.animation.as_mut().and_then(|a| a.inertialize.as_deref_mut())
+                && cut.elapsed == 0.
+            {
+                for to in &mut cut.to {
+                    to.seconds = v;
+                }
+            }
             self.seconds = v
         }
         Ok(())

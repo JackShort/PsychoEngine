@@ -1378,3 +1378,20 @@ fn warming_cached_neighbours_still_prepares_their_walk_tiles_within_budget() {
     assert_eq!(w.warm_now(4), 1);
     assert_eq!(w.memo.lock().unwrap().baked, 3);
 }
+
+#[test]
+fn failed_streamed_script_discards_only_the_staged_copy() {
+    let p = world(r#"return {step(f){
+        if(f.tick===3)return {state:{age:333},finish:{win:true,reason:""}}
+        return {state:{age:f.tick}}
+    }}"#, [0; 3], 8, 32, [1., 0., 0.]);
+    let mut r = run(&p);
+    r.advance(2).unwrap();
+    let before = r.state.digest();
+    let log = r.recording();
+    let error = r.step().unwrap_err();
+    assert!(error.contains("finish needs"), "{error}");
+    assert_eq!(r.state.digest(), before);
+    assert_eq!(r.recording(), log);
+    assert!(r.state.play.is_some());
+}

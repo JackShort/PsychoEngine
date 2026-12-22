@@ -1616,11 +1616,10 @@ pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
     crate::network_view::parse_controls(input).map(|p|p.flat)
 }
 impl State{
-    pub(crate) fn script_tick(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
+    pub(crate) fn script_tick(&mut self,mut game:Arcade,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
         // A private write set contains all effects, including contacts. On any
         // script or validation error the publicly observable state stays put.
         let stage=nav.stage.as_deref().ok_or("no scripted stage")?;
-        let mut game=self.play.as_ref().ok_or("missing game state")?.clone();
         let tick=self.tick+1;
         let held=game.controls.clone();
         let prev_xr=game.xr;

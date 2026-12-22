@@ -877,8 +877,9 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
 // 0 = Optical (scene-linear HDR pass-through for scopes/mirrors),
 // 1 = Monitor (independent exposure + soft Neutral highlight shoulder compressing
 // bright highlights without double-crushing blacks under the display grade).
-@fragment fn rtt_blit(v:Quad)->@location(0) vec4f{
-    let raw=max(vec3f(0.),textureSampleLevel(image,interpolate_color,v.uv,0.).rgb);
+// Alpha tells the views that show the picture where it has just changed.
+fn rtt_picture(uv:vec2f)->vec3f{
+    let raw=max(vec3f(0.),textureSampleLevel(image,interpolate_color,uv,0.).rgb);
     var c=raw*max(0.,f.grade.y);
     if f.display[0].w>.5{
         let peak=max(c.r,max(c.g,c.b));
@@ -888,7 +889,21 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
             c=mix(c*(cap/peak),vec3f(cap),over/(over+3.));
         }
     }
-    return vec4f(min(c,vec3f(65504.)),1.);
+    return min(c,vec3f(65504.));
+}
+const RTT_CHANGE:vec2f=vec2f(.008,.03);
+@fragment fn rtt_blit(v:Quad)->@location(0) vec4f{
+    // While level 0 is drawn, level 1 (`history` here) still holds the picture
+    // before this one. Reduce the new one as scene_mip will and compare the two
+    // as the display shows them. Moving cameras, objects, particles and lights
+    // all count, and a still picture compares equal.
+    let half_size=vec2f(textureDimensions(history));
+    let at=(floor(v.uv*half_size)+.5)/half_size;
+    let o=.5/half_size;
+    let now=.25*(rtt_picture(at-o)+rtt_picture(at+o)+rtt_picture(at+vec2f(o.x,-o.y))+rtt_picture(at+vec2f(-o.x,o.y)));
+    let last=textureSampleLevel(history,interpolate_color,at,0.).rgb;
+    let moved=abs(sqrt(taa_tonemap(now))-sqrt(taa_tonemap(last)));
+    return vec4f(rtt_picture(v.uv),smoothstep(RTT_CHANGE.x,RTT_CHANGE.y,max(moved.x,max(moved.y,moved.z))));
 }
 // This pipeline only binds the current HDR image. Use bounded perceptual
 // luma to locate edges, keeping the filtered result in scene-linear light

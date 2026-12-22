@@ -167,7 +167,7 @@ impl Run {
                 // The next region is derived before publication, so a failed
                 // build leaves the previous tick and stage in place.
                 let mut staged = self.state.clone();
-                let step = staged.step(commands, &self.nav, &mut self.rules, &mut self.temp)?;
+                let step = staged.step_staged(commands, &self.nav, &mut self.rules, &mut self.temp)?;
                 if let Some(nav) = matching_navigation(&self.template, &staged, &self.nav)? {
                     self.nav = nav;
                 }
@@ -229,7 +229,7 @@ impl Run {
                 }
             }
         }
-        let mut step = staged.step(
+        let mut step = staged.step_staged(
             commands,
             navigation.as_ref().unwrap_or(&self.nav),
             &mut self.rules,
