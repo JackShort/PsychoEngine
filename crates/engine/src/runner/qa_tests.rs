@@ -195,6 +195,55 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
     // Deterministic across repeated runs.
     let again = lab.call("qa.check", json!({"revision": broken_rev}))?;
     assert_eq!(report, again);
+
+    // Each script loads in its own role: a library is a record of functions or plain data, a
+    // behavior a record of hooks, and only the game needs `step`.
+    let scripts = |list: &[(&str, &str)]| -> Result<Vec<Value>> {
+        let rev = lab.commit_raw(|p| {
+            p.scripts.clear();
+            for (id, source) in list {
+                p.scripts.insert(id.to_string(), source.to_string());
+            }
+            p.game.rules = "game".into();
+            p.scene.entities.retain(|e| e.id != "hero");
+            p.assets.clear();
+            let play = p.game.play.as_mut().unwrap();
+            play.audio = Value::Null;
+            play.sdk = Some(serde_json::from_value(json!({
+                "version": 1,
+                "libraries": {"rules": "rules_lib", "table": "table_lib"},
+                "behaviors": {"patrol": {"script": "patrol", "hooks": ["onTick"]}}
+            })).unwrap());
+        })?;
+        let report = lab.call("qa.check", json!({"revision": rev}))?;
+        Ok(report["issues"].as_array().unwrap().iter().filter(|i| i["severity"] == "error").cloned().collect())
+    };
+    let good = [
+        ("game", "const rules = useLibrary('rules')\nreturn {step(f) { return {state: {n: rules.next(1)}} }}"),
+        ("rules_lib", "const table = useLibrary('table')\nreturn {next(n) { return table.values[n] }}"),
+        ("table_lib", "return {\"values\": [1, 2, 3]}"),
+        ("patrol", "const speed = 2\nreturn {onTick(c) { c.state.x = speed }}"),
+        ("spare", "return {helper(n) { return n + 1 }}"),
+    ];
+    assert_eq!(scripts(&good)?, Vec::<Value>::new());
+    for (id, source, expected) in [
+        ("rules_lib", "return {next(n) { return n + }}", "failed to compile"),
+        ("rules_lib", "const n = missing.value\nreturn {next() { return n }}", "missing"),
+        ("patrol", "const hooks = {onTick(c) {}}", "returns nothing"),
+        ("patrol", "return {onTick(c) { c.state.x = Date.now() }}", "scripts/patrol.psy:1:33 unsupported gameplay identifier Date"),
+        ("spare", "return {helper(n) { return n + 1 }", "failed to compile"),
+        ("spare", "return missing", "missing"),
+        ("game", "return {tick(f) { return {} }}", "Provide orders or step"),
+    ] {
+        let mut list = good;
+        list.iter_mut().find(|s| s.0 == id).unwrap().1 = source;
+        let issues = scripts(&list)?;
+        let found = issues.iter().filter(|i| i["message"].as_str().unwrap().starts_with("Script ")).collect::<Vec<_>>();
+        let target = format!("script/{id}");
+        assert!(found.iter().any(|i| i["target"] == target.as_str() && i["message"].as_str().unwrap().contains(expected)), "{id}: {issues:?}");
+        // Only the scripts that load the broken one while loading fail with it.
+        assert!(found.iter().all(|i| i["target"] == target.as_str() || id == "rules_lib" && i["target"] == "script/game"), "{id}: {issues:?}");
+    }
     Ok(())
 }
 

@@ -183,6 +183,77 @@ pub(super) fn scan_script_inputs(source: &str) -> BTreeSet<String> {
     found
 }
 
+/// Compile and load every script the way the runtime does, and return what is wrong with each
+/// broken one. The game, a behavior and a library are all function bodies that run with only
+/// `useLibrary` in scope. Only the game must return `step` or `orders`. An unused script has to
+/// load too, as nothing says which role it is meant for.
+fn script_errors(p: &Project) -> BTreeMap<String, String> {
+    use world::{OrderPolicy, Program};
+    let mut errors = BTreeMap::new();
+    let mut bodies = Program::default();
+    for (id, src) in &p.scripts {
+        // The script starts on the same line as a game script would, so its error positions agree.
+        let mut body = Program::default();
+        body.push_str("() => {");
+        body.push_script(&world::sdk::script_file(id), src);
+        body.push_str("\n}");
+        let mut alone = Program::default();
+        alone.push_str("const load = ");
+        alone.append(body.clone());
+        alone.push_str("\nreturn {step() { return load() }}");
+        match world::cook_rules(&alone) {
+            Ok(_) => {
+                bodies.push_str(&format!("{}: ", json!(id)));
+                bodies.append(body);
+                bodies.push_str(",\n");
+            }
+            Err(err) => {
+                errors.insert(id.clone(), format!("failed to compile: {err}"));
+            }
+        }
+    }
+    // A library that is missing or does not compile has its own error, and hides the rest.
+    let Ok(mut program) = world::sdk::library_factories(p) else {
+        return errors;
+    };
+    program.push_str("\nconst scripts = {\n");
+    program.append(bodies);
+    program.push_str(
+        "}
+return {step(input) {
+    const value = scripts[input.id]()
+    if (value === undefined || value === null) throw new Error(\"The script returns nothing\")
+    if (input.game && typeof value.step !== \"function\" && typeof value.orders !== \"function\")
+        throw new Error(\"Provide orders or step\")
+    return {}
+}}",
+    );
+    let Ok(code) = world::cook_rules(&program) else {
+        return errors;
+    };
+    let mut vm = None;
+    for id in p.scripts.keys() {
+        if errors.contains_key(id) {
+            continue;
+        }
+        // An error ends the VM, so the next script starts a new one.
+        let loaded = vm.take().map_or_else(|| world::Rules::new(&code), Ok).and_then(|mut rules| {
+            rules.bounded(&json!({"id": id, "game": *id == p.game.rules}), LOAD_STEPS)?;
+            Ok(rules)
+        });
+        match loaded {
+            Ok(rules) => vm = Some(rules),
+            Err(err) => {
+                errors.insert(id.clone(), format!("failed to load: {err}"));
+            }
+        }
+    }
+    errors
+}
+
+/// Steps one script may take to load, as when a project is compiled.
+const LOAD_STEPS: u32 = 100_000_000;
+
 /// A cue name in a script. A name built at run time keeps the literal text at
 /// its start and end, and `end` is `None` for a complete name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -499,16 +570,14 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
             );
         }
     }
-    for (script_id, src) in &p.scripts {
-        if let Err(err) = world::cook_rules(&world::Program::script(&world::sdk::script_file(script_id), src)) {
-            audit.push(
-                "error",
-                "script_compile_error",
-                format!("script/{script_id}"),
-                format!("Script '{script_id}' failed to compile: {err}"),
-                "Repair syntax or unsupported constructs in the Psychoscript source.",
-            );
-        }
+    for (script_id, err) in script_errors(p) {
+        audit.push(
+            "error",
+            "script_compile_error",
+            format!("script/{script_id}"),
+            format!("Script '{script_id}' {err}"),
+            "Repair syntax or unsupported constructs in the Psychoscript source.",
+        );
     }
 
     // SDK behaviors, libraries, and actor bindings.
