@@ -1,12 +1,18 @@
-"""Verify keyframed display controls on the resolved film, with linear beauty preserved."""
-import sys,json,uuid
+"""Verify keyframed display controls on the resolved film, with linear beauty preserved.
+
+Authors tests/fixtures/grading.psy first, unless the folder already holds it.
+"""
+import argparse,json,subprocess,sys,tempfile,uuid
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"scripts"))
 from author import Client,root,record
 
-def test(folder):
+def test(folder,engine):
+    if not (folder/"author.json").is_file():
+        subprocess.run([sys.executable,"-B",root/"scripts/author.py",root/"tests/fixtures/grading.psy",
+                        "--out",folder,"--engine",engine],check=True,cwd=root)
     receipt=json.loads((folder/"author.json").read_text())
-    c=Client(root/"target/release/engine",folder/"state")
+    c=Client(engine,folder/"state")
     c.session=receipt["session"]
     def submit(cmd,**data): return c(cmd,requestKey=str(uuid.uuid4()),**data)
     def shoot(changes):
@@ -42,4 +48,12 @@ def test(folder):
         assert left["beauty"]["channels"]==right["beauty"]["channels"]
     print("Three display frames changed. Linear channels matched.",base["plan"],changed["plan"])
 if __name__=="__main__":
-    test(Path(sys.argv[1]).resolve())
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder",type=Path,nargs="?",help="defaults to a temporary folder")
+    parser.add_argument("--engine",type=Path,default=root/"target/release/engine")
+    args=parser.parse_args()
+    if args.folder:
+        test(args.folder.resolve(),args.engine.resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="grade-film-") as folder:
+            test(Path(folder).resolve(),args.engine.resolve())
