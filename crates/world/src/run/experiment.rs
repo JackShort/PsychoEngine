@@ -44,7 +44,7 @@ impl Edit{
         if let Some(g)=self.gravity{game.physics.set_gravity(g)?}
         if let Some(locks)=self.freeze{locks.validate(game)?;game.locks=Some(locks)}
         if let Some(mut state)=self.state{
-            if !state.is_object()||state.to_string().len()>65536{return Err("step state must be an object up to 64 KiB".into())}
+            crate::state_size::check("step state",&state,64)?;
             if let Some(s)=stage.plan.as_ref().and_then(|p|p.config.state_schema.as_ref()){
                 s.check("state",&mut state)?;
             }

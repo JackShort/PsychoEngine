@@ -273,9 +273,7 @@ pub(super) fn opening_state(play: &crate::Play, d: &Definition) -> Result<Value>
     v.as_object_mut()
         .ok_or("game.play.state must be an object")?
         .extend(d.state.clone());
-    if v.to_string().len() > 32 * 1024 {
-        return Err("level opening state exceeds 32 KiB".into());
-    }
+    crate::state_size::check("level opening state (play.state with the level's state)", &v, 32)?;
     Ok(v)
 }
 
@@ -328,7 +326,7 @@ impl Config {
                 e.validate_level(p)
                     .map_err(|e| format!("{name}.environment: {e}"))?
             }
-            let mut opening = opening_state(play, d)?;
+            let mut opening = opening_state(play, d).map_err(|e| format!("{name}: {e}"))?;
             if let Some(schema) = play.sdk.as_ref().and_then(|s| s.state_schema.as_ref()) {
                 schema.check(&format!("{name}.state"), &mut opening)?;
             }

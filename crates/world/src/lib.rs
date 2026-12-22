@@ -2,6 +2,7 @@
 pub mod parallel;
 pub mod schema;
 pub mod budgets;
+pub mod state_size;
 pub use budgets::{
     AssetBudgets, BudgetTarget, BudgetTelemetry, Budgets, GeometryBudgets, ParticleBudgets,
     RenderTier, RenderingBudgets, ResolvedAssetBudgets, ResolvedBudgets, ResolvedGeometryBudgets,

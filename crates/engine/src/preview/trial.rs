@@ -134,10 +134,7 @@ pub fn validate(a: &Value, w: u32, h: u32) -> Result<()> {
     let mut steps = 0;
     for s in &series {
         if let Some(state) = &s.state {
-            ensure!(
-                state.is_object() && serde_json::to_vec(state)?.len() <= 32768,
-                "expected at most 32 KiB initial state per series"
-            );
+            world::state_size::check("series state", state, 32).map_err(anyhow::Error::msg)?;
         }
         ensure!(
             !s.samples.is_empty() && s.commands.len() <= 256,

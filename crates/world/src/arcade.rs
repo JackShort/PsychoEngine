@@ -181,7 +181,8 @@ impl Play {
         if let Some(npc)=&self.npc{npc.validate()?}
         if let Some(net)=&self.network{net.validate()?}
         crate::params::validate_specs(&self.params,&self.triggers)?;
-        for (k,v) in [("state",&self.state),("ui",&self.ui),("controls",&self.controls),("audio",&self.audio)]{
+        if !self.state.is_null(){crate::state_size::check("play.state",&self.state,32)?}
+        for (k,v) in [("ui",&self.ui),("controls",&self.controls),("audio",&self.audio)]{
             let kib=if k=="audio"&&v.get("graphs").is_some(){128}else{32};
             if !v.is_null()&&(!v.is_object()||v.to_string().len()>kib*1024){return Err(format!("play.{k} must be an object up to {kib} KiB"))}
         }
@@ -1677,7 +1678,7 @@ impl State{
             step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),None,None,None,&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
         }
         if let Some(state)=changes.state.take(){
-            if !state.is_object()||state.to_string().len()>65536{return Err("state must be an object up to 64 KiB".into())}
+            crate::state_size::check("state",&state,64)?;
             game.state=state;
         }
         if let Some(ui)=changes.ui.take(){

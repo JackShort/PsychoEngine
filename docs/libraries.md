@@ -4,6 +4,20 @@ Register a script once in `game.play.sdk.libraries`. Each key is a library ID an
 
 A kit may supply `sdk.libraries` and matching `sdk.scripts`. Both names must begin with the kit namespace. Installation, version checking, migration and rollback follow [the kit protocol](kits.md). Use `dependencies.walk` to trace `library:ID` back to its script and forward to `orders.psbc`. A library can call another registered library. The dependency graph knows which libraries the program includes. It does not infer runtime function dispatch.
 
+## Keep fixed data out of saved state
+
+Saved state is copied into every save and checkpoint, so its size is limited. Opening state can hold 32 KiB of JSON. That covers `play.state`, a level's opening state (`play.state` with the level's `state` laid over it) and the `state` of a preview series. The state a step returns can hold 64 KiB. An error over either limit gives the actual size and the largest top-level keys.
+
+Animation samples, lookup tables and other data that never changes belong in a library, whose compiled source is not part of the state:
+
+```js
+// scripts/clips.psy, registered as game.play.sdk.libraries.clips
+const walk = [[0, 1.2, 0], [0.01, 1.21, 0.02] /* ... */]
+return {at: (i) => walk[i % walk.length]}
+```
+
+With only `const` data and pure functions at the top level, the engine builds the table once and shares it between ticks. In gameplay, call `useLibrary("clips").at(f.tick)` and keep only the changing values, such as the clip name and time, in `state`.
+
 ## Test without a game instance
 
 `sdk.libraries` returns each installed name, script and source digest. `sdk.invoke` runs a library method on a detached copy of up to 32 JSON arguments in the deterministic gameplay VM. This operation requires execution access and has no world handle. It commits nothing. The caller can choose 64 through 250,000 steps. By default it allows 100,000 steps and up to 128 KiB of arguments. Return the new state explicitly when a test needs to see edits.
