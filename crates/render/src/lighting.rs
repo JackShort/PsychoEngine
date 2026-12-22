@@ -510,7 +510,9 @@ impl Transport{
     dynamic.extend_from_slice(actors);dynamic.extend_from_slice(extra);
     // Switching the trace changes what every probe sees.
     let trace=traced&&self.traced.tree>0;
-    let changed=dynamic.len()!=self.last.len()||invalidate||coarse_shifted||trace!=self.traced.active||std::mem::take(&mut self.traced.dirty);
+    // Taken whatever else changed, or the next frame refreshes every probe again.
+    let dirty=std::mem::take(&mut self.traced.dirty);
+    let changed=dynamic.len()!=self.last.len()||invalidate||coarse_shifted||trace!=self.traced.active||dirty;
     self.traced.active=trace;
     f.mesh[0]=rigid::ROWS as u32;
     f.mesh[1]=if trace{self.traced.tree}else{0};
