@@ -277,6 +277,15 @@ class CrossBuild(unittest.TestCase):
         self.assertNotIn("--other", flags)
         self.assertIn("--sysroot=" + str(self.root / "std"), flags)
         self.assertTrue(any(s.startswith("-Cdlltool=") for s in flags))
+        self.assertEqual(env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "1")
+        self.assertNotIn("-Clink-arg=-Wl,-Brepro", flags)
+        # The player's bytes depend on neither the clock nor the job count.
+        with mock.patch.dict(cross.os.environ, unsafe), \
+             mock.patch.object(cross.shutil, "which", return_value="/test/tools/zig"), \
+             mock.patch.object(cross.release_env, "tool_environment", side_effect=dict):
+            env = cross.environment(dict(p, package="desktop"))
+        self.assertNotIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", env)
+        self.assertIn("-Clink-arg=-Wl,-Brepro", env["CARGO_ENCODED_RUSTFLAGS"].split(cross.release_env.SEP))
 
     def test_zig_adapts_runtime_aliases_without_dropping_linker_protections(self):
         arch = cross.TARGETS[WIN][1]

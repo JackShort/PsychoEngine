@@ -1,0 +1,209 @@
+"""Export one build for this Mac and for Windows, and check the Windows folder without running it.
+
+Needs both players: scripts/native.sh, and scripts/native.sh --target windows-x64.
+WINDOWS_PROOF names a file for the report. WINDOWS_KEEP names a new folder for a
+copy of the exported journey, to take to a Windows PC.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(HERE / "plugins"), str(HERE / "unit"), str(HERE / "e2e")]
+from cross_build import WIN, inspect_binary
+from desktop_player import PLAYER as HOST, author, icon_png
+from engine_fixture import ROOT, fixture, link_folder
+
+CROSS = ROOT / "target/native/windows-x64"
+RECEIPT = "psychoengine-player.json"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def tree(folder):
+    return {f.relative_to(folder).as_posix(): f.read_bytes() for f in folder.rglob("*") if f.is_file()}
+
+
+class Program:
+    """The parts of a Windows program that Explorer and the loader read."""
+    def __init__(self, data):
+        self.data = data
+        self.pe, = struct.unpack_from("<I", data, 60)
+        self.optional = self.pe + 24
+        count, size = self.u16(self.pe + 6), self.u16(self.pe + 20)
+        table = self.optional + size
+        self.sections = {}
+        for at in range(table, table + 40 * count, 40):
+            name = data[at:at + 8].rstrip(b"\0").decode()
+            used, address, stored, start = struct.unpack_from("<4I", data, at + 8)
+            assert name not in self.sections, name
+            assert start + stored <= len(data) and address % 4096 == 0, name
+            self.sections[name] = (address, used, start, stored)
+        # Windows loads a program only when its sections follow each other without a gap.
+        page = lambda size: -(-size // 4096) * 4096
+        spans = [(a, page(a + (used or stored))) for a, used, _, stored in self.sections.values()]
+        assert all(end == start for (_, end), (start, _) in zip(spans, spans[1:])), spans
+        assert self.u32(self.optional + 56) == spans[-1][1], "SizeOfImage"
+
+    def u16(self, at):
+        return struct.unpack_from("<H", self.data, at)[0]
+
+    def u32(self, at):
+        return struct.unpack_from("<I", self.data, at)[0]
+
+    def body(self, name):
+        _, _, start, stored = self.sections[name]
+        return self.data[start:start + stored]
+
+    def resources(self):
+        base, _, start, _ = self.sections[".rsrc"]
+        assert self.u32(self.optional + 112 + 16) == base
+        out = {}
+        def walk(at, path):
+            for i in range(self.u16(at + 12) + self.u16(at + 14)):
+                key, to = self.u32(at + 16 + 8 * i), self.u32(at + 20 + 8 * i)
+                if to >> 31:
+                    walk(start + (to & 0x7fffffff), (*path, key))
+                else:
+                    address, size = self.u32(start + to), self.u32(start + to + 4)
+                    out[(*path, key)] = self.data[start + address - base:start + address - base + size]
+        walk(start, ())
+        return out
+
+
+def check_program(path, name):
+    """The exported program against the player it was made from."""
+    raw, player = path.read_bytes(), Program((CROSS / "psychoengine-player.exe").read_bytes())
+    linkage = inspect_binary(WIN, path)
+    program = Program(raw)
+    assert program.u16(program.optional + 68) == 2, "a windowed program, so no console opens"
+    stack, = struct.unpack_from("<Q", raw, program.optional + 72)
+    assert stack >= 8 << 20, stack
+    # Nothing the player runs has changed.
+    for section in player.sections:
+        assert program.body(section) == player.body(section), section
+    assert set(program.sections) - set(player.sections) == {".rsrc"}
+    resources = program.resources()
+    icons = {k[1]: v for k, v in resources.items() if k[0] == 3}
+    group = resources[(14, 1, 0x409)]
+    sides = []
+    for at in range(6, len(group), 14):
+        w, h, _, _, _, bits, size, index = struct.unpack_from("<BBBBHHIH", group, at)
+        assert w == h and bits == 32 and len(icons[index]) == size
+        sides.append(w or 256)
+        if not w:
+            assert icons[index].startswith(b"\x89PNG") and struct.unpack(">II", icons[index][16:24]) == (256, 256)
+    assert sides == [16, 20, 24, 32, 40, 48, 64, 128, 256], sides
+    text = resources[(16, 1, 0x409)].decode("utf-16-le", "ignore")
+    for wanted in (name, path.name, "FileDescription", "ProductVersion"):
+        assert wanted in text, wanted
+    # No path of this Mac, in either encoding.
+    for private in (str(Path.home()), str(ROOT)):
+        assert private.encode() not in raw and private.encode("utf-16-le") not in raw
+    return dict(bytes=len(raw), sha256=sha(raw), stack=stack, libraries=linkage["libraries"],
+                sections=list(program.sections), icon=sha(icons[9]))
+
+
+def check_folder(folder, out, expected):
+    """Every file is the one its manifest names, and there is no other."""
+    names = set(expected) | {"content/" + n for n in tree(folder / "content")}
+    assert set(tree(folder)) == names, set(tree(folder)) ^ names
+    manifest = json.loads((folder / "content/manifest.json").read_text())
+    assert sha((folder / "content/manifest.json").read_bytes()) == out["manifestSha256"]
+    stored = {"manifest.json"}
+    for name, item in manifest["files"].items():
+        packed = item.get("brotli")
+        data = (folder / "content" / (name + ".br" if packed else name)).read_bytes()
+        stored.add(name + ".br" if packed else name)
+        assert (len(data), sha(data)) == ((packed or item)["bytes"], (packed or item)["sha256"]), name
+    assert stored == set(tree(folder / "content"))
+    return len(stored)
+
+
+def session(p):
+    """export.native, beside the same build exported for this Mac."""
+    rev = author(p)
+    p.export(rev)
+    (p.root / "assets/icon.png").write_bytes(icon_png(96, 64))
+    export = lambda path, **a: p.call("export.native", build=p.build, path="dist/" + path, requestKey=path, **a)
+    refuse = lambda reason, **a: p.call("export.native", build=p.build, path="dist/no", requestKey="no", reject=reason, **a)
+    refuse("no windows-x64 player at", target="windows-x64")
+    refuse("no desktop target", target="windows")
+    # A player whose bytes, version or platform are not what its receipt says.
+    home = Path(p.env["ENGINE_HOME"]) / "target/native/windows-x64"
+    shutil.copytree(CROSS, home)
+    good = json.loads((home / RECEIPT).read_text())
+    with (home / "psychoengine-player.exe").open("ab") as f:
+        f.write(b"\0")
+    refuse("differs from its build receipt", target="windows-x64")
+    shutil.copy2(HOST, home / "psychoengine-player.exe")
+    refuse("program, not windows-x64", target="windows-x64")
+    shutil.copy2(CROSS / "psychoengine-player.exe", home / "psychoengine-player.exe")
+    (home / RECEIPT).write_text(json.dumps(dict(good, version="0.0.1")))
+    refuse("is from PsychoEngine 0.0.1", target="windows-x64")
+    shutil.rmtree(home)
+    link_folder(home, CROSS)
+    refuse("application bundle is for macOS", target="windows-x64", app=True)
+    assert not (p.root / "dist/no").exists()
+
+    mac, win = export("mac"), export("win", target="windows-x64")
+    assert (mac["target"], win["target"]) == (("macos-arm64" if os.uname().machine == "arm64" else "macos-x64"), "windows-x64")
+    assert win == export("win", target="windows-x64"), "a repeated export returns its first receipt"
+    mac_dir, win_dir = Path(mac["path"]), Path(win["path"])
+    assert mac["manifestSha256"] == win["manifestSha256"] and tree(mac_dir / "content") == tree(win_dir / "content")
+    exe = Path(win["executable"])
+    assert exe.parent == win_dir and exe.suffix == ".exe" and exe.stem == Path(mac["executable"]).name
+    assert win["playerSha256"] == sha(exe.read_bytes())
+    files = check_folder(win_dir, win, {exe.name, "THIRD-PARTY-NOTICES.txt"})
+    notice = (win_dir / "THIRD-PARTY-NOTICES.txt").read_text()
+    assert notice.startswith("PsychoEngine desktop player for x86_64-pc-windows-gnu") and "MinGW-w64" in notice
+    assert (mac_dir / "THIRD-PARTY-NOTICES.txt").read_text() != notice
+    # The same content for another platform is still a different export.
+    p.call("export.native", build=p.build, path="dist/mac", target="windows-x64", requestKey="over", reject="different content")
+    again = export("win-again", target="windows-x64")
+    assert tree(Path(again["path"])) == tree(win_dir), "two exports are the same bytes"
+
+    name = json.loads((win_dir / "content/world.json").read_text())["game"]["name"]
+    program = check_program(exe, name)
+    branded = export("win-icon", target="windows-x64", icon="assets/icon.png")
+    assert branded["icon"] == "game" and branded["manifestSha256"] == export("mac-icon", icon="assets/icon.png")["manifestSha256"]
+    assert check_program(Path(branded["executable"]), name)["icon"] != program["icon"]
+    assert not [w for w in win.get("warnings", []) if "source last changed" in w], win["warnings"]
+    return dict(files=files, warnings=win.get("warnings", []), program=program)
+
+
+def example(p):
+    """The documented command, on a project folder."""
+    project = p.temp / "lantern-road"
+    shutil.copytree(ROOT / "examples/lantern-road", project, ignore=shutil.ignore_patterns("dist"))
+    proc = subprocess.run([str(p.binary), "export", str(project), "--target", "windows-x64", "--output", "dist/windows"],
+                          capture_output=True, text=True, env=p.env, cwd=ROOT, timeout=600)
+    assert not proc.returncode, proc.stdout + proc.stderr
+    out = json.loads(proc.stdout)
+    folder, exe = Path(out["path"]), Path(out["executable"])
+    assert out["target"] == "windows-x64" and exe == folder / "lantern-road.exe", out
+    files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt"})
+    program = check_program(exe, "Lantern Road")
+    if "WINDOWS_KEEP" in os.environ:
+        shutil.copytree(folder, os.environ["WINDOWS_KEEP"])
+    return dict(files=files, program=program)
+
+
+if __name__ == "__main__":
+    assert sys.platform == "darwin", "this checks an export from a Mac"
+    for path in (HOST, CROSS / "psychoengine-player.exe"):
+        assert path.is_file(), "build both players: scripts/native.sh, then scripts/native.sh --target windows-x64"
+    with fixture("windows-export") as (p, _):
+        p.env["ENGINE_NATIVE_PLAYER"] = str(HOST)
+        report = dict(session=session(p), example=example(p))
+        if "WINDOWS_PROOF" in os.environ:
+            Path(os.environ["WINDOWS_PROOF"]).write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report))

@@ -1,5 +1,5 @@
 //! Durable, leased builds and film renders. Only the lease owner can publish a result.
-use crate::{assets,error::{self,Args},pack,project,store::{self,Db,Session,now,transaction,token}};
+use crate::{assets,desktop,error::{self,Args},pack,project,store::{self,Db,Session,now,transaction,token}};
 use anyhow::{Context,Result,ensure};
 use rusqlite::{params,OptionalExtension};
 use serde_json::{Value,json};
@@ -440,7 +440,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
     };
     let dir=locate(db,&build)?;
     pack::verify(&dir)?;
-    let player=pack::native_player()?;
+    let player=desktop::find(desktop::Target::parse(a.opt("target"))?)?;
     let options=pack::NativeOptions{
         icon:a.opt("icon").map(|icon|fs::read(project::local(&db.root,icon)?).with_context(||format!("cannot read the icon {icon}"))).transpose()?,
         app:a["app"]==true,
@@ -460,12 +460,16 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
             store::check_active(sql,s)?;
             if dest.exists(){
                 let content=match proof.opt("app"){Some(app)=>dest.join(app).join("Contents/Resources/content"),None=>dest.join("content")};
-                let existing=fs::read(content.join("manifest.json")).ok().map(|bytes|pack::sha(&bytes));
-                ensure!(existing.as_deref()==proof["manifestSha256"].as_str(),"destination exists with different content. Choose an unused directory");
+                // Exports for two platforms share their content, so the program counts too.
+                for (file,key) in [(content.join("manifest.json"),"manifestSha256"),(dest.join(proof.text("executable")?),"playerSha256")]{
+                    let existing=fs::read(file).ok().map(|bytes|pack::sha(&bytes));
+                    ensure!(existing.as_deref()==proof[key].as_str(),"destination exists with different content. Choose an unused directory");
+                }
             }else{fs::rename(&temp,&dest)?;}
             let mut out=json!({"path":dest,"build":build,"revision":revision,"executable":dest.join(proof.text("executable")?),"target":proof["target"],
                 "manifestSha256":proof["manifestSha256"],"files":proof["files"],"playerSha256":proof["playerSha256"],"icon":proof["icon"]});
             if let Some(app)=proof.opt("app"){out["app"]=json!(dest.join(app))}
+            for key in ["libraries","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
             store::event(sql,"export.native",&s.actor,&json!({"build":build,"revision":revision}))?;
             Ok(out)
         })
@@ -474,7 +478,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
     outcome
 }
 pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
-    ensure!(a.opt("target").is_none_or(|t|matches!(t,"webgpu"|"web")),"target must be webgpu");
+    ensure!(op=="export.native"||a.opt("target").is_none_or(|t|matches!(t,"webgpu"|"web")),"target must be webgpu");
     match op{
         "build.plan"=>{
             let rev=a.opt("revision").unwrap_or(&s.head);

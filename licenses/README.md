@@ -10,7 +10,7 @@ Your own game code, independent plugins and imported assets keep their own terms
 | --- | --- |
 | Engine installation | Root `LICENSE` and the complete `licenses/` directory. Start with `licenses/NOTICE.md`. |
 | Game exported for the web | The full export, including the linked `THIRD-PARTY-NOTICES.txt`, font notices and asset credits. The template links to this file without putting it on the startup path. |
-| Game exported for the desktop | The full export, including the `THIRD-PARTY-NOTICES.txt` beside the executable and the font notices and asset credits in `content/`. |
+| Game exported for the desktop | The full export, including the `THIRD-PARTY-NOTICES.txt` beside the executable and the font notices and asset credits in `content/`. A Windows export with `dxcompiler.dll` also keeps the `LICENSE` files beside it. |
 | First-party plugin | Its `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside the package. Use the [current catalog](../CATALOG.md). |
 | Developer SDK | Root `LICENSE` and `licenses/`, including the platform inventory in `licenses/software/`. |
 
@@ -18,7 +18,7 @@ Your own game code, independent plugins and imported assets keep their own terms
 
 The [browser notice](../web/THIRD-PARTY-NOTICES.txt) contains the MIT grant, the player dependency list, the font credits and Rust library notices. The native inventory also covers authoring and compilation dependencies. Node.js, Playwright Core and Chromium are provisioned separately.
 
-The desktop player's notice is generated with the player by `scripts/native.sh` for the platform it is built on, from the same locked inventory. It is not tracked, because its dependency list differs by platform.
+The desktop player's notice is generated with the player by `scripts/native.sh` for the platform it runs on, from the same locked inventory. It is not tracked, because its dependency list differs by platform.
 
 The release assembler reads license files from the exact crate archives in the Cargo lockfile. The [additional package records](third-party.json) connect packages to original texts in `upstream/` and the [additional attribution guide](attributions/README.md). For `self_cell` 1.3.0 PsychoEngine uses the Apache-2.0 option offered by its authors.
 

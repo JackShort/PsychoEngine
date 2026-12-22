@@ -1,9 +1,12 @@
 //! The native desktop player: a window, an event loop and device adapters
 //! around the same sealed build, simulation and renderer the browser runs.
+// Opening a game on Windows must not open a console. See console.rs.
+#![windows_subsystem = "windows"]
 mod audio;
 mod awake;
 mod bundle;
 mod clipboard;
+mod console;
 mod display;
 mod frame_time;
 // The icon grid is for the macOS Dock.
@@ -810,10 +813,12 @@ fn run() -> Res<()> {
 fn main() -> ExitCode {
     // Launch stages count from here.
     player::timestamp();
+    console::open();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             eprintln!("{reason}");
+            console::show(&reason);
             ExitCode::FAILURE
         }
     }

@@ -158,7 +158,7 @@ const r = await call("scene.query", {component: "Light", limit: 4})
 return {revision: ctx.revision, lights: r}
 ```
 
-For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe cook PROJECT --output dist/core`, or `pe export PROJECT --output dist/web`. An exported player runs on any static host with WebAssembly and JavaScript MIME types in a secure context; preserve paths and precompressed encodings, cache only build-specific files long-term, and keep projects, source assets, receipts, and dev services private. To ship a desktop program instead of a page, build the player once with `scripts/native.sh` and run `pe export PROJECT --target native --output dist/native`, or call `export.native` in a session. See the [native player](docs/native-player.md).
+For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe cook PROJECT --output dist/core`, or `pe export PROJECT --output dist/web`. An exported player runs on any static host with WebAssembly and JavaScript MIME types in a secure context; preserve paths and precompressed encodings, cache only build-specific files long-term, and keep projects, source assets, receipts, and dev services private. To ship a desktop program instead of a page, build the player once with `scripts/native.sh` and run `pe export PROJECT --target native --output dist/native`, or call `export.native` in a session. A Mac can also export for Windows: build with `scripts/native.sh --target windows-x64` and export with `--target windows-x64`. See the [native player](docs/native-player.md).
 
 ### Direct offline film
 

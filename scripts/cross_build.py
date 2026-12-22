@@ -316,9 +316,11 @@ def environment(p):
     env.update(CARGO_HOME=str(LAB / "cargo-home"),
                CARGO_TARGET_DIR=str(LAB / "cargo-target"),
                CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS=str(p["jobs"]),
-               CARGO_PROFILE_RELEASE_CODEGEN_UNITS=str(p["jobs"]),
                RAYON_NUM_THREADS=str(p["jobs"]), CARGO_INCREMENTAL="0",
                ZIG_GLOBAL_CACHE_DIR=str(LAB / "zig-global"), ZIG_LOCAL_CACHE_DIR=str(LAB / "zig-local"))
+    if p.get("package") != "desktop":
+        # The player keeps the profile's count, so its bytes do not depend on --jobs.
+        env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = str(p["jobs"])
     flags = []
     if p["std"]["component"]:
         flags.append("--sysroot=" + p["std"]["root"])
@@ -339,6 +341,10 @@ def environment(p):
         env["RANLIB_" + suffix] = wrapper(bindir, "ranlib", [zig, "ranlib"])
         if p["target"] == "windows-x64":
             flags.append("-Cdlltool=" + wrapper(bindir, "dlltool", [zig, "dlltool"]))
+            if p.get("package") == "desktop":
+                # Date the player by its content, not the clock, so one
+                # source gives one file.
+                flags.append("-Clink-arg=-Wl,-Brepro")
     else:
         env["SDKROOT"] = p["tools"]["sdk"]
         env["MACOSX_DEPLOYMENT_TARGET"] = p["tools"]["deployment"]
@@ -513,7 +519,7 @@ def parse(argv):
     parser.add_argument("--package", choices=PACKAGES, default="engine",
                         help="engine (the CLI, default) or desktop (the player)")
     parser.add_argument("--output", required=True, type=Path, help="Specific destination file, including .exe for Windows")
-    parser.add_argument("--jobs", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--jobs", type=int, choices=range(1, 17), metavar="1-16", default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Inspect toolchain and print JSON without writing files")
     mode.add_argument("--prepare-only", action="store_true", help="Populate local tools without compiling or delivering")

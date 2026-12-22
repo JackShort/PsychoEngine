@@ -1,10 +1,10 @@
 //! Static browser delivery. No project paths, authoring commands or server APIs in the player.
 use anyhow::{Result,Context,ensure,bail};
-use std::{path::{Path,PathBuf},fs,collections::BTreeMap,io::{Read,Write}};
+use std::{borrow::Cow,path::{Path,PathBuf},fs,collections::BTreeMap,io::{Read,Write}};
 use serde_json::{Value,json};
 use sha2::{Sha256,Digest};
 use flate2::{Compression,write::GzEncoder};
-use super::project::{atomic,local,cook_for};
+use super::{desktop::{Os,Player},project::{atomic,local,cook_for}};
 use world::Project;
 
 #[path="pack_reuse.rs"]
@@ -630,14 +630,7 @@ pub fn release_files(dir:&Path)->Result<Vec<Value>>{
     files.push(manifest["entry"].clone());
     Ok(files)
 }
-/// The prebuilt desktop player this installation packs into native exports.
-/// `scripts/native.sh` builds it for the host platform.
-pub fn native_player()->Result<PathBuf>{
-    if let Some(path)=std::env::var_os("ENGINE_NATIVE_PLAYER"){return Ok(PathBuf::from(path))}
-    let path=root().join("target/native").join(if cfg!(windows){"psychoengine-player.exe"}else{"psychoengine-player"});
-    ensure!(path.is_file(),"missing native player, run scripts/native.sh");
-    Ok(path)
-}
+/// The desktop player's licence notices, written beside it by `scripts/native.sh`.
 pub const NATIVE_NOTICES:&str="NATIVE-THIRD-PARTY-NOTICES.txt";
 /// Page shell files. A native export leaves them out.
 fn browser_only(name:&str)->bool{
@@ -667,7 +660,7 @@ fn icon_image(bytes:&[u8])->Result<::image::RgbaImage>{
     ::image::imageops::overlay(&mut square,&source,((side-decoded.w)/2) as i64,((side-decoded.h)/2) as i64);
     Ok(if side>1024{::image::imageops::resize(&square,1024,1024,::image::imageops::FilterType::Lanczos3)}else{square})
 }
-fn png_bytes(image:&::image::RgbaImage)->Result<Vec<u8>>{
+pub(crate) fn png_bytes(image:&::image::RgbaImage)->Result<Vec<u8>>{
     use ::image::ImageEncoder;
     let mut out=vec![];
     ::image::codecs::png::PngEncoder::new(&mut out).write_image(image.as_raw(),image.width(),image.height(),::image::ExtendedColorType::Rgba8)?;
@@ -727,7 +720,8 @@ fn plist(name:&str,id:&str,executable:&str,version:&str)->String{
 /// Copy a sealed build's game files beside the desktop player and list them
 /// in a manifest of their own. Each file keeps the digest of the web build.
 /// With `app` the same layout goes inside `<id>.app/Contents` for macOS.
-pub fn export_native(dir:&Path,dest:&Path,player:&Path,options:&NativeOptions)->Result<Value>{
+/// The content is the same for every platform. Only the program differs.
+pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)->Result<Value>{
     let top:Value=super::project::json_file(local(dir,"manifest.json")?)?;
     let app=format!("app-{}",top["build"].as_str().context("missing ID")?);
     let sealed:Value=super::project::json_file(local(dir,&format!("{app}/manifest.json"))?)?;
@@ -737,8 +731,13 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Path,options:&NativeOptions)->
             "a native export needs a game with an engine interface, or a single-character journey. The arcade and battle page shells exist only in the browser");
     }
     let id=crate::error::id(sealed["project"].as_str().context("missing project ID")?)?.to_string();
-    let executable=format!("{id}{}",std::env::consts::EXE_SUFFIX);
-    ensure!(!options.app||std::env::consts::OS=="macos","an application bundle is for macOS. Export without app");
+    let target=player.target;
+    let executable=target.executable(&id);
+    ensure!(!options.app||target.os==Os::Macos,"an application bundle is for macOS. Export {target} without app");
+    crate::desktop::check_host(target)?;
+    if target.os==Os::Windows{
+        crate::desktop::windows::check_names(sealed["files"].as_object().context("missing files")?.keys().map(String::as_str).filter(|n|!browser_only(n)))?;
+    }
     let icon=options.icon.as_deref().map(icon_image).transpose()?;
     // Everything the player reads sits in `content` beside it, or in
     // `Resources/content` of an application bundle, where it also looks.
@@ -778,19 +777,25 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Path,options:&NativeOptions)->
     for key in ["build","project","version","renderer","presentation","counts","gameplay","scene"]{manifest[key]=sealed[key].clone()}
     let text=serde_json::to_vec_pretty(&manifest)?;
     fs::write(content.join("manifest.json"),&text)?;
-    fs::copy(player,programs.join(&executable)).with_context(||format!("cannot copy the native player from {}",player.display()))?;
-    let notices=player.with_file_name(NATIVE_NOTICES);
-    ensure!(notices.is_file(),"missing {NATIVE_NOTICES} beside the native player, run scripts/native.sh");
-    fs::copy(&notices,dest.join("THIRD-PARTY-NOTICES.txt"))?;
+    let name=world["game"]["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
+    let version=sealed["version"].as_str().unwrap_or_default();
+    let used=if icon.is_some(){"game"}else{"default"};
+    let image=match icon{Some(i)=>i,None=>icon_image(SEAL)?};
+    let program=if target.os==Os::Windows{
+        let brand=crate::desktop::windows::Brand{name,executable:&executable,version,icon:&image};
+        Cow::Owned(crate::desktop::windows::branded(&player.bytes,&brand)?)
+    }else{Cow::Borrowed(&player.bytes)};
+    crate::desktop::write_program(&programs.join(&executable),&program)?;
+    for (file,data) in &player.extras{fs::write(programs.join(file),data)?}
+    fs::write(dest.join("THIRD-PARTY-NOTICES.txt"),&player.notices)?;
     let mut out=json!({"manifestSha256":sha(&text),"files":manifest["files"].as_object().map_or(0,|f|f.len()),
-        "executable":executable,"playerSha256":sha(&fs::read(player)?),"icon":if icon.is_some(){"game"}else{"default"},
-        "target":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH)});
+        "executable":executable,"playerSha256":sha(&program),"icon":used,"target":target.to_string()});
+    if !player.extras.is_empty(){out["libraries"]=crate::desktop::describe(&player.extras)}
+    if !player.warnings.is_empty(){out["warnings"]=json!(player.warnings)}
     if let Some(b)=&bundle{
-        let image=match icon{Some(i)=>i,None=>icon_image(SEAL)?};
         fs::write(b.join("Resources/icon.icns"),icns(&image)?)?;
-        fs::copy(&notices,b.join("Resources/THIRD-PARTY-NOTICES.txt"))?;
-        let name=world["game"]["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
-        fs::write(b.join("Info.plist"),plist(name,&id,&executable,sealed["version"].as_str().unwrap_or_default()))?;
+        fs::write(b.join("Resources/THIRD-PARTY-NOTICES.txt"),&player.notices)?;
+        fs::write(b.join("Info.plist"),plist(name,&id,&executable,version))?;
         out["app"]=json!(format!("{id}.app"));
         out["executable"]=json!(format!("{id}.app/Contents/MacOS/{executable}"));
     }

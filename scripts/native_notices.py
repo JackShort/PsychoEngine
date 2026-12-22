@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build the desktop player's offline notice from the locked runtime, never game data."""
 import argparse
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,7 +16,37 @@ ROOT = Path(__file__).resolve().parents[1]
 require = licenses.require
 
 
-def render(book, root=ROOT):
+def zig_runtime(prefix=None):
+    """Notices of the C runtime that Zig links into a windows-gnu player.
+
+    The linker map is not read. Every notice in the runtime's source that names
+    a copyright holder is kept, linked or not.
+    """
+    if prefix is None:
+        try:
+            text = subprocess.run(["zig", "env"], capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            raise licenses.InventoryError("Zig is required for the notices of a windows-gnu player")
+        found = re.search(r'"?lib_dir"?\s*[=:]\s*"([^"]+)"', text)
+        require(found, "could not locate Zig's library folder")
+        prefix = Path(found[1])
+    grant = next((p for p in (prefix.parent / "LICENSE", prefix.parent.parent / "LICENSE") if p.is_file()), None)
+    require(grant, "missing Zig license")
+    rows = [("Zig compiler runtime", grant.read_bytes())]
+    for name, title in [("libcxx", "LLVM C++ library"), ("libcxxabi", "LLVM C++ ABI library"), ("libunwind", "LLVM unwinder")]:
+        rows.append((title, (prefix / name / "LICENSE.TXT").read_bytes()))
+    mingw = prefix / "libc/mingw"
+    rows.append(("MinGW-w64 runtime", (mingw / "COPYING").read_bytes()))
+    seen = {}
+    for path in sorted(p for p in mingw.rglob("*") if p.suffix in (".c", ".h", ".S") and p.is_file()):
+        for comment in re.findall(rb"/\*.*?\*/", path.read_bytes(), re.S):
+            if re.search(rb"(?i)copyright\s*(?:\(c\)|\d{4})", comment):
+                seen.setdefault(comment, path.relative_to(mingw).as_posix())
+    require(len(seen) > 5, "incomplete MinGW-w64 source notices")
+    return rows + [("MinGW-w64 " + name, comment) for comment, name in seen.items()]
+
+
+def render(book, root=ROOT, runtime=()):
     first = guests.read(root, "LICENSE")
     require(first.startswith(b"MIT License\n") and b"Copyright (c) 2026 John Osman-Short\n" in first,
             "review the first-party license change")
@@ -61,6 +93,10 @@ def render(book, root=ROOT):
     for key in rust["notices"]:
         if key != guests.LIBRARY:
             lines.append(f"  [{ref(key)}] {key}")
+    if runtime:
+        lines += ["", "C and C++ runtime", "Linked into the program from Zig's distribution of MinGW-w64 and LLVM."]
+        for title, raw in runtime:
+            lines.append(f"  [{texts.setdefault(raw, 'N%03d' % (1 + len(texts)))}] {title}")
     lines += ["", "License and attribution texts", "============================="]
     for raw, label in texts.items():
         guests.append_text(lines, f"[{label}]", raw)
@@ -78,7 +114,8 @@ def main():
     parser.add_argument("--target", help="Rust target triple of the player. Defaults to the host.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    body, review = render(licenses.collect(args.target))
+    book = licenses.collect(args.target)
+    body, review = render(book, runtime=zig_runtime() if book.data["target"].endswith("-windows-gnu") else ())
     args.output.write_bytes(body)
     print(licenses.encoded(dict(bytes=len(body), sha256=licenses.digest(body), reviewRequired=review)).decode(), end="")
 
