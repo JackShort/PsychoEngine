@@ -12,6 +12,7 @@ use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
+use player::input::MenuQueue;
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};
@@ -273,8 +274,7 @@ pub struct Platform {
     cut: bool,
     caption: String,
     caption_until: f64,
-    pending: Map<String, Value>,
-    pending_count: u32,
+    menu: MenuQueue,
     speed: f64,
     aim: [f64; 2],
     look_delta: LookDelta,
@@ -440,8 +440,7 @@ impl Platform {
             cut: true,
             caption: String::new(),
             caption_until: 0.,
-            pending: Map::new(),
-            pending_count: 0,
+            menu: MenuQueue::default(),
             speed: 1.,
             aim: [0.; 2],
             look_delta: LookDelta::default(),
@@ -530,13 +529,12 @@ impl Platform {
         }
     }
     /// Drop device state and one-shot actions, but keep the interface's queued
-    /// records. A run boundary clears `pending` first.
+    /// records. A run boundary clears `menu` first.
     fn reset_input(&mut self) {
         self.input.clear();
         self.aim = [0.; 2];
         self.look_delta = LookDelta::default();
-        self.pending.retain(|name, _| name == "uiEvents");
-        self.pending_count = self.pending.get("uiEvents").and_then(Value::as_array).map_or(0, |list| list.len() as u32);
+        self.menu.reset();
         self.hub.reset();
         self.sent_controls.clear();
     }
@@ -583,7 +581,7 @@ impl Platform {
         // Start already discarded the previous run's input. Preserve only
         // records sent after start or by a paused menu, never device state.
         if next != "playing" {
-            self.pending.clear();
+            self.menu.clear();
         }
         self.reset_input();
         self.cut = true;
@@ -648,16 +646,11 @@ impl Platform {
         let name = c["name"].as_str().unwrap_or_default();
         match c["kind"].as_str() {
             Some("input") => {
-                self.pending.insert(name.into(), c["value"].clone());
-                self.pending_count += 1;
+                self.menu.input(name, c["value"].clone());
                 return;
             }
             Some("event") => {
-                let list = self.pending.entry("uiEvents").or_insert_with(|| json!([]));
-                if let Some(list) = list.as_array_mut() {
-                    list.push(c["event"].clone());
-                }
-                self.pending_count += 1;
+                self.menu.event(c["event"].clone());
                 return;
             }
             Some("platform") => {}
@@ -670,7 +663,7 @@ impl Platform {
             "start" | "restart" => {
                 let mode = self.cursor_preference.clone().unwrap_or_else(|| self.cursor_default.clone());
                 self.cursor.set(&mode);
-                self.pending.clear();
+                self.menu.clear();
                 self.reset_input();
                 self.events.clear();
                 let named = d["camera"].as_str().filter(|id| !id.is_empty());
@@ -968,7 +961,7 @@ impl Platform {
                         self.selection = if load { item["selection"].as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect() } else { vec![] };
                         self.next_id = item["nextId"].as_u64().filter(|n| *n > 0).or(continued).unwrap_or(self.next_id);
                         self.speed = 1.;
-                        self.pending.clear();
+                        self.menu.clear();
                         self.reset_input();
                         self.entered(mode);
                     }
@@ -1449,7 +1442,7 @@ impl Platform {
         // Look deltas are displacements. Apply each to one simulation step
         // and only retire it when that step commits.
         let playing = self.phase == "playing";
-        let mut pulse = (self.pending_count > 0 && playing).then(|| self.pending.clone());
+        let mut pulse = self.menu.offer().filter(|_| playing).cloned();
         let mut movement = None;
         let captured = self.cursor.locked && self.in_game();
         if captured {
@@ -1524,7 +1517,7 @@ impl Platform {
                 self.cursor.release();
                 // The lost frame's tick may have committed and delivered its records.
                 if self.runtime.game.tick() > tick {
-                    self.pending.clear();
+                    self.menu.clear();
                 }
                 self.reset_input();
                 if !self.runtime.recover(&reason) {
@@ -1571,8 +1564,7 @@ impl Platform {
                 self.aim[1] -= moved[1];
             }
             if sent.pulse.is_some() {
-                self.pending.clear();
-                self.pending_count = 0;
+                self.menu.clear();
             }
         }
         let waiting = interface.as_ref().is_some_and(|i| truthy(&i["autofocusPending"]));

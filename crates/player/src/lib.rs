@@ -28,6 +28,8 @@ pub fn encode_blocks(format:&str,rgba:&[u8],width:u32,height:u32)->JsResult<Vec<
 }
 #[wasm_bindgen]
 pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(data).map_err(err)}
+/// Input rules shared with the desktop player.
+pub mod input;
 mod instances;
 mod refinement;
 mod visbuffer;

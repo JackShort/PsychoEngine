@@ -38,7 +38,7 @@ let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
 let saves,persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
-let pending={},pendingCount=0,speed=1,aim=[0,0],selection=[],nextId=1
+let rules,arrivals,speed=1,aim=[0,0],selection=[],nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
   contrast:matchMedia('(prefers-contrast:more)').matches}
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
@@ -178,12 +178,10 @@ function setGraphics(name,mode){
   try{localStorage.setItem('game.renderer.'+name,mode)}catch{}
 }
 // Drop device state and one-shot actions, but keep the interface's queued
-// records. A run boundary empties `pending` first.
+// records. A run boundary clears the menu queue first.
 function resetInput(){
   input.clear();aim=[0,0];lookDelta.clear();fingers.clear();pads.reset();xrInput.reset();sentControls=''
-  const {uiEvents}=pending
-  pendingCount=uiEvents?.length||0
-  pending=pendingCount?{uiEvents}:{}
+  rules?.reset()
 }
 function bind(mapping){
    controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
@@ -238,7 +236,7 @@ function change(next){
     // Start clears the old run before posting its asynchronous reset. Keep
     // data sent after that command, or by a paused menu, until a tick commits.
     // Held controls, one-shot actions and look deltas always reset.
-    if(next!=='playing')pending={}
+    if(next!=='playing')rules.clearMenu()
     resetInput()
     cut=true;previous=0
   }
@@ -423,14 +421,14 @@ function importRecording(replay){
   picker.click()
 }
 function command(c,list){
-  if(c.kind==='input'){pending[c.name]=c.value;pendingCount++;return}
-  if(c.kind==='event'){(pending.uiEvents||=[]).push(c.event);pendingCount++;return}
+  if(c.kind==='input'){rules.menuInput(c.name,JSON.stringify(c.value??null));return}
+  if(c.kind==='event'){rules.menuEvent(JSON.stringify(c.event??null));return}
   if(c.kind!=='platform')return
   const d=c.data||{}
   switch(c.name){
     case 'start':case 'restart':
       cursor.set(cursorPreference||cursorDefault)
-      pending={};resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;selection=[];speed=1;nextId=1
+      rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;selection=[];speed=1;nextId=1
       send('reset',{id:'start',seed:d.seed??game.seed,seat:d.seat??(c.name==='restart'?hud.seat:0)});break
     case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
@@ -736,6 +734,24 @@ function feedbackReceived(packet,list){
    if(phase!=='loading')for(const c of packet.commands||[])command(c,list)
    cursorSync()
 }
+// The input rules are the player's own Rust, which the desktop player links
+// too. The page runs them in a second instance of the worker's compiled
+// module. Messages wait, in order, until that instance is ready.
+async function openRules(module){
+  const player=await import('./player.js')
+  await player.default({module_or_path:module})
+  rules=new player.InputRules()
+}
+function arrived(message){
+  if(arrivals){arrivals.push(message);return}
+  if(message.data.type!=='world'){receive(message);return}
+  arrivals=[message]
+  openRules(message.data.player).then(()=>{
+    const list=arrivals
+    arrivals=null
+    for(const m of list)try{receive(m)}catch(e){reportError(e)}
+  },fatal)
+}
 function receive({data:d}){
  switch(d.type){
    case 'world':{
@@ -789,7 +805,7 @@ function receive({data:d}){
    case 'recovering':
       recovering=true;sample(recoveries,{event:'lost',tick:d.tick,frame:sequence},8)
       // The lost frame's tick may have committed and delivered its records.
-      if(d.tick>tick)pending={}
+      if(d.tick>tick)rules.clearMenu()
       cursor.release();resetInput();ready=false;busy=false;break
    case 'error':fatal(d.reason);break
    case 'level':sample(levelMetrics,d,48);break
@@ -834,7 +850,7 @@ function receive({data:d}){
         selection=d.restoredView.selection||[]
         nextId=d.restoredView.nextId||d.nextId||nextId
         speed=1
-        pending={};resetInput()
+        rules.clearMenu();resetInput()
       }
       tick=hud.tick;previous=0;cut=true
       change(d.id==='menu'?'menu':d.id==='replay'?'replay':'playing')
@@ -863,7 +879,7 @@ function receive({data:d}){
         input.commit()
         lookDelta.commit()
         if(frame.movement&&aim===frame.buffer)for(let i=0;i<2;i++)aim[i]-=frame.movement[i]
-        if(frame.pulse){pending={};pendingCount=0}
+        if(frame.pulse)rules.clearMenu()
       }
       if(d.type==='skip')break
       cameraArm=d.cameraArm
@@ -928,7 +944,8 @@ function step(time,eyes){
  events=[];busy=true;lastInput=values
  // Look deltas are displacements. Apply each to one simulation step and
  // only retire it when that step commits, including at high refresh rates.
- let pulse=pendingCount>0&&phase==='playing'?pending:undefined
+ const offered=phase==='playing'&&rules.offerMenu()
+ let pulse=offered?JSON.parse(offered):undefined
  if(xrPulse&&phase==='playing')pulse={...pulse,...xrPulse}
  let movement
  if(controls.lookDelta===true){
@@ -1040,7 +1057,7 @@ try{
  view=size()
  const canvas=surface.transferControlToOffscreen()
  worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
- worker.addEventListener('message',receive)
+ worker.addEventListener('message',arrived)
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  actions()
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})

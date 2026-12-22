@@ -573,7 +573,7 @@ async function start(data) {
   const landmarks = source.scene.entities.filter(e=>e.components.Prop || e.components.Collider || e.components.Camera)
   const audioModule=source.game.play?.audio?.graphs||manifest.presentation?.audio?.graphs?module:undefined
   const mapping=interfacePack?resolveControls({},true):undefined
-  send('world',{game:source.game,mapping,presentation:manifest.presentation,audioModule,groups:tags,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
+  send('world',{game:source.game,mapping,presentation:manifest.presentation,player:module,audioModule,groups:tags,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
   progress(.66,planar?'Preparing sprites':'Preparing lighting')
   try { await connect() }
   catch(e) { if(!await recover(e,data))return }
