@@ -152,7 +152,7 @@ impl QueryIndex<'_> {
         })
     }
     pub fn query(&self, terrain: &Terrain, q: &PhysicsQuery) -> Result<Vec<Hit>> {
-        self.physics.query_at(terrain, q, ScanTime::Indexed(self))
+        self.physics.query_at(terrain, q, ScanTime::Indexed(self), None)
     }
 }
 
@@ -216,7 +216,16 @@ impl FrameQueries {
         self.stats.get()
     }
     pub(crate) fn cast(&self, p: &Physics, t: &Terrain, q: &PhysicsQuery) -> Result<Vec<Hit>> {
-        p.query_at(t, q, ScanTime::Frame(self, false))
+        p.query_at(t, q, ScanTime::Frame(self, false), None)
+    }
+    pub(crate) fn cast_with_hit_regions(
+        &self,
+        p: &Physics,
+        t: &Terrain,
+        q: &PhysicsQuery,
+        hit_regions: &[hit_region::ActorRegions],
+    ) -> Result<Vec<Hit>> {
+        p.query_at(t, q, ScanTime::Frame(self, false), Some(hit_regions))
     }
     pub(super) fn visit(&self, p: &Physics, bounds: Bounds, f: &mut impl FnMut(&str, &Entry)) {
         let mut stats = self.stats.get();

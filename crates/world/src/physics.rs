@@ -17,6 +17,7 @@ mod geometry;
 mod inertia_frame;
 mod joints;
 pub use joints::JointReading;
+pub mod hit_region;
 pub mod ragdoll;
 pub(crate) mod animated;
 mod mass;
@@ -639,6 +640,9 @@ pub struct PhysicsConfig {
     /// Actors whose animated ragdolls these bodies simulate.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ragdolls: Vec<ragdoll::Link>,
+    /// Actors whose animated skeletal bones carry gameplay hit regions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hit_regions: Vec<hit_region::Link>,
 }
 
 impl Default for PhysicsConfig {
@@ -654,6 +658,7 @@ impl Default for PhysicsConfig {
             terrain_surface: None,
             joints: vec![],
             ragdolls: vec![],
+            hit_regions: vec![],
         }
     }
 }
@@ -703,6 +708,19 @@ impl PhysicsConfig {
             link.validate()?;
             if !actors.insert(link.actor.as_str()) || link.parts.iter().any(|p| !bodies.insert(p.body.as_str())) {
                 return Err(format!("ragdolls.{}: an actor or body is linked twice", link.actor));
+            }
+        }
+        if self.hit_regions.len() > hit_region::MAX_HIT_REGION_LINKS {
+            return Err(format!("At most {} hitRegions links", hit_region::MAX_HIT_REGION_LINKS));
+        }
+        let mut hit_actors = std::collections::BTreeSet::new();
+        for link in &self.hit_regions {
+            link.validate()?;
+            if !hit_actors.insert(link.actor.as_str()) {
+                return Err(format!("hitRegions.{}: actor is linked twice", link.actor));
+            }
+            if let Some(plane) = self.plane {
+                link.validate_planar(plane)?;
             }
         }
         Ok(())

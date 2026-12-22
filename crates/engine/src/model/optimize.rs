@@ -388,6 +388,7 @@ pub(super) fn extract_chunk_piece(
         node: template.node,
         skin: template.skin,
         material: template.material,
+        material_name: template.material_name.clone(),
         tress: template.tress,
     }
 }

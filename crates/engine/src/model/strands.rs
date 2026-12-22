@@ -209,6 +209,7 @@ pub(super) fn grow(card: &RawPiece, setting: &Setting, unit: f32, share: f32, pi
         node: card.node,
         skin: card.skin,
         material,
+        material_name: card.material_name.clone(),
         tress: Some(Tress::Strands),
     };
     let strands = RawPiece {
@@ -218,6 +219,7 @@ pub(super) fn grow(card: &RawPiece, setting: &Setting, unit: f32, share: f32, pi
         node: card.node,
         skin: card.skin,
         material,
+        material_name: card.material_name.clone(),
         tress: Some(Tress::Strands),
     };
     Some((strands, stub, summary))

@@ -282,6 +282,7 @@ struct ModelInstance {
     glow:vec4f,
     response:vec4f,
     refs:vec4u,
+    uv_xform:vec4f,
 }
 struct ModelJoint{current:mat4x4f,old:mat4x4f}
 @group(0) @binding(14) var<storage,read> model_joints:array<ModelJoint>;
@@ -470,7 +471,7 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
         o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
     }
     /*OE_STREAM_VISUAL*/
-    o.uv=v.uv*instance.response.z;
+    o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.albedo=instance.tint*vec4f(rgb(v.color.rgb),select(v.color.a,1.,mask));
     o.dye=instance.glow;
@@ -532,7 +533,7 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
     let swayed=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
-    return ModelShadow(projected,v.uv*instance.response.z,64u+(instance.refs.z&255u),
+    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+(instance.refs.z&255u),
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)));
 }
 @vertex fn visual_near(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_near,i);}

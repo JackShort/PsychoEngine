@@ -586,6 +586,8 @@ pub mod evaluator;
 pub mod film;
 pub mod ensemble;
 pub mod joints;
+pub mod material_override;
 pub mod placement;
 mod animation;
 pub use animation::*;
+pub use material_override::*;

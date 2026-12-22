@@ -143,6 +143,7 @@ impl<'a> Rays<'a> {
             terrain: line.terrain,
             layer: line.layer,
             mask: line.mask,
+            hit_regions: false,
         };
         let q = PhysicsQuery::Ray {
             origin: position(line.from),
@@ -204,6 +205,7 @@ pub(super) fn ray_blocker<'a>(
         terrain: use_terrain,
         layer,
         mask,
+        hit_regions: false,
     };
     let q = PhysicsQuery::Ray {
         origin: position(from),

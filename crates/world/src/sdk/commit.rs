@@ -46,7 +46,7 @@ pub(super) struct Changeset<'a>{
     store:&'a mut Storage,game:&'a mut Arcade,nav:&'a Navigation,plan:&'a Plan,stage:&'a Stage,
     step:&'a mut Step,tick:u32,out:&'a mut Value,writes:Set<(String,String)>,retire:Set<String>,
     seed:u32,plugins:crate::plugins::Batch,providers:crate::plugins::simulation::providers::Budget,water:crate::water::Queries<'a>,
-    cache:crate::physics::FrameQueries,extensions:crate::plugins::simulation::Budget,
+    cache:crate::physics::FrameQueries,poses:crate::physics::animated::PoseCache,extensions:crate::plugins::simulation::Budget,
     creators:Map<String,String>,root_births:usize,root_retires:usize,queries:usize,visits:usize,commands:usize,results:Map<String,Value>,
 }
 impl<'a> Changeset<'a>{
@@ -61,7 +61,7 @@ impl<'a> Changeset<'a>{
                 }
             }
         }else{out["actors"]=json!({});}
-        Ok(Self{seed,plugins:Default::default(),water:Default::default(),store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,extensions:scene.extensions,providers:scene.providers,creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
+        Ok(Self{seed,plugins:Default::default(),water:Default::default(),store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,poses:Default::default(),extensions:scene.extensions,providers:scene.providers,creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
     }
     fn log(&mut self,kind:&str,detail:Value)->Result<()>{
         if self.step.events.len()>=512{return Err("SDK event budget exceeded".into())}
@@ -92,7 +92,7 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
             let component=match k.as_str(){
                 "translation"|"rotation"|"scale"|"snap"=>"Transform",
                 "clip"|"seconds"|"animation"=>"Animation",
-                "visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"=>"Visual",
+                "visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"=>"Visual",
                 "light"=>"Light","emitter"=>"Emitter",
                 "enabled"|"velocity"|"angularVelocity"|"impulse"|"force"|"torque"|"actions"|"navigate"|"mass"|"inertia"|"inertiaOrientation"|"centerOfMass"|"massProperties"=>"Body",
                 _=>return Err(format!("unknown property {k}")),
@@ -152,7 +152,7 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
                     }
                 }
                 "at"=>{change.insert("translation".into(),v.clone());}
-                "translation"|"rotation"|"scale"|"visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"clip"|"seconds"=>{
+                "translation"|"rotation"|"scale"|"visible"|"opacity"|"tint"|"emission"|"roughness"|"metallic"|"wetness"|"wetnessDirect"|"layerBlend"|"layerBlendOffset"|"materials"|"clip"|"seconds"=>{
                     change.insert(k.clone(),v.clone());
                 }
                 "Visual"|"Body"|"Animation"=>{
@@ -433,9 +433,29 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                     json!({"reachable":path.is_some(),"points":points,"truncated":path.is_some_and(|p|p.len()>128)})
                 }
             },
+            Some("bone"|"hitRegions")=>{
+                #[derive(Deserialize)]
+                #[serde(tag="type",rename_all="camelCase",deny_unknown_fields)]
+                enum PoseQuery{
+                    Bone{actor:String,bone:String},
+                    HitRegions{actor:String},
+                }
+                let pose_tick=self.tick.saturating_sub(1);
+                match value::<PoseQuery>(query)?{
+                    PoseQuery::Bone{actor,bone}=>{
+                        let sample=crate::physics::animated::query_bone(self.stage,&self.game.physics,&self.game.poses,pose_tick,&self.poses,&actor,&bone)?;
+                        json!(sample)
+                    }
+                    PoseQuery::HitRegions{actor}=>{
+                        let regions=crate::physics::animated::query_hit_regions(self.stage,&self.game.physics,&self.game.poses,pose_tick,&self.poses,&actor)?;
+                        self.visits+=regions.len();
+                        json!(regions)
+                    }
+                }
+            }
             _=>{
                 let q:PhysicsQuery=value(query)?;
-                let hits=self.cache.cast(&self.game.physics,&self.stage.terrain,&q)?;
+                let hits=crate::physics::animated::query_physics(self.stage,&self.game.physics,&self.game.poses,self.tick.saturating_sub(1),&self.cache,&self.poses,&q)?;
                 self.visits+=hits.len();
                 json!(hits)
             }

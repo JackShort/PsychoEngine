@@ -187,6 +187,7 @@ fn check_floating(
             terrain: body.terrain,
             layer: body.layer,
             mask: body.mask,
+            hit_regions: false,
         };
         let hit = if matches!(body.shape, Shape::Mesh { .. }) {
             // Non-solid meshes cannot be swept directly; cast 5 downward rays from their bottom footprint.
@@ -399,6 +400,7 @@ fn check_clearance(
             terrain: item.get("terrain").and_then(Value::as_bool).unwrap_or(true),
             layer: u32::MAX,
             mask: u32::MAX,
+            hit_regions: false,
         };
         let q = PhysicsQuery::Sweep {
             shape,
@@ -481,6 +483,7 @@ fn ray_sightline(
         terrain: use_terrain,
         layer: u32::MAX,
         mask: u32::MAX,
+        hit_regions: false,
     };
     let q = PhysicsQuery::Ray {
         origin: p0.as_vec3().to_array(),

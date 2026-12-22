@@ -2008,3 +2008,73 @@ fn imported_material_wetness_supports_defaults_overrides_carried_extras_and_vali
         ..Default::default()
     }.validate(&p).is_err());
 }
+
+#[test]
+fn gltf_import_preserves_piece_material_names_through_bundle_roundtrip() {
+    let mut bin = Vec::new();
+    let mut push_f32 = |data: &[f32]| {
+        let offset = bin.len();
+        for &v in data {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        (offset, bin.len() - offset)
+    };
+    let pos_a = push_f32(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
+    let pos_b = push_f32(&[2., 0., 0., 3., 0., 0., 2., 1., 0.]);
+    let pos_c = push_f32(&[4., 0., 0., 5., 0., 0., 4., 1., 0.]);
+    let norm = push_f32(&[0., 0., 1., 0., 0., 1., 0., 0., 1.]);
+    let uv = push_f32(&[0., 0., 1., 0., 0., 1.]);
+    let doc = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "actor", "mesh": 0}],
+        "meshes": [{"primitives": [
+            {"attributes": {"POSITION": 0, "NORMAL": 3, "TEXCOORD_0": 4}, "material": 0},
+            {"attributes": {"POSITION": 1, "NORMAL": 3, "TEXCOORD_0": 4}, "material": 1},
+            {"attributes": {"POSITION": 2, "NORMAL": 3, "TEXCOORD_0": 4}, "material": 2}
+        ]}],
+        "materials": [
+            {"name": "hands", "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.6, 0.5, 1.0], "roughnessFactor": 0.55}},
+            {"name": "cloth", "pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.3, 0.4, 1.0], "roughnessFactor": 0.85}},
+            {"pbrMetallicRoughness": {"baseColorFactor": [0.1, 0.1, 0.1, 1.0], "roughnessFactor": 0.25}}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [2, 0, 0], "max": [3, 1, 0]},
+            {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3", "min": [4, 0, 0], "max": [5, 1, 0]},
+            {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC2"}
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": pos_a.0, "byteLength": pos_a.1},
+            {"buffer": 0, "byteOffset": pos_b.0, "byteLength": pos_b.1},
+            {"buffer": 0, "byteOffset": pos_c.0, "byteLength": pos_c.1},
+            {"buffer": 0, "byteOffset": norm.0, "byteLength": norm.1},
+            {"buffer": 0, "byteOffset": uv.0, "byteLength": uv.1}
+        ],
+        "buffers": [{"byteLength": bin.len()}]
+    });
+    let bytes = glb((doc, bin));
+    let pkg = convert("actor.glb", &bytes, &json!({})).unwrap();
+    let names: Vec<Option<&str>> = pkg
+        .imported
+        .model
+        .pieces
+        .iter()
+        .map(|p| p.material_name.as_deref())
+        .collect();
+    assert_eq!(names, vec![Some("hands"), Some("cloth"), None]);
+
+    // VMD1 bundle encode/read preserves material_name cleanly.
+    let encoded = pkg.encode().unwrap();
+    let decoded = Package::read(&encoded).unwrap();
+    let decoded_names: Vec<Option<&str>> = decoded
+        .imported
+        .model
+        .pieces
+        .iter()
+        .map(|p| p.material_name.as_deref())
+        .collect();
+    assert_eq!(decoded_names, vec![Some("hands"), Some("cloth"), None]);
+}

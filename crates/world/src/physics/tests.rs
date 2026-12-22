@@ -1879,3 +1879,5 @@ mod joint_tests;
 mod ragdoll_tests;
 #[path = "hit_query_tests.rs"]
 mod hit_query_tests;
+#[path = "hit_region_tests.rs"]
+mod hit_region_tests;

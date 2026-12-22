@@ -19,11 +19,14 @@ interface SimulationExtension {
 interface Selection { tag?:string, layer?:number, has?:string[], near?:Vec3, min?:Vec3, max?:Vec3, radius?:number, limit?:number, columns?:string[], aggregate?:Record<string,(string|number)[]> }
 interface Aggregate { samples:number, missing:number, sum:number|null, min:number|null, max:number|null, mean:number|null }
 interface SelectionResult { count:number, truncated:boolean, aggregate?:Record<string,Aggregate>, rows:({id:string,ref:Handle,distance:number}&Data)[] }
-interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:boolean, terrain?:boolean, limit?:number }
+interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:boolean, terrain?:boolean, hitRegions?:boolean, limit?:number }
 interface SceneConvex {type:"convex",vertices:Vec3[],triangles:[number,number,number][]}
 interface SceneRevolved {type:"cylinder"|"cone", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
 type SceneShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | SceneRevolved | SceneConvex | {type:"compound", parts:(SceneConvex|SceneRevolved)[]}
-interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distance:number, fraction:number, penetration:number, surface?:string, triangle?:number, part?:number, section?:number, uv?:Vec2 }
+interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distance:number, fraction:number, penetration:number, surface?:string, triangle?:number, part?:number, section?:number, uv?:Vec2, region?:string, bone?:string }
+type HitRegionShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | {type:"cylinder", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
+interface BoneTransform { translation:Vec3, rotation:Quat, matrix:number[], visible:boolean, socket:boolean }
+interface PosedHitRegion { name:string, bone:string, surface?:string, layer:number, translation:Vec3, rotation:Quat, shape:HitRegionShape }
 interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolean }
 interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }
 interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, carryRotation?:boolean, localSpace?:boolean, maxSlides?:number }
@@ -86,12 +89,15 @@ type SceneQuery =
   | {type:"previewMove", actor:Target, value:CharacterMove}
   | ({type:"route", to:Vec3, profile?:string, budget?:number} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
   | {type:"routeCheck", ticket:RouteTicket, fromIndex?:number}
+  | {type:"bone", actor:Target, bone:string}
+  | {type:"hitRegions", actor:Target}
   | SpotsQuery
 type SceneReply<Q> = Q extends readonly SceneQuery[] ? { [I in keyof Q]:SceneReply<Q[I]> }
   : Q extends {type:"atmosphere"} ? AtmosphereSample
   : Q extends {type:"terrain"} ? TerrainSample : Q extends {type:"water"} ? WaterSample|null
   : Q extends {type:"previewMove"} ? Movement : Q extends {type:"route"} ? RouteResult
   : Q extends {type:"routeCheck"} ? RouteCheck
+  : Q extends {type:"bone"} ? BoneTransform|null : Q extends {type:"hitRegions"} ? PosedHitRegion[]
   : Q extends {type:"spots"} ? SpotsReport : SceneHit[]
 /** Spot cone angles are half angles in degrees. The default local axis is [0,0,-1]. */
 interface LightSpot { direction?:Vec3, inner:number, outer:number }
@@ -196,12 +202,20 @@ interface AnimationChange {
   expressions?:ExpressionsRequest,
   ragdoll?:RagdollRequest
 }
+interface MaterialOverride {
+  tint?:Vec3|string|null, emission?:number|null, emissionColor?:Vec3|string|null, opacity?:number|null,
+  roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null,
+  layerBlend?:number|null, layerBlendOffset?:number|null,
+  uvOffset?:[number,number]|null, uvScale?:[number,number]|null,
+  renderTarget?:string|null
+}
 interface ActorChange {
   light?:LightEdit, emitter?:EmitterEdit,
   mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
   navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean, frame?:string|null,
   visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
   roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null, layerBlend?:number|null, layerBlendOffset?:number|null,
+  materials?:Record<string,MaterialOverride|null>,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
 }
 interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }

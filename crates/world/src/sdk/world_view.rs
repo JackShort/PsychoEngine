@@ -361,6 +361,10 @@ fn component_val<'a>(
             if let Some(v) = pose.layer_blend_offset {
                 set(cx, o, "layerBlendOffset", Val::num(f64::from(v)))?;
             }
+            if !pose.materials.is_empty() {
+                let v = json_val(cx, &json!(pose.materials))?;
+                set(cx, o, "materials", v)?;
+            }
             Ok(o)
         }
         "Driver" => {
@@ -468,6 +472,10 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
             if let Some(v) = pose.layer_blend_offset {
                 set(cx, o, "layerBlendOffset", Val::num(f64::from(v)))?;
             }
+            if !pose.materials.is_empty() {
+                let v = json_val(cx, &json!(pose.materials))?;
+                set(cx, o, "materials", v)?;
+            }
             if let Some(l) = &pose.light {
                 let v = json_val(cx, &json!(l))?;
                 set(cx, o, "light", v)?;
@@ -574,6 +582,12 @@ fn actor_val<'a>(cx: &mut HostCtx<'a>, scene: &scene::Scene, id: &str) -> Result
                         "layerBlendOffset" => {
                             if let Some(v) = pose.layer_blend_offset {
                                 set(cx, o, "layerBlendOffset", Val::num(f64::from(v)))?;
+                            }
+                        }
+                        "materials" => {
+                            if !pose.materials.is_empty() {
+                                let v = json_val(cx, &json!(pose.materials))?;
+                                set(cx, o, "materials", v)?;
                             }
                         }
                         "data" => {

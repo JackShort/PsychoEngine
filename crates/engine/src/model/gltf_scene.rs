@@ -780,6 +780,7 @@ fn primitive(
     );
     let mat = p.material();
     let name = material_name(&mat);
+    let raw_material_name = mat.name().filter(|s| !s.is_empty()).map(str::to_owned);
     let layout = lightmap::Layout::selected(&mat, materials.settings, &name)?;
     // UV0 -> UV1 depends on this primitive's geometry. Reuse the bake across
     // instances of it, never across unrelated primitives sharing a material.
@@ -1088,6 +1089,7 @@ fn primitive(
         node: Some(node),
         skin,
         material,
+        material_name: raw_material_name,
     })?;
     if wind_authored {
         source.wind_authored.insert(piece_index);

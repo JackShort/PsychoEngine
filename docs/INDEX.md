@@ -50,7 +50,8 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [dialogue.md](dialogue.md) | Branching conversations with condition checks and inventory/quest effects via the `dialogue` kit. |
 | [npc.md](npc.md) | NPC vision/hearing/proximity perception, typed fact memory, declarative state/utility policies, and claimable spots. |
 | [navigation.md](navigation.md) | Baked 3D navmeshes, agent profiles, dynamic blocker rebaking, jump/drop/climb & fly/swim links, and crowd avoidance. |
-| [scene-queries.md](scene-queries.md) | Synchronous in-tick `c.scene` queries for rays, overlaps, sweeps, terrain, water, atmosphere, routes, and scored spots. |
+| [scene-queries.md](scene-queries.md) | Synchronous in-tick `c.scene` queries for rays, overlaps, sweeps, terrain, water, atmosphere, routes, bone/hit-region reads, and scored spots. |
+| [hit-regions.md](hit-regions.md) | Gameplay-accessible animated skeletal hit regions (`PhysicsConfig.hitRegions`, `filter.hitRegions`, `Hit.region`/`Hit.bone`) and direct bone queries. |
 | [camera-collision.md](camera-collision.md) | Runtime presentation-only spring arm (`camera.arm`) with mesh collision avoidance and multi-subject framing. |
 | [camera-arm.md](camera-arm.md) | Offline camera arm planning and obstruction analysis with `view.arm`. |
 | [controller-extensions.md](controller-extensions.md) | Drive kinematic controllers and read walk surfaces from `simulation-v2` Wasm guests. |
@@ -77,7 +78,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [import-formats.md](import-formats.md) | Supported model, texture, HDR sky, light profile, font, and PCM/streamed audio import formats. |
 | [model-mesh.md](model-mesh.md) | Read cooked vertex, triangle, joint, morph, and bind-pose tables via `models.mesh`. |
 | [model-lod-advice.md](model-lod-advice.md) | Measure and choose startup coarse LOD budgets with `models.prepare`. |
-| [materials.md](materials.md) | Shared PBR material table, surface families (glass, skin, hair, foliage, coat, sheen), and relief maps. |
+| [materials.md](materials.md) | Shared PBR material table, surface families (glass, skin, hair, foliage, coat, sheen), relief maps, and 60 Hz actor/per-slot `materials` overrides. |
 | [material-detail.md](material-detail.md) | Optional 1K and 2K material detail streaming (`settings.textureEdge`) for hero models and terrain. |
 | [virtual-texturing.md](virtual-texturing.md) | On-demand GPU tile streaming for 4K material sources via virtual texturing. |
 | [blender-lightmaps.md](blender-lightmaps.md) | Bake and import UV2 lightmaps from Blender through glTF (`asset.import` with `lightmap: true`). |
@@ -167,6 +168,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | --- | --- |
 | [network.md](network.md) | Authoritative fixed-step multiplayer (lockstep rollback and server-projected relevancy, up to 64 seats, lag compensation, browser/native rooms). |
 | [network-rooms.md](network-rooms.md) | Large room scaling, standby host migration, WebTransport UDP datagrams, join-code lobbies, and dedicated `pe host` servers. |
+| [network-mesh.md](network-mesh.md) | Multi-server spatial authority sharding and seamless cross-node entity handoff for large multiplayer worlds. |
 | [network-services.md](network-services.md) | Optional private local identities, lobbies, leaderboards, release channels, and conflict-checked saves (`network.services`). |
 
 ## Plugins, GPU extensions & native extensions

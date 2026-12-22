@@ -164,6 +164,7 @@ impl Physics {
             sensors: false,
             terrain: body.terrain,
             limit: 1,
+            hit_regions: false,
         };
         let mut contacts = Vec::with_capacity(wheels.len());
         for wheel in wheels {

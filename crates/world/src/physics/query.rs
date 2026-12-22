@@ -33,6 +33,16 @@ pub enum PhysicsQuery {
     },
 }
 
+impl PhysicsQuery {
+    pub fn filter(&self) -> &QueryFilter {
+        match self {
+            Self::Ray { filter, .. } | Self::Sweep { filter, .. } | Self::Overlap { filter, .. } => {
+                filter
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueryFilter {
@@ -42,6 +52,8 @@ pub struct QueryFilter {
     pub sensors: bool,
     pub terrain: bool,
     pub limit: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hit_regions: bool,
 }
 impl Default for QueryFilter {
     fn default() -> Self {
@@ -52,6 +64,7 @@ impl Default for QueryFilter {
             sensors: false,
             terrain: true,
             limit: 64,
+            hit_regions: false,
         }
     }
 }
@@ -80,6 +93,12 @@ pub struct Hit {
     /// Barycentric-interpolated UV coordinates for `Shape::Mesh` hits when UVs are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv: Option<[f32; 2]>,
+    /// Hit region name when this hit struck an animated hit region (e.g. "head", "torso").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Rig node/bone name carrying the hit region (e.g. "mixamorig:Head").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bone: Option<String>,
 }
 use super::geometry::{self, CAST_EPS, Cast, Collider, Motion, surface};
 
@@ -99,6 +118,9 @@ impl Hit {
             && self.part.is_none_or(|p| (p as usize) < convex::MAX_PARTS)
             && self.section.is_none_or(|s| s <= u32::from(u16::MAX))
             && self.uv.is_none_or(valid_uv)
+            && self.region.is_some() == self.bone.is_some()
+            && self.region.as_deref().is_none_or(valid_surface)
+            && self.bone.as_deref().is_none_or(hit_region::valid_bone_name)
     }
 }
 
@@ -258,13 +280,23 @@ impl Physics {
     /// Nearest hit for each matching collider, sorted by distance, descending
     /// penetration and then stable ID. Sweeps keep the supplied orientation.
     pub fn query(&self, terrain: &Terrain, query: &PhysicsQuery) -> Result<Vec<Hit>> {
-        self.query_at(terrain, query, ScanTime::Current)
+        self.query_at(terrain, query, ScanTime::Current, None)
+    }
+    /// Query against physics bodies, terrain, and caller-supplied posed hit regions.
+    pub fn query_with_hit_regions(
+        &self,
+        terrain: &Terrain,
+        query: &PhysicsQuery,
+        hit_regions: &[hit_region::ActorRegions],
+    ) -> Result<Vec<Hit>> {
+        self.query_at(terrain, query, ScanTime::Current, Some(hit_regions))
     }
     fn query_at(
         &self,
         terrain: &Terrain,
         query: &PhysicsQuery,
         time: ScanTime<'_>,
+        hit_regions: Option<&[hit_region::ActorRegions]>,
     ) -> Result<Vec<Hit>> {
         use PhysicsQuery::*;
         let point = Shape::Sphere { radius: 0. };
@@ -343,7 +375,7 @@ impl Physics {
             p: vec(translation),
             q: quat(rotation),
         };
-        self.scan(terrain, collider, travel, filter, time, |_| true)
+        self.scan_with_regions(terrain, collider, travel, filter, time, hit_regions, |_| true)
     }
 
     pub(super) fn scan(
@@ -353,6 +385,20 @@ impl Physics {
         travel: V,
         filter: &QueryFilter,
         time: ScanTime,
+        keep: impl Fn(&Hit) -> bool,
+    ) -> Result<Vec<Hit>> {
+        self.scan_with_regions(terrain, collider, travel, filter, time, None, keep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_with_regions(
+        &self,
+        terrain: &Terrain,
+        collider: Collider,
+        travel: V,
+        filter: &QueryFilter,
+        time: ScanTime,
+        hit_regions: Option<&[hit_region::ActorRegions]>,
         keep: impl Fn(&Hit) -> bool,
     ) -> Result<Vec<Hit>> {
         let limit_cap = self.max_bodies().saturating_add(1);
@@ -398,6 +444,28 @@ impl Physics {
                 part,
                 section,
                 uv,
+                region: None,
+                bone: None,
+            }
+        };
+        let as_region_hit = |actor: &str, reg: &hit_region::PosedHitRegion, hit: Cast| {
+            let c = hit.contact;
+            let on_b = c.on_b();
+            Hit {
+                id: actor.to_owned(),
+                sensor: false,
+                point: arr(on_b),
+                normal: arr(c.n),
+                distance: zero((length * hit.fraction) as f32),
+                fraction: zero(hit.fraction as f32),
+                penetration: zero((-c.gap).max(0.) as f32),
+                surface: reg.surface.clone(),
+                triangle: None,
+                part: None,
+                section: None,
+                uv: None,
+                region: Some(reg.name.clone()),
+                bone: Some(reg.bone.clone()),
             }
         };
         let terrain_fallback = self.config().terrain_surface.as_deref();
@@ -417,14 +485,29 @@ impl Physics {
                 part: None,
                 section: None,
                 uv: None,
+                region: None,
+                bone: None,
             }
         };
+        let regions_active = filter.hit_regions && hit_regions.is_some();
+        let regions_slice = hit_regions.unwrap_or(&[]);
         let mut candidate = |id: &str, e: &Entry| {
             if !e.pose.enabled
                 || filter.ignore.as_deref() == Some(id)
                 || (!filter.sensors && e.body.sensor)
                 || e.body.layer & filter.mask == 0
                 || e.body.mask & filter.layer == 0
+            {
+                return;
+            }
+            if regions_active
+                && (regions_slice.iter().any(|a| a.replace_body && a.actor == id)
+                    || self
+                        .0
+                        .config
+                        .hit_regions
+                        .iter()
+                        .any(|l| l.replace_body && l.actor == id))
             {
                 return;
             }
@@ -461,6 +544,47 @@ impl Physics {
                 }
             }
         }
+        if regions_active && filter.layer != 0 {
+            for actor_regions in regions_slice {
+                if filter.ignore.as_deref() == Some(actor_regions.actor.as_str()) {
+                    continue;
+                }
+                for reg in actor_regions.regions.iter() {
+                    if reg.layer & filter.mask == 0 {
+                        continue;
+                    }
+                    let other = Collider {
+                        shape: &reg.shape,
+                        tree: None,
+                        hull: None,
+                        p: vec(reg.translation),
+                        q: quat(reg.rotation),
+                    };
+                    if !bounds.intersects(other.bounds_in(plane)) {
+                        continue;
+                    }
+                    let hit = if length == 0. {
+                        geometry::contacts_in(collider, other, CAST_EPS, plane)
+                            .deepest_feature()
+                            .map(|(contact, feature)| Cast {
+                                fraction: 0.,
+                                contact,
+                                feature,
+                            })
+                    } else {
+                        geometry::cast_in(motion, Motion::still(other), plane, |h| {
+                            keep(&as_region_hit(&actor_regions.actor, reg, h))
+                        })
+                    };
+                    if let Some(h) = hit {
+                        let candidate = as_region_hit(&actor_regions.actor, reg, h);
+                        if length > 0. || keep(&candidate) {
+                            hits.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
         if plane.is_none()
             && filter.terrain
             && filter.ignore.as_deref() != Some(GROUND_ID)
@@ -477,6 +601,8 @@ impl Physics {
                 .total_cmp(&b.distance)
                 .then_with(|| b.penetration.total_cmp(&a.penetration))
                 .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.region.cmp(&b.region))
+                .then_with(|| a.bone.cmp(&b.bone))
         });
         hits.truncate(filter.limit);
         Ok(hits)

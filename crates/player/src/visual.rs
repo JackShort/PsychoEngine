@@ -44,6 +44,7 @@ struct Object {
     glow: Vec4,
     response: Vec4,
     meta: [u32; 4],
+    uv_xform: Vec4,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -773,6 +774,8 @@ struct Planner {
     has_wind: bool,
     /// Per colour map slot, the slot of its relief map.
     relief: [Option<u32>; material::MAX_LAYERS],
+    /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..4) for dynamic per-slot overrides.
+    rtt_slots: BTreeMap<String, u32>,
 }
 impl Planner {
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
@@ -932,6 +935,7 @@ impl Planner {
             wind_clock: 0.,
             has_wind: false,
             relief,
+            rtt_slots: rtt_slots.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
         })
     }
 
@@ -1255,29 +1259,75 @@ impl Planner {
                     if let Some(wetness) = part.wetness {
                         response.wetness = wetness;
                     }
-                    if let Some(r) = state.roughness {
+                    let piece_override = resolve_material_override(
+                        &state.materials,
+                        i,
+                        piece.material_name.as_deref(),
+                    );
+                    let eff_roughness = piece_override
+                        .as_ref()
+                        .and_then(|o| o.roughness)
+                        .or(state.roughness);
+                    let eff_metallic = piece_override
+                        .as_ref()
+                        .and_then(|o| o.metallic)
+                        .or(state.metallic);
+                    let eff_wetness = piece_override
+                        .as_ref()
+                        .and_then(|o| o.wetness)
+                        .or(state.wetness);
+                    let eff_wetness_direct = piece_override
+                        .as_ref()
+                        .and_then(|o| o.wetness_direct)
+                        .or(state.wetness_direct)
+                        .or_else(|| {
+                            piece_override
+                                .as_ref()
+                                .and_then(|o| o.wetness)
+                                .map(|_| true)
+                        });
+                    let (eff_layer_blend, eff_layer_blend_offset) =
+                        if let Some(w) = piece_override.as_ref().and_then(|o| o.layer_blend) {
+                            (Some(w), None)
+                        } else if let Some(off) =
+                            piece_override.as_ref().and_then(|o| o.layer_blend_offset)
+                        {
+                            (None, Some(off))
+                        } else {
+                            (state.layer_blend, state.layer_blend_offset)
+                        };
+                    let eff_rtt_slot = piece_override
+                        .as_ref()
+                        .and_then(|o| o.render_target.as_deref())
+                        .and_then(|id| self.rtt_slots.get(id).copied())
+                        .or(part.rtt_slot);
+                    if let Some(r) = eff_roughness {
                         response.roughness = r.clamp(0., 1.);
                     }
-                    if let Some(m) = state.metallic {
+                    if let Some(m) = eff_metallic {
                         response.metallic = m.clamp(0., 1.);
                     }
-                    if let Some(w) = state.wetness {
+                    if let Some(w) = eff_wetness {
                         response.wetness = w.clamp(0., 1.);
                     }
                     let mat_flags = pack_material_flags(
-                        state.roughness,
-                        state.metallic,
-                        state.wetness_direct,
-                        state.layer_blend,
-                        state.layer_blend_offset,
+                        eff_roughness,
+                        eff_metallic,
+                        eff_wetness_direct,
+                        eff_layer_blend,
+                        eff_layer_blend_offset,
                     );
                     let shading = part.finish.shading.or(response.shading).unwrap_or_default();
                     let transmission=shading.transmission();
-                    let color = if part.imported {
+                    let piece_tint = piece_override
+                        .as_ref()
+                        .and_then(|o| o.tint)
+                        .map_or(Vec3::ONE, Vec3::from_array);
+                    let color = (if part.imported {
                         tint * Vec3::from_slice(&response.color[..3])
                     } else {
                         tint
-                    };
+                    }) * piece_tint;
                     // MASK multiplies material, vertex and texture alpha before
                     // thresholding. Keep the separate actor fade continuous.
                     let mask = part.imported && response.cutoff > 0. && !response.blend;
@@ -1286,13 +1336,18 @@ impl Planner {
                     } else {
                         response.cutoff
                     };
+                    let override_opacity = piece_override
+                        .as_ref()
+                        .and_then(|o| o.opacity)
+                        .unwrap_or(1.);
                     let opacity = state.opacity
                         * part.finish.color[3]
                         * if part.imported && !mask {
                             response.color[3]
                         } else {
                             1.
-                        };
+                        }
+                        * override_opacity;
                     if opacity <= 0. || cutoff > 1. {
                         continue;
                     }
@@ -1300,19 +1355,38 @@ impl Planner {
                     // shader what it is and how far it has faded in.
                     let strand = piece.tress == Some(Tress::Strands);
                     let cutoff = if strand { -part.tress.clamp(1. / 64., 1.) } else { cutoff };
-                    let glow = if part.rtt_slot.is_some() {
-                        tint * (if part.emission > 0. { part.emission } else { 1. }) * state.emission
-                    } else {
-                        (tint * Vec3::from_array(response.glow) + color * part.emission)
+                    let override_emission = piece_override
+                        .as_ref()
+                        .and_then(|o| o.emission)
+                        .unwrap_or(1.);
+                    let glow = if let Some(ec) = piece_override.as_ref().and_then(|o| o.emission_color) {
+                        Vec3::from_array(ec) * override_emission * state.emission
+                    } else if eff_rtt_slot.is_some() {
+                        tint * piece_tint
+                            * (if part.emission > 0. { part.emission } else { 1. })
                             * state.emission
+                            * override_emission
+                    } else {
+                        (tint * piece_tint * Vec3::from_array(response.glow) + color * part.emission)
+                            * state.emission
+                            * override_emission
                     };
+                    let uv_scale = piece_override
+                        .as_ref()
+                        .and_then(|o| o.uv_scale)
+                        .unwrap_or([1., 1.]);
+                    let uv_offset = piece_override
+                        .as_ref()
+                        .and_then(|o| o.uv_offset)
+                        .unwrap_or([0., 0.]);
+                    let uv_xform = vec4(uv_scale[0], uv_scale[1], uv_offset[0], uv_offset[1]);
                     let coverage = if cutoff > 0. || response.blend {
                         response.texture.and_then(|i| self.coverage.get(i as usize)).copied().unwrap_or(1.)
                     } else { 1. };
                     let coverage = coverage * (1. - transmission);
                     if part.gi && coverage > 0. && opacity > 0.45 && b.radius() > 0.015 {
-                        let emitted = if part.rtt_slot.is_some() {
-                            color * part.emission * state.emission
+                        let emitted = if eff_rtt_slot.is_some() {
+                            color * part.emission * state.emission * override_emission
                         } else {
                             glow * Vec3::from_array(response.emissive_average.unwrap_or([1.; 3]))
                         };
@@ -1410,7 +1484,7 @@ impl Planner {
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     if piece_visible {
                         self.demand.include(b, travel, opacity, response.texture,
-                            if part.rtt_slot.is_some() {
+                            if eff_rtt_slot.is_some() {
                                 None
                             } else {
                                 response.emissive_map.filter(|_| glow.max_element() > 0.)
@@ -1482,11 +1556,12 @@ impl Planner {
                             pack_tag_wetness(root.tag, response.wetness),
                             pack_joints_material(joints, mat_flags),
                             response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
-                            part.rtt_slot.map_or_else(
+                            eff_rtt_slot.map_or_else(
                                 || response.emissive_map.unwrap_or(NO_LAYER),
                                 |r| RTT_SLOT_BASE + r,
                             ) | meta,
                         ],
+                        uv_xform,
                     };
                     let (start, count) = if part.high {
                         let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
@@ -2544,6 +2619,43 @@ impl Visuals {
     }
 }
 
+/// Resolve per-piece `MaterialOverride` in priority order:
+/// `"*"` (actor-wide) -> `piece_index` (`"0"`, `"1"`, ...) -> `material_name` (exact glTF/model slot name).
+pub(crate) fn resolve_material_override(
+    map: &BTreeMap<String, world::MaterialOverride>,
+    piece_index: usize,
+    material_name: Option<&str>,
+) -> Option<world::MaterialOverride> {
+    if map.is_empty() {
+        return None;
+    }
+    let mut out: Option<world::MaterialOverride> = None;
+    let mut apply = |slot: &world::MaterialOverride| match &mut out {
+        Some(acc) => acc.merge(slot),
+        None => out = Some(slot.clone()),
+    };
+    if let Some(wild) = map.get("*") {
+        apply(wild);
+    }
+    let mut idx_buf = [0u8; 20];
+    let idx_str = {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(&mut idx_buf[..]);
+        let _ = write!(cursor, "{piece_index}");
+        let len = cursor.position() as usize;
+        std::str::from_utf8(&idx_buf[..len]).unwrap_or("")
+    };
+    if let Some(by_idx) = map.get(idx_str) {
+        apply(by_idx);
+    }
+    if let Some(name) = material_name
+        && let Some(by_name) = map.get(name)
+    {
+        apply(by_name);
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "visual_tests.rs"]
 mod tests;
@@ -2551,6 +2663,10 @@ mod tests;
 #[cfg(test)]
 #[path = "viewmodel_tests.rs"]
 mod viewmodel_tests;
+
+#[cfg(test)]
+#[path = "material_override_tests.rs"]
+mod material_override_tests;
 
 #[cfg(test)]
 mod strand_tests {

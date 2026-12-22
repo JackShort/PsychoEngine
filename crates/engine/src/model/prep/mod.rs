@@ -148,6 +148,7 @@ fn raw_piece(imported:&Imported, fine:bool, i:usize, lookup:&mut [u32]) -> RawPi
         node: part.node,
         skin: part.skin,
         material: part.material,
+        material_name: part.material_name.clone(),
         tress: part.tress,
     }
 }

@@ -1,16 +1,19 @@
-//! The animated pose a linked ragdoll starts from. A linked actor whose model
-//! carries a pose binding (`plugin.animation.bind`) is evaluated as the
-//! simulation's plugin host evaluates it, less plugin joint writes, so its
-//! bodies start on the bones it shows and move as they moved. Without a
-//! binding the bodies start from the skeleton's rest pose.
+//! Deterministic CPU skeletal evaluation for physics ragdolls, animated hit
+//! regions, and direct gameplay bone/socket queries. Any actor whose model
+//! carries a pose binding (`plugin.animation.bind`) is evaluated with the same
+//! clip, graph, layer, look, IK, FBIK, constraint, and ragdoll evaluator as
+//! presentation (less plugin joint writes).
+use super::hit_region::{self, ActorRegions, BoneTransform, PosedHitRegion};
+use super::{FrameQueries, Hit, Physics, PhysicsQuery, QueryFilter};
 use crate::visual::evaluator::{Key, Playback, Pose, Rig};
 use crate::visual::placement;
-use crate::{Presentation, Project, Result};
-use glam::Mat4;
+use crate::{Entity, Presentation, Project, Result, Stage, Terrain, valid_id};
+use glam::{Mat4, Quat, Vec3};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// One linked actor's model, checked when the stage is built.
+/// One linked ragdoll actor's model, checked when the stage is built.
 pub(crate) struct Model {
     rig: Rig,
     keys: Vec<Key>,
@@ -26,46 +29,84 @@ pub(crate) struct Model {
 
 impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Model").field("rigNodes", &self.rig.nodes.len()).field("nodes", &self.nodes).finish()
+        f.debug_struct("Model")
+            .field("rigNodes", &self.rig.nodes.len())
+            .field("nodes", &self.nodes)
+            .finish()
     }
 }
 
 pub(crate) type Models = BTreeMap<String, Arc<Model>>;
 
-/// Models for the linked actors that have a pose binding.
+/// Models for the linked ragdoll actors that have a pose binding.
 pub(crate) fn prepare(p: &Project) -> Result<Models> {
     let mut models = Models::new();
-    let Some(play) = p.game.play.as_ref() else { return Ok(models) };
+    let Some(play) = p.game.play.as_ref() else {
+        return Ok(models);
+    };
     let mut total = 0;
     for link in &play.physics.ragdolls {
         let fail = |e: String| format!("ragdolls.{}: {e}", link.actor);
-        let Some(entity) = p.by_id(&link.actor) else { continue };
-        let Some(visual) = entity.components.visual.as_ref() else { continue };
-        let Some(id) = visual.asset.as_deref() else { continue };
-        let Some(source) = p.assets.get(id) else { continue };
-        if source.settings.get(crate::plugins::simulation::bones::asset::FIELD).is_none() {
+        let Some(entity) = p.by_id(&link.actor) else {
+            continue;
+        };
+        let Some(visual) = entity.components.visual.as_ref() else {
+            continue;
+        };
+        let Some(id) = visual.asset.as_deref() else {
+            continue;
+        };
+        let Some(source) = p.assets.get(id) else {
+            continue;
+        };
+        if source
+            .settings
+            .get(crate::plugins::simulation::bones::asset::FIELD)
+            .is_none()
+        {
             continue;
         }
         let (rig, keys, correction) =
-            crate::plugins::simulation::bones::binding(source, &mut total).map_err(|e| fail(format!("model {id}: {e}")))?;
+            crate::plugins::simulation::bones::binding(source, &mut total)
+                .map_err(|e| fail(format!("model {id}: {e}")))?;
         let anchor = placement::Anchor::new(p, entity).map_err(fail)?;
         let direct = anchor.controller.as_deref() == Some(entity.id.as_str());
-        let fit = placement::fit(placement::local(Mat4::IDENTITY, visual), visual.size, correction.as_ref());
+        let fit = placement::fit(
+            placement::local(Mat4::IDENTITY, visual),
+            visual.size,
+            correction.as_ref(),
+        );
         if !fit.is_finite() {
             return Err(fail(format!("model {id} has a nonfinite placement")));
         }
         let clip = match visual.clip.as_deref() {
             Some(name) => Some(
-                rig.clips.iter().position(|c| c.name == name).ok_or_else(|| fail(format!("model {id} has no clip {name}")))?,
+                rig.clips
+                    .iter()
+                    .position(|c| c.name == name)
+                    .ok_or_else(|| fail(format!("model {id} has no clip {name}")))?,
             ),
             None => None,
         };
         let nodes = link
             .parts
             .iter()
-            .map(|part| rig.node_index(&part.node).ok_or_else(|| fail(format!("model {id} has no node {}", part.node))))
+            .map(|part| {
+                rig.node_index(&part.node)
+                    .ok_or_else(|| fail(format!("model {id} has no node {}", part.node)))
+            })
             .collect::<Result<Vec<_>>>()?;
-        let model = Model { rig, keys, anchor, direct, fit, clip, looping: visual.looping, speed: visual.speed, nodes };
+        let model = Model {
+            rig,
+            keys,
+            anchor,
+            direct,
+            fit,
+            clip,
+            looping: visual.looping,
+            speed: visual.speed,
+            nodes,
+        };
         models.insert(link.actor.clone(), Arc::new(model));
     }
     Ok(models)
@@ -74,7 +115,11 @@ pub(crate) fn prepare(p: &Project) -> Result<Models> {
 impl Model {
     /// World-space pose of each linked node, in link order, as the model is
     /// shown with these presentations at this tick.
-    pub(crate) fn bones(&self, poses: &BTreeMap<String, Presentation>, tick: u32) -> Result<Vec<super::ragdoll::BonePose>> {
+    pub(crate) fn bones(
+        &self,
+        poses: &BTreeMap<String, Presentation>,
+        tick: u32,
+    ) -> Result<Vec<super::ragdoll::BonePose>> {
         let source = self.anchor.controller.as_ref().and_then(|id| poses.get(id));
         let fallback = Presentation {
             visible: self.anchor.visible,
@@ -87,15 +132,30 @@ impl Model {
             None => self.anchor.fallback,
         };
         let model = parent * self.fit;
-        let (clip, animation, looping, _) =
-            placement::select(&self.rig, state, self.direct, source.is_some(), true, self.clip, self.looping);
+        let (clip, animation, looping, _) = placement::select(
+            &self.rig,
+            state,
+            self.direct,
+            source.is_some(),
+            true,
+            self.clip,
+            self.looping,
+        );
         let mut pose = Pose::default();
-        let playback = Playback { clip, animation, looping, seconds: state.seconds, speed: self.speed, model };
+        let playback = Playback {
+            clip,
+            animation,
+            looping,
+            seconds: state.seconds,
+            speed: self.speed,
+            model,
+        };
         self.rig.controlled(&self.keys, playback, &mut pose);
         self.nodes
             .iter()
             .map(|&n| {
-                let world = model * *pose.world.get(n).ok_or("the animated pose lacks a linked node")?;
+                let world =
+                    model * *pose.world.get(n).ok_or("the animated pose lacks a linked node")?;
                 let (_, rotation, translation) = world.to_scale_rotation_translation();
                 if !world.is_finite() || !rotation.is_finite() {
                     return Err("the animated pose of a linked node is not finite".into());
@@ -104,4 +164,709 @@ impl Model {
             })
             .collect()
     }
+}
+
+/// Decoded pose binding shared across all scene actors referencing the same model asset.
+struct BoundAsset {
+    rig: Rig,
+    keys: Vec<Key>,
+    correction: Option<[f32; 16]>,
+    sockets: Vec<bool>,
+}
+
+/// One scene actor with a bound single-rig model, ready for deterministic bone evaluation.
+struct ActorModel {
+    asset: Arc<BoundAsset>,
+    anchor: placement::Anchor,
+    direct: bool,
+    fit: Mat4,
+    clip: Option<usize>,
+    looping: bool,
+    speed: f32,
+    part_visible: bool,
+}
+
+#[derive(Clone)]
+enum HitRegionSource {
+    /// Bound skeletal rig: each entry in `nodes` matches `Link::regions` in order.
+    Rig {
+        actor: Arc<ActorModel>,
+        nodes: Vec<usize>,
+    },
+    /// Actor without a pose binding; all regions use `bone: "root"` under its world transform.
+    Root { anchor: placement::Anchor },
+}
+
+impl HitRegionSource {
+    fn anchor_visible(&self) -> bool {
+        match self {
+            Self::Rig { actor, .. } => actor.part_visible && actor.anchor.visible,
+            Self::Root { anchor } => anchor.visible,
+        }
+    }
+}
+
+/// Stage-level catalog of bound animated actors and hit-region bindings.
+#[derive(Clone, Default)]
+pub(crate) struct Catalog {
+    assets: BTreeMap<String, Arc<BoundAsset>>,
+    actors: BTreeMap<String, Arc<ActorModel>>,
+    hit_regions: BTreeMap<String, HitRegionSource>,
+}
+
+impl std::fmt::Debug for Catalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnimatedCatalog")
+            .field("assets", &self.assets.len())
+            .field("actors", &self.actors.len())
+            .field("hitRegions", &self.hit_regions.len())
+            .finish()
+    }
+}
+
+struct EvaluatedPose {
+    world: Vec<Mat4>,
+    visible: bool,
+}
+
+/// Per-tick cache of evaluated actor skeletons and posed hit regions.
+/// Shared across queries within one tick so firing many rays evaluates each
+/// animated skeleton once. Never serialized into checkpoints.
+#[derive(Default)]
+pub(crate) struct PoseCache {
+    poses: RefCell<BTreeMap<(String, u32), Arc<EvaluatedPose>>>,
+    regions: RefCell<BTreeMap<(String, u32), Arc<Vec<PosedHitRegion>>>>,
+    #[cfg(test)]
+    evals: std::cell::Cell<usize>,
+}
+
+impl PoseCache {
+    #[cfg(test)]
+    pub(crate) fn evaluations(&self) -> usize {
+        self.evals.get()
+    }
+}
+
+fn transform_mat(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> Mat4 {
+    Mat4::from_scale_rotation_translation(
+        Vec3::from_array(s),
+        Quat::from_array(q).normalize(),
+        Vec3::from_array(t),
+    )
+}
+
+fn anchor_from_entities(
+    by_id: &BTreeMap<&str, &Entity>,
+    terrain: &Terrain,
+    entity: &Entity,
+) -> Result<placement::Anchor> {
+    let mut relative = Mat4::IDENTITY;
+    let mut controller = None;
+    let mut ancestors = Vec::new();
+    let mut current = entity;
+    loop {
+        if ancestors.len() > 32 {
+            return Err("visual parent depth exceeds 32".into());
+        }
+        let c = &current.components;
+        if controller.is_none() && (c.driver.is_some() || c.body.is_some()) {
+            controller = Some(current.id.clone());
+        }
+        let t = &c.transform;
+        let mut pos = t.translation;
+        if current.parent.is_none() {
+            pos[1] += terrain.height(pos[0], pos[2]);
+        }
+        let local = transform_mat(pos, t.rotation, t.scale);
+        ancestors.push(local);
+        let Some(parent) = current.parent.as_deref() else {
+            break;
+        };
+        if controller.is_none() {
+            relative = local * relative;
+        }
+        current = *by_id.get(parent).ok_or("missing visual parent")?;
+    }
+    let fallback = ancestors.into_iter().rev().reduce(|a, b| a * b).unwrap();
+    if !fallback.is_finite() || !relative.is_finite() {
+        return Err("nonfinite model parent".into());
+    }
+    Ok(placement::Anchor {
+        controller,
+        relative,
+        fallback,
+        visible: entity.components.visual.as_ref().is_none_or(|v| v.visible),
+    })
+}
+
+fn load_bound_asset(
+    project: &Project,
+    id: &str,
+    cache: &mut BTreeMap<String, Arc<BoundAsset>>,
+    total: &mut usize,
+) -> Result<Option<Arc<BoundAsset>>> {
+    if let Some(existing) = cache.get(id) {
+        return Ok(Some(existing.clone()));
+    }
+    let Some(source) = project.assets.get(id) else {
+        return Ok(None);
+    };
+    if source
+        .settings
+        .get(crate::plugins::simulation::bones::asset::FIELD)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let (rig, keys, correction) =
+        crate::plugins::simulation::bones::binding(source, total)?;
+    let sockets = rig
+        .nodes
+        .iter()
+        .map(|n| n.matrix.is_some() && n.parent.is_some() && n.name.starts_with("socket."))
+        .collect();
+    let bound = Arc::new(BoundAsset {
+        rig,
+        keys,
+        correction,
+        sockets,
+    });
+    cache.insert(id.to_owned(), bound.clone());
+    Ok(Some(bound))
+}
+
+impl Catalog {
+    /// Prepare bound animated actors and hit-region bindings for a project stage.
+    pub(crate) fn prepare(p: &Project) -> Result<Self> {
+        Self::prepare_with_cache(p, &p.scene.entities, p.game.terrain(), BTreeMap::new())
+    }
+
+    /// Refresh actor and hit-region bindings after a streamed region shift,
+    /// reusing already-decoded model rigs from the previous stage.
+    pub(crate) fn refresh_stream(
+        &self,
+        source: &Project,
+        entities: &[Entity],
+        terrain: &Terrain,
+    ) -> Result<Self> {
+        Self::prepare_with_cache(source, entities, terrain, self.assets.clone())
+    }
+
+    fn prepare_with_cache(
+        project: &Project,
+        entities: &[Entity],
+        terrain: &Terrain,
+        mut assets: BTreeMap<String, Arc<BoundAsset>>,
+    ) -> Result<Self> {
+        let by_id: BTreeMap<&str, &Entity> =
+            entities.iter().map(|e| (e.id.as_str(), e)).collect();
+        let mut actors = BTreeMap::new();
+        let mut hit_regions = BTreeMap::new();
+        let mut total = 0usize;
+
+        // 1. Strictly prepare every configured hit-region link whose actor is in this entity set.
+        let links: &[hit_region::Link] = project
+            .game
+            .play
+            .as_ref()
+            .map_or(&[], |play| play.physics.hit_regions.as_slice());
+        let mut linked_actors = std::collections::BTreeSet::new();
+        for link in links {
+            linked_actors.insert(link.actor.as_str());
+            let fail = |e: String| format!("hitRegions.{}: {e}", link.actor);
+            let Some(&entity) = by_id.get(link.actor.as_str()) else {
+                continue;
+            };
+            let bound_visual = entity
+                .components
+                .visual
+                .as_ref()
+                .and_then(|v| v.asset.as_deref().map(|id| (v, id)));
+            let loaded = match bound_visual {
+                Some((visual, id)) => match load_bound_asset(project, id, &mut assets, &mut total) {
+                    Ok(Some(asset)) => Some((visual, id, asset)),
+                    Ok(None) => None,
+                    Err(e) => return Err(fail(format!("model {id}: {e}"))),
+                },
+                None => None,
+            };
+            if let Some((visual, id, asset)) = loaded {
+                let anchor = anchor_from_entities(&by_id, terrain, entity).map_err(&fail)?;
+                let direct = anchor.controller.as_deref() == Some(entity.id.as_str());
+                let fit = placement::fit(
+                    placement::local(Mat4::IDENTITY, visual),
+                    visual.size,
+                    asset.correction.as_ref(),
+                );
+                if !fit.is_finite() {
+                    return Err(fail(format!("model {id} has a nonfinite placement")));
+                }
+                let clip = match visual.clip.as_deref() {
+                    Some(name) => Some(
+                        asset
+                            .rig
+                            .clips
+                            .iter()
+                            .position(|c| c.name == name)
+                            .ok_or_else(|| fail(format!("model {id} has no clip {name}")))?,
+                    ),
+                    None => None,
+                };
+                let nodes = link
+                    .regions
+                    .iter()
+                    .map(|r| {
+                        asset
+                            .rig
+                            .node_index(&r.bone)
+                            .ok_or_else(|| fail(format!("model {id} has no bone {}", r.bone)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let actor_model = Arc::new(ActorModel {
+                    asset,
+                    anchor,
+                    direct,
+                    fit,
+                    clip,
+                    looping: visual.looping,
+                    speed: visual.speed,
+                    part_visible: visual.opacity > 0.,
+                });
+                actors.insert(link.actor.clone(), actor_model.clone());
+                hit_regions.insert(
+                    link.actor.clone(),
+                    HitRegionSource::Rig {
+                        actor: actor_model,
+                        nodes,
+                    },
+                );
+            } else {
+                // Unbound actor: allow root-mounted hit regions with `bone == "root"`.
+                for region in &link.regions {
+                    if region.bone != "root" {
+                        return Err(fail(format!(
+                            "bone {:?} requires a pose binding (run plugin.animation.bind on the actor's model) or use bone \"root\"",
+                            region.bone
+                        )));
+                    }
+                }
+                let anchor = anchor_from_entities(&by_id, terrain, entity).map_err(&fail)?;
+                hit_regions.insert(link.actor.clone(), HitRegionSource::Root { anchor });
+            }
+        }
+
+        // 2. Prepare all other scene actors carrying a valid single-rig pose binding
+        //    so `{ type: "bone", actor, bone }` works on any bound animated actor.
+        for entity in entities {
+            if linked_actors.contains(entity.id.as_str()) {
+                continue;
+            }
+            let Some(visual) = entity.components.visual.as_ref() else {
+                continue;
+            };
+            let Some(id) = visual.asset.as_deref() else {
+                continue;
+            };
+            let Some(source) = project.assets.get(id) else {
+                continue;
+            };
+            if source.format == "actor"
+                || source
+                    .settings
+                    .get(crate::plugins::simulation::bones::asset::FIELD)
+                    .is_none()
+            {
+                continue;
+            }
+            let Ok(Some(asset)) = load_bound_asset(project, id, &mut assets, &mut total) else {
+                continue;
+            };
+            let Ok(anchor) = anchor_from_entities(&by_id, terrain, entity) else {
+                continue;
+            };
+            let direct = anchor.controller.as_deref() == Some(entity.id.as_str());
+            let fit = placement::fit(
+                placement::local(Mat4::IDENTITY, visual),
+                visual.size,
+                asset.correction.as_ref(),
+            );
+            if !fit.is_finite() {
+                continue;
+            }
+            let clip = visual
+                .clip
+                .as_deref()
+                .and_then(|name| asset.rig.clips.iter().position(|c| c.name == name));
+            actors.insert(
+                entity.id.clone(),
+                Arc::new(ActorModel {
+                    asset,
+                    anchor,
+                    direct,
+                    fit,
+                    clip,
+                    looping: visual.looping,
+                    speed: visual.speed,
+                    part_visible: visual.opacity > 0.,
+                }),
+            );
+        }
+
+        Ok(Self {
+            assets,
+            actors,
+            hit_regions,
+        })
+    }
+
+    fn eval_actor(
+        actor_id: &str,
+        model: &ActorModel,
+        poses: &BTreeMap<String, Presentation>,
+        tick: u32,
+        cache: &PoseCache,
+    ) -> Result<Arc<EvaluatedPose>> {
+        if let Some(hit) = cache
+            .poses
+            .borrow()
+            .get(&(actor_id.to_owned(), tick))
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let source = model
+            .anchor
+            .controller
+            .as_ref()
+            .and_then(|id| poses.get(id));
+        let driven = source.is_some();
+        let fallback = Presentation {
+            visible: model.anchor.visible,
+            seconds: tick as f32 / crate::HZ as f32,
+            ..Default::default()
+        };
+        let state = source.unwrap_or(&fallback);
+        let parent = if driven {
+            placement::driven(state, model.anchor.relative)
+        } else {
+            model.anchor.fallback
+        };
+        let model_mat = parent * model.fit;
+        let (clip, animation, looping, _) = placement::select(
+            &model.asset.rig,
+            state,
+            model.direct,
+            driven,
+            true,
+            model.clip,
+            model.looping,
+        );
+        let mut pose = Pose::default();
+        let playback = Playback {
+            clip,
+            animation,
+            looping,
+            seconds: state.seconds,
+            speed: model.speed,
+            model: model_mat,
+        };
+        model
+            .asset
+            .rig
+            .controlled(&model.asset.keys, playback, &mut pose);
+        #[cfg(test)]
+        cache.evals.set(cache.evals.get() + 1);
+        let mut world = pose.world;
+        for m in &mut world {
+            *m = model_mat * *m;
+            if !m.is_finite() {
+                return Err("animated transform produced a nonfinite bone matrix".into());
+            }
+        }
+        let visible = model.part_visible
+            && state.visible
+            && (model.direct || model.anchor.visible)
+            && state.opacity > 0.;
+        let evaluated = Arc::new(EvaluatedPose { world, visible });
+        cache
+            .poses
+            .borrow_mut()
+            .insert((actor_id.to_owned(), tick), evaluated.clone());
+        Ok(evaluated)
+    }
+
+    /// World-space transform of a single rig bone or socket on any bound actor.
+    pub(crate) fn bone_world(
+        &self,
+        physics: &Physics,
+        poses: &BTreeMap<String, Presentation>,
+        tick: u32,
+        cache: &PoseCache,
+        actor_id: &str,
+        bone_name: &str,
+    ) -> Result<Option<BoneTransform>> {
+        if !valid_id(actor_id) {
+            return Err(format!("bone query requires a valid actor ID, got {actor_id:?}"));
+        }
+        if !hit_region::valid_bone_name(bone_name) {
+            return Err(format!(
+                "bone query requires a non-empty bone name up to {} bytes",
+                hit_region::MAX_BONE_LEN
+            ));
+        }
+        let Some(model) = self.actors.get(actor_id) else {
+            return Ok(None);
+        };
+        let Some(node_idx) = model.asset.rig.node_index(bone_name) else {
+            return Ok(None);
+        };
+        let evaluated = Self::eval_actor(actor_id, model, poses, tick, cache)?;
+        let world = *evaluated
+            .world
+            .get(node_idx)
+            .ok_or("the animated pose lacks the requested bone")?;
+        let (translation, rotation) = world_pose(world)?;
+        let matrix = world.to_cols_array().map(super::zero);
+        let body_enabled = model
+            .anchor
+            .controller
+            .as_deref()
+            .and_then(|id| physics.pose(id))
+            .is_none_or(|p| p.enabled);
+        let visible = evaluated.visible && body_enabled;
+        let socket = model.asset.sockets.get(node_idx).copied().unwrap_or(false);
+        Ok(Some(BoneTransform {
+            translation,
+            rotation,
+            matrix,
+            visible,
+            socket,
+        }))
+    }
+
+    /// Evaluate and cache all world-space hit regions for one linked actor at `tick`.
+    pub(crate) fn actor_hit_regions(
+        &self,
+        physics: &Physics,
+        poses: &BTreeMap<String, Presentation>,
+        tick: u32,
+        cache: &PoseCache,
+        link: &hit_region::Link,
+    ) -> Result<Option<Arc<Vec<PosedHitRegion>>>> {
+        if let Some(hit) = cache
+            .regions
+            .borrow()
+            .get(&(link.actor.clone(), tick))
+            .cloned()
+        {
+            return Ok(Some(hit));
+        }
+        let Some(source) = self.hit_regions.get(&link.actor) else {
+            return Ok(None);
+        };
+        let body_surface = physics
+            .body(&link.actor)
+            .and_then(|b| b.surface.as_deref());
+        let mut out = Vec::with_capacity(link.regions.len());
+        match source {
+            HitRegionSource::Rig { actor, nodes } => {
+                let evaluated = Self::eval_actor(&link.actor, actor, poses, tick, cache)?;
+                for (region, &node_idx) in link.regions.iter().zip(nodes) {
+                    let world = *evaluated
+                        .world
+                        .get(node_idx)
+                        .ok_or("the animated pose lacks a linked hit-region bone")?;
+                    let (bone_t, bone_r) = world_pose(world)?;
+                    let (translation, rotation) =
+                        compose_region_pose(bone_t, bone_r, region.offset, region.rotation);
+                    out.push(PosedHitRegion {
+                        name: region.name.clone(),
+                        bone: region.bone.clone(),
+                        surface: region
+                            .surface
+                            .as_deref()
+                            .or(link.surface.as_deref())
+                            .or(body_surface)
+                            .map(str::to_owned),
+                        layer: region.layer.unwrap_or(link.layer),
+                        translation,
+                        rotation,
+                        shape: region.shape.clone(),
+                    });
+                }
+            }
+            HitRegionSource::Root { anchor } => {
+                let state = anchor.controller.as_ref().and_then(|id| poses.get(id));
+                let parent = match state {
+                    Some(p) => placement::driven(p, anchor.relative),
+                    None => anchor.fallback,
+                };
+                let (root_t, root_r) = world_pose(parent)?;
+                for region in &link.regions {
+                    let (translation, rotation) =
+                        compose_region_pose(root_t, root_r, region.offset, region.rotation);
+                    out.push(PosedHitRegion {
+                        name: region.name.clone(),
+                        bone: region.bone.clone(),
+                        surface: region
+                            .surface
+                            .as_deref()
+                            .or(link.surface.as_deref())
+                            .or(body_surface)
+                            .map(str::to_owned),
+                        layer: region.layer.unwrap_or(link.layer),
+                        translation,
+                        rotation,
+                        shape: region.shape.clone(),
+                    });
+                }
+            }
+        }
+        let shared = Arc::new(out);
+        cache
+            .regions
+            .borrow_mut()
+            .insert((link.actor.clone(), tick), shared.clone());
+        Ok(Some(shared))
+    }
+
+    /// Collect posed hit regions for every active (visible, enabled, non-ignored,
+    /// mask-matching) linked actor for a physical query.
+    pub(crate) fn active_hit_regions(
+        &self,
+        physics: &Physics,
+        poses: &BTreeMap<String, Presentation>,
+        tick: u32,
+        cache: &PoseCache,
+        filter: &QueryFilter,
+    ) -> Result<Vec<ActorRegions>> {
+        if !filter.hit_regions || filter.layer == 0 || physics.config().hit_regions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut active = Vec::new();
+        for link in &physics.config().hit_regions {
+            if filter.ignore.as_deref() == Some(link.actor.as_str()) {
+                continue;
+            }
+            if physics.pose(&link.actor).is_some_and(|p| !p.enabled) {
+                continue;
+            }
+            let visible = match poses.get(&link.actor) {
+                Some(p) => p.visible,
+                None => self
+                    .hit_regions
+                    .get(&link.actor)
+                    .is_some_and(HitRegionSource::anchor_visible),
+            };
+            if !visible {
+                continue;
+            }
+            if !link
+                .regions
+                .iter()
+                .any(|r| r.layer.unwrap_or(link.layer) & filter.mask != 0)
+            {
+                continue;
+            }
+            if let Some(regions) = self.actor_hit_regions(physics, poses, tick, cache, link)? {
+                active.push(ActorRegions {
+                    actor: link.actor.clone(),
+                    replace_body: link.replace_body,
+                    regions,
+                });
+            }
+        }
+        Ok(active)
+    }
+}
+
+fn world_pose(world: Mat4) -> Result<([f32; 3], [f32; 4])> {
+    if !world.is_finite() {
+        return Err("the animated pose of a linked node is not finite".into());
+    }
+    let (_, rotation, translation) = world.to_scale_rotation_translation();
+    if !rotation.is_finite() || rotation.length_squared() <= 1e-8 || !translation.is_finite() {
+        return Err("the animated pose of a linked node is not finite".into());
+    }
+    Ok((
+        translation.to_array().map(super::zero),
+        rotation.normalize().to_array().map(super::zero),
+    ))
+}
+
+fn compose_region_pose(
+    bone_translation: [f32; 3],
+    bone_rotation: [f32; 4],
+    offset: [f32; 3],
+    rotation: [f32; 4],
+) -> ([f32; 3], [f32; 4]) {
+    let bp = super::vec(bone_translation);
+    let bq = super::quat(bone_rotation);
+    let p = bp + bq * super::vec(offset);
+    let q = (bq * super::quat(rotation)).normalize();
+    (
+        super::arr(p),
+        q.to_array().map(|x| super::zero(x as f32)),
+    )
+}
+
+/// Shared entry point for `{ type: "bone", actor, bone }` across SDK, world queries, and host tools.
+pub(crate) fn query_bone(
+    stage: &Stage,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+    tick: u32,
+    cache: &PoseCache,
+    actor: &str,
+    bone: &str,
+) -> Result<Option<BoneTransform>> {
+    let catalog = stage.animated_models.as_ref().map_err(Clone::clone)?;
+    catalog.bone_world(physics, poses, tick, cache, actor, bone)
+}
+
+/// Shared entry point for `{ type: "hitRegions", actor }` across SDK, world queries, and host tools.
+pub(crate) fn query_hit_regions(
+    stage: &Stage,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+    tick: u32,
+    cache: &PoseCache,
+    actor: &str,
+) -> Result<Vec<PosedHitRegion>> {
+    if !valid_id(actor) {
+        return Err(format!(
+            "hitRegions query requires a valid actor ID, got {actor:?}"
+        ));
+    }
+    let catalog = stage.animated_models.as_ref().map_err(Clone::clone)?;
+    let Some(link) = physics
+        .config()
+        .hit_regions
+        .iter()
+        .find(|l| l.actor == actor)
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(catalog
+        .actor_hit_regions(physics, poses, tick, cache, link)?
+        .map_or_else(Vec::new, |r| (*r).clone()))
+}
+
+/// Shared entry point for ray/sweep/overlap physics queries with optional animated hit regions.
+pub(crate) fn query_physics(
+    stage: &Stage,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+    tick: u32,
+    frame_cache: &FrameQueries,
+    pose_cache: &PoseCache,
+    query: &PhysicsQuery,
+) -> Result<Vec<Hit>> {
+    let filter = query.filter();
+    if !filter.hit_regions || physics.config().hit_regions.is_empty() {
+        return frame_cache.cast(physics, &stage.terrain, query);
+    }
+    let catalog = stage.animated_models.as_ref().map_err(Clone::clone)?;
+    let active = catalog.active_hit_regions(physics, poses, tick, pose_cache, filter)?;
+    frame_cache.cast_with_hit_regions(physics, &stage.terrain, query, &active)
 }

@@ -579,6 +579,7 @@ struct Network<'a> {
 #[derive(Clone)]
 struct Look {
     finish: Finish,
+    material_name: Option<String>,
     uv: Option<(Vec2, Vec2)>,
     varname: Option<String>,
     /// No surface shader: the display color shows through.
@@ -1379,6 +1380,7 @@ impl<'a> Scene<'a> {
         let finish = maps.cook(source, finish, settings, &id, base)?;
         let look = Look {
             finish,
+            material_name: prim.is_some().then(|| id.clone()),
             uv: network.uv,
             varname: network.varname,
             plain,
@@ -1931,6 +1933,7 @@ impl<'a> Scene<'a> {
                 node: Some(item.node),
                 skin,
                 material: look.finish,
+                material_name: look.material_name.clone(),
             })?;
         }
         Ok(())

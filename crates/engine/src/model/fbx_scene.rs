@@ -479,7 +479,7 @@ fn mesh(
     mesh: &f::Mesh,
     index: usize,
     skin: Option<usize>,
-    materials: &[Finish],
+    materials: &[(Finish, Option<String>)],
 ) -> Result<()> {
     ensure!(
         mesh.max_face_triangles <= 16_384
@@ -513,10 +513,11 @@ fn mesh(
         }
     }
     for (slot, corners) in groups {
-        let material = *materials
+        let (material, material_name) = materials
             .get(slot)
             .or_else(|| materials.first())
             .context("missing FBX material")?;
+        let material = *material;
         let mut remap = HashMap::new();
         let mut vertices = vec![];
         let mut origins = Vec::new();
@@ -596,6 +597,7 @@ fn mesh(
             node: Some(index),
             skin,
             material,
+            material_name: material_name.clone(),
         })?;
     }
     Ok(())
@@ -644,13 +646,17 @@ impl Source {
             for i in 0..node.materials.len().max(1) {
                 let mat = node.materials.get(i).map(|m| &**m);
                 let key = mat.map(|m| m.element.typed_id);
+                let mat_name = mat
+                    .map(|m| m.element.name.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 if let Some(m) = mats.get(&key) {
-                    materials.push(*m);
+                    materials.push((*m, mat_name));
                     continue;
                 }
                 let finish = material(self, mat, scene.materials.len() > 1, files, file, settings)?;
                 mats.insert(key, finish);
-                materials.push(finish);
+                materials.push((finish, mat_name));
             }
             let slot = if let Some(d) = geometry.skin_deformers.first() {
                 let id = d.element.typed_id;

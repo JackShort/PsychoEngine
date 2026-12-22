@@ -240,6 +240,7 @@ impl<'a> Tracer<'a> {
                 terrain: true,
                 layer: self.config.layer,
                 mask: self.config.mask,
+                hit_regions: false,
             },
         };
         let index = self.index.get_or_insert_with(|| self.physics.query_index());

@@ -14,6 +14,7 @@ pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeD
 pub use seats::{SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
 pub use xr::{ReferenceSpace,XrController,XrHand,XrPose,XrState};
+pub use crate::visual::{MaterialOverride,MaterialOverridePatch,MAX_MATERIAL_OVERRIDES_PER_ACTOR};
 
 fn all_sections()->u32{u32::MAX}
 fn is_all_sections(v:&u32)->bool{*v==u32::MAX}
@@ -111,9 +112,10 @@ pub struct Presentation{
  #[serde(default,skip_serializing_if="Option::is_none")] pub wetness_direct:Option<bool>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend:Option<f32>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend_offset:Option<f32>,
+ #[serde(default,skip_serializing_if="BTreeMap::is_empty")] pub materials:BTreeMap<String,MaterialOverride>,
 }
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:BTreeMap::new()}}
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
@@ -447,6 +449,8 @@ pub struct Stage{
     pub gpu_passes:std::collections::BTreeSet<String>,
     /// Evaluable models of the actors linked to physics ragdolls.
     pub(crate) ragdoll_models:Result<crate::physics::animated::Models>,
+    /// Evaluable bound models for animated hit regions and bone/socket queries.
+    pub(crate) animated_models:Result<crate::physics::animated::Catalog>,
 }
 impl Stage{
     pub fn from_project(p:&Project)->Self{
@@ -470,7 +474,7 @@ impl Stage{
         let has_gpu=p.game.gpu.is_some();
         let gpu_materials=p.game.gpu.as_ref().map(|g|g.materials.iter().map(|m|m.id.clone()).collect()).unwrap_or_default();
         let gpu_passes=p.game.gpu.as_ref().map(|g|g.passes.iter().map(|p|p.id.clone()).collect()).unwrap_or_default();
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),world_emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p)}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),world_emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -506,6 +510,10 @@ impl Stage{
                 &hierarchy,
             )
         });
+        let animated_models = match &self.animated_models {
+            Ok(prev) => prev.refresh_stream(source, entities, &terrain),
+            Err(_) => crate::physics::animated::Catalog::default().refresh_stream(source, entities, &terrain),
+        };
         self.actors = actors;
         self.actor_tags = actor_tags;
         self.hierarchy = hierarchy;
@@ -513,6 +521,7 @@ impl Stage{
         self.plan = plan;
         self.terrain = terrain;
         self.walk = walk;
+        self.animated_models = animated_models;
     }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
@@ -726,6 +735,7 @@ struct Change{
     #[serde(default,deserialize_with="deserialize_nullable")]wetness_direct:Option<Option<bool>>,
     #[serde(default,deserialize_with="deserialize_nullable")]layer_blend:Option<Option<f32>>,
     #[serde(default,deserialize_with="deserialize_nullable")]layer_blend_offset:Option<Option<f32>>,
+    materials:Option<BTreeMap<String,Option<MaterialOverridePatch>>>,
     enabled:Option<bool>,snap:bool,
     #[serde(default,deserialize_with="deserialize_opt_frame")]
     frame:Option<Option<String>>,
@@ -785,6 +795,7 @@ impl Presentation{
             wetness:opt_lerp(old.wetness,self.wetness),
             layer_blend:opt_lerp(old.layer_blend,self.layer_blend),
             layer_blend_offset:opt_lerp(old.layer_blend_offset,self.layer_blend_offset),
+            materials:crate::visual::interpolate_material_overrides(&self.materials,&old.materials,t),
             ..self.clone()}
     }
     fn validate(&self)->Result<()>{
@@ -800,6 +811,7 @@ impl Presentation{
             !(0.999..=1.001).contains(&Quat::from_array(self.rotation).length_squared())||self.clip.as_ref().is_some_and(|s| s.len()>160){
             return Err("invalid dynamic transform, material or animation value".into())
         }
+        crate::visual::validate_material_overrides(&self.materials)?;
         Ok(())
     }
 }
@@ -824,6 +836,7 @@ fn apply_visual_material(pose:&mut Presentation,c:&Change)->Result<()>{
 impl Arcade{
     pub fn start(p:&Project,stage:&Stage,config:&Play)->Result<Self>{
         config.validate()?;
+        if !config.physics.hit_regions.is_empty(){stage.animated_models.as_ref().map_err(Clone::clone)?;}
         let extensions=stage.plugins.as_ref().map_err(Clone::clone)?.initialize(p)?;
         let navigation=stage.walk.as_ref().map_err(Clone::clone)?.as_ref().map(|_|crate::navigation::walk::Agents::default());
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
@@ -1023,6 +1036,23 @@ impl Arcade{
         view["camera"]=json!(&self.camera);
         if let Some(level)=&self.level{view["level"]=level.summary()}
         view
+    }
+    /// Run a physics ray, sweep, or overlap query against committed bodies,
+    /// terrain, and (when `filter.hitRegions` is true) animated hit regions.
+    pub fn query_physics(&self,stage:&Stage,tick:u32,query:&PhysicsQuery)->Result<Vec<physics::Hit>>{
+        let frame_cache=physics::FrameQueries::default();
+        let pose_cache=physics::animated::PoseCache::default();
+        physics::animated::query_physics(stage,&self.physics,&self.poses,tick,&frame_cache,&pose_cache,query)
+    }
+    /// Sample a single bound rig bone or socket in current world space.
+    pub fn query_bone(&self,stage:&Stage,tick:u32,actor:&str,bone:&str)->Result<Option<physics::hit_region::BoneTransform>>{
+        let pose_cache=physics::animated::PoseCache::default();
+        physics::animated::query_bone(stage,&self.physics,&self.poses,tick,&pose_cache,actor,bone)
+    }
+    /// Sample an actor's animated hit regions in current world space.
+    pub fn query_hit_regions(&self,stage:&Stage,tick:u32,actor:&str)->Result<Vec<physics::hit_region::PosedHitRegion>>{
+        let pose_cache=physics::animated::PoseCache::default();
+        physics::animated::query_hit_regions(stage,&self.physics,&self.poses,tick,&pose_cache,actor)
     }
     pub fn actor(&self,key:&str)->Option<Value>{
         let mut actor=self.raw_actor(key)?;
@@ -1302,6 +1332,7 @@ impl Arcade{
         let pose=self.poses.get_mut(id).ok_or_else(||format!("unknown driver {id}"))?;
         if let Some(v)=c.tint{pose.tint=v}
         apply_visual_material(pose,&c)?;
+        if let Some(edits)=c.materials{crate::visual::apply_material_edits(&mut pose.materials,edits)?}
         if let Some(v)=c.light{pose.light.as_mut().ok_or("missing Light component")?.edit(v)?}
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
@@ -1403,6 +1434,7 @@ impl Arcade{
         if let Some(v)=c.scale{pose.scale=v}
         if let Some(v)=c.tint{pose.tint=v}
         apply_visual_material(pose,&c)?;
+        if let Some(edits)=c.materials{crate::visual::apply_material_edits(&mut pose.materials,edits)?}
         if let Some(v)=c.light{pose.light.as_mut().ok_or("missing Light component")?.edit(v)?}
         if let Some(v)=c.emitter{pose.emitter.as_mut().ok_or("missing Emitter component")?.edit(v)?}
         pose.animate(c.clip,c.seconds,c.animation)?;
@@ -1708,6 +1740,14 @@ impl State{
         let providers=crate::plugins::simulation::providers::Budget::default();
         let cache=crate::physics::FrameQueries::default();
         cache.expect(changes.queries.len());
+        let pose_cache=crate::physics::animated::PoseCache::default();
+        let pose_tick=tick.saturating_sub(1);
+        #[derive(Deserialize)]
+        #[serde(tag="type",rename_all="camelCase",deny_unknown_fields)]
+        enum PoseQuery{
+            Bone{actor:String,bone:String},
+            HitRegions{actor:String},
+        }
         for(key,query)in changes.queries{
             if !valid_id(&key){return Err("query needs a stable key".into())}
             let value=if matches!(query["type"].as_str(),Some("route"|"routeCheck")){
@@ -1721,9 +1761,25 @@ impl State{
                 let sample=water.sample(stage,&game.physics,tick,&query,game.water_provider(stage,tick-1,self.seed,&providers))?;
                 results+=usize::from(!sample.is_null());
                 sample
+            }else if matches!(query["type"].as_str(),Some("bone"|"hitRegions")){
+                match serde_json::from_value::<PoseQuery>(query).map_err(|e|format!("queries.{key}: {e}"))?{
+                    PoseQuery::Bone{actor,bone}=>{
+                        let sample=physics::animated::query_bone(stage,&game.physics,&game.poses,pose_tick,&pose_cache,&actor,&bone)
+                            .map_err(|e|format!("queries.{key}: {e}"))?;
+                        results+=usize::from(sample.is_some());
+                        json!(sample)
+                    }
+                    PoseQuery::HitRegions{actor}=>{
+                        let list=physics::animated::query_hit_regions(stage,&game.physics,&game.poses,pose_tick,&pose_cache,&actor)
+                            .map_err(|e|format!("queries.{key}: {e}"))?;
+                        results+=list.len();
+                        json!(list)
+                    }
+                }
             }else{
                 let query:PhysicsQuery=serde_json::from_value(query).map_err(|e|format!("queries.{key}: {e}"))?;
-                let list=cache.cast(&game.physics,&stage.terrain,&query)?;
+                let list=physics::animated::query_physics(stage,&game.physics,&game.poses,pose_tick,&cache,&pose_cache,&query)
+                    .map_err(|e|format!("queries.{key}: {e}"))?;
                 results+=list.len();json!(list)
             };
             if results>512{return Err("more than 512 hits in a single tick".into())}

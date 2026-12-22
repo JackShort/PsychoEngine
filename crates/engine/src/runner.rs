@@ -388,7 +388,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         if op=="water.query"{return crate::water::live(&run,a)}
         if op=="physics.query"{
             let query:world::physics::PhysicsQuery=serde_json::from_value(a["query"].clone())?;
-            return Ok(json!({"tick":tick,"hits":game.physics.query(&stage.terrain,&query).map_err(anyhow::Error::msg)?}))
+            return Ok(json!({"tick":tick,"hits":game.query_physics(stage,tick,&query).map_err(anyhow::Error::msg)?}))
         }
         if op=="play.inspect"{
             let mut sight=vec![];

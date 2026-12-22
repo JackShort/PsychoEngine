@@ -62,6 +62,7 @@ impl Meter {
 pub(super) struct Reservation {
     pub queries: usize,
     pub cache: FrameQueries,
+    pub poses: crate::physics::animated::PoseCache,
     pub extensions: Budget,
     pub providers: crate::plugins::simulation::providers::Budget,
 }
@@ -286,6 +287,8 @@ enum Extra {
     Terrain { point: [f32; 2] },
     Atmosphere { point: [f32; 3], to: Option<[f32; 3]> },
     PreviewMove { actor: String, value: CharacterMove },
+    Bone { actor: String, bone: String },
+    HitRegions { actor: String },
 }
 
 impl Scene {
@@ -324,12 +327,13 @@ impl Scene {
         if !self.access.transforms {
             return Err("scene() requires Transform read access".into());
         }
-        if !self.access.bodies && !matches!(kind,"terrain"|"atmosphere") {
+        if !self.access.bodies && !matches!(kind,"terrain"|"atmosphere"|"bone") {
             return Err("scene() requires Body read access".into());
         }
         let terrain = &stage.terrain;
+        let pose_tick = self.tick.saturating_sub(1);
         match kind {
-            "terrain" | "atmosphere" | "previewMove" => match crate::parse_json_value::<Extra>(request)
+            "terrain" | "atmosphere" | "previewMove" | "bone" | "hitRegions" => match crate::parse_json_value::<Extra>(request)
                 .map_err(|e| e.to_string())?
             {
                 Extra::Atmosphere { point, to } => {
@@ -362,6 +366,30 @@ impl Scene {
                     )?;
                     self.count_hits(movement.hits.len())?;
                     Ok(json!(movement))
+                }
+                Extra::Bone { actor, bone } => {
+                    let sample = crate::physics::animated::query_bone(
+                        stage,
+                        &self.physics,
+                        &self.poses,
+                        pose_tick,
+                        &self.reservation.poses,
+                        &actor,
+                        &bone,
+                    )?;
+                    Ok(json!(sample))
+                }
+                Extra::HitRegions { actor } => {
+                    let regions = crate::physics::animated::query_hit_regions(
+                        stage,
+                        &self.physics,
+                        &self.poses,
+                        pose_tick,
+                        &self.reservation.poses,
+                        &actor,
+                    )?;
+                    self.count_hits(regions.len())?;
+                    Ok(json!(regions))
                 }
             },
             "water" => {
@@ -414,7 +442,15 @@ impl Scene {
             _ => {
                 let q: PhysicsQuery =
                     crate::parse_json_value(request).map_err(|e| format!("scene query: {e}"))?;
-                let hits = self.reservation.cache.cast(&self.physics, terrain, &q)?;
+                let hits = crate::physics::animated::query_physics(
+                    stage,
+                    &self.physics,
+                    &self.poses,
+                    pose_tick,
+                    &self.reservation.cache,
+                    &self.reservation.poses,
+                    &q,
+                )?;
                 self.count_hits(hits.len())?;
                 Ok(json!(hits))
             }

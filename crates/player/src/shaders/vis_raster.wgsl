@@ -41,6 +41,7 @@ struct ModelInstance {
     glow: vec4f,
     response: vec4f,
     refs: vec4u,
+    uv_xform: vec4f,
 }
 struct ModelJoint {
     current: mat4x4f,
@@ -393,10 +394,11 @@ fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
     let n2 = transform_normal(m2, v2.norm.xyz);
     let n = normalize(n0 * b.x + n1 * b.y + n2 * b.z + vec3f(0., 1e-20, 0.));
 
-    let repeat = instance.response.z;
-    let uv0 = v0.uv * repeat;
-    let uv1 = v1.uv * repeat;
-    let uv2 = v2.uv * repeat;
+    let uv_scale = instance.response.z * instance.uv_xform.xy;
+    let uv_offset = instance.uv_xform.zw;
+    let uv0 = v0.uv * uv_scale + uv_offset;
+    let uv1 = v1.uv * uv_scale + uv_offset;
+    let uv2 = v2.uv * uv_scale + uv_offset;
     let uv = uv0 * b.x + uv1 * b.y + uv2 * b.z;
     let duv_dx = uv0 * db_dx.x + uv1 * db_dx.y + uv2 * db_dx.z;
     let duv_dy = uv0 * db_dy.x + uv1 * db_dy.y + uv2 * db_dy.z;

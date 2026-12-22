@@ -462,6 +462,8 @@ pub struct Piece {
     #[serde(default, skip_serializing_if = "Finish::is_default")]
     pub material: Finish,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tress: Option<Tress>,
 }
 impl Piece {

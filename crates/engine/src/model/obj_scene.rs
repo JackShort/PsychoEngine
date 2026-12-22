@@ -884,6 +884,7 @@ impl Source {
                 node: Some(node),
                 skin: None,
                 material: finish,
+                material_name: (!id.is_empty() && id != "default").then(|| id.clone()),
             })?;
         }
         if missing_uv {

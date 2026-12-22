@@ -422,6 +422,7 @@ impl Call<'_> {
                     terrain: q.flags & w::QUERY_TERRAIN != 0,
                     sensors: q.flags & w::QUERY_SENSORS != 0,
                     limit: c as usize,
+                    hit_regions: false,
                 };
                 // This shape is the caller's own body at a proposed transform.
                 // It stays excluded from the results as usual. No guest memory

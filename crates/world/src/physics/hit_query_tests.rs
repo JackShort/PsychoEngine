@@ -560,6 +560,8 @@ fn surface_and_mesh_metadata_validation_rejects_malformed_inputs() {
         part: None,
         section: Some(0),
         uv: Some([0.5, 0.5]),
+        region: None,
+        bone: None,
     };
     assert!(valid_hit.valid());
     let mut h = valid_hit.clone();

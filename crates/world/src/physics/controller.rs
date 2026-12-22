@@ -478,6 +478,7 @@ impl Physics {
             sensors: false,
             terrain: e.body.terrain,
             limit: 1,
+            hit_regions: false,
         };
         let frame = e
             .pose

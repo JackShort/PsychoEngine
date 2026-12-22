@@ -117,6 +117,7 @@ struct RawPiece {
     node: Option<usize>,
     skin: Option<usize>,
     material: Finish,
+    material_name: Option<String>,
     /// Set on hair that has both cards and strands, and on those strands.
     tress: Option<art::visual::Tress>,
 }
@@ -582,6 +583,10 @@ impl Source {
                 let key = serde_json::to_vec(&fine.material)?;
                 let slot = *seen.entry(key).or_insert(batches.len());
                 if let Some(batch) = batches.get_mut(slot) {
+                    if batch.fine.material_name != fine.material_name {
+                        batch.fine.material_name = None;
+                        batch.lite.material_name = None;
+                    }
                     batch.lite.combine(lite);
                     batch.fine.combine(fine);
                     batch.combined = true;
@@ -1031,6 +1036,7 @@ fn append(stream: &mut Stream, mut p: RawPiece) -> Result<Piece> {
     piece.node = p.node;
     piece.skin = p.skin;
     piece.material = p.material;
+    piece.material_name = p.material_name;
     piece.tress = p.tress;
     piece.morph = morph;
     Ok(piece)
@@ -1052,6 +1058,7 @@ fn append_shared(
         piece.node = template.node;
         piece.skin = template.skin;
         piece.material = template.material;
+        piece.material_name = template.material_name.clone();
         piece.tress = template.tress;
         out.push(piece);
     }
@@ -1224,6 +1231,7 @@ fn simplify_piece_with(
         node: piece.node,
         skin: piece.skin,
         material: piece.material,
+        material_name: piece.material_name.clone(),
     })
 }
 

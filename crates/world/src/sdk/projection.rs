@@ -89,6 +89,7 @@ impl ActorView {
                         | "wetnessDirect"
                         | "layerBlend"
                         | "layerBlendOffset"
+                        | "materials"
                         | "data"
                         | "velocity"
                         | "angularVelocity"
@@ -183,6 +184,7 @@ impl ActorView {
                                 | "wetnessDirect"
                                 | "layerBlend"
                                 | "layerBlendOffset"
+                                | "materials"
                                 | "data"
                         )
                     })
@@ -237,6 +239,12 @@ impl ActorView {
                     "layerBlendOffset" => {
                         if let Some(v) = pose.layer_blend_offset {
                             value[field] = json!(v);
+                        }
+                        continue;
+                    }
+                    "materials" => {
+                        if !pose.materials.is_empty() {
+                            value[field] = json!(pose.materials);
                         }
                         continue;
                     }

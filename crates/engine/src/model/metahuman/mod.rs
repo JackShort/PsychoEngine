@@ -1073,6 +1073,7 @@ fn split_teeth_on_face(
                 node: piece.node,
                 skin: piece.skin,
                 material: piece.material,
+                material_name: piece.material_name.clone(),
                 tress: piece.tress,
             });
             new_parts.push(Some(Part::Head));
@@ -1083,6 +1084,7 @@ fn split_teeth_on_face(
                 node: piece.node,
                 skin: piece.skin,
                 material: teeth_finish,
+                material_name: Some("teeth".into()),
                 tress: None,
             });
             new_parts.push(Some(Part::Teeth));
@@ -1128,6 +1130,7 @@ fn split_teeth_on_face(
                 node: piece.node,
                 skin: piece.skin,
                 material: head_finish,
+                material_name: Some("head".into()),
                 tress: None,
             });
             new_parts.push(Some(Part::Head));
@@ -1138,6 +1141,7 @@ fn split_teeth_on_face(
                 node: piece.node,
                 skin: piece.skin,
                 material: piece.material,
+                material_name: piece.material_name.clone(),
                 tress: piece.tress,
             });
             new_parts.push(Some(Part::Teeth));

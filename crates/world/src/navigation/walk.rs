@@ -184,6 +184,7 @@ impl Profile {
             limit: 1,
             layer: self.layer,
             mask: self.mask,
+            hit_regions: false,
         }
     }
     fn floor_normal(&self) -> f32 {

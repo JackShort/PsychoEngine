@@ -8,6 +8,40 @@ Attach `shading` to a non-group `Visual`. Set `settings.shading` on an import fo
 
 To control how much a surface reacts to global rain wetness (`weather.wetness`), set `wetness` in `[0, 1]` (default `1`) on a `Visual`, at top level in `settings.wetness`, per imported material in `settings.materials.<name>.wetness`, or carried in `extras.psychoengine.wetness`. `0` keeps porous materials such as bark matte in heavy rain; intermediate values moderate darkening, roughness reduction, Fresnel reflectance and organic sheen independently across bark, needles, cloth, skin and metal. Pass `null` in import settings to reset a carried value to `1`.
 
+## Dynamic per-instance material overrides
+
+Gameplay scripts and SDK behaviors can adjust individual material slots on any actor instance at 60 Hz via `actors.<id>.materials` without splitting actors or duplicating assets. This works identically across world actors, first-person viewmodels, shadows, GI proxies and the visibility buffer.
+
+```js
+return {
+  actors: {
+    playerHands: {
+      materials: {
+        hands: { tint: "#aa1818", wetness: 0.9, roughness: 0.25 },
+        screen: { emissionColor: "#22ff66", emission: 3.5, uvOffset: [0, scrollV] },
+        "*": { metallic: 0.1 }
+      }
+    }
+  }
+}
+```
+
+Slot keys resolve in priority order: `"*"` (wildcard) < piece index (`"0"`..`"31"`) < exact authored material name (preserved from glTF `material.name`, OBJ `usemtl`, FBX material name and USD material prim name). Up to 32 active slots are allowed per actor. Setting a slot to `null` removes that slot's override; setting an individual field to `null` clears just that field back to its authored default; omitted fields stay unchanged.
+
+| Field | Range / Form | Effect |
+|---|---|---|
+| `tint` | `#RRGGBB` or linear `[r, g, b]` in `[0, 64]` | Multiplies base colour × actor `tint` × override `tint` |
+| `emission` | `[0, 10000]` | Multiplies emissive radiance (`emissionColor` if set, otherwise base glow) |
+| `emissionColor` | `#RRGGBB` or linear `[r, g, b]` in `[0, 16]` | Overrides linear emissive RGB so even non-emissive surfaces can glow at runtime |
+| `opacity` | `[0, 1]` | Multiplies piece opacity; values `< 1` route the piece to the transparent pass |
+| `roughness` | `[0, 1]` | Overrides the piece's roughness factor |
+| `metallic` | `[0, 1]` | Overrides the piece's metallic factor |
+| `wetness` | `[0, 1]` | Explicitly overrides surface wetness independent of global rain (`0` dries in rain, `1` makes surfaces glossy wet indoors) |
+| `uvOffset` | `[u, v]` in `[-1000, 1000]` | Adds a UV translation in tiled texture space (`v.uv * repeat * uvScale + uvOffset`) |
+| `uvScale` | `[su, sv]` in `[-1000, 1000]`, `\|s\| >= 1e-4` | Scales piece UVs on top of authored `repeat` |
+
+All numeric override fields interpolate smoothly between simulation ticks and round-trip deterministically through snapshots, recordings, seek and replay.
+
 ```js
 const stage = {
   kind: "model", asset: "facade",

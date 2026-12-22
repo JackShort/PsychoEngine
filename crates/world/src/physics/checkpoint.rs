@@ -124,6 +124,9 @@ pub(super) fn config(c: &mut PhysicsConfig) {
             JointKind::Ball => {}
         }
     }
+    for link in &mut c.hit_regions {
+        hit_region::canonicalize(link);
+    }
 }
 
 pub(super) fn wheel(w: &mut Wheel) {
