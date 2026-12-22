@@ -104,7 +104,7 @@ struct Frame {
     pass_params:array<vec4f,4>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
-    bend:vec4u,          // foliage bend volumes: rows in use now, and last frame
+    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then how much each moved, 4 bits a row
     bends:array<FoliageBend,16>, // 8 for this frame, then 8 for the last one
 }
 @group(0) @binding(0) var<uniform> f: Frame;

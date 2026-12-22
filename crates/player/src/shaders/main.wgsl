@@ -485,14 +485,31 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
 fn foliage_press(p:vec3f,weight:f32,b:FoliageBend)->vec3f{
     let d=p-b.base.xyz;
     if dot(d,d)>b.reach.x{return p;}
-    let axis=-b.turn.xyz;
-    let t=2.*cross(axis,d);
-    let q=d+b.turn.w*t+cross(axis,t);
+    let q=bend_local(d,b.turn);
     let drop=q.y+b.reach.z;
     if drop<=0.{return p;}
     let gap=length(max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.)));
     let press=b.base.w*(1.-smoothstep(0.,b.size.w,gap))*min(1.,weight*b.reach.y);
     return p-bend_up(b.turn)*(drop*press);
+}
+fn bend_local(d:vec3f,turn:vec4f)->vec3f{
+    let t=-2.*cross(turn.xyz,d);
+    return d+turn.w*t-cross(turn.xyz,t);
+}
+// How much leaves are moving where a surface lies: 1 in or close behind a
+// volume that presses, rises or moves this frame, 0 elsewhere. See bends.rs.
+fn bend_stir(p:vec3f)->f32{
+    if (f.bend.z|f.bend.w)==0u{return 0.;}
+    var most=0.;
+    for(var i=0u;i<16u;i++){
+        let heat=f32((select(f.bend.w,f.bend.z,i<8u)>>((i&7u)*4u))&15u)*(1./15.);
+        if heat<=most{continue;}
+        let b=f.bends[i];
+        let q=bend_local(p-b.base.xyz,b.turn);
+        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
+        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
+    }
+    return most;
 }
 fn bend_up(q:vec4f)->vec3f{
     return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
@@ -2253,7 +2270,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
       default:{}
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
-   let reactive=select(.0,.64,organic||cloth||kind==15u||(model_slot&&(luma(glow)>.25||(glow_slot>=129u&&glow_slot<133u))));
+   let reactive=max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&(luma(glow)>.25||(glow_slot>=129u&&glow_slot<133u)))),select(bend_stir(v.p),0.,is_viewmodel));
    var o:Pixel;
    // Diffuse light on skin near enough to filter, as the filter will see it
    // through the air. Everything else leaves the mark of no skin.

@@ -152,15 +152,31 @@ fn rotate(q: vec4f, v: vec3f) -> vec3f {
 
 // Foliage bend volumes. Match foliage_press in main.wgsl. A tuft's weight is
 // the square of its height above the root, the share the sway uses.
+fn bend_local(d:vec3f,turn:vec4f)->vec3f{
+    let t=-2.*cross(turn.xyz,d);
+    return d+turn.w*t-cross(turn.xyz,t);
+}
+// Match bend_stir in main.wgsl.
+fn bend_stir(p:vec3f)->f32{
+    if (u.bend.z|u.bend.w)==0u{return 0.;}
+    var most=0.;
+    for(var i=0u;i<16u;i++){
+        let heat=f32((select(u.bend.w,u.bend.z,i<8u)>>((i&7u)*4u))&15u)*(1./15.);
+        if heat<=most{continue;}
+        let b=u.bends[i];
+        let q=bend_local(p-b.base.xyz,b.turn);
+        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
+        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
+    }
+    return most;
+}
 fn bend_up(q:vec4f)->vec3f{
     return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
 }
 fn foliage_press(p:vec3f,weight:f32,b:FoliageBend)->vec3f{
     let d=p-b.base.xyz;
     if dot(d,d)>b.reach.x{return p;}
-    let axis=-b.turn.xyz;
-    let t=2.*cross(axis,d);
-    let q=d+b.turn.w*t+cross(axis,t);
+    let q=bend_local(d,b.turn);
     let drop=q.y+b.reach.z;
     if drop<=0.{return p;}
     let gap=length(max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.)));
@@ -384,6 +400,6 @@ fn terrain_horizon_shadow(h: vec4f, sun: vec3f) -> vec2f {
     var o: Pixel;
     o.color = vec4f(min(c, vec3f(36.)), 1.);
     let uv = v.old.xy / max(v.old.w, 0.000001) * vec2f(.5, -.5) + .5;
-    o.motion = vec4f(v.pos.xy / u.screen.xy - uv, 0., 0.);
+    o.motion = vec4f(v.pos.xy / u.screen.xy - uv, bend_stir(v.p), 0.);
     return o;
 }

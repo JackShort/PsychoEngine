@@ -57,6 +57,26 @@ pub fn carry(f: &mut Frame, last: &Frame, reset: bool) {
     let from = if reset { *f } else { *last };
     f.bend[1] = from.bend[0];
     f.bends[MAX_BENDS..].copy_from_slice(&from.bends[..MAX_BENDS]);
+    f.bend[2] = stir(now(f), before(f));
+    f.bend[3] = stir(before(f), now(f));
+}
+/// How much each row differs from its nearest one in the other frame, four
+/// bits a row. Leaves pressed near the ground leave it at almost the depth it
+/// takes, which temporal filtering reads as one surface, so main.wgsl marks
+/// what lies in a moving volume as reactive.
+fn stir(rows: &[Row], others: &[Row]) -> u32 {
+    /// Metres in one frame that count in full.
+    const FULL: f32 = 0.01;
+    let change = |a: &Row, b: &Row| {
+        a.base.truncate().distance(b.base.truncate())
+            + a.turn.distance(b.turn).min(a.turn.distance(-b.turn)) * 2. * a.reach.x.sqrt()
+            + (a.base.w - b.base.w).abs() * a.size.y
+            + (a.size - b.size).abs().max_element()
+    };
+    rows.iter().enumerate().fold(0, |bits, (i, a)| {
+        let least = others.iter().map(|b| change(a, b)).fold(a.base.w * a.size.y, f32::min);
+        bits | (((least / FULL).min(1.) * 15.).round() as u32) << (4 * i)
+    })
 }
 pub fn now(f: &Frame) -> &[Row] {
     &f.bends[..f.bend[0] as usize]

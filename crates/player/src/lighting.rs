@@ -55,7 +55,8 @@ pub struct Frame {
     pub rtt:[u32;4],
     /// 3D froxel light cluster vertical origins per level (xyz) and height slice count (w).
     pub cluster_y:Vec4,
-    /// Foliage bend volumes: rows in use now and last frame. See bends.rs.
+    /// Foliage bend volumes: rows in use now and last frame, then how much
+    /// each of them moved, four bits a row. See bends.rs.
     pub bend:[u32;4],
     pub bends:[crate::bends::Row;crate::bends::ROWS],
 }
