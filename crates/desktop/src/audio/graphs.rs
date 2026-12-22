@@ -686,6 +686,13 @@ impl Graphs {
         self.last_send = Some(send);
         self.zone = id;
     }
+    /// State of the stream that plays continuous and placed sounds.
+    pub fn continuous(&self, e: &Engine) -> Option<Value> {
+        e.stream.as_ref().map(|s| match &s.error {
+            Some(error) => json!({"ready":false,"error":error}),
+            None => json!({"ready":true,"state":parse(&s.inspect()).unwrap_or_default(),"deviceRate":e.rate,"late":s.late,"listenerLeadSamples":self.lead,"cursor":s.cursor}),
+        })
+    }
     pub fn inspect(&self, e: &Engine, active: &[Meta]) -> Value {
         let voices: Vec<Value> = active
             .iter()
@@ -697,10 +704,7 @@ impl Graphs {
                     "gain":voice.map(|x|x.gain.value),"pan":voice.and_then(|x|x.placement.as_ref()).map_or(0.,|p|p.pan.value),"at":v.at,"ending":v.ending})
             })
             .collect();
-        let continuous = e.stream.as_ref().map(|s| match &s.error {
-            Some(error) => json!({"ready":false,"error":error}),
-            None => json!({"ready":true,"state":parse(&s.inspect()).unwrap_or_default(),"deviceRate":e.rate,"late":s.late,"listenerLeadSamples":self.lead,"cursor":s.cursor}),
-        });
+        let continuous = self.continuous(e);
         json!({"ready":true,"rate":SOURCE_RATE,"channels":2,"bytes":self.plan["bytes"],"renderMs":self.milliseconds,
             "scheduled":self.scheduled,"dropped":self.dropped,"rebases":self.rebases,
             "anchor":self.anchor.map(|(tick,time)|json!({"tick":tick,"time":time})),

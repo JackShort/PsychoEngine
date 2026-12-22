@@ -44,10 +44,8 @@ def check(client, folder):
         capture = client("render.capture", build=job["build"], recording=recording, camera="$game",
                          profile="compact", resolution=[160, 90], tick=0, warmup=0, frames=10,
                          fps=30, audio=True, backend=backend, requestKey="move-"+backend)
-        if backend == "browser":
-            # Only the browser's mix reports how its starts were scheduled.
-            report = capture["audioReport"]
-            assert report["maxDriftSamples"] <= 1 and not report["continuous"]["state"]["dropped"]
+        report = capture["audioReport"]
+        assert report["maxDriftSamples"] <= 1 and not report["continuous"]["state"]["dropped"]
         with wave.open(capture["audioPath"]) as track:
             assert (track.getnchannels(), track.getsampwidth(), track.getframerate()) == (2, 2, 48000)
 

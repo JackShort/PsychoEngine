@@ -265,7 +265,7 @@ pub fn render_clip_audio(
     }
 
     let (wav, peak, rms, clipped) = encode_wav_pcm16(&output_pcm)?;
-    let (events, cues, beats, files) = mixer.offline_summary();
+    let mixed = mixer.offline_summary();
     let report = json!({
         "rate": SAMPLE_RATE,
         "samples": audio_samples,
@@ -276,14 +276,20 @@ pub fn render_clip_audio(
         "peak": peak,
         "clipped": clipped,
         "rms": rms,
-        "events": events,
-        "cues": cues,
-        "beats": beats,
-        "voices": cues,
-        "eventCount": events,
+        "events": mixed["events"],
+        "cues": mixed["cues"],
+        "beats": mixed["beats"],
+        "voices": mixed["cues"],
+        "dropped": mixed["dropped"],
+        "duplicates": mixed["duplicates"],
+        "stolen": mixed["stolen"],
+        "late": mixed["late"],
+        "maxDriftSamples": mixed["maxDriftSamples"],
+        "continuous": mixed["continuous"],
+        "eventCount": mixed["events"],
         "listenerCount": listener_count,
         "prerollTicks": preroll_ticks,
-        "files": files,
+        "files": mixed["files"],
         "stem": "mix",
     });
     Ok((wav, report))
@@ -342,6 +348,7 @@ mod tests {
         mixer.preload();
         mixer.wait_ready().unwrap();
         mixer.offline_start(0, GUARD_SAMPLES);
+        assert_eq!(mixer.offline_summary()["maxDriftSamples"], Value::Null, "nothing has started yet");
 
         let samples = 4800u64; // 100 ms = 6 ticks
         let need = GUARD_SAMPLES + samples;
@@ -350,10 +357,18 @@ mod tests {
         let mut buf = Vec::new();
         let cam = json!({"eye": [0, 2, 5], "target": [0, 0, 0], "fov": 48, "roll": 0});
         for t in 0..6u32 {
-            let events = if t == 0 {
-                vec![json!({"tick": 0, "kind": "audio", "detail": r#"{"cue":"hit"}"#})]
-            } else {
-                vec![]
+            // The second sound arrives two ticks after its own, and the third names nothing to play.
+            let events = match t {
+                0 => vec![json!({"tick": 0, "kind": "audio", "detail": r#"{"cue":"hit"}"#})],
+                3 => {
+                    let mixed = mixer.offline_summary();
+                    assert_eq!((&mixed["late"], &mixed["maxDriftSamples"]), (&json!(0), &json!(0)), "{mixed}");
+                    vec![
+                        json!({"tick": 1, "kind": "audio", "detail": r#"{"cue":"hit"}"#}),
+                        json!({"tick": 3, "kind": "audio", "detail": r#"{"cue":"nothing"}"#}),
+                    ]
+                }
+                _ => vec![],
             };
             let frame = GUARD_SAMPLES + u64::from(t) * SAMPLES_PER_TICK;
             mixer.offline_tick(t, frame, &cam, 0.0, None, &events, &Value::Null, t == 0);
@@ -378,9 +393,10 @@ mod tests {
         assert_eq!(wav.len() as u64, 44 + samples * 4);
         assert!(peak > 0.01, "expected audible beep cue, peak={peak}");
         assert!(rms > 0.001, "expected nonzero rms, rms={rms}");
-        let (events, cues, _, _) = mixer.offline_summary();
-        assert_eq!(events, 1);
-        assert_eq!(cues, 1);
+        let mixed = mixer.offline_summary();
+        let count = |key: &str| mixed[key].as_u64();
+        assert_eq!((count("events"), count("cues"), count("dropped")), (Some(3), Some(2), Some(1)), "{mixed}");
+        assert_eq!((count("late"), count("maxDriftSamples")), (Some(1), Some(2 * SAMPLES_PER_TICK)), "{mixed}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

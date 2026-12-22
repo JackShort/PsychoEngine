@@ -388,6 +388,7 @@ pub struct Mixer {
     instances: BTreeMap<String, u64>,
     parked: BTreeMap<String, Value>,
     counters: Counters,
+    offline: Option<Offline>,
     budget: (usize, usize),
     history: VecDeque<Value>,
     phase: String,
@@ -427,6 +428,16 @@ pub struct Mixer {
     next_id: u64,
     library: Library,
 }
+/// How closely a mix that renders ahead of time kept to its events.
+#[derive(Default)]
+struct Offline {
+    /// The tick that plays at `sample`.
+    tick: i64,
+    sample: i64,
+    started: u64,
+    late: u64,
+    drift: u64,
+}
 #[derive(Default)]
 pub struct Counters {
     pub scheduled: u64,
@@ -461,6 +472,7 @@ impl Mixer {
             instances: BTreeMap::new(),
             parked: BTreeMap::new(),
             counters: Counters::default(),
+            offline: None,
             history: VecDeque::new(),
             phase: "menu".into(),
             tick: 0,
@@ -821,6 +833,13 @@ impl Mixer {
         }
     }
     fn remember(&mut self, row: Value) {
+        if let (Some(o), Some(began), Some(tick)) = (&mut self.offline, row["clockSample"].as_f64(), row["tick"].as_i64()) {
+            let asked = o.sample + (tick - o.tick) * 800 + row["offsetSamples"].as_i64().unwrap_or(0);
+            let error = began as i64 - asked;
+            o.started += 1;
+            o.late += u64::from(error > 1);
+            o.drift = o.drift.max(error.unsigned_abs());
+        }
         if self.history.len() >= 48 {
             self.history.pop_front();
         }
@@ -1429,6 +1448,7 @@ impl Mixer {
         }
         self.phase = "playing".into();
         self.tick = tick;
+        self.offline = Some(Offline { tick: tick.into(), sample: start_sample as i64, ..Default::default() });
         self.live = true;
         self.seen.clear();
         self.last_cue.clear();
@@ -1685,11 +1705,17 @@ impl Mixer {
         }
         self.acoustics(&mut e, acoustics);
     }
-    /// Summary counts for offline preview audio reporting.
-    pub fn offline_summary(&self) -> (u64, u64, u64, Vec<String>) {
-        let mut files: Vec<String> = self.files.keys().cloned().collect();
+    /// What an offline mix did with its events. The timing is null when no
+    /// sound started, and `continuous` when the game has no sound stream.
+    pub fn offline_summary(&self) -> Value {
+        let mut files: Vec<&String> = self.files.keys().collect();
         files.sort();
-        (self.counters.events, self.counters.scheduled, self.beat, files)
+        let timed = self.offline.as_ref().filter(|o| o.started > 0);
+        let e = self.engine.lock().unwrap_or_else(|p| p.into_inner());
+        json!({"events":self.counters.events,"cues":self.counters.scheduled,"dropped":self.counters.dropped,
+            "duplicates":self.counters.duplicates,"stolen":self.counters.stolen,"beats":self.beat,"files":files,
+            "late":timed.map(|o| o.late),"maxDriftSamples":timed.map(|o| o.drift),
+            "continuous":self.graphs.as_ref().and_then(|g| g.continuous(&e))})
     }
     pub fn inspect(&mut self, output: &str) -> Value {
         self.with(|m, e| {
