@@ -98,7 +98,7 @@ export async function send(bytes){
   const req=await fetch('readback',{method:'POST',body:bytes,mode:'same-origin',redirect:'error'})
   if(!req.ok)throw Error('readback failed: '+await req.text())
 }
-export async function start(config){
+export async function start(config,onVerified){
   settings=config
   timeline=config.pluginHistory
   cache=undefined
@@ -140,7 +140,8 @@ export async function start(config){
   const cuts=[]
   for(let tick=0;tick<=recording.ticks;tick++){
     if(tick&&g.advance(1)!==tick)throw Error('unexpected take end at '+tick)
-    if(tickHashes[tick]!==g.digest())throw Error('native / WebAssembly state mismatch at tick '+tick)
+    const digest=g.digest()
+    if(tickHashes[tick]!==digest)throw Error('native / WebAssembly state mismatch at tick '+tick)
     if(levels){
       const {id:level,entered}=JSON.parse(g.levelStatus())
       if(cuts.at(-1)?.tick!==entered){
@@ -151,6 +152,10 @@ export async function start(config){
       }
     }
     r.filmKey(g)
+    // Return to the browser event loop during long takes. Only a committed
+    // tick that passed both the state and scene checks can extend the wait.
+    if(onVerified&&tick>0&&(tick%120===0||tick===recording.ticks))
+      await onVerified(tick,digest)
   }
   if(levels&&cuts.length!==config.levels.length)throw Error('incomplete replay levels')
   if(JSON.parse(g.save()).integrity!==recording.integrity)throw Error('input ledger hash mismatch')

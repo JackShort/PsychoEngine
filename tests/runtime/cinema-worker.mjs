@@ -100,11 +100,12 @@ async function start(opts){
   page.on('console',msg=>{if(msg.type()==='error'&&errors.length<4)errors.push(msg.text().slice(0,3000))})
   page.on('pageerror',e=>errors.push(e.message.slice(0,3000)))
   await page.route('**/*',route=>route.request().url().startsWith(origin+'/'+key+'/')?route.continue():route.abort())
+  await page.exposeFunction('filmVerified',(tick,digest)=>{emit({verifiedTick:tick,digest})})
   await page.goto(origin+'/'+key+'/')
   const report=await page.evaluate(async opts=>{
     const api=await import(new URL('runtime.mjs',document.baseURI).href)
     window.film=api
-    return api.start(opts)
+    return api.start(opts,window.filmVerified)
   },opts)
   return {...report,browser:browser.version(),reserveGiB,sampleDelayMs:delayMs}
 }
