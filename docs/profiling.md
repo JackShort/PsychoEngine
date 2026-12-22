@@ -12,7 +12,9 @@ Dynamic scaling consumes timestamp batches by submitted frame ID, waits for sust
 
 ## Shader compilation at startup
 
-The browser player compiles its startup pipelines together and shows the loading screen until they are ready. The operating system caches compiled shaders, so the first visit after an install, an engine update or a cache eviction takes longer than later ones. On an M3 Max, a small game reached its menu in about 8 seconds with no cache and under 1 second with one.
+The browser player compiles its startup pipelines together and shows the loading screen until they are ready. The operating system caches compiled shaders, so the first visit after an install, an engine update or a cache eviction takes longer than later ones. On an M3 Max, a small game reached its menu in about 8 seconds with no cache and under 1 second with one. In Chrome on Windows with an RTX 4090 Laptop GPU, Echo took 12 to 14 seconds with no cache.
+
+The loading screen waits only for the pipelines that the opening world draws with. The renderer reads them from the world's models and environment. Families of materials that no model uses, blended surfaces and volumetric clouds compile afterwards, one at a time, while the game runs. If a frame needs one before it is ready, the renderer creates it for that frame, which can cause one long frame.
 
 macOS gives each running copy of a browser its own cache file. A browser started while others are open can therefore compile everything again, which makes a parallel test run look intermittently slow. To repeat a load without the cache, start the browser with `MTL_SHADER_CACHE_SIZE=0` in its environment.
 
