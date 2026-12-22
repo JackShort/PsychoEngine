@@ -312,13 +312,16 @@ await fixture(async page=>{
   const graze={eye:[5.5,2,.5],target:[9.5,2,0],fov:50,jitter:false}
   // Lighting and exposure keep converging for a while after a cut. Each
   // image waits the same 120 frames, and two images of the same state that
-  // far apart give the floor of what time alone changes.
+  // far apart give the floor of what time alone changes. It falls as the
+  // light settles, so it is taken before and after the comparison.
   const calm=()=>page.evaluate(c=>draw(c,120),graze)
   await run('bricks-held',graze,{feed:false,max:24})
   await calm()
   const heldBrick=await luma()
   await shot('bricks-held')
   const brick=await run('bricks',graze)
+  await calm()
+  const earlierImage=await luma()
   await calm()
   const brickImage=await luma()
   await shot('bricks-feedback')
@@ -336,10 +339,11 @@ await fixture(async page=>{
   const bricksOnly={x0:Math.round(.02*fullImage.w),y0:Math.round(.05*fullImage.h),x1:Math.round(.45*fullImage.w),y1:Math.round(.95*fullImage.h)}
   const agree=compare(brickImage,fullImage,bricksOnly)
   const unstreamed=compare(heldBrick,fullImage,bricksOnly)
-  const drift=compare(fullImage,laterImage,bricksOnly)
+  const drifts=[compare(earlierImage,brickImage,bricksOnly),compare(fullImage,laterImage,bricksOnly)]
+  const drift={worst:Math.max(...drifts.map(d=>d.worst)),column:Math.max(...drifts.map(d=>d.column))}
   check('parallax.agreement',agree.worst<=Math.max(1.5*drift.worst,.02)&&agree.column<=Math.max(1.5*drift.column,.006)&&
     unstreamed.worst>4*agree.worst,
-    {...agree,drift,unstreamed,served,requested:brick.report.requestedTiles,resident:full.report.residentTiles})
+    {...agree,drift,drifts,unstreamed,served,requested:brick.report.requestedTiles,resident:full.report.residentTiles})
   // The leaf card: a cutout keeps its covered share from the array to the
   // tiles, and its emissive map streams beside its colour.
   const card={eye:[11.6,2,.9],target:[11.6,2,0],fov:50,jitter:false}

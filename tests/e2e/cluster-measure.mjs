@@ -23,7 +23,8 @@
 import {strict as check} from 'node:assert'
 import fs from 'node:fs'
 import path from 'node:path'
-import {execSync} from 'node:child_process'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
 import {fixture} from '../runtime/harness.mjs'
 
 const args=process.argv.slice(2)
@@ -74,22 +75,27 @@ const results={profile,set,frames,repeat,burst,viewport:[width,height],
   runs:[],summary:{}}
 
 // Processes of other sessions that draw on the GPU.
-function others(){
-  return execSync('ps -Ao pid=,ppid=,command=',{encoding:'utf8'}).split('\n').map(l=>l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean)
+// Asks in the background, so a slow answer does not hold up the frames.
+const processes=process.platform==='win32'?
+  ['powershell',['-NoProfile','-Command','Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" }']]:
+  ['ps',['-Ao','pid=,ppid=,command=']]
+async function others(){
+  const {stdout}=await promisify(execFile)(...processes,{encoding:'utf8',maxBuffer:64e6,windowsHide:true})
+  return stdout.replaceAll('\\','/').split('\n').map(l=>l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean)
     .filter(m=>+m[1]!==process.pid&&+m[2]!==process.pid)
-    .map(m=>m[3]).filter(c=>/node\s+\S*tests\/\S+\.mjs|psychoengine-player|cargo test.*-p (?:player|render)/.test(c)&&!/cluster-measure\.mjs|^(grep|ps)\s/.test(c))
+    .map(m=>m[3]).filter(c=>/node(?:\.exe)?"?\s+\S*tests\/\S+\.mjs|psychoengine-player|cargo test.*-p (?:player|render)/.test(c)&&!/cluster-measure\.mjs|^(grep|ps)\s/.test(c))
     .map(c=>c.slice(0,120))
 }
 async function quiet(){
   const sleep=ms=>new Promise(r=>setTimeout(r,ms))
   const until=Date.now()+90e3
   let calm=0
-  while(calm<2&&Date.now()<until){calm=others().length?0:calm+1;await sleep(3000)}
+  while(calm<2&&Date.now()<until){calm=(await others()).length?0:calm+1;await sleep(3000)}
 }
 async function measure(label,run){
   await quiet()
   const seen=new Set()
-  const watch=setInterval(()=>{for(const c of others())seen.add(c)},2000)
+  const watch=setInterval(()=>others().then(list=>{for(const c of list)seen.add(c)},()=>{}),2000)
   const app=apps[label]??apps.clustered
   const flat=label==='clustered-flat'
   const record={label,run,shots:{}}
