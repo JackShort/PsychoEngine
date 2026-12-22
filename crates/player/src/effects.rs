@@ -12,6 +12,10 @@ const MOTE:u32=2;
 const EMBER:u32=3;
 const DROP:u32=4;
 const TRACK:u32=5;
+#[allow(dead_code)]
+pub(crate) const RIBBON:u32=6;
+#[allow(dead_code)]
+pub(crate) const SPARK:u32=7;
 const CAPACITY:usize=3072;
 #[derive(Clone,Copy)]
 enum Kind{Mist,Smoke,Dust,Motes,Embers}

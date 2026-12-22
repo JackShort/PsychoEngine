@@ -1,13 +1,30 @@
-//! Sparse GPU emitter descriptors. The CPU admits births and supplies world
-//! transforms. The GPU evaluates trajectories and writes directly into the
-//! common billboard buffer, followed by an occasional 16 byte readback.
+//! Sparse GPU emitter descriptors and opt-in ping-pong stateful GPU particle simulation.
+//! Analytic emitters reconstruct directly from admitted birth indices with zero cross-frame state.
+//! Opt-in Niagara-style emitters (`gpuSim`, `turbulence`, `collideScene`, `attractor`, `ribbon`,
+//! `subEmitter`) run a deterministic ping-pong compute pass reading the scene `BoxProxy` BVH and
+//! Reverse-Z depth buffer, writing into the same shared billboard/spark/ribbon sprite buffer.
+use crate::shared::Shared;
 use crate::{gpu, timing::Timer};
 use art::*;
 use bytemuck::{Pod, Zeroable};
 use serde_json::{Value, json};
-use crate::shared::Shared;
+use std::cell::{Cell, RefCell};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 use world::particles::Window;
+
+const SIM_FLAG_ENABLED: u32 = 1;
+const SIM_FLAG_COLLIDE_SCENE: u32 = 2;
+const SIM_FLAG_COLLIDE_DEPTH: u32 = 4;
+const SIM_FLAG_EXTINGUISH_WATER: u32 = 8;
+const SIM_FLAG_ATTR_LOCAL: u32 = 16;
+const SIM_FLAG_SUB_COLLISION: u32 = 32;
+const SIM_FLAG_SUB_WATER: u32 = 64;
+const SIM_FLAG_FLOOR: u32 = 128;
+
+const STATS_BYTES: u64 = 32;
+const STATS_PER_FRAME_CLEAR_BYTES: u64 = 24;
+const MAX_SUB_POOL: u32 = 4096;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Block {
@@ -31,6 +48,43 @@ struct TrailSampleGpu {
     color: [f32; 4],
     counts: [u32; 4],
 }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SimEmitterGpu {
+    slot_info: [u32; 4],
+    ribbon_info: [u32; 4],
+    origin_rate: [f32; 4],
+    volume_life: [f32; 4],
+    velocity_drag: [f32; 4],
+    spread_wind: [f32; 4],
+    accel_rain: [f32; 4],
+    color_opacity: [f32; 4],
+    size_spin: [f32; 4],
+    turb_floor: [f32; 4],
+    collide_cfg: [f32; 4],
+    attr_pos: [f32; 4],
+    attr_axis: [f32; 4],
+    attr_weights: [f32; 4],
+    sub_color: [f32; 4],
+    sub_cfg: [f32; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ParticleStateGpu {
+    pos_age: [f32; 4],
+    vel_life: [f32; 4],
+    color_alpha: [f32; 4],
+    meta: [u32; 4],
+    prev_pos_size: [f32; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SimStepParamsGpu {
+    dt_time: [f32; 4],
+    counts: [u32; 4],
+    layout: [u32; 4],
+}
+
 struct Site {
     id: String,
     source: world::Emitter,
@@ -41,6 +95,96 @@ struct Site {
     enabled: bool,
     trail_samples: usize,
 }
+struct StatefulSite {
+    site: Site,
+    first_primary: u32,
+    ribbon_segments: u32,
+    first_trail_slot: u32,
+    sprite_slots: u32,
+}
+
+/// Shared explicit bind-group layout and compute pipelines for the stateful GPU
+/// particle passes (`simulate_sub_particles` and `simulate_particles`).
+pub(super) struct StatefulPipelines {
+    pub layout: w::BindGroupLayout,
+    pub sub_step: w::ComputePipeline,
+    pub main_step: w::ComputePipeline,
+}
+impl StatefulPipelines {
+    pub fn new(d: &Device, module: &w::ShaderModule) -> Self {
+        let storage = |binding: u32, read_only: bool| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform = |binding: u32| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+            label: Some("stateful particle simulation layout"),
+            entries: &[
+                uniform(0),
+                storage(2, false),
+                storage(3, false),
+                storage(5, true),
+                storage(6, true),
+                storage(7, false),
+                w::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: w::ShaderStages::COMPUTE,
+                    ty: w::BindingType::Texture {
+                        sample_type: w::TextureSampleType::Depth,
+                        view_dimension: w::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                uniform(10),
+                storage(13, true),
+                storage(27, true),
+            ],
+        });
+        let pipeline_layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("stateful particle pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let make = |entry: &str| {
+            d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        Self {
+            layout,
+            sub_step: make("simulate_sub_particles"),
+            main_step: make("simulate_particles"),
+        }
+    }
+}
+
+struct CachedStatefulBindings {
+    depth: w::TextureView,
+    acceleration: Buffer,
+    groups: [w::BindGroup; 2],
+}
+
 pub(super) struct Simulation {
     sites: Vec<Site>,
     packed: Vec<Block>,
@@ -49,6 +193,23 @@ pub(super) struct Simulation {
     trails: Buffer,
     trail_capacity: usize,
     stats: Buffer,
+    stateful_sites: Vec<StatefulSite>,
+    packed_stateful: Vec<SimEmitterGpu>,
+    sim_emitters_buf: Buffer,
+    sim_params_buf: Buffer,
+    state_ping: [Buffer; 2],
+    stateful_cache: RefCell<Option<CachedStatefulBindings>>,
+    ping: Cell<usize>,
+    primary_slots: u32,
+    sub_offset: u32,
+    sub_capacity: u32,
+    ribbon_history_offset: u32,
+    stateful_sprite_capacity: u32,
+    analytic_count: u32,
+    stateful_count: u32,
+    last_seconds: Option<f32>,
+    reset_pending: Cell<bool>,
+    frame_seq: u32,
     pub capacity: u32,
     pub count: u32,
     limits: world::ResolvedParticleBudgets,
@@ -62,17 +223,89 @@ impl Simulation {
         let max_storage = d.limits().max_storage_buffer_binding_size as usize;
         let max_rows = (max_storage / std::mem::size_of::<Block>()).max(1);
         let max_trail_slots = (max_storage / std::mem::size_of::<TrailSampleGpu>()).max(1);
-        let mut capacity = 0u32;
+        let max_state_slots = (max_storage / std::mem::size_of::<ParticleStateGpu>()).max(1);
+        let mut analytic_capacity = 0u32;
         let mut rows = 0u32;
         let mut trail_slots = 0usize;
+        let mut primary_slots = 0u32;
+        let mut total_trail_history = 0u32;
+        let mut sub_demand = 0u32;
+        let mut stateful_sprite_primary = 0u32;
         let mut adapter_clamped = false;
-        let sites = p
-            .scene
-            .entities
-            .iter()
-            .filter_map(|entity| {
-                let src = entity.components.emitter.as_ref()?;
-                let config = src.simulation.as_ref()?;
+        let mut sites = Vec::new();
+        let mut stateful_sites = Vec::new();
+
+        for entity in &p.scene.entities {
+            let Some(src) = entity.components.emitter.as_ref() else {
+                continue;
+            };
+            let Some(config) = src.simulation.as_ref() else {
+                continue;
+            };
+            let mount = crate::lamps::Mount::new(p, entity);
+            let matrix = scene::entity_matrix(p, entity);
+            let position = matrix.w_axis.truncate();
+            let seed = entity
+                .id
+                .bytes()
+                .fold(config.seed, |n, c| world::mix(n ^ u32::from(c)));
+            let site = Site {
+                id: entity.id.clone(),
+                source: src.clone(),
+                mount,
+                position,
+                window: Window::default(),
+                enabled: false,
+                trail_samples: 0,
+                seed,
+            };
+
+            if config.uses_gpu_sim() {
+                let ribbon_segments = config
+                    .ribbon
+                    .as_ref()
+                    .filter(|r| r.enabled)
+                    .map_or(0u32, |r| r.segments.clamp(1, 16));
+                let sprite_slots = config.capacity.saturating_mul(ribbon_segments.max(1));
+                let add_trail_hist = if ribbon_segments >= 2 {
+                    config.capacity.saturating_mul(ribbon_segments + 1)
+                } else {
+                    0
+                };
+                let add_sub = config
+                    .sub_emitter
+                    .as_ref()
+                    .filter(|s| s.burst_count > 0 && (s.on_collision || s.on_water))
+                    .map_or(0u32, |s| {
+                        config
+                            .capacity
+                            .min(64)
+                            .saturating_mul(s.burst_count)
+                            .clamp(64, 1024)
+                    });
+                let next_state = primary_slots
+                    .saturating_add(config.capacity)
+                    .saturating_add(total_trail_history)
+                    .saturating_add(add_trail_hist)
+                    .saturating_add(sub_demand.saturating_add(add_sub).min(MAX_SUB_POOL));
+                if (next_state as usize) > max_state_slots {
+                    adapter_clamped = true;
+                    continue;
+                }
+                let first_primary = primary_slots;
+                primary_slots = primary_slots.saturating_add(config.capacity);
+                let first_trail_slot = total_trail_history;
+                total_trail_history = total_trail_history.saturating_add(add_trail_hist);
+                sub_demand = sub_demand.saturating_add(add_sub).min(MAX_SUB_POOL);
+                stateful_sprite_primary = stateful_sprite_primary.saturating_add(sprite_slots);
+                stateful_sites.push(StatefulSite {
+                    site,
+                    first_primary,
+                    ribbon_segments,
+                    first_trail_slot,
+                    sprite_slots,
+                });
+            } else {
                 let add_rows = config.capacity.div_ceil(64);
                 let add_trails = if config.space == world::particles::Space::World {
                     world::particles::MAX_TRAIL_SAMPLES
@@ -83,29 +316,29 @@ impl Simulation {
                     || trail_slots.saturating_add(add_trails) > max_trail_slots
                 {
                     adapter_clamped = true;
-                    return None;
+                    continue;
                 }
-                let mount = crate::lamps::Mount::new(p, entity);
-                let matrix = scene::entity_matrix(p, entity);
-                let position = matrix.w_axis.truncate();
-                capacity = capacity.saturating_add(config.capacity);
+                analytic_capacity = analytic_capacity.saturating_add(config.capacity);
                 rows = rows.saturating_add(add_rows);
                 trail_slots = trail_slots.saturating_add(add_trails);
-                Some(Site {
-                    id: entity.id.clone(),
-                    source: src.clone(),
-                    mount,
-                    position,
-                    window: Window::default(),
-                    enabled: false,
-                    trail_samples: 0,
-                    seed: entity
-                        .id
-                        .bytes()
-                        .fold(config.seed, |n, c| world::mix(n ^ u32::from(c))),
-                })
-            })
-            .collect();
+                sites.push(site);
+            }
+        }
+
+        let sub_offset = primary_slots;
+        let sub_capacity = sub_demand;
+        let ribbon_history_offset = sub_offset.saturating_add(sub_capacity);
+        for s in &mut stateful_sites {
+            if s.ribbon_segments >= 2 {
+                s.first_trail_slot = s.first_trail_slot.saturating_add(ribbon_history_offset);
+            }
+        }
+        let total_state_slots = ribbon_history_offset
+            .saturating_add(total_trail_history)
+            .max(1);
+        let stateful_sprite_capacity = stateful_sprite_primary.saturating_add(sub_capacity);
+        let capacity = analytic_capacity.saturating_add(stateful_sprite_capacity);
+
         let bytes = rows.max(1) as usize * std::mem::size_of::<Block>();
         let blocks = gpu::empty(
             d,
@@ -124,8 +357,36 @@ impl Simulation {
             d,
             "particle counters",
             Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
-            16,
+            STATS_BYTES as usize,
         );
+        let sim_emitters_buf = gpu::empty(
+            d,
+            "stateful particle emitters",
+            Usage::STORAGE | Usage::COPY_DST,
+            stateful_sites.len().max(1) * std::mem::size_of::<SimEmitterGpu>(),
+        );
+        let sim_params_buf = gpu::empty(
+            d,
+            "stateful particle params",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<SimStepParamsGpu>(),
+        );
+        let state_bytes = total_state_slots as usize * std::mem::size_of::<ParticleStateGpu>();
+        let state_ping = [
+            gpu::empty(
+                d,
+                "stateful particles A",
+                Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+                state_bytes,
+            ),
+            gpu::empty(
+                d,
+                "stateful particles B",
+                Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+                state_bytes,
+            ),
+        ];
+
         Self {
             sites,
             packed: Vec::with_capacity(rows as usize),
@@ -134,6 +395,23 @@ impl Simulation {
             trails,
             trail_capacity,
             stats,
+            packed_stateful: Vec::with_capacity(stateful_sites.len()),
+            stateful_sites,
+            sim_emitters_buf,
+            sim_params_buf,
+            state_ping,
+            stateful_cache: RefCell::new(None),
+            ping: Cell::new(0),
+            primary_slots,
+            sub_offset,
+            sub_capacity,
+            ribbon_history_offset,
+            stateful_sprite_capacity,
+            analytic_count: 0,
+            stateful_count: 0,
+            last_seconds: None,
+            reset_pending: Cell::new(true),
+            frame_seq: 0,
             capacity,
             count: 0,
             limits,
@@ -142,8 +420,17 @@ impl Simulation {
             observed: Shared::default(),
         }
     }
+    pub fn has_stateful(&self) -> bool {
+        self.primary_slots > 0
+    }
     pub fn bytes(&self) -> usize {
-        (self.blocks.size() + self.trails.size() + self.stats.size()) as usize
+        (self.blocks.size()
+            + self.trails.size()
+            + self.stats.size()
+            + self.sim_emitters_buf.size()
+            + self.sim_params_buf.size()
+            + self.state_ping[0].size()
+            + self.state_ping[1].size()) as usize
     }
     pub fn bindings(
         &self,
@@ -167,6 +454,37 @@ impl Simulation {
             ],
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    fn build_stateful_groups(
+        &self,
+        d: &Device,
+        pipelines: &StatefulPipelines,
+        uniform: &Buffer,
+        dst: &Buffer,
+        acceleration: &Buffer,
+        depth_view: &w::TextureView,
+        water: &Buffer,
+    ) -> [w::BindGroup; 2] {
+        use gpu::{buf, tex};
+        std::array::from_fn(|p| {
+            d.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("stateful particle simulation"),
+                layout: &pipelines.layout,
+                entries: &[
+                    buf(0, uniform),
+                    buf(2, dst),
+                    buf(3, &self.stats),
+                    buf(5, &self.sim_emitters_buf),
+                    buf(6, &self.state_ping[p]),
+                    buf(7, &self.state_ping[1 - p]),
+                    tex(8, depth_view),
+                    buf(10, &self.sim_params_buf),
+                    buf(13, acceleration),
+                    buf(27, water),
+                ],
+            })
+        })
+    }
     pub fn prepare(
         &mut self,
         q: &Queue,
@@ -176,10 +494,28 @@ impl Simulation {
         enabled: bool,
         offset: u32,
     ) {
+        self.prepare_with_depth_flag(q, state, seconds, alpha, enabled, offset, true);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_depth_flag(
+        &mut self,
+        q: &Queue,
+        state: &world::State,
+        seconds: f32,
+        alpha: f32,
+        enabled: bool,
+        offset: u32,
+        depth_valid: bool,
+    ) {
+        self.analytic_count = 0;
+        self.stateful_count = 0;
         self.count = 0;
-        self.seconds = seconds.clamp(0., 86400.);
+        let clamped_seconds = seconds.clamp(0., 86400.);
+        self.seconds = clamped_seconds;
         self.packed.clear();
         self.packed_trails.clear();
+
+        // 1. Stateless analytic emitters (exact existing path).
         for site in &mut self.sites {
             let c = site.source.simulation.as_ref().unwrap();
             let mut color = linear(to_rgb(&site.source.color));
@@ -264,7 +600,12 @@ impl Simulation {
             };
             for k in (0..w.active).step_by(64) {
                 let block = Block {
-                    indices: [w.first + k, w.admitted, w.births, offset + self.count + k],
+                    indices: [
+                        w.first + k,
+                        w.admitted,
+                        w.births,
+                        offset + self.analytic_count + k,
+                    ],
                     schedule: [w.period, w.slots, site.seed, kind],
                     trail: trail_header,
                     origin: pos.extend(sec_per_birth),
@@ -283,17 +624,261 @@ impl Simulation {
                 };
                 self.packed.push(block);
             }
-            self.count += w.active;
+            self.analytic_count += w.active;
         }
-        if self.count > 0 {
+        if self.analytic_count > 0 {
             q.write_buffer(&self.blocks, 0, bytemuck::cast_slice(&self.packed));
             if !self.packed_trails.is_empty() {
                 q.write_buffer(&self.trails, 0, bytemuck::cast_slice(&self.packed_trails));
             }
         }
+
+        // 2. Opt-in stateful ping-pong GPU compute emitters.
+        if !self.stateful_sites.is_empty() {
+            let (dt, time_reset) = match self.last_seconds {
+                None => (0.0f32, true),
+                Some(prev) => {
+                    let delta = clamped_seconds - prev;
+                    if delta < -1e-4 || delta > 1.0 {
+                        (0.0f32, true)
+                    } else {
+                        (delta.clamp(0.0, 0.05), false)
+                    }
+                }
+            };
+            self.last_seconds = Some(clamped_seconds);
+            if time_reset {
+                self.reset_pending.set(true);
+            }
+            let do_reset = self.reset_pending.get();
+            self.packed_stateful.clear();
+            let mut running_sprite = offset.saturating_add(self.analytic_count);
+            for s in &mut self.stateful_sites {
+                let c = s.site.source.simulation.as_ref().unwrap();
+                let mut color = linear(to_rgb(&s.site.source.color));
+                let mut opacity = c.opacity;
+                let mut pos = s.site.position;
+                s.site.enabled = enabled;
+                let (pose_opt, is_direct) = match state.presentation(&s.site.id, alpha) {
+                    Some(p) => (Some(p), true),
+                    None => (
+                        state.presentation(&s.site.mount.root, alpha),
+                        s.site.mount.direct,
+                    ),
+                };
+                if let Some(pose) = pose_opt {
+                    s.site.enabled &= pose.visible;
+                    pos = if is_direct {
+                        Vec3::from_array(pose.translation)
+                    } else {
+                        s.site.mount.model(&pose).w_axis.truncate()
+                    };
+                    if is_direct && let Some(e) = &pose.emitter {
+                        s.site.source.rate = e.rate;
+                        s.site.source.color.clone_from(&e.color);
+                        color = linear(to_rgb(&e.color));
+                    }
+                    color *= Vec3::from_array(pose.tint) * pose.emission;
+                    opacity *= pose.opacity;
+                }
+                s.site.window = c.window(s.site.source.rate, f64::from(clamped_seconds));
+                let kind = match s.site.source.kind.as_str() {
+                    "motes" => 2u32,
+                    "embers" => 3u32,
+                    _ => 0u32,
+                };
+                let mut flags = 0u32;
+                if s.site.enabled {
+                    flags |= SIM_FLAG_ENABLED;
+                }
+                if c.collide_scene.as_ref().is_some_and(|sc| sc.enabled) {
+                    flags |= SIM_FLAG_COLLIDE_SCENE;
+                    if c.collide_scene.as_ref().is_some_and(|sc| sc.depth_buffer) {
+                        flags |= SIM_FLAG_COLLIDE_DEPTH;
+                    }
+                }
+                if c.collision.as_ref().is_some_and(|v| v.extinguish_in_water) {
+                    flags |= SIM_FLAG_EXTINGUISH_WATER;
+                }
+                if c.collision.as_ref().and_then(|v| v.floor).is_some() {
+                    flags |= SIM_FLAG_FLOOR;
+                }
+                if c.attractor.as_ref().is_some_and(|a| a.local) {
+                    flags |= SIM_FLAG_ATTR_LOCAL;
+                }
+                if let Some(sub) = &c.sub_emitter {
+                    if sub.on_collision {
+                        flags |= SIM_FLAG_SUB_COLLISION;
+                    }
+                    if sub.on_water {
+                        flags |= SIM_FLAG_SUB_WATER;
+                    }
+                }
+                let turb = c.turbulence.as_ref();
+                let sc = c.collide_scene.as_ref();
+                let floor_y = c.collision.as_ref().and_then(|v| v.floor).unwrap_or(0.0);
+                let floor_rest = c.collision.as_ref().map_or(0.0, |v| v.restitution);
+                let attr = c.attractor.as_ref();
+                let attr_axis = attr
+                    .map(|a| Vec3::from_array(a.axis).normalize_or(Vec3::Y))
+                    .unwrap_or(Vec3::Y);
+                let rib = c.ribbon.as_ref().filter(|r| r.enabled);
+                let sub = c.sub_emitter.as_ref();
+                let sub_rgb = sub
+                    .map(|se| linear(to_rgb(&se.color)))
+                    .unwrap_or(Vec3::ONE);
+
+                self.packed_stateful.push(SimEmitterGpu {
+                    slot_info: [s.first_primary, c.capacity, s.site.seed, kind],
+                    ribbon_info: [s.ribbon_segments, running_sprite, s.first_trail_slot, flags],
+                    origin_rate: [pos.x, pos.y, pos.z, s.site.source.rate],
+                    volume_life: [c.volume[0], c.volume[1], c.volume[2], c.lifetime],
+                    velocity_drag: [c.velocity[0], c.velocity[1], c.velocity[2], c.drag],
+                    spread_wind: [c.spread[0], c.spread[1], c.spread[2], c.wind],
+                    accel_rain: [
+                        c.acceleration[0],
+                        c.acceleration[1],
+                        c.acceleration[2],
+                        c.rain,
+                    ],
+                    color_opacity: [color.x, color.y, color.z, opacity],
+                    size_spin: [c.radius[0], c.radius[1], c.aspect, c.spin],
+                    turb_floor: [
+                        turb.map_or(0.0, |t| t.strength),
+                        turb.map_or(1.0, |t| t.frequency),
+                        turb.map_or(0.0, |t| t.scroll_speed),
+                        floor_y,
+                    ],
+                    collide_cfg: [
+                        sc.map_or(0.25, |v| v.friction),
+                        sc.map_or(0.45, |v| v.restitution),
+                        sc.map_or(1.0, |v| v.radius_scale),
+                        floor_rest,
+                    ],
+                    attr_pos: [
+                        attr.map_or(0.0, |a| a.center[0]),
+                        attr.map_or(0.0, |a| a.center[1]),
+                        attr.map_or(0.0, |a| a.center[2]),
+                        attr.map_or(0.0, |a| a.strength),
+                    ],
+                    attr_axis: [
+                        attr_axis.x,
+                        attr_axis.y,
+                        attr_axis.z,
+                        attr.map_or(0.0, |a| a.radius),
+                    ],
+                    attr_weights: [
+                        attr.map_or(1.0, |a| a.radial),
+                        attr.map_or(0.0, |a| a.swirl),
+                        rib.map_or(0.0, |r| r.width),
+                        rib.map_or(1.0, |r| r.stretch),
+                    ],
+                    sub_color: [
+                        sub_rgb.x,
+                        sub_rgb.y,
+                        sub_rgb.z,
+                        sub.map_or(0.5, |se| se.lifetime),
+                    ],
+                    sub_cfg: [
+                        sub.map_or(0.0, |se| se.burst_count as f32),
+                        sub.map_or(1.0, |se| se.spread),
+                        sub.map_or(2.0, |se| se.speed),
+                        sub.map_or(0.03, |se| se.radius),
+                    ],
+                });
+                running_sprite = running_sprite.saturating_add(s.sprite_slots);
+            }
+            let sub_sprite_base = running_sprite;
+            self.frame_seq = self.frame_seq.wrapping_add(1);
+            let params = SimStepParamsGpu {
+                dt_time: [
+                    dt,
+                    clamped_seconds,
+                    if depth_valid { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+                counts: [
+                    self.primary_slots,
+                    self.sub_offset,
+                    self.sub_capacity,
+                    u32::from(do_reset),
+                ],
+                layout: [
+                    sub_sprite_base,
+                    self.packed_stateful.len() as u32,
+                    self.frame_seq,
+                    self.ribbon_history_offset,
+                ],
+            };
+            q.write_buffer(
+                &self.sim_emitters_buf,
+                0,
+                bytemuck::cast_slice(&self.packed_stateful),
+            );
+            q.write_buffer(&self.sim_params_buf, 0, bytemuck::bytes_of(&params));
+            if enabled {
+                self.stateful_count = self.stateful_sprite_capacity;
+            }
+        }
+        self.count = self.analytic_count.saturating_add(self.stateful_count);
     }
     fn drops(&self) -> u64 {
-        self.sites.iter().map(|s| u64::from(s.window.dropped)).sum()
+        self.sites
+            .iter()
+            .map(|s| u64::from(s.window.dropped))
+            .chain(
+                self.stateful_sites
+                    .iter()
+                    .map(|s| u64::from(s.site.window.dropped)),
+            )
+            .sum()
+    }
+    fn schedule_readback(&self, d: &Device, e: &mut w::CommandEncoder, frame: u32, offline: bool) {
+        if offline || !frame.is_multiple_of(16) && frame != 1 {
+            return;
+        }
+        let read = gpu::empty(
+            d,
+            "particle observation",
+            Usage::COPY_DST | Usage::MAP_READ,
+            STATS_BYTES as usize,
+        );
+        e.copy_buffer_to_buffer(&self.stats, 0, &read, 0, STATS_BYTES);
+        let observed = self.observed.clone();
+        let (seconds, expected, modeled_drops) = (self.seconds, self.count, self.drops());
+        let reader = read.clone();
+        e.map_buffer_on_submit(&read, w::MapMode::Read, .., move |ok| {
+            if ok.is_err() {
+                return;
+            }
+            let Ok(bytes) = reader.slice(..).get_mapped_range() else {
+                return;
+            };
+            let u = |i: usize| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+            let mut slot = observed.borrow_mut();
+            if slot
+                .as_ref()
+                .and_then(|v| v["frame"].as_u64())
+                .unwrap_or_default()
+                < u64::from(frame)
+            {
+                *slot = Some(json!({
+                    "source": "WebGPU storage counters",
+                    "frame": frame,
+                    "seconds": seconds,
+                    "evaluated": u(0),
+                    "floorContact": u(1),
+                    "submerged": u(2),
+                    "inFrustum": u(3),
+                    "sceneHit": u(4),
+                    "subSpawned": u(5),
+                    "scope": "Particle centers and radii before opaque depth testing",
+                    "modeled": {"submitted": expected, "drops": modeled_drops}
+                }));
+            }
+            drop(bytes);
+            reader.unmap();
+        });
     }
     #[allow(clippy::too_many_arguments)]
     pub fn record(
@@ -306,10 +891,10 @@ impl Simulation {
         frame: u32,
         offline: bool,
     ) {
-        if self.count == 0 {
+        if self.analytic_count == 0 {
             return;
         }
-        e.clear_buffer(&self.stats, 0, None);
+        e.clear_buffer(&self.stats, 0, Some(STATS_PER_FRAME_CLEAR_BYTES));
         gpu::dispatch(
             e,
             "particle simulation",
@@ -319,32 +904,93 @@ impl Simulation {
             1,
             clock.map(|c| c.compute(15)),
         );
-        if offline || !frame.is_multiple_of(16) && frame != 1 {
+        if !self.has_stateful() {
+            self.schedule_readback(d, e, frame, offline);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_stateful(
+        &self,
+        d: &Device,
+        e: &mut w::CommandEncoder,
+        pipelines: &StatefulPipelines,
+        uniform: &Buffer,
+        dst: &Buffer,
+        acceleration: &Buffer,
+        depth_view: &w::TextureView,
+        water: &Buffer,
+        clock: Option<&Timer>,
+        frame: u32,
+        offline: bool,
+        advance: bool,
+        reset: bool,
+    ) {
+        if !advance || self.stateful_count == 0 || self.primary_slots == 0 {
             return;
         }
-        let read = gpu::empty(
-            d,
-            "particle observation",
-            Usage::COPY_DST | Usage::MAP_READ,
-            16,
-        );
-        e.copy_buffer_to_buffer(&self.stats, 0, &read, 0, 16);
-        let observed = self.observed.clone();
-        let (seconds, expected, modeled_drops) = (self.seconds, self.count, self.drops());
-        let reader = read.clone();
-        e.map_buffer_on_submit(&read,w::MapMode::Read,..,move|ok|{
-        if ok.is_err(){return}
-        let Ok(bytes)=reader.slice(..).get_mapped_range()else{return};
-        let u=|i:usize|u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap());
-        let mut slot=observed.borrow_mut();
-        if slot.as_ref().and_then(|v|v["frame"].as_u64()).unwrap_or_default()<u64::from(frame){
-            *slot=Some(json!({"source":"WebGPU storage counters","frame":frame,"seconds":seconds,"evaluated":u(0),
-                "floorContact":u(1),"submerged":u(2),"inFrustum":u(3),
-                "scope":"Particle centers and radii before opaque depth testing",
-                "modeled":{"submitted":expected,"drops":modeled_drops}}));
+        let full_reset = reset || self.reset_pending.get();
+        if self.analytic_count == 0 {
+            let clear_len = if full_reset {
+                STATS_BYTES
+            } else {
+                STATS_PER_FRAME_CLEAR_BYTES
+            };
+            e.clear_buffer(&self.stats, 0, Some(clear_len));
+        } else if full_reset {
+            e.clear_buffer(&self.stats, STATS_PER_FRAME_CLEAR_BYTES, Some(8));
         }
-        drop(bytes);reader.unmap();
-    });
+
+        let mut cache = self.stateful_cache.borrow_mut();
+        if cache
+            .as_ref()
+            .is_none_or(|c| c.depth != *depth_view || c.acceleration != *acceleration)
+        {
+            let groups = self.build_stateful_groups(
+                d,
+                pipelines,
+                uniform,
+                dst,
+                acceleration,
+                depth_view,
+                water,
+            );
+            *cache = Some(CachedStatefulBindings {
+                depth: depth_view.clone(),
+                acceleration: acceleration.clone(),
+                groups,
+            });
+        }
+        let p = self.ping.get();
+        let bg = &cache.as_ref().unwrap().groups[p];
+
+        if self.sub_capacity > 0 {
+            gpu::dispatch(
+                e,
+                "stateful sub-particle simulation",
+                &pipelines.sub_step,
+                bg,
+                self.sub_capacity.div_ceil(64),
+                1,
+                None,
+            );
+        }
+        let timer_write = if self.analytic_count == 0 {
+            clock.map(|c| c.compute(15))
+        } else {
+            None
+        };
+        gpu::dispatch(
+            e,
+            "stateful particle simulation",
+            &pipelines.main_step,
+            bg,
+            self.primary_slots.div_ceil(64),
+            1,
+            timer_write,
+        );
+        self.ping.set(1 - p);
+        self.reset_pending.set(false);
+        self.schedule_readback(d, e, frame, offline);
     }
     pub fn report(&self, clock: Option<&Timer>) -> Value {
         if self.capacity == 0 {
@@ -374,11 +1020,32 @@ impl Simulation {
                 }
                 v
             })
+            .chain(self.stateful_sites.iter().map(|s| {
+                let mut v = s.site.window.report(
+                    &s.site.id,
+                    &s.site.source,
+                    s.site.source.simulation.as_ref().unwrap(),
+                );
+                v["enabled"] = json!(s.site.enabled);
+                v["stateful"] = json!(true);
+                v["ribbonSegments"] = json!(s.ribbon_segments);
+                v
+            }))
             .collect::<Vec<_>>();
-        json!({"enabled":true,"seconds":self.seconds,"capacity":self.capacity,"emitters":self.sites.len(),"limits":self.limits,"adapterClamped":self.adapter_clamped,"descriptorBytes":self.bytes(),
-     "modeled":{"submitted":self.count,"drops":self.drops(),"sources":sources},
-     "observation":self.observed.borrow().clone().unwrap_or_else(||json!({"reason":"Awaiting a completed real-time readback"})),
-     "timing":timing})
+        json!({
+            "enabled": true,
+            "seconds": self.seconds,
+            "capacity": self.capacity,
+            "emitters": self.sites.len() + self.stateful_sites.len(),
+            "statefulEmitters": self.stateful_sites.len(),
+            "subPoolCapacity": self.sub_capacity,
+            "limits": self.limits,
+            "adapterClamped": self.adapter_clamped,
+            "descriptorBytes": self.bytes(),
+            "modeled": {"submitted": self.count, "drops": self.drops(), "sources": sources},
+            "observation": self.observed.borrow().clone().unwrap_or_else(|| json!({"reason":"Awaiting a completed real-time readback"})),
+            "timing": timing
+        })
     }
 }
 
@@ -436,16 +1103,21 @@ mod tests {
         wait(
             None,
             adapter.request_device(&w::DeviceDescriptor {
-                label: Some("emission world-trail test device"),
+                label: Some("emission test device"),
                 ..Default::default()
             }),
         )
         .ok()
     }
 
-    fn read_sprites(d: &Device, q: &Queue, src: &Buffer, count: usize) -> Vec<SpriteOut> {
-        let bytes = (count * std::mem::size_of::<SpriteOut>()) as u64;
-        let staging = gpu::empty(d, "sprites readback", Usage::COPY_DST | Usage::MAP_READ, bytes as usize);
+    fn read_buf<T: Pod>(d: &Device, q: &Queue, src: &Buffer, count: usize) -> Vec<T> {
+        let bytes = (count * std::mem::size_of::<T>()) as u64;
+        let staging = gpu::empty(
+            d,
+            "test readback",
+            Usage::COPY_DST | Usage::MAP_READ,
+            bytes as usize,
+        );
         let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
         enc.copy_buffer_to_buffer(src, 0, &staging, 0, bytes);
         q.submit([enc.finish()]);
@@ -514,7 +1186,8 @@ mod tests {
           }}
         "#;
         project.scripts.insert(project.game.rules.clone(), script.into());
-        let mut run = world::Run::new(&project, &world::cook_rules(script).unwrap(), 119, 0).unwrap();
+        let mut run =
+            world::Run::new(&project, &world::cook_rules(script).unwrap(), 119, 0).unwrap();
 
         let source = crate::gpu::shader_source::link(
             &[world::water::WGSL, include_str!("shaders/emission.wgsl")].join("\n"),
@@ -542,7 +1215,6 @@ mod tests {
         );
         let water = gpu::empty(&d, "test water", Usage::STORAGE | Usage::COPY_DST, 256 * 16);
 
-        // Wide overhead reverse-Z camera that sees the entire [0..35, -35..5] arena cleanly.
         let eye = vec3(15., 80., 10.);
         let target = vec3(15., 0., -15.);
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
@@ -564,7 +1236,11 @@ mod tests {
         q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
         let bind = sim.bindings(&d, &pipeline, &uniform, &sprites, &water);
 
-        let eval = |sim: &mut Simulation, state: &world::State, wall_seconds: f32, alpha: f32| -> Vec<SpriteOut> {
+        let eval = |sim: &mut Simulation,
+                    state: &world::State,
+                    wall_seconds: f32,
+                    alpha: f32|
+         -> Vec<SpriteOut> {
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
             enc.clear_buffer(&sprites, 0, None);
             sim.prepare(&q, state, wall_seconds, alpha, true, 0);
@@ -573,51 +1249,327 @@ mod tests {
             if sim.count == 0 {
                 vec![]
             } else {
-                read_sprites(&d, &q, &sprites, sim.count as usize)
+                read_buf(&d, &q, &sprites, sim.count as usize)
             }
         };
 
-        // 1. After 90-degree turn (tick 60): leg 1 stays east (z == 0), leg 2 sits north (x == 30).
         run.advance(60).unwrap();
         let saved = run.recording();
         let out60 = eval(&mut sim, &run.state, 1.0, 1.0);
         assert_eq!(out60.len(), 60);
         let east_count = out60
             .iter()
-            .filter(|s| s.pos[3] > 0. && s.pos[0] > 0. && s.pos[0] < 30. && s.pos[2].abs() < 1e-4)
+            .filter(|s| {
+                s.pos[3] > 0. && s.pos[0] > 0. && s.pos[0] < 30. && s.pos[2].abs() < 1e-4
+            })
             .count();
         let north_count = out60
             .iter()
-            .filter(|s| s.pos[3] > 0. && (s.pos[0] - 30.).abs() < 1e-4 && s.pos[2] < 0. && s.pos[2] > -30.)
+            .filter(|s| {
+                s.pos[3] > 0. && (s.pos[0] - 30.).abs() < 1e-4 && s.pos[2] < 0. && s.pos[2] > -30.
+            })
             .count();
-        assert!(east_count >= 25, "expected east leg particles on GPU, got {east_count}");
-        assert!(north_count >= 25, "expected north leg particles on GPU, got {north_count}");
+        assert!(
+            east_count >= 25,
+            "expected east leg particles on GPU, got {east_count}"
+        );
+        assert!(
+            north_count >= 25,
+            "expected north leg particles on GPU, got {north_count}"
+        );
 
-        // 2. Paused (speed = 0): wall-clock seconds change does not disturb world-space particles.
         let out60_paused = eval(&mut sim, &run.state, 99.5, 1.0);
-        assert_eq!(out60_paused, out60, "paused render must match bit-identically regardless of wall clock");
+        assert_eq!(
+            out60_paused, out60,
+            "paused render must match bit-identically regardless of wall clock"
+        );
 
-        // 3. Cut rate to 0 for 30 ticks while emitter zooms to x = 180: old particles stay put and survive!
         run.advance(30).unwrap();
         let out90 = eval(&mut sim, &run.state, 1.5, 1.0);
         assert_eq!(out90.len(), 60);
         for (a, b) in out60.iter().zip(out90.iter()) {
             if a.pos[3] > 0. && b.pos[3] > 0. {
-                assert!((a.pos[0] - b.pos[0]).abs() < 1e-4 && (a.pos[2] - b.pos[2]).abs() < 1e-4,
-                    "world-space particle moved after rate cut: {a:?} -> {b:?}");
+                assert!(
+                    (a.pos[0] - b.pos[0]).abs() < 1e-4 && (a.pos[2] - b.pos[2]).abs() < 1e-4,
+                    "world-space particle moved after rate cut: {a:?} -> {b:?}"
+                );
             }
         }
-        assert!(out90.iter().all(|s| s.pos[0] <= 30.01), "no particle should follow the emitter past x=30");
+        assert!(
+            out90.iter().all(|s| s.pos[0] <= 30.01),
+            "no particle should follow the emitter past x=30"
+        );
 
-        // 4. Replay seek/restore reproduces bit-identical GPU sprite buffer!
         run.restore(&saved).unwrap();
         run.advance(30).unwrap();
         let out90_replayed = eval(&mut sim, &run.state, 1.5, 1.0);
-        assert_eq!(out90_replayed, out90, "replay restore must reproduce bit-identical GPU sprites");
+        assert_eq!(
+            out90_replayed, out90,
+            "replay restore must reproduce bit-identical GPU sprites"
+        );
 
-        // 5. Advance past lifetime (tick 185): all particles expire to 0 active.
         run.advance(95).unwrap();
         let out185 = eval(&mut sim, &run.state, 3.1, 1.0);
-        assert!(out185.is_empty(), "expected 0 live particles after lifetime expiry, got {}", out185.len());
+        assert!(
+            out185.is_empty(),
+            "expected 0 live particles after lifetime expiry, got {}",
+            out185.len()
+        );
+    }
+
+    #[test]
+    fn gpu_stateful_turbulence_bvh_bounce_sub_emitter_and_ribbons() {
+        let Some((d, q)) = gpu() else {
+            eprintln!("[emission::tests] skipping GPU test: no adapter available");
+            return;
+        };
+        let spark_wall_cfg = world::particles::Config {
+            capacity: 32,
+            lifetime: 2.0,
+            velocity: [10.0, 0.0, 0.0],
+            spread: [0.0, 0.0, 0.0],
+            volume: [0.0, 0.0, 0.0],
+            acceleration: [0.0, -1.0, 0.0],
+            wind: 0.0,
+            radius: [0.05, 0.04],
+            opacity: 1.0,
+            gpu_sim: true,
+            turbulence: Some(world::particles::Turbulence {
+                strength: 4.0,
+                frequency: 1.0,
+                scroll_speed: 0.5,
+            }),
+            collide_scene: Some(world::particles::SceneCollision {
+                enabled: true,
+                friction: 0.2,
+                restitution: 0.8,
+                depth_buffer: false,
+                radius_scale: 1.0,
+            }),
+            ribbon: Some(world::particles::Ribbon {
+                enabled: true,
+                width: 0.04,
+                segments: 1,
+                stretch: 1.5,
+            }),
+            sub_emitter: Some(world::particles::SubEmitter {
+                burst_count: 4,
+                spread: 1.2,
+                speed: 3.5,
+                color: "#ffdd66".into(),
+                lifetime: 0.6,
+                radius: 0.03,
+                on_collision: true,
+                on_water: false,
+            }),
+            ..Default::default()
+        };
+        spark_wall_cfg.validate().unwrap();
+
+        let ribbon_vortex_cfg = world::particles::Config {
+            capacity: 16,
+            lifetime: 2.5,
+            velocity: [0.0, 2.0, 0.0],
+            spread: [0.2, 0.2, 0.2],
+            volume: [0.5, 0.1, 0.5],
+            acceleration: [0.0, 0.0, 0.0],
+            wind: 0.0,
+            radius: [0.05, 0.02],
+            opacity: 0.9,
+            gpu_sim: true,
+            attractor: Some(world::particles::Attractor {
+                center: [0.0, 2.0, 0.0],
+                strength: 10.0,
+                radial: 0.8,
+                swirl: 2.5,
+                axis: [0.0, 1.0, 0.0],
+                radius: 12.0,
+                local: true,
+            }),
+            ribbon: Some(world::particles::Ribbon {
+                enabled: true,
+                width: 0.05,
+                segments: 4,
+                stretch: 1.0,
+            }),
+            ..Default::default()
+        };
+        ribbon_vortex_cfg.validate().unwrap();
+
+        let mut project = world::fixtures::example();
+        project.game.armies.clear();
+        project.game.play = Some(world::Play::default());
+        project.game.terrain = Some(world::Terrain::default());
+        project.kits.clear();
+        project.game.requirements.clear();
+        project.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": project.game.scene,
+            "entities": [
+                {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,5,18]},"Camera":{"target":[0,1.5,0],"fov":55}}},
+                {"id":"sparks","name":"WallSparks","components":{"Transform":{"translation":[0,1.5,0]},
+                    "Emitter":{"kind":"embers","rate":60.0,"color":"#ff6622","simulation":spark_wall_cfg}}},
+                {"id":"ribbons","name":"VortexRibbons","components":{"Transform":{"translation":[-3,1.0,0]},
+                    "Emitter":{"kind":"motes","rate":30.0,"color":"#44ccff","simulation":ribbon_vortex_cfg}}}
+            ]
+        }))
+        .unwrap();
+        let script = "return {step(){return {}}}";
+        project.scripts.insert(project.game.rules.clone(), script.into());
+        let run = world::Run::new(&project, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
+
+        let source = crate::gpu::shader_source::link(
+            &[world::water::WGSL, include_str!("shaders/emission.wgsl")].join("\n"),
+            false,
+        );
+        let module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("stateful emission test shader"),
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        let pipelines = StatefulPipelines::new(&d, &module);
+
+        let mut sim = Simulation::new(&d, &project);
+        assert!(sim.has_stateful());
+        assert!(sim.sub_capacity >= 64);
+
+        let sprites = gpu::empty(
+            &d,
+            "stateful test sprites",
+            Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
+            sim.capacity as usize * std::mem::size_of::<SpriteOut>(),
+        );
+        let water = gpu::empty(&d, "test water", Usage::STORAGE | Usage::COPY_DST, 256 * 16);
+        // Single solid BoxProxy wall at x in [1.5, 2.5], y in [-2, 6], z in [-6, 6].
+        // Escape index lo.w = 1.0 (end of 1-node tree), leaf opacity hi.w = 1.0.
+        let wall = art::scene::BoxProxy {
+            min: [1.5, -2.0, -6.0, 1.0],
+            max: [2.5, 6.0, 6.0, 1.0],
+            albedo: [0.6, 0.6, 0.6, 0.0],
+        };
+        let acceleration = gpu::upload(
+            &d,
+            "test wall bvh",
+            Usage::STORAGE | Usage::COPY_DST,
+            &[wall],
+        );
+        let depth_img = gpu::Image::new(&d, "test depth", 16, 16, gpu::DEPTH);
+
+        let eye = vec3(0., 4., 16.);
+        let target = vec3(0., 1.5, 0.);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let near = 0.2_f32;
+        let far = 200.0_f32;
+        let proj = Mat4::perspective_infinite_reverse_rh(55_f32.to_radians(), 1.0, near);
+        let mut frame = crate::lighting::Frame::zeroed();
+        frame.clip = proj * view;
+        frame.inv_clip = frame.clip.inverse();
+        frame.eye = eye.extend(0.0);
+        frame.screen = vec4(1024., 1024., 1024., 1024.);
+        frame.lens = vec4(512., 0., 0., 1.);
+        frame.counts[1] = 1; // 1 BVH node in `acceleration`
+        frame.clip_planes = vec4(near, far, near.recip(), far.recip());
+        let uniform = gpu::empty(
+            &d,
+            "stateful frame uniform",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<crate::lighting::Frame>(),
+        );
+
+        let mut run_frames = |sim: &mut Simulation, frames: u32| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
+            let mut total_scene_hits = 0u32;
+            let mut total_sub_spawned = 0u32;
+            let mut last_stats = vec![0u32; 8];
+            for step in 0..frames {
+                let sec = step as f32 / 60.0;
+                frame.eye.w = sec;
+                frame.settings[1] = u32::from(step == 0);
+                q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
+                let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
+                sim.prepare_with_depth_flag(&q, &run.state, sec, 1.0, true, 0, false);
+                sim.record_stateful(
+                    &d,
+                    &mut enc,
+                    &pipelines,
+                    &uniform,
+                    &sprites,
+                    &acceleration,
+                    &depth_img.view,
+                    &water,
+                    None,
+                    step + 1,
+                    true,
+                    true,
+                    step == 0,
+                );
+                q.submit([enc.finish()]);
+                last_stats = read_buf::<u32>(&d, &q, &sim.stats, 8);
+                total_scene_hits += last_stats[4];
+                total_sub_spawned += last_stats[5];
+            }
+            let latest_ping = 1 - sim.ping.get();
+            let states = read_buf::<ParticleStateGpu>(
+                &d,
+                &q,
+                &sim.state_ping[latest_ping],
+                sim.primary_slots as usize,
+            );
+            let out_sprites = read_buf::<SpriteOut>(&d, &q, &sprites, sim.count as usize);
+            last_stats[4] = total_scene_hits;
+            last_stats[5] = total_sub_spawned;
+            (last_stats, states, out_sprites)
+        };
+
+        let (stats, states, out_sprites) = run_frames(&mut sim, 35);
+        assert!(stats[0] > 0, "expected evaluated stateful particles, got {stats:?}");
+        assert!(stats[3] > 0, "expected visible stateful sprites, got {stats:?}");
+        assert!(
+            stats[4] > 0,
+            "expected BoxProxy BVH wall collisions (sceneHit > 0), got {stats:?}"
+        );
+        assert!(
+            stats[5] > 0,
+            "expected atomic sub-emitter burst spawns on wall impact, got {stats:?}"
+        );
+
+        // Verify emitter 0 particles bounced cleanly (reflected vel.x < 0), curled in Z under 3D turbulence,
+        // and never tunneled deep inside the wall at x in [1.5, 2.5].
+        let emitter0_live: Vec<_> = states[..32]
+            .iter()
+            .filter(|s| s.pos_age[3] > 0.0)
+            .collect();
+        assert!(!emitter0_live.is_empty());
+        assert!(
+            emitter0_live.iter().any(|s| s.vel_life[0] < -1.0),
+            "expected reflected X velocity after BVH wall impact"
+        );
+        assert!(
+            emitter0_live.iter().any(|s| s.pos_age[2].abs() > 0.02),
+            "expected 3D curl turbulence lateral Z deflection"
+        );
+        assert!(
+            emitter0_live.iter().all(|s| s.pos_age[0] <= 1.60),
+            "particles must not penetrate BVH wall at x=1.5"
+        );
+
+        // Verify sprites include sparks (kind 7), connected ribbon segments (kind 6), and sub-emitter bursts.
+        let spark_sprites = out_sprites
+            .iter()
+            .filter(|s| s.pos[3] > 0.0 && (s.shape[0] - 7.0).abs() < 0.01)
+            .count();
+        let ribbon_sprites = out_sprites
+            .iter()
+            .filter(|s| s.pos[3] > 0.0 && (s.shape[0] - 6.0).abs() < 0.01)
+            .count();
+        assert!(spark_sprites > 0, "expected velocity-stretched spark sprites (kind 7)");
+        assert!(ribbon_sprites > 0, "expected connected ribbon segment sprites (kind 6)");
+
+        // Deterministic reset check: resetting and re-running the same sequence reproduces identical sprites.
+        let mut sim_a = Simulation::new(&d, &project);
+        let (_, _, seq_a) = run_frames(&mut sim_a, 16);
+        sim_a.last_seconds = None;
+        sim_a.reset_pending.set(true);
+        sim_a.frame_seq = 0;
+        let (_, _, seq_b) = run_frames(&mut sim_a, 16);
+        assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
     }
 }

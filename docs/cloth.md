@@ -87,3 +87,29 @@ Run the matched camera test twice against the same private battle content, choos
 At tick 193 on a staged Four Banners build, the previous and candidate clients had the same gameplay digest, actor IDs, 200 soldiers, 40 mounts, eight vehicles, 272 palettes and 1,679,872 palette bytes. The overview used five actor draws and 202,960 triangles in each. The close rear view kept 14 draws and increased submitted triangles from 1,090,025 to 1,094,373. Reported geometry memory increased 6,008 bytes. The standard rear visible cape's unit normal spread rose from 0.178 to 0.474. The saddle blanket stayed visible in both cameras, wind changed the hem and the rider's seat, stirrup and rein errors remained zero. A jittered motion sweep on staged content also passed its roster, contact, temporal and replay assertions with 13,739 hoof and 40,483 boot samples.
 
 The stock changes require no new downloads or asset pages. The tested candidate's Brotli-compressed Wasm was 33,770 bytes larger than the reference, including concurrent engine changes. These counters describe the sampled builds. Use the release startup and frame benchmark for timing qualification.
+
+## Interactive presentation GPU simulation
+
+For visual effects, garments, and hair grooms that need live physical response without disturbing deterministic 60 Hz gameplay digests or lockstep/projected replays, the renderer provides opt-in presentation-only GPU compute solvers:
+
+### Opt-in stateful GPU particles (`world::particles::Config`)
+
+Existing emitters stay on the stateless analytic `emit_particles` kernel unless one of these backward-compatible opt-in fields is present (omitted fields serialize identically to prior releases):
+
+| Field | Purpose |
+| --- | --- |
+| `gpuSim` | Explicitly opt into the ping-pong stateful GPU compute path (`simulate_sub_particles` + `simulate_particles` in `emission.wgsl`). |
+| `turbulence` | 3D divergence-free curl-noise field (`strength`, `frequency`, `scrollSpeed`). |
+| `collideScene` | Real 3D collisions against the scene `BoxProxy` BVH (`acceleration`) with optional Reverse-Z `depthBuffer` fallback, `restitution`, `friction`, and `radiusScale`. |
+| `attractor` | Point/vortex force center (`center`, `strength`, `radial`, `swirl`, `axis`, `radius`, `local`). |
+| `ribbon` | Velocity-stretched sparks (`segments: 1`) or connected multi-segment 3D world-space ribbons (`segments: 2..16`, `width`, `stretch`) rendered in the shared `particles.wgsl` pass. |
+| `subEmitter` | Secondary impact bursts (`burstCount`, `spread`, `speed`, `color`, `lifetime`, `radius`, `onCollision`, `onWater`) allocated via an atomic sub-spawn ring cursor on collision or water entry. |
+
+All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0, 0.05]`, uses deterministic per-slot seeded PRNG, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
+
+### Interactive XPBD cloth & Verlet hair-strand grooms (`sim_xpbd.wgsl`)
+
+`crates/art/src/cloth.rs` (`ClothTopology`, `ClothCollider`, `ClothParams`), `crates/engine/src/model/strands.rs` (`extract_alembic_guides`, `guides_from_card_metadata`, `bind_card_vertices_to_guides`), and `crates/player/src/gpu_sim.rs` (`XpbdClothSim`, `HairStrandGroomSim`, `GpuXpbdRunner`) pair a CPU reference with the standalone WGSL compute kernel `crates/player/src/shaders/sim_xpbd.wgsl`:
+
+- **XPBD Cloth:** Graph-colored vertex-disjoint distance stretch constraints, singularity-free isometric dihedral bending constraints, aerodynamic wind drag (`dot(n, v_rel) * n`), sphere and capsule collider push-out with Coulomb friction, pinned socket anchors, and opt-in strain-based tearing (`max_stretch_ratio`) that cleanly splits overstretched edges without NaNs or exploding vertices.
+- **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains built from Ogawa `.abc` groom curves or fallback hair-card metadata, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.

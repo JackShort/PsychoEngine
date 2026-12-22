@@ -42,6 +42,7 @@ mod render;
 mod ui;
 mod effects;
 mod emission;
+mod gpu_sim;
 mod timing;
 mod shared;
 #[cfg(not(target_arch="wasm32"))]

@@ -131,6 +131,12 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     out.extend(survey("forward+tiles+rays", &fwd_traced));
     out.extend(survey("image", &image_formation()));
     out.extend(survey("clouds", &clouds()));
+    out.extend(survey(
+        "emission",
+        &linked_global(&[world::water::WGSL, include_str!("../src/shaders/emission.wgsl")].join("\n")),
+    ));
+    out.extend(survey("particles", &linked_global(include_str!("../src/shaders/particles.wgsl"))));
+    out.extend(survey("sim_xpbd", include_str!("../src/shaders/sim_xpbd.wgsl")));
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
     out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));
     out.extend(survey(

@@ -923,6 +923,247 @@ pub(super) fn build_groom_report(
     (report, overall)
 }
 
+/// A simulatable guide-strand polyline extracted from an Alembic `.abc` groom
+/// or fallback hair-card metadata, stored in local scalp/head metres.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GuideChain {
+    pub points: Vec<[f32; 3]>,
+    pub rest_lengths: Vec<f32>,
+    pub width: f32,
+    pub is_guide: bool,
+}
+
+/// Set of guide-strand chains ready for presentation Verlet/XPBD hair simulation.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroomGuideRig {
+    pub chains: Vec<GuideChain>,
+    pub unit_scale: f32,
+}
+
+/// Skinning weights binding one render hair-card or ribbon vertex to up to 4
+/// simulated guide-strand chains for smooth real-time deformation.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StrandSkinBinding {
+    pub guides: [u32; 4],
+    pub t: [f32; 4],
+    pub weights: [f32; 4],
+}
+
+#[allow(dead_code)]
+fn decode_guide_mask(raw: &[u8], curve_count: usize) -> Option<Vec<bool>> {
+    if raw.is_empty() || curve_count == 0 {
+        return None;
+    }
+    for payload in [raw, raw.get(16..).unwrap_or(&[])] {
+        if payload.len() == curve_count * 4 {
+            let mut mask = Vec::with_capacity(curve_count);
+            let mut ok = true;
+            for chunk in payload.chunks_exact(4) {
+                let v = i32::from_le_bytes(chunk.try_into().unwrap());
+                if !(0..=1).contains(&v) {
+                    ok = false;
+                    break;
+                }
+                mask.push(v == 1);
+            }
+            if ok {
+                return Some(mask);
+            }
+        }
+        if payload.len() == curve_count && payload.iter().all(|&b| b <= 1) {
+            return Some(payload.iter().map(|&b| b == 1).collect());
+        }
+    }
+    None
+}
+
+/// Extract simulatable guide-strand polyline chains directly from an Ogawa
+/// Alembic (`.abc`) groom buffer. Prefers curves flagged by `groom_guide == 1`
+/// when present and scales vertex positions by `unit_scale` (e.g. `0.01` for
+/// UE5 centimetre grooms or `1.0` for metre grooms).
+#[allow(dead_code)]
+pub fn extract_alembic_guides(bytes: &[u8], max_guides: usize, unit_scale: f32) -> GroomGuideRig {
+    let scale = if unit_scale.is_finite() && unit_scale > 0. {
+        unit_scale
+    } else {
+        0.01
+    };
+    let mut rig = GroomGuideRig {
+        chains: Vec::new(),
+        unit_scale: scale,
+    };
+    if bytes.len() > MAX_GROOM_BYTES || bytes.len() < 16 || &bytes[..5] != b"Ogawa" || max_guides == 0
+    {
+        return rig;
+    }
+    let root_off = read_u64_le(bytes, 8).unwrap_or(0) as usize;
+    if root_off == 0 || root_off >= bytes.len() {
+        return rig;
+    }
+    let mut info = AlembicGroomInfo::default();
+    let mut walk = OgawaWalk {
+        bytes,
+        visited: BTreeSet::new(),
+        nodes: 0,
+        attrs: BTreeSet::new(),
+        nvertices: None,
+        positions: None,
+        widths_raw: None,
+        guides_raw: None,
+        unit_to_mm: scale * 1000.0,
+    };
+    walk.walk_group(root_off, 0, &mut info);
+    let (Some(counts), Some(pts)) = (walk.nvertices, walk.positions) else {
+        return rig;
+    };
+    let guide_mask = walk
+        .guides_raw
+        .and_then(|raw| decode_guide_mask(raw, counts.len()));
+    let has_flagged = guide_mask
+        .as_ref()
+        .is_some_and(|m| m.iter().any(|&flag| flag));
+    let mean_width = walk
+        .widths_raw
+        .and_then(|raw| decode_widths_mm(raw, walk.unit_to_mm))
+        .map_or(1.5e-4, |(lo, hi)| 0.5 * (lo + hi) * 1e-3);
+
+    let mut candidates = Vec::new();
+    let mut cursor = 0usize;
+    for (idx, &c) in counts.iter().enumerate() {
+        let len = c as usize;
+        if cursor + len <= pts.len() && len >= 2 {
+            let flagged = guide_mask
+                .as_ref()
+                .and_then(|m| m.get(idx).copied())
+                .unwrap_or(false);
+            if !has_flagged || flagged {
+                candidates.push((cursor, len, flagged));
+            }
+        }
+        cursor = cursor.saturating_add(len);
+    }
+    let stride = (candidates.len() / max_guides).max(1);
+    for (i, &(start, len, flagged)) in candidates.iter().enumerate() {
+        if i % stride != 0 || rig.chains.len() >= max_guides {
+            continue;
+        }
+        let mut points = Vec::with_capacity(len);
+        let mut rest_lengths = Vec::with_capacity(len.saturating_sub(1));
+        for p in &pts[start..start + len] {
+            points.push([p[0] * scale, p[1] * scale, p[2] * scale]);
+        }
+        for seg in points.windows(2) {
+            let a = Vec3::from_array(seg[0]);
+            let b = Vec3::from_array(seg[1]);
+            rest_lengths.push(a.distance(b).max(1e-4));
+        }
+        rig.chains.push(GuideChain {
+            points,
+            rest_lengths,
+            width: mean_width,
+            is_guide: flagged || !has_flagged,
+        });
+    }
+    rig
+}
+
+/// Synthesize simulatable guide-strand chains from cooked `CardGroomMetadata`
+/// guide roots so hair-card characters without `.abc` files also simulate smoothly.
+#[allow(dead_code)]
+pub fn guides_from_card_metadata(meta: &CardGroomMetadata, segments: usize) -> GroomGuideRig {
+    let segs = segments.clamp(2, 24);
+    let mut chains = Vec::with_capacity(meta.guide_roots.len());
+    for root in &meta.guide_roots {
+        let origin = Vec3::from_array(root.position);
+        let dir = Vec3::from_array(root.direction).normalize_or(Vec3::NEG_Y);
+        let total_len = root.length.max(0.02);
+        let seg_len = total_len / segs as f32;
+        let mut points = Vec::with_capacity(segs + 1);
+        for k in 0..=segs {
+            points.push((origin + dir * (seg_len * k as f32)).to_array());
+        }
+        chains.push(GuideChain {
+            points,
+            rest_lengths: vec![seg_len; segs],
+            width: root.width.max(1e-4),
+            is_guide: true,
+        });
+    }
+    GroomGuideRig {
+        chains,
+        unit_scale: 1.0,
+    }
+}
+
+/// Bind render hair-card or grown-strand vertices to their `k_nearest` (`1..=4`)
+/// guide-strand chains using inverse-distance weights and closest segment parameter `t`.
+#[allow(dead_code)]
+pub fn bind_card_vertices_to_guides(
+    vertices: &[ModelVertex],
+    rig: &GroomGuideRig,
+    k_nearest: usize,
+) -> Vec<StrandSkinBinding> {
+    let k = k_nearest.clamp(1, 4);
+    if rig.chains.is_empty() {
+        return vec![StrandSkinBinding::default(); vertices.len()];
+    }
+    vertices
+        .iter()
+        .map(|v| {
+            let p = Vec3::from_array(v.pos);
+            let mut best: Vec<(f32, u32, f32)> = Vec::with_capacity(rig.chains.len());
+            for (g_idx, chain) in rig.chains.iter().enumerate() {
+                if chain.points.len() < 2 {
+                    continue;
+                }
+                let seg_count = chain.points.len() - 1;
+                let mut min_d2 = f32::MAX;
+                let mut best_t = 0.0f32;
+                for s in 0..seg_count {
+                    let a = Vec3::from_array(chain.points[s]);
+                    let b = Vec3::from_array(chain.points[s + 1]);
+                    let ab = b - a;
+                    let len_sq = ab.length_squared();
+                    let u = if len_sq > 1e-12 {
+                        ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let proj = a + ab * u;
+                    let d2 = p.distance_squared(proj);
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                        best_t = (s as f32 + u) / seg_count as f32;
+                    }
+                }
+                best.push((min_d2, g_idx as u32, best_t));
+            }
+            best.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            best.truncate(k);
+            let mut binding = StrandSkinBinding::default();
+            let mut sum_w = 0.0f32;
+            for (slot, &(d2, g_idx, t)) in best.iter().enumerate() {
+                let w = 1.0 / (d2.sqrt() + 1e-3);
+                binding.guides[slot] = g_idx;
+                binding.t[slot] = t;
+                binding.weights[slot] = w;
+                sum_w += w;
+            }
+            if sum_w > 0.0 {
+                for w in &mut binding.weights {
+                    *w /= sum_w;
+                }
+            } else {
+                binding.weights[0] = 1.0;
+            }
+            binding
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod synthetic_abc {
     //! Minimal Ogawa Alembic (`.abc`) binary builder for hair groom tests.
@@ -1143,5 +1384,55 @@ mod tests {
         bare_link.has_coverage = false;
         let (_, bare_readiness) = build_groom_report(&[], &[bare_link]);
         assert_eq!(bare_readiness, GroomReadiness::MissingCoverage);
+    }
+
+    #[test]
+    fn extract_alembic_guides_and_card_skinning_weights() {
+        let ogawa = sample_ogawa_groom();
+        let rig = extract_alembic_guides(&ogawa, 16, 0.01);
+        // sample_ogawa_groom marks curves 0 and 2 with `groom_guide == 1`.
+        assert_eq!(rig.chains.len(), 2);
+        for chain in &rig.chains {
+            assert!(chain.is_guide);
+            assert_eq!(chain.points.len(), 3);
+            assert_eq!(chain.rest_lengths.len(), 2);
+            // 3 cm vertical spacing * 0.01 scale = 0.03 m.
+            assert!((chain.rest_lengths[0] - 0.03).abs() < 1e-5);
+            assert!((chain.rest_lengths[1] - 0.03).abs() < 1e-5);
+        }
+
+        // Card-metadata fallback produces valid guide chains and normalized vertex bindings.
+        let mut card = RawPiece::default();
+        for row in 0..=2 {
+            for col in 0..=1 {
+                let p = Vec3::new(col as f32 * 0.04, 1.7 - row as f32 * 0.08, 0.0);
+                card.vertices.push(ModelVertex::new(
+                    p,
+                    Vec3::Z,
+                    Vec2::new(col as f32, row as f32 / 2.0),
+                ));
+            }
+        }
+        card.indices = vec![0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5];
+        card.material.cutoff = 0.5;
+        let link = inspect_card_piece(
+            &card,
+            1.0,
+            &Setting::default(),
+            "Hair_Bob_Cards",
+            "MI_Hair",
+            "hairCards",
+            0,
+        );
+        let card_rig = guides_from_card_metadata(&link.metadata, 4);
+        assert_eq!(card_rig.chains.len(), 1);
+        assert_eq!(card_rig.chains[0].points.len(), 5);
+        let bindings = bind_card_vertices_to_guides(&card.vertices, &card_rig, 4);
+        assert_eq!(bindings.len(), card.vertices.len());
+        for b in &bindings {
+            let sum: f32 = b.weights.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "weights must sum to 1: {b:?}");
+            assert!((0.0..=1.0).contains(&b.t[0]));
+        }
     }
 }

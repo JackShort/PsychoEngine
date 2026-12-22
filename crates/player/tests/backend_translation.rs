@@ -40,7 +40,7 @@ fn modules() -> Vec<Module> {
     // tiles, its coverage test writing tile requests, as tests/material_detail.rs links it.
     let main = materials::link_virtual(materials::link(shader("main"), true), true).replace("/*OE_COVERAGE_ID*/", "_=virtual_request(v);");
     list.push(module("main (detail and virtual tiles)", shader_source::link(&main, true)));
-    for file in ["local_blit", "relocate", "ui", "debug_draw", "virtual_gather"] {
+    for file in ["local_blit", "relocate", "ui", "debug_draw", "virtual_gather", "sim_xpbd"] {
         list.push(module(file, shader(file)));
     }
     // Half precision needs DXC's shader model 6.2 and a Vulkan device

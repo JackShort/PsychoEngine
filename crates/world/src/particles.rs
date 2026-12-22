@@ -25,6 +25,149 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// 3D divergence-free curl-noise turbulence acceleration for stateful GPU particles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Turbulence {
+    /// Peak curl acceleration in m/s² (0..100).
+    pub strength: f32,
+    /// Spatial noise frequency in cycles/m (0.01..20).
+    pub frequency: f32,
+    /// Domain scroll speed in m/s (0..50).
+    pub scroll_speed: f32,
+}
+impl Default for Turbulence {
+    fn default() -> Self {
+        Self {
+            strength: 2.0,
+            frequency: 0.75,
+            scroll_speed: 0.6,
+        }
+    }
+}
+
+/// Opt-in 3D scene collision (against the scene `BoxProxy` BVH and/or Reverse-Z depth buffer).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct SceneCollision {
+    pub enabled: bool,
+    /// Tangential sliding friction in [0, 1].
+    pub friction: f32,
+    /// Normal rebound restitution in [0, 1].
+    pub restitution: f32,
+    /// Fallback screen-space Reverse-Z depth buffer bounce test.
+    pub depth_buffer: bool,
+    /// Collision sphere radius multiplier relative to sprite radius (0.1..4).
+    pub radius_scale: f32,
+}
+impl Default for SceneCollision {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            friction: 0.25,
+            restitution: 0.45,
+            depth_buffer: true,
+            radius_scale: 1.0,
+        }
+    }
+}
+
+/// Point / vortex force center for stateful GPU particles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Attractor {
+    /// Center position in metres (world space, or offset from emitter when `local` is true).
+    pub center: [f32; 3],
+    /// Force magnitude in m/s² (-200..200; positive attracts, negative repels).
+    pub strength: f32,
+    /// Radial pull weight (-10..10).
+    pub radial: f32,
+    /// Tangential swirl weight around `axis` (-10..10).
+    pub swirl: f32,
+    /// Vortex axis (normalized on GPU).
+    pub axis: [f32; 3],
+    /// Falloff radius in metres (0 = soft inverse-distance falloff; 0.1..500 = finite radius).
+    pub radius: f32,
+    /// Interpret `center` relative to emitter origin when true.
+    pub local: bool,
+}
+impl Default for Attractor {
+    fn default() -> Self {
+        Self {
+            center: [0., 0., 0.],
+            strength: 5.0,
+            radial: 1.0,
+            swirl: 0.0,
+            axis: [0., 1., 0.],
+            radius: 12.0,
+            local: true,
+        }
+    }
+}
+
+/// Velocity-stretched sparks (`segments == 1`) or connected multi-segment ribbons (`segments >= 2`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Ribbon {
+    pub enabled: bool,
+    /// Ribbon half-width in metres (0 uses particle radius; 0..4).
+    pub width: f32,
+    /// Connected segments per particle (1 = velocity-stretched spark, 2..=16 = trail ribbon).
+    pub segments: u32,
+    /// Velocity stretch scale for sparks (0..10).
+    pub stretch: f32,
+}
+impl Default for Ribbon {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            width: 0.0,
+            segments: 1,
+            stretch: 1.0,
+        }
+    }
+}
+
+/// Secondary burst emitter triggered on collision or water impact via GPU atomic sub-spawn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct SubEmitter {
+    /// Particles spawned per impact event (1..=32).
+    pub burst_count: u32,
+    /// Random velocity spread in m/s (0..50).
+    pub spread: f32,
+    /// Launch speed along impact reflection / normal in m/s (0..100).
+    pub speed: f32,
+    /// Hex color "#RRGGBB".
+    pub color: String,
+    /// Sub-particle lifetime in seconds (0.05..10).
+    pub lifetime: f32,
+    /// Sub-particle start radius in metres (0.002..4).
+    pub radius: f32,
+    /// Trigger burst on floor / scene BVH / depth impact.
+    pub on_collision: bool,
+    /// Trigger burst on water surface entry.
+    pub on_water: bool,
+}
+impl Default for SubEmitter {
+    fn default() -> Self {
+        Self {
+            burst_count: 4,
+            spread: 1.5,
+            speed: 3.0,
+            color: "#ffd27d".into(),
+            lifetime: 0.6,
+            radius: 0.03,
+            on_collision: true,
+            on_water: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
@@ -46,6 +189,18 @@ pub struct Config {
     pub spin: f32,
     pub aspect: f32,
     pub collision: Option<Collision>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpu_sim: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbulence: Option<Turbulence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collide_scene: Option<SceneCollision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attractor: Option<Attractor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ribbon: Option<Ribbon>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_emitter: Option<SubEmitter>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -74,10 +229,32 @@ impl Default for Config {
             spin: 0.3,
             aspect: 1.,
             collision: None,
+            gpu_sim: false,
+            turbulence: None,
+            collide_scene: None,
+            attractor: None,
+            ribbon: None,
+            sub_emitter: None,
         }
     }
 }
 impl Config {
+    /// Returns true when this emitter opts into the ping-pong stateful GPU compute
+    /// presentation simulation rather than the stateless analytic kernel.
+    pub fn uses_gpu_sim(&self) -> bool {
+        self.gpu_sim
+            || self.turbulence.as_ref().is_some_and(|t| t.strength > 0.)
+            || self.collide_scene.as_ref().is_some_and(|c| c.enabled)
+            || self
+                .attractor
+                .as_ref()
+                .is_some_and(|a| a.strength.abs() > 0.)
+            || self.ribbon.as_ref().is_some_and(|r| r.enabled)
+            || self
+                .sub_emitter
+                .as_ref()
+                .is_some_and(|s| s.burst_count > 0 && (s.on_collision || s.on_water))
+    }
     pub fn validate(&self) -> Result<()> {
         self.validate_with_max(MAX_SOURCE)
     }
@@ -125,6 +302,65 @@ impl Config {
                     "Floor collisions require downward acceleration of at least 0.001 m/s²".into(),
                 );
             }
+        }
+        if let Some(t) = &self.turbulence
+            && (!range(t.strength, 0., 100.)
+                || !range(t.frequency, 0.01, 20.)
+                || !range(t.scroll_speed, 0., 50.))
+        {
+            return Err(
+                "turbulence requires strength 0..100, frequency 0.01..20 and scrollSpeed 0..50"
+                    .into(),
+            );
+        }
+        if let Some(sc) = &self.collide_scene
+            && (!range(sc.friction, 0., 1.)
+                || !range(sc.restitution, 0., 1.)
+                || !range(sc.radius_scale, 0.1, 4.))
+        {
+            return Err(
+                "collideScene requires friction 0..1, restitution 0..1 and radiusScale 0.1..4"
+                    .into(),
+            );
+        }
+        if let Some(a) = &self.attractor {
+            let axis_len_sq =
+                a.axis[0] * a.axis[0] + a.axis[1] * a.axis[1] + a.axis[2] * a.axis[2];
+            if !vec(a.center, -2000., 2000.)
+                || !range(a.strength, -200., 200.)
+                || !range(a.radial, -10., 10.)
+                || !range(a.swirl, -10., 10.)
+                || !vec(a.axis, -100., 100.)
+                || !(axis_len_sq.is_finite() && axis_len_sq > 1e-6)
+                || !range(a.radius, 0., 500.)
+            {
+                return Err(
+                    "attractor requires finite center, non-zero axis, strength -200..200, radial/swirl -10..10 and radius 0..500"
+                        .into(),
+                );
+            }
+        }
+        if let Some(r) = &self.ribbon
+            && (!range(r.width, 0., 4.)
+                || !(1..=16).contains(&r.segments)
+                || !range(r.stretch, 0., 10.))
+        {
+            return Err(
+                "ribbon requires width 0..4, segments 1..16 and stretch 0..10".into(),
+            );
+        }
+        if let Some(se) = &self.sub_emitter
+            && (!(1..=32).contains(&se.burst_count)
+                || !range(se.spread, 0., 50.)
+                || !range(se.speed, 0., 100.)
+                || !crate::valid_color(&se.color)
+                || !range(se.lifetime, 0.05, 10.)
+                || !range(se.radius, 0.002, 4.))
+        {
+            return Err(
+                "subEmitter requires burstCount 1..32, spread 0..50, speed 0..100, #RRGGBB color, lifetime 0.05..10 and radius 0.002..4"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -185,11 +421,15 @@ impl Window {
             }
             Space::World => self.requested.max(if self.period > 1 { self.period } else { 0 }),
         };
-        json!({"id":id,"kind":source.kind,"space":c.space,"rate":source.rate,"capacity":c.capacity,"lifetime":c.lifetime,
+        let mut report = json!({"id":id,"kind":source.kind,"space":c.space,"rate":source.rate,"capacity":c.capacity,"lifetime":c.lifetime,
    "originHalfExtents":c.volume,"velocitySpread":c.spread,"peakDemand":peak,
    "active":self.active,"liveDemand":self.requested,"liveDeficit":self.requested-self.active,
    "births":self.births,"admitted":self.admitted,"drops":self.dropped,
-   "firstOrdinal":self.first,"collision":c.collision,"wind":c.wind,"rain":c.rain,"seed":c.seed})
+   "firstOrdinal":self.first,"collision":c.collision,"wind":c.wind,"rain":c.rain,"seed":c.seed});
+        if c.uses_gpu_sim() {
+            report["gpuSim"] = json!(true);
+        }
+        report
     }
 }
 
@@ -979,5 +1219,87 @@ mod tests {
         assert!((live[0].1.position[2] - 2.0).abs() < 1e-4);
         assert!((live[19].1.position[0] - 19.5).abs() < 1e-4);
         assert!((live[19].1.position[2] - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gpu_sim_schema_defaults_validation_and_zero_digest_drift() {
+        // 1. Default Config omits all new presentation-sim fields cleanly for backward compatibility.
+        let def = Config::default();
+        assert!(!def.uses_gpu_sim());
+        let val = serde_json::to_value(&def).unwrap();
+        let obj = val.as_object().unwrap();
+        for absent in [
+            "gpuSim",
+            "turbulence",
+            "collideScene",
+            "attractor",
+            "ribbon",
+            "subEmitter",
+        ] {
+            assert!(
+                !obj.contains_key(absent),
+                "default Config must omit {absent}: {val}"
+            );
+        }
+
+        // 2. Opt-in Niagara-style GPU sim fields parse, validate, and round-trip cleanly.
+        let full_json = json!({
+            "capacity": 512,
+            "lifetime": 2.5,
+            "acceleration": [0.0, -9.81, 0.0],
+            "gpuSim": true,
+            "turbulence": {"strength": 4.0, "frequency": 1.2, "scrollSpeed": 1.5},
+            "collideScene": {"enabled": true, "friction": 0.3, "restitution": 0.65, "depthBuffer": true, "radiusScale": 1.2},
+            "attractor": {"center": [0.0, 2.0, 0.0], "strength": 12.0, "radial": 1.0, "swirl": 2.5, "axis": [0.0, 1.0, 0.0], "radius": 15.0, "local": true},
+            "ribbon": {"enabled": true, "width": 0.04, "segments": 6, "stretch": 1.5},
+            "subEmitter": {"burstCount": 6, "spread": 2.0, "speed": 4.5, "color": "#ffaa44", "lifetime": 0.5, "radius": 0.02, "onCollision": true, "onWater": true}
+        });
+        let full: Config = serde_json::from_value(full_json).unwrap();
+        assert!(full.uses_gpu_sim());
+        full.validate().unwrap();
+        let roundtrip: Config = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(full, roundtrip);
+
+        // 3. Invalid opt-in field ranges are rejected cleanly.
+        let bad_cases = [
+            json!({"turbulence": {"strength": -1.0}}),
+            json!({"turbulence": {"frequency": 0.0}}),
+            json!({"collideScene": {"restitution": 1.5}}),
+            json!({"collideScene": {"friction": -0.1}}),
+            json!({"attractor": {"axis": [0.0, 0.0, 0.0]}}),
+            json!({"attractor": {"strength": 500.0}}),
+            json!({"ribbon": {"segments": 0}}),
+            json!({"ribbon": {"segments": 32}}),
+            json!({"subEmitter": {"burstCount": 0}}),
+            json!({"subEmitter": {"color": "not-a-color"}}),
+            json!({"subEmitter": {"lifetime": 0.01}}),
+        ];
+        for bad in bad_cases {
+            let cfg: Config = serde_json::from_value(bad.clone()).unwrap();
+            assert!(cfg.validate().is_err(), "expected validation failure for {bad}");
+        }
+
+        // 4. Zero gameplay digest drift between analytic emitter and full GPU-sim emitter.
+        let src = r#"
+          return {step(f) {
+            const x = Math.sin(f.tick * 0.1) * 4.0;
+            const z = Math.cos(f.tick * 0.1) * 4.0;
+            return {actors:{mover:{translation:[x, 1.0, z], emitter:{rate: 90}}}};
+          }}
+        "#;
+        let analytic_emitter = json!({"kind":"embers","rate":90.0,"color":"#ff8844","simulation":def});
+        let gpu_emitter = json!({"kind":"embers","rate":90.0,"color":"#ff8844","simulation":full});
+        let mut run_a = world_trail_run(src, analytic_emitter, vec![]);
+        let mut run_b = world_trail_run(src, gpu_emitter, vec![]);
+        assert_eq!(run_a.state.digest(), run_b.state.digest());
+        for step in [30, 30, 60] {
+            run_a.advance(step).unwrap();
+            run_b.advance(step).unwrap();
+            assert_eq!(
+                run_a.state.digest(),
+                run_b.state.digest(),
+                "presentation GPU sim options must never change deterministic gameplay digest"
+            );
+        }
     }
 }

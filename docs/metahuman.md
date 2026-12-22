@@ -132,6 +132,7 @@ Alembic (`.abc`) strand grooms are not rendered directly as curves yet, but the 
 - **Ogawa `.abc` containers** are inspected in pure Rust within strict memory/recursion bounds to extract curve count, control point count, guide curve count, representative guide roots, width range (assuming UE5 centimetre units unless metre metadata is present), and UE5 groom attributes (`groom_width`/`widths`, `groom_root_uv`, `groom_guide`, `groom_group_id`, `groom_flow`, `groom_color`).
 - **HDF5 `.abc` containers** and non-Alembic placeholders are identified honestly without claiming curve decoding.
 - **Fallback card linkage**: each `.abc` groom is paired deterministically with matching hair card meshes (`Hair_S_Bob.abc` -> `Hair_S_Bob_CardsMesh`), and hair card pieces are inspected via `art::visual::groom::inspect_cards` for card count, estimated strand curve count, guide roots, width bounds and flow coverage.
+- **Presentation guide-strand simulation**: `crates/engine/src/model/strands.rs` extracts simulatable guide-strand polyline chains (`extract_alembic_guides` / `guides_from_card_metadata`) and 4-guide vertex skinning weights (`bind_card_vertices_to_guides`) for the presentation-only Verlet/XPBD hair solver (`HairStrandGroomSim` and `sim_xpbd.wgsl` in `crates/player/src/gpu_sim.rs`; see [cloth.md](cloth.md#interactive-presentation-gpu-simulation)).
 - Structured readiness (`ready-strands`, `ready-fallback-cards`, `metadata-only`, `cards-only`, `missing-coverage`, `unsupported`) is reported under `report.metahuman.grooms`.
 
 ## Budget
