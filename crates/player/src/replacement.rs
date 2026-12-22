@@ -7,24 +7,152 @@ use crate::{
     visual::Visuals,
 };
 
+/// Coalesced transition plan for surface pipelines and forward MRT targets.
+/// Combining visuals, skin scatter, virtual-tile feedback, material detail,
+/// and RTT admission into a single pass avoids double shader compilation and
+/// preserves warm render targets whenever attachment formats did not change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SurfaceProgramPlan {
+    next_signals: opaque::Demand,
+    next_visuals: bool,
+    next_detail: bool,
+    next_rtt: bool,
+    add_skin_pipeline: bool,
+    pipelines_rebuilt: bool,
+    targets_rebuilt: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_surface_reconcile(
+    current_signals: opaque::Demand,
+    has_visuals: bool,
+    has_detail: bool,
+    has_rtt: bool,
+    compact: bool,
+    want_visuals: bool,
+    want_skin: bool,
+    want_tiles: bool,
+    want_detail: bool,
+    want_rtt: bool,
+) -> SurfaceProgramPlan {
+    let next_visuals = has_visuals || want_visuals;
+    let next_detail = has_detail || (!compact && want_detail);
+    let next_rtt = has_rtt || want_rtt;
+    let skin_on = current_signals.scatter || (!compact && want_skin);
+    let tiles_on = current_signals.feedback || (!compact && want_tiles);
+    let next_signals = current_signals
+        .with_indirect(false)
+        .with_skin(skin_on)
+        .with_feedback(tiles_on)
+        .with_indirect(!compact);
+    let targets_rebuilt = next_signals != current_signals;
+    let pipelines_rebuilt = targets_rebuilt
+        || next_visuals != has_visuals
+        || next_detail != has_detail
+        || next_rtt != has_rtt;
+    let add_skin_pipeline = !current_signals.scatter && next_signals.scatter;
+    SurfaceProgramPlan {
+        next_signals,
+        next_visuals,
+        next_detail,
+        next_rtt,
+        add_skin_pipeline,
+        pipelines_rebuilt,
+        targets_rebuilt,
+    }
+}
+
+struct ReconcileOutcome {
+    pipelines_rebuilt: bool,
+    targets_rebuilt: bool,
+}
+
+fn elapsed_ms(started: f64) -> f64 {
+    (((crate::timestamp() - started).max(0.0)) * 100.0).round() / 100.0
+}
+
 impl Renderer {
-    /// A project that gains its first skin gains the attachment that light
-    /// on skin is written to. The surface programs, their bindings and the
-    /// frame's targets are made again around it. Says whether they were.
-    fn admit_skin(&mut self, project: &world::Project) -> bool {
-        let p = &mut self.program;
-        let held = !self.compact && opaque::holds_skin(&self.steady.world.manifest.visuals, project);
-        let next = p.signals.with_indirect(false).with_skin(held).with_indirect(!self.compact);
-        if p.signals.scatter || !next.scatter {
-            return false;
+    /// Reconcile surface programs, steady bindings, and frame targets in one
+    /// coalesced step. Compiles shaders at most once, reallocates `Targets`
+    /// only when forward attachment formats actually change (preserving warm
+    /// history/exposure/scene_copy/lens targets otherwise), and rebinds when
+    /// traced acceleration storage grew.
+    fn reconcile_surface_programs(
+        &mut self,
+        project: &world::Project,
+        staged_bind: Option<SteadyBindings>,
+        staged_targets: Option<(scene_order::Selection, BindGroup)>,
+        traced_grown: bool,
+    ) -> ReconcileOutcome {
+        let want_visuals = self.steady.world.visuals.is_some();
+        let want_skin = opaque::holds_skin(&self.steady.world.manifest.visuals, project);
+        let want_tiles = self.steady.materials.tiles.active();
+        let want_detail = self
+            .steady
+            .world
+            .manifest
+            .materials
+            .iter()
+            .any(|m| m.detail_edge.is_some());
+        let want_rtt = self.steady.rtt.has_targets();
+
+        let plan = plan_surface_reconcile(
+            self.program.signals,
+            self.program.visuals.is_some(),
+            self.program.detail,
+            self.program.rtt,
+            self.compact,
+            want_visuals,
+            want_skin,
+            want_tiles,
+            want_detail,
+            want_rtt,
+        );
+
+        if plan.pipelines_rebuilt {
+            let p = &mut self.program;
+            p.signals = plan.next_signals;
+            if plan.add_skin_pipeline {
+                p.skin = Some(crate::skin::pipeline(&self.device));
+            }
+            p.surface = SurfacePrograms::new(
+                &self.device,
+                plan.next_visuals,
+                p.graph.spec.as_ref(),
+                p.signals,
+                p.forward,
+                plan.next_detail,
+                plan.next_rtt,
+            );
+            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
+        } else if traced_grown {
+            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
+        } else if let Some(bind) = staged_bind {
+            self.bind = bind;
         }
-        p.signals = next;
-        p.skin = Some(crate::skin::pipeline(&self.device));
-        p.surface = SurfacePrograms::new(&self.device, p.visuals.is_some(), p.graph.spec.as_ref(), p.signals, p.forward, p.detail, p.rtt);
-        self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
-        self.targets = Targets::new(&self.device, &self.program, &self.steady, self.targets.dimensions(), self.frame.uses_lens());
-        self.extensions.targets_changed();
-        true
+
+        if plan.targets_rebuilt {
+            self.targets = Targets::new(
+                &self.device,
+                &self.program,
+                &self.steady,
+                self.targets.dimensions(),
+                self.frame.uses_lens(),
+            );
+            self.extensions.targets_changed();
+        } else {
+            if let Some((select, dust)) = staged_targets {
+                self.targets.select = select;
+                self.targets.dust = dust;
+            }
+            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        }
+        self.rebind_subs();
+
+        ReconcileOutcome {
+            pipelines_rebuilt: plan.pipelines_rebuilt,
+            targets_rebuilt: plan.targets_rebuilt,
+        }
     }
     fn stage_models(
         &self,
@@ -86,6 +214,7 @@ impl Renderer {
         base: Vec<u8>,
         coarse: Vec<u8>,
     ) -> JsResult<String> {
+        let started = crate::timestamp();
         if self.film.is_some() {
             return Err(err("A film capture is in progress"));
         }
@@ -113,13 +242,27 @@ impl Renderer {
         }
 
         let world = &mut self.steady.world;
+        let old_fp = (
+            world::fingerprint(&world.manifest.visuals),
+            world::fingerprint(&world.manifest.materials),
+            world::fingerprint(&world.manifest.pages),
+        );
+        let new_fp = (
+            world::fingerprint(&manifest.visuals),
+            world::fingerprint(&manifest.materials),
+            world::fingerprint(&manifest.pages),
+        );
         let before = world.visuals.as_ref().map_or(0, |v| v.bytes) + self.steady.materials.bytes;
         let after = visuals.as_ref().map_or(0, |v| v.bytes) + materials.bytes;
         world.bytes = world.bytes - world.visuals.as_ref().map_or(0, |v| v.bytes)
             + visuals.as_ref().map_or(0, |v| v.bytes);
         world.visuals = visuals;
         let traced = world.trace(crate::lighting::TRACE_BASE);
-        self.steady.transport.install_traced(&self.queue, traced);
+        if !coarse.is_empty() && !self.compact {
+            self.steady.transport.traced.albedo_cache.ingest_stream(&coarse);
+        }
+        let traced_grown = self.steady.transport.install_traced(&self.device, &self.queue, traced);
+        let world = &mut self.steady.world;
         world.manifest.pages = manifest.pages;
         world.manifest.materials = manifest.materials;
         world.manifest.visuals = manifest.visuals;
@@ -130,17 +273,24 @@ impl Renderer {
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.steady.distant.invalidate();
-        self.bind = bindings;
-        if !(self.admit_skin(&game.project) | self.admit_tiles()) {
-            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        let outcome = self.reconcile_surface_programs(&game.project, Some(bindings), None, traced_grown);
+        let changed = before != after
+            || !coarse.is_empty()
+            || old_fp != new_fp
+            || traced_grown
+            || outcome.targets_rebuilt;
+        if changed {
+            self.generation = 0;
+            self.light_frame = 0;
+            self.box_signature = "changed models".into();
         }
-        self.generation = 0;
-        self.light_frame = 0;
-        self.box_signature = "changed models".into();
         let world = &self.steady.world;
+        let swap_ms = elapsed_ms(started);
         let reply = json!({"tick":expected_tick,"modelGeneration":world.model_generation,"oldBytes":before,"newBytes":after,
             "models":world.manifest.visuals.models.len(),"slots":world.manifest.visuals.slots.len(),
-            "materials":world.manifest.materials.len(),"invalidated":["visuals","materials","motionVectors",
+            "materials":world.manifest.materials.len(),"swapMs":swap_ms,
+            "pipelinesRebuilt":outcome.pipelines_rebuilt,"targetsRebuilt":outcome.targets_rebuilt,"tracedGrown":traced_grown,
+            "invalidated":["visuals","materials","motionVectors",
                 "shadows","depthHistory","temporalAA","indirectLighting"]}).to_string();
         self.invalidate_live_inspector();
         Ok(reply)
@@ -154,6 +304,7 @@ impl Renderer {
         manifest_text: String,
         coarse: Vec<u8>,
     ) -> JsResult<String> {
+        let started = crate::timestamp();
         if self.film.is_some() {
             return Err(err("A film capture is in progress"));
         }
@@ -203,23 +354,27 @@ impl Renderer {
         }
         let old_bytes = self.steady.materials.bytes;
         let new_bytes = materials.bytes;
+        let materials_changed = !coarse.is_empty()
+            || old_bytes != new_bytes
+            || world::fingerprint(&self.steady.world.manifest.materials)
+                != world::fingerprint(&manifest.materials);
         self.steady.materials = materials;
         self.steady.world.manifest.materials = manifest.materials;
         self.steady.world.model_generation = self.steady.world.model_generation.saturating_add(1);
         let generation = self.steady.world.model_generation;
         let mat_count = self.steady.world.manifest.materials.len();
+        if !coarse.is_empty() {
+            self.steady.transport.ingest_material_albedo(&self.queue, &coarse);
+        }
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.steady.distant.invalidate();
-        self.bind = bindings;
-        // A surface that brings in the first virtual layer needs the tile
-        // feedback attachment, as a model or scene replacement does.
-        if !self.admit_tiles() {
-            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+        let outcome = self.reconcile_surface_programs(&game.project, Some(bindings), None, false);
+        if materials_changed || outcome.targets_rebuilt {
+            self.generation = 0;
+            self.light_frame = 0;
+            self.box_signature = "changed materials".into();
         }
-        self.generation = 0;
-        self.light_frame = 0;
-        self.box_signature = "changed materials".into();
         self.invalidate_live_inspector();
         Ok(json!({
             "tick": expected_tick,
@@ -227,6 +382,10 @@ impl Renderer {
             "oldBytes": old_bytes,
             "newBytes": new_bytes,
             "materials": mat_count,
+            "swapMs": elapsed_ms(started),
+            "pipelinesRebuilt": outcome.pipelines_rebuilt,
+            "targetsRebuilt": outcome.targets_rebuilt,
+            "tracedGrown": false,
             "invalidated": ["materials", "shadows", "temporalAA", "indirectLighting"]
         })
         .to_string())
@@ -242,6 +401,7 @@ impl Renderer {
         coarse: Vec<u8>,
         sky: Vec<u8>,
     ) -> JsResult<String> {
+        let started = crate::timestamp();
         if self.film.is_some() {
             return Err(err("A film capture is in progress"));
         }
@@ -330,34 +490,15 @@ impl Renderer {
         if let Some(reason) = self.fault.lock().unwrap().as_ref() {
             return Err(err(reason));
         }
-        let need_visuals = self.program.visuals.is_none() && steady.world.visuals.is_some();
-        let need_detail = !self.compact
-            && !self.program.detail
-            && steady.world.manifest.materials.iter().any(|m| m.detail_edge.is_some());
-        let need_rtt = !self.program.rtt && steady.rtt.has_targets();
         self.steady = steady;
         self.rtt_slots = Default::default();
-        if need_visuals || need_detail || need_rtt {
-            let p = &mut self.program;
-            p.surface = SurfacePrograms::new(
-                &self.device,
-                p.visuals.is_some() || need_visuals,
-                p.graph.spec.as_ref(),
-                p.signals,
-                p.forward,
-                p.detail || need_detail,
-                p.rtt || need_rtt,
-            );
-            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
-        } else {
-            self.bind = bind;
-        }
         self.extensions = extensions;
-        if !(self.admit_skin(&game.project) | self.admit_tiles()) {
-            self.targets.select = select;
-            self.targets.dust = dust;
-            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
-        }
+        let outcome = self.reconcile_surface_programs(
+            &game.project,
+            Some(bind),
+            Some((select, dust)),
+            false,
+        );
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed scene".into();
@@ -368,8 +509,55 @@ impl Renderer {
             "entities": game.project.scene.entities.len(),
             "materials": self.steady.world.manifest.materials.len(),
             "lights": self.steady.lamps.source_count(),
+            "swapMs": elapsed_ms(started),
+            "pipelinesRebuilt": outcome.pipelines_rebuilt,
+            "targetsRebuilt": outcome.targets_rebuilt,
+            "tracedGrown": false,
             "invalidated": ["scene", "materials", "lights", "shadows", "depthHistory", "temporalAA", "indirectLighting"]
         })
         .to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_surface_programs_coalesces_transitions_and_preserves_warm_targets() {
+        let base = opaque::Demand::default().with_indirect(true);
+        assert!(base.indirect && !base.scatter && !base.feedback);
+
+        // 1. Hot-swapping models/materials with no new features rebuilds neither pipelines nor targets.
+        let noop = plan_surface_reconcile(base, true, false, false, false, true, false, false, false, false);
+        assert!(!noop.pipelines_rebuilt && !noop.targets_rebuilt && !noop.add_skin_pipeline);
+        assert!(noop.next_signals == base);
+
+        // 2. Introducing skin AND virtual tiles simultaneously coalesces into ONE single rebuild
+        //    (instead of compiling shaders and reallocating Targets twice).
+        let both = plan_surface_reconcile(base, true, false, false, false, true, true, true, false, false);
+        assert!(both.pipelines_rebuilt && both.targets_rebuilt && both.add_skin_pipeline);
+        assert!(both.next_signals.scatter && both.next_signals.feedback && !both.next_signals.indirect);
+        // A second identical swap after admission is a clean zero-hitch no-op.
+        let steady = plan_surface_reconcile(both.next_signals, true, false, false, false, true, true, true, false, false);
+        assert!(!steady.pipelines_rebuilt && !steady.targets_rebuilt && !steady.add_skin_pipeline);
+
+        // 3. Introducing visuals + detail + RTT without changing forward MRT formats rebuilds
+        //    pipelines ONCE and preserves warm Targets/history/exposure/scene_copy.
+        let prog_only = plan_surface_reconcile(base, false, false, false, false, true, false, false, true, true);
+        assert!(prog_only.pipelines_rebuilt && !prog_only.targets_rebuilt);
+        assert!(prog_only.next_visuals && prog_only.next_detail && prog_only.next_rtt);
+        assert!(prog_only.next_signals == base);
+
+        // 4. Plugin signals consuming 28 B leave room for tile feedback (4 B) but not skin (8 B).
+        let crowded = opaque::Demand { normals: true, ids: true, material_ids: true, ..Default::default() };
+        let capped = plan_surface_reconcile(crowded, true, false, false, false, true, true, true, false, false);
+        assert!(!capped.next_signals.scatter && capped.next_signals.feedback && !capped.next_signals.indirect);
+        assert!(capped.pipelines_rebuilt && capped.targets_rebuilt && !capped.add_skin_pipeline);
+
+        // 5. Compact profile never admits skin scatter, virtual tile feedback, detail banks, or indirect G-buf.
+        let compact = plan_surface_reconcile(opaque::Demand::default(), true, false, false, true, true, true, true, true, false);
+        assert!(!compact.pipelines_rebuilt && !compact.targets_rebuilt);
+        assert!(!compact.next_signals.scatter && !compact.next_signals.feedback && !compact.next_signals.indirect);
     }
 }

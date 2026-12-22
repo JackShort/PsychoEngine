@@ -130,6 +130,14 @@ The drawer communicates exclusively with the local engine-side broker (`tools/li
 
 Verified by [the Studio Activity Feed test](../tests/e2e/studio-activity-feed.test.mjs).
 
+## Zero-Hitch Live Asset Swaps & Persistent Mesh Tracing
+
+Live `replaceModels`, `replaceMaterials`, and `replaceScene` swaps prepare GPU buffers alongside resident resources inside validation/OOM error scopes before committing at an exact simulation tick:
+
+- **Coalesced surface reconciliation:** Visuals, skin subsurface scatter, virtual-texture tile feedback, material detail banks, and render-to-texture (`RTT`) admission are reconciled in a single pass (`reconcile_surface_programs`). A swap that introduces multiple features at once compiles surface pipelines at most once, preserves warm `Targets`, temporal `history`, auto-exposure, and refraction copies whenever forward MRT formats do not change, and only resets temporal `generation = 0` when geometry or materials actually changed.
+- **Dynamic traced acceleration growth:** When `replaceModels` introduces more traced mesh triangles than the initial level capacity, `Transport::install_traced` grows the occluder/traced storage buffer by `1.5×` (capped cleanly by `TRACED_ROW_BUDGET` and `device.limits().max_storage_buffer_binding_size`), preserves static/rigid box proxy rows in `[0..rigid::ROWS]`, rebuilds native hardware ray-query BLAS/TLAS structures when active, updates `Transport.bytes`, and automatically rebinds steady and target bind groups so mesh tracing stays active without reloading the level.
+- **Swap telemetry:** Every `replaceModels`, `replaceMaterials`, and `replaceScene` JSON reply reports `swapMs`, `pipelinesRebuilt`, `targetsRebuilt`, and `tracedGrown` alongside its existing fields.
+
 ## Reproduce
 
 Use the three-client test with an existing Periastron session, an exported build ID and a new local output folder. It observes a movement through the same instance from CLI, Psychoscript and MCP, captures a frame, detaches, reconnects, checks standalone delivery and closes the test instance. The independent motion fixture exercises timing, an obstructed camera, custom spans and the Perfetto trace.

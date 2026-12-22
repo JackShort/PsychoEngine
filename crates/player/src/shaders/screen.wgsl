@@ -890,56 +890,128 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     }
     return vec4f(min(c,vec3f(65504.)),1.);
 }
+const SHADE_TSR_RCAS:u32=33554432u;
+fn tsr_lanczos2(x:f32)->f32{
+    let ax=abs(x);
+    if ax<1e-4{return 1.;}
+    if ax>=2.{return 0.;}
+    let px=PI*ax;
+    return (sin(px)*sin(px*.5))/(px*px*.5);
+}
+fn tsr_rcas_gain()->f32{
+    let rcas_on=(f.shading.x&SHADE_TSR_RCAS)!=0u&&f.settings.z==0u&&f.display[0].w<.5&&f.lens.w>.01&&f.lens.w<.99;
+    return select(0.,clamp((1.-f.lens.w)*1.15,0.,.55),rcas_on);
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
     let half_in=px*.5;
     let uv=v.uv+f.lens.yz*vec2f(.5,-.5);
+    let scale=clamp(select(f.screen.x/max(1.,f.screen.z),f.lens.w,f.lens.w>.01),.25,1.);
+    let upscaling=scale<.99;
+    let upscale_t=sat((1.-scale)*2.);
     let current=textureSampleLevel(image,interpolate_color,uv,0.);
     // Exact texel depth avoids bilinear sign cancellation across viewmodel (w<0) / world (w>0) boundaries.
     let img_max=vec2i(f.screen.xy)-vec2i(1);
-    let cur_px=clamp(vec2i(uv*f.screen.xy),vec2i(0),img_max);
-    let exact_w=textureLoad(image,cur_px,0).w;
+    let in_pos=uv*f.screen.xy;
+    let cur_px=clamp(vec2i(floor(in_pos)),vec2i(0),img_max);
+    let exact_center=textureLoad(image,cur_px,0);
+    let exact_w=exact_center.w;
     let cur_vm=exact_w<0.;
     var has_vm=cur_vm;
     var vm_has_both=false;
     var vm_min_d=abs(exact_w);
     var vm_max_d=abs(exact_w);
-    var vm_best_uv=uv;
-    // 3x3 neighborhood stats in tone-mapped YCoCg + closest-depth velocity dilation.
-    let c_y=rgb_to_ycocg(taa_tonemap(current.rgb));
+    let center_uv=select(uv,(vec2f(cur_px)+.5)*px,upscaling);
+    var vm_best_uv=center_uv;
+    // 3x3 neighborhood stats in tone-mapped YCoCg, sub-pixel Lanczos-2 / Blackman-Harris
+    // spatial reconstruction for TSR upscaling, and closest-depth velocity dilation.
+    let exact_rgb=max(vec3f(0.),exact_center.rgb);
+    let center_sample_rgb=select(max(vec3f(0.),current.rgb),exact_rgb,upscaling);
+    let c_y=rgb_to_ycocg(taa_tonemap(center_sample_rgb));
     var m1=c_y;var m2=c_y*c_y;
     var lo_y=c_y;var hi_y=c_y;
-    var min_d=current.w;var max_d=current.w;
-    var best_uv=uv;var far_uv=uv;
+    let center_d=select(current.w,exact_w,upscaling);
+    var min_d=center_d;var max_d=center_d;
+    var best_uv=center_uv;var far_uv=center_uv;
     var cross_x=vec3f(0.);var cross_y=vec3f(0.);
     var cross_lo=current.rgb;var cross_hi=current.rgb;
+    let bh_sigma=mix(.85,.62,upscale_t);
+    let inv_bh_sig2=1./(bh_sigma*bh_sigma);
+    let l2_tight=mix(1.,1.35,upscale_t);
+    let c_tm=taa_tonemap(exact_rgb);
+    let c_din=(vec2f(cur_px)+.5)-in_pos;
+    let c_wbh=exp(-2.29*dot(c_din,c_din)*inv_bh_sig2);
+    let c_kw=1./(1.+luma(exact_rgb));
+    var bh_sum=c_tm*(c_wbh*c_kw);
+    var bh_w=c_wbh*c_kw;
+    let c_wl2=tsr_lanczos2(c_din.x*l2_tight)*tsr_lanczos2(c_din.y*l2_tight);
+    var l2_sum=c_tm*c_wl2;
+    var l2_w=c_wl2;
+    var tm_min=c_tm;
+    var tm_max=c_tm;
+    var d_east=abs(exact_w);var d_west=abs(exact_w);
+    var d_south=abs(exact_w);var d_north=abs(exact_w);
+    var nb_luma_sum=0.;var nb_luma_cnt=0.;
     for(var oy=-1;oy<=1;oy++){
         for(var ox=-1;ox<=1;ox++){
             if ox==0&&oy==0{continue;}
-            let su=clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in);
-            let s=textureSampleLevel(image,interpolate_color,su,0.);
-            let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
-            m1+=sy;m2+=sy*sy;
-            lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
-            if s.w<min_d{min_d=s.w;best_uv=su;}
-            if s.w>max_d{max_d=s.w;far_uv=su;}
-            let sw=textureLoad(image,clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max),0).w;
+            let tap_px=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
+            let exact_tap=textureLoad(image,tap_px,0);
+            let sw=exact_tap.w;
             let s_vm=sw<0.;
+            let same_layer=s_vm==cur_vm;
             if s_vm{has_vm=true;}
-            if s_vm!=cur_vm{vm_has_both=true;}
-            else{
+            if !same_layer{vm_has_both=true;}
+            let tap_uv=select(clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in),(vec2f(tap_px)+.5)*px,upscaling);
+            if same_layer{
                 let ad=abs(sw);
-                if ad<vm_min_d{vm_min_d=ad;vm_best_uv=su;}
+                if ad<vm_min_d{vm_min_d=ad;vm_best_uv=tap_uv;}
                 vm_max_d=max(vm_max_d,ad);
+                if ox==1&&oy==0{d_east=ad;}
+                else if ox==-1&&oy==0{d_west=ad;}
+                else if ox==0&&oy==1{d_south=ad;}
+                else if ox==0&&oy==-1{d_north=ad;}
+                let tap_rgb=max(vec3f(0.),exact_tap.rgb);
+                let tap_luma=luma(tap_rgb);
+                nb_luma_sum+=tap_luma;
+                nb_luma_cnt+=1.;
+                if upscaling{
+                    let tap_tm=taa_tonemap(tap_rgb);
+                    tm_min=min(tm_min,tap_tm);
+                    tm_max=max(tm_max,tap_tm);
+                    let d_in=(vec2f(tap_px)+.5)-in_pos;
+                    let w_bh=exp(-2.29*dot(d_in,d_in)*inv_bh_sig2);
+                    let kw=1./(1.+tap_luma);
+                    bh_sum+=tap_tm*(w_bh*kw);
+                    bh_w+=w_bh*kw;
+                    let w_l2=tsr_lanczos2(d_in.x*l2_tight)*tsr_lanczos2(d_in.y*l2_tight);
+                    l2_sum+=tap_tm*w_l2;
+                    l2_w+=w_l2;
+                }
             }
-            if oy==0||ox==0{
-                if oy==0{cross_x+=s.rgb;}
-                if ox==0{cross_y+=s.rgb;}
-                cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
+            if upscaling{
+                let stat_rgb=select(exact_rgb,max(vec3f(0.),exact_tap.rgb),same_layer);
+                let sy=rgb_to_ycocg(taa_tonemap(stat_rgb));
+                m1+=sy;m2+=sy*sy;
+                lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
+                if sw<min_d{min_d=sw;best_uv=tap_uv;}
+                if sw>max_d{max_d=sw;far_uv=tap_uv;}
+            }else{
+                let s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
+                let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
+                m1+=sy;m2+=sy*sy;
+                lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
+                if s.w<min_d{min_d=s.w;best_uv=tap_uv;}
+                if s.w>max_d{max_d=s.w;far_uv=tap_uv;}
+                if oy==0||ox==0{
+                    if oy==0{cross_x+=s.rgb;}
+                    if ox==0{cross_y+=s.rgb;}
+                    cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
+                }
             }
         }
     }
-    let out_w=select(current.w,exact_w,has_vm);
+    let out_w=select(center_d,exact_w,has_vm);
     if has_vm{best_uv=vm_best_uv;}
     let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
     var movement_near=movement_center;
@@ -947,10 +1019,17 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
         movement_near=textureSampleLevel(vectors,interpolate_color,best_uv,0.);
     }
     let velocity=movement_near.xy;
-    let reactive=max(movement_center.z,movement_near.z*.5);
+    let reactive=sat(max(movement_center.z,movement_near.z*.5));
+    var cur_rgb=max(vec3f(0.),current.rgb);
+    if upscaling{
+        let bh_tm=select(c_tm,bh_sum/max(1e-4,bh_w),bh_w>1e-4);
+        let l2_tm=select(bh_tm,clamp(l2_sum/max(1e-4,l2_w),tm_min,tm_max),l2_w>1e-4);
+        let rec_tm=mix(bh_tm,l2_tm,mix(.88,.40,reactive));
+        cur_rgb=clamp(taa_untonemap(clamp(rec_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
+    }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
     if any(abs(old-.5)>vec2f(.5))||f.settings.y>0u{
-        return vec4f(current.rgb,out_w);
+        return vec4f(cur_rgb,out_w);
     }
     // Precompute Catmull-Rom coordinates and reuse the center tap's depth channel.
     let dim=f.screen.zw;
@@ -975,39 +1054,66 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let exact_hw=textureLoad(history,hist_px,0).w;
     let hist_vm=exact_hw<0.;
     let vm_case=has_vm||hist_vm;
-    let tolerance=select(max(.32,current.w*.046),max(.05,abs(out_w)*.05),cur_vm);
-    var stale=abs(current.w-center_h.w)>tolerance;
+    let cur_d_abs=abs(out_w);
+    // One-sided depth-plane slope prevents false disocclusion on oblique planes
+    // while immediately flagging hard foreground-to-background reveals.
+    let s_ex=d_east-cur_d_abs;let s_wx=cur_d_abs-d_west;
+    let s_sy=d_south-cur_d_abs;let s_ny=cur_d_abs-d_north;
+    let d_slope=vec2f(select(s_wx,s_ex,abs(s_ex)<abs(s_wx)),select(s_ny,s_sy,abs(s_sy)<abs(s_ny)));
+    let sub_off_in=in_pos-(vec2f(cur_px)+.5);
+    let plane_d=max(.01,cur_d_abs+dot(d_slope,sub_off_in));
+    let tolerance=select(max(.32,cur_d_abs*.046),max(.05,cur_d_abs*.05),cur_vm);
+    let world_hd=select(center_h.w,exact_hw,upscaling);
+    let world_err=min(abs(cur_d_abs-world_hd),abs(plane_d-world_hd));
+    var stale=world_err>tolerance;
     var edge=max_d-min_d>tolerance;
     let margin=tolerance+(max_d-min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
-    var support=center_h.w>=min_d-margin&&center_h.w<=max_d+margin;
+    var support=world_hd>=min_d-margin&&world_hd<=max_d+margin;
+    var hard_disocc=false;
+    let bg_reveal=!vm_case&&world_hd<min_d-tolerance;
+    if bg_reveal{
+        stale=true;
+        support=false;
+    }
     if vm_case{
         let layer_match=cur_vm==hist_vm;
-        let cur_d=abs(out_w);
         let hist_d=abs(exact_hw);
-        stale=!layer_match||abs(cur_d-hist_d)>tolerance;
+        let vm_err=min(abs(cur_d_abs-hist_d),abs(plane_d-hist_d));
+        stale=!layer_match||vm_err>tolerance;
         edge=vm_has_both||(vm_max_d-vm_min_d)>tolerance;
         let vm_margin=tolerance+(vm_max_d-vm_min_d)*.7*(1.-smoothstep(.012,.32,screen_motion));
         support=layer_match&&hist_d>=vm_min_d-vm_margin&&hist_d<=vm_max_d+vm_margin;
+        if !layer_match||hist_d<vm_min_d-tolerance{
+            stale=true;
+            support=false;
+            hard_disocc=true;
+        }
     }
     let jittered=any(f.lens.yz!=vec2f(0.));
     // A pan can move both sides of a depth edge together. Distinguish it
-    // from disocclusion by measuring relative motion in input pixels.
+    // from disocclusion by measuring relative motion divergence in input pixels.
     var mismatch=length((movement_center.xy-velocity)*f.screen.xy);
-    if edge&&(support||screen_motion<.20)&&jittered&&any(far_uv!=uv)&&!vm_case{
+    if ((edge&&(support||screen_motion<.20)&&jittered)||upscaling)&&any(far_uv!=uv)&&!vm_case{
         let far_motion=textureSampleLevel(vectors,interpolate_color,far_uv,0.).xy;
         mismatch=max(mismatch,length((far_motion-velocity)*f.screen.xy));
     }
-    let adjacent=select(0.,1.-smoothstep(.25,1.45,screen_motion),edge&&support&&jittered);
-    let base=(.89-reactive*.55)*(.42+.58*exp(-.078*screen_motion));
+    let vel_div_reject=smoothstep(.45,1.35,mismatch);
+    let adjacent=select(0.,(1.-smoothstep(.25,1.45,screen_motion))*(1.-vel_div_reject*select(0.,.85,stale)),edge&&support&&jittered&&!hard_disocc);
+    let base_cap=mix(.89,.938,upscale_t);
+    let reactive_drop=mix(.55,.68,upscale_t);
+    let base=max(0.,base_cap-reactive*reactive_drop)*(.42+.58*exp(-.078*screen_motion));
     let stable=select(0.,(1.-smoothstep(.012,.3,screen_motion))*
         (1.-smoothstep(.62,.91,reactive)),jittered);
-    let still=stable*(1.-saturate(reactive));
+    let still=stable*(1.-sat(reactive));
+    let stable_target=mix(.885,.938,upscale_t);
+    let pan_target=mix(.925,.942,upscale_t);
+    let hold_target=mix(.936,.948,upscale_t);
     let pan=select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
-        (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale));
-    let normal_weight=mix(select(mix(base,.885,stable),0.,stale),mix(.915-.14*reactive,.86,stable),adjacent);
-    let weight=mix(normal_weight,.925,pan);
-    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case;
-    if weight<=0.&&!(parked&&(support||edge)){return vec4f(current.rgb,out_w);}
+        (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
+    let normal_weight=mix(select(mix(base,stable_target,stable),0.,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
+    let weight=mix(normal_weight,pan_target,pan);
+    let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
+    if weight<=0.&&!(parked&&(support||edge)){return vec4f(cur_rgb,out_w);}
 
     let north=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.);
     let west=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.);
@@ -1019,7 +1125,7 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     r+=east.rgb*(w3.x*w12.y);
     r+=south.rgb*(w12.x*w3.y);
     let norm=w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y;
-    let hist_rgb=max(vec3f(0.),r/max(1e-5,norm));
+    let hist_rgb=clamp(r/max(1e-5,norm),vec3f(0.),vec3f(65504.));
 
     // Variance clipping in tone-mapped YCoCg space (Karis-weighted).
     let mean=m1*(1./9.);
@@ -1028,26 +1134,22 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     let confidence=max(still,pan);
     let gamma=mix(mix(1.25,2.35,confidence),.90,max(moving*(1.-pan),reactive*.75));
     let relax=vec3f(.003+confidence*.007,.0015+confidence*.0035,.0015+confidence*.0035)+confidence*.04*(hi_y-lo_y);
-    // Bilinear reconstruction changes the apparent contrast of a subpixel
-    // line with each phase. Give matched motion a small amount of latitude
-    // when that line almost vanishes, including on the variance bound.
+    // Sub-pixel lines shift contrast across jitter phases; give coherent pans
+    // small latitude on the variance bound so thin features stay rock-steady.
     let footprint=pan*(vec3f(.004,.002,.002)+.082*(hi_y-lo_y));
     let box_lo=max(lo_y-relax,mean-gamma*sigma)-footprint;
     let box_hi=min(hi_y+relax,mean+gamma*sigma)+footprint;
     let hist_y=rgb_to_ycocg(taa_tonemap(hist_rgb));
-    // At rest a subpixel strip can fall between samples across the entire
-    // 3x3 footprint. A hard clamp would erase its coverage for that phase.
-    // At a depth edge the old centre can be outside today's depth interval.
-    // In that case its surrounding taps must support BOTH the previous
-    // centre and the current surface. Never bridge a whole depth change.
+    // Spatial variance ratio check flags stale history on disoccluded edges.
+    let var_ratio=abs(hist_y.x-mean.x)/max(sigma.x+.01,.015);
+    let var_disocc=select(0.,smoothstep(3.,6.,var_ratio),(stale||mismatch>.35)&&!parked);
     let old_near=min(min(north.w,south.w),min(east.w,west.w));
     let old_far=max(max(north.w,south.w),max(east.w,west.w));
     let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
-        &&old_far>=center_h.w-margin&&old_near<=center_h.w+margin;
+        &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
+    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}
     var hold=0.;
     if (parked&&(support||shared_edge))||pan>0.{
-        // Keep ordinary rejection for a change in lighting or colour. Give
-        // a high-contrast feature a little room for changing sample coverage.
         let n=rgb_to_ycocg(taa_tonemap(north.rgb));
         let s=rgb_to_ycocg(taa_tonemap(south.rgb));
         let e=rgb_to_ycocg(taa_tonemap(east.rgb));
@@ -1056,28 +1158,45 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
         let prev_hi=max(max(n,s),max(e,w));
         let disjoint=max(prev_lo-hi_y,lo_y-prev_hi)-min(vec3f(.08),.55*(prev_hi-prev_lo));
         let gap=max(disjoint.x,max(disjoint.y,disjoint.z));
-        // Carry less of the detail into a coherent pan, and only if the
-        // current footprint still has contrast. Flat reveals stay clipped.
         let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
         hold=(1.-smoothstep(.025,.10,gap))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
-            (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive));
+            (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive))*(1.-var_disocc);
     }
-    let k=mix(weight,.936,hold);
-    if k<=0.{return vec4f(current.rgb,out_w);}
+    var k=mix(weight,hold_target,hold)*(1.-var_disocc*.85);
+    if upscaling&&!stale&&!vm_case&&reactive<.30&&mismatch<.35{
+        let sub_off_out=sub_off_in/scale;
+        let sample_hit=exp(-2.2*dot(sub_off_out,sub_off_out));
+        let k_hit=k*mix(1.,.84,sample_hit*upscale_t);
+        k=mix(min(.95,max(k,stable_target)),k_hit,sample_hit);
+    }
+    if k<=0.{return vec4f(cur_rgb,out_w);}
     let clipped_y=mix(clip_aabb(box_lo,box_hi,hist_y),hist_y,hold);
 
-    // Mild fractional-phase reconstruction compensation for sub-native upscaling.
-    let phase=fract(uv*f.screen.xy-.5);
-    let gain=phase*(1.-phase);
-    let correction=(2.*current.rgb-cross_x)*gain.x+(2.*current.rgb-cross_y)*gain.y;
-    let reach=min(current.rgb*.24+vec3f(.002),(cross_hi-cross_lo)*.22);
-    let upscale_boost=select(.45,.95,f.lens.w<.99);
-    let delta=clamp(correction*mix(.42,upscale_boost,moving),-reach,reach);
-    let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),f.settings.y==0u&&jittered);
-    let fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
+    var fresh=cur_rgb;
+    if upscaling{
+        // High-frequency specular firefly damping without clipping reactive effects.
+        if reactive<.5{
+            let cur_luma=luma(fresh);
+            let nb_luma=nb_luma_sum/max(1.,nb_luma_cnt);
+            let spike=smoothstep(3.,9.,cur_luma/max(nb_luma,.2))*smoothstep(2.,6.,cur_luma);
+            if spike>1e-3{
+                let cap_luma=mix(cur_luma,max(nb_luma*3.,2.),spike*.55*(1.-reactive*2.));
+                fresh*=cap_luma/max(cur_luma,1e-4);
+            }
+        }
+    }else{
+        // Fractional-phase compensation at native scale.
+        let phase=fract(uv*f.screen.xy-.5);
+        let gain=phase*(1.-phase);
+        let correction=(2.*current.rgb-cross_x)*gain.x+(2.*current.rgb-cross_y)*gain.y;
+        let reach=min(current.rgb*.24+vec3f(.002),(cross_hi-cross_lo)*.22);
+        let delta=clamp(correction*mix(.42,.45,moving),-reach,reach);
+        let corrected=select(current.rgb,max(vec3f(0.),current.rgb+delta),f.settings.y==0u&&jittered);
+        fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
+    }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
     let resolved=taa_untonemap(ycocg_to_rgb(mix(fresh_y,clipped_y,k)));
-    return vec4f(max(vec3f(0.),resolved),out_w);
+    return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),out_w);
 }
 fn bloom_karis_weight(c:hp3)->hp{
     return hp(1.)/(hp(1.)+dot(c,hp3(.2126,.7152,.0722)));
@@ -1563,13 +1682,35 @@ fn soft_bloom(uv:vec2f)->vec3f{
     let raw_w=textureLoad(image,clamp(vec2i(uv*vec2f(img_dim)),vec2i(0),vec2i(img_dim)-vec2i(1)),0).w;
     let c=pixel.rgb;
     let px=1./f.screen.zw;
+    let rcas_gain=tsr_rcas_gain();
     var sharp=c;
-    if f.display[3].y>1e-4{
+    if f.display[3].y>1e-4||rcas_gain>1e-4{
         let a=source(uv+vec2f(px.x,0.));let b=source(uv-vec2f(px.x,0.));
         let h=source(uv+vec2f(0.,px.y));let e=source(uv-vec2f(0.,px.y));
-        let avg=(a+b+h+e)*.25;
-        let limit=max(vec3f(.014),c*.16);
-        sharp=c+clamp((c-avg)*f.display[3].y,-limit,limit);
+        if f.display[3].y>1e-4{
+            let avg=(a+b+h+e)*.25;
+            let limit=max(vec3f(.014),c*.16);
+            let grade_w=f.display[3].y*(1.-rcas_gain*.5);
+            sharp=c+clamp((c-avg)*grade_w,-limit,limit);
+        }
+        if rcas_gain>1e-4{
+            // Bounded AMD-style RCAS in Karis tone-mapped space (active only during
+            // TSR upscaling with Film output; strictly zero at scale >= 0.99 or bypass).
+            let mc=taa_tonemap(sharp);
+            let ma=taa_tonemap(a);let mb=taa_tonemap(b);
+            let mh=taa_tonemap(h);let me=taa_tonemap(e);
+            let lc=luma(mc);let la=luma(ma);let lb=luma(mb);let lh=luma(mh);let le=luma(me);
+            let mn4=min(min(la,lb),min(lh,le));
+            let mx4=max(max(la,lb),max(lh,le));
+            let mn=min(mn4,lc);
+            let mx=max(mx4,lc);
+            let cap_lo=mn/max(4.*mx4,1e-4);
+            let cap_hi=(1.-mx)/max(4.*(1.-mn4),1e-4);
+            let max_lobe=min(.1875,min(cap_lo,cap_hi));
+            let w_rcas=-rcas_gain*max_lobe*smoothstep(.002,.015,mx-mn);
+            let rcas_tm=(mc+w_rcas*(ma+mb+mh+me))/(1.+4.*w_rcas);
+            sharp=clamp(taa_untonemap(clamp(rcas_tm,vec3f(0.),vec3f(.9999))),vec3f(0.),vec3f(65504.));
+        }
     }
     let distance_to_focus=distance(f.eye.xyz,f.view.xyz);
     let blur=f.aux.x*smoothstep(.36,1.82,abs(pixel.w-distance_to_focus)/max(.1,distance_to_focus));

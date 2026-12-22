@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {Resolution,Cadence,QualityController,QUALITY_TIERS,shadowCacheBudget} from '../../web/resolution.mjs'
+import {Resolution,Cadence,QualityController,QUALITY_TIERS,shadowCacheBudget,quantizeScale} from '../../web/resolution.mjs'
 
 test('shadow cache distinguishes auto, disabled and fixed caps from bad preferences',()=>{
   for(const value of [null,undefined,'',-1,2.5,'px','00','1e4','0.3',Infinity,2**32,{},false])
@@ -218,4 +218,47 @@ test('memory pressure at floor scale does not starve per-frame GPU relief window
   assert.equal(r.scale,r.floor)
   assert.ok(demoted,'expected relief demotion despite sustained memory pressure at floor')
   assert.equal(r.relief.tier,1)
+})
+test('quantizeScale snaps cleanly to even pixel steps and avoids micro-step resize churn',()=>{
+  assert.equal(quantizeScale(0.42,1920,1080,0.50,1.0),0.50)
+  assert.equal(quantizeScale(1.04,1920,1080,0.50,1.0),1.0)
+  for(const raw of [0.52,0.613,0.747,0.834,0.918]){
+    const q=quantizeScale(raw,1920,1080,0.50,1.0)
+    assert.ok(q>=0.50&&q<=1.0,`out of range: ${q}`)
+    const h=Math.round(1080*q/2)*2
+    assert.equal(h%2,0)
+  }
+  const r=new Resolution('standard','auto',{floor:0.50,resolveWidth:1920,resolveHeight:1080})
+  let frame=0
+  const step=cost=>{const out=window(r,frame,cost);frame+=32;return out}
+  // Sustained heavy load (18 ms: over 12 ms budget, below 21.6 ms relief threshold) steps smoothly to TSR 0.50 floor.
+  for(let i=0;i<10;i++)step(18)
+  assert.equal(r.scale,0.50)
+  assert.equal(r.report().floor,0.50)
+  // Headroom deadband (10 ms: between promotionBudget 7.8 ms and gpuBudget 12 ms) holds steady with zero churn.
+  const before=r.history.length
+  for(let i=0;i<12;i++)assert.equal(step(10),undefined)
+  assert.equal(r.history.length,before)
+  // Sustained strong headroom (4 ms) recovers conservatively in clean steps.
+  for(let i=0;i<5;i++)assert.equal(step(4),undefined)
+  const up=step(4)
+  assert.equal(up.kind,'scale')
+  assert.equal(up.reason,'headroom')
+  assert.ok(up.to>=0.54&&up.to<=0.56,`unexpected TSR recovery step: ${up.to}`)
+})
+test('asymmetric hysteresis dampens sawtooth scale chatter under oscillating borderline load',()=>{
+  const r=new Resolution('standard','auto',{floor:0.50,resolveWidth:1920,resolveHeight:1080})
+  let frame=0
+  // Borderline workload: over budget at >= 0.80 (14.5 ms), just below initial 7.8 ms promotionBudget below 0.80 (7.2 ms).
+  let changes=0
+  for(let w=0;w<60;w++){
+    const cost=r.scale>=0.80?14.5:7.2
+    const ch=window(r,frame,cost)
+    frame+=32
+    if(ch?.kind==='scale')changes++
+  }
+  assert.ok(r.oscillations>=1,'expected oscillation detector to engage after a drop-promote-drop reversal')
+  assert.ok(r.promoteWindows>=10,`expected conservative promoteWindows after reversal, got ${r.promoteWindows}`)
+  assert.ok(changes<=4,`expected anti-chatter hysteresis to cap scale churn (got ${changes} changes across 60 windows)`)
+  assert.ok(r.scale>=0.50&&r.scale<=0.85,`expected TSR to ride cleanly in 0.50..0.85 (got ${r.scale})`)
 })

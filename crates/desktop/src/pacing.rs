@@ -7,6 +7,31 @@ fn round2(v: f64) -> f64 {
     (v * 100. + 0.5).floor() / 100.
 }
 
+/// Quantize a spatial scale to clean even internal pixel dimensions so dynamic
+/// TSR scaling never causes `Targets` reallocation churn on tiny scale noise.
+pub fn quantize_scale(scale: f64, resolve_w: u32, resolve_h: u32, floor: f64) -> f64 {
+    let clamped = scale.clamp(floor, 1.0);
+    if clamped <= floor + 1e-6 {
+        return floor;
+    }
+    if clamped >= 1.0 - 1e-6 {
+        return 1.0;
+    }
+    if resolve_w >= 16 && resolve_h >= 16 {
+        let h = (((resolve_h as f64 * clamped) / 2.0 + 0.5).floor() * 2.0).max(8.0);
+        return round2(h / resolve_h as f64).clamp(floor, 1.0);
+    }
+    round2(clamped)
+}
+
+fn same_even_grid(a: f64, b: f64, resolve_w: u32, resolve_h: u32) -> bool {
+    if resolve_w < 16 || resolve_h < 16 {
+        return false;
+    }
+    let even = |dim: u32, s: f64| (((dim as f64 * s) / 2.0 + 0.5).floor() as u32 * 2).max(8);
+    even(resolve_w, a) == even(resolve_w, b) && even(resolve_h, a) == even(resolve_h, b)
+}
+
 pub enum Scale {
     Auto,
     Fixed(f64),
@@ -19,10 +44,17 @@ pub struct Resolution {
     start: f64,
     pub scale: f64,
     pub mode: Scale,
+    resolve_w: u32,
+    resolve_h: u32,
     boundary: u32,
     seen: u32,
     fast: u32,
     slow: u32,
+    last_direction: i8,
+    oscillations: u32,
+    pressure_ceiling: Option<f64>,
+    stable_windows: u32,
+    last_change_frame: Option<u32>,
     gpu: Vec<f64>,
     intervals: Vec<f64>,
     last: Value,
@@ -35,14 +67,22 @@ impl Resolution {
             ms: 1000. / if compact { 30. } else { 60. },
             gpu_budget: if compact { 24. } else { 12. },
             memory_budget: if compact { 192. } else { 384. } * 1048576.,
-            floor: if compact { 0.58 } else { 0.66 },
+            // Desktop TSR holds sharp detail cleanly down to 50% internal scale.
+            floor: 0.50,
             start,
             scale: start,
             mode: Scale::Auto,
+            resolve_w: 0,
+            resolve_h: 0,
             boundary: 0,
             seen: 0,
             fast: 0,
             slow: 0,
+            last_direction: 0,
+            oscillations: 0,
+            pressure_ceiling: None,
+            stable_windows: 0,
+            last_change_frame: None,
             gpu: vec![],
             intervals: vec![],
             last: Value::Null,
@@ -52,6 +92,21 @@ impl Resolution {
             this.configure(&json!(scale), 0);
         }
         this
+    }
+    #[allow(dead_code)]
+    pub fn set_resolve_size(&mut self, width: u32, height: u32) {
+        self.resolve_w = if width >= 16 { width } else { 0 };
+        self.resolve_h = if height >= 16 { height } else { 0 };
+    }
+    pub fn promote_windows(&self) -> u32 {
+        6 + self.oscillations.min(3) * 4
+    }
+    fn rebound_margin(&self) -> f64 {
+        if self.oscillations > 0 {
+            (1.0 - self.oscillations as f64 * 0.10).max(0.72)
+        } else {
+            1.0
+        }
     }
     pub fn reset(&mut self, frame: u32) {
         self.boundary = frame;
@@ -73,6 +128,11 @@ impl Resolution {
         } else {
             return false;
         }
+        self.last_direction = 0;
+        self.oscillations = 0;
+        self.pressure_ceiling = None;
+        self.stable_windows = 0;
+        self.last_change_frame = None;
         self.reset(frame);
         true
     }
@@ -146,14 +206,30 @@ impl Resolution {
                 .count() as f64
                 / self.intervals.len() as f64
         });
-        let goal = round2(self.scale + 0.05).min(1.);
+        let goal = quantize_scale(
+            round2(self.scale + 0.05).min(1.),
+            self.resolve_w,
+            self.resolve_h,
+            self.floor,
+        );
         let interval = if target_hz.is_finite() && target_hz > 0. {
             1000. / target_hz
         } else {
             self.ms
         };
-        let promotion = (self.gpu_budget * 0.65).min(interval * 0.88 * (self.scale / goal).powi(2));
-        self.last = json!({"frame":frame,"p90":p90,"samples":self.gpu.len(),"drops":drops,"memory":memory,"promotionBudget":promotion});
+        let base_promotion = (self.gpu_budget * 0.65)
+            .min(interval * 0.88 * (self.scale / goal).powi(2));
+        let promotion = base_promotion * self.rebound_margin();
+        let headroom = p90.map(|p| (self.gpu_budget - p) / self.gpu_budget);
+        self.last = json!({
+            "frame": frame,
+            "p90": p90,
+            "samples": self.gpu.len(),
+            "drops": drops,
+            "memory": memory,
+            "promotionBudget": promotion,
+            "headroomRatio": headroom,
+        });
         self.gpu.clear();
         self.intervals.clear();
         let over = match p90 {
@@ -163,27 +239,71 @@ impl Resolution {
         if memory || over {
             self.slow += 1;
             self.fast = 0;
+            self.stable_windows = 0;
         } else if p90.is_some_and(|p| p < promotion) && drops.is_none_or(|d| d < 0.04) {
             self.fast += 1;
             self.slow = 0;
         } else {
             self.fast = 0;
             self.slow = 0;
+            if p90.is_none_or(|p| p >= base_promotion) {
+                self.stable_windows += 1;
+                if self.stable_windows >= 24 && self.oscillations > 0 {
+                    self.oscillations -= 1;
+                    self.stable_windows = 0;
+                }
+            }
         }
         let pressure = memory || self.slow >= 2;
-        if !pressure && self.fast < 6 {
+        let promote_need = self.promote_windows();
+        if !pressure && self.fast < promote_need {
+            return None;
+        }
+        if !memory && self.last_change_frame.is_some_and(|prev| frame.saturating_sub(prev) < 24) {
             return None;
         }
         let factor = p90.map_or(0.90, |p| (self.gpu_budget * 0.88 / p).sqrt());
-        let next = if pressure {
+        let raw_next = if pressure {
             self.floor
                 .max(round2(self.scale * if memory { 0.86 } else { factor }.clamp(0.82, 0.935)))
         } else {
             goal
         };
-        if next == self.scale {
+        let next = quantize_scale(raw_next, self.resolve_w, self.resolve_h, self.floor);
+        if (next - self.scale).abs() < 1e-6 {
             return None;
         }
+        if !memory
+            && (next - self.scale).abs() < 0.02 - 1e-6
+            && next > self.floor + 1e-6
+            && next < 1.0 - 1e-6
+        {
+            return None;
+        }
+        if !memory && same_even_grid(self.scale, next, self.resolve_w, self.resolve_h) {
+            return None;
+        }
+        let dir: i8 = if next < self.scale { -1 } else { 1 };
+        if dir == -1 && !memory {
+            if self.last_direction == 1 {
+                self.oscillations = (self.oscillations + 1).min(3);
+            }
+            self.pressure_ceiling = Some(
+                self.pressure_ceiling
+                    .map_or(self.scale, |prev| prev.min(self.scale)),
+            );
+            self.stable_windows = 0;
+        } else if dir == 1 {
+            if self.pressure_ceiling.is_some_and(|c| next > c + 0.02) {
+                self.pressure_ceiling = None;
+                self.oscillations = self.oscillations.saturating_sub(1);
+            }
+            self.stable_windows = 0;
+        }
+        if !memory {
+            self.last_direction = dir;
+        }
+        self.last_change_frame = Some(frame);
         let reason = if memory {
             "memory"
         } else if !pressure {
@@ -206,7 +326,16 @@ impl Resolution {
         Some(change)
     }
     pub fn report(&self) -> Value {
-        json!({"mode":self.mode(),"scale":self.scale,"last":self.last,"history":self.history,"targetMs":self.ms})
+        json!({
+            "mode": self.mode(),
+            "scale": self.scale,
+            "floor": self.floor,
+            "oscillations": self.oscillations,
+            "promoteWindows": self.promote_windows(),
+            "last": self.last,
+            "history": self.history,
+            "targetMs": self.ms,
+        })
     }
 }
 
@@ -434,5 +563,69 @@ mod tests {
             "at floor under memory pressure, GPU sample buffer was wiped every frame and never produced a 24-sample p90 window: {:?}",
             r.report()["last"]
         );
+    }
+
+    fn feed_window(r: &mut Resolution, begin: u32, ms: f32) -> Option<Value> {
+        let mut gpu = Vec::with_capacity(32 * 12);
+        for f in (begin + 1)..=(begin + 32) {
+            r.present(f, 16.6, 8.3);
+            gpu.extend_from_slice(&gpu_row(f, ms));
+        }
+        r.update(begin + 32, 120.0 * 1048576.0, &gpu, true, true, 60.0)
+    }
+
+    #[test]
+    fn tsr_desktop_pacing_rides_half_scale_and_recovers_conservatively_without_chatter() {
+        let mut r = Resolution::new(false, None);
+        r.set_resolve_size(1920, 1080);
+        assert!((r.floor - 0.50).abs() < 1e-6);
+        assert!((quantize_scale(0.42, 1920, 1080, 0.50) - 0.50).abs() < 1e-6);
+        assert!((quantize_scale(1.05, 1920, 1080, 0.50) - 1.00).abs() < 1e-6);
+
+        let mut frame = 0u32;
+        // Sustained heavy GPU load walks smoothly down through 0.50..0.85 to 0.50 floor.
+        for _ in 0..12 {
+            feed_window(&mut r, frame, 24.0);
+            frame += 32;
+        }
+        assert!((r.scale - 0.50).abs() < 1e-6, "expected desktop TSR to reach 0.50 floor, got {}", r.scale);
+        assert_eq!(r.report()["floor"], 0.50);
+
+        // Deadband (9.5 ms: above 7.8 ms promotionBudget, below 12 ms gpu_budget) causes zero churn.
+        let before = r.history.len();
+        for _ in 0..10 {
+            assert!(feed_window(&mut r, frame, 9.5).is_none());
+            frame += 32;
+        }
+        assert_eq!(r.history.len(), before);
+
+        // Strong headroom recovers conservatively after 6 qualifying windows.
+        for _ in 0..5 {
+            assert!(feed_window(&mut r, frame, 4.0).is_none());
+            frame += 32;
+        }
+        let up = feed_window(&mut r, frame, 4.0).expect("expected conservative TSR promotion");
+        assert_eq!(up["reason"], "headroom");
+        assert!(r.scale > 0.50 && r.scale <= 0.57);
+    }
+
+    #[test]
+    fn asymmetric_hysteresis_suppresses_borderline_oscillation_and_resize_churn() {
+        let mut r = Resolution::new(false, None);
+        r.set_resolve_size(1920, 1080);
+        let mut frame = 0u32;
+        let mut transitions = 0u32;
+        // Borderline oscillating load: >12 ms at >= 0.80, 7.2 ms (< 7.8 ms initial promotionBudget) below 0.80.
+        for _ in 0..60 {
+            let cost = if r.scale >= 0.80 { 14.5 } else { 7.2 };
+            if feed_window(&mut r, frame, cost).is_some() {
+                transitions += 1;
+            }
+            frame += 32;
+        }
+        assert!(r.oscillations >= 1, "expected oscillation guard to activate");
+        assert!(r.promote_windows() >= 10, "expected damped promote_windows, got {}", r.promote_windows());
+        assert!(transitions <= 4, "expected anti-chatter hysteresis to cap scale transitions (got {transitions})");
+        assert!(r.scale >= 0.50 && r.scale <= 0.85, "expected TSR to settle in 0.50..0.85 (got {})", r.scale);
     }
 }

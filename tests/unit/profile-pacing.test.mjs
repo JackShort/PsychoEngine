@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {pacingSummary,passOverlapSummary} from '../runtime/profile.mjs'
+import {Resolution} from '../../web/resolution.mjs'
 
 function timing(id,hz,interval,busy=0,held=0){
   const row=Array(18).fill(0)
@@ -100,4 +101,33 @@ test('passOverlapSummary detects Metal-style overlap and computes non-overlappin
   assert.equal(m.intervals.snapshots,1)
   assert.equal(m.intervals.passes[0].name,'forward')
   assert.equal(m.intervals.passes[0].watermarkDeltaMs.p50,59)
+})
+test('TSR dynamic resolution stays chatter-free in the pacing deadband and stabilizes after reversals',()=>{
+  const r=new Resolution('standard','auto',{floor:0.50,resolveWidth:1920,resolveHeight:1080})
+  const run=(begin,cost)=>{
+    const gpu=[]
+    for(let frame=begin+1;frame<=begin+32;frame++){
+      r.present(frame,16.6,8.3)
+      gpu.push(frame,cost,...Array(10).fill(0))
+    }
+    return r.update({frame:begin+32,bytes:120e6,gpu,renderer:'spatial',device:{timestampsAvailable:true}},60)
+  }
+  let frame=0
+  // Hover inside the [7.8 ms, 12.0 ms] hysteresis deadband -> zero resizes.
+  for(let i=0;i<16;i++){
+    assert.equal(run(frame,9.5+(i%2)*1.2),undefined)
+    frame+=32
+  }
+  assert.equal(r.scale,0.88)
+  assert.equal(r.history.length,0)
+  // Borderline drop + promote + drop triggers oscillation damping and prevents further churn.
+  let transitions=0
+  for(let i=0;i<50;i++){
+    const cost=r.scale>=0.80?15.0:7.3
+    if(run(frame,cost))transitions++
+    frame+=32
+  }
+  assert.ok(transitions<=4,`expected damped transitions <= 4, got ${transitions}`)
+  assert.ok(r.report().oscillations>=1)
+  assert.ok(r.report().promoteWindows>=10)
 })

@@ -2,6 +2,23 @@
 // optional shading relief in auto mode. Never change the projection, sampling
 // budget, population, clock or UI scale.
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
+// Quantize a spatial scale to clean even internal pixel dimensions so dynamic
+// TSR scaling never thrashes Targets on sub-step scale chatter.
+export function quantizeScale(scale,resolveWidth=0,resolveHeight=0,floor=.5,ceiling=1){
+  const clamped=clamp(scale,floor,ceiling)
+  if(clamped<=floor+1e-6)return floor
+  if(clamped>=ceiling-1e-6)return ceiling
+  if(resolveWidth>=16&&resolveHeight>=16){
+    const h=Math.max(8,Math.round(resolveHeight*clamped/2)*2)
+    return clamp(Math.round((h/resolveHeight)*100)/100,floor,ceiling)
+  }
+  return Math.round(clamped*100)/100
+}
+function sameEvenGrid(a,b,resolveWidth,resolveHeight){
+  if(!(resolveWidth>=16&&resolveHeight>=16))return false
+  const even=(dim,s)=>Math.max(8,Math.round(dim*s/2)*2)
+  return even(resolveWidth,a)===even(resolveWidth,b)&&even(resolveHeight,a)===even(resolveHeight,b)
+}
 // Preserve a deliberate zero. Invalid or missing preferences must never turn
 // the pool off through Number(null) or enable an accidental oversized cache.
 export function shadowCacheBudget(value){
@@ -92,24 +109,42 @@ export class QualityController {
   }
 }
 export class Resolution {
-  constructor(profile='standard',mode='auto'){
+  constructor(profile='standard',mode='auto',options={}){
     // Mobile paces like Compact and starts lower. The renderer also caps its
     // internal size at 960 x 540 pixels in that tier.
     this.low=profile==='compact'||profile==='mobile'
     this.ms=1000/(this.low?30:60)
     this.gpuBudget=this.low?24:12
     this.memoryBudget=(this.low?192:384)*1048576
-    this.floor=this.low?.58:.66
+    const defaultFloor=this.low?.58:.66
+    this.floor=typeof options.floor==='number'&&options.floor>=.46&&options.floor<=.95?options.floor:defaultFloor
     this.start=profile==='mobile'?.66:this.low?.73:.88
     this.scale=this.start
+    this.resolveWidth=options.resolveWidth||0
+    this.resolveHeight=options.resolveHeight||0
     this.history=[]
     this.mode='auto'
     this.relief=new QualityController(profile)
+    this.lastDirection=0
+    this.oscillations=0
+    this.pressureCeiling=null
+    this.stableWindows=0
+    this.lastChangeFrame=-1000
     this.reset()
     this.configure(mode)
   }
   get shading(){
     return this.mode==='auto'?this.relief.shading:null
+  }
+  get promoteWindows(){
+    return 6+Math.min(this.oscillations,3)*4
+  }
+  setResolveSize(width,height){
+    this.resolveWidth=Number.isFinite(width)&&width>=16?Math.round(width):0
+    this.resolveHeight=Number.isFinite(height)&&height>=16?Math.round(height):0
+  }
+  reboundMargin(){
+    return this.oscillations>0?Math.max(.72,1-this.oscillations*.10):1
   }
   reset(frame=0){
     this.boundary=frame
@@ -127,6 +162,11 @@ export class Resolution {
     }else if(typeof mode==='number'&&mode>=.46&&mode<=1){
       this.mode=this.scale=mode
     }else return false
+    this.lastDirection=0
+    this.oscillations=0
+    this.pressureCeiling=null
+    this.stableWindows=0
+    this.lastChangeFrame=frame-1000
     this.relief?.clear()
     this.reset(frame)
     return true
@@ -137,8 +177,10 @@ export class Resolution {
     if(refresh<=this.ms*1.2&&interval<250)this.intervals.push(interval)
     if(this.intervals.length>96)this.intervals.shift()
   }
-  update({frame,bytes,gpu,renderer,device,scalableTargetBytes=0,sunCascadeRefresh},targetHz=0){
+  update({frame,bytes,gpu,renderer,device,scalableTargetBytes=0,sunCascadeRefresh,resolveWidth,resolveHeight},targetHz=0){
     if(this.mode!=='auto'||renderer!=='spatial')return
+    const rw=Number.isFinite(resolveWidth)&&resolveWidth>=16?resolveWidth:this.resolveWidth
+    const rh=Number.isFinite(resolveHeight)&&resolveHeight>=16?resolveHeight:this.resolveHeight
     // GPU timestamp results arrive one or more batches late. Associate only
     // submitted frame IDs from this scale, after the first upload and reset.
     for(let i=0;i+11<gpu.length;i+=12){
@@ -164,9 +206,10 @@ export class Resolution {
     // Test the *next* pixel count before spending that margin. Pressure
     // still uses the baseline budget so a transient boost cannot force
     // a reduction in quality. Fixed internal sizes bypass this controller.
-    const goal=Math.min(1,Math.round((this.scale+.05)*100)/100)
+    const goal=quantizeScale(Math.min(1,Math.round((this.scale+.05)*100)/100),rw,rh,this.floor,1)
     const interval=Number.isFinite(targetHz)&&targetHz>0?1000/targetHz:this.ms
-    const promotionBudget=Math.min(this.gpuBudget*.65,interval*.88*(this.scale/goal)**2)
+    const basePromotionBudget=Math.min(this.gpuBudget*.65,interval*.88*(this.scale/goal)**2)
+    const promotionBudget=basePromotionBudget*this.reboundMargin()
     // A promotion can reclaim optional Auto layers. A fixed cache is an
     // explicit reservation. Avoid promoting just to drop on memory pressure
     // a window later, especially when a game is GPU-fast but memory-bound.
@@ -197,15 +240,45 @@ export class Resolution {
       this.relief.resetWindow()
     }
     if(memory||(timed?p90>this.gpuBudget:drops>.16)){
-      this.slow++;this.fast=0
+      this.slow++;this.fast=0;this.stableWindows=0
     }else if(fits&&timed&&p90<promotionBudget&&(drops===null||drops<.04)){
       this.fast++;this.slow=0
-    }else {this.fast=this.slow=0}
+    }else{
+      this.fast=this.slow=0
+      // Only decay oscillation damping when comfortably outside the suppressed
+      // rebound band so borderline workloads never re-enter a sawtooth loop.
+      if(!timed||p90>=basePromotionBudget){
+        this.stableWindows++
+        if(this.stableWindows>=24&&this.oscillations>0){
+          this.oscillations--
+          this.stableWindows=0
+        }
+      }
+    }
     const pressure=memory||this.slow>=2
-    if(!pressure&&this.fast<6)return
+    const promoteNeed=this.promoteWindows
+    if(!pressure&&this.fast<promoteNeed)return
+    if(!memory&&frame-this.lastChangeFrame<24)return
     const factor=timed?Math.sqrt(this.gpuBudget*.88/p90):.90
-    const next=pressure?Math.max(this.floor,Math.round(this.scale*clamp(memory?.86:factor,.82,.935)*100)/100):goal
+    const rawNext=pressure?Math.max(this.floor,Math.round(this.scale*clamp(memory?.86:factor,.82,.935)*100)/100):goal
+    const next=quantizeScale(rawNext,rw,rh,this.floor,1)
     if(next===this.scale)return
+    if(!memory&&Math.abs(next-this.scale)<.02-1e-6&&next>this.floor+1e-6&&next<1-1e-6)return
+    if(!memory&&sameEvenGrid(this.scale,next,rw,rh))return
+    const dir=next<this.scale?-1:1
+    if(dir===-1&&!memory){
+      if(this.lastDirection===1)this.oscillations=Math.min(3,this.oscillations+1)
+      this.pressureCeiling=this.pressureCeiling===null?this.scale:Math.min(this.pressureCeiling,this.scale)
+      this.stableWindows=0
+    }else if(dir===1){
+      if(this.pressureCeiling!==null&&next>this.pressureCeiling+.02){
+        this.pressureCeiling=null
+        this.oscillations=Math.max(0,this.oscillations-1)
+      }
+      this.stableWindows=0
+    }
+    if(!memory)this.lastDirection=dir
+    this.lastChangeFrame=frame
     const change={kind:'scale',...this.last,from:this.scale,to:next,
       reason:memory?'memory':!pressure?'headroom':timed?'gpu':'missed frames'}
     this.scale=next
@@ -215,7 +288,9 @@ export class Resolution {
     return change
   }
   report(){
-    return {mode:this.mode,scale:this.scale,last:this.last,history:this.history.slice(),targetMs:this.ms,relief:this.relief.report()}
+    return {mode:this.mode,scale:this.scale,floor:this.floor,oscillations:this.oscillations,
+      promoteWindows:this.promoteWindows,last:this.last,history:this.history.slice(),
+      targetMs:this.ms,relief:this.relief.report()}
   }
 }
 // A display opportunity is a browser animation callback. The fixed tick clock

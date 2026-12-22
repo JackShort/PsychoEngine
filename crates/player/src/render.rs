@@ -1223,8 +1223,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let reset=cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>8.;
       if camera.clear_gi||ticks<self.last_tick||sky.discontinuity(&last){self.light_frame=0}
       if reset{self.generation=0}
+      let jitter_phases=quality::tsr_jitter_phases(camera.scale);
       let jitter=if offline{Vec2::from_array(camera.film_shift)*vec2(2./width,2./height)}
-          else if camera.jitter&&camera.debug==0{halton(self.generation%8+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
+          else if camera.jitter&&camera.debug==0{halton(self.generation%jitter_phases+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
       let clip=tr(jitter.x,jitter.y,0.)*proj*view;
       let t=game.project.game.terrain();
       let sun=sky.sun;
@@ -1715,6 +1716,16 @@ impl Renderer{
           Some((frame,ms))=>json!({"frame":frame,"unpackMs":ms,"source":"timestamp-query","includes":"visibility buffer screen-space unpack pass"}),
           None=>json!({"unavailable":"No completed timestamp batch ran the visibility buffer."}),
       };
+      let [iw,ih,rw,rh]=self.targets.dimensions();
+      let scale=self.frame.lens.w.clamp(0.,1.);
+      let rcas_gain=quality::tsr_rcas_gain(scale,!self.quality.offline&&self.quality.has(quality::TSR_RCAS),self.frame.settings[2],self.frame.display[0].w);
+      let up=&mut report["upscaling"];
+      up["internal"]=json!([iw,ih]);
+      up["resolve"]=json!([rw,rh]);
+      up["scale"]=json!((scale as f64*1000.).round()/1000.);
+      up["active"]=json!(!self.quality.offline&&self.frame.settings[2]==0&&scale<0.99);
+      up["rcasGain"]=json!((rcas_gain as f64*1000.).round()/1000.);
+      up["jitterPhases"]=json!(if self.quality.offline{1}else{quality::tsr_jitter_phases(scale)});
       report
   }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){

@@ -252,6 +252,8 @@ pub struct Traced{
 }
 /// First row of the traced geometry in the occluder buffer.
 pub const TRACE_BASE:u32=rigid::ROWS as u32;
+/// Maximum traced triangle/instance rows admitted into the occluder buffer.
+pub const TRACED_ROW_BUDGET:usize=crate::traced::VISUAL_ROWS+crate::traced::SCENERY_ROWS;
 /// Uses of the traced geometry in `Frame::mesh`.
 pub const TRACE_PROBES:u32=1;
 pub const TRACE_REFLECTIONS:u32=2;
@@ -347,25 +349,66 @@ impl Transport{
        changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
  }
- /// Write the traced rows of replaced models. Rows that outgrow the level's
- /// allocation leave the trace off until the level loads again.
- pub fn install_traced(&mut self,q:&w::Queue,mut mesh:crate::traced::Mesh){
-    if mesh.rows.len()>self.traced.capacity{
-        self.traced.reason=Some(format!("{} traced rows exceed the level's {} rows; load the level again",mesh.rows.len(),self.traced.capacity));
+ /// Write the traced rows of replaced models, growing `acceleration` (and native
+ /// hardware BLAS/TLAS structures) by 1.5x when needed up to `TRACED_ROW_BUDGET`
+ /// and `device.limits().max_storage_buffer_binding_size` while preserving
+ /// static/rigid box rows in `[0..rigid::ROWS]`.
+ /// Returns `true` when GPU buffer/TLAS handles were reallocated and callers
+ /// must rebind steady/target bind groups.
+ pub fn install_traced(&mut self,d:&w::Device,q:&w::Queue,mut mesh:crate::traced::Mesh)->bool{
+    const ROW_BYTES:usize=48;
+    let max_binding_bytes=(d.limits().max_storage_buffer_binding_size as u64)
+        .min(d.limits().max_buffer_size) as usize;
+    let max_traced_rows=(max_binding_bytes/ROW_BYTES)
+        .saturating_sub(rigid::ROWS)
+        .min(TRACED_ROW_BUDGET);
+    let mut rebind_needed=false;
+    if mesh.rows.len()>max_traced_rows{
+        self.traced.reason=Some(format!("{} traced rows exceed the {} row limit",mesh.rows.len(),max_traced_rows));
         self.traced.tree=0;self.traced.rows=0;
         mesh.placed.clear();mesh.model_rows.clear();mesh.surfaces.clear();
         #[cfg(not(target_arch="wasm32"))]
         if let Some(h)=&mut self.hardware{h.install(&mesh)}
     }else{
         mesh.apply_albedo_cache(&self.traced.albedo_cache);
-        if !mesh.rows.is_empty(){q.write_buffer(&self.acceleration,(rigid::ROWS*48)as u64,bytemuck::cast_slice(&mesh.rows));}
-        #[cfg(not(target_arch="wasm32"))]
-        if let Some(h)=&mut self.hardware{h.install(&mesh)}
+        if mesh.rows.len()>self.traced.capacity{
+            let target=mesh.rows.len().max(self.traced.capacity);
+            let new_cap=target.saturating_add(target/2).min(max_traced_rows).max(mesh.rows.len());
+            let common=B::STORAGE|B::COPY_DST;
+            let new_accel=empty(d,"occluder hierarchy and traced geometry",common,(rigid::ROWS+new_cap)*ROW_BYTES);
+            let base_nodes=if self.nodes.is_empty(){&self.statics}else{&self.nodes};
+            let keep_nodes=base_nodes.len().min(rigid::ROWS);
+            if keep_nodes>0{
+                q.write_buffer(&new_accel,0,bytemuck::cast_slice(&base_nodes[..keep_nodes]));
+            }
+            let keep_rigid=self.rigid.rows.len().min(rigid::ROWS.saturating_sub(keep_nodes));
+            if keep_rigid>0{
+                q.write_buffer(&new_accel,(keep_nodes*ROW_BYTES)as u64,bytemuck::cast_slice(&self.rigid.rows[..keep_rigid]));
+            }
+            if !mesh.rows.is_empty(){
+                q.write_buffer(&new_accel,(rigid::ROWS*ROW_BYTES)as u64,bytemuck::cast_slice(&mesh.rows));
+            }
+            let old_bytes=self.acceleration.size()as usize;
+            let new_bytes=new_accel.size()as usize;
+            self.bytes=self.bytes.saturating_sub(old_bytes)+new_bytes;
+            self.acceleration=new_accel;
+            self.traced.capacity=new_cap;
+            #[cfg(not(target_arch="wasm32"))]
+            if crate::ray_query::enabled(d)&&self.hardware.as_ref().is_none_or(|h|!h.failed()){
+                self.hardware=Some(crate::ray_query::Scene::new(d,new_cap,&mesh));
+            }
+            rebind_needed=true;
+        }else{
+            if !mesh.rows.is_empty(){q.write_buffer(&self.acceleration,(rigid::ROWS*ROW_BYTES)as u64,bytemuck::cast_slice(&mesh.rows));}
+            #[cfg(not(target_arch="wasm32"))]
+            if let Some(h)=&mut self.hardware{h.install(&mesh)}
+        }
         self.traced.reason=None;self.traced.tree=mesh.tree;self.traced.rows=mesh.rows.len();
     }
     mesh.rows=vec![];
     self.traced.summary=mesh;
     self.traced.dirty=true;
+    rebind_needed
  }
  /// Per-frame TLAS-only refit for moving/dynamic rigid traced instances.
  /// Updates ONLY the top-level instance rows in `acceleration` and hardware
@@ -968,5 +1011,140 @@ impl Transport{
     let emitter_rad = vec3(10., 1., 0.5) * 0.4;
     let emitter_delta = ssgi_fade * (diffuse_tint * emitter_rad - gi_unpacked * 0.4);
     assert!(emitter_delta.x > 1.5, "near-field emitter must brighten bounce: {emitter_delta:?}");
+ }
+ #[cfg(not(target_arch="wasm32"))]
+ #[test]
+ fn install_traced_grows_acceleration_preserves_rigid_rows_and_rebuilds_hardware(){
+    fn wait<T>(d:Option<&w::Device>,fut:impl std::future::Future<Output=T>)->T{
+        let mut fut=std::pin::pin!(fut);
+        let mut cx=std::task::Context::from_waker(std::task::Waker::noop());
+        loop{
+            if let std::task::Poll::Ready(v)=fut.as_mut().poll(&mut cx){return v;}
+            if let Some(d)=d{let _=d.poll(w::PollType::Poll);}
+            std::thread::yield_now();
+        }
+    }
+    let instance=w::Instance::default();
+    let Ok(adapter)=wait(None,instance.request_adapter(&w::RequestAdapterOptions{
+        power_preference:w::PowerPreference::HighPerformance,..Default::default()
+    })) else { return; };
+    let mut desc=w::DeviceDescriptor{
+        label:Some("install_traced growth test"),
+        required_limits:adapter.limits(),
+        ..Default::default()
+    };
+    if crate::ray_query::wanted(adapter.features()){
+        desc.required_features=w::Features::EXPERIMENTAL_RAY_QUERY;
+    }
+    let Ok((d,q))=wait(None,crate::ray_query::request_device(&adapter,desc)) else { return; };
+
+    let env=world::Environment::default();
+    let terrain=world::Terrain::default();
+    let mut manifest=Manifest::default();
+    manifest.proxies.push(BoxProxy::bounds(vec3(-2.,0.,-2.),vec3(2.,4.,2.),vec3(0.4,0.5,0.6),1,0.));
+
+    // Initial small traced scene (1 cube).
+    let mut small_lib=crate::traced::Library::new(2048);
+    let m0=small_lib.model(&crate::traced::cube(vec3(0.8,0.2,0.2)),None).unwrap();
+    assert!(small_lib.place(m0,Mat4::from_translation(vec3(0.,1.,-4.)),Vec3::ONE,0.,2001));
+    let small_mesh=crate::traced::assemble(&[&small_lib],TRACE_BASE);
+    let small_rows=small_mesh.rows.len();
+    assert!(small_rows>0);
+
+    let mut transport=Transport::new(&d,&manifest,false,&terrain,&env,small_mesh);
+    assert_eq!(transport.traced.capacity,small_rows);
+    assert!(transport.traced.tree>0);
+
+    // Populate live dynamic + oriented rigid rows in [0..rigid::ROWS].
+    let mut f=Frame::default();
+    let actor=BoxProxy::bounds(vec3(5.,0.,5.),vec3(6.,2.,6.),vec3(0.7,0.7,0.7),2,0.);
+    let rigid_plane=BoxProxy{min:[1.,0.,0.,3.5],max:[0.,1.,0.,0.08],albedo:[0.,0.,1.,0.08]};
+    transport.update(&q,&mut f,Vec3::ZERO,&terrain,env.water_y,&[actor],&[],&[],false,0,(0,&[(0,rigid_plane)]),true);
+    let expected_node0=transport.nodes[0];
+    let expected_rigid_idx=transport.nodes.len();
+    assert_eq!(transport.rigid.rows.len(),1);
+
+    // Build a much larger traced mesh (12 distinct models/placements) exceeding initial capacity.
+    let mut big_lib=crate::traced::Library::new(32_768);
+    for k in 0..12u32{
+        let c=vec3(0.1+0.07*k as f32,0.8-0.05*k as f32,0.3);
+        let mk=big_lib.model(&crate::traced::cube(c),None).unwrap();
+        assert!(big_lib.place(mk,Mat4::from_translation(vec3(k as f32*2.5,1.,-5.)),Vec3::ONE,0.,2100+k));
+    }
+    let big_mesh=crate::traced::assemble(&[&big_lib],TRACE_BASE);
+    let big_rows=big_mesh.rows.len();
+    let expected_traced0=big_mesh.rows[0];
+    assert!(big_rows>transport.traced.capacity);
+
+    let bytes_before=transport.bytes;
+    let accel_before=transport.acceleration.size()as usize;
+    let rebind=transport.install_traced(&d,&q,big_mesh);
+    assert!(rebind,"growing acceleration must request steady/target rebind");
+    assert!(transport.traced.tree>0,"growing install_traced must keep mesh tracing active");
+    assert!(transport.traced.reason.is_none());
+    assert_eq!(transport.traced.rows,big_rows);
+    assert!(transport.traced.capacity>=big_rows+big_rows/2||transport.traced.capacity==TRACED_ROW_BUDGET);
+    let accel_after=transport.acceleration.size()as usize;
+    assert_eq!(accel_after,(rigid::ROWS+transport.traced.capacity)*48);
+    assert_eq!(transport.bytes,bytes_before-accel_before+accel_after);
+    if let Some(hw)=&transport.hardware{
+        assert!(hw.build(&q),"rebuilt hardware ray-query scene must build cleanly: {:?}",hw.summary());
+    }
+
+    // Read back row 0 (static/dynamic BVH), rigid plane row, and row rigid::ROWS (traced tree root) from GPU storage buffer.
+    let shader_src=format!(r#"
+@group(0) @binding(0) var<storage, read> accel: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> out_rows: array<vec4f>;
+@compute @workgroup_size(1) fn inspect() {{
+    let n0 = 0u;
+    let r0 = {rigid_idx}u * 3u;
+    let t0 = {trace_base}u * 3u;
+    out_rows[0] = accel[n0]; out_rows[1] = accel[n0 + 1u]; out_rows[2] = accel[n0 + 2u];
+    out_rows[3] = accel[r0]; out_rows[4] = accel[r0 + 1u]; out_rows[5] = accel[r0 + 2u];
+    out_rows[6] = accel[t0]; out_rows[7] = accel[t0 + 1u]; out_rows[8] = accel[t0 + 2u];
+}}
+"#, rigid_idx = expected_rigid_idx, trace_base = rigid::ROWS);
+    let module=d.create_shader_module(w::ShaderModuleDescriptor{
+        label:Some("inspect_grown_accel"),
+        source:w::ShaderSource::Wgsl(shader_src.into()),
+    });
+    let pipe=d.create_compute_pipeline(&w::ComputePipelineDescriptor{
+        label:Some("inspect_accel"),layout:None,module:&module,entry_point:Some("inspect"),
+        compilation_options:Default::default(),cache:None,
+    });
+    let out_buf=empty(&d,"accel inspect out",B::STORAGE|B::COPY_SRC,9*16);
+    let readback=empty(&d,"accel inspect readback",B::MAP_READ|B::COPY_DST,9*16);
+    let bg=group(&d,&pipe,&[buf(0,&transport.acceleration),buf(1,&out_buf)]);
+    let mut enc=d.create_command_encoder(&Default::default());
+    {
+        let mut pass=enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipe);pass.set_bind_group(0,&bg,&[]);pass.dispatch_workgroups(1,1,1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf,0,&readback,0,9*16);
+    q.submit([enc.finish()]);
+    let slice=readback.slice(..);
+    let done=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag=done.clone();
+    slice.map_async(w::MapMode::Read,move|r|{r.unwrap();flag.store(true,std::sync::atomic::Ordering::SeqCst);});
+    while !done.load(std::sync::atomic::Ordering::SeqCst){let _=d.poll(w::PollType::Poll);std::thread::yield_now();}
+    let raw=slice.get_mapped_range().unwrap();
+    let floats:&[f32]=bytemuck::cast_slice(&raw);
+    assert_eq!(&floats[0..4],&expected_node0.min,"preserved static/dynamic box node 0 min");
+    assert_eq!(&floats[12..16],&rigid_plane.min,"preserved rigid plane row in [0..rigid::ROWS]");
+    assert_eq!(&floats[24..36],&expected_traced0,"wrote new traced mesh root row at TRACE_BASE");
+    drop(raw);
+    readback.unmap();
+
+    // A follow-up swap that fits inside the 1.5x grown capacity updates in-place with zero reallocation.
+    let mut med_lib=crate::traced::Library::new(32_768);
+    for k in 0..14u32{
+        let mk=med_lib.model(&crate::traced::cube(vec3(0.4,0.6,0.9)),None).unwrap();
+        assert!(med_lib.place(mk,Mat4::from_translation(vec3(k as f32*2.,1.,-6.)),Vec3::ONE,0.,2200+k));
+    }
+    let med_mesh=crate::traced::assemble(&[&med_lib],TRACE_BASE);
+    assert!(med_mesh.rows.len()<=transport.traced.capacity);
+    let rebind2=transport.install_traced(&d,&q,med_mesh);
+    assert!(!rebind2,"swap fitting in 1.5x headroom must NOT reallocate acceleration");
+    assert!(transport.traced.tree>0);
  }
 }

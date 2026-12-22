@@ -53,6 +53,24 @@ pub const VERTEX_TANGENTS: u32 = 1 << 23;
 /// Skin lays its wrinkle maps over its normal map, region by region, as
 /// far as its blend shapes stretch or compress each region.
 pub const WRINKLES: u32 = 1 << 24;
+/// Edge-preserving AMD-style RCAS micro-contrast recovery during TSR upscaling
+/// (`scale < 0.99`, Film output). Strictly zero at native `scale >= 0.99` or
+/// debug/neutral/linear bypass modes.
+pub const TSR_RCAS: u32 = 1 << 25;
+/// Number of Halton(2, 3) sub-pixel jitter phases for TSR.
+/// Upscaled frames (`scale < 0.95`) extend to 16 phases for full 2×2 resolve
+/// grid coverage at 50% scale; native frames keep 8 phases.
+pub fn tsr_jitter_phases(scale: f32) -> u32 {
+    if scale < 0.95 { 16 } else { 8 }
+}
+/// Active RCAS sharpening gain matching `tsr_rcas_gain()` in `screen.wgsl`.
+pub fn tsr_rcas_gain(scale: f32, enabled: bool, debug: u32, curve_code: f32) -> f32 {
+    if !enabled || debug != 0 || curve_code >= 0.5 || !(0.01..0.99).contains(&scale) {
+        0.0
+    } else {
+        ((1.0 - scale) * 1.15).clamp(0.0, 0.55)
+    }
+}
 /// Material features the forward program reads from `shading.x`.
 #[cfg(test)]
 pub const MATERIAL_DEPTH: u32 = OCCLUSION_MAPS | PARALLAX | ANISOTROPY | DECAL_MAPS | EYES | LAYER_BLEND | SKIN_MAPS | VERTEX_TANGENTS | WRINKLES;
@@ -91,6 +109,7 @@ pub struct Overrides {
     pub skin_maps: Option<bool>,
     pub vertex_tangents: Option<bool>,
     pub wrinkles: Option<bool>,
+    pub tsr_sharpening: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,6 +210,7 @@ impl Quality {
             (request.skin_maps, SKIN_MAPS),
             (request.vertex_tangents, VERTEX_TANGENTS),
             (request.wrinkles, WRINKLES),
+            (request.tsr_sharpening, TSR_RCAS),
         ] {
             if asked.unwrap_or(true) {
                 features |= feature;
@@ -292,7 +312,10 @@ impl Quality {
             "wrinkles":{"enabled":self.has(WRINKLES),"maps":["stretched","compressed"],"regions":4,
                 "appliesTo":"skin with wrinkle maps, each region as far as its blend shapes stretch or compress it"},
             "vertexTangents":{"enabled":self.has(VERTEX_TANGENTS),"bytesPerVertex":std::mem::size_of::<art::visual::ModelVertex>(),
-                "appliesTo":"normal maps and anisotropy of models whose vertices carry a tangent; screen gradients elsewhere"}})
+                "appliesTo":"normal maps and anisotropy of models whose vertices carry a tangent; screen gradients elsewhere"},
+            "upscaling":{"mode":if self.offline{"off"}else{"tsr"},"rcasEnabled":!self.offline&&self.has(TSR_RCAS),
+                "jitterPhasesNative":8,"jitterPhasesUpscale":16,
+                "appliesTo":"sub-native spatial resolve with Lanczos-2 / Blackman-Harris reconstruction, dilated velocity disocclusion rejection, and bounded RCAS sharpening"}})
     }
     fn parallax(&self) -> Value {
         let compact = self.compact;
@@ -326,7 +349,7 @@ mod tests {
         assert!(compact.occlusion_range[2] < standard.occlusion_range[2]);
         let off: Overrides = serde_json::from_value(json!({"ambientOcclusion":false})).unwrap();
         let q = Quality::new(false, false, &off, 720.);
-        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | VIS_BUFFER | MATERIAL_DEPTH, 0., 0));
+        assert_eq!((q.features, q.occlusion[0], q.occlusion_taps()), (LIGHT_CLUSTERS | SOFT_SHADOWS | SHADOW_CASCADES | REFRACTION | DECALS | SUBSURFACE | STRANDS | MESH_TRACING | LOCAL_SOFT | AREA_LIGHTS | LOCAL_MAPS | LIGHT_PROFILES | SUN_DETAIL | VIS_BUFFER | MATERIAL_DEPTH | TSR_RCAS, 0., 0));
         assert_eq!(q.report()["ambientOcclusion"]["enabled"], false);
         assert_eq!((standard.report()["ambientOcclusion"]["resolution"].as_str(), film.report()["ambientOcclusion"]["resolution"].as_str()), (Some("half"), Some("full")));
         assert!(serde_json::from_value::<Overrides>(json!({"occlusion":1})).is_err());
@@ -423,5 +446,364 @@ mod tests {
         // Textured decals need decals.
         let plain: Overrides = serde_json::from_value(json!({"decals":false})).unwrap();
         assert_eq!(Quality::new(false, false, &plain, 720.).report()["decalMaps"]["enabled"], false);
+    }
+
+    #[test]
+    fn tsr_quality_telemetry_jitter_phases_and_rcas_bounds() {
+        let screen = include_str!("shaders/screen.wgsl");
+        assert!(screen.contains(&format!("const SHADE_TSR_RCAS:u32={TSR_RCAS}u;")));
+        assert_eq!(TSR_RCAS & (AMBIENT_OCCLUSION | VIS_BUFFER | MATERIAL_DEPTH), 0);
+
+        // Halton jitter phases: 16 phases for upscaling (< 0.95), 8 phases at native (>= 0.95).
+        assert_eq!(tsr_jitter_phases(0.50), 16);
+        assert_eq!(tsr_jitter_phases(0.75), 16);
+        assert_eq!(tsr_jitter_phases(0.94), 16);
+        assert_eq!(tsr_jitter_phases(0.95), 8);
+        assert_eq!(tsr_jitter_phases(1.00), 8);
+
+        // RCAS sharpening: strictly zero at scale >= 0.99, debug, neutral/linear bypass, or disabled.
+        assert_eq!(tsr_rcas_gain(1.0, true, 0, 0.0), 0.0);
+        assert_eq!(tsr_rcas_gain(0.99, true, 0, 0.0), 0.0);
+        assert_eq!(tsr_rcas_gain(0.50, false, 0, 0.0), 0.0);
+        assert_eq!(tsr_rcas_gain(0.50, true, 1, 0.0), 0.0);
+        assert_eq!(tsr_rcas_gain(0.50, true, 0, 1.0), 0.0);
+        assert_eq!(tsr_rcas_gain(0.50, true, 0, 2.0), 0.0);
+        let g75 = tsr_rcas_gain(0.75, true, 0, 0.0);
+        let g50 = tsr_rcas_gain(0.50, true, 0, 0.0);
+        assert!(g75 > 0.1 && g50 > g75 && g50 <= 0.55);
+
+        let standard = Quality::new(false, false, &Overrides::default(), 720.);
+        let film = Quality::new(false, true, &Overrides::default(), 1080.);
+        assert_eq!(standard.report()["upscaling"]["mode"], "tsr");
+        assert_eq!(standard.report()["upscaling"]["rcasEnabled"], true);
+        assert_eq!(film.report()["upscaling"]["mode"], "off");
+        assert_eq!(film.report()["upscaling"]["rcasEnabled"], false);
+
+        let no_rcas: Overrides = serde_json::from_value(json!({"tsrSharpening":false})).unwrap();
+        let q = Quality::new(false, false, &no_rcas, 720.);
+        assert!(!q.has(TSR_RCAS) && q.features == (standard.features & !TSR_RCAS));
+        assert_eq!(q.report()["upscaling"]["rcasEnabled"], false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tsr_upscaling_gpu_preserves_thin_lines_rejects_disocclusion_and_isolates_viewmodel() {
+        use crate::gpu::{self, Image, HDR};
+        use crate::lighting::Frame;
+        use wgpu as w;
+
+        fn wait<T>(d: Option<&w::Device>, fut: impl std::future::Future<Output = T>) -> T {
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                if let std::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                if let Some(d) = d {
+                    let _ = d.poll(w::PollType::Poll);
+                }
+                std::thread::yield_now();
+            }
+        }
+        fn halton(n: u32) -> [f32; 2] {
+            let rad = |base: u32| {
+                let mut num = n;
+                let mut v = 0.0f32;
+                let mut denom = 1.0f32;
+                while num > 0 {
+                    denom *= base as f32;
+                    v += (num % base) as f32 / denom;
+                    num /= base;
+                }
+                v - 0.5
+            };
+            [rad(2), rad(3)]
+        }
+        fn pack_rgba16f(pixels: &[[f32; 4]]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(pixels.len() * 8);
+            for p in pixels {
+                for &v in p {
+                    out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                }
+            }
+            out
+        }
+        fn write_hdr(q: &w::Queue, img: &Image, pixels: &[[f32; 4]]) {
+            let raw = pack_rgba16f(pixels);
+            q.write_texture(
+                w::TexelCopyTextureInfo {
+                    texture: &img.texture,
+                    mip_level: 0,
+                    origin: w::Origin3d::ZERO,
+                    aspect: w::TextureAspect::All,
+                },
+                &raw,
+                w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(img.width * 8),
+                    rows_per_image: Some(img.height),
+                },
+                w::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+            );
+        }
+        fn read_hdr(d: &w::Device, q: &w::Queue, img: &Image) -> Vec<[f32; 4]> {
+            let pitch = (img.width * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let staging = gpu::empty(d, "tsr readback", w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ, (pitch * img.height) as usize);
+            let mut enc = d.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                w::TexelCopyTextureInfo {
+                    texture: &img.texture,
+                    mip_level: 0,
+                    origin: w::Origin3d::ZERO,
+                    aspect: w::TextureAspect::All,
+                },
+                w::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None },
+                },
+                w::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+            );
+            q.submit([enc.finish()]);
+            let slice = staging.slice(..);
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = done.clone();
+            slice.map_async(w::MapMode::Read, move |r| {
+                r.unwrap();
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = d.poll(w::PollType::Poll);
+                std::thread::yield_now();
+            }
+            let data = slice.get_mapped_range().unwrap();
+            let mut out = Vec::with_capacity((img.width * img.height) as usize);
+            for row in data.chunks_exact(pitch as usize) {
+                for px in row[..(img.width * 8) as usize].chunks_exact(8) {
+                    let h = |i: usize| half::f16::from_le_bytes([px[i], px[i + 1]]).to_f32();
+                    out.push([h(0), h(2), h(4), h(6)]);
+                }
+            }
+            drop(data);
+            staging.unmap();
+            out
+        }
+
+        let instance = w::Instance::default();
+        let Ok(adapter) = wait(None, instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((d, q)) = wait(None, adapter.request_device(&w::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let module = gpu::shader_f16(&d, "tsr test image formation", &gpu::shader_source::image_formation(), false);
+        let temporal_pipe = gpu::screen(&d, &module, "temporal", HDR);
+        let present_pipe = gpu::screen(&d, &module, "present", HDR);
+        let sampler = d.create_sampler(&w::SamplerDescriptor {
+            label: Some("tsr linear"),
+            mag_filter: w::FilterMode::Linear,
+            min_filter: w::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniform = gpu::empty(&d, "tsr frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+
+        // Helper to run N frames of temporal resolve for a given (in_dim, out_dim).
+        let run_temporal = |in_w: u32, in_h: u32, out_w: u32, out_h: u32, frames: &[(Frame, Vec<[f32; 4]>, Vec<[f32; 4]>)]| -> Vec<[f32; 4]> {
+            let color = Image::with_usage(&d, "tsr in", in_w, in_h, HDR, w::TextureUsages::COPY_DST);
+            let motion = Image::with_usage(&d, "tsr mv", in_w, in_h, HDR, w::TextureUsages::COPY_DST);
+            let hist = [
+                Image::new(&d, "tsr h0", out_w, out_h, HDR),
+                Image::new(&d, "tsr h1", out_w, out_h, HDR),
+            ];
+            let bg = std::array::from_fn::<_, 2, _>(|i| {
+                gpu::group(&d, &temporal_pipe, &[
+                    gpu::buf(0, &uniform),
+                    gpu::tex(1, &color.view),
+                    gpu::tex(2, &motion.view),
+                    gpu::sample(4, &sampler),
+                    gpu::tex(5, &hist[1 - i].view),
+                ])
+            });
+            let mut last_idx = 0usize;
+            for (step, (frame, img_px, mv_px)) in frames.iter().enumerate() {
+                let idx = step % 2;
+                last_idx = idx;
+                q.write_buffer(&uniform, 0, bytemuck::bytes_of(frame));
+                write_hdr(&q, &color, img_px);
+                write_hdr(&q, &motion, mv_px);
+                let mut enc = d.create_command_encoder(&Default::default());
+                gpu::quad(&mut enc, "tsr step", &temporal_pipe, &bg[idx], &hist[idx].view, None);
+                q.submit([enc.finish()]);
+            }
+            read_hdr(&d, &q, &hist[last_idx])
+        };
+
+        // 1. Sub-pixel thin bright vertical line preservation at scale = 0.5 (32x32 -> 64x64)
+        //    across all 16 Halton(2, 3) jitter phases: crisp peak, clean background, zero NaNs/ringing.
+        let (in_w, in_h, out_w, out_h) = (32u32, 32u32, 64u32, 64u32);
+        let line_u = 32.5 / out_w as f32;
+        let mut thin_frames = Vec::new();
+        let mut prev_j = [0.0f32; 2];
+        let phases = tsr_jitter_phases(0.5);
+        assert_eq!(phases, 16);
+        for p in 0..phases {
+            let h = halton((p % phases) + 1);
+            let jx = h[0] * 2.0 / in_w as f32;
+            let jy = h[1] * 2.0 / in_h as f32;
+            let in_line_x = line_u * in_w as f32 + h[0];
+            let mut img = vec![[0.05, 0.05, 0.05, 5.0]; (in_w * in_h) as usize];
+            for y in 0..in_h {
+                for x in 0..in_w {
+                    let dist = ((x as f32 + 0.5) - in_line_x).abs();
+                    if dist < 0.5 {
+                        img[(y * in_w + x) as usize] = [2.4, 2.4, 2.4, 5.0];
+                    }
+                }
+            }
+            // Static geometry motion vector between jittered clip and previous jittered clip.
+            let mv = vec![[(jx - prev_j[0]) * 0.5, -(jy - prev_j[1]) * 0.5, 0.0, 0.0]; (in_w * in_h) as usize];
+            let frame = Frame {
+                screen: art::vec4(in_w as f32, in_h as f32, out_w as f32, out_h as f32),
+                lens: art::vec4(100.0, jx, jy, 0.5),
+                settings: [0, u32::from(p == 0), 0, 0],
+                aux: art::vec4(0.0, 0.0, prev_j[0], prev_j[1]),
+                ..Default::default()
+            };
+            prev_j = [jx, jy];
+            thin_frames.push((frame, img, mv));
+        }
+        let thin_out = run_temporal(in_w, in_h, out_w, out_h, &thin_frames);
+        for px in &thin_out {
+            assert!(px[0].is_finite() && px[1].is_finite() && px[2].is_finite(), "non-finite TSR output: {px:?}");
+            assert!(px[0] >= 0.0 && px[1] >= 0.0 && px[2] >= 0.0, "negative ringing in TSR output: {px:?}");
+        }
+        let row32 = 32 * out_w as usize;
+        let peak_line = thin_out[row32 + 31][0].max(thin_out[row32 + 32][0]).max(thin_out[row32 + 33][0]);
+        let bg_far = thin_out[row32 + 20][0];
+        assert!(peak_line > 1.2, "TSR at 0.5x must preserve thin line brightness (got {peak_line})");
+        assert!(bg_far < 0.10 && bg_far >= 0.04, "TSR background must stay clean without ringing (got {bg_far})");
+
+        // 2. Immediate disocclusion rejection (zero ghosting on sudden background reveal) at 0.5x and 1.0x.
+        for (scale, iw, ih) in [(0.5f32, 32u32, 32u32), (1.0f32, 64u32, 64u32)] {
+            let fg_img = vec![[4.0, 0.05, 0.05, 2.0]; (iw * ih) as usize];
+            let bg_img = vec![[0.05, 0.1, 1.2, 15.0]; (iw * ih) as usize];
+            let mv = vec![[0.0; 4]; (iw * ih) as usize];
+            let f0 = Frame {
+                screen: art::vec4(iw as f32, ih as f32, out_w as f32, out_h as f32),
+                lens: art::vec4(100.0, 0.0, 0.0, scale),
+                settings: [0, 1, 0, 0],
+                ..Default::default()
+            };
+            let f1 = Frame {
+                screen: art::vec4(iw as f32, ih as f32, out_w as f32, out_h as f32),
+                lens: art::vec4(100.0, 0.0, 0.0, scale),
+                settings: [0, 0, 0, 0],
+                ..Default::default()
+            };
+            let disocc = run_temporal(iw, ih, out_w, out_h, &[(f0, fg_img, mv.clone()), (f1, bg_img, mv)]);
+            let center = disocc[(32 * out_w + 32) as usize];
+            assert!(center[0] < 0.12 && center[2] > 1.0, "scale={scale} ghosted foreground after reveal: {center:?}");
+        }
+
+        // 3. Viewmodel / world boundary isolation (exact_w < 0 vs exact_w > 0) at 0.5x and 1.0x.
+        for (scale, iw, ih) in [(0.5f32, 32u32, 32u32), (1.0f32, 64u32, 64u32)] {
+            let mut img = vec![[0.0; 4]; (iw * ih) as usize];
+            let half_x = iw / 2;
+            for y in 0..ih {
+                for x in 0..iw {
+                    img[(y * iw + x) as usize] = if x < half_x {
+                        [0.05, 3.0, 0.05, -0.6] // viewmodel (negative distance tag)
+                    } else {
+                        [3.0, 0.05, 0.05, 12.0] // world (positive distance)
+                    };
+                }
+            }
+            let mv = vec![[0.0; 4]; (iw * ih) as usize];
+            let jx = 0.25 / iw as f32;
+            let f0 = Frame {
+                screen: art::vec4(iw as f32, ih as f32, out_w as f32, out_h as f32),
+                lens: art::vec4(100.0, 0.0, 0.0, scale),
+                settings: [0, 1, 0, 0],
+                ..Default::default()
+            };
+            let f1 = Frame {
+                screen: art::vec4(iw as f32, ih as f32, out_w as f32, out_h as f32),
+                lens: art::vec4(100.0, jx, 0.0, scale),
+                settings: [0, 0, 0, 0],
+                ..Default::default()
+            };
+            let vm_out = run_temporal(iw, ih, out_w, out_h, &[(f0, img.clone(), mv.clone()), (f1, img, mv)]);
+            let left_vm = vm_out[(32 * out_w + 28) as usize];
+            let right_world = vm_out[(32 * out_w + 35) as usize];
+            assert!(left_vm[3] < 0.0 && left_vm[1] > 2.5 && left_vm[0] < 0.2, "scale={scale} viewmodel contaminated: {left_vm:?}");
+            assert!(right_world[3] > 0.0 && right_world[0] > 2.5 && right_world[1] < 0.2, "scale={scale} world contaminated: {right_world:?}");
+        }
+
+        // 4. Present RCAS: gentle sharpening at scale = 0.5 (Film), strictly zero at scale = 1.0 or Neutral/Linear bypass.
+        let dummy1 = Image::new(&d, "dummy1", 1, 1, HDR);
+        let mut exp_init = [0u32; 68];
+        exp_init[64] = 1.0f32.to_bits();
+        let exposure_buf = gpu::upload(&d, "exp", w::BufferUsages::STORAGE, &exp_init);
+        let src_tex = Image::with_usage(&d, "rcas src", 32, 32, HDR, w::TextureUsages::COPY_DST);
+        let dst_tex = Image::new(&d, "rcas dst", 32, 32, HDR);
+        let mut edge_px = vec![[0.25, 0.25, 0.25, 5.0]; 32 * 32];
+        for y in 0..32usize {
+            for x in 16..32usize {
+                edge_px[y * 32 + x] = [0.45, 0.45, 0.45, 5.0];
+            }
+        }
+        write_hdr(&q, &src_tex, &edge_px);
+        let pres_bg = gpu::group(&d, &present_pipe, &[
+            gpu::buf(0, &uniform),
+            gpu::tex(1, &src_tex.view),
+            gpu::sample(4, &sampler),
+            gpu::tex(6, &dummy1.view),
+            gpu::tex(10, &dummy1.view),
+            gpu::buf(15, &exposure_buf),
+            gpu::tex(19, &dummy1.view),
+            gpu::tex(20, &dummy1.view),
+        ]);
+        let run_present = |scale: f32, features: u32, curve: world::grading::Curve| -> Vec<[f32; 4]> {
+            let grade = world::grading::Grade {
+                curve,
+                bloom: 0.0,
+                sharpen: 0.0,
+                grain: 0.0,
+                vignette: 0.0,
+                ..Default::default()
+            };
+            let frame = Frame {
+                display: grade.compile().params,
+                grade: art::vec4(0.0, 1.0, 0.0, 0.0),
+                screen: art::vec4((32.0 * scale).round(), (32.0 * scale).round(), 32.0, 32.0),
+                lens: art::vec4(100.0, 0.0, 0.0, scale),
+                grid_params: art::vec4(0.0, 0.0, 0.0, 1.0),
+                shading: [features, 0, 0, 0],
+                ..Default::default()
+            };
+            q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
+            let mut enc = d.create_command_encoder(&Default::default());
+            gpu::quad(&mut enc, "rcas present", &present_pipe, &pres_bg, &dst_tex.view, None);
+            q.submit([enc.finish()]);
+            read_hdr(&d, &q, &dst_tex)
+        };
+        let film_off = run_present(0.5, 0, world::grading::Curve::Film);
+        let film_rcas = run_present(0.5, TSR_RCAS, world::grading::Curve::Film);
+        let contrast_off = (film_off[16 * 32 + 16][0] - film_off[16 * 32 + 15][0]).abs();
+        let contrast_rcas = (film_rcas[16 * 32 + 16][0] - film_rcas[16 * 32 + 15][0]).abs();
+        assert!(contrast_rcas > contrast_off + 0.005, "RCAS at 0.5x Film must boost edge contrast: off={contrast_off}, rcas={contrast_rcas}");
+        for px in &film_rcas {
+            assert!(px[0].is_finite() && px[0] >= 0.0);
+        }
+        // Native scale = 1.0, Neutral bypass, and Linear bypass must have strictly ZERO RCAS delta.
+        assert_eq!(run_present(1.0, TSR_RCAS, world::grading::Curve::Film), run_present(1.0, 0, world::grading::Curve::Film));
+        assert_eq!(run_present(0.5, TSR_RCAS, world::grading::Curve::Neutral), run_present(0.5, 0, world::grading::Curve::Neutral));
+        assert_eq!(run_present(0.5, TSR_RCAS, world::grading::Curve::Linear), run_present(0.5, 0, world::grading::Curve::Linear));
     }
 }
