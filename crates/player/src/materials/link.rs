@@ -45,7 +45,7 @@ pub fn link_virtual(source: String, tiles: bool) -> String {
 }
 
 /// Render-to-texture cameras write into a 4-layer 2D array that forward
-/// surfaces sample when `glow_slot` is in `129..133`. Without RTT the source
+/// surfaces sample when `glow_slot` selects one of the camera slots. Without RTT the source
 /// is returned unchanged, adding zero bindings to non-RTT scenes.
 #[allow(dead_code)]
 pub fn link_rtt(source: String, rtt: bool) -> String {
@@ -59,8 +59,8 @@ pub fn link_rtt(source: String, rtt: bool) -> String {
         )
         .replace(
             "/*OE_RTT_SAMPLE*/",
-            r#"else if glow_slot<133u{
-            let rtt_idx=glow_slot-129u;
+            r#"else if glow_slot<RTT_END{
+            let rtt_idx=glow_slot-RTT_FIRST;
             direct=vec3f(0.);
             gi=vec3f(0.);
             if f.rtt.x!=rtt_idx+1u&&(f.rtt.y&(1u<<rtt_idx))!=0u{

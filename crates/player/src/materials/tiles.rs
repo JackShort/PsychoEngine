@@ -713,9 +713,10 @@ mod tests {
 
     #[test]
     fn keys_round_trip() {
-        let k = key(127, 2, 31, 17);
-        assert_eq!(unkey(k), (127, 2, 31, 17));
-        assert_eq!(k + (1 << 24) >> 24, 128);
+        let slot = MAX_LAYERS as u32 - 1;
+        let k = key(slot, 2, 31, 17);
+        assert_eq!(unkey(k), (slot, 2, 31, 17));
+        assert_eq!((k + (1 << 24)) >> 24, slot + 1);
     }
 
     fn layer(slot: u32, edge: u32) -> Layer {
@@ -825,7 +826,7 @@ mod tests {
         // A pending relief page is offered beside the colour page.
         let offered: Vec<_> = r.requests(|_| false).chunks(5).map(|p| p[0]).collect();
         assert!(offered.contains(&0) && offered.contains(&1));
-        // The height reaches the shader's table after the 128 layer rows.
+        // The height reaches the shader's table after the layer rows.
         let table = r.table();
         assert_eq!(f32::from_bits(table[MAX_LAYERS * 4]), 0.01);
         assert_eq!(table[MAX_LAYERS * 4 + 1], 0);

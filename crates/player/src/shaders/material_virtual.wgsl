@@ -9,7 +9,7 @@
 // Per slot: page table row, source edge (zero for an ordinary layer),
 // first feedback bit, virtual levels. Then per slot its relief height in
 // metres, four to a row.
-struct VirtualTable{ layer:array<vec4u,128>, height:array<vec4f,32> }
+struct VirtualTable{ layer:array<vec4u,MATERIAL_COUNT>, height:array<vec4f,MATERIAL_COUNT/4u> }
 @group(0) @binding(42) var<uniform> vt_table:VirtualTable;
 @group(0) @binding(43) var vt_filter:sampler;
 const VT_TILE=128.;
@@ -138,7 +138,8 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
         let form=decal_row(row+16u);
         if form.w<=0.{continue;}
         let slot=u32(form.w)-1u;
-        let info=vt_table.layer[slot&127u];
+        if slot>=MATERIAL_COUNT{continue;}
+        let info=vt_table.layer[slot];
         if info.y==0u{continue;}
         let across=decal_row(row);
         let along=decal_row(row+4u);
@@ -159,7 +160,7 @@ fn sat2(v:vec2f)->vec2f{ return clamp(v,vec2f(0.),vec2f(1.)); }
 // The request for `slot` read at `uv` with footprint gradients `ds` and
 // `dt`, or zero for an ordinary layer or a footprint the array serves.
 fn virtual_tile(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f)->u32{
-    if slot>=128u{ return 0u; }
+    if slot>=MATERIAL_COUNT{ return 0u; }
     let info=vt_table.layer[slot];
     if info.y==0u{ return 0u; }
     let lod=virtual_lod(f32(info.y),ds,dt);
@@ -213,7 +214,7 @@ fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
     let span=max(length(ds),length(dt));
     if kind==1u{ return virtual_ground(v,role,dx,dy); }
     if kind>=29u&&kind<64u{ return virtual_round(v.props.w,v.uv,span); }
-    if kind<64u||kind>=192u{ return 0u; }
+    if kind<64u||kind>=MODEL_LAYER_END{ return 0u; }
     let slot=kind-64u;
     let far=role==1u||role==2u;
     let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);

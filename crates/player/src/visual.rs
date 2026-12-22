@@ -56,6 +56,8 @@ const NO_LAYER: u32 = material::MAX_LAYERS as u32;
 /// Base low-byte value in `Object.meta[3]` (`instance.refs.w`) selecting an RTT
 /// layer (`RTT_SLOT_BASE + slot` for `slot in 0..world::MAX_RENDER_TARGETS`).
 pub(crate) const RTT_SLOT_BASE: u32 = NO_LAYER + 1;
+const _: () = assert!(RTT_SLOT_BASE as usize + world::MAX_RENDER_TARGETS <= 256);
+const _: () = assert!(material::MAX_LAYERS.is_multiple_of(4));
 /// Lower 24 bits of `Object.meta[0]` carry `root.tag`; the upper 8 bits store
 /// inverted wetness response `round((1 - wetness) * 255)` so default `wetness = 1`
 /// leaves `meta[0] == root.tag`.

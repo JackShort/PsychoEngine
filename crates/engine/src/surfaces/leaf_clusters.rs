@@ -28,7 +28,9 @@ fn free_slot(registry: &BTreeMap<String, Asset>, layers: &[(Layer, Vec<u8>)]) ->
     occupied.extend(layers.iter().map(|(l, _)| l.slot));
     let end = (*occupied.last()?)
         .saturating_add(1)
-        .min(material::MAX_LAYERS as u32 - 1);
+        .min(material::MAX_LAYERS as u32 - 1)
+        // The legacy leaf card marker is a negative signed normal byte.
+        .min(i8::MAX as u32);
     // An unresolved prototype binding cannot become an alias by accident.
     for a in registry.values().filter(|v| v.format == "prototype") {
         for p in a.settings["parts"].as_array().into_iter().flatten() {

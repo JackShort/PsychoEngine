@@ -47,7 +47,7 @@ struct DiagnosticWork{
     atomicAdd(&diagnostic_work[i].covered,1u);
     let front=textureLoad(observation_depth,pixel,0);
     if bitcast<u32>(v.pos.z)+2u>=bitcast<u32>(front){atomicAdd(&diagnostic_work[i].front,1u);}
-    if v.props.z>=32u&&v.props.z<192u{atomicAdd(&diagnostic_work[i].mapped,1u);}
+    if v.props.z>=32u&&v.props.z<MODEL_LAYER_END{atomicAdd(&diagnostic_work[i].mapped,1u);}
     return vec4f(0.);
 }
 

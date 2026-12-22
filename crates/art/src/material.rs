@@ -1,6 +1,8 @@
 //! Portable material stream. Base color/coverage and tangent XY/roughness/metallic.
 use serde::{Serialize,Deserialize};
-pub const MAX_LAYERS:usize=128;
+/// Model slots occupy a byte. Leave space for no layer and four camera
+/// targets. Virtual heights are packed in groups of four.
+pub const MAX_LAYERS:usize=248;
 pub const EDGES:[u32;3]=[64,256,512];
 pub const ALPHA:u32=1;
 pub const LEAVES:u32=2;

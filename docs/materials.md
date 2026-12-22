@@ -1,6 +1,6 @@
 # Surface response
 
-The renderer shares a material table across browser play and offline frames. Slots run from 0 to 127. One texture stores base colour and coverage, another stores tangent-space normal XY, roughness and metal. Emissive maps are independent. Smooth opacity, coverage and instance fades have separate meanings.
+The renderer shares a material table across browser play and offline frames. Slots run from 0 to 247. The base arrays allocate through the highest occupied slot. Optional 1024 and 2048 maps take two slices each in separate arrays per resolution. A device supporting 256 slices can hold 128 such pairs at each resolution. One texture stores base colour and coverage, another stores tangent-space normal XY, roughness and metal. Emissive maps are independent. Smooth opacity, coverage and instance fades have separate meanings.
 
 ## Setting a layer
 
@@ -119,7 +119,7 @@ Height spans `heightMm` millimetres, 0 to 63.75, default 10, in quarter millimet
 {"visual":true,"materials":{"Wall":{"heightMm":24,"height":"wall_height.png"}}}
 ```
 
-The relief map takes one more slot of the 128 (see [what uses them](delivery.md#check-the-asset-and-texture-budget-before-a-build)). Occlusion and the blend mask sit in its colour, height in the lossless fourth channel, and the anisotropy direction and strength in its response. Skin uses the colour's third channel for its scattering and the response's fourth for its cavity, and nothing else. The import report lists `relief.materials` with, per material, `occlusion`, `heightMm` (null without a height map) and `anisotropy` (`strength`, `rotation` and whether it has a `map`), plus `layer` on a material with a second layer and `scattering` and `cavity` on skin.
+The relief map takes one more slot of the 248 (see [what uses them](delivery.md#check-the-asset-and-texture-budget-before-a-build)). Occlusion and the blend mask sit in its colour, height in the lossless fourth channel, and the anisotropy direction and strength in its response. Skin uses the colour's third channel for its scattering and the response's fourth for its cavity, and nothing else. The import report lists `relief.materials` with, per material, `occlusion`, `heightMm` (null without a height map) and `anisotropy` (`strength`, `rotation` and whether it has a `map`), plus `layer` on a material with a second layer and `scattering` and `cavity` on skin.
 
 **Parallax.** The standard profile marches the view through the height field: 8 steps seen head on, up to 32 at a grazing angle, and never more steps than the relief spans pixels. It then traces 8 steps toward the sun and darkens the point by the relief that rises over that ray, softly, so a low sun leaves the shadow of each brick in the joint beside it. The compact profile moves the texture once, by the height under the pixel, and casts no shadow. Neither runs where the whole relief spans less than half a pixel on screen. A view more grazing than 78° moves the texture no further than at 78°. Colour, normal, roughness and metalness are all read at the moved point.
 

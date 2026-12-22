@@ -195,7 +195,10 @@ fn new_and_reused_local_and_fab_bindings_agree() {
     assert_eq!(binding("boots", json!({"slot":5})).unwrap(), (5, 0));
     assert!(binding("extra", json!({"slot":14})).is_err());
     assert!(binding("extra", json!({"slot":1,"settings":{"slot":2}})).is_err());
-    assert!(binding("extra", json!({"slot":128})).is_err());
+    assert_eq!(binding("extra", json!({"slot":128})).unwrap().0, 128);
+    let last = material::MAX_LAYERS as u32 - 1;
+    assert_eq!(binding("extra", json!({"slot":last})).unwrap().0, last);
+    assert!(binding("extra", json!({"slot":last + 1})).is_err());
     std::fs::remove_dir_all(tmp).unwrap();
 }
 

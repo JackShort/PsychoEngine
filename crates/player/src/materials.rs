@@ -72,6 +72,15 @@ impl Materials{
         let count=layers.iter().map(|f|f.slot.saturating_add(1)).max().unwrap_or(1);
         if count>MAX_LAYERS as u32{return Err("material layer capacity exceeded".into())}
         let dim:u32=if layers.is_empty(){1}else if compact{256}else{512};
+        let slices=device.limits().max_texture_array_layers;
+        if count>slices{return Err(format!("scene needs {count} material layers, device supports {slices}"))}
+        if dim==512 {
+            for (edge,pairs) in material::detail::DETAIL_EDGES.into_iter().zip(detail.layout.count) {
+                if pairs*2>slices {
+                    return Err(format!("{pairs} detail maps at {edge}px exceed the device limit of {} pairs. Use fewer maps at this size or the compact profile.",slices/2));
+                }
+            }
+        }
         let format=if dim>=4{device_format(device)}else{Format::Rgba8};
         let levels=dim.ilog2()+1;
         let textures=std::array::from_fn(|i|device.create_texture(&w::TextureDescriptor{
@@ -101,7 +110,7 @@ impl Materials{
     /// The slot of a level surface by its asset ID.
     pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
     /// Tile IDs are resolved after allocating this level's material set.
-    /// Zero means absent, 1..128 are the one-based slot numbers.
+    /// Zero means absent, 1..=MAX_LAYERS are the one-based slot numbers.
     pub fn terrain(&self,frame:&mut crate::lighting::Frame,t:&world::Terrain)->Result<(),String>{
         let Some(looks)=&t.surfaces else{return Ok(())};
         let slot=|id:&str|self.names.get(id).map(|v|v.0+1).ok_or_else(||format!("Missing level surface {id}"));

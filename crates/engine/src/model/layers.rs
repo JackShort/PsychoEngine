@@ -43,6 +43,28 @@ impl Pool {
     }
 }
 
+#[test]
+fn pool_keeps_high_slots_and_counts_overflow_only_once() {
+    let mut pool = Pool {
+        used: BTreeSet::from([0, 127]),
+        surfaces: 2,
+        slots: BTreeMap::new(),
+    };
+    for slot in (1..MAX_TEXTURES as u32).filter(|&n| n != 127) {
+        let digest = slot.to_string();
+        let placed = pool.place(&digest);
+        assert!(placed.first);
+        assert_eq!(placed.slot, Some(slot));
+        let shared = pool.place(&digest);
+        assert!(!shared.first);
+        assert_eq!(shared.slot, Some(slot));
+    }
+    assert_eq!(pool.unique(), MAX_TEXTURES);
+    assert_eq!(pool.place("extra").slot, None);
+    assert!(!pool.place("extra").first);
+    assert_eq!(pool.unique(), MAX_TEXTURES + 1);
+}
+
 #[derive(Default)]
 struct Shared<'a> {
     /// The layer ID that export writes to `scenery.json`.

@@ -3017,6 +3017,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
 
 #[test]
 fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row() {
+    let last = material::MAX_LAYERS as u32 - 1;
     let mut p = world::fixtures::example();
     p.scene.entities = vec![
         serde_json::from_value(json!({
@@ -3096,7 +3097,7 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
                 scales: vec![2.],
             }),
             material: Finish {
-                emissive_map: Some(5),
+                emissive_map: Some(last),
                 glow: [0.5, 0.5, 0.5],
                 ..Default::default()
             },
@@ -3107,7 +3108,7 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
     let mut m = Manifest::default();
     m.materials.push(material::Layer {
         id: "emissive".into(),
-        slot: 5,
+        slot: last,
         flags: material::MODEL,
         ..Default::default()
     });
@@ -3146,7 +3147,7 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
         .find(|o| (o.meta[0] & TAG_MASK) == tag_emissive)
         .expect("emissive_prop instance extracted");
 
-    // cam_b is slot 1 => low byte of meta[3] must be RTT_SLOT_BASE + 1 == 130.
+    // cam_b is slot 1 => low byte of meta[3] must be RTT_SLOT_BASE + 1.
     assert_eq!(screen_obj.meta[3] & 0xff, RTT_SLOT_BASE + 1);
     // Morph row occupies upper 24 bits without touching low byte!
     assert_ne!(screen_obj.meta[3] >> 8, 0, "morph row must be preserved in upper 24 bits");
@@ -3154,8 +3155,8 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
     assert!((screen_obj.glow.x - 0.15).abs() < 1e-5);
     assert!((screen_obj.glow.y - 0.75).abs() < 1e-5);
     assert!((screen_obj.glow.z - 0.30).abs() < 1e-5);
-    // Regular emissive prop keeps its emissive_map (5) untouched.
-    assert_eq!(emissive_obj.meta[3] & 0xff, 5);
+    // Even the last emissive slot stays clear of the camera IDs.
+    assert_eq!(emissive_obj.meta[3] & 0xff, last);
 }
 
 #[test]

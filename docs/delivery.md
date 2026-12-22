@@ -28,7 +28,7 @@ Part of the report for a game with 99 assets, with most rows left out:
   "source": {"bytes": 277242964, "limit": null, "over": 0, "assets": 99,
     "largest": [{"asset": "ground", "format": "model", "bytes": 18318204, "users": 1}],
     "omitted": {"count": 67, "bytes": 66214297}},
-  "textures": {"limit": 128, "stored": 315, "unique": 120, "free": 8, "over": 0,
+  "textures": {"limit": 248, "stored": 315, "unique": 120, "free": 128, "over": 0,
     "surfaces": {"layers": 1, "assets": ["impact-chip"]},
     "models": [
       {"asset": "prowler", "layers": 8, "onlyHere": 8},
@@ -41,13 +41,13 @@ Part of the report for a game with 99 assets, with most rows left out:
 
 `usage.source` counts every asset in the project, used or not. `limit` is `game.budgets.assets.totalBytes`, or `null` when the project sets none. `users` is the number of places that refer to the asset; one with 0 can be removed.
 
-`usage.textures` counts material layers. A build holds 128 unique ones.
+`usage.textures` counts material layers. A build holds 248 unique ones.
 
 - `stored` counts each model's layers separately. `unique` is what remains once export has pooled identical layers, and is the number the limit applies to. `over` is the excess.
 - Models are listed if a `Visual` in the scene uses them, as in export. `layers` is what the model stores and `onlyHere` how many of those no other model has. Models are sorted by `onlyHere`, since removing or merging those layers is what frees slots.
 - `shared` lists the layers stored more than once, with the models that hold them. `layer` is the ID the layer gets in the exported `scenery.json`.
 - `surfaces` are imported `surface` assets, which each hold a fixed slot.
-- With [levels](levels.md) each level has 128 slots of its own. The report covers the fullest level, names it in `level` and gives the totals of the others in `levels`.
+- With [levels](levels.md) each level has 248 slots of its own. The report covers the fullest level, names it in `level` and gives the totals of the others in `levels`.
 
 Lists stop at 32 rows, `shared` names at most 8 models per layer, and `omitted`, `omittedModels` and `omittedShared` count the rest. The report runs the same preparation and pooling as export, so it takes a few seconds on a large project. Export can also place one derived [leaf cluster](foliage.md) layer in a slot that is still free. That layer is not in the count and does not exceed the limit.
 

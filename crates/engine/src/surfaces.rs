@@ -116,7 +116,7 @@ impl Maps{
         Ok(out)
     }
     fn encode_levels(&self,slot:u32,flags:u32,settings:&Value,edges:&[u32])->Result<Vec<u8>>{
-        ensure!((slot as usize)<material::MAX_LAYERS,"material slots are 0..127");
+        ensure!((slot as usize)<material::MAX_LAYERS,"material slots are 0..{}",material::MAX_LAYERS-1);
         ensure!(material::valid_flags(flags),"invalid material flags");
         let mut out=vec![];
         for &n in edges{

@@ -10,7 +10,12 @@ struct Skin{
 
 @group(0) @binding(10) var materials_rgb:texture_2d_array<f32>;
 @group(0) @binding(11) var materials_orm:texture_2d_array<f32>;
-struct LayerTable{ layer:array<vec4f,128> }
+// Match material::MAX_LAYERS, visual::RTT_SLOT_BASE and MAX_RENDER_TARGETS.
+const MATERIAL_COUNT=248u;
+const MODEL_LAYER_END=64u+MATERIAL_COUNT;
+const RTT_FIRST=MATERIAL_COUNT+1u;
+const RTT_END=RTT_FIRST+4u;
+struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
 @group(0) @binding(12) var<uniform> surfaces:LayerTable;
 /*OE_MATERIAL_DETAIL*/
 /*OE_MATERIAL_VIRTUAL*/
@@ -641,7 +646,7 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
 // and thin shapes fail the test together. Up to four samples along the long
 // axis, each at the mip of a quarter of it, keep the mask's detail across it.
 fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
-    if kind<64u||kind>=192u{return 1.;}
+    if kind<64u||kind>=MODEL_LAYER_END{return 1.;}
     let slot=kind-64u;
     let config=surfaces.layer[slot];
     if config.x==0.||(u32(config.z)&1u)==0u{return 1.;}
@@ -1689,12 +1694,12 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    }
    var veil=1.;
    var detail=Detail(v.uv,1.,1.,vec4f(0.),0.,0.,0.,v.n,0.,0u);
-   if deep&&model_slot&&kind<192u{
+   if deep&&model_slot&&kind<MODEL_LAYER_END{
        detail=surface_detail(kind-64u,layer,v.uv,normalize(v.n+vec3f(1e-15)),V,dx,dy,ds,dt,bend_x,bend_y,v.pos.w,blend_byte,blend_weight_mode,v.p,v.blend_v,v.slab.z);
        ao*=detail.occlusion;
    }
    let uv=detail.uv;
-   if model_slot&&kind<192u{
+   if model_slot&&kind<MODEL_LAYER_END{
        let slot=kind-64u;
        if surfaces.layer[slot].x>0.{
            let sample=baked_grad(slot,uv,ds,dt);
@@ -1842,7 +1847,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        // Only a textured piece has a link: select() would read past the
        // table for an untextured one.
        var link=0u;
-       if model_slot&&kind<192u&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{link=relief_link(kind-64u);}
+       if model_slot&&kind<MODEL_LAYER_END&&(f.shading.x&SHADE_SKIN_MAPS)!=0u{link=relief_link(kind-64u);}
        if (link&255u)>0u{
            let held=baked((link&255u)-1u,v.uv,max(length(ds),length(dt)));
            skin_reach=held.base.b;
@@ -1890,7 +1895,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
    // dynamic GI probes compose without double-lighting.
    let glow_slot=v.props.w&255u;
-   let lightmapped=model_slot&&glow_slot<128u&&surfaces.layer[glow_slot].x>0.
+   let lightmapped=model_slot&&glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
    var baked_indirect=vec3f(0.);
    if lightmapped{
@@ -2204,9 +2209,9 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    }
    var glow=vec3f(0.);
    if model_slot&&!lightmapped{
-       if glow_slot<129u{
+       if glow_slot<RTT_FIRST{
            glow=v.dye.xyz;
-           if glow_slot<128u&&surfaces.layer[glow_slot].x>0.{
+           if glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.{
                glow*=baked(glow_slot,v.uv,max(length(ds),length(dt))).base;
            }
        }
@@ -2279,7 +2284,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    // A steady light keeps its history like any other surface. Only one that
    // is changing, a camera feed or a glowing decal has to follow at once.
    let live_glow=((v.props.y&256u)!=0u&&luma(glow)>.25)||luma(painted_glow)>.25;
-   let reactive=max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&(live_glow||(glow_slot>=129u&&glow_slot<133u)))),select(bend_stir(v.p),0.,is_viewmodel));
+   let reactive=max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&(live_glow||(glow_slot>=RTT_FIRST&&glow_slot<RTT_END)))),select(bend_stir(v.p),0.,is_viewmodel));
    var o:Pixel;
    // Diffuse light on skin near enough to filter, as the filter will see it
    // through the air. Everything else leaves the mark of no skin.
@@ -2571,7 +2576,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
        // The blend multiplies by alpha and adds the destination's share,
        // so divide the transmitted difference by alpha first.
        var tint=v.albedo.rgb;
-       if v.props.z>=64u&&v.props.z<192u&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
+       if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
        let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
        let bent=refraction(v,layer,extent,curved,tint)*(1.-alpha)/max(alpha,.02);
        out.color=vec4f(clamp(out.color.rgb+bent,vec3f(-65504.),vec3f(65504.)),out.color.a);

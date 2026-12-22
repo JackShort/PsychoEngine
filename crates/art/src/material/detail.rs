@@ -107,14 +107,14 @@ mod tests {
     #[test]
     fn sparse_slots_pack_into_independent_arrays() {
         let layers = [
-            layer(127, 1024),
+            layer(MAX_LAYERS as u32 - 1, 1024),
             layer(90, 512),
             layer(3, 2048),
             layer(33, 1024),
         ];
         let out = Layout::new(&layers).unwrap();
         assert_eq!(out.count, [2, 1]);
-        assert_eq!(out.pairs[127], 0);
+        assert_eq!(out.pairs[MAX_LAYERS - 1], 0);
         assert_eq!(out.pairs[33], 1);
         assert_eq!(out.pairs[3], 0);
         assert_eq!(out.edges[90], 0);
@@ -131,7 +131,7 @@ mod tests {
         assert!(Layout::new(&[layer(0, 2048), layer(4, 2048)]).is_ok());
         // Structural invariants (duplicate slot, out-of-range slot, unsupported edge) still fail.
         assert!(Layout::new(&[layer(4, 512), layer(4, 1024)]).is_err());
-        assert!(Layout::new(&[layer(128, 1024)]).is_err());
+        assert!(Layout::new(&[layer(MAX_LAYERS as u32, 1024)]).is_err());
         assert!(Layout::new(&[layer(4, 600)]).is_err());
     }
 
