@@ -90,6 +90,67 @@ function makeStream() {
   return {stream, reports, getPublished: () => published}
 }
 
+// A new streamed region and the opening scene share a package, even on
+// restore. Reuse must never skip the transactional prepare/commit path.
+{
+  const reports = [], requests = []
+  const resident = {prefix:'', scenery:{pages:[1]}, base:enc.encode('base'), materials:enc.encode('rgb'), sky:enc.encode('sky')}
+  const make = (catalog, current=resident) => new LevelStream(catalog, files, {
+    asset: async key => {
+      requests.push(key)
+      return enc.encode(key.endsWith('.json') ? '{"pages":[2]}' : 'other')
+    },
+    resident: () => current,
+    now: () => 10,
+    send: (_, report) => reports.push(report),
+    publish: bundle => assert.equal(bundle.base, resident.base),
+  })
+  const shared = {...index, scenes:{crossing:''}, stream:{size:40}}
+  const stream = make(shared)
+  const game = makeGame({pendingAt:1})
+  const events = []
+  const renderer = {
+    prepareLevel: async (g, id, raw, base, materials, sky) => {
+      assert.equal(raw, JSON.stringify(resident.scenery))
+      assert.equal(base, resident.base)
+      assert.equal(materials, resident.materials)
+      assert.equal(sky, resident.sky)
+      events.push(['prepare',id,g.tick()])
+      return {id}
+    },
+    commitLevel: (g, value) => events.push(['commit',value.id,g.tick()]),
+  }
+  const advance = () => game.advance_profiled(1)
+  assert.equal(await stream.tick(game, renderer, {}, advance),'held')
+  assert.equal(await stream.tick(game, renderer, {}, advance),'loaded')
+  const decoded = enc.encode(JSON.stringify(resident.scenery)).length +
+    resident.base.length + resident.materials.length + resident.sky.length
+  assert.ok(reports.some(r=>r.phase==='loaded' && r.reused && r.fetchMs===0 && r.bytes===decoded))
+  const origin = makeGame()
+  game.navigationCopy = () => origin
+  game.free = () => {}
+  assert.equal(await stream.navigate(game, renderer, ()=>{}), origin)
+  assert.deepEqual(events, [
+    ['prepare','w1_a',0], ['commit','w1_a',1],
+    ['prepare','crossing',0], ['commit','crossing',0],
+  ])
+  assert.deepEqual(requests,[])
+  const control = new AbortController()
+  await assert.rejects(stream.fetch('bad name',control), /Unknown level/)
+  control.abort()
+  await assert.rejects(stream.fetch('w1_a',control), /cancelled/)
+  // Different package, no streamed world, or a stale active folder.
+  for(const [s,id] of [
+    [make({...index,stream:{size:40}}),'w1_a'],
+    [make(index),'crossing'],
+    [make(shared,{...resident,prefix:index.scenes.w1_a}),'w1_a'],
+  ]){
+    const bundle=await s.fetch(id,new AbortController())
+    assert.equal(new TextDecoder().decode(bundle.base),'other')
+  }
+  assert.equal(requests.length,6)
+}
+
 // 1. Steady-state 6-tick catch-up batches in one WASM call with zero JSON.parse(levelStatus())
 {
   const {stream} = makeStream()

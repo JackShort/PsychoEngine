@@ -98,9 +98,11 @@ Portable interfaces can display `v.game.level.id`, `v.game.level.pending` and `v
 
 A cell grid with `cells.stream` turns the catalogue into one continuous world. Cells near the focus load and release by distance in a single runtime, and travel needs no transition. `f.level.id` stays the cell the region opened at. `f.level.stream` reports the frame origin, the focus cell, live, pending and released cells with reasons, parked actors and counts of rebases. `level:{to}` accepts any named or implicit cell (`c{x}_{y}_{z}`) and opens a fresh region there. References to cell-owned actors read `loaded` while their actor is present. `cells.stream.stamps` accepts both flat and nested [Scene Graph prefabs](scene-graph.md) and composes static child colliders automatically into per-cell streamed navmesh tiles. See [streamed worlds](streaming.md).
 
+The browser keeps the verified scenery, foundation, base materials and sky for the current streamed world. Selecting another region with the same shell, including returning to the initial region, prepares the destination from those bytes. It still stages graphics, commits on the recorded tick and requests the new cells. The level report counts decoded package bytes even when `reused` is true and `fetchMs` is zero. Distinct package folders still fetch their own content. Reloading the page starts a new worker.
+
 ## Verification
 
-Run `cargo test -p world --features compiler --lib levels` and `node tests/levels_stream.mjs`. The Rust tests exercise inactive actors, carry rules, failed first ticks, stable references, timers, NPC memories, save/seek, branching and SDK reload. The worker tests exercise timeout, late responses, allocation rejection and rollback.
+Run `cargo test -p world --features compiler --lib levels` and `node tests/unit/levels.test.mjs`. The Rust tests exercise inactive actors, carry rules, failed first ticks, stable references, timers, NPC memories, save/seek, branching and SDK reload. The worker tests exercise timeout, late responses, allocation rejection and rollback.
 
 Build the CLI and browser player, then run the public integration check.
 

@@ -5,7 +5,7 @@ const text = bytes => new TextDecoder().decode(bytes)
 const empty = new Uint8Array()
 
 export class LevelStream {
-  constructor(index,files,{asset,send,publish,now,timeoutMs=10000}){
+  constructor(index,files,{asset,send,publish,now,resident,timeoutMs=10000}){
     const folders=Object.values(index?.scenes||{})
     if(index?.version!==1 || !folders.length || folders.length>32 ||
        !Object.hasOwn(index.scenes,index.initial) || index.scenes[index.initial]!=='' ||
@@ -16,6 +16,7 @@ export class LevelStream {
     this.index=index
     this.files=files
     this.asset=asset
+    this.resident=resident
     this.send=send
     this.publish=publish
     this.now=now
@@ -30,6 +31,23 @@ export class LevelStream {
     const prefix=shell?'':this.index.scenes[id]
     if(!shell && (!Object.hasOwn(this.index.scenes,id) || id!==this.index.initial && !/^levels\/[0-9a-f]{20}\/$/.test(prefix))){
       throw Error('Unknown level '+id)
+    }
+    // A named region of a streamed world and its opening level use the
+    // same verified shell. Keep the new id, cursor and GPU preparation, but
+    // don't download a second copy of data the worker still owns.
+    const current=this.index.stream && prefix==='' ? this.resident?.() : null
+    if(current?.prefix===prefix && current.base?.byteLength){
+      if(controller.signal.aborted)throw Error('Level request timed out or cancelled')
+      const {scenery,base,materials,sky}=current
+      const raw=JSON.stringify(scenery)
+      if(job){
+        job.reused=true
+        job.fetchMs=0
+        job.decodeMs=this.now()-started
+        const metaBytes=this.files['scenery.json']?.bytes??new TextEncoder().encode(raw).byteLength
+        job.bytes=metaBytes+base.byteLength+(materials?.byteLength||0)+(sky?.byteLength||0)
+      }
+      return {id,prefix,raw,scenery,base,materials,sky}
     }
     const deadline=setTimeout(()=>controller.abort(),this.timeoutMs)
     const get=(name,optional=false)=>{

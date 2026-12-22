@@ -596,7 +596,10 @@ async function start(data) {
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(source.game.play?.levels){
     if(!levelIndex)throw Error('Missing level index')
-    levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{asset,send,publish:publishLevel,now})
+    levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{
+      asset,send,publish:publishLevel,now,
+      resident:()=>({prefix:levelPrefix,scenery,base,materials:coarseMaterials,sky:skyMap})
+    })
     const catalog=source.game.play.levels,entries=Object.keys(catalog.scenes)
     const streamed=!!levels.index.stream
     if(levels.index.initial!==JSON.parse(g.levelStatus()).id ||
