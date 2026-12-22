@@ -703,9 +703,12 @@ function actions(){
   addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
+     loadUnseen()
      if(document.hidden){cursor.release();haptics?.stop();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
   })
 }
+// A hidden tab draws no loading screen, but goes on loading behind it.
+function loadUnseen(){if(ready&&phase==='loading')send('unseen',{on:document.hidden})}
 function feedbackReceived(packet,list){
    if(!packet)return
    const priorFocus=feedback.focus
@@ -780,7 +783,8 @@ function receive({data:d}){
       renderFeatures=d.renderFeatures||{}
       startupGate=materialGate(presentation.startup,d.earlyMaterials)
       if(startupGate?.waiting)phase='loading'
-      ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed});break
+      ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed})
+      if(document.hidden)loadUnseen();break
    case 'recovered':
       if(recovering)sample(recoveries,{event:'recovered',tick:d.tick,frame:sequence,quality:d.quality},8)
       resetPresentation(0);recovering=false;ready=true;busy=false;cut=true;previous=0;break

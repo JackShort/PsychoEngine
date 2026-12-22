@@ -40,7 +40,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
     functions('nextGeneration','selectLevel'),
     functions('nextMaterial','connectOptions'),
     functions('backgroundError','state'),
-    ';({tick:stream,reset:nextGeneration,status:earlyMaterials})'
+    ';({tick:stream,unseen:streamUnseen,reset:nextGeneration,status:earlyMaterials})'
   ].join('\n'),ctx)
   return {ctx,...api,events,packets,warnings}
 }
@@ -320,4 +320,28 @@ test('startup counts resident profile edges and only terminal failures',()=>{
   assert.deepEqual({...t.status()},{ready:1,total:2,failed:1})
   edges[1]=2048
   assert.deepEqual({...t.status()},{ready:2,total:2})
+})
+
+test('a hidden tab goes on loading what the menu waits for, until it is seen or done',async()=>{
+  const t=stream([{...layer(1,512),early:true},{...layer(2,512),early:true},layer(3,512)]),{ctx,events}=t
+  const resident=[0,0,0,0],timers=new Map()
+  let id=0
+  ctx.suspended=false;ctx.reduced=()=>false
+  ctx.self={onmessage:({data})=>t.unseen(data)}
+  ctx.setTimeout=f=>(timers.set(++id,f),id);ctx.clearTimeout=n=>timers.delete(n)
+  ctx.scenery.materials=[1,2,3].map(slot=>({slot,loadEarly:slot<3}))
+  ctx.renderer.residentMaterials=()=>resident
+  t.unseen({op:'unseen',on:true})
+  assert.equal(events.filter(e=>e[0]==='get').length,2)
+  assert.equal(timers.size,1)
+  // Seen again: the frames take over.
+  t.unseen({op:'unseen',on:false})
+  assert.equal(timers.size,0)
+  t.unseen({op:'unseen',on:true})
+  await settle()
+  resident[1]=resident[2]=512
+  const [next]=timers.values();timers.clear();next()
+  assert.equal(timers.size,0,'it stops once the menu has its maps')
+  assert.equal(events.filter(e=>e[0]==='full').length,2)
+  assert.equal(events.filter(e=>e[0]==='get').length,2,'other maps wait for a camera')
 })

@@ -84,7 +84,7 @@ Each marked layer counts once. Standard waits for its configured 1K or 2K pyrami
 
 Nobody plays during the wait, so it is not held to the one upload per frame that applies later. Each loading frame uploads for up to 12 ms, and up to four maps are read at once, within 64 MiB of decoded pixels. The order does not change: every marked base map comes before any marked 1K or 2K pyramid.
 
-The wait starts at the first presented frame. It ends as soon as all requested layers are ready or have failed, or the timeout expires. The default is 12,000 ms and the allowed range is 100 to 60,000 integer milliseconds. Unavailable layers keep the best resident map. Omit the option, set it to false or mark no materials to retain immediate startup. Returning to the menu and changing levels do not repeat the wait.
+The marked layers go on loading while nobody can see the window or the browser tab. The wait starts at the first presented frame. It ends as soon as all requested layers are ready or have failed, or the timeout expires. The default is 12,000 ms and the allowed range is 100 to 60,000 integer milliseconds. Unavailable layers keep the best resident map. Omit the option, set it to false or mark no materials to retain immediate startup. Returning to the menu and changing levels do not repeat the wait.
 
 Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. In the desktop report, [`startup.launch`](native-player.md) covers the time before it. Test both rendering profiles with cold caches before choosing which layers to mark.
 
