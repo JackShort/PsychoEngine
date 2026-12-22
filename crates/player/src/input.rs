@@ -18,7 +18,7 @@ pub use look::Motion;
 pub use menu::MenuQueue;
 pub use pads::{LOCAL_SEATS, Pad, PadHub, Pulse, RumbleBatch, radial};
 pub use queue::{ActionQueue, Binding, Change, Levels};
-use look::{Aim, LookDelta};
+use look::{Aim, Fingers, LookDelta};
 use serde_json::{Map, Value};
 
 /// The one rule on which the two players still differ: the order in which
@@ -109,6 +109,7 @@ pub struct PlayerInput {
     pub hub: PadHub,
     pub haptics: Haptics,
     pub menu: MenuQueue,
+    pub fingers: Fingers,
     aim: Aim,
     look_delta: LookDelta,
     levels: Levels,
@@ -123,6 +124,7 @@ impl PlayerInput {
             hub: PadHub::new(order),
             haptics: Haptics::default(),
             menu: MenuQueue::default(),
+            fingers: Fingers::default(),
             aim: Aim::default(),
             look_delta: LookDelta::default(),
             levels: Levels::default(),
@@ -139,6 +141,7 @@ impl PlayerInput {
     /// queued records. A run boundary clears `menu` first.
     pub fn reset(&mut self) {
         self.queue.clear();
+        self.fingers = Fingers::default();
         self.aim = Aim::default();
         self.look_delta = LookDelta::default();
         self.menu.reset();
@@ -181,6 +184,12 @@ impl PlayerInput {
             self.look_delta.add(dx, dy, &self.controls);
         } else {
             self.aim.add(dx, dy, motion == Motion::Touch, locked, &self.controls);
+        }
+    }
+    /// A finger moved. It turns the view only while the game is in play.
+    pub fn slide(&mut self, id: i64, at: [f64; 2], playing: bool, locked: bool) {
+        if let Some([dx, dy]) = self.fingers.slide(id, at).filter(|_| playing && self.controls.look) {
+            self.look(dx, dy, Motion::Touch, locked);
         }
     }
 
@@ -529,6 +538,30 @@ mod tests {
         // A finger still turns as a rate while the mouse is held.
         input.look(10., 0., Motion::Touch, true);
         assert_eq!(input.sample(HELD).pulse, json!({"lookX":0.59}).as_object().cloned());
+    }
+    #[test]
+    fn each_finger_turns_the_view_from_its_own_last_position() {
+        let mut r = rig(Order::Index, Value::Null);
+        let input = &mut r.input;
+        input.fingers.land(1, [100., 100.], false);
+        input.fingers.land(2, [400., 100.], false);
+        input.fingers.land(3, [10., 10.], true);
+        assert_eq!(input.fingers.inspect(), json!([{"control":false},{"control":false},{"control":true}]));
+        input.slide(1, [103., 100.], true, false);
+        input.slide(2, [402., 100.], true, false);
+        // On a control, never landed, and outside play.
+        input.slide(3, [90., 10.], true, false);
+        input.slide(4, [90., 10.], true, false);
+        input.slide(1, [110., 100.], false, false);
+        assert_eq!(input.sample(PLAY).values, json!({"lookX":0.295}).as_object().unwrap().clone());
+        // Moves outside play still count as the last position.
+        input.slide(1, [111., 100.], true, false);
+        assert_eq!(input.sample(PLAY).values, json!({"lookX":0.059}).as_object().unwrap().clone());
+        input.fingers.lift(1);
+        input.slide(1, [150., 100.], true, false);
+        input.reset();
+        input.slide(2, [450., 100.], true, false);
+        assert_eq!(input.sample(PLAY).values, Map::new());
     }
     #[test]
     fn rumble_reaches_the_requested_seat_and_only_live_cues_play() {

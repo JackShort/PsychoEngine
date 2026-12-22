@@ -64,6 +64,38 @@ impl LookDelta {
     }
 }
 
+/// Fingers on the screen. Each turns the view from its own last position. One
+/// that landed on a control of the game's interface, such as an on-screen
+/// button, does not turn it. A finger that was already down when the input was
+/// reset must land again.
+#[derive(Default)]
+pub struct Fingers(Vec<Finger>);
+struct Finger {
+    id: i64,
+    at: [f64; 2],
+    control: bool,
+}
+impl Fingers {
+    pub fn land(&mut self, id: i64, at: [f64; 2], control: bool) {
+        match self.0.iter_mut().find(|f| f.id == id) {
+            Some(finger) => *finger = Finger { id, at, control },
+            None => self.0.push(Finger { id, at, control }),
+        }
+    }
+    /// How far a finger that may turn the view has moved.
+    pub fn slide(&mut self, id: i64, at: [f64; 2]) -> Option<[f64; 2]> {
+        let finger = self.0.iter_mut().find(|f| f.id == id)?;
+        let last = std::mem::replace(&mut finger.at, at);
+        (!finger.control).then(|| [at[0] - last[0], at[1] - last[1]])
+    }
+    pub fn lift(&mut self, id: i64) {
+        self.0.retain(|f| f.id != id);
+    }
+    pub fn inspect(&self) -> Value {
+        self.0.iter().map(|f| json!({"control":f.control})).collect()
+    }
+}
+
 /// Look as a rate. A free pointer steers the held look axes for one frame. A
 /// captured one spends up to a full level per tick and keeps the rest.
 #[derive(Default)]

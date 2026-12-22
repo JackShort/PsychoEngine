@@ -1084,6 +1084,14 @@ impl Platform {
             self.input.look(dx, dy, Motion::Captured, true);
         }
     }
+    /// Whether an interactive part of the game's interface is at this point.
+    fn on_control(&self, x: f64, y: f64) -> bool {
+        let inside = |b: &Value| {
+            let [left, top, width, height] = ["x", "y", "width", "height"].map(|k| b[k].as_f64().unwrap_or(f64::NAN));
+            x >= left && y >= top && x < left + width && y < top + height
+        };
+        self.semantics.as_array().into_iter().flatten().any(|n| truthy(&n["interactive"]) && !truthy(&n["disabled"]) && inside(&n["bounds"]))
+    }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
     pub fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
         if device == "mouse" && self.cursor.locked {
@@ -1094,13 +1102,26 @@ impl Platform {
             }
             return;
         }
-        if kind == "pointermove" {
-            if let (Some([px, py]), true) = (self.last_pointer, self.in_game() && self.input.controls.look) {
-                let motion = if device == "touch" { Motion::Touch } else { Motion::Pointer };
-                self.input.look(x - px, y - py, motion, self.cursor.locked);
+        if device == "touch" {
+            match kind {
+                "pointerdown" => {
+                    let control = self.on_control(x, y);
+                    self.input.fingers.land(id, [x, y], control);
+                }
+                "pointermove" => {
+                    let playing = self.in_game();
+                    self.input.slide(id, [x, y], playing, self.cursor.locked);
+                }
+                _ => self.input.fingers.lift(id),
             }
+        } else {
+            if kind == "pointermove" {
+                if let (Some([px, py]), true) = (self.last_pointer, self.in_game() && self.input.controls.look) {
+                    self.input.look(x - px, y - py, Motion::Pointer, self.cursor.locked);
+                }
+            }
+            self.last_pointer = (!matches!(kind, "pointerup" | "pointercancel") || device == "mouse").then_some([x, y]);
         }
-        self.last_pointer = (!matches!(kind, "pointerup" | "pointercancel") || device == "mouse").then_some([x, y]);
         if kind == "pointercancel" {
             self.reset_input();
         }
@@ -1326,7 +1347,9 @@ impl Platform {
     /// One display callback. Draws when the pacing policy says a frame is due.
     pub fn frame(&mut self, time: f64) -> Res<bool> {
         if self.display.update() {
+            // Positions from before the change would turn the view.
             self.last_pointer = None;
+            self.input.fingers = Default::default();
             self.cut = true;
             self.resized();
             self.cursor_sync();
@@ -1510,7 +1533,7 @@ impl Platform {
         if let (Some(rumble), Value::Object(fields)) = (pads["rumble"].as_object_mut(), self.input.hub.inspect_rumble()) {
             rumble.extend(fields);
         }
-        input.extend(json!({"cursor":self.cursor.read(),"padConnected":self.input.hub.connected(),"pads":pads,"haptics":self.input.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
+        input.extend(json!({"cursor":self.cursor.read(),"fingers":self.input.fingers.inspect(),"padConnected":self.input.hub.connected(),"pads":pads,"haptics":self.input.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
             "levels":self.last_input,"dropped":self.input.queue.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
         let output = self.output.state.clone();
         let mut report = json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,

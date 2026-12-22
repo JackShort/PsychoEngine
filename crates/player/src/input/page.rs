@@ -69,15 +69,22 @@ impl InputRules {
     pub fn axis(&mut self, name: &str, level: f64) {
         self.input.axis(name, level);
     }
-    pub fn look(&mut self, dx: f64, dy: f64, touch: bool, locked: bool) {
-        let motion = if touch {
-            Motion::Touch
-        } else if locked {
-            Motion::Captured
-        } else {
-            Motion::Pointer
-        };
-        self.input.look(dx, dy, motion, locked);
+    pub fn look(&mut self, dx: f64, dy: f64, locked: bool) {
+        self.input.look(dx, dy, if locked { Motion::Captured } else { Motion::Pointer }, locked);
+    }
+    /// A finger landed, on a control of the interface or not.
+    pub fn land(&mut self, id: i32, x: f64, y: f64, control: bool) {
+        self.input.fingers.land(i64::from(id), [x, y], control);
+    }
+    pub fn slide(&mut self, id: i32, x: f64, y: f64, playing: bool, locked: bool) {
+        self.input.slide(i64::from(id), [x, y], playing, locked);
+    }
+    pub fn lift(&mut self, id: i32) {
+        self.input.fingers.lift(i64::from(id));
+    }
+    #[wasm_bindgen(js_name = inspectFingers)]
+    pub fn inspect_fingers(&self) -> String {
+        self.input.fingers.inspect().to_string()
     }
 
     // The queue on its own, for devices that the page maps itself.

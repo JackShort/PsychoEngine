@@ -111,7 +111,7 @@ function player(){
   const noop=()=>{},target={addEventListener:bind},activation={isActive:true}
   const ctx={ready:true,phase:'menu',startupGate:null,events:[],focused:true,document:doc,
     navigator:{userActivation:activation},surface:target,entry:target,addEventListener:bind,
-    composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},fingers:new Map(),
+    composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},rules:null,
     sound:noop,cursorSync:noop,consumeXrGesture:noop,device:noop,accessibility:noop,
     resetPresentation:noop,size:()=>({}),watchViewport:noop,view:{},cut:false}
   const {read,feedback}=vm.runInNewContext([
