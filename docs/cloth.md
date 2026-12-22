@@ -105,7 +105,11 @@ Existing emitters stay on the stateless analytic `emit_particles` kernel unless 
 | `ribbon` | Velocity-stretched sparks (`segments: 1`) or connected multi-segment 3D world-space ribbons (`segments: 2..16`, `width`, `stretch`) rendered in the shared `particles.wgsl` pass. |
 | `subEmitter` | Secondary impact bursts (`burstCount`, `spread`, `speed`, `color`, `lifetime`, `radius`, `onCollision`, `onWater`) allocated via an atomic sub-spawn ring cursor on collision or water entry. |
 
-All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0, 0.05]`, uses deterministic per-slot seeded PRNG, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
+Births follow the emitter's rate and the time elapsed, however long it was idle first. A short pulse gives the same number of particles at any presentation rate, up to `capacity`. Beyond that, births are thinned evenly over a lifetime. With `space: "world"`, births come from the simulated emission trail, as they do for an analytic world emitter. A pulse that rises and falls between two presented frames is kept. Position, orientation, color and opacity are taken at each birth, and the orientation turns `velocity`, `spread` and `volume`. `acceleration` stays in world axes. Turning the emitter or cutting its rate leaves live particles alone.
+
+With the default `space: "local"`, `velocity`, `spread` and `volume` stay in world axes, again as in the analytic path. Use `space: "world"` for a directional effect on an actor that turns. Use it for short pulses too: below 30 presented frames per second a local emitter can miss a one-tick pulse, because it sees only the two latest ticks of each frame.
+
+All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0, 0.05]`, draws from a PRNG seeded per birth, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
 
 ### Interactive XPBD cloth & Verlet hair-strand grooms (`sim_xpbd.wgsl`)
 

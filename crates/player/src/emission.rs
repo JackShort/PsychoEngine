@@ -9,6 +9,7 @@ use art::*;
 use bytemuck::{Pod, Zeroable};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 use world::particles::Window;
 
@@ -20,6 +21,13 @@ const SIM_FLAG_ATTR_LOCAL: u32 = 16;
 const SIM_FLAG_SUB_COLLISION: u32 = 32;
 const SIM_FLAG_SUB_WATER: u32 = 64;
 const SIM_FLAG_FLOOR: u32 = 128;
+
+/// Marks a state slot the CPU filled with a birth. Mirrors `PARTICLE_FLAG_BORN`.
+const PARTICLE_FLAG_BORN: u32 = 2;
+/// Longest step the stateful kernel takes, in seconds.
+const MAX_STEP: f32 = 0.05;
+/// The web clock falls back by the unspent fraction of a tick on pause. That is not a rewind.
+const PAUSE_SLIP: f32 = 1.01 / world::HZ as f32;
 
 const STATS_BYTES: u64 = 32;
 const STATS_PER_FRAME_CLEAR_BYTES: u64 = 24;
@@ -53,12 +61,9 @@ struct TrailSampleGpu {
 struct SimEmitterGpu {
     slot_info: [u32; 4],
     ribbon_info: [u32; 4],
-    origin_rate: [f32; 4],
-    volume_life: [f32; 4],
-    velocity_drag: [f32; 4],
-    spread_wind: [f32; 4],
+    origin_life: [f32; 4],
+    air: [f32; 4],
     accel_rain: [f32; 4],
-    color_opacity: [f32; 4],
     size_spin: [f32; 4],
     turb_floor: [f32; 4],
     collide_cfg: [f32; 4],
@@ -101,6 +106,185 @@ struct StatefulSite {
     ribbon_segments: u32,
     first_trail_slot: u32,
     sprite_slots: u32,
+    births: Births,
+}
+
+/// Birth-time attributes, before the per-ordinal random spread is applied.
+#[derive(Clone, Copy)]
+struct Birth {
+    ordinal: u32,
+    /// Presentation time of the birth, on the clock passed to `prepare`.
+    seconds: f64,
+    position: Vec3,
+    rotation: Quat,
+    color: Vec4,
+}
+struct Pending {
+    slot: u32,
+    birth: Birth,
+}
+
+/// Schedules births for one stateful emitter and assigns them to state slots.
+///
+/// Slots form a ring. Every particle of an emitter shares one lifetime, so the next slot in the
+/// ring is always the first to free up.
+struct Births {
+    /// `space: "world"`: the last cumulative birth taken from the simulated trail.
+    trail: Option<u32>,
+    tick: u32,
+    /// Other emitters: rate at the last prepared tick, and progress towards the next birth.
+    /// Starting halfway rounds a short pulse to the nearest whole count.
+    rate: f32,
+    carry: f64,
+    total: u32,
+    admitted: u32,
+    dropped: u32,
+    cursor: u32,
+    /// Birth times on the kernel's own clock: live particles, then recent births without a slot.
+    live: VecDeque<f64>,
+    refused: VecDeque<f64>,
+    /// Earliest next admission while demand exceeds capacity.
+    next: f64,
+    /// Births no recorded step has consumed yet.
+    pending: Vec<Pending>,
+}
+impl Default for Births {
+    fn default() -> Self {
+        Self {
+            trail: None,
+            tick: 0,
+            rate: 0.,
+            carry: 0.5,
+            total: 0,
+            admitted: 0,
+            dropped: 0,
+            cursor: 0,
+            live: VecDeque::new(),
+            refused: VecDeque::new(),
+            next: 0.,
+            pending: Vec::new(),
+        }
+    }
+}
+/// `noise3_id` in `emission.wgsl`: three draws in [-1, 1).
+fn noise3(seed: u32) -> Vec3 {
+    let draw = |n: u32| (world::mix(seed.wrapping_add(n)) >> 8) as f32 * (2. / 16777216.) - 1.;
+    vec3(draw(0), draw(1), draw(2))
+}
+impl Births {
+    /// Births the simulation recorded since the last call. The trail counts every tick, so a
+    /// pulse that rises and falls between two presented frames is kept.
+    fn from_trail(
+        &mut self,
+        trail: &world::particles::EmitterTrail,
+        c: &world::particles::Config,
+        now: f64,
+        seconds: f64,
+        out: &mut Vec<Birth>,
+    ) {
+        let end = trail.births_at_or_before(now);
+        // A first look, or a trail that restarted with its actor: take up from here.
+        let first = match self.trail {
+            Some(last) if last <= trail.total_births => last,
+            _ => end,
+        };
+        for ordinal in first..end {
+            // `end` rounds to the nearest birth. Do not lose one to the last bit of `now`.
+            let Some(b) = trail.evaluate_birth(ordinal, now + 1e-6, c) else {
+                continue;
+            };
+            out.push(Birth {
+                ordinal,
+                seconds: seconds - f64::from(b.age),
+                position: Vec3::from_array(b.position),
+                rotation: Quat::from_array(b.rotation),
+                color: Vec3::from_array(b.color).extend(b.opacity),
+            });
+        }
+        self.trail = Some(first.max(end));
+    }
+    /// Integrate the rate over `ticks` simulation ticks ending at `seconds`. `rates` holds the
+    /// current and previous tick's rate, `alpha` how far into the current tick we are, and
+    /// `advanced` how many ticks ran since `self.rate` was read.
+    #[allow(clippy::too_many_arguments)]
+    fn from_rate(
+        &mut self,
+        ticks: f64,
+        alpha: f64,
+        advanced: u32,
+        rates: [f32; 2],
+        seconds: f64,
+        mut birth: Birth,
+        out: &mut Vec<Birth>,
+    ) {
+        let hz = f64::from(world::HZ);
+        // The state keeps two ticks and `self.rate` a third. Between them the rate is unknown:
+        // take the lower end so no births are invented.
+        let seen = alpha + f64::from(advanced.saturating_sub(1).max(1));
+        // Each span is (ticks before now at its start, at its end, rate), oldest first.
+        let spans = [
+            (ticks, seen, self.rate),
+            (ticks.min(seen), alpha + 1., self.rate.min(rates[1])),
+            (ticks.min(alpha + 1.), alpha, rates[1]),
+            (ticks.min(alpha), 0., rates[0]),
+        ];
+        for (from, to, rate) in spans {
+            let per_tick = f64::from(rate) / hz;
+            if from <= to || per_tick <= 0. {
+                continue;
+            }
+            let progress = self.carry + (from - to) * per_tick;
+            for n in 1..=progress as u32 {
+                let at = from - (f64::from(n) - self.carry) / per_tick;
+                birth.ordinal = self.total;
+                birth.seconds = seconds - at / hz;
+                self.total = self.total.wrapping_add(1);
+                out.push(birth);
+            }
+            self.carry = progress.fract();
+        }
+    }
+    /// Free the slots of particles that are gone at kernel time `t`.
+    fn expire(&mut self, t: f64, life: f64) {
+        // The last hundredth of a life is already invisible. It absorbs clock rounding.
+        for q in [&mut self.live, &mut self.refused] {
+            while q.front().is_some_and(|b| b + life * 0.99 <= t) {
+                q.pop_front();
+            }
+        }
+    }
+    /// Give a birth at kernel time `t` a slot, or refuse it. Demand within capacity is always
+    /// admitted. Beyond it, births are thinned evenly instead of filling and draining in waves.
+    fn admit(&mut self, birth: Birth, t: f64, life: f64, capacity: u32) {
+        let gap = life / f64::from(capacity);
+        self.expire(t, life);
+        let free = self.live.len() < capacity as usize;
+        if self.live.len() + self.refused.len() >= capacity as usize {
+            if !free || t < self.next {
+                self.refused.push_back(t);
+                self.dropped = self.dropped.wrapping_add(1);
+                return;
+            }
+            self.next = self.next.max(t - gap) + gap;
+        }
+        self.live.push_back(t);
+        self.pending.push(Pending {
+            slot: self.cursor,
+            birth,
+        });
+        self.cursor = (self.cursor + 1) % capacity;
+        self.admitted = self.admitted.wrapping_add(1);
+    }
+    /// The last prepared step was recorded, so its births now live on the GPU. A reset step also
+    /// cleared every other slot.
+    fn consumed(&mut self, reset: bool) {
+        if reset {
+            self.refused.clear();
+            let old = self.live.len().saturating_sub(self.pending.len());
+            self.live.drain(..old);
+        }
+        self.pending.clear();
+    }
 }
 
 /// Shared explicit bind-group layout and compute pipelines for the stateful GPU
@@ -208,7 +392,16 @@ pub(super) struct Simulation {
     analytic_count: u32,
     stateful_count: u32,
     last_seconds: Option<f32>,
+    /// Presentation time the GPU state has reached. `prepare` may run several times per step.
+    stepped_seconds: f32,
+    /// Kernel time at `stepped_seconds`, and the step now prepared.
+    clock: f64,
+    step: f32,
     reset_pending: Cell<bool>,
+    /// The prepared step was recorded, and whether it reset the state.
+    recorded: Cell<Option<bool>>,
+    fresh: Vec<Birth>,
+    born: Vec<ParticleStateGpu>,
     frame_seq: u32,
     pub capacity: u32,
     pub count: u32,
@@ -304,6 +497,7 @@ impl Simulation {
                     ribbon_segments,
                     first_trail_slot,
                     sprite_slots,
+                    births: Births::default(),
                 });
             } else {
                 let add_rows = config.capacity.div_ceil(64);
@@ -410,7 +604,13 @@ impl Simulation {
             analytic_count: 0,
             stateful_count: 0,
             last_seconds: None,
+            stepped_seconds: 0.,
+            clock: 0.,
+            step: 0.,
             reset_pending: Cell::new(true),
+            recorded: Cell::new(None),
+            fresh: Vec::new(),
+            born: Vec::new(),
             frame_seq: 0,
             capacity,
             count: 0,
@@ -635,21 +835,43 @@ impl Simulation {
 
         // 2. Opt-in stateful ping-pong GPU compute emitters.
         if !self.stateful_sites.is_empty() {
-            let (dt, time_reset) = match self.last_seconds {
-                None => (0.0f32, true),
-                Some(prev) => {
-                    let delta = clamped_seconds - prev;
-                    if delta < -1e-4 || delta > 1.0 {
-                        (0.0f32, true)
-                    } else {
-                        (delta.clamp(0.0, 0.05), false)
-                    }
+            if let Some(reset) = self.recorded.take() {
+                self.clock += f64::from(self.step);
+                self.stepped_seconds = self.last_seconds.unwrap_or(clamped_seconds);
+                for s in &mut self.stateful_sites {
+                    s.births.consumed(reset);
                 }
-            };
-            self.last_seconds = Some(clamped_seconds);
+            }
+            let time_reset = self.last_seconds.is_none_or(|last| {
+                !(-PAUSE_SLIP..=1.0).contains(&(clamped_seconds - last))
+                    || clamped_seconds - self.stepped_seconds > 1.0
+            });
             if time_reset {
                 self.reset_pending.set(true);
+                self.stepped_seconds = clamped_seconds;
+                for s in &mut self.stateful_sites {
+                    s.births = Births::default();
+                }
             }
+            // Time only moves forward here, so the fraction given up by a pause is not spent twice.
+            let last = self
+                .last_seconds
+                .filter(|_| !time_reset)
+                .unwrap_or(clamped_seconds);
+            let now = clamped_seconds.max(last);
+            self.last_seconds = Some(now);
+            if !enabled {
+                // Nothing steps while effects are off. The particles wait where they are.
+                self.stepped_seconds = now;
+            }
+            let since_births = f64::from(now - last);
+            let elapsed = now - self.stepped_seconds;
+            let dt = elapsed.min(MAX_STEP);
+            self.step = dt;
+            // A hitch longer than one step squeezes its births into the step that shows them.
+            let squeeze = f64::from(if elapsed > dt { dt / elapsed } else { 1. });
+            let kernel_now = self.clock + f64::from(dt);
+            let mut fresh = std::mem::take(&mut self.fresh);
             let do_reset = self.reset_pending.get();
             self.packed_stateful.clear();
             let mut running_sprite = offset.saturating_add(self.analytic_count);
@@ -659,6 +881,7 @@ impl Simulation {
                 let mut opacity = c.opacity;
                 let mut pos = s.site.position;
                 s.site.enabled = enabled;
+                let mut previous_rate = None;
                 let (pose_opt, is_direct) = match state.presentation(&s.site.id, alpha) {
                     Some(p) => (Some(p), true),
                     None => (
@@ -675,13 +898,103 @@ impl Simulation {
                     };
                     if is_direct && let Some(e) = &pose.emitter {
                         s.site.source.rate = e.rate;
+                        previous_rate = state
+                            .host()
+                            .and_then(|g| g.previous.get(&s.site.id))
+                            .and_then(|p| Some((p.visible, p.emitter.as_ref()?.rate)))
+                            .map(|(visible, rate)| if visible { rate } else { 0. });
                         s.site.source.color.clone_from(&e.color);
                         color = linear(to_rgb(&e.color));
                     }
                     color *= Vec3::from_array(pose.tint) * pose.emission;
                     opacity *= pose.opacity;
                 }
-                s.site.window = c.window(s.site.source.rate, f64::from(clamped_seconds));
+                let births = &mut s.births;
+                fresh.clear();
+                let trail = state
+                    .host()
+                    .filter(|_| c.space == world::particles::Space::World)
+                    .and_then(|g| g.emitter_trails.get(&s.site.id));
+                if state.tick < births.tick {
+                    births.trail = None;
+                }
+                let advanced = state.tick.saturating_sub(births.tick);
+                births.tick = state.tick;
+                if let Some(trail) = trail {
+                    let at = world::particles::trail_seconds(state.tick, alpha);
+                    births.from_trail(trail, c, at, f64::from(now), &mut fresh);
+                } else {
+                    let rate = if s.site.enabled {
+                        s.site.source.rate.max(0.)
+                    } else {
+                        0.
+                    };
+                    let started = f64::from(now) - f64::from(c.start);
+                    births.from_rate(
+                        since_births.min(started.max(0.)) * f64::from(world::HZ),
+                        f64::from(alpha.clamp(0., 1.)),
+                        advanced,
+                        [rate, previous_rate.unwrap_or(rate)],
+                        f64::from(now),
+                        Birth {
+                            ordinal: 0,
+                            seconds: 0.,
+                            position: pos,
+                            rotation: Quat::IDENTITY,
+                            color: color.extend(opacity),
+                        },
+                        &mut fresh,
+                    );
+                    births.rate = rate;
+                }
+                let life = f64::from(c.lifetime);
+                let age = |b: &Birth| ((f64::from(now) - b.seconds) * squeeze).max(0.);
+                if enabled {
+                    for b in &fresh {
+                        births.admit(*b, kernel_now - age(b), life, c.capacity);
+                    }
+                }
+                births.expire(kernel_now, life);
+                // Fill the slots the next step reads. Repeating this before that step only
+                // refreshes their ages.
+                let em_idx = self.packed_stateful.len() as u32;
+                self.born.clear();
+                self.born.extend(births.pending.iter().map(|p| {
+                    let b = &p.birth;
+                    // Same draws as `emit_particles`: volume, then velocity, both in emitter space.
+                    let seed = world::mix(b.ordinal ^ s.site.seed);
+                    let at = b.position + b.rotation * (noise3(seed) * Vec3::from_array(c.volume));
+                    let velocity = b.rotation
+                        * (Vec3::from_array(c.velocity)
+                            + noise3(seed.wrapping_add(3)) * Vec3::from_array(c.spread));
+                    ParticleStateGpu {
+                        pos_age: at.extend(age(b) as f32).to_array(),
+                        vel_life: velocity.extend(c.lifetime).to_array(),
+                        color_alpha: b.color.to_array(),
+                        meta: [em_idx, seed, PARTICLE_FLAG_BORN, p.slot],
+                        prev_pos_size: at.extend(c.radius[0]).to_array(),
+                    }
+                }));
+                for run in self.born.chunk_by(|a, b| a.meta[3] + 1 == b.meta[3]) {
+                    let slot = u64::from(s.first_primary + run[0].meta[3]);
+                    q.write_buffer(
+                        &self.state_ping[self.ping.get()],
+                        slot * std::mem::size_of::<ParticleStateGpu>() as u64,
+                        bytemuck::cast_slice(run),
+                    );
+                }
+                let live = births.live.len() as u32;
+                let refused = births.refused.len() as u32;
+                let total = births.trail.unwrap_or(births.total);
+                s.site.window = Window {
+                    first: births.admitted.saturating_sub(live),
+                    active: live,
+                    requested: live + refused,
+                    births: total,
+                    admitted: births.admitted,
+                    dropped: births.dropped,
+                    ..c.window(s.site.source.rate, f64::from(now))
+                };
                 let kind = match s.site.source.kind.as_str() {
                     "motes" => 2u32,
                     "embers" => 3u32,
@@ -731,17 +1044,14 @@ impl Simulation {
                 self.packed_stateful.push(SimEmitterGpu {
                     slot_info: [s.first_primary, c.capacity, s.site.seed, kind],
                     ribbon_info: [s.ribbon_segments, running_sprite, s.first_trail_slot, flags],
-                    origin_rate: [pos.x, pos.y, pos.z, s.site.source.rate],
-                    volume_life: [c.volume[0], c.volume[1], c.volume[2], c.lifetime],
-                    velocity_drag: [c.velocity[0], c.velocity[1], c.velocity[2], c.drag],
-                    spread_wind: [c.spread[0], c.spread[1], c.spread[2], c.wind],
+                    origin_life: [pos.x, pos.y, pos.z, c.lifetime],
+                    air: [c.drag, c.wind, 0., 0.],
                     accel_rain: [
                         c.acceleration[0],
                         c.acceleration[1],
                         c.acceleration[2],
                         c.rain,
                     ],
-                    color_opacity: [color.x, color.y, color.z, opacity],
                     size_spin: [c.radius[0], c.radius[1], c.aspect, c.spin],
                     turb_floor: [
                         turb.map_or(0.0, |t| t.strength),
@@ -788,6 +1098,7 @@ impl Simulation {
                 });
                 running_sprite = running_sprite.saturating_add(s.sprite_slots);
             }
+            self.fresh = fresh;
             let sub_sprite_base = running_sprite;
             self.frame_seq = self.frame_seq.wrapping_add(1);
             let params = SimStepParamsGpu {
@@ -990,6 +1301,7 @@ impl Simulation {
         );
         self.ping.set(1 - p);
         self.reset_pending.set(false);
+        self.recorded.set(Some(full_reset));
         self.schedule_readback(d, e, frame, offline);
     }
     pub fn report(&self, clock: Option<&Timer>) -> Value {

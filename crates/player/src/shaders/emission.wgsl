@@ -36,12 +36,9 @@ struct Statistics {
 struct SimEmitter {
     slot_info: vec4u,     // x = first primary slot, y = capacity, z = seed, w = sprite kind
     ribbon_info: vec4u,   // x = ribbon segments (0=billboard, 1=spark, 2..16=ribbon), y = first sprite offset, z = first trail slot, w = flags
-    origin_rate: vec4f,   // xyz = world origin, w = rate (particles/sec)
-    volume_life: vec4f,   // xyz = spawn half extent, w = lifetime
-    velocity_drag: vec4f, // xyz = mean velocity, w = drag
-    spread_wind: vec4f,   // xyz = velocity spread, w = wind multiplier
+    origin_life: vec4f,   // xyz = world origin, w = lifetime
+    air: vec4f,           // x = drag, y = wind multiplier, zw = reserved
     accel_rain: vec4f,    // xyz = acceleration, w = rain attenuation
-    color_opacity: vec4f, // rgb = linear color, a = opacity
     size_spin: vec4f,     // x = start radius, y = end radius, z = aspect, w = spin
     turb_floor: vec4f,    // x = curl strength, y = curl freq, z = curl scroll, w = floor Y
     collide_cfg: vec4f,   // x = friction, y = scene restitution, z = radius scale, w = floor restitution
@@ -52,7 +49,7 @@ struct SimEmitter {
     sub_cfg: vec4f,       // x = burst count, y = spread, z = speed, w = sub radius
 }
 struct ParticleState {
-    pos_age: vec4f,       // xyz = world pos, w = age (< 0 = inactive/queued)
+    pos_age: vec4f,       // xyz = world pos, w = age (< 0 = inactive)
     vel_life: vec4f,      // xyz = velocity, w = lifetime
     color_alpha: vec4f,   // rgb = linear color, a = base opacity
     state_meta: vec4u,    // x = emitter_idx (bit 31 = sub), y = rng_state, z = flags, w = local_slot
@@ -85,6 +82,7 @@ const SIM_FLAG_SUB_WATER: u32 = 64u;
 const SIM_FLAG_FLOOR: u32 = 128u;
 const PARTICLE_SUB_BIT: u32 = 0x80000000u;
 const PARTICLE_FLAG_SUBMERGED: u32 = 1u;
+const PARTICLE_FLAG_BORN: u32 = 2u; // written by the CPU at birth, cleared by its first step
 
 @group(0) @binding(1) var<storage,read> blocks:array<SourceBlock>;
 @group(0) @binding(2) var<storage,read_write> sprites:array<Simulated>;
@@ -334,13 +332,13 @@ fn sprite_visible(center:vec3f,radius:f32,aspect:f32,opacity:f32)->bool{
 
 fn apply_forces(pos:vec3f,vel:vec3f,em:SimEmitter,dt:f32,time:f32)->vec3f{
     var acc=em.accel_rain.xyz;
-    let wind_vec=vec3f(f.weather.x*.62,0.,f.weather.x*.24)*em.spread_wind.w;
+    let wind_vec=vec3f(f.weather.x*.62,0.,f.weather.x*.24)*em.air.y;
     if em.turb_floor.x>0.{
         acc+=curl_noise_3d(pos,em.turb_floor.y,em.turb_floor.z,time)*em.turb_floor.x;
     }
     if abs(em.attr_pos.w)>1e-5{
         let is_local=(em.ribbon_info.w&SIM_FLAG_ATTR_LOCAL)!=0u;
-        let center=select(em.attr_pos.xyz,em.origin_rate.xyz+em.attr_pos.xyz,is_local);
+        let center=select(em.attr_pos.xyz,em.origin_life.xyz+em.attr_pos.xyz,is_local);
         let to_c=center-pos;
         let dist=length(to_c);
         var falloff=1.;
@@ -360,7 +358,7 @@ fn apply_forces(pos:vec3f,vel:vec3f,em:SimEmitter,dt:f32,time:f32)->vec3f{
         }
     }
     var next_vel=vel+acc*dt+wind_vec*dt;
-    let drag=em.velocity_drag.w;
+    let drag=em.air.x;
     if drag>0.{
         let damp=exp(-drag*dt);
         next_vel=vec3f(next_vel.x*damp,next_vel.y,next_vel.z*damp);
@@ -509,8 +507,8 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
     let flags=em.ribbon_info.w;
     let prev_p=st.pos_age.xyz;
     var vel=st.vel_life.xyz+em.accel_rain.xyz*dt;
-    if em.velocity_drag.w>0.{
-        let damp=exp(-em.velocity_drag.w*dt);
+    if em.air.x>0.{
+        let damp=exp(-em.air.x*dt);
         vel=vec3f(vel.x*damp,vel.y,vel.z*damp);
     }
     var pos=prev_p+vel*dt;
@@ -565,67 +563,30 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let em_idx=find_emitter_for_primary(pid);
     let em=sim_emitters[em_idx];
     let local_slot=pid-em.slot_info.x;
-    let cap=max(1u,em.slot_info.y);
     let flags=em.ribbon_info.w;
     let enabled=(flags&SIM_FLAG_ENABLED)!=0u;
     let ribbon_segs=em.ribbon_info.x;
     let stride_sprites=max(1u,ribbon_segs);
     let sprite_base=em.ribbon_info.y+local_slot*stride_sprites;
-    let dt=clamp(sim_params.dt_time.x,0.,.05);
+    let frame_dt=clamp(sim_params.dt_time.x,0.,.05);
     let time=sim_params.dt_time.y;
-    let life=max(.01,em.volume_life.w);
+    let life=max(.01,em.origin_life.w);
     let do_reset=(f.settings.y!=0u)||(sim_params.counts.w!=0u);
 
-    var st:ParticleState;
-    if do_reset{
-        let init_rng=roll_id((em.slot_info.z^local_slot)+0x9e3779b9u);
-        let rate=max(.001,em.origin_rate.w);
-        let emit_period=min(life,f32(cap)/rate);
-        // Stagger initial birth ages across (-emit_period, 0] so slot 0 spawns on step 1.
-        let init_age=-((f32(local_slot)/f32(cap))*emit_period)-1e-5;
-        st=ParticleState(
-            vec4f(em.origin_rate.xyz,init_age),
-            vec4f(em.velocity_drag.xyz,life),
-            em.color_opacity,
-            vec4u(em_idx,init_rng,0u,local_slot),
-            vec4f(em.origin_rate.xyz,em.size_spin.x),
-        );
-        if ribbon_segs>=2u{
-            let t_base=em.ribbon_info.z+local_slot*(ribbon_segs+1u);
-            for(var k=0u;k<=ribbon_segs;k=k+1u){
-                state_out[t_base+k]=ParticleState(vec4f(em.origin_rate.xyz,em.size_spin.x),vec4f(0.),vec4f(0.),vec4u(0u),vec4f(0.));
-            }
-        }
-    }else{
-        st=state_in[pid];
+    // The CPU schedules every birth and writes it into this step's input slot, already
+    // turned and placed by the emitter's pose at that birth. A birth carries its own age, so
+    // particles born between two presented frames stay evenly spaced along their path.
+    var st=state_in[pid];
+    let just_spawned=(st.state_meta.z&PARTICLE_FLAG_BORN)!=0u;
+    if do_reset&&!just_spawned{
+        st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,life),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
     }
-
-    var rng=st.state_meta.y;
-    var age=st.pos_age.w+dt;
-    var just_spawned=false;
-    if (st.pos_age.w<0.&&age>=0.)||(age>=life){
-        if !enabled||em.origin_rate.w<=0.{
-            st.pos_age.w=-1.;
-            state_out[pid]=st;
-            for(var k=0u;k<stride_sprites;k=k+1u){
-                sprites[sprite_base+k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
-            }
-            return;
-        }
-        rng=roll_id((rng+0x9e3779b9u)^(sim_params.offsets.z+local_slot));
-        let spawn_pos=em.origin_rate.xyz+noise3_id(rng)*em.volume_life.xyz;
-        let spawn_vel=em.velocity_drag.xyz+noise3_id(rng+3u)*em.spread_wind.xyz;
-        age=select(fract(age/life)*min(dt,life*.25),min(age,dt),st.pos_age.w<0.);
-        st.pos_age=vec4f(spawn_pos,age);
-        st.vel_life=vec4f(spawn_vel,life);
-        st.color_alpha=em.color_opacity;
-        st.state_meta=vec4u(em_idx,rng,0u,local_slot);
-        st.prev_pos_size=vec4f(spawn_pos,em.size_spin.x);
-        just_spawned=true;
-    }
-
-    if st.pos_age.w<0.{
-        st.pos_age.w=age;
+    let dt=select(frame_dt,st.pos_age.w,just_spawned);
+    let age=select(st.pos_age.w+frame_dt,st.pos_age.w,just_spawned);
+    let rng=st.state_meta.y;
+    if st.pos_age.w<0.||age>=life{
+        st.pos_age.w=-1.;
+        st.state_meta.z=0u;
         state_out[pid]=st;
         for(var k=0u;k<stride_sprites;k=k+1u){
             sprites[sprite_base+k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
@@ -642,7 +603,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var water_trigger=false;
     var impact_pos=pos;
     var impact_n=vec3f(0.,1.,0.);
-    var p_flags=st.state_meta.z;
+    var p_flags=st.state_meta.z&(~PARTICLE_FLAG_BORN);
 
     if dt>0.{
         vel=apply_forces(prev_p,vel,em,dt,time);
@@ -735,7 +696,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
                 vec4f(s_pos,sub_r),
             );
             if sprite_visible(s_pos,sub_r,1.,1.){
-                let seg_h=s_vel*(min(dt,.033)*.5);
+                let seg_h=s_vel*(min(frame_dt,.033)*.5);
                 sprites[spr_idx]=Simulated(
                     vec4f(s_pos,sub_r),
                     vec4f(em.sub_color.rgb,1.),
@@ -752,10 +713,12 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     state_out[pid]=st;
 
     let fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
-    let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z);
+    let shown=select(0.,1.,alive&&enabled);
+    let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z)*shown;
     atomicAdd(&stats.evaluated,1u);
 
-    if !alive||!enabled||opacity<=.001{
+    // A ribbon records its path from birth, before the fade-in makes it visible.
+    if !alive||(opacity<=.001&&ribbon_segs<2u){
         for(var k=0u;k<stride_sprites;k=k+1u){
             sprites[sprite_base+k]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
         }
@@ -795,7 +758,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
 
     if ribbon_segs==1u{
         // Velocity-stretched spark.
-        let stretch_dt=max(dt,.016)*em.attr_weights.w;
+        let stretch_dt=max(frame_dt,.016)*em.attr_weights.w;
         let half_d=vel*(.5*stretch_dt);
         let mid=pos-half_d;
         let bound_r=max(eff_width,length(half_d));
