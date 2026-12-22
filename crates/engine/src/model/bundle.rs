@@ -364,7 +364,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                     .context("missing material layer")?;
                 ensure!(
                     layer.relief.is_none_or(|r| r == relief) && (layer.relief.is_none() || layer.height == height),
-                    "Visual asset {name:?} lays two relief maps or heights under one colour map. Give the materials distinct colour maps"
+                    "Visual asset {name:?} lays two relief maps or heights under one colour map. Give the materials distinct colour maps, or the same skinMapEdge on skin that shares one"
                 );
                 layer.relief = Some(relief);
                 layer.height = height;

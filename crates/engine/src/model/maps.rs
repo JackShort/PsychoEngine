@@ -145,6 +145,15 @@ pub(super) fn edge(settings: &Value, name: &str) -> Result<u32> {
     surfaces::texture_edge(options)
 }
 
+/// Widest edge skin's scattering and cavity maps may stream at.
+pub(super) fn skin_map_edge(settings: &Value, name: &str) -> Result<u32> {
+    let edge = material_option(settings, name, "skinMapEdge").map_or(Some(512), Value::as_u64);
+    match edge {
+        Some(edge @ (512 | 1024 | 2048)) => Ok(edge as u32),
+        _ => bail!("skinMapEdge must be 512, 1024 or 2048"),
+    }
+}
+
 pub(super) fn report_detail(maps: &[Vec<u8>], report: &mut Value) -> Result<()> {
     let mut levels = vec![];
     let mut bytes = 0;
@@ -276,6 +285,16 @@ impl Relief {
             out.extend(surfaces::encode(n, 0, art::material::MODEL, &rgb, &response, &extra)?);
         }
         Ok(out)
+    }
+    /// One more packet above the conventional edges, for skin's scattering
+    /// and cavity: the largest the source fills, at most `limit`.
+    pub fn encode_skin(&self, limit: u32) -> Result<Option<(u32, Vec<u8>)>> {
+        let maps = [self.scattering.as_ref(), self.cavity.as_ref()];
+        let source = maps.into_iter().flatten().map(|m| m.width().max(m.height())).max().unwrap_or(0);
+        let edges = art::material::detail::DETAIL_EDGES;
+        let Some(n) = edges.into_iter().rev().find(|n| *n <= limit.min(source)) else { return Ok(None) };
+        let (rgb, response, extra) = self.planes(n);
+        Ok(Some((n, surfaces::encode(n, 0, art::material::MODEL, &rgb, &response, &extra)?)))
     }
     /// The levels above the 512 array as virtual pages, at the edge of the
     /// colour map the relief lies under, so height and colour agree tile by
@@ -784,6 +803,21 @@ impl Textures {
                 None => (Relief { occlusion, height, anisotropy, mask, scattering: None, cavity: None, regions: None }, None),
             }
         }).or(skin_relief.map(|skin| (skin, None)));
+        // Skin's own maps stay at the conventional edges unless asked. They
+        // are read at the colour's edge, so they never pass it.
+        let skin_edge = skin_map_edge(settings, name)?;
+        if skin_edge > 512 {
+            let own = settings["materials"].get(name).is_some_and(|m| m.get("skinMapEdge").is_some());
+            let held = relief.as_ref().is_some_and(|(r, _)| r.scattering.is_some() || r.cavity.is_some());
+            if own && !held {
+                source.warnings.insert(format!("{name} is not skin with a scattering or cavity map. Its skinMapEdge is not used."));
+            } else if held && skin_edge > source.image_edge {
+                source.warnings.insert(format!(
+                    "{name} has textureEdge {}, which its scattering and cavity maps cannot pass. Its skinMapEdge {skin_edge} is lowered to match.",
+                    source.image_edge
+                ));
+            }
+        }
         // The edge relief and emissive tiles follow, when the colour map
         // streams as tiles.
         let mut colour_edge = None;
@@ -861,6 +895,11 @@ impl Textures {
                         bytes.extend(large.encode_virtual(edge)?);
                     }
                 }
+                let sharp = relief.encode_skin(skin_edge.min(source.image_edge))?;
+                let detail = sharp.as_ref().map(|(edge, packet)| {
+                    json!({"edge":edge,"bytes":packet.len(),"gpuBytes":art::material::detail::paired_bytes(*edge)})
+                });
+                bytes.extend(sharp.into_iter().flat_map(|(_, packet)| packet));
                 finish.relief_map = Some(source.texture(bytes)?);
                 let height = relief.height.is_some().then_some(height_mm).filter(|mm| *mm > 0.);
                 finish.height = height.map_or(0., |mm| (mm * 1e-3) as f32);
@@ -904,6 +943,9 @@ impl Textures {
                 if skin {
                     held["scattering"] = json!(relief.scattering.is_some());
                     held["cavity"] = json!(relief.cavity.is_some());
+                    if let Some(detail) = detail {
+                        held["detail"] = detail;
+                    }
                 }
                 // Skin's wrinkle maps are normal maps at slots of their own.
                 if let Some(w) = wrinkles.take() {

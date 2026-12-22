@@ -418,7 +418,11 @@ function queueMaterials(resident){
     if(!(resident?.[layer.slot]>=edge))
       materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags,early:layer.loadEarly})
   }
-  if(!reduced())for(const layer of layers){
+  // Ties go to the earlier request, so a colour map precedes the relief map
+  // over it wherever pooling put their slots.
+  const relief=new Set(layers.map(layer=>layer.reliefMap))
+  const extras=[...layers].sort((a,b)=>relief.has(a.slot)-relief.has(b.slot))
+  if(!reduced())for(const layer of extras){
     if(layer.detailEdge&&!(resident?.[layer.slot]>=layer.detailEdge))
       materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags,early:layer.loadEarly})
   }

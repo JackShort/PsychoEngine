@@ -1309,6 +1309,9 @@ fn convert_with_limit(file: &str, bytes: &[u8], settings: &Value, max_file_bytes
     for values in settings["materials"].as_object().into_iter().flat_map(|m|m.values()) {
         surfaces::texture_edge(values)?;
     }
+    for name in settings["materials"].as_object().into_iter().flat_map(|m| m.keys()).map(String::as_str).chain([""]) {
+        maps::skin_map_edge(settings, name)?;
+    }
     ensure!(
         settings.get("morphs").is_none_or(Value::is_boolean),
         "morphs must be true or false"

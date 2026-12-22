@@ -84,6 +84,26 @@ The wait starts at the first presented frame. It ends as soon as all requested l
 
 Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. In the desktop report, [`startup.launch`](native-player.md) covers the time before it. Test both rendering profiles with cold caches before choosing which layers to mark.
 
+## Sharper scattering and cavity on skin
+
+Skin's `scattering` and `cavity` maps share a relief map beside its colour map, and `textureEdge` does not raise it: it stops at 512 however sharp the colour is. Set `skinMapEdge` to 1024 or 2048 to add one more packet to that relief map. The default is 512, which cooks exactly the bytes it did before. It works at the top level or per named material, like `textureEdge`, and other materials ignore a top-level value.
+
+```json
+{
+  "materials": {
+    "hand": {"textureEdge": 2048, "skinMapEdge": 1024}
+  }
+}
+```
+
+The packet takes the largest supported edge no greater than `skinMapEdge`, the material's own `textureEdge` and the larger of the two source maps. The report warns when `textureEdge` lowers it, and when a named material has neither map. `report.relief.materials.<name>.detail` gives its `edge`, the extra download in `bytes` and the extra texture memory as RGBA8 in `gpuBytes`; divide the memory by four where the player uses [block compression](mobile.md#material-block-compression). The same packet is listed in `textureDetail.layers`.
+
+These maps only scale scattering and dim highlights, so the gain can be too small to see, even close up. Compare the same frame with and without the setting before paying for it.
+
+It takes no extra material slot. It streams like any high packet, follows `loadEarly` and the [opening wait](#wait-for-selected-materials-in-the-opening-screen), and goes after its colour map's high packet when both are wanted equally. Compact and Mobile skip it. A virtual colour map keeps its tiles while the relief map streams this packet whole.
+
+**Models that share a skin.** Several models can pool one skin colour map, such as the arms of different held weapons. A colour map lies under one relief map, so give every one of those models the same `skinMapEdge`. Otherwise the build stops with "lays two relief maps or heights under one colour map".
+
 ## Reuse an embedded material
 
 A self-contained GLB can provide one surface without importing a second actor. Use the zero-based material index reported by the importer. Choose an exact member with `settings.file` when a ZIP contains several GLBs. An explicit file pins the selection across recooks. An individual GLB needs no member path. `settings.maps` and `settings.material` select different source layouts and cannot be combined.

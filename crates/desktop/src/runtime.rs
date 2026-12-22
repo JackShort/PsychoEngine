@@ -2029,7 +2029,17 @@ impl Runtime {
             }
         }
         if !self.compact {
-            for &(slot, flags, detail, early) in &layers {
+            // Ties go to the earlier request, so a colour map precedes the
+            // relief map over it wherever pooling put their slots.
+            let relief: HashSet<u64> = self.scenery["materials"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["reliefMap"].as_u64())
+                .collect();
+            let mut extras: Vec<_> = layers.iter().collect();
+            extras.sort_by_key(|l| relief.contains(&(l.0 as u64)));
+            for &&(slot, flags, detail, early) in &extras {
                 if detail != 0 && have(slot) < detail {
                     self.requests.push(MaterialRequest {
                         slot,

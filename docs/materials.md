@@ -354,6 +354,8 @@ On glTF skin, the importer reads `KHR_materials_ior.ior` and `KHR_materials_spec
 
 They go in a relief map of their own, which the program for skin reads; skin's occlusion stays in its colour. The scattering share scales the profile in sevenths like `weight`, `round(7 × weight × share)` from 1 to 7, for the screen pass, the distant form and the light through thin parts alike. The cavity multiplies the dimming of the pore noise, on the sun's, the lamps' and the environment's highlights. `shading.skinMaps` in the report says whether a draw used them, and `shading: {skinMaps: false}` leaves them out. Other families warn that the maps are not used.
 
+Both maps stop at 512 pixels by default, whatever the material's `textureEdge`. For close-ups, [`skinMapEdge`](material-detail.md#sharper-scattering-and-cavity-on-skin) raises them to 1024 or 2048.
+
 The screen pass takes each pixel's spread from the pixel it filters, so where the scattering share changes sharply, light from a neighbour that scatters farther is spread as far as the pixel's own share allows.
 
 **Light through thin parts.** Each skin vertex stores how much body lies under it. The share of light that crosses is `¼e^(−s/d) + ¾e^(−s/3d)` per colour, so red passes first. The sun is tested for shadow on the far side. A lamp is looked up a second time only where the skin is thin enough to matter.

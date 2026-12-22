@@ -134,6 +134,7 @@ Review `warnings` and counts. Submit `fab.import` with the same input, omit `dry
 | `lightmap` | Set to true globally or by material name to [import a Blender/glTF lightmap](blender-lightmaps.md) on `TEXCOORD_1`. Defaults to false. |
 | `vertexColors` | FBX color policy. Use `auto` (default), `rgb`, `rgba` or `ignore`. |
 | `textureEdge` | Choose 512 (default), 1024, 2048 or 4096 as the upper resolution for a stored texture pair. 4096 streams as [virtual tiles](virtual-texturing.md). Per-material settings can override it. |
+| `skinMapEdge` | Choose 512 (default), 1024 or 2048 as the upper resolution of [skin's scattering and cavity maps](material-detail.md#sharper-scattering-and-cavity-on-skin), up to the material's `textureEdge`. Per-material settings can override it. |
 | `loadEarly` | Defaults to false. Set true to [stream a model's maps ahead of offscreen work](material-detail.md#load-held-items-early), for held items and other surfaces about to appear close up. Per-material settings can override it. |
 | `flipGreen`, `gain`, `roughness`, `metallic`, `emission`, `cutoff` | Flip normal Y, adjust albedo gain from 0.05 to 4, override material factors and glow, or set an alpha mask threshold. |
 
