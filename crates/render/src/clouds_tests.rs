@@ -473,7 +473,7 @@ fn run_diagnostic(
 fn clear_sky_zero_cost_and_compact_budget() {
     let Some((d, q)) = gpu() else { return };
     let scope = d.push_error_scope(w::ErrorFilter::Validation);
-    let programs = CloudPrograms::new(&d);
+    let programs = CloudPrograms::new(&d, false);
     let (clamp, repeat, _) = samplers(&d);
 
     // 1. Clear-sky scene stays 100% dormant (0 bytes, 0 dispatches).
@@ -538,7 +538,7 @@ fn clear_sky_zero_cost_and_compact_budget() {
 fn procedural_luts_are_deterministic_seamless_and_non_degenerate() {
     let Some((d, q)) = gpu() else { return };
     let scope = d.push_error_scope(w::ErrorFilter::Validation);
-    let programs = CloudPrograms::new(&d);
+    let programs = CloudPrograms::new(&d, false);
     let (_, repeat, _) = samplers(&d);
     let game = cloudy_game(0.6, 0.4, 42);
     let u = empty(&d, "lut frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
@@ -605,7 +605,7 @@ fn procedural_luts_are_deterministic_seamless_and_non_degenerate() {
 fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     let Some((d, q)) = gpu() else { return };
     let scope = d.push_error_scope(w::ErrorFilter::Validation);
-    let programs = CloudPrograms::new(&d);
+    let programs = CloudPrograms::new(&d, false);
     let (clamp, repeat, _) = samplers(&d);
     let game = cloudy_game(0.78, 0.55, 19);
     let mut dome = Dome::new(&d, &game, true);
@@ -715,7 +715,7 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
 fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let Some((d, q)) = gpu() else { return };
     let scope = d.push_error_scope(w::ErrorFilter::Validation);
-    let programs = CloudPrograms::new(&d);
+    let programs = CloudPrograms::new(&d, false);
     let (clamp, repeat, cmp) = samplers(&d);
     let game = cloudy_game(0.74, 0.0, 31);
     let mut dome = Dome::new(&d, &game, true);
@@ -925,7 +925,7 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
 fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     let Some((d, q)) = gpu() else { return };
     let scope = d.push_error_scope(w::ErrorFilter::Validation);
-    let programs = CloudPrograms::new(&d);
+    let programs = CloudPrograms::new(&d, false);
     let (clamp, repeat, _) = samplers(&d);
     let game = cloudy_game(0.80, 0.45, 55);
     let mut dome = Dome::new(&d, &game, true);

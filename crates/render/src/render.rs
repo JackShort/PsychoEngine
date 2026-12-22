@@ -24,6 +24,10 @@ pub(crate) use distant_shadow::ShadowState;
 #[path="rtt.rs"]mod rtt;
 use crate::lens::Lens;
 use super::quality;
+use crate::surfaces::{Kind,Kinds};
+#[path = "surfaces_later.rs"]
+mod later;
+use later::{cloudy,possible};
 #[path="level_render.rs"]
 mod level_render;
 #[path="replacement.rs"]
@@ -87,18 +91,27 @@ impl Default for Camera{
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
-    shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid_coverage:RenderPipeline,solid:RenderPipeline,blend:RenderPipeline,
-    /// Transparent first-person viewmodels: alpha-blends RGB over the composed
-    /// HDR target while preserving the alpha distance channel untouched.
-    viewmodel_blend:RenderPipeline,
-    /// Opaque skin and hair. Their lighting is a large share of the surface
-    /// shader, and a program that holds it runs slower on every surface, so
-    /// `solid` is compiled without it and these take the rest.
-    living:RenderPipeline,
-    /// Pieces with a relief map, and eyes, which read more of the material.
-    deep:RenderPipeline,
-    /// Full-screen Visibility Buffer material + depth resolve pass.
-    vis_resolve:RenderPipeline,
+    shadow:[RenderPipeline;2],coverage:[RenderPipeline;2],solid_coverage:RenderPipeline,
+}
+/// One of the pipelines that only some scenes draw with.
+fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&[TextureFormat],features:ForwardFeatures)->RenderPipeline{
+    let (vs,fs)=match kind{
+        Kind::Solid=>("visual","model_surface"),
+        // Pieces with a relief map, and eyes, which read more of the material.
+        Kind::Deep=>("visual","deep_surface"),
+        // Opaque skin and hair. Their lighting is a large share of the surface
+        // shader, and a program that holds it runs slower on every surface, so
+        // `Solid` is compiled without it and these take the rest.
+        Kind::Living=>("visual","living_surface"),
+        Kind::Blend=>("visual","transparent"),
+        // Alpha-blends RGB over the composed HDR target while preserving the
+        // alpha distance channel untouched.
+        Kind::ViewmodelBlend=>return viewmodel_blend_pipeline(d,module,formats,features),
+        // Full-screen Visibility Buffer material + depth resolve pass.
+        Kind::Resolve=>("fullscreen","vis_resolve"),
+        Kind::Clouds=>unreachable!("clouds have a shader module of their own"),
+    };
+    forward_surface(d,module,vs,fs,formats,features)
 }
 fn viewmodel_blend_pipeline(d:&Device,module:&w::ShaderModule,formats:&[TextureFormat],features:ForwardFeatures)->RenderPipeline{
     let recipe=format!("viewmodel transparent {formats:?} {:?}",features.constants());
@@ -159,10 +172,20 @@ struct SurfacePrograms{
     coverage:[RenderPipeline;2],sky:RenderPipeline,scenery:RenderPipeline,
     /// Collects the virtual tiles that the coverage pass asked for.
     pub(crate) gather:Option<ComputePipeline>,
+    /// The module of every pipeline here, for the kinds compiled later.
+    lighting:w::ShaderModule,
+    kinds:[Option<RenderPipeline>;Kind::ALL.len()],
 }
 impl SurfacePrograms{
+ fn kind(&self,kind:Kind)->Option<&RenderPipeline>{self.kinds[kind as usize].as_ref()}
+ /// The kinds this group has compiled.
+ fn held(&self)->Kinds{
+    let mut held=Kinds::default();
+    for kind in Kind::ALL{held.add(kind,self.kind(kind).is_some())}
+    held
+ }
  #[allow(clippy::too_many_arguments)]
- fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
+ fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Self{
     let src=signals.link(graphics::forward(spec,Some(custom),detail,signals.feedback,rtt));
     let attachments=signals.formats();
     let coverage_writes=signals.ids||signals.material_ids||signals.feedback;
@@ -172,25 +195,21 @@ impl SurfacePrograms{
               shadow:std::array::from_fn(|i|raster(d,lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
               coverage:std::array::from_fn(|i|raster(d,lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
               solid_coverage:if coverage_writes{raster(d,lighting,"visual",Some("solid_coverage"),attachments,true)}else{raster(d,lighting,"visual_depth",Some("solid_depth"),attachments,true)},
-              solid:forward_surface(d,lighting,"visual","model_surface",attachments,forward),
-              living:forward_surface(d,lighting,"visual","living_surface",attachments,forward),
-              deep:forward_surface(d,lighting,"visual","deep_surface",attachments,forward),
-              vis_resolve:forward_surface(d,lighting,"fullscreen","vis_resolve",attachments,forward),
-              blend:forward_surface(d,lighting,"visual","transparent",attachments,forward),
-              viewmodel_blend:viewmodel_blend_pipeline(d,lighting,attachments,forward),
           }),
           [raster(d,lighting,"terrain_near",Some("cutout"),&[],true),raster(d,lighting,"terrain_far",Some("cutout"),&[],true)],
           std::array::from_fn(|i|raster(d,lighting,"scenery",Some(if i==1{"id_coverage"}else{"coverage"}),attachments,true)),
           raster(d,lighting,"fullscreen",Some("sky"),attachments,true),
           forward_surface(d,lighting,"scenery","surface",attachments,forward),
+          lighting.clone(),
+          Kind::ALL.map(|kind|(wanted.has(kind)&&kind!=Kind::Clouds&&(models||!Kinds::MODELS.has(kind))).then(||kind_pipeline(d,lighting,kind,attachments,forward))),
        )
     };
     #[cfg(not(target_arch="wasm32"))]
-    let ((visuals,fixed,coverage,sky,scenery),ray_queries)=crate::pipeline_batch::together(d,||crate::ray_query::forward_module_and_build(d,&src,&build));
+    let ((visuals,fixed,coverage,sky,scenery,lighting,kinds),ray_queries)=crate::pipeline_batch::together(d,||crate::ray_query::forward_module_and_build(d,&src,&build));
     #[cfg(target_arch="wasm32")]
-    let ((visuals,fixed,coverage,sky,scenery),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
+    let ((visuals,fixed,coverage,sky,scenery,lighting,kinds),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
     let gather=signals.feedback.then(||crate::materials::tiles::gather(d));
-    Self{detail,rtt,custom:custom.clone(),ray_queries,visuals,fixed,coverage,sky,scenery,gather}
+    Self{detail,rtt,custom:custom.clone(),ray_queries,visuals,fixed,coverage,sky,scenery,lighting,kinds,gather}
  }
 }
 impl std::ops::Deref for Programs{
@@ -218,7 +237,7 @@ struct Programs{
 }
 impl Programs{
  #[allow(clippy::too_many_arguments)]
- fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool)->Self{
+ fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Self{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
     #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
@@ -229,8 +248,8 @@ impl Programs{
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
     let tile=d.create_sampler(&tile_sampler());
     Self{
-       surface:SurfacePrograms::new(d,models,spec,custom,signals,forward,detail,rtt),
-       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
+       surface:SurfacePrograms::new(d,models,spec,custom,signals,forward,detail,rtt,wanted),
+       forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&emission_mod,"emit_particles"),simulate_stateful:crate::emission::StatefulPipelines::new(d,&emission_mod),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
@@ -315,12 +334,12 @@ impl ParticleLayer{
 }
 
 /// Everything `Programs::new` reads, owned so that another thread can compile it.
-struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:crate::materials::CustomShaderSpec,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool}
+struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:crate::materials::CustomShaderSpec,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds}
 impl Recipe{
     fn build(&self,d:&Device)->Programs{
         #[cfg(not(target_arch="wasm32"))]
         if self.broken{cs(d,&module(d,"broken on purpose","@compute @workgroup_size(1) fn broken(){let x:u32=1.5;}".into()),"broken");}
-        Programs::new(d,self.format,self.models,self.graph.as_ref(),&self.custom,self.demand,self.forward,self.detail,self.rtt)
+        Programs::new(d,self.format,self.models,self.graph.as_ref(),&self.custom,self.demand,self.forward,self.detail,self.rtt,self.wanted)
     }
 }
 struct Persistent{
@@ -331,10 +350,14 @@ struct Persistent{
 }
 struct ViewmodelBindings{
     pub(super) uniform:Buffer,
-    coverage:[BindGroup;2],solid_coverage:BindGroup,solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
+    coverage:[BindGroup;2],solid_coverage:BindGroup,
+    kinds:KindBindings,
 }
+/// Bind groups belong to their pipeline, so each kind has them with it.
+type KindBindings=[Option<[BindGroup;2]>;Kind::ALL.len()];
 struct VisualBindings{
-    shadow:[BindGroup;2],coverage:[BindGroup;2],solid_coverage:BindGroup,solid:[BindGroup;2],living:[BindGroup;2],deep:[BindGroup;2],blend:[BindGroup;2],
+    shadow:[BindGroup;2],coverage:[BindGroup;2],solid_coverage:BindGroup,
+    kinds:KindBindings,
     pub(super) viewmodel:Option<Box<ViewmodelBindings>>,
 }
 struct SteadyBindings{
@@ -417,24 +440,22 @@ impl SteadyBindings{
             if p.signals.feedback{list.extend([buf(29,&t.cluster_words),buf(42,&maps.tiles.table)]);}
             group(d,&programs.solid_coverage,&list)
         };
+        let surfaces=|uniform:&Buffer,drawn:&[Kind]|->KindBindings{
+            Kind::ALL.map(|kind|p.kind(kind).filter(|_|drawn.contains(&kind))
+                .map(|program|std::array::from_fn(|i|forward(i,uniform,program,Some((14,&models.joints))))))
+        };
         let viewmodel=models.has_any_viewmodel().then(||{
             let vm_u=empty(d,"viewmodel view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
             let coverage=std::array::from_fn(|i|visibility(&vm_u,&programs.coverage[i],i==0));
             let solid_coverage=make_solid_coverage(&vm_u);
-            let solid=std::array::from_fn(|i|forward(i,&vm_u,&programs.solid,Some((14,&models.joints))));
-            let living=std::array::from_fn(|i|forward(i,&vm_u,&programs.living,Some((14,&models.joints))));
-            let deep=std::array::from_fn(|i|forward(i,&vm_u,&programs.deep,Some((14,&models.joints))));
-            let blend=std::array::from_fn(|i|forward(i,&vm_u,&programs.viewmodel_blend,Some((14,&models.joints))));
-            Box::new(ViewmodelBindings{uniform:vm_u,coverage,solid_coverage,solid,living,deep,blend})
+            let kinds=surfaces(&vm_u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::ViewmodelBlend]);
+            Box::new(ViewmodelBindings{uniform:vm_u,coverage,solid_coverage,kinds})
         });
         VisualBindings{
             shadow:std::array::from_fn(|i|visibility(u,&programs.shadow[i],false)),
             coverage:std::array::from_fn(|i|visibility(u,&programs.coverage[i],i==0)),
             solid_coverage:make_solid_coverage(u),
-            solid:std::array::from_fn(|i|forward(i,u,&programs.solid,Some((14,&models.joints)))),
-            living:std::array::from_fn(|i|forward(i,u,&programs.living,Some((14,&models.joints)))),
-            deep:std::array::from_fn(|i|forward(i,u,&programs.deep,Some((14,&models.joints)))),
-            blend:std::array::from_fn(|i|forward(i,u,&programs.blend,Some((14,&models.joints)))),
+            kinds:surfaces(u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Blend]),
             viewmodel,
         }
     });
@@ -544,7 +565,7 @@ impl Targets{
     ParticleGroups{scene:group(d,&programs.scene,&[&list[..],&[tex(2,&depth.view)]].concat()),layer:group(d,&programs.layer,&[&list[..],&[tex(2,&depth.view),tex(5,&water.view)]].concat())}
  }
  pub(super) fn vis_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&Image,gbuf1:&Image)->Option<[BindGroup;2]>{
-    let (programs,models)=p.visuals.as_ref().zip(r.world.visuals.as_ref())?;
+    let (program,models)=p.kind(Kind::Resolve).zip(r.world.visuals.as_ref())?;
     let u=&r.uniform;
     let t=&r.transport;
     let maps=&r.materials;
@@ -560,14 +581,14 @@ impl Targets{
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         #[cfg(not(target_arch="wasm32"))]
         if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
-        material_group(d,p,maps,&programs.vis_resolve,&list)
+        material_group(d,p,maps,program,&list)
     }))
  }
  pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
     let Some(models)=r.world.visuals.as_ref().filter(|m|m.vis_supported)else{return};
     let Some(cuts)=models.cuts.as_ref()else{return};
     if self.vis.as_ref().is_some_and(|v|v.width==self.color.width&&v.height==self.color.height){return}
-    let Some(_)=p.visuals.as_ref()else{return};
+    if p.kind(Kind::Resolve).is_none(){return}
     self.vis=Some(crate::visbuffer::VisTargets::new(
         d,&p.vis,&r.uniform,&cuts.sw_queue,models,self.color.width,self.color.height,
         |g0,g1|Self::vis_resolve_groups(d,p,r,g0,g1).expect("vis_resolve pipeline"),
@@ -614,23 +635,17 @@ impl Targets{
  /// with scene depth, or without. The group belongs to that pipeline, so a
  /// rebuilt pipeline needs it made again.
  fn refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(Option<[BindGroup;2]>,Option<BindGroup>){
-    match p.visuals.as_ref(){
-        Some(programs)=>{
-            // Rough glass reads between levels.
-            let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
-            // The depth target cannot be bound while a pass writes it, so a
-            // frame without refraction binds a texel of its own instead.
-            let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
-            let layout=programs.blend.get_bind_group_layout(1);
-            let make=|z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some("refraction scene"),layout:&layout,
-                entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
-            let vm_layout=programs.viewmodel_blend.get_bind_group_layout(1);
-            let vm_refract=d.create_bind_group(&w::BindGroupDescriptor{label:Some("viewmodel transparent scene"),layout:&vm_layout,
-                entries:&[tex(0,&scene.view),tex(1,&blank.view),sample(2,&smooth)]});
-            (Some([make(depth),make(&blank)]),Some(vm_refract))
-        }
-        None=>(None,None),
-    }
+    let (world,held)=(p.kind(Kind::Blend),p.kind(Kind::ViewmodelBlend));
+    if world.or(held).is_none(){return(None,None)}
+    // Rough glass reads between levels.
+    let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
+    // The depth target cannot be bound while a pass writes it, so a
+    // frame without refraction binds a texel of its own instead.
+    let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
+    let make=|label:&str,program:&RenderPipeline,z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some(label),layout:&program.get_bind_group_layout(1),
+        entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
+    (world.map(|program|[make("refraction scene",program,depth),make("refraction scene",program,&blank)]),
+        held.map(|program|make("viewmodel transparent scene",program,&blank)))
  }
  // Transparent surfaces without glass still need a valid binding, but
  // only visible glass needs a full-sized copy of the opaque scene.
@@ -800,6 +815,10 @@ pub struct Renderer{
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
    /// When the device was ready and when its pipelines were, by `timestamp`.
    #[cfg(not(target_arch="wasm32"))]opened:[f64;2],
+   switching:bool,possible:Kinds,
+   #[cfg(not(target_arch="wasm32"))]later:Option<later::Later>,
+   /// The module of the pipelines being compiled now.
+   #[cfg(target_arch="wasm32")]later:Option<w::ShaderModule>,
    #[cfg(target_arch="wasm32")]presented:crate::output::Presented,
    cells:far_field::Field,
    /// SDR or extended-range presentation, and the display's headroom.
@@ -1095,7 +1114,7 @@ fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transp
       program.update=crate::ray_query::probe_pipeline(device);
       if program.surface.ray_queries{
           let custom=program.custom.clone();
-          program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),&custom,program.signals,program.forward,program.detail,program.rtt);
+          program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),&custom,program.signals,program.forward,program.detail,program.rtt,program.held());
       }
       true
 }
@@ -1109,7 +1128,7 @@ impl Renderer{
     }
 }
 /// The host's hook for compiling the startup pipelines together, since wgpu has
-/// no asynchronous pipeline call. See `pipelineBatch` in `web/runtime.mjs`.
+/// no asynchronous pipeline call. See `pipelineBatch` in `web/pipelines.mjs`.
 #[cfg(target_arch="wasm32")]
 #[wasm_bindgen]
 extern "C"{
@@ -1250,7 +1269,9 @@ impl Plan{
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
       let custom=crate::materials::CustomShaderSpec::from_project(&game.project);
-      let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt};
+      let mut wanted=crate::surfaces::opening(&manifest,&game.project);
+      wanted.add(Kind::Clouds,cloudy(&game.project,false));
+      let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted};
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
    async fn finish(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Programs,contents:Contents,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
@@ -1258,6 +1279,7 @@ impl Plan{
       let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
       let compact=tier.compact();
+      let switching=game.run.active_level().is_some();
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier);
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
@@ -1299,7 +1321,8 @@ impl Plan{
          presentation:Default::default(),
          anti_aliasing:Default::default(),
          #[cfg(not(target_arch="wasm32"))]capture:None,
-         #[cfg(not(target_arch="wasm32"))]opened:[0.;2]})
+         #[cfg(not(target_arch="wasm32"))]opened:[0.;2],
+         switching,possible:possible(&game.project,switching),later:None})
    }
 }
 impl Renderer{
@@ -1367,7 +1390,7 @@ impl Renderer{
       if p.signals.feedback||!next.feedback{return false}
       p.signals=next;
       let custom=p.custom.clone();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt);
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt,p.held());
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
       self.extensions.targets_changed();
@@ -1383,7 +1406,7 @@ impl Renderer{
       if p.signals.deformation||p.signals.presentation_sim||!self.steady.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim()){return false}
       p.signals.presentation_sim=true;
       let custom=p.custom.clone();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt);
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt,p.held());
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.rebind_subs();
@@ -1397,7 +1420,7 @@ impl Renderer{
       let p=&mut self.program;
       if p.rtt||!self.steady.rtt.has_targets(){return false}
       let custom=p.custom.clone();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,true);
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,true,p.held());
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.rebind_subs();
@@ -1439,7 +1462,7 @@ impl Renderer{
             // A new level or live model replacement introduced detail.
             let p=&mut self.program;
             let custom=p.custom.clone();
-            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,true,p.rtt);
+            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,true,p.rtt,p.held());
          }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
@@ -1837,6 +1860,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active);
       // Account for optional targets and any instance-buffer growth before
       // admitting static depth. All views use the same visible model list.
+      if !matches!(f.settings[2],4|12){
+          let drawn=r.world.visuals.as_ref().map_or(Kinds::default(),|m|m.kinds(vis_active));
+          self.admit_kinds(drawn);
+      }
       if vis_active{
           self.targets.ensure_visbuffer(&self.device,&self.program,&self.steady);
           for sub in &mut self.subs{sub.ensure_visbuffer(&self.device,&self.program,&self.steady);}
@@ -2072,6 +2099,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.light_frame=self.light_frame.saturating_add(1);
       if let Some(tex)=tex{self.presentation.finish(tex,&self.queue,submission)?;}
       self.frames=self.frames.wrapping_add(1);self.last_tick=ticks;self.generation+=1;
+      #[cfg(not(target_arch="wasm32"))]self.compile_later();
       Ok(true)
    }
 }
@@ -2608,18 +2636,18 @@ impl Renderer{
         pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));pass.set_index_buffer(geo.sorted.slice(..),w::IndexFormat::Uint32);
         pass.draw_indexed_indirect(&geo.commands,0);
         geo.instances.draw(&mut pass,&geo.source,false);
-        if let Some(((m_vis,program),bind))=models{
-            use crate::visual::Program;
-            for (kind,pipeline,group) in [(Program::Plain,&program.solid,&bind.solid),(Program::Deep,&program.deep,&bind.deep),(Program::Living,&program.living,&bind.living)]{
-                if !m_vis.uses(kind){continue}
+        if let Some(((m_vis,_),bind))=models{
+            for (program,kind) in Kind::OPAQUE{
+                if !m_vis.draws(program){continue}
+                let (Some(pipeline),Some(group))=(p.kind(kind),&bind.kinds[kind as usize]) else{continue};
                 pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
-                m_vis.draw_opaque(&mut pass,kind);
+                m_vis.draw_opaque(&mut pass,program);
             }
         }
         if vis_active
-            && let (Some(vis),Some(program))=(&v.vis,&p.visuals)
+            && let (Some(vis),Some(program))=(&v.vis,p.kind(Kind::Resolve))
         {
-            pass.set_pipeline(&program.vis_resolve);
+            pass.set_pipeline(program);
             pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
             pass.draw(0..3,0..1);
         }
@@ -2632,7 +2660,7 @@ impl Renderer{
                 depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
         }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
-        if let (Some(((m,program),bind)),Some(scene))=(models,v.refract.as_ref()){
+        if let Some(((m,_),bind))=models{
             // Glass in view ends the pass here: the transparent surfaces
             // then draw over a copy of the opaque scene and read its depth.
             let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
@@ -2665,9 +2693,11 @@ impl Renderer{
                     color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
                     depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
             }
-            pass.set_pipeline(&program.blend);pass.set_bind_group(0,&bind.blend[i],&[]);
-            pass.set_bind_group(1,&scene[1-refract as usize],&[]);
-            m.draw(&mut pass,false,true);
+            if let (true,Some(program),Some(group),Some(scene))=(m.has_transparent(),p.kind(Kind::Blend),&bind.kinds[Kind::Blend as usize],&v.refract){
+                pass.set_pipeline(program);pass.set_bind_group(0,&group[i],&[]);
+                pass.set_bind_group(1,&scene[1-refract as usize],&[]);
+                m.draw(&mut pass,false,true);
+            }
         }
         }
     }
@@ -2829,17 +2859,18 @@ impl Renderer{
         }
     }
     // 2. Opaque viewmodel PBR shading (CompareFunction::Equal against viewmodel_depth).
-    for (kind,pipeline,group) in [(Program::Plain,&program.solid,&vm_bind.solid),(Program::Deep,&program.deep,&vm_bind.deep),(Program::Living,&program.living,&vm_bind.living)]{
-        if !models.uses_viewmodel(kind){continue}
+    for (program,kind) in Kind::OPAQUE{
+        if !models.uses_viewmodel(program){continue}
+        let (Some(pipeline),Some(group))=(p.kind(kind),&vm_bind.kinds[kind as usize]) else{continue};
         pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
-        models.draw_viewmodel_opaque(&mut pass,kind);
+        models.draw_viewmodel_opaque(&mut pass,program);
     }
     // 3. Transparent viewmodel shading (read-only GreaterEqual against viewmodel_depth).
     if models.has_viewmodel_transparent()
-        && let Some(refract)=v.viewmodel_refract.as_ref()
+        && let (Some(refract),Some(program),Some(group))=(&v.viewmodel_refract,p.kind(Kind::ViewmodelBlend),&vm_bind.kinds[Kind::ViewmodelBlend as usize])
     {
-        pass.set_pipeline(&program.viewmodel_blend);
-        pass.set_bind_group(0,&vm_bind.blend[i],&[]);
+        pass.set_pipeline(program);
+        pass.set_bind_group(0,&group[i],&[]);
         pass.set_bind_group(1,refract,&[]);
         models.draw_viewmodel_transparent(&mut pass);
     }

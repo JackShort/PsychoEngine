@@ -15,6 +15,8 @@ pub struct PreparedLevel {
     detail_program: bool,
     rtt_program: bool,
     custom_program: [u8; 32],
+    /// The pipelines that `bind` has groups for. More can compile meanwhile.
+    kinds: Kinds,
     custom_spec: crate::materials::CustomShaderSpec,
     select: scene_order::Selection,
     compose: [BindGroup; 2],
@@ -118,6 +120,7 @@ impl Renderer {
             detail_program: p.detail,
             rtt_program: p.rtt,
             custom_program: p.custom.fingerprint,
+            kinds: p.held(),
             custom_spec,
             select,
             compose,
@@ -234,7 +237,8 @@ impl Renderer {
         if !level.catalog {
             let bind_matches = level.detail_program == self.program.detail
                 && level.rtt_program == self.program.rtt
-                && level.custom_program == self.program.custom.fingerprint;
+                && level.custom_program == self.program.custom.fingerprint
+                && level.kinds == self.program.held();
             self.reconcile_surface_programs(
                 &game.project,
                 bind_matches.then_some(level.bind),
@@ -254,12 +258,14 @@ impl Renderer {
                     p.forward,
                     p.detail,
                     p.rtt,
+                    p.held(),
                 );
             }
             self.bind = if !custom_changed
                 && level.detail_program == self.program.detail
                 && level.rtt_program == self.program.rtt
                 && level.custom_program == self.program.custom.fingerprint
+                && level.kinds == self.program.held()
             {
                 level.bind
             } else {

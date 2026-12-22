@@ -141,6 +141,7 @@ impl Renderer {
                 p.forward,
                 plan.next_detail,
                 plan.next_rtt,
+                p.held().union(crate::surfaces::opening(&self.steady.world.manifest, project)),
             );
             self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
         } else if traced_grown {

@@ -51,6 +51,7 @@ mod refinement;
 mod visbuffer;
 mod residency;
 mod visual;
+mod surfaces;
 mod stream;
 mod levels;
 mod camera_arm;

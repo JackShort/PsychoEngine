@@ -19,8 +19,40 @@ pub(crate) const SHADOW_TIMING_PAIR: usize = 8;
 pub(crate) const TRACE_TIMING_PAIR: usize = 9;
 pub(crate) const RESOLVE_TIMING_PAIR: usize = 10;
 
-/// Compute pipelines compiled from `shaders/clouds.wgsl`.
+/// The cloud pipelines, compiled on first use. A clear sky never needs them.
 pub(crate) struct CloudPrograms {
+    device: Device,
+    made: std::sync::OnceLock<CloudPipelines>,
+}
+impl CloudPrograms {
+    pub(crate) fn new(d: &Device, at_once: bool) -> Self {
+        let programs = Self { device: d.clone(), made: Default::default() };
+        if at_once {
+            programs.set(CloudPipelines::new(d));
+        }
+        programs
+    }
+    pub(crate) fn ready(&self) -> bool {
+        self.made.get().is_some()
+    }
+    pub(crate) fn set(&self, pipelines: CloudPipelines) {
+        let _ = self.made.set(pipelines);
+    }
+}
+impl std::ops::Deref for CloudPrograms {
+    type Target = CloudPipelines;
+    fn deref(&self) -> &CloudPipelines {
+        self.made.get_or_init(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            return crate::pipeline_batch::together(&self.device, || CloudPipelines::new(&self.device));
+            #[cfg(target_arch = "wasm32")]
+            CloudPipelines::new(&self.device)
+        })
+    }
+}
+
+/// Compute pipelines compiled from `shaders/clouds.wgsl`.
+pub(crate) struct CloudPipelines {
     pub bake_shape: ComputePipeline,
     pub bake_detail: ComputePipeline,
     pub bake_weather: ComputePipeline,
@@ -31,7 +63,7 @@ pub(crate) struct CloudPrograms {
     pub diagnostic: ComputePipeline,
 }
 
-impl CloudPrograms {
+impl CloudPipelines {
     pub(crate) fn new(d: &Device) -> Self {
         let module = shader(d, "volumetric clouds", include_str!("shaders/clouds.wgsl"), false);
         Self {

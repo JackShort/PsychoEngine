@@ -3634,11 +3634,12 @@ impl Visuals {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
         }
     }
-    /// Whether a forward program has opaque pieces in view. Plain is always
-    /// drawn, since it also takes the dense meshes when nothing else does.
-    pub fn uses(&self, program: Program) -> bool {
-        let p = &self.planner;
-        program == Program::Plain || p.stats.cut_programs[program as usize] > 0 || !p.opaque.of(program).is_empty()
+    /// Whether a forward program has any piece in view outside the viewmodel.
+    pub fn draws(&self, program: Program) -> bool {
+        self.has_cuts(program) || !self.planner.opaque.of(program).is_empty()
+    }
+    pub fn has_transparent(&self) -> bool {
+        !self.planner.transparent.draws.is_empty()
     }
     /// Whether a forward program has clustered placements in view.
     pub fn has_cuts(&self, program: Program) -> bool {

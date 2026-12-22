@@ -1117,26 +1117,24 @@ impl Renderer {
             pass.set_index_buffer(geo.sorted.slice(..), w::IndexFormat::Uint32);
             pass.draw_indexed_indirect(&geo.commands, 0);
             geo.instances.draw(&mut pass, &geo.source, false);
-            if let Some(((v, program), bind)) = models {
-                use crate::visual::Program;
-                for (kind, pipeline, group) in [
-                    (Program::Plain, &program.solid, &bind.solid),
-                    (Program::Deep, &program.deep, &bind.deep),
-                    (Program::Living, &program.living, &bind.living),
-                ] {
-                    if !v.uses(kind) {
+            if let Some(((v, _), bind)) = models {
+                for (program, kind) in Kind::OPAQUE {
+                    if !v.draws(program) {
                         continue;
                     }
+                    let (Some(pipeline), Some(group)) = (p.kind(kind), &bind.kinds[kind as usize]) else {
+                        continue;
+                    };
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &group[probe_idx], &[]);
-                    v.draw_opaque(&mut pass, kind);
+                    v.draw_opaque(&mut pass, program);
                 }
             }
             self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p));
             pass.set_pipeline(&p.sky);
             pass.set_bind_group(0, &b.sky, &[]);
             pass.draw(0..3, 0..1);
-            if let (Some(((m, program), bind)), Some(scene)) = (models, slot.refract.as_ref()) {
+            if let Some(((m, _), bind)) = models {
                 let refract = self.quality.has(quality::REFRACTION) && m.refractive();
                 let spread = p
                     .skin
@@ -1195,10 +1193,14 @@ impl Renderer {
                         ..Default::default()
                     });
                 }
-                pass.set_pipeline(&program.blend);
-                pass.set_bind_group(0, &bind.blend[probe_idx], &[]);
-                pass.set_bind_group(1, &scene[1 - refract as usize], &[]);
-                m.draw(&mut pass, false, true);
+                if let (true, Some(program), Some(group), Some(scene)) =
+                    (m.has_transparent(), p.kind(Kind::Blend), &bind.kinds[Kind::Blend as usize], &slot.refract)
+                {
+                    pass.set_pipeline(program);
+                    pass.set_bind_group(0, &group[probe_idx], &[]);
+                    pass.set_bind_group(1, &scene[1 - refract as usize], &[]);
+                    m.draw(&mut pass, false, true);
+                }
             }
         }
         if !depth_cut {
