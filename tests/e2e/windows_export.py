@@ -20,10 +20,17 @@ sys.path[:0] = [str(HERE / "plugins"), str(HERE / "e2e")]
 from desktop_player import PLAYER as HOST, author, icon_png
 from engine_fixture import ROOT, fixture, link_folder
 
-# The unit test has the name of the script it tests, so load it by path.
-spec = importlib.util.spec_from_file_location("cross_build_checks", HERE / "unit/cross_build.py")
-checks = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(checks)
+
+
+def unit(name):
+    """A unit test has the name of the script it tests, so load it by path."""
+    spec = importlib.util.spec_from_file_location(name + "_checks", HERE / "unit" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+checks, compiler = unit("cross_build"), unit("shader_compiler").compiler
 
 CROSS = ROOT / "target/native/windows-x64"
 RECEIPT = "psychoengine-player.json"
@@ -167,7 +174,7 @@ def session(p):
     exe = Path(win["executable"])
     assert exe.parent == win_dir and exe.suffix == ".exe" and exe.stem == Path(mac["executable"]).name
     assert win["playerSha256"] == sha(exe.read_bytes())
-    files = check_folder(win_dir, win, {exe.name, "THIRD-PARTY-NOTICES.txt"})
+    files = check_folder(win_dir, win, {exe.name, "THIRD-PARTY-NOTICES.txt", *win.get("shaderCompiler", {})})
     notice = (win_dir / "THIRD-PARTY-NOTICES.txt").read_text()
     assert notice.startswith("PsychoEngine desktop player for x86_64-pc-windows-gnu") and "MinGW-w64" in notice
     assert (mac_dir / "THIRD-PARTY-NOTICES.txt").read_text() != notice
@@ -182,6 +189,21 @@ def session(p):
     assert branded["icon"] == "game" and branded["manifestSha256"] == export("mac-icon", icon="assets/icon.png")["manifestSha256"]
     assert check_program(Path(branded["executable"]), name)["icon"] != program["icon"]
     assert not [w for w in win.get("warnings", []) if "source last changed" in w], win["warnings"]
+    # Microsoft's shader compiler, staged by hand beside a finished player. The DLL is made up.
+    home.unlink()
+    shutil.copytree(CROSS, home)
+    release = p.temp / "dxc"
+    release.mkdir()
+    (release / "dxcompiler.dll").write_bytes(compiler((1, 9, 2607, 13)))
+    (release / "LICENSE-TEST.txt").write_text("made-up terms\n")
+    subprocess.run([sys.executable, "-B", str(ROOT / "scripts/shader_compiler.py"), "--from", str(release), "--output", str(home),
+                    "--notices", str(home / "NATIVE-THIRD-PARTY-NOTICES.txt")], check=True, capture_output=True)
+    dxc = export("win-dxc", target="windows-x64")
+    assert dxc["shaderCompiler"] == {"dxcompiler.dll": sha((release / "dxcompiler.dll").read_bytes())}, dxc
+    assert any("not cleared for giving to others" in w for w in dxc["warnings"]), dxc["warnings"]
+    folder = Path(dxc["path"])
+    check_folder(folder, dxc, {exe.name, "THIRD-PARTY-NOTICES.txt", "dxcompiler.dll"})
+    assert "made-up terms" in (folder / "THIRD-PARTY-NOTICES.txt").read_text()
     return dict(files=files, warnings=win.get("warnings", []), program=program)
 
 

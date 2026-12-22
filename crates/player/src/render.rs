@@ -822,15 +822,16 @@ type Canvas=web_sys::OffscreenCanvas;
 fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::OffscreenCanvas(canvas)}
 #[cfg(not(target_arch="wasm32"))]
 use native::{Canvas,surface_target};
-async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
+async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Context>{
       #[cfg(target_arch="wasm32")]
       let instance=w::Instance::default();
-      // WGPU_BACKEND and WGPU_DX12_COMPILER choose another driver or compiler.
       #[cfg(not(target_arch="wasm32"))]
-      let instance=w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
+      let instance=w::Instance::new(w::InstanceDescriptor{backends:attempt.backends,backend_options:crate::backend::options(),..w::InstanceDescriptor::new_without_display_handle_from_env()});
       let output=instance.create_surface(surface_target(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
+      #[cfg(not(target_arch="wasm32"))]
+      attempt.chose(info.backend);
       let features=adapter.features();
       let blocks=texture_feature(features,options.textures.as_deref())?;
       let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
@@ -867,6 +868,11 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsR
       });
       #[cfg(not(target_arch="wasm32"))]
       ray_query_report(&device,&mut device_info);
+      #[cfg(not(target_arch="wasm32"))]
+      {
+         device_info["failedBackends"]=crate::backend::failures();
+         if info.backend==w::Backend::Dx12{device_info["shaderCompiler"]=json!(if crate::backend::unfit(info.backend).is_none(){"DXC"}else{"FXC"});}
+      }
       let clock=crate::timing::Timer::new(&device,&queue);
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
@@ -956,7 +962,7 @@ impl Renderer{
 }
 impl Renderer{
    #[allow(clippy::too_many_arguments)]
-   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,#[cfg(target_arch="wasm32")]pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
+   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,#[cfg(target_arch="wasm32")]pipelines:Option<PipelineBatch>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
       let options=ConnectOptions::parse(options)?;
       let tier=if options.tier.is_none()&&!compact&&game.project.game.budgets.is_some(){
          crate::tier::Tier::from_render_tier(game.project.budgets().rendering.tier)
@@ -965,7 +971,12 @@ impl Renderer{
       };
       let compact=tier.compact();
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
-      let Context{device,queue,output,config,device_info,clock,fault,output_mode}=connect_surface(canvas,w,h,&options).await?;
+      let context=connect_surface(canvas,w,h,&options,#[cfg(not(target_arch="wasm32"))]attempt).await;
+      #[cfg(not(target_arch="wasm32"))]
+      let context=context.map_err(|e|attempt.blame(e));
+      let Context{device,queue,output,config,device_info,clock,fault,output_mode}=context?;
+      #[cfg(not(target_arch="wasm32"))]
+      if let Some(reason)=crate::backend::unfit(device.adapter_info().backend){return Err(attempt.blame(reason))}
       let render_budgets=tier.resolve(&game.project,device.limits().max_texture_dimension_2d);
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
@@ -1001,12 +1012,24 @@ impl Renderer{
       let program=build();
       #[cfg(target_arch="wasm32")]
       if let Some(batch)=&pipelines{batch.finish()}
+      // A driver's compiler reports failures as internal errors, not validation.
       #[cfg(not(target_arch="wasm32"))]
-      let mut program=crate::pipeline_batch::together(&device,build);
+      let mut program={
+         let (built,failure)=crate::ray_query::caught(&device,||crate::pipeline_batch::try_together(&device,||{
+            if attempt.sabotaged(){cs(&device,&module(&device,"broken on purpose","@compute @workgroup_size(1) fn broken(){let x:u32=1.5;}".into()),"broken");}
+            build()
+         }));
+         match (failure,built){
+            (None,Ok(program))=>program,
+            (Some(failure),_)|(None,Err(failure))=>return Err(attempt.blame(failure)),
+         }
+      };
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       #[cfg(not(target_arch="wasm32"))]
       let pipelines_ready=crate::timestamp();
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
+      #[cfg(not(target_arch="wasm32"))]
+      let internal=device.push_error_scope(w::ErrorFilter::Internal);
       let shadow_size=render_budgets.sun_shadow;
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
@@ -1038,7 +1061,13 @@ impl Renderer{
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
-      if let Some(failure)=scope.pop().await{return Err(err(failure))}
+      #[cfg(not(target_arch="wasm32"))]
+      if let Some(failure)=internal.pop().await{return Err(attempt.blame(failure))}
+      if let Some(failure)=scope.pop().await{
+         #[cfg(not(target_arch="wasm32"))]
+         attempt.blame(&failure);
+         return Err(err(failure))
+      }
       Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),

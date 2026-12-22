@@ -20,6 +20,8 @@ The [browser notice](../web/THIRD-PARTY-NOTICES.txt) contains the MIT grant, the
 
 The desktop player's notice is generated with the player by `scripts/native.sh` for the platform it runs on, from the same locked inventory. It is not tracked, because its dependency list differs by platform.
 
+A Windows desktop player also comes with Microsoft's Direct3D shader compiler, which is not in this repository. [`shader-compiler.json`](shader-compiler.json) lists the copies that were looked up, by SHA-256, with their source, terms and whether a game may include them. `scripts/shader_compiler.py` adds the copy it uses to the player's notice. See [the desktop player](../docs/native-player.md#direct3d-12-and-its-shader-compiler).
+
 The release assembler reads license files from the exact crate archives in the Cargo lockfile. The [additional package records](third-party.json) connect packages to original texts in `upstream/` and the [additional attribution guide](attributions/README.md). For `self_cell` 1.3.0 PsychoEngine uses the Apache-2.0 option offered by its authors.
 
 The native distribution includes the unmodified source archives for the ten Symphonia 0.5.5 packages, the [MPL 2.0 text](sources/symphonia/LICENSE) and [source notice](sources/symphonia/NOTICE.txt). Source links and SHA-256 checksums in that notice can also be used from this checkout. Paths to `.crate` files refer to the assembled distribution.

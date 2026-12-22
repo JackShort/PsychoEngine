@@ -34,6 +34,12 @@ pub fn data_dir(game: &str, explicit: Option<&Path>) -> PathBuf {
     base.join(format!("games.psychoengine.{game}"))
 }
 
+/// Keep why the player stopped.
+pub fn last_error(data: &Path, reason: &str, build: &str) -> std::io::Result<()> {
+    fs::create_dir_all(data)?;
+    fs::write(data.join("last-error.txt"), format!("{reason}\nBuild {build}\n"))
+}
+
 #[derive(Clone)]
 pub struct Store {
     folder: PathBuf,

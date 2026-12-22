@@ -127,6 +127,10 @@ def build(target, jobs):
         triple = choices[target]
     subprocess.run([sys.executable, "-B", str(ROOT / "scripts/native_notices.py"), "--target", triple, "--output", str(out / NOTICES)],
                    cwd=ROOT, check=True, stdout=sys.stderr)
+    if target.startswith("windows-"):
+        # Direct3D 12 compiles its shaders with Microsoft's DXC, when it has it.
+        subprocess.run([sys.executable, "-B", str(ROOT / "scripts/shader_compiler.py"), "--output", str(out), "--arch", target.split("-")[1],
+                        "--notices", str(out / NOTICES)], cwd=ROOT, check=True, stdout=sys.stderr)
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
     (out / RECEIPT).write_bytes((json.dumps(record, indent=2) + "\n").encode())

@@ -137,7 +137,7 @@ Alembic (`.abc`) strand grooms are not rendered directly as curves yet, but the 
 
 ## Budget
 
-A prepared asset must fit 24 MiB. After building, the importer encodes the result. If it is over `budgetMiB`, it halves the head textures, then the body textures, then cuts triangles by a quarter at a time, rebuilding each time. Every step is in `budget.steps`. If the smallest textures and 2,000 triangles still do not fit, the import fails with the size.
+A prepared asset must fit `game.budgets.assets.maxFileBytes`, 24 MiB in the `web` profile and not limited by default. After building, the importer encodes the result. If it is over `budgetMiB`, it halves the head textures, then the body textures, then cuts triangles by a quarter at a time, rebuilding each time. Every step is in `budget.steps`. If the smallest textures and 2,000 triangles still do not fit, the import fails with the size.
 
 ## Options
 

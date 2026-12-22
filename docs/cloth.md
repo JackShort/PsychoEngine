@@ -128,13 +128,13 @@ All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0,
 `crates/art/src/cloth.rs` (`ClothTopology`, `ClothCollider`, `ClothParams`), `crates/engine/src/model/strands.rs` (`extract_alembic_guides`, `guides_from_card_metadata`, `bind_card_vertices_to_guides`), and `crates/player/src/gpu_sim.rs` (`XpbdClothSim`, `HairStrandGroomSim`, `GpuXpbdRunner`) pair a CPU reference with the standalone WGSL compute kernel `crates/player/src/shaders/sim_xpbd.wgsl`:
 
 - **XPBD Cloth:** Graph-colored vertex-disjoint distance stretch constraints, singularity-free isometric dihedral bending constraints, aerodynamic wind drag (`dot(n, v_rel) * n`), sphere and capsule collider push-out with Coulomb friction, pinned socket anchors, and opt-in strain-based tearing (`max_stretch_ratio`) that cleanly splits overstretched edges without NaNs or exploding vertices.
-- **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains built from Ogawa `.abc` groom curves or fallback hair-card metadata, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.
+- **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains, up to 64 per piece, taken from the strands that the importer grows on hair cards, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.
 
 #### Live renderer wiring (`PresentationSim`)
 
 `PresentationSim` (`crates/player/src/gpu_sim.rs`) wires `XpbdClothSim`, `HairStrandGroomSim`, and `GpuXpbdRunner` live into `Visuals` and `Renderer::draw` with zero overhead on ordinary scenes:
 
-- **Automatic discovery & explicit opt-in:** Non-clustered, non-viewmodel pieces not already bound to an external `gpu.deformation` plugin activate automatically for `Tress::Strands` hair-strand grooms (both base and streamed detail LODs when `allow_strands` is enabled) and for `Family::Fabric` cloth pieces carrying `asset.settings.liveCloth` / `asset.settings.cloth` or a cloth material tag (`cape`, `cloak`, `mantle`, `drape`, `banner`, `flag`, `curtain`, `cloth_sim`, `live_cloth`, `xpbd_cloth`). Static `Family::Fabric` meshes without opt-in stay rigid at rest with zero live-sim allocations. Native callers can also attach simulations explicitly via `Visuals::register_cloth` and `Visuals::register_groom`.
+- **Automatic discovery & explicit opt-in:** Non-clustered, non-viewmodel pieces not already bound to an external `gpu.deformation` plugin activate automatically for `Tress::Strands` hair-strand grooms (both base and streamed detail LODs when `allow_strands` is enabled) and for cloth. Cloth is every piece of a model whose settings have [`liveCloth`](#settingslivecloth), and any `Family::Fabric` piece with a cloth material tag (`cape`, `cloak`, `mantle`, `drape`, `banner`, `flag`, `curtain`, `cloth_sim`, `live_cloth`, `xpbd_cloth`). Pieces with blend shapes and pieces of fewer than 8 triangles are left out. Static `Family::Fabric` meshes without opt-in stay rigid at rest with zero live-sim allocations. Native callers can also attach simulations explicitly via `Visuals::register_cloth` and `Visuals::register_groom`.
 - **Zero extra forward bindings & `SLAB_FLAG` coexistence:** Live displacements and recomputed cloth normals are emitted directly by `sim_xpbd.wgsl` (`xpbd_sync_pose`, `xpbd_emit_cloth_deltas`, `xpbd_emit_hair_deltas`) into ping-pong `Sample::Frame` / `Space::Offset` banks inside the existing `@binding(26) model_deltas` buffer during `Pass::Deformation` (before shadow cascades, Reverse-Z depth prepass, and forward shading). Stream descriptors chain their inner morph/slab word (`refs.w` -> word 3), preserving full coexistence with morph targets and Wave 3A `SLAB_FLAG` Substrate descriptors as well as exact current/previous motion vectors.
 - **Determinism & cuts:** Timesteps clamp to `[0, 1/30]` s, camera cuts/resets snap all nodes cleanly back to rest with `old == now` (zero motion streaks), `replaceModels`/`replaceScene` reset simulation state cleanly via `Visuals::new`, and offline film captures (`film.is_some()`) step deterministically on the CPU reference solver.
 - **Telemetry (`report().geometry.presentationSim` and `report().geometry.visuals.presentationSim`):**
@@ -147,3 +147,20 @@ All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0,
 | `tears` | Cumulative torn edge count across active cloth instances. |
 | `bytes` | Total GPU bytes allocated for XPBD compute buffers and ping-pong delta banks (`0` when unused). |
 | `gpuDispatches` | Cumulative GPU compute dispatches encoded by `PresentationSim`. |
+
+#### `settings.liveCloth`
+
+Give it in the `settings` of `models.prepare`, or of `asset.import` for a model. `true` uses the defaults, `false` keeps a tagged piece stiff and an object sets values. Only the coarse mesh moves. When the player switches to the fine mesh near the camera, the cloth goes stiff. To avoid that, also set `threshold:8192`, which keeps the coarse mesh in use up to that size in pixels, and give it enough triangles with `coarseTriangles`.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `gravity`, `wind` | [0,−9.81,0], [0,0,0] | Acceleration in m/s² and wind velocity in m/s, in world axes. The wind from the weather is added. |
+| `drag`, `lift` | 0.45, 0.12 | Air forces, 0–8 and 0–4. |
+| `damping` | 1.8 | Loss of speed, 0–20. |
+| `stretchCompliance`, `shearCompliance`, `bendCompliance` | 0.00001, 0.00008, 0.0025 | Zero is rigid. |
+| `friction`, `thickness` | 0.35, 0.004 | Against colliders, 0–1 and 0–0.25 metres. |
+| `substeps`, `iterations` | 4, 4 | 1–16 each. |
+| `maxStretchRatio` | none | Edges stretched past this ratio tear. Above 1 and below 10. Cloth that can tear is simulated on the CPU. |
+| `colliders` | none | Up to eight `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
+
+`{"liveCloth":{"wind":[0,0,-6],"colliders":[{"a":[0,1.4,0],"b":[0,0.9,0],"radius":0.18}]}}` is a cape in a head wind that rests on a torso.

@@ -710,9 +710,16 @@ fn public_asset_import_compiles_and_deduplicates_model_maps() {
     for id in ["a", "b"] {
         p.scene.entities.push(serde_json::from_value(json!({"id":format!("unit-{id}"),"name":"Unit","components":{"Driver":{},"Visual":{"kind":"model","asset":id,"clip":"hover"}}})).unwrap());
     }
+    // An import keeps live settings at the top level, a prepared model in its recipe.
+    p.assets.get_mut("a").unwrap().settings["liveCloth"] = json!(false);
+    p.assets.get_mut("b").unwrap().settings["recipe"] = json!({"liveCloth":{"wind":[0,0,-6]},"liveGroom":true,"triangles":900});
     let output = base.join("cooked");
     project::cook_for(&p, &base, &output).unwrap();
     let exported: world::Project = project::json_file(output.join("world.json")).unwrap();
+    assert_eq!(exported.assets["a"].settings["liveCloth"], json!(false));
+    assert_eq!(exported.assets["b"].settings["liveCloth"], json!({"wind":[0,0,-6]}));
+    assert_eq!(exported.assets["b"].settings["liveGroom"], json!(true));
+    assert!(exported.assets["b"].settings.get("recipe").is_none());
     assert_eq!(
         exported.assets["a"].settings["motion"],
         p.assets["a"].settings["motion"]

@@ -222,14 +222,16 @@ fn open(root: &Path, path: &Path, bytes: Vec<u8>, target: Target) -> Result<Play
     if target.os == Os::Windows {
         ensure!(windows::subsystem(&bytes) == Some(windows::WINDOWED), "{shown} would open a console window beside the game. {}", again());
         extras = shader_compiler(path.parent().context("missing player folder")?, target)?;
-        if extras.is_empty() {
-            warnings.push("no dxcompiler.dll beside the player, so the game needs a Vulkan driver, which current NVIDIA, AMD and Intel drivers include. See Direct3D 12 in docs/native-player.md".into());
+        if !extras.iter().any(|(name, _)| name == "dxcompiler.dll") {
+            warnings.push("dxcompiler.dll is not beside the player, so a 3D game needs a Vulkan driver, which current NVIDIA, AMD and Intel drivers include. See Direct3D 12 in docs/native-player.md".into());
+        } else if !extras.iter().all(|(_, data)| may_distribute(&pack::sha(data))) {
+            warnings.push("the copy of dxcompiler.dll in this export is not cleared for giving to others. Before you ship the game, take the file from a DXC release and review its terms. See docs/native-player.md".into());
         }
     }
     Ok(Player { target, bytes, notices, extras, warnings })
 }
-/// Microsoft's shader compiler and its license files, when someone put them
-/// beside the player. The engine neither ships nor fetches them.
+/// Microsoft's shader compiler, which Direct3D 12 needs beside the player.
+/// `scripts/shader_compiler.py` puts it there and its terms in the notices.
 fn shader_compiler(folder: &Path, target: Target) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = vec![];
     for name in ["dxcompiler.dll", "dxil.dll"] {
@@ -238,24 +240,15 @@ fn shader_compiler(folder: &Path, target: Target) -> Result<Vec<(String, Vec<u8>
             continue;
         }
         let data = fs::read(&path)?;
-        ensure!(identify(&data) == Some((target, true)), "{} is not a {target} library. Take it from the matching folder of the DirectXShaderCompiler release", path.display());
+        ensure!(identify(&data) == Some((target, true)), "{} is not a {target} library. Take it from the matching folder of a DXC release", path.display());
         out.push((name.to_string(), data));
     }
-    if out.is_empty() {
-        return Ok(out);
-    }
-    let mut licenses = vec![];
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("LICENSE") && entry.file_type()?.is_file() {
-            licenses.push((name, fs::read(entry.path())?));
-        }
-    }
-    ensure!(!licenses.is_empty(), "the shader compiler in {} needs the LICENSE files of its release beside it, which the export then carries", folder.display());
-    licenses.sort();
-    out.extend(licenses);
     Ok(out)
+}
+/// Whether Microsoft lets a game include this copy, from the reviewed list.
+fn may_distribute(sha256: &str) -> bool {
+    let known: Value = serde_json::from_str(include_str!("../../../licenses/shader-compiler.json")).unwrap_or_default();
+    known["files"].as_array().is_some_and(|f| f.iter().any(|f| f["sha256"] == sha256 && f["distribute"] == true))
 }
 /// What the player is compiled from, as `scripts/native_player.py` digests it.
 /// `None` in an installation without source.
@@ -306,9 +299,9 @@ pub fn check_host(target: Target) -> Result<()> {
     ensure!(cfg!(unix) || target.os == Os::Windows, "a {target} export needs file permissions that Windows does not keep. Export it on macOS or Linux");
     Ok(())
 }
-/// The extra files as the export reports them.
+/// The extra files as the export reports them: SHA-256 by name.
 pub fn describe(extras: &[(String, Vec<u8>)]) -> Value {
-    extras.iter().filter(|(name, _)| name.ends_with(".dll")).map(|(name, data)| json!({"path": name, "bytes": data.len(), "sha256": pack::sha(data)})).collect()
+    extras.iter().map(|(name, data)| (name.clone(), json!(pack::sha(data)))).collect::<serde_json::Map<_, _>>().into()
 }
 
 #[cfg(test)]

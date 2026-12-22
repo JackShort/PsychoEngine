@@ -144,7 +144,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [profiling.md](profiling.md) | WebGPU frame timing, startup/transfer metrics, sun cache budgeting, `profile.measure`, `profile.forward`, and `profile.triage`. |
 | [parity.md](parity.md) | Gaps to Unreal, Talos, Unity, Godot and Bevy per system, speed measured on a Windows PC, and ranked work packages. |
 | [instrumentation.md](instrumentation.md) | Native replay profiling (`run.profile`), custom `c.span`/`c.gauge`/`c.counter` marks, spike isolation, and Perfetto traces. |
-| [parallel-simulation.md](parallel-simulation.md) | Multi-core counterfactual simulation sweeps (`run.sweep`) with deterministic probes across up to 256 variants. |
+| [parallel-simulation.md](parallel-simulation.md) | Multi-core counterfactual simulation sweeps (`run.sweep`) with deterministic probes across any number of variants. |
 | [qa.md](qa.md) | Headless static preflight audits (`qa.check`) and multi-seed autonomous playtesting with minimal reproducers (`qa.playtest`). |
 | [gameplay-recording.md](gameplay-recording.md) | Record live desktop gameplay captures with audio for presentation review. |
 | [presentation-review.md](presentation-review.md) | Collect and organize existing captures and measurements offline with Python. |

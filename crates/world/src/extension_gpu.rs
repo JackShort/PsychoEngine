@@ -486,9 +486,9 @@ impl Graph {
             || self.resources.len() > MAX_RESOURCES
             || self.shaders.len() > MAX_PASSES
         {
-            return Err(
-                "graph ABI 1 expects 1..80 passes and up to 64 resources and 80 shaders".into(),
-            );
+            return Err(format!(
+                "graph ABI 1 expects 1..{MAX_PASSES} passes and up to {MAX_RESOURCES} resources and {MAX_PASSES} shaders"
+            ));
         }
         order::validate(self)?;
         if budget.bytes > MAX_BYTES
@@ -531,7 +531,7 @@ impl Graph {
                         require("gpu.channels")?;
                         moving_cells += item.moving_cells();
                         if moving_cells > terrain::MAX_CELLS {
-                            return Err("moving terrain resources exceed 65536 cells per plugin".into());
+                            return Err(format!("moving terrain resources exceed {} cells per plugin", terrain::MAX_CELLS));
                         }
                     }
                 }
@@ -877,7 +877,7 @@ pub fn check_totals<'a>(graphs: impl Iterator<Item = &'a Graph>) -> Result<()> {
         }
         if !g.deformations.is_empty(){
             history+=deformation::check(g,&mut Set::new())?;
-            if history>deformation::MAX_HISTORY_BYTES{return Err("combined deformation history exceeds 64 MiB".into())}
+            if history>deformation::MAX_HISTORY_BYTES{return Err(format!("combined deformation history exceeds {} bytes", deformation::MAX_HISTORY_BYTES))}
         }
         bytes = bytes.saturating_add(g.budget.bytes);
         dispatch = dispatch.saturating_add(g.budget.invocations);
@@ -888,7 +888,10 @@ pub fn check_totals<'a>(graphs: impl Iterator<Item = &'a Graph>) -> Result<()> {
             || vertices > MAX_VERTICES * 2
             || passes > TOTAL_PASSES
         {
-            return Err("combined GPU budgets exceed 192 MiB, 128 Mi dispatches, 16 Mi vertices or 128 passes".into());
+            return Err(format!(
+                "combined GPU budgets exceed {} bytes, {} invocations, {} vertices or {TOTAL_PASSES} passes",
+                MAX_BYTES * 2, MAX_INVOCATIONS * 2, MAX_VERTICES * 2
+            ));
         }
     }
     Ok(())

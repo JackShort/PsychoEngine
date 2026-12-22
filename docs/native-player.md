@@ -34,9 +34,8 @@ In an agent session, build as for the web and call `export.native` with the buil
 | `playerSha256` | SHA-256 of the executable in the export. |
 | `icon` | `game` when the export carries the game's icon, `default` for the PsychoEngine seal. |
 | `app` | The application bundle, with `app`. The executable is then inside it. |
-
-| `libraries` | On Windows, the Direct3D 12 shader compiler when the export carries it. |
-| `warnings` | Things to know before shipping, such as a player older than its source. |
+| `shaderCompiler` | On Windows, the [shader compiler](#direct3d-12-and-its-shader-compiler) files in the export, by name, with their SHA-256. |
+| `warnings` | Things to know before shipping: a player older than its source, or a shader compiler that is missing or may not be given to others. |
 
 ## Export for Windows from a Mac
 
@@ -45,6 +44,8 @@ Build the Windows player once. It needs [Zig](https://ziglang.org), which links 
 ```sh
 ./scripts/native.sh --target windows-x64
 ```
+
+The game then runs on PCs with a Vulkan driver. For Direct3D 12 as well, unpack a DXC release and name its folder in the same command: `PSYCHOENGINE_DXC_DIR=path/to/unpacked-dxc ./scripts/native.sh --target windows-x64`. A Mac has no copy of its own. See [Direct3D 12](#direct3d-12-and-its-shader-compiler).
 
 Then name the platform when you export:
 
@@ -88,18 +89,13 @@ In a checkout, `warnings` also says when the player's source has changed since i
 - **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. Cmd and PowerShell do not wait for it, so use `start /wait game.exe --version` or `Start-Process -Wait`. A script that captures its output gets it as before. Started from Explorer, a failure to start shows a message box. After the game has opened, a failure also writes `last-error.txt`, as on other systems.
 - **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export.
 
-### Direct3D 12
-
-The player picks Vulkan first, which current NVIDIA, AMD and Intel drivers include. It uses Direct3D 12 on a PC without a Vulkan driver, or with `WGPU_BACKEND=dx12`. Direct3D 12 needs Microsoft's shader compiler. The older one in Windows cannot compile the probe shader. Without it the export says so under `warnings`.
-
-The engine neither ships nor downloads the compiler, because Microsoft licenses it separately. To add it, read its license, then copy `dxcompiler.dll`, `dxil.dll` and the `LICENSE` files of a [DirectXShaderCompiler release](https://github.com/microsoft/DirectXShaderCompiler/releases) (x64, version 1.8.2502 or later) into `target/native/windows-x64/`. Each Windows export then carries them. The export checks that the libraries are for the same architecture.
-
 ## What the folder holds
 
 ```text
 dist/native/
   lantern-road                  the player, renamed
   THIRD-PARTY-NOTICES.txt       notices for the player's libraries
+  dxcompiler.dll                on Windows, the Direct3D 12 shader compiler
   content/
     manifest.json               kind local-native, build ID, sizes and SHA-256 of every file
     world.json  orders.psbc     the simulation
@@ -119,6 +115,38 @@ The player looks for `content/` beside itself, then in `../Resources/content` so
 ```sh
 target/native/psychoengine-player ./game/dist/web
 ```
+
+## Graphics backends
+
+The player draws through Metal on a Mac, and through Vulkan or Direct3D 12 on Windows. Windows gets Vulkan when its driver offers it.
+
+If the first choice cannot open the device or compile the game's shaders, the player prints the reason and opens again on the other one. A backend that failed is not tried again until the program restarts. Once none is left, the player stops with a non-zero exit status and a message that gives every reason. It writes the message to standard error and to `last-error.txt` in the [data folder](#saves-and-preferences). On Windows it also shows a message box to someone who started the game by double-click.
+
+| Variable | Effect |
+| --- | --- |
+| `WGPU_BACKEND` | The backends to start with, such as `dx12` or `vulkan`. The others are still used if these fail. |
+| `PSYCHOENGINE_SHADER_CACHE` | The folder for compiled Direct3D 12 shaders, or `off`. |
+| `WGPU_DX12_COMPILER` | wgpu's own choice of compiler. It bypasses the shader cache. |
+| `PSYCHOENGINE_BACKEND_FAIL` | For tests: break a shader on purpose on the backends listed, such as `vulkan,dx12`. |
+
+`metrics.graphics.device` in a desktop `inspect` gives the `backend` in use and lists `failedBackends` with their reasons. On Direct3D 12 it also gives the `shaderCompiler`, `DXC` or `FXC`.
+
+### Direct3D 12 and its shader compiler
+
+Direct3D 12 needs Microsoft's shader compiler, DXC, in `dxcompiler.dll` beside the player. Windows itself has only the older FXC. FXC rejects some of the engine's lighting shaders and had not finished others after 100 seconds, so a 3D game without DXC leaves Direct3D 12 at once for Vulkan. A planar game compiles with FXC.
+
+`scripts/native.sh` puts DXC beside a Windows player, and `export.native` copies it into the game. The script takes it from the folder in `PSYCHOENGINE_DXC_DIR`, else from an installed Windows SDK. It downloads nothing. To do the same by hand, for a player that is already built (on a Mac its folder is `target/native/windows-x64`):
+
+```sh
+python3 -B scripts/shader_compiler.py --from path/to/unpacked-dxc \
+  --output target/native --notices target/native/NATIVE-THIRD-PARTY-NOTICES.txt
+```
+
+**Before giving a game to others**, use the compiler from a DXC release, not the one from the SDK's `bin` folder. That folder is not in [Microsoft's list of files a program may include](https://learn.microsoft.com/en-us/legal/windows-sdk/redist). The export's `warnings` say so when it applies. Releases are published as the NuGet package [`Microsoft.Direct3D.DXC`](https://www.nuget.org/packages/Microsoft.Direct3D.DXC) and [on GitHub](https://github.com/microsoft/DirectXShaderCompiler/releases). Unpack one, point `--from` at it, and review its license files. Then add the DLL's version, size and SHA-256 to `licenses/shader-compiler.json` with `"distribute": true`. `--strict` refuses any file that is not cleared there.
+
+From version 1.8.2505 `dxcompiler.dll` is enough. Older versions also need `dxil.dll`, which signs the shaders, and the script then requires and copies both. Versions before 1.6 do not work with wgpu.
+
+**Shader cache.** DXC is slow, and neither Windows nor wgpu keeps what it makes. The player therefore stores each compiled shader in `%LOCALAPPDATA%\PsychoEngine\shader-cache`, where all games share it. A file is found by a digest of the compiler, its settings and the shader's source, and is checked before use. The player removes the files unused for longest once the folder passes 256 MB. Deleting the folder is safe. A player cross-built with Zig has no such cache, because only MSVC builds export the function it relies on.
 
 ## Icon and application bundle
 
@@ -286,7 +314,7 @@ The same thing by hand, for an exported game:
 
 **The first launch.** For a game with an engine interface, `inspect` reports the time before the first frame under `startup.launch`. `firstFrameMs` counts from the start of the program. `stagesMs` splits it, in this order: `window`, `files` (reading and verifying), `world` (the simulation), `device`, `pipelines` (shader compilation), `scene` and `firstFrame`. `device` and `pipelines` are absent for planar games. `startup.elapsedMs` is separate: it starts at the first frame and covers the wait for early materials.
 
-The first launch of a game compiles its shaders, which takes most of that launch. The system keeps the result, so later launches skip it. On macOS the cache belongs to the bundle identifier: a new build of the same game with unchanged shaders starts quickly, and one with changed shaders, usually from an engine update or a material change, compiles again. Each profile compiles its own shaders. The player compiles them on all processor cores, so other heavy programs slow a first launch far more than a later one. To repeat a first launch on macOS without clearing anything, start the player with `MTL_SHADER_CACHE_SIZE=0` in its environment.
+The first launch of a game compiles its shaders, which takes most of that launch. The system keeps the result, so later launches skip it. On Direct3D 12 the player keeps [part of it](#direct3d-12-and-its-shader-compiler) itself. On macOS the cache belongs to the bundle identifier: a new build of the same game with unchanged shaders starts quickly, and one with changed shaders, usually from an engine update or a material change, compiles again. Each profile compiles its own shaders. The player compiles them on all processor cores, so other heavy programs slow a first launch far more than a later one. To repeat a first launch on macOS without clearing anything, start the player with `MTL_SHADER_CACHE_SIZE=0` in its environment.
 
 **The test.** `tests/e2e/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless. It exports the game again with an icon, and on macOS as an application bundle, and checks the icon family, the manifest entry and that the player shows the game's icon. Then it exports `examples/lantern-road` with `pe export --target native`, plays both its routes in the exported player against the headless runner, and plays the journey to its end in a window with the mix captured. Last, it plays a positional continuous voice under `graphMix.spatial` and checks its pitch in the captured mix.
 
@@ -295,6 +323,8 @@ The first launch of a game compiles its shaders, which takes most of that launch
 ```sh
 ./scripts/with-env python3 -B tests/e2e/windows_export.py --engine target/release/engine --client target/client
 ```
+
+`tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller, as `tests/split.mjs` does in the browser. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
@@ -361,11 +391,11 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 ## Limits and what was checked
 
 - Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves, icons, the application bundle and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
-- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The first start of each exported game compiles its shaders, which took about 20 seconds there. Windows can call the window unresponsive meanwhile. Later starts took about a second. The windowed program, its message box, the `.exe` icon and every game [exported on a Mac](#export-for-windows-from-a-mac) are newer than those checks and have not run on Windows.
+- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The same checks also passed on Direct3D 12. The first start of each exported game compiles its shaders, which took 16 to 20 seconds on Vulkan and 25 to 34 on Direct3D 12. Windows can call the window unresponsive meanwhile. Later starts took one to three seconds. The windowed program, its message box, the `.exe` icon and every game [exported on a Mac](#export-for-windows-from-a-mac) are newer than those checks and have not run on Windows.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
 - An export is for one platform. A Mac exports for itself and Windows. There is no code signing and no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
 - One game window. A monitor must offer a matching video mode for exclusive fullscreen.
 - Network play and [native extensions](native-extensions.md) are not part of this target.
-- Before the game's files, the player is about 28 MB on a Mac and 40 MB for Windows.
+- Before the game's files, the player is about 28 MB on a Mac, 35 MB on Windows and 40 MB for Windows from a Mac. The shader compiler adds 16 MB.

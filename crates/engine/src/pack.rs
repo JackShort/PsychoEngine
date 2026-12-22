@@ -794,7 +794,7 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     fs::write(dest.join("THIRD-PARTY-NOTICES.txt"),&player.notices)?;
     let mut out=json!({"manifestSha256":sha(&text),"files":manifest["files"].as_object().map_or(0,|f|f.len()),
         "executable":executable,"playerSha256":sha(&program),"icon":used,"target":target.to_string()});
-    if !player.extras.is_empty(){out["libraries"]=crate::desktop::describe(&player.extras)}
+    if !player.extras.is_empty(){out["shaderCompiler"]=crate::desktop::describe(&player.extras)}
     if !player.warnings.is_empty(){out["warnings"]=json!(player.warnings)}
     if let Some(b)=&bundle{
         fs::write(b.join("Resources/icon.icns"),icns(&image)?)?;

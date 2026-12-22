@@ -182,7 +182,7 @@ pub(super) fn check<'a>(g: &'a Graph, used: &mut Set<&'a str>) -> Result<u64> {
         history += u64::from(*bytes) * 2;
     }
     if history > MAX_HISTORY_BYTES {
-        return Err("deformation history exceeds 64 MiB".into());
+        return Err(format!("deformation history exceeds {MAX_HISTORY_BYTES} bytes"));
     }
     Ok(history)
 }

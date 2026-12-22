@@ -60,6 +60,8 @@ pub fn timestamp()->f64{
 mod gpu;mod lighting;mod traced;
 #[cfg(not(target_arch="wasm32"))]mod ray_query;
 #[cfg(not(target_arch="wasm32"))]mod pipeline_batch;
+#[cfg(not(target_arch="wasm32"))]mod backend;
+#[cfg(windows)]mod dxil_cache;
 mod debug_draw;
 mod lamps;
 mod light_profiles;

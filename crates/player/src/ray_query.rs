@@ -207,7 +207,7 @@ pub async fn request_device(adapter: &w::Adapter, mut descriptor: w::DeviceDescr
 /// device's handler. Native error scopes resolve at once.
 pub(crate) fn caught<T>(d: &w::Device, f: impl FnOnce() -> T) -> (T, Option<String>) {
     let scopes = [w::ErrorFilter::Validation, w::ErrorFilter::OutOfMemory, w::ErrorFilter::Internal].map(|filter| d.push_error_scope(filter));
-    let value = f();
+    let value = crate::pipeline_batch::recoverable(f);
     let mut first = None;
     for scope in scopes.into_iter().rev() {
         let mut future = std::pin::pin!(scope.pop());

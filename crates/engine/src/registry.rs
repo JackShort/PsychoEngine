@@ -933,6 +933,29 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn navigation_schema_accepts_what_the_bake_accepts(){
+        let d=super::get("navigation.configure").unwrap().describe();
+        let fields=&d["inputSchema"]["properties"]["value"]["properties"];
+        let cell=&fields["cell"];
+        for (n,ok) in [(cell["minimum"].as_f64().unwrap(),true),(cell["maximum"].as_f64().unwrap(),true),(0.04,false),(65.,false)]{
+            let names:Vec<_>=(0..600).map(|i|format!("body-{i}")).collect();
+            let c:world::navigation::walk::Config=serde_json::from_value(serde_json::json!({"bounds":[-20000,-64,20000,64],"cell":n,
+                "expansionsPerTick":100000,"rebakePerTick":5000,"blockers":names,"profiles":{"a":{},"b":{},"c":{},"d":{},"e":{}}})).unwrap();
+            assert_eq!(c.validate().is_ok(),ok,"cell {n}");
+        }
+        // These have no upper limit, so the schema must not state one.
+        for (name,key) in [("expansionsPerTick","maximum"),("rebakePerTick","maximum"),("profiles","maxProperties"),("blockers","maxItems"),("links","maxItems")]{
+            assert!(fields[name].is_object()&&fields[name].get(key).is_none(),"{name}");
+        }
+    }
+    #[test] fn model_settings_describe_live_cloth(){
+        let d=super::get("models.prepare").unwrap().describe();
+        let cloth=&d["inputSchema"]["properties"]["settings"]["properties"]["liveCloth"]["oneOf"];
+        assert_eq!(cloth[0]["type"],"boolean");
+        for key in ["gravity","wind","drag","lift","damping","stretchCompliance","shearCompliance","bendCompliance","friction","thickness","substeps","iterations","maxStretchRatio","colliders"]{
+            assert!(cloth[1]["properties"][key].is_object(),"{key}");
+        }
+    }
     #[test]
     fn search_surfaces_rollback_reload_timeline_and_interchange(){
         let hit=|q:&str,want:&str|{

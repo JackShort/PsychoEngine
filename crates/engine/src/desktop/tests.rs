@@ -137,20 +137,22 @@ fn only_a_matching_verified_player_is_packed() {
     assert!(other.contains("ENGINE_NATIVE_PLAYER is a windows-x64 program"), "{other}");
 }
 #[test]
-fn the_shader_compiler_travels_with_its_license() {
+fn the_shader_compiler_travels_with_the_player() {
     let dir = folder();
     let bytes = program(X64, 2, false);
     let at = install(&dir.0, WIN, &bytes);
     fs::write(at.join("dxcompiler.dll"), program(0xaa64, 2, true)).unwrap();
     let find = || find_in(&dir.0, None, Some(WIN));
     assert!(find().unwrap_err().to_string().contains("not a windows-x64 library"));
-    fs::write(at.join("dxcompiler.dll"), program(X64, 2, true)).unwrap();
-    assert!(find().unwrap_err().to_string().contains("LICENSE"));
-    fs::write(at.join("LICENSE-MS.txt"), "terms").unwrap();
+    fs::remove_file(at.join("dxcompiler.dll")).unwrap();
+    let warnings = find().unwrap().warnings;
+    assert!(warnings.len() == 1 && warnings[0].contains("needs a Vulkan driver"), "{warnings:?}");
+    // A copy that nobody reviewed ships with a warning.
+    let library = program(X64, 2, true);
+    fs::write(at.join("dxcompiler.dll"), &library).unwrap();
     let player = find().unwrap();
-    assert!(player.warnings.is_empty());
-    assert_eq!(player.extras.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["dxcompiler.dll", "LICENSE-MS.txt"]);
-    assert_eq!(describe(&player.extras)[0]["path"], "dxcompiler.dll");
+    assert!(player.warnings.len() == 1 && player.warnings[0].contains("not cleared"), "{:?}", player.warnings);
+    assert_eq!(describe(&player.extras), json!({"dxcompiler.dll": pack::sha(&library)}));
 }
 #[test]
 fn a_changed_source_is_reported() {

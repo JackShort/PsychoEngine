@@ -47,12 +47,14 @@ class NativePlayer(unittest.TestCase):
     def build(self, here, target, **changes):
         """A build whose compiler and notice steps only write files."""
         self.sources()
+        self.ran = []
         self.write("Cargo.toml", '[workspace.package]\nversion = "1.2.3"\n')
         def cross(name, binary, jobs):
             changes.get("during", lambda: None)()
             binary.write_bytes(b"player for " + name.encode())
         def run(command, **_):
-            if "--output" in command:
+            self.ran.append([Path(a).name for a in command])
+            if "--output" in command and command[2].endswith("native_notices.py"):
                 Path(command[command.index("--output") + 1]).write_bytes(b"notices")
         with mock.patch.object(player, "ROOT", self.root), mock.patch.object(player, "host", return_value=here), \
              mock.patch.object(player, "cross", side_effect=cross), mock.patch.object(player.subprocess, "run", side_effect=run), \
@@ -70,6 +72,8 @@ class NativePlayer(unittest.TestCase):
         self.assertEqual(record["sha256"], hashlib.sha256(b"player for windows-x64").hexdigest())
         self.assertEqual(record["noticesSha256"], hashlib.sha256(b"notices").hexdigest())
         self.assertNotIn(str(self.root), json.dumps(record))
+        # The compiler's terms go in the notices before the receipt pins them.
+        self.assertEqual(self.ran[-1][2:], ["shader_compiler.py", "--output", "windows-x64", "--arch", "x64", "--notices", "NATIVE-THIRD-PARTY-NOTICES.txt"])
 
     def test_a_build_that_stops_leaves_no_receipt(self):
         self.build("macos-arm64", "windows-x64")

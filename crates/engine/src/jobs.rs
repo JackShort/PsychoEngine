@@ -469,7 +469,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
             let mut out=json!({"path":dest,"build":build,"revision":revision,"executable":dest.join(proof.text("executable")?),"target":proof["target"],
                 "manifestSha256":proof["manifestSha256"],"files":proof["files"],"playerSha256":proof["playerSha256"],"icon":proof["icon"]});
             if let Some(app)=proof.opt("app"){out["app"]=json!(dest.join(app))}
-            for key in ["libraries","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
+            for key in ["shaderCompiler","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
             store::event(sql,"export.native",&s.actor,&json!({"build":build,"revision":revision}))?;
             Ok(out)
         })

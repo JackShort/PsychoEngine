@@ -422,7 +422,11 @@ impl Host {
             window_mode: self.cli.window_mode.clone(),
             scripted: self.cli.script.is_some(),
         };
-        let shell = Shell::open(bundle, window.clone(), options)?;
+        let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
+        let build = bundle.build().to_string();
+        let shell = Shell::open(bundle, window.clone(), options).inspect_err(|reason| {
+            let _ = storage::last_error(&data, reason, &build);
+        })?;
         Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false })
     }
     /// Returns false when the script has finished and the player should exit.
@@ -810,10 +814,10 @@ fn run() -> Res<()> {
     awake.set(true);
     let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None, awake };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
-    match host.failure {
-        Some(reason) => Err(reason),
-        None => Ok(()),
-    }
+    let failure = host.failure.take();
+    // Close the window before main shows the reason and waits for a click.
+    drop(host);
+    failure.map_or(Ok(()), Err)
 }
 fn main() -> ExitCode {
     // Launch stages count from here.

@@ -147,6 +147,35 @@ fn scripted_cursor_changes_mode_during_play_without_a_window() {
     assert_eq!(cursor.attempts, 1);
 }
 
+// A window may ask for a fresh seed without exposing a clock to gameplay.
+// Like numeric starts, only the resolved u32 enters the recording.
+#[derive(Default)]
+struct LaunchSeed(Option<u32>);
+
+impl LaunchSeed {
+    fn select(&mut self, requested: &Value, fallback: &Value) -> u32 {
+        if requested == "session" {
+            use std::hash::{BuildHasher, RandomState};
+            *self.0.get_or_insert_with(|| (RandomState::new().hash_one(()) as u32).max(1))
+        } else {
+            requested.as_u64().or_else(|| fallback.as_u64()).unwrap_or(0) as u32
+        }
+    }
+}
+
+#[test]
+fn session_seed_is_opt_in_stable_and_independent_of_numeric_starts() {
+    let mut seed = LaunchSeed::default();
+    assert_eq!(seed.select(&Value::Null, &json!(42)), 42);
+    assert_eq!(seed.select(&json!(0), &json!(42)), 0);
+    assert_eq!(seed.0, None);
+    let initial = seed.select(&json!("session"), &json!(42));
+    assert_ne!(initial, 0);
+    assert_eq!(seed.select(&json!(u32::MAX), &json!(42)), u32::MAX);
+    assert_eq!(seed.select(&json!("session"), &json!(1)), initial);
+    assert_eq!(seed.select(&Value::Null, &json!(42)), 42);
+}
+
 enum Op {
     Reset { id: &'static str, seed: u32, seat: u8 },
     Save(String),
@@ -206,6 +235,7 @@ pub struct Platform {
     resolution: Resolution,
     cadence: Cadence,
     game: Value,
+    launch_seed: LaunchSeed,
     hud: Value,
     presentation: Value,
     controls: Value,
@@ -434,6 +464,7 @@ impl Platform {
             frame_metrics: Value::Null,
             last_swap: Value::Null,
             game,
+            launch_seed: LaunchSeed::default(),
             window,
         })
     }
@@ -621,7 +652,7 @@ impl Platform {
                 self.selection.clear();
                 self.speed = 1.;
                 self.next_id = 1;
-                let seed = d["seed"].as_u64().or(self.game["seed"].as_u64()).unwrap_or(0) as u32;
+                let seed = self.launch_seed.select(&d["seed"], &self.game["seed"]);
                 let seat = d["seat"].as_u64().unwrap_or(if name == "restart" { self.hud["seat"].as_u64().unwrap_or(0) } else { 0 }) as u8;
                 self.ops.push(Op::Reset { id: "start", seed, seat });
             }
@@ -1510,8 +1541,7 @@ impl Platform {
         let s = self.runtime.checkpoint();
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"selection":self.selection,"camera":self.camera,"nextId":self.next_id});
         let _ = self.saves.commit("recovery", &data);
-        let _ = std::fs::create_dir_all(&self.data);
-        let _ = std::fs::write(self.data.join("last-error.txt"), format!("{reason}\nBuild {}\n", self.build));
+        let _ = crate::storage::last_error(&self.data, reason, &self.build);
     }
     pub fn title(&self) -> String {
         self.game["name"].as_str().unwrap_or("PsychoEngine").to_string()

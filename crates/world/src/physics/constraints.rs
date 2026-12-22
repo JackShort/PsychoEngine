@@ -586,8 +586,7 @@ pub(super) fn solve(
             if solve {
                 contacts.push(ContactRow::new(pair, a, b, contact, closing));
             } else {
-                a.mark_support(j, contact.n.dot(a.up));
-                b.mark_support(i, (-contact.n).dot(b.up));
+                mark_supports(a, b, pair, contact.n);
             }
         }
     }
@@ -665,18 +664,23 @@ pub(super) fn solve(
         }
     }
     for contact in contacts {
-        let (i, j) = contact.pair;
         let (a, b) = pair_mut(bodies, contact.pair);
         if contact.normal.axis.speed(a, b) <= 0.10 {
-            let n = contact.normal.axis.n;
-            a.mark_support(j, n.dot(a.up));
-            b.mark_support(i, (-n).dot(b.up));
+            mark_supports(a, b, contact.pair, contact.normal.axis.n);
         }
         if let Some(obs) = seen.0.get_mut(&contact.pair) {
             obs.impulse += contact.normal.impulse;
         }
     }
     finish_solve(scene, bodies)
+}
+
+/// Let each body of a contact stand on the other. Every solve path must use
+/// this: a body in a tilted reference frame is held along that frame's up, and
+/// support decides sleeping, so two rules would give two simulations.
+fn mark_supports(a: &mut Rigid, b: &mut Rigid, (i, j): Pair, n: V) {
+    a.mark_support(j, n.dot(a.up));
+    b.mark_support(i, (-n).dot(b.up));
 }
 
 fn finish_solve(scene: &Scene, bodies: &mut [Rigid]) -> Result<()> {
@@ -923,12 +927,10 @@ fn solve_islands_parallel<'a>(
     // Commit contact support marks and accumulated pair impulses in exact
     // canonical contact order.
     for item in contact_post {
-        let (pair @ (i, j), axis, impulse) = item.expect("every contact index populated");
+        let (pair, axis, impulse) = item.expect("every contact index populated");
         let (a, b) = pair_mut(bodies, pair);
         if axis.speed(a, b) <= 0.10 {
-            let y = axis.n.y;
-            a.mark_support(j, y);
-            b.mark_support(i, -y);
+            mark_supports(a, b, pair, axis.n);
         }
         if let Some(obs) = seen.0.get_mut(&pair) {
             obs.impulse += impulse;
