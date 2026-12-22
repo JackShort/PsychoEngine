@@ -27,7 +27,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","Policy","Spot","Player","Walkable","Goal","Interaction","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Policy","Spot","Player","Walkable","Goal","Interaction","Custom"];
 
 fn deformation_schema() -> Value {
     let span = json!({
@@ -155,6 +155,16 @@ pub fn component(name:&str)->Result<Value>{
             "texture":{"type":"string","description":"surface asset painted through the box: colour, opacity, normal, roughness and metalness"},
             "metallic":range(0.,1.,"replaces the surface metalness"),"normal":range(0.,2.,"strength of the texture's normal map, default 1"),
             "emission":range(0.,128.,"light given off as a multiple of the colour, default 0"),"emissive":{"type":"string","description":"surface asset whose colour the decal gives off"}}),json!(["size","color"])),
+        "BendVolume"=>("presentation",json!({
+            "size":{"type":"array","minItems":3,"maxItems":3,"items":range(0.05,16.,"metres: width, height above the underside and length of the box whose leaves are pressed. Make the height reach the tallest leaves.")},
+            "offset":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"metres"),"description":"Centre of the underside in the entity's space, default [0,0,0]. The transform's scale is not applied."},
+            "rotation":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"},"description":"Unit quaternion that turns the box in the entity's space, default [0,0,0,1]. Leaves are pressed along the box's -Y."},
+            "edge":range(0.01,4.,"metres outside the box over which the press fades out, default 0.15"),
+            "strength":range(0.,1.,"share of the way down, default 1"),
+            "flex":range(0.01,1.,"wind bend weight from which a leaf goes all the way down, default 0.1; lighter weights move in proportion"),
+            "easeIn":range(0.,10.,"seconds to press down, default 0.2"),"easeOut":range(0.,10.,"seconds to rise again, default 0.5"),
+            "active":{"type":"boolean","default":true,"description":"false lets the leaves rise and keeps the volume for later"}
+        }),json!(["size"])),
         "Policy"=>("simulation",json!({
             "policy":{"type":"string","description":"Named policy in play.npc.policies. Mutually exclusive with inline."},
             "inline":{"type":"object","description":"Self-contained declarative policy object ({entry, modes, transitions}) carried directly by this entity or prefab."},

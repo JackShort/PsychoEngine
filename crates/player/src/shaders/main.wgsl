@@ -479,6 +479,35 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     let flutter=vec3f(sin(tau_t*4.6+f_phase),.55*cos(tau_t*5.3+f_phase*1.3),cos(tau_t*4.1-f_phase*.8))*(flut*w*w_mag);
     return vec3f(xz.x,droop,xz.y)+flutter;
 }
+// Where wind and the bend volumes leave a vertex of an imported plant, now or
+// in the last frame. A volume presses leaves under it down to its underside,
+// in proportion to their bend weight, so roots and stiff wood stay put.
+fn foliage_press(p:vec3f,weight:f32,b:FoliageBend)->vec3f{
+    let d=p-b.base.xyz;
+    if dot(d,d)>b.reach.x{return p;}
+    let axis=-b.turn.xyz;
+    let t=2.*cross(axis,d);
+    let q=d+b.turn.w*t+cross(axis,t);
+    let drop=q.y+b.reach.z;
+    if drop<=0.{return p;}
+    let gap=length(max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.)));
+    let press=b.base.w*(1.-smoothstep(0.,b.size.w,gap))*min(1.,weight*b.reach.y);
+    return p-bend_up(b.turn)*(drop*press);
+}
+fn bend_up(q:vec4f)->vec3f{
+    return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
+}
+fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,old:bool)->vec3f{
+    var p=rest_p+model_wind(rest_p,root,norm_w,refs_z,select(f.eye.w,f.view.w,old));
+    let count=select(f.bend.x,f.bend.y,old);
+    if count==0u||norm_w<=0.{return p;}
+    // Only pieces that carry wind settings hold bend weights in this byte.
+    let fam=(refs_z>>8u)&7u;
+    if (fam!=0u&&fam!=6u)||((refs_z>>18u)&127u)==0u{return p;}
+    let first=select(0u,8u,old);
+    for(var i=0u;i<min(count,8u);i++){p=foliage_press(p,norm_w,f.bends[first+i]);}
+    return p;
+}
 @vertex fn visual(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) index:u32)->Varying{
     let instance=model_instances[inst];
     var o:Varying;
@@ -490,9 +519,9 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     let old_disp_n=transform_normal(old,v.norm.xyz);
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
-    o.p=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
+    o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     o.pos=f.clip*vec4f(o.p,1.);
-    let old_p=rest_old+model_wind(rest_old,old[3].xyz,v.norm.w,instance.refs.z,f.view.w);
+    let old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,true);
     o.old=f.previous*vec4f(old_p,1.);
     o.n=transform_normal(m,shape.normal);
     // The tangent turns with the surface; a mirroring transform turns its
@@ -549,7 +578,7 @@ struct DepthPoint{
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
-    var p=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
+    var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_STREAM_DEPTH*/
     let rtt_tag=instance.refs.x&0x00ffffffu;
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
@@ -576,7 +605,7 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
-    let swayed=rest_p+model_wind(rest_p,m[3].xyz,v.norm.w,instance.refs.z,f.eye.w);
+    let swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+(instance.refs.z&255u),

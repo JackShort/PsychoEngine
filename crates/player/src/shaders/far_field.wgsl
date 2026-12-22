@@ -3,6 +3,13 @@
 // layered terrain materials in rebase-invariant world coordinates, analytic
 // heightfield directional horizon self-shadowing, PBR-like sun specular and
 // complementary 4x4 Bayer screen-door cross-fade.
+// Match FoliageBend in global.wgsl.
+struct FoliageBend {
+    base: vec4f,
+    turn: vec4f,
+    size: vec4f,
+    reach: vec4f,
+}
 struct U {
     clip: mat4x4f,
     previous: mat4x4f,
@@ -15,6 +22,8 @@ struct U {
     screen: vec4f,
     origin_cell: vec4i,
     world_phase: vec4f,
+    bend: vec4u,
+    bends: array<FoliageBend, 16>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -141,6 +150,31 @@ fn rotate(q: vec4f, v: vec3f) -> vec3f {
     return v + q.w * t + cross(q.xyz, t);
 }
 
+// Foliage bend volumes. Match foliage_press in main.wgsl. A tuft's weight is
+// the square of its height above the root, the share the sway uses.
+fn bend_up(q:vec4f)->vec3f{
+    return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
+}
+fn foliage_press(p:vec3f,weight:f32,b:FoliageBend)->vec3f{
+    let d=p-b.base.xyz;
+    if dot(d,d)>b.reach.x{return p;}
+    let axis=-b.turn.xyz;
+    let t=2.*cross(axis,d);
+    let q=d+b.turn.w*t+cross(axis,t);
+    let drop=q.y+b.reach.z;
+    if drop<=0.{return p;}
+    let gap=length(max(vec3f(abs(q.x)-b.size.x,q.y-b.size.y,abs(q.z)-b.size.z),vec3f(0.)));
+    let press=b.base.w*(1.-smoothstep(0.,b.size.w,gap))*min(1.,weight*b.reach.y);
+    return p-bend_up(b.turn)*(drop*press);
+}
+fn tuft_press(at: vec3f, weight: f32, first: u32, count: u32) -> vec3f {
+    var p = at;
+    for (var i = 0u; i < min(count, 8u); i++) {
+        p = foliage_press(p, weight, u.bends[first + i]);
+    }
+    return p;
+}
+
 // Instances carry centre + surface mode, quaternion, half extents + 24-bit
 // sRGB colour, and PBR material attributes (roughness, metallic, emission,
 // signed cross-fade/opacity).
@@ -160,11 +194,17 @@ fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -
         local.x += sway;
         local.z += cos(phase * 0.85) * 0.06 * blade_h * blade_h;
     }
-    let world = centre.xyz + rotate(q, local);
+    let swayed = centre.xyz + rotate(q, local);
+    var world = swayed;
+    var before = swayed;
+    if mode > 1.5 && (u.bend.x | u.bend.y) != 0u {
+        world = tuft_press(swayed, blade_h * blade_h, 0u, u.bend.x);
+        before = tuft_press(swayed, blade_h * blade_h, 8u, u.bend.y);
+    }
     let normal = rotate(q, normalize(n / max(half.xyz, vec3f(0.001))));
     var v: V;
     v.pos = u.clip * vec4f(world, 1.);
-    v.old = u.previous * vec4f(world, 1.);
+    v.old = u.previous * vec4f(before, 1.);
     v.p = world;
     v.n = normal;
     v.c = srgb(c);

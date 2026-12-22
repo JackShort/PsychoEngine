@@ -6,10 +6,12 @@ use std::collections::BTreeMap;
 #[path="camera_arm.rs"]
 mod camera_arm;
 pub use camera_arm::CameraArm;
+mod bends;
 mod decals;
 mod haptics;
 mod seats;
 pub mod xr;
+pub use bends::{BendSample,MAX_BENDS,RuntimeBend,RuntimeBends};
 pub use decals::{MAX_DECAL_OPS_PER_TICK,MAX_RUNTIME_DECALS,RuntimeDecal,RuntimeDecals};
 pub use seats::{SeatView,MAX_VIEWS};
 pub use haptics::{Hand,MAX_LOCAL_SEATS,MAX_RUMBLES,MAX_RUMBLE_TICKS};
@@ -631,6 +633,8 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_pass_params:BTreeMap<String,[f32;4]>,
     /// Deterministic dynamically spawned projected decals.
     #[serde(default,skip_serializing_if="RuntimeDecals::is_empty")]pub decals:RuntimeDecals,
+    /// Volumes pressing foliage down, authored and scripted. Visual only.
+    #[serde(default,skip_serializing_if="RuntimeBends::is_empty")]pub bends:RuntimeBends,
     /// Presentation-only debug primitives from the last step. Never serialized, hashed or compared.
     #[serde(skip)]pub debug:crate::debug_draw::Layer,
     /// Non-authoritative live simulation budget watermarks for F1 telemetry.
@@ -673,6 +677,7 @@ struct Changes{
     materials:BTreeMap<String,Option<[f32;4]>>,
     passes:BTreeMap<String,Option<[f32;4]>>,
     decals:Option<decals::DecalChanges>,
+    bends:Option<bends::BendChanges>,
     finish:Option<Finish>,
     debug:Option<Value>,
 }
@@ -971,13 +976,23 @@ impl Arcade{
             }
         }
         let previous_render_targets=render_targets.clone();
+        let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),debug:Default::default(),telemetry};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
         game.record_emitter_trails(stage,0);
         Ok(game)
+    }
+    /// Bend volumes follow their actors' final poses and ease one tick.
+    pub(crate) fn advance_bends(&mut self){
+        let (poses,physics)=(&self.poses,&self.physics);
+        self.bends.advance(|id|{
+            let mut pose=poses.get(id)?.clone();
+            pose.visible&=physics.pose(id).is_none_or(|b|b.enabled);
+            Some(pose)
+        });
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
         if stage.world_emitters.is_empty(){return}
@@ -1703,6 +1718,10 @@ impl State{
             let poses=&game.poses;
             game.decals.apply(dc,tick,|id|poses.contains_key(id))?;
         }
+        if let Some(bc)=changes.bends.take(){
+            let poses=&game.poses;
+            game.bends.apply(bc,|id|poses.contains_key(id))?;
+        }
         game.call_plugins(stage,tick,self.seed,std::mem::take(&mut changes.plugins))?;
         game.record_effects(stage,&mut step,tick,self.seed,&mut changes)?;
         temp.mark(crate::sdk::Cut::Changes);
@@ -1875,6 +1894,7 @@ impl State{
             game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
         }
         game.record_emitter_trails(stage,tick);
+        game.advance_bends();
         let (total,active,sleeping,static_b)=game.physics.body_counts();
         game.telemetry.record_physics(total,active,sleeping,static_b);
         temp.measure(4);

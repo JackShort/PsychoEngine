@@ -527,6 +527,50 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 
 [Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. A mask over skin for a second layer such as makeup has none: the [two-layer blend](#two-layer-blend) puts its mask in the relief map's green, which skin's wrinkle regions now hold, and the program for skin does not draw a second layer. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
 
+## Bend volumes
+
+A bend volume presses foliage down under an object, such as a pack set on the ground, and lets it rise again when the object goes. It moves only model vertices that carry a [wind bend weight](#character-exports), whether that came from `_WIND_WEIGHT`, height or a vertex colour. Trunks, roots and models without `wind` stay where they are. It works in still air as well.
+
+Put a `BendVolume` on the object's entity:
+
+```json
+{"op":"set","entity":"pack","component":"BendVolume","value":{"size":[1.1,0.9,0.7]}}
+```
+
+The volume is a box. Its position is the centre of its underside and it reaches `size[1]` metres up from there. Leaves inside end up just below the underside, along the box's own -Y axis, so a tilted object presses along its tilt.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `size` | required | Width, height and length in metres, 0.05 to 16. Make the height reach the tips of the tallest leaves, not only the top of the object |
+| `offset` | `[0,0,0]` | Centre of the underside in the entity's space. The transform's scale is not applied |
+| `rotation` | `[0,0,0,1]` | Unit quaternion that turns the box in the entity's space. A model whose up is +Z takes `[0.7071068,0,0,0.7071068]` |
+| `edge` | 0.15 | Metres outside the box over which the press fades out. Leaves farther out do not move |
+| `strength` | 1 | Share of the way down |
+| `flex` | 0.1 | Bend weight from which a leaf goes all the way down. Lighter weights move in proportion. Lower it if stiff lower leaves still show |
+| `easeIn`, `easeOut` | 0.2, 0.5 | Seconds to press down and to rise. Leaves can cross an object until `easeIn` has passed, so shorten it for one that lands fast |
+| `active` | true | `false` lets the leaves rise and keeps the volume |
+
+The volume follows the nearest actor at or above its entity. While that actor is hidden the leaves rise where it last stood. An authored volume starts fully pressed, so nothing moves as a level opens.
+
+PsychoScript adds, changes and removes volumes with `bends`. An authored volume has its entity's ID.
+
+```js
+return {bends:{set:{pack:{attach:"pack-base",translation:[0,0,0],size:[1.1,0.9,0.7]}}}}
+return {bends:{remove:["pack"]}}
+```
+
+Without `attach`, `translation` and `rotation` are in world space. `remove` and `clear` ease out in place. A volume that jumps farther than its own footprint in one tick eases in at the new place while the old leaves rise. Position, rotation and the ease are interpolated between ticks; a change of `size`, `edge`, `strength` or `flex` applies at once.
+
+### Limits
+
+- A level holds 8 volumes, authored and scripted, active or not. A ninth is a scene issue (`bendVolume.capacity`) or fails the tick with `bends: at most 8 volumes`. Removed volumes that are still easing out use the rows left over, most pressed first, and are dropped without easing when none is left.
+- Authored volumes are read when a level starts. Entities of a streamed cell that loads later need `bends.set`.
+- The effect is visual. Bodies, queries and navigation do not see it. Volumes are part of the saved state and ease by tick, so a pause holds the leaves and a replay repeats them. A game without volumes keeps its state digest.
+- Colour, depth, motion vectors, sun and lamp shadows, both levels of detail and clustered geometry use the same displacement. Culling boxes grow by the press, and cached shadows are redrawn while a volume eases or moves.
+- Without a volume the GPU cost is within measurement noise. Eight pressed volumes in view added about 0.1 to 0.4 ms to a 6.6 ms frame of dense plant beds at 1280×800 on an Apple GPU. `renderer.foliageBends` reports how many are active.
+- The grass tufts of [streamed worlds](streaming.md) bend too. The built-in terrain cover and `Prop` plants sway by a rule of their own, have no bend weights and do not bend.
+- Leaves move by their vertices. Nothing past the soft edge moves, except that a leaf card with one end under the volume tilts as a whole, so its far end can shift a little outside. Finer meshes bend closer to the edge. Leaves keep their shading normals, as they do in wind.
+
 ## Check a build
 
 Read `metrics.graphics.surfaceFamilies` on the presented player. Counts refer to submitted pieces. `models.inspect` with `table:"pieces"` shows imported factors. Use the indirect, specular, base colour, normal and material passes to isolate contributions.

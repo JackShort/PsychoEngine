@@ -462,10 +462,27 @@ interface RuntimeDecalPatch {
 interface DecalChanges {
   clear?:boolean, remove?:string[], spawn?:RuntimeDecalSpec[], set?:Record<string,RuntimeDecalPatch>
 }
+/** A box that presses foliage with wind bend weights down to its underside. Visual only: no body or query sees it. */
+interface BendPatch {
+  /** Centre of the underside, in world space or in the space of `attach`. */
+  translation?:Vec3, rotation?:Quat,
+  /** Follow this actor. The leaves rise while it is hidden or gone. */
+  attach?:string|null,
+  /** Width, height above the underside and length in metres. A new volume needs it. */
+  size?:Vec3,
+  /** Metres outside the box over which the press fades. Default 0.15. */
+  edge?:number, strength?:number,
+  /** Bend weight from which a leaf goes all the way down. Default 0.1. */
+  flex?:number,
+  /** Seconds. Defaults 0.2 and 0.5. */
+  easeIn?:number, easeOut?:number, active?:boolean
+}
+/** `set` adds or changes volumes by ID; an authored BendVolume has its entity's ID. At most 8 at once. */
+interface BendChanges { clear?:boolean, remove?:string[], set?:Record<string,BendPatch> }
 interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange>, ui?:Data, debug?:DebugDraw|null,
   materials?:Record<string,[number,number,number,number]|null>, passes?:Record<string,[number,number,number,number]|null>,
-  decals?:DecalChanges|null,
+  decals?:DecalChanges|null, bends?:BendChanges|null,
   camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   views?:SeatView[], renderTargets?:Record<string,RenderTargetChange>, rumble?:RumbleRequest[],
   sounds?:(string|SoundCue)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},

@@ -61,7 +61,7 @@ mod lamps;
 mod light_profiles;
 mod sun_pair;
 mod shadow_cache;
-mod quality;mod cascades;mod decals;
+mod quality;mod cascades;mod decals;mod bends;
 mod skin;
 mod shadows;
 mod rig;

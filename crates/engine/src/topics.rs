@@ -72,6 +72,8 @@ const RULES:&[(&str,&str,&str)]=&[
  ("emitter.bounds","Use a supported emitter kind, valid hex color, and a finite non-negative particle rate.","component.Emitter"),
  ("decal.bounds","Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.","component.Decal"),
  ("decal.capacity","Scenes may author any number of decals; the renderer culls to the nearest 256 active GPU decals per frame.","component.Decal"),
+ ("bendVolume.bounds","Give each size axis 0.05–16 metres, rotation a unit quaternion, edge 0.01–4 metres, strength 0–1, flex 0.01–1 and easeIn and easeOut 0–10 seconds.","component.BendVolume"),
+ ("bendVolume.capacity","A level holds at most 8 foliage bend volumes, authored and scripted together. Remove one, or move one from script with bends.set.","component.BendVolume"),
  ("collider.radius","Set a finite positive collider radius.","component.Collider"),
  ("prefab.binding","The named prefab and the scene instance must both exist.","scene.query"),
  ("asset.reference","Import the source and assign an existing logical asset ID in the same revision.","asset.import"),

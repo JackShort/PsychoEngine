@@ -800,6 +800,9 @@ struct Planner {
     wind: f32,
     wind_clock: f32,
     has_wind: bool,
+    /// Foliage bend volumes of this frame, and whether any differs from the last.
+    bends: Vec<crate::bends::Row>,
+    bends_moving: bool,
     /// Per colour map slot, the slot of its relief map.
     relief: [Option<u32>; material::MAX_LAYERS],
     /// Per colour map slot, the slot of its secondary layered material (`layerMap`).
@@ -1025,6 +1028,8 @@ impl Planner {
             wind: 0.,
             wind_clock: 0.,
             has_wind: false,
+            bends: vec![],
+            bends_moving: false,
             relief,
             second_layer,
             rtt_slots: rtt_slots.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
@@ -1218,6 +1223,7 @@ impl Planner {
                 }
                 let joint_base=gpu.samples.upload(part,clock,reset,&mut self.joints,&mut self.stats);
                 let mut bounds = Bounds::default();
+                let mut seen = Bounds::default();
                 current.clear();
                 for (i, piece) in model.pieces.iter().enumerate() {
                     let matrix = match (piece.skin, piece.node) {
@@ -1261,8 +1267,18 @@ impl Planner {
                             aabb.hi += Vec3::splat(sim_travel);
                         }
                     }
-                    current.push((matrix, aabb, offset));
+                    // Leaves a bend volume presses can leave the box they
+                    // sway in. Culling uses the grown box; detail, sorting
+                    // and light bounces keep the one at rest.
+                    let reach = if piece.material.wind.is_some() && !self.bends.is_empty() {
+                        let (lo, hi) = crate::bends::pad(&self.bends, aabb.lo, aabb.hi);
+                        Bounds { lo, hi }
+                    } else {
+                        aabb
+                    };
+                    current.push((matrix, aabb, offset, reach));
                     bounds.union(aabb);
+                    seen.union(reach);
                 }
                 let center = bounds.center();
                 let r = bounds.radius();
@@ -1278,7 +1294,7 @@ impl Planner {
                         self.demand.aim(view.clip);
                     }
                     let distance = center.distance(view.eye);
-                    let visible = s.visible_box(bounds.lo, bounds.hi, travel + 0.05);
+                    let visible = s.visible_box(seen.lo, seen.hi, travel + 0.05);
                     let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
                     let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
                     (view, visible, px)
@@ -1293,7 +1309,7 @@ impl Planner {
                     && part.casts
                 {
                     for (k, frustum) in frustums.iter().enumerate() {
-                        part_cascades[k] = frustum.intersects_aabb(bounds.lo, bounds.hi, pad);
+                        part_cascades[k] = frustum.intersects_aabb(seen.lo, seen.hi, pad);
                     }
                 }
                 let any_sun = part_cascades.iter().any(|&v| v);
@@ -1375,7 +1391,7 @@ impl Planner {
                     });
                 }
                 for (i, piece) in model.pieces.iter().enumerate() {
-                    let (matrix, b, offset) = current[i];
+                    let (matrix, b, offset, reach) = current[i];
                     let old = if reset { matrix } else { part.previous[i] };
                     part.previous[i] = matrix;
                     #[cfg(not(fault = "section_mask_ignore_hide"))]
@@ -1656,7 +1672,7 @@ impl Planner {
                     }
                     let bc = b.center();
                     let br = b.radius();
-                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(b.lo, b.hi, travel + 0.04));
+                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, travel + 0.04));
                     let piece_away = bc.distance(self.focus);
                     let piece_shadow = shadow
                         && casts
@@ -1668,7 +1684,7 @@ impl Planner {
                         && casts
                     {
                         for (k, frustum) in frustums.iter().enumerate() {
-                            if part_cascades[k] && frustum.intersects_aabb(b.lo, b.hi, pad) {
+                            if part_cascades[k] && frustum.intersects_aabb(reach.lo, reach.hi, pad) {
                                 piece_cascades[k] = true;
                             }
                         }
@@ -1808,6 +1824,8 @@ impl Planner {
                     if wind_cfg.is_some() {
                         self.has_wind = true;
                     }
+                    let bent = wind_cfg.is_some()
+                        && crate::bends::over(&self.bends, reach.lo, reach.hi).next().is_some();
                     let mut shading_bits = shading.packed() << 8;
                     if shading.family == world::shading::Family::Foliage {
                         // Foliage does not read roughness/IOR bits (18..32); reserve them for wind.
@@ -1953,6 +1971,11 @@ impl Planner {
                             hash.write_u32(self.wind.to_bits());
                             hash.write_u32(self.wind_clock.to_bits());
                         }
+                        if bent {
+                            for row in crate::bends::over(&self.bends, reach.lo, reach.hi) {
+                                hash.write(bytemuck::bytes_of(row));
+                            }
+                        }
                         for v in [opacity, cutoff, repeat, object.response.w] {
                             hash.write_u32(v.to_bits());
                         }
@@ -1962,8 +1985,8 @@ impl Planner {
                         if let Some(keys) = &mut self.shadow_keys {
                             piece_stamp = compute_stamp(&mut self.stamps);
                             keys.push(crate::shadows::Caster {
-                                center: bc,
-                                radius: br + travel,
+                                center: reach.center(),
+                                radius: reach.radius() + travel,
                                 stamp: piece_stamp,
                             });
                         }
@@ -1981,7 +2004,7 @@ impl Planner {
                         }
                     }
                     if sun_frustums.is_some() && piece_any_sun {
-                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving || has_pres_sim;
+                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving || has_pres_sim || (bent && self.bends_moving);
                         let mut sun_stamp = 0u64;
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -2816,6 +2839,12 @@ impl Visuals {
         for item in draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
         }
+    }
+    /// Take the frame's bend volumes, after `bends::load` and `bends::carry`.
+    pub fn set_bends(&mut self, f: &crate::lighting::Frame) {
+        self.planner.bends.clear();
+        self.planner.bends.extend_from_slice(crate::bends::now(f));
+        self.planner.bends_moving = crate::bends::now(f) != crate::bends::before(f);
     }
     pub fn has_wind(&self) -> bool {
         self.planner.has_wind

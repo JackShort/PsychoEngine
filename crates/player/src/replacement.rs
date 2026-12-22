@@ -455,6 +455,7 @@ impl Renderer {
                 distant: distant_shadow::Distant::new(d, self.steady.distant.image.width),
                 lamps: crate::lamps::Lamps::new(&game.project),
                 decals: crate::decals::Decals::new(&game.project, self.compact),
+                bends: crate::bends::authored(&game.project),
                 rtt: rtt::RttAtlas::new(d, p, &game.project, self.compact, p.rtt),
                 medium: medium::Grid::new(d, &game.project, self.tier.froxels()),
                 clouds: crate::clouds::CloudSystem::new(d, q, self.tier),

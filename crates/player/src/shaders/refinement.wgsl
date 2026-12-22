@@ -90,6 +90,29 @@ fn world_box(node:PatchNode, place:Placement)->Box{
   let pad=select(.001,.08+.27*abs(f.weather.x),(place.control.y&2u)!=0u);
   return Box(center,extent+vec3f(pad));
 }
+// A swaying placement's box, grown by as far as the bend volumes can press
+// anything inside it. For culling only: detail is still chosen by the box at
+// rest, so a volume never changes which clusters draw. Match pad in bends.rs.
+fn pressed_box(box:Box,place:Placement)->Box{
+  if f.bend.x==0u||(place.control.y&2u)==0u{return box;}
+  var low=box.mid-box.extent;
+  var high=box.mid+box.extent;
+  for(var i=0u;i<min(f.bend.x,8u);i++){
+    let b=f.bends[i];
+    // Each volume acts on what the ones before it left, as in the vertex shader.
+    let gap=clamp(b.base.xyz,low,high)-b.base.xyz;
+    if dot(gap,gap)>b.reach.x{continue;}
+    let q=b.turn;
+    let up=vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
+    let top=dot(.5*(low+high)-b.base.xyz,up)+dot(abs(up),.5*(high-low));
+    let drop=min(top,b.size.y+b.size.w)+b.reach.z;
+    if drop<=0.{continue;}
+    let shift=-up*(drop*b.base.w);
+    low+=min(shift,vec3f(0.));
+    high+=max(shift,vec3f(0.));
+  }
+  return Box(.5*(low+high),.5*(high-low));
+}
 fn intersects(box:Box)->bool{
   // Support of each homogeneous clip plane over the world bounding box.
   let axes=transpose(f.clip);
@@ -140,7 +163,7 @@ fn assess(@builtin(global_invocation_id) id:vec3u){
   if (placement.control.y&PLACE_ACTIVE)!=0u{
     flags=ACTIVE;
     let box=world_box(node,placement);
-    if intersects(box){
+    if intersects(pressed_box(box,placement)){
       flags|=IN_VIEW;
       error=projected(node.lower,box,placement);
       let tris=node.mesh.z/3u;
@@ -214,7 +237,7 @@ fn test_depth(@builtin(global_invocation_id) id:vec3u){
   // The frustum cut's reason is still here. A node it left under a closed
   // ancestor stays culled whatever its own depth, so only the nodes it drew
   // or opened pay for the tile test.
-  if (flags&IN_VIEW)!=0u&&choices[i].reason<=4u&&obscured(world_box(node,placement)){
+  if (flags&IN_VIEW)!=0u&&choices[i].reason<=4u&&obscured(pressed_box(world_box(node,placement),placement)){
     choices[i].flags=flags|OCCLUDED;
   }
 }

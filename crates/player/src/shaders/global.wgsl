@@ -19,6 +19,12 @@ struct ReflectionBox {
     extent_gain:vec4f,
     capture:vec4f,
 }
+struct FoliageBend {
+    base:vec4f,   // centre of the underside, eased strength
+    turn:vec4f,   // rotation
+    size:vec4f,   // half width, height, half length, soft edge outside them
+    reach:vec4f,  // squared reach from base, 1 / fully bending weight, clearance, reserved
+}
 struct Frame {
     clip: mat4x4f,
     previous: mat4x4f,
@@ -98,6 +104,8 @@ struct Frame {
     pass_params:array<vec4f,4>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
+    bend:vec4u,          // foliage bend volumes: rows in use now, and last frame
+    bends:array<FoliageBend,16>, // 8 for this frame, then 8 for the last one
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

@@ -68,7 +68,7 @@ impl Renderer {
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
             lamps:crate::lamps::Lamps::new(project),
-            decals:crate::decals::Decals::new(project,self.compact),
+            decals:crate::decals::Decals::new(project,self.compact),bends:crate::bends::authored(project),
             rtt:rtt::RttAtlas::new(d,p,project,self.compact,p.rtt),
             medium:medium::Grid::new(d,project,self.tier.froxels()),
             clouds:crate::clouds::CloudSystem::new(d,q,self.tier),

@@ -497,6 +497,7 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     if overlay.render_target.is_some() { base.render_target = overlay.render_target.clone(); }
     if overlay.emitter.is_some() { base.emitter = overlay.emitter.clone(); }
     if overlay.decal.is_some() { base.decal = overlay.decal.clone(); }
+    if overlay.bend_volume.is_some() { base.bend_volume = overlay.bend_volume.clone(); }
     for (k, v) in &overlay.custom {
         base.custom.insert(k.clone(), v.clone());
     }
@@ -774,6 +775,8 @@ pub struct Components {
     pub emitter:Option<Emitter>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub decal:Option<Decal>,
+    #[serde(rename="BendVolume",default,skip_serializing_if="Option::is_none")]
+    pub bend_volume:Option<BendVolume>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub policy:Option<crate::npc::PolicyBinding>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -953,6 +956,55 @@ impl Decal {
     /// Surfaces the decal reads, in the order texture, emissive.
     pub fn surfaces(&self)->impl Iterator<Item=&String>{self.texture.iter().chain(&self.emissive)}
 }
+/// A box that presses flexible foliage down to its underside, along the
+/// entity's local -Y axis, and lets it rise again when it goes. Only model
+/// vertices with a wind bend weight move. The transform's scale is not applied.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct BendVolume{
+    /// Width, height above the underside and length in metres.
+    pub size:[f32;3],
+    /// Centre of the underside in the entity's space.
+    #[serde(default,skip_serializing_if="is_origin")]pub offset:[f32;3],
+    /// Turns the box in the entity's space, for a model whose up is not +Y.
+    #[serde(default="bend_rotation",skip_serializing_if="is_unturned")]pub rotation:[f32;4],
+    /// Metres outside the box over which the press fades to nothing.
+    #[serde(default="bend_edge")]pub edge:f32,
+    #[serde(default="bend_strength",skip_serializing_if="is_one")]pub strength:f32,
+    /// Bend weight from which a leaf goes all the way down. Lighter weights
+    /// move in proportion.
+    #[serde(default="bend_flex")]pub flex:f32,
+    /// Seconds to press down and to rise.
+    #[serde(default="bend_ease_in")]pub ease_in:f32,
+    #[serde(default="bend_ease_out")]pub ease_out:f32,
+    #[serde(default="bend_active",skip_serializing_if="is_on")]pub active:bool,
+}
+fn bend_edge()->f32{0.15}
+fn bend_strength()->f32{1.}
+fn bend_flex()->f32{0.1}
+fn bend_ease_in()->f32{0.2}
+fn bend_ease_out()->f32{0.5}
+fn bend_active()->bool{true}
+fn is_on(v:&bool)->bool{*v}
+fn is_origin(v:&[f32;3])->bool{*v==[0.;3]}
+fn bend_rotation()->[f32;4]{[0.,0.,0.,1.]}
+fn is_unturned(v:&[f32;4])->bool{*v==bend_rotation()}
+impl BendVolume{
+    pub(crate) fn sized(size:[f32;3])->Self{
+        Self{size,offset:[0.;3],rotation:bend_rotation(),edge:bend_edge(),strength:bend_strength(),flex:bend_flex(),ease_in:bend_ease_in(),ease_out:bend_ease_out(),active:true}
+    }
+    pub fn check(&self)->crate::Result<()>{
+        let ok=|v:f32,lo:f32,hi:f32|(lo..=hi).contains(&v);
+        if !self.size.iter().all(|v|ok(*v,0.05,16.)){return Err("size axes must be within 0.05-16 m".into())}
+        if !self.offset.iter().all(|v|ok(*v,-100.,100.)){return Err("offset must be within ±100 m".into())}
+        if !((self.rotation.iter().map(|v|v*v).sum::<f32>()-1.).abs()<0.001){return Err("rotation must be a unit quaternion".into())}
+        if !ok(self.edge,0.01,4.){return Err("edge must be within 0.01-4 m".into())}
+        if !ok(self.strength,0.,1.){return Err("strength must be within 0-1".into())}
+        if !ok(self.flex,0.01,1.){return Err("flex must be within 0.01-1".into())}
+        if !ok(self.ease_in,0.,10.)||!ok(self.ease_out,0.,10.){return Err("easeIn and easeOut must be within 0-10 seconds".into())}
+        Ok(())
+    }
+}
 
 pub fn valid_id(s:&str)->bool{
     !s.is_empty()&&s.len()<=96&&s.as_bytes()[0].is_ascii_alphanumeric()&&s.chars().all(|c|c.is_ascii_alphanumeric()||"_-.".contains(c))
@@ -1053,6 +1105,7 @@ impl Project {
         ids.clear();
         let (mut emitters,mut slots)=(0usize,0u32);
         let mut render_targets=0usize;
+        let mut bends=0usize;
         let mut driven=BTreeSet::new();
         for e in &self.scene.entities {
             let id=&e.id;
@@ -1133,6 +1186,11 @@ impl Project {
             if let Some(d)=&c.decal{
                 check(d.valid(),"decal.bounds",id,"Invalid decal settings");
                 check(d.surfaces().all(|s|self.assets.get(s).is_some_and(|a|a.format=="surface")),"decal.texture",id,"A decal texture or emissive map must name a surface asset");
+            }
+            if let Some(v)=&c.bend_volume{
+                bends+=1;
+                check(bends<=crate::MAX_BENDS,"bendVolume.capacity",id,"Scene has more than 8 bend volumes");
+                if let Err(message)=v.check(){check(false,"bendVolume.bounds",id,&message)}
             }
             if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&d.rate.is_finite()&&d.rate>=0.,"emitter.bounds",id,"Invalid emitter settings");
                 if let Some(config)=&d.simulation{
@@ -1237,6 +1295,11 @@ impl Project {
             .map(|e|(&e.id,self.position(e),&e.components.render_target))
             .collect();
         let base=if !render_targets.is_empty(){fingerprint(&(base,"render-targets.v1",render_targets))}else{base};
+        let bends:Vec<_>=self.scene.entities.iter()
+            .filter(|e|e.components.bend_volume.is_some())
+            .map(|e|(&e.id,&e.parent,self.position(e),&e.components.transform,&e.components.bend_volume))
+            .collect();
+        let base=if !bends.is_empty(){fingerprint(&(base,"bend-volumes.v1",bends))}else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }
 }

@@ -32,6 +32,7 @@ Use `pe guide gameplay` to add mechanics, `pe guide ui` for JSX and portable sty
 | Capability | Built-in engine surface & docs |
 | --- | --- |
 | Projected PBR decals | Static `Decal` components plus 60 Hz runtime `decals:{spawn,set,remove,clear}` (TTL/fade, actor attachment, 512 GPU slots — `schema.describe Decal`, `docs/lighting-depth.md#decals`) |
+| Foliage bend volumes | `BendVolume` components plus 60 Hz `bends:{set,remove,clear}` press leaves with wind bend weights under an object and ease them back up (8 per level, actor attachment, visual only — `schema.describe BendVolume`, `docs/materials.md#bend-volumes`) |
 | Spatial audio & acoustics | `play.audio.graphMix.spatial`: binaural HRTF, Doppler, air absorption, physics collider occlusion, diffraction, reverb zones & multi-hop portals (`audio.set`, `audio.render`, `pe guide audio`, `docs/spatial-audio.md`) |
 | Animation graphs, IK, FBIK & ragdolls | State machines, 1D/2D blend trees, inertialization, layers, look targets, two-bone IK, multi-effector FBIK, post-pose rig constraints, facial expressions, locomotion foot-planting & active/partial-body ragdolls (`animation.set`, `geometry.ragdoll`, `pe guide animation`, `docs/animation-graph.md`, `docs/locomotion.md`) |
 | Navmesh, dynamic obstacles & crowd steering | Agent-profile 3D navmeshes, runtime blocker rebaking, jump/drop/climb & fly/swim links, and cooperative crowd avoidance (`navigation.configure`, `navigation.route`, `navigation.prove`, `pe guide navigation`, `docs/navigation.md`) |

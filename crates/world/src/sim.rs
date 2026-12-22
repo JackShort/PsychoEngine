@@ -220,6 +220,7 @@ impl State{
         for rt in game.render_targets.values(){rt.validate()?;}
         game.physics.validate()?;
         game.decals.validate()?;
+        game.bends.validate()?;
         game.validate_gpu_params()?;
     }
     if let Some(w)=&self.walker{if self.sides!=0||!w.p.inside()||!w.prev.inside()||!self.units.is_empty(){return Err("invalid player state".into())}}

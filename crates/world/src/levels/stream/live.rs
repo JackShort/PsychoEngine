@@ -239,6 +239,7 @@ impl Arcade {
             nav.shift(delta)
         }
         self.decals.shift(delta);
+        self.bends.shift(delta);
         self.camera.validate()
     }
     fn release_actors_batch(&mut self, ids: &[String]) -> Result<()> {

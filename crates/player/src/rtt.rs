@@ -886,6 +886,7 @@ impl Renderer {
             };
             f.clip = clip;
             f.previous = if reset { clip } else { last.clip };
+            crate::bends::carry(&mut f, &last, reset);
             f.inv_clip = inv_clip;
             f.eye = eye.extend(camera.seconds);
             f.view = focus.extend(if reset { camera.seconds } else { last.eye.w });

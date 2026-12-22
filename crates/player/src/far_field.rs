@@ -35,6 +35,8 @@ struct Uniform {
     screen: [f32; 4],
     origin_cell: [i32; 4],
     world_phase: [f32; 4],
+    bend: [u32; 4],
+    bends: [crate::bends::Row; crate::bends::ROWS],
 }
 
 struct Gpu {
@@ -542,6 +544,8 @@ impl Field {
             screen: Vec4::new(f.screen.x, f.screen.y, self.reach, f.clip_planes.y).to_array(),
             origin_cell: [self.origin[0], self.origin[1], self.origin[2], self.cell_size as i32],
             world_phase: [phase[0], phase[1], phase[2], f.eye.w],
+            bend: f.bend,
+            bends: f.bends,
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
         // Only the default projection uses the compressed horizon band.
@@ -1247,7 +1251,7 @@ mod tests {
         assert_eq!(names, ["terrain", "horizon", "proxy", "proxy_horizon", "shade"]);
 
         // Verify uniform size & alignment match WGSL struct U cleanly.
-        assert_eq!(std::mem::size_of::<Uniform>(), 272);
+        assert_eq!(std::mem::size_of::<Uniform>(), 1312);
         assert_eq!(std::mem::size_of::<Uniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<GpuInstance>() as u64, INSTANCE_BYTES);
         assert_eq!(TERRAIN_BYTES, 24);
