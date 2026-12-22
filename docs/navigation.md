@@ -140,7 +140,7 @@ In a game, submit `navigate:{to,speed,acceptance,profile}` on every tick the goa
 
 A search for a goal that cannot be reached visits every cell connected to the follower. Set `navigate.budget` to the most expansions one follower may spend looking for a route. It is unset by default, so the search runs until it has an answer. A follower that runs out stops with status `blocked` and reason `expansionLimit`, which only says that no route was found in time. A closed-off goal keeps the reason `disconnected` or names its obstacle.
 
-- The count adds up over ticks. It carries on when the goal moves or a change in the world cuts a search short, and restarts once a search has an answer.
+- The count adds up over ticks. It carries on when the goal moves or a change in the world cuts a search short, and restarts once a search has an answer. A follower that runs out on what a cut-short search or an earlier goal left over gets one try with a whole budget after the wait.
 - After running out, the follower waits 60 ticks. It then searches again only if the goal, the follower or an obstacle has moved. `actor.navigation.search` gives `budget`, `spent` and `retryIn`.
 - Followers that keep running out still spend up to `budget` a second each. Keep that total well below 60 times `expansionsPerTick`.
 - Too small a budget also refuses long detours that exist. Compare `totalExpansions` on routes that must work before choosing one.
