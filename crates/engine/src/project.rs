@@ -10,6 +10,19 @@ pub fn json_file<T:DeserializeOwned>(path:impl AsRef<Path>)->Result<T>{
     ensure!(bytes.len()<32*1024*1024,"oversized input");
     serde_json::from_slice(&bytes).with_context(||format!("parse {}",path.display()))
 }
+// Large scene data belongs to the typed world, both on disk and in a build.
+// Keep the small metadata limit on json_file and avoid buffering a second
+// copy of all terrain and collision vertices when reading the world.
+fn scene_data<T:DeserializeOwned>(path:&Path)->Result<T>{
+    let file=fs::File::open(path).with_context(||format!("read {}",path.display()))?;
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .with_context(||format!("parse {}",path.display()))
+}
+pub(super) fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{
+    let path=local(root,"world.json")?;
+    ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid world file");
+    scene_data(&path)
+}
 pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
     let path=path.as_ref();
     if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
@@ -78,9 +91,7 @@ pub fn read(base:&Path)->Result<Project>{
     // so checkout can read back large worlds emitted by source::records.
     let path=local(base,&format!("scenes/{}.scene.json",game.scene))?;
     ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid scene file");
-    let file=fs::File::open(&path).with_context(||format!("read {}",path.display()))?;
-    let scene=serde_json::from_reader(std::io::BufReader::new(file))
-        .with_context(||format!("parse {}",path.display()))?;
+    let scene=scene_data(&path)?;
     let p=Project{game,scene,
         ui:crate::source::ui(base)?,
         kits:files(base,"kits",".json",|p|json_file(p))?,

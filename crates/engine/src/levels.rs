@@ -290,7 +290,7 @@ pub(super) fn verify(root: &Path, entries: &serde_json::Map<String, Value>) -> R
         }
         return Ok(());
     }
-    let p: Project = project::json_file(project::local(root, "world.json")?)?;
+    let p: Project = project::cooked_world(root)?;
     let c = levels::config(&p).context("level index has no world catalog")?;
     ensure!(
         entries["levels.json"]["startup"] == true && entries.contains_key("levels.mjs"),
