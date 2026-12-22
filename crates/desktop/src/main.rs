@@ -602,6 +602,9 @@ impl ApplicationHandler for Host {
             WindowEvent::CloseRequested => {
                 // A hidden game may be napping. Save and exit at full speed.
                 self.awake.set(true);
+                // A driver can hold the process while it finishes compiling
+                // shaders in the background. The window should not stay.
+                live.window.set_visible(false);
                 live.effects.clear();
                 finish_shell(&mut live.shell);
                 event_loop.exit();
