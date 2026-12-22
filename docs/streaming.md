@@ -2,7 +2,7 @@
 
 A streamed world keeps a set of cells live around one or more focus actors and loads and releases cells by distance as they move. All live cells share one physics world, one navigation mesh and one gameplay state in a single floating frame. An actor that walks across a cell boundary keeps its body, controller, handle and script state. No script requests a transition.
 
-Enable streaming with `cells.stream` on a [cell grid](cells.md). Scripted [level transitions](levels.md) still work in a streamed world. `level:{to:"c12_0_-3"}` opens a fresh region at that cell with the usual carry rules.
+Enable streaming with `cells.stream` on a [cell grid](cells.md). Scripted [level transitions](levels.md) still work in a streamed world. `level:{to:"c12_0_-3"}` opens a fresh region at that cell with the usual carry rules. A named cell opens with its own scene's `state` over `play.state`, and an implicit cell with `play.state` alone. Walking into a cell changes no state.
 
 ```json
 "cells": {

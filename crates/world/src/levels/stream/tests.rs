@@ -207,6 +207,49 @@ fn scripted_transitions_still_open_any_cell_with_carry() {
     assert!(r.events.iter().any(|e| e.kind == "level.loaded"));
 }
 
+#[test]
+fn a_named_cell_opens_with_its_own_state_and_streaming_keeps_the_run() {
+    let src = r#"return {step(f){
+        const s=f.state,to={5:"marsh",40:"c0_0_1",50:"start"}[f.tick]
+        if(f.tick===10)return {state:{...s,ground:"drained"},actors:{hero:{velocity:[60,0,0]}}}
+        return to?{level:{to}}:{}
+    }}"#;
+    let mut p = world(src, [0, 0, 0], 64, 32, [0.; 3]);
+    let play = p.game.play.as_mut().unwrap();
+    play.state = json!({"ground":"none","visits":0});
+    let levels = play.levels.as_mut().unwrap();
+    levels.scenes.get_mut("start").unwrap().state = serde_json::from_value(json!({"ground":"pine","opened":true})).unwrap();
+    levels.scenes.insert("marsh".into(), serde_json::from_value(json!({"state":{"ground":"mud"}})).unwrap());
+    levels.cells.as_mut().unwrap().origins.insert("marsh".into(), [-12, 0, 9]);
+    p.validate().unwrap();
+    let mut r = run(&p);
+    let state = |r: &Run| r.state.play.as_ref().unwrap().state.clone();
+    assert_eq!(state(&r), json!({"ground":"pine","visits":0,"opened":true}));
+    // The named cell's state replaces the opening one. Nothing of the initial
+    // level's remains.
+    r.advance(8).unwrap();
+    assert_eq!((r.active_level().unwrap().id.as_str(), live(&r).origin), ("marsh", [-12, 0, 9]));
+    assert_eq!(state(&r), json!({"ground":"mud","visits":0}));
+    // Walking into other cells keeps what the script changed.
+    r.advance(30).unwrap();
+    assert!(live(&r).changes > 0);
+    assert_eq!(state(&r), json!({"ground":"drained","visits":0}));
+    let middle = (r.state.tick, r.state.digest());
+    // A cell without a scene opens with the project's state, and the initial
+    // level with its own again.
+    r.advance(7).unwrap();
+    assert_eq!((r.active_level().unwrap().id.as_str(), state(&r)), ("c0_0_1", json!({"ground":"none","visits":0})));
+    r.advance(15).unwrap();
+    assert_eq!((r.active_level().unwrap().id.as_str(), state(&r)), ("start", json!({"ground":"pine","visits":0,"opened":true})));
+    let end = (r.state.tick, r.state.digest());
+    let saved = r.recording();
+    r.seek(middle.0).unwrap();
+    assert_eq!(r.state.digest(), middle.1);
+    let mut again = run(&p);
+    again.restore(&saved).unwrap();
+    assert_eq!((again.state.tick, again.state.digest()), end);
+}
+
 const STEER: &str = r#"return {step(f){
     const c=f.input
     const v=[(c.east||0)*30-(c.west||0)*30,0,(c.south||0)*30-(c.north||0)*30]
