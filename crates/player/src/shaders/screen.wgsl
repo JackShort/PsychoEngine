@@ -1209,6 +1209,17 @@ fn own_motion(at:vec2f)->f32{
     let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
         &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
     if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}
+    // The tolerance above is wide enough to take a pack for the ground under
+    // it. Where whatever was here last frame stood nearer than anything here
+    // now, and its colour is gone too, it moved off this surface: its history
+    // would leave a copy. Receding surfaces keep theirs, as their colour stays.
+    // On a still pixel all the taps have to agree, so that a thin detail which
+    // only some jitter phases catch is not taken for something that left.
+    let near_gap=max(.015,cur_d_abs*.004)+abs(d_slope.x)+abs(d_slope.y)+distance(f.eye.xyz,f.prev_eye.xyz);
+    if !vm_case&&world_hd<min_d-near_gap&&(screen_motion>.5||old_far<min_d-near_gap){
+        let missing=max(lo_y-hist_y,hist_y-hi_y);
+        if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,out_w);}
+    }
     var hold=0.;
     if (parked&&(support||shared_edge))||pan>0.{
         let n=rgb_to_ycocg(taa_tonemap(north.rgb));
