@@ -182,6 +182,17 @@ test('startup pipelines compile together and come back in creation order',async(
   assert.equal(device.createComputePipeline({label:'late'}),'sync late')
   batch.finish()
   restored()
+  // A debug view opened later gets a group of its own.
+  const later=batch.again()
+  later.collect()
+  device.createRenderPipeline({label:'view'})
+  later.finish()
+  restored()
+  pending[3].yes('view ready')
+  await later.compile()
+  later.replay()
+  assert.equal(device.createRenderPipeline({label:'view'}),'view ready')
+  later.finish()
   // Without asynchronous creation the renderer builds as before.
   assert.equal(batchFor({createRenderPipeline(){},createComputePipeline(){}}),undefined)
 })

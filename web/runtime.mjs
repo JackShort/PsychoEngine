@@ -379,7 +379,8 @@ function pipelineBatch(proto=self.GPUDevice?.prototype){
         return job?.call===call&&job.label===desc.label?job.pipeline:create.call(this,desc)
       })
     },
-    finish
+    finish,
+    again:()=>pipelineBatch(proto)
   }
 }
 async function connect() {

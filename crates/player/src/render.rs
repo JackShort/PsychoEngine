@@ -756,6 +756,8 @@ pub struct Renderer{
    /// Previous viewmodel clip matrix for view 0 motion vectors, and whether the active view draws viewmodels.
    viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
+   /// Compiles later pipelines off the frame, where the host can.
+   #[cfg(target_arch="wasm32")]pub(crate) pipelines:Option<PipelineBatch>,
    #[cfg(target_arch="wasm32")]reference:std::cell::RefCell<Option<diagnostics::Reference>>,
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
    /// When the device was ready and when its pipelines were, by `timestamp`.
@@ -957,15 +959,18 @@ extern "C"{
     pub type PipelineBatch;
     /// Start compiling each pipeline that is created, and return stand-ins.
     #[wasm_bindgen(method)]
-    fn collect(this:&PipelineBatch);
+    pub fn collect(this:&PipelineBatch);
     /// Restore the device's own calls and wait for the compiled pipelines.
     #[wasm_bindgen(method)]
-    async fn compile(this:&PipelineBatch);
+    pub async fn compile(this:&PipelineBatch);
     /// Return the compiled pipelines, in the same order.
     #[wasm_bindgen(method)]
-    fn replay(this:&PipelineBatch);
+    pub fn replay(this:&PipelineBatch);
     #[wasm_bindgen(method)]
-    fn finish(this:&PipelineBatch);
+    pub fn finish(this:&PipelineBatch);
+    /// A new group, for pipelines that a frame first asks for later.
+    #[wasm_bindgen(method)]
+    pub fn again(this:&PipelineBatch)->PipelineBatch;
 }
 #[cfg(target_arch="wasm32")]
 #[wasm_bindgen]
@@ -1000,7 +1005,7 @@ impl Renderer{
       let program=recipe.build(device);
       if let Some(batch)=&pipelines{batch.finish()}
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      plan.finish(game,program,base,human,horse).await
+      Ok(Renderer{pipelines,..plan.finish(game,program,base,human,horse).await?})
    }
 }
 /// The quality tier and the memory pools that suit the game and the card.
@@ -1108,6 +1113,7 @@ impl Plan{
       }
       Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
+         #[cfg(target_arch="wasm32")]pipelines:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
          presentation:Default::default(),
