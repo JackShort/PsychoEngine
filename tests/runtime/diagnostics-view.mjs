@@ -70,35 +70,8 @@ async function prepare({args,recording,shots,folder,resources}) {
     if(Math.hypot(...camera.eye.map((x,i)=>x-camera.target[i]))<.001)throw Error('Camera eye and target must be distinct')
     return camera
   }
-  // The player streams virtual tiles as the camera asks for them. Do the same
-  // before the warmup, whose cut then drops the history of these extra draws.
-  // Await each frame's feedback, and stop once a full rotation of its 2 x 2
-  // samples wants nothing more, or at the limit when the cache cannot hold it.
-  // Cloud dither repeats every 64 frames. Whole periods keep its phase, so the
-  // number of draws a view needs never shows in the picture.
-  async function stream(camera,limit=256){
-    const status=()=>JSON.parse(r.report()).virtualTexture
-    if(!r.virtualRequests||!status()?.enabled||!status().feedback)return null
-    const {prepare_virtual_page}=await import('./'+folder+'/player.js')
-    const pages=new Map()
-    let frames=0,quiet=0
-    while(frames%64||frames<limit&&quiet<6){
-      await draw({...camera,cut:frames===0})
-      await r.linearPixels(0,0,1,1)
-      frames++
-      const wanted=r.virtualRequests()
-      for(let i=0;i<wanted.length;i+=5){
-        const [slot,detail,x,y,mask]=wanted.subarray(i,i+5)
-        const key=prefix+'materials/'+slot+'-v'+detail+'-'+x+'-'+y+'.mat'
-        if(!pages.has(key))pages.set(key,await get(key))
-        r.virtualTiles(slot,prepare_virtual_page(pages.get(key),mask,r.virtualFormat()))
-      }
-      const {missingTiles,staged}=status()
-      quiet=wanted.length||missingTiles||staged?0:quiet+1
-    }
-    const {residentTiles,missingTiles}=status()
-    return {frames,pages:pages.size,residentTiles,missingTiles,settled:quiet>=6}
-  }
+  // Load the tiles before the warmup, whose cut then drops these draws.
+  const stream=camera=>settleTiles(first=>draw({...camera,cut:first}),{prefix})
   // The final pair spans exactly one simulation step (except at tick zero
   // and a level cut) so velocity also has an explicit sampling interval.
   if(g.tick()!==previous)return {ended:g.tick(),requested:tick}

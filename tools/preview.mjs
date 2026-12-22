@@ -142,12 +142,20 @@ async function drawView({spec,tick,count,first,jitter=true,measureDraw,debug=0})
      Math.hypot(...eye.map((x,i)=>x-target[i]))<.001||!Number.isFinite(fov)||fov<1||fov>=179||!Number.isFinite(roll))
     throw Error('Use distinct eye and target vectors with three numbers and a field of view in degrees')
   const lens={eye,target,fov,roll}
-  for(let i=0;i<count;i++){
+  const present=async(reset,extra)=>{
     await new Promise(requestAnimationFrame)
-    const reset=first&&i===0
-    if(!r.draw(g,JSON.stringify({...lens,measureDraw:measureDraw??undefined,...(debug?{debug}:{}),scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
+    if(!r.draw(g,JSON.stringify({...lens,...extra,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
   }
-  return lens
+  const observed={measureDraw:measureDraw??undefined,...(debug?{debug}:{})}
+  // A held view loads all its tiles before the warmup, which starts afresh.
+  // These draws are always beauty, since only that pass asks for tiles.
+  // This renderer stays warm between requests, so its frame count already
+  // varies and nothing is gained from whole dither periods. The later frames
+  // of a clip are drawn once each and take their tiles as the player does.
+  const tiles=first?await settleTiles(present,{period:1}):null
+  for(let i=0;i<count;i++)await present(first&&i===0,observed)
+  if(!first)await serveTiles()
+  return {lens,tiles}
 }
 function wavHeader(samples){
   const len=samples*4
@@ -378,7 +386,7 @@ async function sweep(q,status,page){
     const commandDigest=hash(JSON.stringify([row.state,row.commands??[]]))
     for(const sample of row.samples){
       const {camera:spec,tick,label}=sample
-      const lens=await page.evaluate(drawView,{spec,tick,count:warmup+1,first:true,jitter,measureDraw:q.measureDraw})
+      const {lens,tiles:virtualTiles}=await page.evaluate(drawView,{spec,tick,count:warmup+1,first:true,jitter,measureDraw:q.measureDraw})
       const stamp=await page.evaluate(inspectTile,{ranges:q.ranges??[],queries:q.extensionQueries,measureDraw:q.measureDraw})
       if(q.measureDraw){
         const mask=Buffer.from(stamp.coverage.png,'base64')
@@ -390,7 +398,7 @@ async function sweep(q,status,page){
       const png=await page.screenshot({type:'png',timeout:15000})
       fs.writeFileSync(path.join(work,'tile-'+tiles.length+'.png'),png)
       images.push(png.toString('base64'))
-      tiles.push({series:index,seed,seat,label,commandDigest,lens,sha256:hash(png),...stamp})
+      tiles.push({series:index,seed,seat,label,commandDigest,lens,sha256:hash(png),...(virtualTiles&&{virtualTiles}),...stamp})
     }
   }
   } finally {
@@ -439,14 +447,14 @@ async function capture(q){
   await page.evaluate(on=>{r.set_debug_draw?.(on)},q.debugDraw===true)
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
-  const lenses=[],images=[]
+  const lenses=[],images=[],virtualTiles=[]
   if(frames>1)fs.mkdirSync(path.join(work,'png'))
   for(const spec of views){
     for(let i=0;i<frames;i++){
       const t=tick+Math.round(i*60/fps)
-      const lens=await page.evaluate(drawView,{spec,tick:t,count:i===0?warmup+1:1,first:i===0,jitter:q.jitter,debug:q.debug||0})
+      const {lens,tiles}=await page.evaluate(drawView,{spec,tick:t,count:i===0?warmup+1:1,first:i===0,jitter:q.jitter,debug:q.debug||0})
       const image=await page.screenshot({type:'png',timeout:15000})
-      if(i===0){images.push(image.toString('base64'));lenses.push(lens)}
+      if(i===0){images.push(image.toString('base64'));lenses.push(lens);if(tiles)virtualTiles.push(tiles)}
       if(frames>1)fs.writeFileSync(path.join(work,'png',String(i).padStart(6,'0')+'.png'),image)
     }
   }
@@ -486,7 +494,7 @@ async function capture(q){
   },{images,width,height})
   fs.writeFileSync(path.join(work,'image.png'),sheet??images[0],'base64')
   fs.writeFileSync(path.join(work,'thumb.jpg'),thumb,'base64')
-  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(audioReport?{audioReport}:{})}
+  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(virtualTiles.length&&{virtualTiles}),...(audioReport?{audioReport}:{})}
 }
 async function shutdown(){
   if(closing)return
