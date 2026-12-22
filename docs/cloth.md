@@ -119,7 +119,7 @@ simulation: {sceneLight: true, ribbon: {segments: 1}, subEmitter: {color: "#5a0a
 
 All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0, 0.1]` (below 10 frames per second its particles slow down), draws from a PRNG seeded per birth, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
 
-### Births and spaces
+### Births, spaces and hidden actors
 
 These rules hold for every emitter with a `simulation`, analytic or stateful, in the browser and on the desktop.
 
@@ -134,6 +134,30 @@ These rules hold for every emitter with a `simulation`, analytic or stateful, in
 | A pulse that adds up to a fraction of a birth | The fraction is dropped when the rate returns to 0 | Rounded to the nearest whole birth. The rest carries over |
 
 Use `space: "world"` for a directional effect on an actor that turns.
+
+**Hiding, stopping and destroying** differ, as they do in Unreal:
+
+| Change | Live particles | Emission |
+| --- | --- | --- |
+| `rate: 0` | Finish their lives | Stops |
+| `visible: false`, or a disabled body | Disappear at once, and show again if they are still alive when the actor does | Carries on out of sight |
+| Destroying the actor or returning it to its pool | Gone for good | Ends. A new spawn starts empty |
+
+**To let blood, smoke or sparks finish after the thing they came from is gone**, put the emitter on an actor of its own, without a `parent`. Give the emitter a `simulation`, place the actor at the source, and pulse the rate:
+
+```js
+// `spray` is an entity with a Driver and an Emitter {rate: 0, simulation: {space: 'world', ...}}
+if (hit) return {actors: {crate: {visible: false}, spray: {snap: true, translation: at, rotation, emitter: {rate: 300}}}}
+return {actors: {spray: {emitter: {rate: 0}}}}
+```
+
+Hiding or destroying `crate` does not touch `spray`. If `spray` comes from a pool, destroy it only once its `lifetime` has passed. An emitter on `crate` itself disappears with it, and so does one attached to it that has no Driver. When the actor itself has to stay, set `rate: 0` and leave it visible until the particles are gone.
+
+A hidden emitter with a rate above 0 is in mid-flow when it shows again. Set its rate to 0 as well if it should start afresh.
+
+An emitter without a `simulation` keeps no births. All its particles disappear as soon as its rate is 0 or its actor is hidden, so it suits steady smoke or dust and not bursts.
+
+Unreal 5.8 describes hiding a component as not drawing it, and skipping the simulation of [effects that are not rendered](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/NiagaraSystemVisibilityCullingSettings) as a separate culling setting. PsychoEngine has no such setting. `rate: 0` matches an Unreal 5.9 system whose [Inactive Response](https://dev.epicgames.com/documentation/unreal-engine/system-update-group-reference-for-niagara-effects-in-unreal-engine) is Complete.
 
 ### Interactive XPBD cloth & Verlet hair-strand grooms (`sim_xpbd.wgsl`)
 

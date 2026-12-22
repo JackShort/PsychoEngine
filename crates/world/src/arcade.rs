@@ -620,7 +620,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
     /// Bounded world-space particle emission history (only populated for `space: "world"` emitters).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub emitter_trails:BTreeMap<String,crate::particles::EmitterTrail>,
-    /// Presentation-only births of local emitters. Never serialized, hashed or compared.
+    /// Presentation-only births that the trails above leave out. Never serialized, hashed or compared.
     #[serde(skip)]pub emission:crate::particles::Ledger,
     /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub material_params:BTreeMap<String,[f32;4]>,
@@ -1045,10 +1045,21 @@ impl Arcade{
             }else{
                 (spec.static_pos,spec.static_rot,spec.static_pos,spec.static_rot,spec.base_rate,spec.base_linear_color,spec.config.opacity,true)
             };
-            self.emitter_trails.entry(spec.id.clone()).or_default().record(
-                tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,visible,&spec.config,
-            );
+            // The trail is gameplay state and stops while its actor is hidden. A hidden emitter
+            // keeps emitting, and a destroyed one takes its particles along, so the renderer
+            // follows a copy from the first tick that differs.
+            let trail=self.emitter_trails.entry(spec.id.clone()).or_default();
+            let emitting=trail.samples.first().is_some_and(|s|s.births<trail.total_births);
+            if member&&!visible&&rate>0.||!member&&emitting{self.emission.split(&spec.id,trail)}
+            trail.record(tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,visible,&spec.config);
+            self.emission.world(&spec.id,member.then_some(|trail:&mut crate::particles::EmitterTrail|{
+                trail.record(tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,true,&spec.config)
+            }));
         }
+    }
+    /// The births of a `space:"world"` emitter as the renderer should draw them.
+    pub fn emitter_trail(&self,id:&str)->Option<&crate::particles::EmitterTrail>{
+        self.emission.trail(id).or_else(||self.emitter_trails.get(id))
     }
     pub fn hud(&self)->Value{
         let mut view=self.ui.clone();

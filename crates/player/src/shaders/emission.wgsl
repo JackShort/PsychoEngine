@@ -80,6 +80,8 @@ const SIM_FLAG_ATTR_LOCAL: u32 = 16u;
 const SIM_FLAG_SUB_COLLISION: u32 = 32u;
 const SIM_FLAG_SUB_WATER: u32 = 64u;
 const SIM_FLAG_FLOOR: u32 = 128u;
+// The actor was destroyed: drop the particles it had.
+const SIM_FLAG_CLEAR: u32 = 256u;
 // Longest step in seconds. A longer frame slows the particles down instead.
 const MAX_STEP: f32 = .1;
 const SCENE_LIT: u32 = 8u; // particles.wgsl: added to a sprite type lit by the scene
@@ -499,15 +501,15 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
     let dt=clamp(sim_params.dt_time.x,0.,MAX_STEP);
     let age=st.pos_age.w+dt;
     let life=max(.01,st.vel_life.w);
-    if st.pos_age.w<0.||age>=life{
+    let em_idx=min((st.state_meta.x&(~PARTICLE_SUB_BIT)),max(sim_params.offsets.y,1u)-1u);
+    let em=sim_emitters[em_idx];
+    let flags=em.ribbon_info.w;
+    if st.pos_age.w<0.||age>=life||(flags&SIM_FLAG_CLEAR)!=0u{
         st.pos_age.w=-1.;
         state_out[state_slot]=st;
         sprites[sprite_dst]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
         return;
     }
-    let em_idx=min((st.state_meta.x&(~PARTICLE_SUB_BIT)),max(sim_params.offsets.y,1u)-1u);
-    let em=sim_emitters[em_idx];
-    let flags=em.ribbon_info.w;
     let lit=f32(em.slot_info.w&SCENE_LIT);
     let prev_p=st.pos_age.xyz;
     var vel=st.vel_life.xyz+em.accel_rain.xyz*dt;
@@ -540,7 +542,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
 
     let rel=sat(age/life);
     let fade=smoothstep(0.,.06,rel)*(1.-smoothstep(.45,1.,rel));
-    let alpha=st.color_alpha.a*fade;
+    let alpha=st.color_alpha.a*fade*select(0.,1.,(flags&SIM_FLAG_ENABLED)!=0u);
     atomicAdd(&stats.evaluated,1u);
     if !sprite_visible(pos,r,1.,alpha){
         sprites[sprite_dst]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
@@ -583,7 +585,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     // particles born between two presented frames stay evenly spaced along their path.
     var st=state_in[pid];
     let just_spawned=(st.state_meta.z&PARTICLE_FLAG_BORN)!=0u;
-    if do_reset&&!just_spawned{
+    if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
         st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,life),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
     }
     let dt=select(frame_dt,st.pos_age.w,just_spawned);
@@ -700,7 +702,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
                 vec4u(em_idx|PARTICLE_SUB_BIT,s_rng,0u,sub_slot),
                 vec4f(s_pos,sub_r),
             );
-            if sprite_visible(s_pos,sub_r,1.,1.){
+            if enabled&&sprite_visible(s_pos,sub_r,1.,1.){
                 let seg_h=s_vel*(min(frame_dt,.033)*.5);
                 sprites[spr_idx]=Simulated(
                     vec4f(s_pos,sub_r),

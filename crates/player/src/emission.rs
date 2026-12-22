@@ -21,6 +21,7 @@ const SIM_FLAG_ATTR_LOCAL: u32 = 16;
 const SIM_FLAG_SUB_COLLISION: u32 = 32;
 const SIM_FLAG_SUB_WATER: u32 = 64;
 const SIM_FLAG_FLOOR: u32 = 128;
+const SIM_FLAG_CLEAR: u32 = 256;
 
 /// Marks a state slot the CPU filled with a birth. Mirrors `PARTICLE_FLAG_BORN`.
 const PARTICLE_FLAG_BORN: u32 = 2;
@@ -157,6 +158,10 @@ struct Births {
     next: f64,
     /// Births no recorded step has consumed yet.
     pending: Vec<Pending>,
+    /// `Ledger::life` of the particles held. The next recorded step clears those of an earlier
+    /// life.
+    life: u32,
+    clear: bool,
 }
 /// Where an emitter's births are counted.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -295,6 +300,15 @@ impl Births {
             let old = self.live.len().saturating_sub(self.pending.len());
             self.live.drain(..old);
         }
+        self.pending.clear();
+        self.clear = false;
+    }
+    /// The actor was destroyed. Its particles go with it.
+    fn end(&mut self, life: u32) {
+        self.life = life;
+        self.clear = true;
+        self.live.clear();
+        self.refused.clear();
         self.pending.clear();
     }
 }
@@ -754,7 +768,7 @@ impl Simulation {
             site.enabled = enabled;
             site.trail_samples = 0;
             let trail_opt = if c.space == world::particles::Space::World {
-                state.host().and_then(|g| g.emitter_trails.get(&site.id))
+                state.host().and_then(|g| g.emitter_trail(&site.id))
             } else {
                 None
             };
@@ -763,9 +777,8 @@ impl Simulation {
                 None => (state.presentation(&site.mount.root, alpha), site.mount.direct),
             };
             if let Some(pose) = pose_opt {
-                if trail_opt.is_none() {
-                    site.enabled &= pose.visible;
-                }
+                // Hiding stops the drawing only. The emitter carries on out of sight.
+                site.enabled &= pose.visible;
                 pos = if is_direct {
                     Vec3::from_array(pose.translation)
                 } else {
@@ -964,14 +977,19 @@ impl Simulation {
                 let births = &mut s.births;
                 fresh.clear();
                 let host = state.host();
+                let ended = host.map_or(0, |g| g.emission.life(&s.site.id));
                 if state.tick < births.tick {
                     births.taken = None;
+                    births.life = ended;
+                }
+                if births.life != ended {
+                    births.end(ended);
                 }
                 births.tick = state.tick;
                 let at = world::particles::trail_seconds(state.tick, alpha);
                 let trail = host
                     .filter(|_| c.space == world::particles::Space::World)
-                    .and_then(|g| g.emitter_trails.get(&s.site.id));
+                    .and_then(|g| g.emitter_trail(&s.site.id));
                 if let Some(trail) = trail {
                     births.from_trail(trail, c, at, f64::from(now), &mut fresh);
                 } else {
@@ -1043,6 +1061,9 @@ impl Simulation {
                 let mut flags = 0u32;
                 if s.site.enabled {
                     flags |= SIM_FLAG_ENABLED;
+                }
+                if births.clear {
+                    flags |= SIM_FLAG_CLEAR;
                 }
                 if c.collide_scene.as_ref().is_some_and(|sc| sc.enabled) {
                     flags |= SIM_FLAG_COLLIDE_SCENE;
@@ -1668,8 +1689,9 @@ mod tests {
             out185.len()
         );
 
-        // One-tick pulses give both kernels the same births at any presentation rate.
-        let script = "return {step(f){const t=f.tick,v={emitter:{rate:t===11||t===30?300:0}};return {actors:{mover:v,twin:v}}}}";
+        // One-tick pulses give both kernels the same births at any presentation rate. The second
+        // one is born while its actor is hidden.
+        let script = "return {step(f){const t=f.tick,v={visible:t<20||t>=40,emitter:{rate:t===11||t===30?300:0}};return {actors:{mover:v,twin:v}}}}";
         project.scripts.insert(project.game.rules.clone(), script.into());
         let mut twin = project.scene.entities[1].clone();
         twin.id = "twin".into();
@@ -1690,11 +1712,13 @@ mod tests {
                     run.advance(at as u32 - run.state.tick).unwrap();
                     sim.prepare(&q, &run.state, (at / 60.) as f32, at.fract() as f32, true, 0);
                     let (tick, live) = (run.state.tick, sim.stateful_sites[0].births.live.len());
+                    let shown = sim.packed_stateful[0].ribbon_info[3] & SIM_FLAG_ENABLED != 0;
                     let drawn = sim.analytic_count as usize;
                     let what = format!("{space:?} {hz} Hz tick {tick}");
                     match tick {
-                        13..30 => assert_eq!((drawn, live), (5, 5), "{what}"),
-                        32.. => assert_eq!((drawn, live), (10, 10), "{what}"),
+                        13..20 => assert_eq!((drawn, live, shown), (5, 5, true), "{what}"),
+                        20..40 => assert_eq!((drawn, shown), (0, false), "{what}"),
+                        40.. => assert_eq!((drawn, live, shown), (10, 10, true), "{what}"),
                         _ => {}
                     }
                 }
