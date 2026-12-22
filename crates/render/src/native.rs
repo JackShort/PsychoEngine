@@ -201,6 +201,10 @@ impl Renderer {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
     }
+    /// Destroy the device, as a driver reset would, to test recovery from it.
+    pub fn lose_device(&self) {
+        self.device.destroy();
+    }
     /// Create the device for a window and start compiling the pipelines.
     /// Arguments match `Renderer.connect` on the page, `options` included.
     /// `interface` is a packed interface to draw meanwhile. A backend that
@@ -700,6 +704,10 @@ impl planar::PlanarRenderer {
     pub fn take_handoff(&mut self) -> Option<Handoff> {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
+    }
+    /// Destroy the device, as a driver reset would, to test recovery from it.
+    pub fn lose_device(&self) {
+        self.device.destroy();
     }
     pub fn open(canvas: impl Into<Canvas> + Clone, compact: bool, width: u32, height: u32) -> JsResult<Self> {
         crate::backend::open(|attempt| wait(None, Self::assemble(Some(canvas.clone().into()), compact, width, height, attempt)))

@@ -1721,6 +1721,7 @@ pub struct Runtime {
     level_held: bool,
     pub suspended: bool,
     recoveries: u32,
+    last_loss: Option<std::time::Instant>,
     // Levels.
     levels: Option<Levels>,
     cells: Option<StreamedCellFeed>,
@@ -1873,6 +1874,7 @@ impl Runtime {
             level_held: false,
             suspended: false,
             recoveries: 0,
+            last_loss: None,
             levels: None,
             cells: None,
             level_catalog: Map::new(),
@@ -2214,6 +2216,12 @@ impl Runtime {
         }
         Ok(false)
     }
+    /// Lose the graphics device, for a scripted test of [`Self::recover`].
+    pub fn lose_device(&self) {
+        if let Some(view) = &self.view {
+            both!(view, r => r.lose_device());
+        }
+    }
     /// Present in another output mode: a new surface configuration and
     /// pipelines, so it reconnects as a profile change does.
     pub fn set_output(&mut self, output: &str) -> Res<()> {
@@ -2248,8 +2256,14 @@ impl Runtime {
             r.pretend_memory(mib);
         }
     }
-    /// One retry on a lost device, as on the page. `Ok(false)` is fatal.
+    /// Make a new device after a loss, as on the page. A third loss within
+    /// a minute of the one before is fatal. Losses further apart, such as
+    /// one for each time a laptop sleeps, never add up.
     pub fn recover(&mut self, reason: &str) -> bool {
+        let settled = self.last_loss.is_none_or(|at| at.elapsed().as_secs() >= 60);
+        if settled {
+            self.recoveries = 0;
+        }
         if !(reason.contains("device_lost") || reason.contains("Device was lost"))
             || self.recoveries >= 2
         {
@@ -2257,6 +2271,7 @@ impl Runtime {
             return false;
         }
         self.recoveries += 1;
+        self.last_loss = Some(std::time::Instant::now());
         self.suspended = true;
         match self.connect() {
             Ok(()) => {

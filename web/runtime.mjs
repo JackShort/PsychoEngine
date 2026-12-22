@@ -217,7 +217,7 @@ const virtualPages=new VirtualPages({
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
-let recoveryCount = 0, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
+let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
 const reading = []
 const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
@@ -1162,8 +1162,11 @@ async function recover(e,request){
            return true
        }catch(second){return fatal((second?.unavailable?'device_lost: ':'')+message(second))}
    }
+   // Losses a minute apart, such as one for each sleep, never add up.
+   if (opened && performance.now()-lastLoss>=60000) recoveryCount=0
    if (g && opened && lost && recoveryCount<2){
        recoveryCount++
+       lastLoss=performance.now()
        suspended=true
        checkpoint('recovery')
        send('recovering',{reason,tick:g.tick()})
