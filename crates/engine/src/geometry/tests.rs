@@ -775,3 +775,34 @@ fn mesh_collision_fit_preserves_sections_surfaces_and_uvs_for_queries() -> Resul
     assert!(right[0].uv.is_some());
     Ok(())
 }
+
+#[test]
+fn landscape_operations_paint_cut_and_report_what_they_need() -> Result<()> {
+    let mut p = crate::project::template("blank")?;
+    let error = |r: Result<Value>| r.unwrap_err().to_string();
+    patch(&mut p, "terrain.configure", &json!({"value":{"form":"flat","water":"dry"}}))?;
+    let hole = json!({"value":{"center":[8,0],"size":[4,4]}});
+    assert!(error(patch(&mut p.clone(), "terrain.hole", &hole)).contains("terrain.landscape"));
+    patch(&mut p, "terrain.landscape", &json!({"value":{"spacing":1,"cells":64}}))?;
+    // Sampled between the edits, as a preview does: nothing old may remain.
+    assert!(!p.game.terrain().hole(8., 0.));
+    patch(&mut p, "terrain.hole", &hole)?;
+    assert!(p.game.terrain().hole(8., 0.) && !p.game.terrain().hole(12., 0.));
+    patch(&mut p, "terrain.brush", &json!({"value":{"center":[-8,0],"radius":4,"core":0.5,"add":3}}))?;
+    assert!(p.game.terrain().height(-8., 0.) > 2.9);
+    checked(p.validate())?;
+    let layers = json!({"value":{"spacing":1,"cells":64,"layers":[{"id":"rock","material":"rock","meters":4}]}});
+    assert!(error(patch(&mut p.clone(), "terrain.landscape", &layers)).contains("terrain.surfaces"));
+    assert!(error(patch(&mut p.clone(), "terrain.landscape", &json!({"value":{"cells":48}}))).contains("cells per side"));
+    p.game.terrain.as_mut().unwrap().surfaces = Some(serde_json::from_value(json!({"ground":{"material":"soil","meters":2}}))?);
+    patch(&mut p, "terrain.landscape", &layers)?;
+    let stroke = |layer: &str| json!({"value":{"layer":layer,"points":[[0,0],[10,0]],"radius":3,"core":0.5}});
+    assert!(error(patch(&mut p.clone(), "terrain.paint", &stroke("ice"))).contains("missing layer ice"));
+    patch(&mut p, "terrain.paint", &stroke("rock"))?;
+    assert_eq!(p.game.terrain().landscape.as_ref().unwrap().weights(5., 1.)[0], 1.);
+    // The named surfaces have to exist before the project can be used.
+    assert!(checked(p.validate()).unwrap_err().to_string().contains("terrain surface"));
+    patch(&mut p, "terrain.landscape", &json!({"value":null}))?;
+    assert!(p.game.terrain().landscape.is_none());
+    Ok(())
+}

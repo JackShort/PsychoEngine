@@ -444,17 +444,10 @@ impl Graph {
             {
                 self.edge(&key, &asset(id), "sky source")
             }
-            if let Some(surfaces) = def
-                .terrain
-                .as_ref()
-                .unwrap_or_else(|| p.game.terrain())
-                .surfaces
-                .as_ref()
-            {
-                for id in p.assets.keys() {
-                    for reason in surfaces.users(id) {
-                        self.edge(&key, &asset(id), &reason)
-                    }
+            let ground = def.terrain.as_ref().unwrap_or_else(|| p.game.terrain());
+            for id in p.assets.keys() {
+                for reason in ground.users(id) {
+                    self.edge(&key, &asset(id), &reason)
                 }
             }
         }

@@ -18,7 +18,7 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     let stamped=stamps.iter().map(|s|s.prefab.as_str()).collect::<BTreeSet<_>>();
     out.extend(stamped.into_iter().filter(|k|p.scene.prefabs.get(*k).and_then(|c|c.light.as_ref()?.profile.as_ref()).is_some_and(|q|q.asset==id)).map(|k|format!("prefab:{k}/light")));
     out.extend(world::levels::stream::stamped_visuals(p).into_iter().filter(|(_,v)|v.uses(id)).map(|(k,_)|format!("prefab:{k}/visual")).collect::<BTreeSet<_>>());
-    if let Some(surface)=&p.game.terrain().surfaces{out.extend(surface.users(id))}
+    out.extend(p.game.terrain().users(id));
     out.extend(crate::geometry::collision_users(p,id));
     for kind in ["fonts","images"]{
         if p.ui[kind].as_object().is_some_and(|refs|refs.values().any(|v|v.as_str()==Some(id))){out.push(format!("ui:{kind}"))}
@@ -26,8 +26,8 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     if let Some(v)=p.assets.get(id){if v.format=="prototype"&&v.settings.opt("role").is_some(){out.push(format!("model:{}",v.settings["role"]))}if v.format=="surface"{out.push(format!("material:{}",v.settings["slot"]));}}
     if let Some(c)=world::levels::config(p){
         for (name,level) in &c.scenes{
-            if let Some(surface)=level.terrain.as_ref().and_then(|t|t.surfaces.as_ref()){
-                out.extend(surface.users(id).into_iter().map(|k|format!("level:{name}:{k}")))
+            if let Some(ground)=&level.terrain{
+                out.extend(ground.users(id).into_iter().map(|k|format!("level:{name}:{k}")))
             }
             if level.environment.as_ref().and_then(|e|e.sky.as_ref()).and_then(|s|s.asset.as_deref())==Some(id){
                 out.push(format!("level:{name}:sky"));

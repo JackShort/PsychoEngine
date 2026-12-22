@@ -71,6 +71,7 @@ const RULES:&[(&str,&str,&str)]=&[
  ("emitter.capacity","Reserve GPU emitters and particle slots within game.budgets.particles (unconstrained by default; profile \"web\" uses 128 emitters, 32768 total slots, 8192 per emitter).","component.Emitter"),
  ("emitter.simulation","Check lifetime, spread, collision and presentation bounds. A floor needs downward acceleration.","component.Emitter"),
  ("terrain.surface","Import named surface tiles before setting terrain.surfaces. Cover requires an alpha atlas.","terrain.configure"),
+ ("terrain.landscape","Configure terrain.surfaces.ground before painted layers, keep cells a power of two from 32 to 4096, and give each hole a radius or a size.","terrain.landscape"),
  ("emitter.bounds","Use a supported emitter kind, valid hex color, and a finite non-negative particle rate.","component.Emitter"),
  ("decal.bounds","Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.","component.Decal"),
  ("decal.capacity","Scenes may author any number of decals; the renderer culls to the nearest 256 active GPU decals per frame.","component.Decal"),

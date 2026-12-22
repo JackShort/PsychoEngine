@@ -27,7 +27,7 @@ interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distanc
 type HitRegionShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | {type:"cylinder", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
 interface BoneTransform { translation:Vec3, rotation:Quat, matrix:number[], visible:boolean, socket:boolean }
 interface PosedHitRegion { name:string, bone:string, surface?:string, layer:number, translation:Vec3, rotation:Quat, shape:HitRegionShape }
-interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolean }
+interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolean, hole?:boolean, layers?:{[id:string]:number} }
 interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }
 interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, carryRotation?:boolean, localSpace?:boolean, maxSlides?:number }
 interface Movement { translation:Vec3, rotation?:Quat, displacement:Vec3, grounded:boolean, support:string|null, normal:Vec3, stepped:boolean, blocked:boolean, hits:SceneHit[] }

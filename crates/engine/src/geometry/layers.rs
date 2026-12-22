@@ -289,6 +289,7 @@ pub fn after(p: &mut Project, op: &str, a: &Value, old: Terrain) -> Result<Value
                 work.paths.truncate(pi);
                 work.brushes.extend_from_slice(&t.brushes[bi..]);
                 work.paths.extend_from_slice(&t.paths[pi..]);
+                work.changed();
                 checked(work.validate())?;
                 p.game.terrain = Some(work);
                 save(p, &updated);

@@ -460,16 +460,19 @@ pub fn terrain(p:&Project,a:&Value)->Result<Value>{
     let field=world::plugin::services::static_water_field(p,poses.as_ref().map(|s|&s.physics));
     let seconds=tick as f32/world::HZ as f32;
     let mut rows=Vec::with_capacity(points.len());
+    let limit=t.landscape.as_ref().map_or(256.,|_|world::landscape::REACH);
     for [x,z] in points{
-        ensure!(x.abs()<=256.&&z.abs()<=256.,"samples limited to ±256 m");
+        ensure!(x.abs()<=limit&&z.abs()<=limit,"samples limited to ±{limit} m");
         let pos=Pos::metres(x,z);
         let y=t.height(x,z);let n=t.normal(x,z);
         let water=field.sample(glam::Vec3::new(x,y,z),seconds).map(|v|v.height);
         let depth=water.map_or(0.,|h|(h-y).max(0.));
-        rows.push(json!({"at":[x,z],"height":y,"normal":n.to_array(),"grade":(n.x*n.x+n.z*n.z).sqrt()/n.y,
+        let mut row=json!({"at":[x,z],"height":y,"normal":n.to_array(),"grade":(n.x*n.x+n.z*n.z).sqrt()/n.y,
             "waterDepth":depth,"waterLevel":water,"onPath":t.road(x,z)<1.,
             "terrainClearance":nav.ground.as_ref().filter(|_|pos.inside()).map(|g|g.distance(pos)as f32*0.01),
-            "walkable":nav.valid(pos,(r*100.).round()as i32)}));
+            "walkable":nav.valid(pos,(r*100.).round()as i32)});
+        t.describe(x,z,&mut row);
+        rows.push(row);
     }
     Ok(json!({"form":t.form,"water":t.water,"hydrology":has_ocean,"tick":tick,"samples":rows,"radius":r,"units":"m"}))
 }
