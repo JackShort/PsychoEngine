@@ -8,6 +8,7 @@ use serde::Deserialize;
 mod cinema;
 #[path="survey.rs"]mod survey;
 #[path="display_samples.rs"]mod display_samples;
+#[path="presentation.rs"]mod presentation;
 #[path="graphics.rs"]mod graphics;
 #[path="frame_graph.rs"]mod frame_graph;
 #[path="extensions.rs"]mod extensions;
@@ -632,6 +633,7 @@ impl Targets{
 #[wasm_bindgen]
 pub struct Renderer{
    pub(crate) device:Device,queue:Queue,output:w::Surface<'static>,pub(crate) config:w::SurfaceConfiguration,
+   presentation:presentation::Presentation,
    pub(crate) overlay:Option<crate::ui::Overlay>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
@@ -808,14 +810,6 @@ fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transp
       }
       true
 }
-fn acquire(output:&w::Surface<'static>,device:&Device,config:&w::SurfaceConfiguration)->JsResult<Option<w::SurfaceTexture>>{
-    Ok(Some(match output.get_current_texture(){
-         w::CurrentSurfaceTexture::Success(t)|w::CurrentSurfaceTexture::Suboptimal(t)=>t,
-         w::CurrentSurfaceTexture::Outdated=>{output.configure(device,config);return Ok(None)},
-         w::CurrentSurfaceTexture::Occluded|w::CurrentSurfaceTexture::Timeout=>return Ok(None),
-         _=>return Err(err("device_lost: surface could not be presented")),
-      }))
-}
 impl Renderer{
     pub(crate) fn arm_source(&self)->(&Manifest,[u32;4],u32){
         (&self.steady.world.manifest,self.targets.dimensions(),self.steady.world.model_generation)
@@ -905,6 +899,7 @@ impl Renderer{
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
+         presentation:Default::default(),
          #[cfg(not(target_arch="wasm32"))]capture:None})
    }
    fn background_rows(&mut self,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
@@ -1188,8 +1183,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (n,z,near_opt.is_some()||far_opt.is_some())
       };
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
-      let tex=if offline{None}else{Some(match acquire(&self.output,&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
-      let display=tex.as_ref().map(|tex|tex.texture.create_view(&Default::default()));
+      let tex=if offline{None}else{Some(match self.presentation.acquire(&self.output,&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
+      let display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
       let eye=Vec3::from_array(camera.eye);let focus=Vec3::from_array(camera.target);
       let size=self.targets.dimensions();let width=size[0]as f32;let height=size[1]as f32;
       let dir=(focus-eye).normalize_or(Vec3::NEG_Z);
@@ -1564,16 +1559,16 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          outcome?;
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
-      self.queue.submit([commands.finish()]);
+      let submission=self.queue.submit([commands.finish()]);
       #[cfg(not(target_arch="wasm32"))]
-      if let Some(tex)=&tex{self.record_capture(&tex.texture)}
+      if let Some(tex)=&tex{self.record_capture(tex.texture())}
       #[cfg(target_arch="wasm32")]
-      if let Some(tex)=&tex{self.presented.copy(&self.device,&self.queue,&tex.texture)}
+      if let Some(tex)=&tex{self.presented.copy(&self.device,&self.queue,tex.texture())}
       self.extensions.collect();
       self.journal=journal;
       if let (Some(data),Some(clock))=(sample,&mut self.clock){clock.collect(data)}
       self.light_frame=self.light_frame.saturating_add(1);
-      if let Some(tex)=tex{self.queue.present(tex);}
+      if let Some(tex)=tex{self.presentation.finish(tex,&self.queue,submission)?;}
       self.frames=self.frames.wrapping_add(1);self.last_tick=ticks;self.generation+=1;
       Ok(true)
    }

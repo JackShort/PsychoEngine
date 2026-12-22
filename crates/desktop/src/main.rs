@@ -3,6 +3,7 @@
 mod audio;
 mod bundle;
 mod clipboard;
+mod display;
 mod icon;
 mod input;
 mod journey;
@@ -12,6 +13,7 @@ mod platform;
 mod route;
 mod runtime;
 mod storage;
+mod window_mode;
 use bundle::{Bundle, Res};
 use input::{Pad, RumbleBatch};
 use journey::Journey;
@@ -40,6 +42,8 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --output MODE        auto (default), sdr or hdr. auto presents HDR where
                        the display has it. A --script run defaults to sdr.
   --size WxH           Window size in logical pixels. Default 1280x720.
+  --window-mode MODE   windowed, borderless or fullscreen. Restores the last
+                       settled selection when omitted. F11 or Alt+Enter toggles.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
   --script FILE        Play scripted input, captures and inspections, then exit.
@@ -52,6 +56,7 @@ struct Cli {
     data: Option<PathBuf>,
     profile: Option<String>,
     output: Option<String>,
+    window_mode: Option<String>,
     size: (f64, f64),
     audio: audio::Mode,
     script: Option<PathBuf>,
@@ -59,7 +64,7 @@ struct Cli {
     report: Option<PathBuf>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, output: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
+    let mut cli = Cli { content: None, data: None, profile: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -75,6 +80,13 @@ fn arguments() -> Res<Option<Cli>> {
             "--data" => cli.data = Some(value()?.into()),
             "--profile" => cli.profile = Some(value()?).filter(|p| p == "compact" || p == "standard").ok_or("--profile is compact or standard")?.into(),
             "--output" => cli.output = Some(value()?).filter(|m| matches!(m.as_str(), "auto" | "sdr" | "hdr")).ok_or("--output is auto, sdr or hdr")?.into(),
+            "--window-mode" => {
+                let mode = value()?;
+                if !matches!(mode.as_str(), "windowed" | "borderless" | "fullscreen") {
+                    return Err("--window-mode is windowed, borderless or fullscreen".into());
+                }
+                cli.window_mode = Some(mode);
+            }
             "--size" => {
                 let text = value()?;
                 let size = text.split_once('x').and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)));
@@ -191,6 +203,12 @@ impl Shell {
             Self::Journey(j) => j.inspect(),
         }
     }
+    fn display(&self) -> &display::Display {
+        match self {
+            Self::Platform(p) => &p.display,
+            Self::Journey(j) => &j.display,
+        }
+    }
     fn state(&self) -> (&str, u32) {
         match self {
             Self::Platform(p) => (&p.phase, p.tick),
@@ -253,6 +271,7 @@ struct Live {
     mods: Mods,
     at: [f64; 2],
     held: Vec<i64>,
+    dragging_window: bool,
     composing: bool,
     occluded: bool,
 }
@@ -376,9 +395,9 @@ impl Host {
         let bundle = Bundle::open(&folder)?;
         let mut attributes = Window::default_attributes().with_title("Loading").with_inner_size(LogicalSize::new(self.cli.size.0, self.cli.size.1));
         if self.script.is_some() {
-            // A covered window is given no frames to draw or read back, so
-            // a scripted run stays above the desktop without taking focus.
-            attributes = attributes.with_window_level(winit::window::WindowLevel::AlwaysOnTop).with_active(false);
+            // Automated runs own their input, never the desktop's focus or
+            // stacking order. The same ordinary window can be covered or moved.
+            attributes = attributes.with_active(false);
         }
         let icon = icon::choose(&bundle);
         attributes = icon.attributes(attributes);
@@ -389,10 +408,11 @@ impl Host {
             audio: self.cli.audio.clone(),
             profile: self.cli.profile.clone(),
             output: self.cli.output.clone(),
+            window_mode: self.cli.window_mode.clone(),
             scripted: self.cli.script.is_some(),
         };
         let shell = Shell::open(bundle, window.clone(), options)?;
-        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], composing: false, occluded: false })
+        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false })
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -440,6 +460,7 @@ impl Host {
                 Some((b["x"].as_f64()? + b["width"].as_f64()? / 2., b["y"].as_f64()? + b["height"].as_f64()? / 2.))
             };
             let ready = wait["frames"].as_u64().is_none_or(|n| script.frames >= n)
+                && wait["windowMode"].as_str().is_none_or(|wanted| live.shell.display().settled_at(wanted))
                 && wait["node"].as_str().is_none_or(|id| node(live, id).is_some())
                 && wait["ms"].as_f64().is_none_or(|ms| script.since.elapsed().as_secs_f64() * 1000. >= ms)
                 && wait["phase"].as_str().is_none_or(|p| p == phase)
@@ -645,6 +666,19 @@ impl ApplicationHandler for Host {
             WindowEvent::MouseInput { state, button: b, .. } => {
                 let b = button(b);
                 let down = state == ElementState::Pressed;
+                // Ask the OS while its original press is current. AppKit
+                // can consume the release during the modal drag operation.
+                if b == 0 && std::mem::take(&mut live.dragging_window) && !down {
+                    return;
+                }
+                if down && b == 0 && mods.alt && !mods.control && !mods.meta
+                    && live.held.is_empty() && live.shell.display().can_drag()
+                    && matches!(live.shell.state().0, "menu" | "paused" | "result")
+                    && live.window.drag_window().is_ok()
+                {
+                    live.dragging_window = true;
+                    return;
+                }
                 live.held.retain(|h| *h != b);
                 if down {
                     live.held.push(b);
@@ -675,6 +709,7 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Focused(focused) => {
                 live.held.clear();
+                live.dragging_window = false;
                 live.shell.focus(focused);
             }
             WindowEvent::Occluded(occluded) => {
@@ -731,7 +766,15 @@ fn run() -> Res<()> {
         return route::play(cli.content.as_deref(), route, report);
     }
     let script = cli.script.as_deref().map(Script::load).transpose()?;
-    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    let mut builder = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    if script.is_some() {
+        // Winit otherwise activates the whole application even when the
+        // window explicitly requests an inactive launch.
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = builder.build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;

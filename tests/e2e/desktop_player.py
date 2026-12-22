@@ -327,6 +327,10 @@ def windowed(p, folder, binary):
                    expect={"digest": restored["digest"]})
     assert p.call("route.play", build=p.build, route=resumed, requestKey="resumed")["verdict"] == "pass"
     menu, play, paused, played = read("menu.json"), read("play.json"), read("paused.json"), read("played.json")
+    display = menu["display"]
+    assert display["windowMode"] == "windowed" and "windowed" in display["windowModes"], display
+    assert not display["windowPending"] and not display["windowError"], display
+    assert all(s["input"]["cursor"]["simulated"] for s in (menu, play, paused))
     assert menu["phase"] == "menu" and menu["ui"]["backend"] == "wgpu" and not menu["errors"], menu["errors"]
     assert play["phase"] == "playing" and paused["phase"] == "paused" and not paused["errors"], paused["errors"]
     assert (work/"menu.png").stat().st_size > 2000 and (work/"play.png").stat().st_size > 2000

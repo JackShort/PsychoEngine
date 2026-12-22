@@ -6,6 +6,7 @@ use crate::audio::{
     mixer::{Library, Mixer, Prefs, audio_config},
 };
 use crate::bundle::{Bundle, Res};
+use crate::display::{self, Display};
 use crate::input::{ActionQueue, Binding, Haptics, Pad, PadHub, round3};
 use crate::pacing::{Cadence, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
@@ -34,7 +35,9 @@ pub struct Mods {
 
 /// What the page asks of pointer lock, on a window.
 pub struct Cursor {
-    window: Arc<Window>,
+    // Scripted input owns a virtual pointer. A real grab on macOS can
+    // disconnect the desktop cursor from the mouse even without focus.
+    window: Option<Arc<Window>>,
     mode: String,
     pub active: bool,
     pub locked: bool,
@@ -42,16 +45,18 @@ pub struct Cursor {
     attempts: u32,
 }
 impl Cursor {
-    fn new(window: Arc<Window>) -> Self {
+    fn new(window: Option<Arc<Window>>) -> Self {
         Self { window, mode: "visible".into(), active: false, locked: false, error: None, attempts: 0 }
     }
     fn read(&self) -> Value {
         let actual = if self.locked { "captured" } else if self.active && self.mode != "visible" { "hidden" } else { "visible" };
-        json!({"mode":self.mode,"actual":actual,"supported":true,"locked":self.locked,"pending":false,"error":self.error,"attempts":self.attempts})
+        json!({"mode":self.mode,"actual":actual,"supported":true,"simulated":self.window.is_none(),"locked":self.locked,"pending":false,"error":self.error,"attempts":self.attempts})
     }
     fn unlock(&mut self) {
         if self.locked {
-            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            if let Some(window) = &self.window {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+            }
             self.locked = false;
         }
     }
@@ -71,8 +76,8 @@ impl Cursor {
     }
     pub fn release(&mut self) {
         self.unlock();
-        if self.active {
-            self.window.set_cursor_visible(true);
+        if let (Some(window), true) = (&self.window, self.active) {
+            window.set_cursor_visible(true);
         }
         self.active = false;
     }
@@ -84,19 +89,60 @@ impl Cursor {
             return;
         }
         self.active = true;
-        self.window.set_cursor_visible(self.mode == "visible");
+        if let Some(window) = &self.window {
+            window.set_cursor_visible(self.mode == "visible");
+        }
         if self.mode != "captured" || self.locked || self.error.is_some() {
             return;
         }
         self.attempts += 1;
+        let Some(window) = &self.window else {
+            self.locked = true;
+            return;
+        };
         // Not every desktop can hold the pointer still. Keeping it inside
         // the window still gives relative motion.
-        let held = self.window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+        let held = window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
         match held {
             Ok(()) => self.locked = true,
             Err(e) => self.error = Some(e.to_string()),
         }
     }
+}
+
+#[test]
+fn scripted_capture_tracks_focus_without_grabbing_the_desktop() {
+    let mut cursor = Cursor::new(None);
+    assert!(cursor.set("captured"));
+    assert_eq!(cursor.read()["simulated"], true);
+    assert_eq!(cursor.read()["actual"], "visible");
+    cursor.sync(true);
+    cursor.sync(true);
+    assert!(cursor.locked);
+    assert_eq!(cursor.read()["actual"], "captured");
+    assert_eq!(cursor.attempts, 1);
+    cursor.sync(false);
+    assert!(!cursor.locked && !cursor.active);
+    assert_eq!(cursor.read()["actual"], "visible");
+    cursor.sync(true);
+    assert!(cursor.locked);
+    assert_eq!(cursor.attempts, 2);
+    cursor.release();
+    assert_eq!(cursor.read()["actual"], "visible");
+}
+
+#[test]
+fn scripted_cursor_changes_mode_during_play_without_a_window() {
+    let mut cursor = Cursor::new(None);
+    cursor.sync(true);
+    assert!(cursor.set("captured"));
+    assert!(cursor.locked);
+    assert!(cursor.set("hidden"));
+    assert!(!cursor.locked);
+    assert_eq!(cursor.read()["actual"], "hidden");
+    assert!(cursor.set("visible"));
+    assert_eq!(cursor.read()["actual"], "visible");
+    assert_eq!(cursor.attempts, 1);
 }
 
 enum Op {
@@ -170,6 +216,7 @@ pub struct Options {
     pub profile: Option<String>,
     /// `--output`: auto, sdr or hdr.
     pub output: Option<String>,
+    pub window_mode: Option<String>,
     /// A `--script` run, whose captures must not depend on the display.
     pub scripted: bool,
 }
@@ -191,6 +238,7 @@ impl Options {
 pub struct Platform {
     pub runtime: Runtime,
     window: Arc<Window>,
+    pub display: Display,
     store: Store,
     data: PathBuf,
     build: String,
@@ -315,7 +363,7 @@ impl Platform {
         let view = measure(&window, compact, resolution.scale);
         let library = Library::new(&bundle);
         let size = Size { ..view.size };
-        let (mut runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, &mut progress)?;
+        let (mut runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, options.scripted, &mut progress)?;
         let loading = runtime.startup.as_ref().is_some_and(|s| s.waiting());
         let game = world.game;
         let presentation = if world.presentation.is_object() { world.presentation } else { json!({}) };
@@ -351,7 +399,7 @@ impl Platform {
         let mixer = Mixer::new(config, prefs.clone(), output.engine.clone(), library, &game["play"]["plugins"]);
         let cursor_default = controls["cursor"].as_str().unwrap_or("visible").to_string();
         let cursor_preference = store.get(&format!("game.{game_id}.cursor-v1"));
-        let mut cursor = Cursor::new(window.clone());
+        let mut cursor = Cursor::new((!options.scripted).then(|| window.clone()));
         if !cursor.set(cursor_preference.as_deref().unwrap_or(&cursor_default)) {
             cursor.set(&cursor_default);
         }
@@ -361,6 +409,7 @@ impl Platform {
         hub.configure(&controls["players"], &mut ActionQueue::default());
         Ok(Self {
             runtime,
+            display: Display::new(window.clone(), &store, options.window_mode.as_deref(), !options.scripted || options.data.is_some()),
             store,
             data,
             build,
@@ -470,7 +519,7 @@ impl Platform {
         sample(&mut self.errors, reason.into(), 24);
     }
     fn in_game(&self) -> bool {
-        self.ready && self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]) && !truthy(&self.feedback["editing"]) && !self.binding_state.get("listening").is_some_and(truthy)
+        self.ready && self.phase == "playing" && !self.display.pending() && self.focused && !self.hidden && !truthy(&self.feedback["modal"]) && !truthy(&self.feedback["editing"]) && !self.binding_state.get("listening").is_some_and(truthy)
     }
     fn cursor_sync(&mut self) {
         let active = self.in_game();
@@ -663,6 +712,10 @@ impl Platform {
                 }
                 self.mixer.prefs = Prefs(self.prefs.clone());
                 self.mixer.settings();
+            }
+            "windowMode" => {
+                self.display.request(d["mode"].as_str().unwrap_or_default());
+                self.cursor_sync();
             }
             "frameLimit" => {
                 if self.cadence.configure(&d["hz"], self.current_frame() as u32) {
@@ -973,6 +1026,15 @@ impl Platform {
         }
         let editing = truthy(&self.feedback["editing"]);
         let listening = self.binding_state.get("listening").filter(|v| truthy(v)).cloned();
+        if !editing && listening.is_none() && display::shortcut(code, mods)
+            && !self.axes.iter().any(|binding| binding.keys.iter().any(|key| key == code))
+        {
+            if !repeat && self.phase != "loading" {
+                self.display.toggle();
+                self.cursor_sync();
+            }
+            return;
+        }
         if editing && !self.last_editor.is_empty() && listening.is_none() {
             let chord = mods.meta || mods.control;
             let select = chord && !mods.alt && code == "KeyA";
@@ -1338,6 +1400,12 @@ impl Platform {
     }
     /// One display callback. Draws when the pacing policy says a frame is due.
     pub fn frame(&mut self, time: f64) -> Res<bool> {
+        if self.display.update() {
+            self.last_pointer = None;
+            self.cut = true;
+            self.resized();
+            self.cursor_sync();
+        }
         let scan = time - self.last_display;
         self.last_display = time;
         self.cadence.callback(scan);
@@ -1400,6 +1468,9 @@ impl Platform {
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
             "persistence":self.persistence,"touch":false});
+        if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
+            display.extend(fields);
+        }
         if let Some(startup) = loading {
             model["loading"] = startup.progress();
         }
@@ -1541,8 +1612,8 @@ impl Platform {
             "levels":self.last_input,"dropped":self.input.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
         let output = self.output.state.clone();
         let mut report = json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,
-            "errors":self.errors,"failure":null,"persistence":self.persistence,
-            "metrics":{"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics,
+            "display":self.display.inspect(&self.window),"errors":self.errors,"failure":null,"persistence":self.persistence,
+            "metrics":{"occludedFrames":self.runtime.occluded_frames(),"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics,
                 "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
             "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":self.semantics},

@@ -1528,6 +1528,9 @@ pub struct Runtime {
     /// Display output requested of the renderer: auto, sdr or hdr.
     pub output: String,
     size: Size,
+    // Only a --script test may advance behind another app. `scripted`
+    // below describes the game's simulation and is independent of this.
+    render_when_occluded: bool,
     scripted: bool,
     // Simulation pacing.
     carry: f64,
@@ -1600,6 +1603,12 @@ fn lenses(entities: &Value) -> Vec<(String, Value)> {
 }
 
 impl Runtime {
+    /// Completed scripted frames drawn on a private target since the last
+    /// renderer creation, for distinguishing these from live presentations.
+    pub fn occluded_frames(&self) -> u32 {
+        self.view.as_ref().map_or(0, |v| both!(v, r => r.occluded_frame_count()))
+    }
+
     /// Read and verify the opening files, create the game and its renderer.
     pub fn start(
         bundle: Bundle,
@@ -1607,6 +1616,7 @@ impl Runtime {
         compact: bool,
         size: Size,
         output: &str,
+        render_when_occluded: bool,
         mut progress: impl FnMut(f64, &str),
     ) -> Res<(Self, World)> {
         let manifest = &bundle.manifest;
@@ -1655,6 +1665,7 @@ impl Runtime {
             compact,
             output: output.to_string(),
             size,
+            render_when_occluded,
             scripted: !source["game"]["play"].is_null(),
             source,
             game,
@@ -1872,6 +1883,7 @@ impl Runtime {
                 Some(serde_json::json!({"output": self.output}).to_string()),
             )?)
         };
+        both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {
             next.interface_load(pack)?;
             // A host drawing just the scene never submitted a UI model.

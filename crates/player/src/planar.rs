@@ -10,6 +10,7 @@ pub struct PlanarRenderer {
     pub(crate) device: Device,
     pub(super) queue: Queue,
     output: w::Surface<'static>,
+    pub(super) presentation: presentation::Presentation,
     pub(crate) config: w::SurfaceConfiguration,
     pub(crate) overlay: Option<Overlay>,
     device_info: Value,
@@ -68,6 +69,7 @@ impl PlanarRenderer {
             clock,
             fault,
             depth,
+            presentation: Default::default(),
             overlay: None,
             frames: 0,
             presented: false,
@@ -133,10 +135,10 @@ impl PlanarRenderer {
             return Err(err(reason));
         }
         let args: Options = world::parse_json(options).map_err(err)?;
-        let Some(tex) = acquire(&self.output, &self.device, &self.config)? else {
+        let Some(tex) = self.presentation.acquire(&self.output, &self.device, &self.config)? else {
             return Ok(false);
         };
-        let view = tex.texture.create_view(&Default::default());
+        let view = tex.texture().create_view(&Default::default());
         let ui = self
             .overlay
             .as_mut()
@@ -161,13 +163,13 @@ impl PlanarRenderer {
             .clock
             .as_mut()
             .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1, 1 << 10));
-        self.queue.submit([commands.finish()]);
+        let submission = self.queue.submit([commands.finish()]);
         #[cfg(not(target_arch = "wasm32"))]
-        self.record_capture(&tex.texture);
+        self.record_capture(tex.texture());
         if let (Some(data), Some(clock)) = (sample, &mut self.clock) {
             clock.collect(data)
         }
-        self.queue.present(tex);
+        self.presentation.finish(tex, &self.queue, submission)?;
         self.presented = true;
         self.frames = self.frames.wrapping_add(1);
         self.last_tick = game.run.state.tick;

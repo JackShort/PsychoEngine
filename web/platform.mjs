@@ -170,11 +170,46 @@ function resetInput(){
 function bind(mapping){
    controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
 }
-function route(event){
+// Keep the trusted DOM gesture on the main thread. A command returned by the
+// worker can use that activation only in the frame that routed the gesture.
+const windowGestures=new WeakSet()
+let windowPending=false,windowError=null
+function windowDisplay(){
+  const root=document.documentElement,active=document.fullscreenElement
+  const fullscreen=!!active&&active===root
+  const enabled=!active&&document.fullscreenEnabled&&typeof root?.requestFullscreen==='function'
+  const available=(fullscreen||enabled)&&typeof document.exitFullscreen==='function'
+  return {windowMode:fullscreen?'fullscreen':'windowed',windowModes:available?['windowed','fullscreen']:['windowed'],
+          windowPending,windowError}
+}
+async function setWindowMode(mode,list){
+  if(windowPending)return
+  const {windowMode,windowModes}=windowDisplay()
+  if(!windowModes.includes(mode)){windowError='Window mode unavailable';return}
+  windowError=null
+  if(mode===windowMode)return
+  if(!list?.some(event=>windowGestures.delete(event))||navigator.userActivation?.isActive===false||document.hidden||!focused){
+    windowError='Use a click or key press'
+    return
+  }
+  windowPending=true
+  try{
+    // Request the whole game, including the accessibility mirror and editor.
+    if(mode==='fullscreen')await document.documentElement.requestFullscreen()
+    else await document.exitFullscreen()
+  }catch{
+    windowError='Fullscreen request denied'
+  }finally{
+    windowPending=false
+  }
+}
+function route(event,gesture){
   if(!ready||(startupGate&&!playable))return
   if(events.length>=100){if(event.type==='pointermove')return;events.shift()}
   if(event.type==='pointermove'&&events.at(-1)?.type==='pointermove'&&events.at(-1).id===event.id)events.pop()
-  events.push({source:'device',...event})
+  const routed={source:'device',...event}
+  if(gesture?.isTrusted)windowGestures.add(routed)
+  events.push(routed)
 }
 function change(next){
   if(phase!==next){if(next!=='playing'){cursor.release();haptics.stop()}
@@ -261,7 +296,7 @@ function accessibility(packet){
                const cur=semantics.find(s=>s.id===el.dataset.node)
                if(cur&&(cur.xr==='enter'||xrTriggerNodes.has(cur.id)))enterXR().catch(()=>{})
              }
-             route({type:'activate',node:el.dataset.node,source:'accessibility'})
+             route({type:'activate',node:el.dataset.node,source:'accessibility'},ev)
            })
          }
        }
@@ -365,7 +400,7 @@ function importRecording(replay){
   }
   picker.click()
 }
-function command(c){
+function command(c,list){
   if(c.kind==='input'){pending[c.name]=c.value;pendingCount++;return}
   if(c.kind==='event'){(pending.uiEvents||=[]).push(c.event);pendingCount++;return}
   if(c.kind!=='platform')return
@@ -380,6 +415,7 @@ function command(c){
     case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});break
     case 'speed':speed=Math.min(2,Math.max(.1,+d.rate||1));break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();break
+    case 'windowMode':setWindowMode(d.mode,list);break
     case 'frameLimit':
       if(cadence.configure(d.hz,currentFrame())){
         try{localStorage.setItem('game.renderer.cadence',String(d.hz))}catch{}
@@ -555,7 +591,7 @@ function actions(){
      // The typed character lets a select or list find an entry by name
      // on any keyboard layout.
      else route({type:'key',key:e.code,shift:e.shiftKey,alt:e.altKey||undefined,
-       text:!feedback.editing&&e.key.length===1&&e.key!==' '?e.key:undefined})
+       text:!feedback.editing&&e.key.length===1&&e.key!==' '?e.key:undefined},e.code==='Escape'?null:e)
   })
   addEventListener('keyup',e=>{
      const mapped=axes.find(b=>b.keys.includes(e.code))
@@ -628,7 +664,8 @@ function actions(){
      }else if(device!=='touch'&&type==='pointermove'&&inGame()&&controls.look)look(e)
      if(type==='pointercancel')resetInput()
      if(type==='pointerup'){fingers.delete(e.pointerId);consumeXrGesture(e)}
-     route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks})
+     route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks},
+       type==='pointerup'&&button===0?e:null)
   }
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
   addEventListener('blur',()=>{
@@ -640,6 +677,9 @@ function actions(){
   addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});pads.drop(e.gamepad?.index,input)})
   addEventListener('gamepadconnected',e=>device({kind:'connect',source:'pad',owner:'platform',index:e.gamepad?.index}))
   watchViewport(()=>{resetPresentation();view=size()})
+  document.addEventListener('fullscreenchange',()=>{
+    windowError=null;cut=true;resetPresentation();view=size()
+  })
   addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
@@ -669,7 +709,7 @@ function feedbackReceived(packet,list){
        if(event.type==='pointerup'||!packet.input?.[i])input.set(key,b,event.type==='pointerdown')
      }
    }
-   if(phase!=='loading')for(const c of packet.commands||[])command(c)
+   if(phase!=='loading')for(const c of packet.commands||[])command(c,list)
    cursorSync()
 }
 function receive({data:d}){
@@ -892,7 +932,7 @@ function step(time,eyes){
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),display:{profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+    cursor:cursor.read(),display:{...windowDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
  const shape=eyes?headsetShape(eyes.size):view
  const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
@@ -960,6 +1000,7 @@ export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
+    display:windowDisplay(),
     ...(startupGate&&{startup:{...startupGate.status}}),
     persistence,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'||phase==='loading'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,

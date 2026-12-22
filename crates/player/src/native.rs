@@ -184,6 +184,15 @@ fn read_presented(device: &Device, capture: &mut Option<Capture>) -> JsResult<Op
 }
 
 impl Renderer {
+    /// Let scripted playback draw and capture while the window is covered.
+    /// Disabled by default. A successful draw then includes offscreen frames.
+    pub fn set_render_when_occluded(&mut self, enabled: bool) {
+        self.presentation.set_render_when_occluded(enabled);
+    }
+    /// Completed offscreen draws since this renderer was opened.
+    pub fn occluded_frame_count(&self) -> u32 {
+        self.presentation.occluded_frames
+    }
     /// Create the device, pipelines and resident world for a window.
     /// Arguments match `Renderer.connect` on the page, `options` included.
     #[allow(clippy::too_many_arguments)]
@@ -277,6 +286,14 @@ impl Renderer {
 }
 
 impl planar::PlanarRenderer {
+    /// Same scripted playback opt-in as [`Renderer::set_render_when_occluded`].
+    pub fn set_render_when_occluded(&mut self, enabled: bool) {
+        self.presentation.set_render_when_occluded(enabled);
+    }
+    /// Completed offscreen draws since this renderer was opened.
+    pub fn occluded_frame_count(&self) -> u32 {
+        self.presentation.occluded_frames
+    }
     pub fn open(canvas: impl Into<Canvas>, compact: bool, width: u32, height: u32) -> JsResult<Self> {
         wait(None, Self::assemble(canvas.into(), compact, width, height))
     }

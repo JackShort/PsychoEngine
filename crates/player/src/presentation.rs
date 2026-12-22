@@ -1,0 +1,204 @@
+//! Shared spatial and planar display targets. Always try the real window
+//! first, including on the first draw after a period of occlusion.
+use super::{Device, JsResult, Queue, err, w};
+
+#[derive(Default)]
+pub(super) struct Presentation {
+    #[cfg(not(target_arch = "wasm32"))]
+    covered: Covered,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) occluded_frames: u32,
+}
+
+pub(super) enum DisplayFrame {
+    Window(w::SurfaceTexture),
+    #[cfg(not(target_arch = "wasm32"))]
+    Covered(w::Texture),
+}
+
+impl DisplayFrame {
+    pub(super) fn texture(&self) -> &w::Texture {
+        match self {
+            Self::Window(frame) => &frame.texture,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Covered(texture) => texture,
+        }
+    }
+}
+
+impl Presentation {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_render_when_occluded(&mut self, enabled: bool) {
+        if !enabled && self.covered.enabled {
+            self.covered = Covered::default();
+        }
+        self.covered.enabled = enabled;
+    }
+
+    pub(super) fn acquire(
+        &mut self,
+        output: &w::Surface<'static>,
+        device: &Device,
+        config: &w::SurfaceConfiguration,
+    ) -> JsResult<Option<DisplayFrame>> {
+        use w::CurrentSurfaceTexture::*;
+        let current = output.get_current_texture();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.covered.accepts(&current) {
+            return self.covered.acquire(device, config);
+        }
+        match current {
+            Success(frame) | Suboptimal(frame) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.covered.enabled {
+                    self.covered.texture = None;
+                }
+                Ok(Some(DisplayFrame::Window(frame)))
+            }
+            Outdated => {
+                output.configure(device, config);
+                Ok(None)
+            }
+            Occluded | Timeout => Ok(None),
+            _ => Err(err("device_lost: surface could not be presented")),
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        frame: DisplayFrame,
+        queue: &Queue,
+        _submission: Option<w::SubmissionIndex>,
+    ) -> JsResult<()> {
+        match frame {
+            DisplayFrame::Window(surface) => queue.present(surface),
+            #[cfg(not(target_arch = "wasm32"))]
+            DisplayFrame::Covered(_) => {
+                let submission = _submission
+                    .ok_or_else(|| err("device_lost: occluded frame submission failed"))?;
+                self.covered.in_flight.push_back(submission);
+                self.occluded_frames = self.occluded_frames.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Covered {
+    enabled: bool,
+    texture: Option<w::Texture>,
+    in_flight: std::collections::VecDeque<w::SubmissionIndex>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Covered {
+    fn accepts(&self, current: &w::CurrentSurfaceTexture) -> bool {
+        self.enabled && matches!(current, w::CurrentSurfaceTexture::Occluded)
+    }
+
+    fn acquire(
+        &mut self,
+        device: &Device,
+        config: &w::SurfaceConfiguration,
+    ) -> JsResult<Option<DisplayFrame>> {
+        // With no swapchain to throttle submissions, preserve its limit on
+        // frames in flight. Desktop cadence still determines when to draw.
+        if self.in_flight.len() >= config.desired_maximum_frame_latency.max(1) as usize {
+            match device.poll(w::PollType::Wait {
+                submission_index: self.in_flight.front().cloned(),
+                timeout: Some(std::time::Duration::from_secs(1)),
+            }) {
+                Ok(_) => {
+                    self.in_flight.pop_front();
+                }
+                Err(w::PollError::Timeout) => return Ok(None),
+                Err(reason) => return Err(err(reason)),
+            }
+        }
+        let desc = Self::descriptor(config);
+        if self.texture.as_ref().is_some_and(|tex| {
+            tex.size() != desc.size || tex.format() != desc.format || tex.usage() != desc.usage
+        }) {
+            self.texture = None;
+        }
+        let texture = self
+            .texture
+            .get_or_insert_with(|| device.create_texture(&desc));
+        Ok(Some(DisplayFrame::Covered(texture.clone())))
+    }
+
+    fn descriptor(config: &w::SurfaceConfiguration) -> w::TextureDescriptor<'_> {
+        w::TextureDescriptor {
+            label: Some("occluded scripted display"),
+            size: w::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: config.format,
+            usage: config.usage,
+            view_formats: &config.view_formats,
+            texture_binding_view_dimension: None,
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_requires_explicit_opt_in_and_occlusion() {
+        use w::CurrentSurfaceTexture::*;
+        let mut presentation = Presentation::default();
+        assert!(!presentation.covered.accepts(&Occluded));
+        presentation.set_render_when_occluded(true);
+        assert!(presentation.covered.accepts(&Occluded));
+        for current in [Timeout, Outdated, Lost, Validation] {
+            assert!(!presentation.covered.accepts(&current));
+        }
+        presentation.set_render_when_occluded(false);
+        assert!(!presentation.covered.accepts(&Occluded));
+        assert_eq!(presentation.occluded_frames, 0);
+    }
+
+    #[test]
+    fn covered_display_matches_resized_sdr_and_hdr_capture_targets() {
+        let mut config = w::SurfaceConfiguration {
+            width: 1279,
+            height: 719,
+            format: w::TextureFormat::Bgra8Unorm,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+            view_formats: vec![],
+            color_space: w::SurfaceColorSpace::Auto,
+            present_mode: w::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: w::CompositeAlphaMode::Auto,
+        };
+        let sdr = Covered::descriptor(&config);
+        assert_eq!((sdr.size.width, sdr.size.height), (1279, 719));
+        assert_eq!(sdr.format, w::TextureFormat::Bgra8Unorm);
+        assert_eq!(sdr.usage, config.usage);
+        assert_eq!(
+            (
+                sdr.sample_count,
+                sdr.mip_level_count,
+                sdr.size.depth_or_array_layers
+            ),
+            (1, 1, 1)
+        );
+        config.width = 2048;
+        config.height = 1080;
+        config.format = w::TextureFormat::Rgba16Float;
+        config.color_space = w::SurfaceColorSpace::ExtendedSrgbLinear;
+        let hdr = Covered::descriptor(&config);
+        assert_eq!((hdr.size.width, hdr.size.height), (2048, 1080));
+        assert_eq!(hdr.format, w::TextureFormat::Rgba16Float);
+        assert_eq!(hdr.usage, config.usage);
+    }
+}

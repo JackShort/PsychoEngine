@@ -12,6 +12,7 @@ use crate::storage::Store;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use winit::window::Window;
+use crate::display::{self, Display};
 
 #[derive(Clone, Copy)]
 struct Orbit {
@@ -32,6 +33,7 @@ struct Drag {
 pub struct Journey {
     pub runtime: Runtime,
     window: Arc<Window>,
+    pub display: Display,
     store: Store,
     compact: bool,
     game: Value,
@@ -77,7 +79,7 @@ impl Journey {
             _ => logical < 700. || std::thread::available_parallelism().map_or(8, |n| n.get()) <= 4,
         };
         let size = measure(&window, compact);
-        let (runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, &mut progress)?;
+        let (runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, options.scripted, &mut progress)?;
         let position = &world.initial["journey"]["position"];
         let start = Orbit { x: position[0].as_f64().unwrap_or(0.), z: position[1].as_f64().unwrap_or(0.), yaw: 0., pitch: 0.5, lift: 1.13, r: 9.7 };
         // The page starts muted until a click because a browser asks for a
@@ -87,6 +89,7 @@ impl Journey {
         Ok(Self {
             terrain: runtime.game.terrain(),
             runtime,
+            display: Display::new(window.clone(), &store, options.window_mode.as_deref(), !options.scripted || options.data.is_some()),
             window,
             store,
             compact,
@@ -265,6 +268,12 @@ impl Journey {
     pub fn key(&mut self, code: &str, down: bool, repeat: bool, mods: Mods, typed: Option<&str>) {
         if !down {
             self.keys.remove(code);
+            return;
+        }
+        if display::shortcut(code, mods) {
+            if !repeat {
+                self.display.toggle();
+            }
             return;
         }
         if mods.control || mods.alt || mods.meta {
@@ -486,6 +495,9 @@ impl Journey {
         }
     }
     pub fn frame(&mut self, time: f64) -> Res<bool> {
+        if self.display.update() {
+            self.resized();
+        }
         self.sound.output.pump();
         if self.hidden {
             return Ok(false);
@@ -545,7 +557,7 @@ impl Journey {
     pub fn inspect(&mut self) -> Value {
         json!({"game":self.game["id"],"build":self.runtime.bundle.build(),"shell":"journey","phase":self.mode,"tick":self.tick,"hud":self.hud,
             "errors":self.errors,"title":self.title,"simulation":self.simulation,"camera":{"yaw":self.current.yaw,"pitch":self.current.pitch,"r":self.current.r},
-            "metrics":{"frames":self.sequence},"audio":self.sound.inspect(),"digest":self.runtime.game.digest()})
+            "display":self.display.inspect(&self.window),"metrics":{"occludedFrames":self.runtime.occluded_frames(),"frames":self.sequence},"audio":self.sound.inspect(),"digest":self.runtime.game.digest()})
     }
 }
 const FOV: f64 = 49.;

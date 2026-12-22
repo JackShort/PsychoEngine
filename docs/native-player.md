@@ -176,6 +176,7 @@ psychoengine-player [content] [options]
   --data DIR           Keep saves and preferences in DIR.
   --profile NAME       compact or standard.
   --size WxH           Window size in logical pixels. Default 1280x720.
+  --window-mode MODE   windowed, borderless or fullscreen.
   --output MODE        auto, sdr or hdr. Default auto, or sdr with --script.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
@@ -188,6 +189,20 @@ psychoengine-player [content] [options]
 The exit status is zero after a normal close and non-zero with a message on standard error otherwise.
 
 `--output` chooses between an SDR window and one with [HDR output](hdr-output.md). Without it the player uses the stored preference `game.renderer.output`, else `auto`, which presents HDR where the display reports a high range. A `--script` run uses `sdr` unless `--output` is given. A scripted capture of an HDR frame clips at white in its PNG and writes `<name>.hdr.json` beside it.
+
+### Moving the window and switching modes
+
+In **Windowed**, drag the title bar or resize an edge. If the game captures the mouse, press Escape to pause first. Alt-drag (Option-drag on Mac) with the left button anywhere in a menu, pause or result screen to move the window from its content area.
+
+Press **F11** or **Alt+Enter** to toggle between a window and fullscreen. The shell leaves bound keys, text editing and binding prompts alone. A game can also offer a [window mode control](portable-ui.md#window-modes).
+
+| Mode | Desktop behavior |
+| --- | --- |
+| `windowed` | A resizable window with a title bar. Returning to it restores the previous size and position on the same display. |
+| `borderless` | Windowed fullscreen covers the display on the current desktop. |
+| `fullscreen` | A native fullscreen Space on Mac. Windows and X11 use an exclusive mode matching the current desktop resolution and refresh rate when available. |
+
+Where the host only supports composited fullscreen, including Wayland, the shortcut uses borderless. The player saves the last successful change for the game under `game.renderer.windowMode`. The default is windowed. Use `--window-mode windowed` to recover from an unsuitable preference. A `--script` run ignores the saved mode and leaves it alone unless given its own `--data` directory.
 
 ## Checking parity
 
@@ -229,11 +244,11 @@ The same thing by hand, for an exported game:
 
 ### Scripted runs
 
-`--script FILE` takes a JSON array of steps and exits after the last one. While a script runs, the player ignores the real keyboard, mouse, focus and visibility, and keeps its window above others without taking focus, so a run is the same on a machine that is in use. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
+`--script FILE` takes a JSON array of steps and exits after the last one. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
 
 | Step | Effect |
 | --- | --- |
-| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. |
+| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change. |
 | `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers. |
 | `{"pointer": "pointerdown", "x": 10, "y": 20, "button": 0}` | One pointer event in logical pixels. `click: [x, y]` moves, presses and releases. |
 | `{"press": "save"}` | Click the middle of an interface node, by ID. |
@@ -282,6 +297,6 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
 - An export is for one platform. There is no cross-platform `export.native`, no code signing and no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
-- One window and no fullscreen switch in the shell. Use the system's own fullscreen control.
+- One game window. A monitor must offer a matching video mode for exclusive fullscreen.
 - Network play and [native extensions](native-extensions.md) are not part of this target.
 - The player is about 20 MB before the game's files.

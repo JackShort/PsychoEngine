@@ -147,6 +147,20 @@ A contact owns its capture by pointer `id` until release or cancellation. Up to 
 
 With `runtime.ui({attachment,details:true})`, compare `ui.readingOrder`, the active scope and the actual platform `ui.mirror`. The canvas is the only page tab stop. While editing, the browser hands text composition to one labeled, programmatically focused field and hides the other copy from accessibility tools. Outside composition, compare `ui.mirror.entry.utf16` with the focused row's `selection.utf16`. A physical screen reader or gamepad requires separate hardware testing.
 
+### Window modes
+
+Read `u.game.display` on each frame. Show a selector when `windowModes` contains more than one choice. Translate `windowed`, `borderless` and `fullscreen` to **Windowed**, **Windowed fullscreen** and **Fullscreen**. Use `windowMode` for the current value. Disable the control while `windowPending` is true and show `windowError` if the host declined the request. A system shortcut can change the current value independently of the UI.
+
+```js
+const d = u.game.display
+if (e.action === "next-mode" && d?.windowModes?.length > 1 && !d.windowPending) {
+  const next = (d.windowModes.indexOf(d.windowMode) + 1) % d.windowModes.length
+  command("windowMode", {mode:d.windowModes[next]})
+}
+```
+
+The [desktop player](native-player.md#moving-the-window-and-switching-modes) remembers successful changes per game. Browsers offer only windowed and fullscreen when the page has permission. Issue the command from a click, tap or key press. A delayed command can lose user activation. Escape or a browser control can exit fullscreen, and reloading the page starts windowed.
+
 ### Mouse cursor and relative look
 
 Set `controls.cursor` in the project’s gameplay controls or in `presentation.controls`. A supplied presentation map replaces the gameplay map. Inspect the compiled choice with `ui.bindings` and discover the contract with `ui.schema`.
