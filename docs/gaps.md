@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-101. ER-96, ER-97 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-103. ER-96, ER-97 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -128,6 +128,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller streaming items
 
+- **ER-102, material guide example.** *Small, unassigned.* On `e8d4fe68` the opening example in [custom materials](custom-materials.md) supplies `value`. The CLI rejects it in `material.validate`, then `scene.patch` reports a missing material. Use the keys in `crates/engine/src/registry.rs` and `materials.rs` — `function` for the function, `material` for validation and creation, `instance` for the child. The Dreadnaught impact test validated and bound a master and four instances with those keys. Check by running the full bronze example in a blank project through inspection and capture.
 - **Distant models are boxes.** Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
 - **Lamps and flashlights don't light streamed ground.** The sun and its shadows do. See `far_field.wgsl`. *Medium.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
@@ -222,6 +223,14 @@ What a solution needs, read from the code and not tried:
 - **Plan.** An optional setting per contact and clip, off by default, that mixes the two directions. Fall back smoothly to the rig's direction when the limb is nearly straight, or the joint flips.
 - **Check.** With the game's `disease-pole.mjs` at tick 223, the elbow's X should stay near 310 mm. Today it is 591 mm, and the doorpost is at 580 mm. Then both hands' supports, blending, slopes, replay and reload.
 
+### ER-101 · A walker stalls beside the middle step
+
+**Dreadnaught (Codex) is taking this.** Confirmed on 0.2.2 `1c337bb1`. This blocks a pursuit through an open cabin door. The single walker stops on either side even with avoidance off. How much this accounts for the whole queue is still under investigation. No game workaround or upstream fix yet.
+
+- **Reproduce.** On a floor at y = 16, put three 2 m wide steps centred on x = 0 over z = 2.35 to 3.5. Divide the depth equally. From low z to high z the rises above ground are 0.405, 0.270 and 0.135 m. Put a landing at y = 16.54 behind them. Use a 0.625 m grid, a capsule of radius 0.23 m and height 1.54 m, support radius 0.088 m, step height 0.295 m. Navigate from centre (1.23011, 16.77073, 2.79811) to (0.3125, 16.54, 0.9375). Mirror x for the other side. Run `node tools/disease-jam-check.mjs --before` from `forest/` for the failing case.
+- **Observed.** The follower reports `moving` toward (0.9375, 16.27, 2.8125) for all 240 ticks. The capsule at that floor overlaps the next riser by 0.106 m. Sweeping it down first contacts the upper edge at a rise of 0.391 m. Inspect link clearance in `crates/world/src/navigation/walk/` against `stair` in `physics/controller.rs`. [Unreal's navigation profile](https://dev.epicgames.com/documentation/unreal-engine/BlueprintAPI/Utilities/Struct/MakeNavAgentProperties) also specifies radius, height and step height together.
+- **Check.** Route around the corner or take the lower tread from both sides at the original step limit. Retain the straight approach, the lone 0.27 m step and a legal 0.40 m profile. No clipping, repeated replans or stepping through low ceilings. Replay the group at the door.
+
 ### Smaller character items
 
 - **ER-81, step up under a low ceiling.** The controller lifts the capsule by the whole `stepHeight` before it moves forward, and refuses the step when the ceiling stops that lift, even if the final pose fits (`stair` in `crates/world/src/physics/controller.rs`). Example: capsule 1.68 m tall with radius 0.235 m, riser 0.108 m, `stepHeight` 0.204 m, ceiling 1.85 m. Allow a partial lift, then check the whole sweep and the landing. Still refuse a ceiling below the final capsule and a riser above `stepHeight`. *Small, optional.*
@@ -231,6 +240,7 @@ What a solution needs, read from the code and not tried:
 
 ## Sound
 
+- **ER-100, native mix diagnostics.** *Small, optional, unassigned.* At `7ac132d1`, run `forest/tools/impact-bench.mjs --probes` once per backend (`--backend=native`, `--backend=browser`). The eight-second native tracks repeat exactly, but `audioReport` from `crates/desktop/src/preview_worker/session.rs` lacks the browser's `continuous.state.dropped` and `maxDriftSamples`. Tests still use the browser to check scheduling. Like [Audio Insights](https://dev.epicgames.com/documentation/unreal-engine/sounds-virtual-loops-and-plots-in-audio-insights-in-unreal-engine), distinguish requested and playing sounds. Check normal, late and oversubscribed events against decoded audio. Mark unavailable counters explicitly.
 - **ER-69, room reverb in streamed interiors.** `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Undo of a removed parameter.** When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
