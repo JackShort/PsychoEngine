@@ -33,6 +33,71 @@ struct Tile {
     region: Box2,
     offset: [f32; 2],
 }
+/// The lower edge of the used space as `[x, y]` steps from left to right. All
+/// rows from `y` down are free as far as the next step.
+struct Skyline(Vec<[u32; 2]>);
+impl Default for Skyline {
+    fn default() -> Self {
+        Self(vec![[0, 0]])
+    }
+}
+impl Skyline {
+    /// Take the topmost free position, and the leftmost of several.
+    fn place(&mut self, w: u32, h: u32) -> Option<[u32; 2]> {
+        let steps = &self.0;
+        let spots = steps.iter().enumerate().take_while(|(_, s)| s[0] + w <= EDGE);
+        let [y, x] = spots
+            .filter_map(|(i, &[x, _])| {
+                let under = steps[i..].iter().take_while(|s| s[0] < x + w);
+                Some([under.map(|s| s[1]).max()?, x])
+            })
+            .min()?;
+        if y + h > EDGE {
+            return None;
+        }
+        self.cover(x, w, y + h);
+        Some([x, y])
+    }
+    /// Move the edge down to `y` for `w` columns from `x`, where a step starts.
+    fn cover(&mut self, x: u32, w: u32, y: u32) {
+        let from = self.0.partition_point(|s| s[0] < x);
+        let to = self.0.partition_point(|s| s[0] < x + w);
+        let next = self.0.get(to).map_or(EDGE, |s| s[0]);
+        let rest = (x + w < next).then(|| [x + w, self.0[to - 1][1]]);
+        self.0.splice(from..to, [[x, y]].into_iter().chain(rest));
+    }
+    /// Texels below the edge.
+    fn open(&self) -> u32 {
+        let ends = self.0.iter().skip(1).map(|s| s[0]).chain([EDGE]);
+        self.0.iter().zip(ends).map(|(s, end)| (end - s[0]) * (EDGE - s[1])).sum()
+    }
+}
+/// Positions for boxes sorted by height, and the space they leave for glyphs.
+/// The skyline is nearly always tighter. Plain rows can still win with a few
+/// large images, so keep the one that leaves more.
+fn arrange(sizes: &[[u32; 2]]) -> Option<(Vec<[u32; 2]>, Skyline)> {
+    let mut sky = Skyline::default();
+    let spots = sizes.iter().map(|&[w, h]| sky.place(w, h)).collect::<Option<Vec<_>>>();
+    let tight = spots.map(|spots| (spots, sky));
+    let mut sky = Skyline::default();
+    let [mut x, mut y, mut strip] = [0; 3];
+    let spots = sizes.iter().map(|&[w, h]| {
+        if x + w > EDGE {
+            [x, y, strip] = [0, y + strip, 0];
+        }
+        if w > EDGE || y + h > EDGE {
+            return None;
+        }
+        let spot = [x, y];
+        sky.cover(x, w, y + h);
+        [x, strip] = [x + w, strip.max(h)];
+        Some(spot)
+    });
+    let spots = spots.collect::<Option<Vec<_>>>();
+    let rows = spots.map(|spots| (spots, sky));
+    // The last of equals wins.
+    rows.into_iter().chain(tight).max_by_key(|(_, sky)| sky.open())
+}
 #[derive(Clone, PartialEq)]
 struct AtlasCacheKey {
     digest: String,
@@ -54,9 +119,7 @@ pub struct Atlas {
     images: Map<String, Tile>,
     source: String,
     cached_key: Option<AtlasCacheKey>,
-    x: u32,
-    y: u32,
-    strip: u32,
+    sky: Skyline,
     pixel_ratio: f32,
     pub occupied: u32,
     pub text: usize,
@@ -70,35 +133,20 @@ impl Atlas {
         self.glyphs.clear();
         self.images.clear();
         self.patches.clear();
-        self.strip = 0;
-        self.x = 0;
-        self.y = 0;
         let mut sprites = pkg.images.iter().collect::<Vec<_>>();
         sprites.sort_by_key(|(_, v)| std::cmp::Reverse(v.size[1]));
-        for (key, img) in sprites {
+        let sizes = sprites.iter().map(|(_, v)| v.size.map(|n| n + 2)).collect::<Vec<_>>();
+        let (spots, sky) = arrange(&sizes).ok_or("UI atlas cannot pack images")?;
+        self.sky = sky;
+        for ((key, img), spot) in sprites.into_iter().zip(spots) {
             let [w, h] = img.size;
-            let tile = self
-                .write(w, h, img.pixels.clone())
-                .ok_or("UI atlas cannot pack images")?;
+            let tile = self.write(spot, w, h, img.pixels.clone());
             self.images.insert(key.clone(), tile);
         }
         Ok(())
     }
-    fn write(&mut self, w: u32, h: u32, pixels: Vec<u8>) -> Option<Tile> {
-        if w + 2 > EDGE || h + 2 > EDGE {
-            return None;
-        }
-        if self.x + w + 2 > EDGE {
-            self.y += self.strip;
-            self.x = 0;
-            self.strip = 0;
-        }
-        if self.y + h + 2 > EDGE {
-            return None;
-        }
-        let (x, y) = (self.x + 1, self.y + 1);
-        self.strip = self.strip.max(h + 2);
-        self.x += w + 2;
+    /// Queue pixels and a 1 px frame around them for upload at `spot`.
+    fn write(&mut self, spot: [u32; 2], w: u32, h: u32, pixels: Vec<u8>) -> Tile {
         self.occupied += (w + 2) * (h + 2);
         let width = w as usize;
         let height = h as usize;
@@ -113,20 +161,20 @@ impl Atlas {
                 dest[(width + 1) * 4..].copy_from_slice(&slice[(width - 1) * 4..]);
             }
             self.patches.push(Patch {
-                origin: [x - 1, y - 1],
+                origin: spot,
                 size: [w + 2, h + 2],
                 pixels: framed,
             });
         }
-        Some(Tile {
+        Tile {
             region: Box2 {
-                x: x as f32,
-                y: y as f32,
+                x: (spot[0] + 1) as f32,
+                y: (spot[1] + 1) as f32,
                 width: w as f32,
                 height: h as f32,
             },
             offset: [0.; 2],
-        })
+        }
     }
     fn glyph(&mut self, pkg: &Package, font: usize, glyph: u16, height_q: u16) -> Option<Tile> {
         let key = (font, glyph, height_q);
@@ -151,7 +199,9 @@ impl Atlas {
             .into_iter()
             .flat_map(|a| [255, 255, 255, a])
             .collect::<Vec<_>>();
-        let mut tile = self.write(m.width as u32, m.height as u32, pixels)?;
+        let [w, h] = [m.width as u32, m.height as u32];
+        let spot = self.sky.place(w + 2, h + 2)?;
+        let mut tile = self.write(spot, w, h, pixels);
         tile.offset = [m.xmin as f32, -(m.height as f32 + m.ymin as f32)];
         self.glyphs.insert(key, tile);
         Some(tile)

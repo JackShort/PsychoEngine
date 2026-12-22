@@ -372,19 +372,19 @@ Input and `ui.reload` need a control attachment. Build the replacement revision 
 
 ### Text lost to a full atlas
 
-Images and glyphs share one 2048 × 2048 atlas. Images go in first, on shelves of one height each, tallest first. Glyphs use what is left and grow with the pixel ratio. When they do not fit, letters vanish from the screen while the layout, labels and semantic tree stay complete. A screen can pass at pixel ratio 1 and lose text at 2.
+Images and glyphs share one 2048 × 2048 atlas. Images go in first, tallest first, each as high up as it fits, or in plain rows where that leaves more room. Glyphs then fill the space below and beside them, and grow with the pixel ratio. When they do not fit, letters vanish from the screen while the layout, labels and semantic tree stay complete. A screen can pass at pixel ratio 1 and lose text at 2.
 
 `build.create`, `pe export` and `qa.check` lay the interface out at pixel ratios 1, 2 and 3 and warn about each screen that would lose draws. A build still succeeds and carries the warning in `result.warnings`. An interface that fits adds nothing to the result. For example:
 
 ```json
 {"severity":"warning","kind":"ui_dropped_draws","target":"ui",
- "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 169 draws: 41 at pixel ratio 2, 86 at pixel ratio 3. …",
+ "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 169 draws: 18 at pixel ratio 2, 84 at pixel ratio 3. …",
  "count":2,
- "screens":[{"phase":"menu","screen":"controls","opened":["open-settings","open-controls"],"draws":169,"dropped":{"1":0,"2":41,"3":86}}],
- "images":{"count":4,"rows":2000,"freeRows":48,"coveredPercent":54,"shelves":[{"rows":640,"usedWidth":1102,"count":1,"images":["art-0"]}]}}
+ "screens":[{"phase":"menu","screen":"controls","opened":["open-settings","open-controls"],"draws":169,"dropped":{"1":0,"2":18,"3":84}}],
+ "images":{"count":4,"rows":2000,"freeRows":48,"coveredPercent":54,"openPercent":2}}
 ```
 
-`freeRows` is the full-width height left for text. A shelf with a small `usedWidth` wastes the rest of its rows, so turning, resizing or splitting its images can free space without losing texels. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:2}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
+`openPercent` is the part of the atlas left for text, and `freeRows` the rows with no image at all. The rest, beyond `coveredPercent`, is closed in above other images. A wide image below narrower ones closes in the most, so turning, resizing or splitting images can free space without losing texels. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:2}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
 
 The check starts from each player phase with the project's opening state at 1280 × 720 and presses up to 64 controls per phase, at most four deep. It does not play the game. Use `ui.test` with a `run` or your own `model` for screens that need progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
 
