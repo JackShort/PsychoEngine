@@ -1,0 +1,278 @@
+# Gaps
+
+Open work on the engine: requests from the games, follow-ups from finished work, and things nobody has checked yet. It replaces the games' engine request log and the work queue as of 22 December 2026.
+
+- **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
+- **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-101. ER-96, ER-97 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
+- **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
+
+Nothing here stops a game from running today. Items marked *optional* have a workaround or an accepted limit.
+
+## Suggested order
+
+1. [Interface in native captures](#interface-in-native-captures), because the native worker is the default now.
+2. [ER-42 resolution floors](#er-42--resolution-floors-of-the-two-players), which decides the picture most desktop players see.
+3. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
+4. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore), then [ER-88 tree crowns](#er-88--simplified-trees-lose-their-crown).
+5. [Films start cloth, hair and ribbons from rest](#films-start-cloth-hair-and-ribbons-from-rest).
+6. Characters: ER-92, ER-94, then the smaller ones.
+7. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+
+## Rendering
+
+### ER-42 · Resolution floors of the two players
+
+*Medium.* Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop. Both start at 88% and share the same 12 ms GPU budget. The difference has no recorded reason: both players got the same temporal upscaler in the same commit, and only the desktop floor was lowered.
+
+- **Where.** `web/resolution.mjs` (`defaultFloor`), `crates/desktop/src/pacing.rs`.
+- **Known, from an M3 Max.** Going from 66% to 50% saves a further 13 to 18% of GPU time. At 3 px a frame, 38% of edge pixels flicker at 66% and 54% at 50%. These numbers are older than the quality tier, the memory pools and the outline fix, so measure both sides again.
+- **Also open.** The desktop has no step after its floor, while the browser turns off mesh tracing, sun detail, soft shadows and then ambient occlusion. `web/platform.mjs` passes no options, so the documented 50% floor for the browser can't be chosen.
+- **Suggestion so far.** Raise the desktop to the browser's floors and give it the same steps. It stayed at 50% until it could be compared again after the shimmer work, which is on `main` now.
+- **Check.** The same route at both floors, with output size and memory budget fixed: GPU memory, fine detail in dark foliage, frame time percentiles, and that the scale recovers after the load ends. A slow desktop GPU would settle it.
+
+### Shadow specks and trails behind moving things
+
+*Medium. Four related remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
+
+- **Specks.** A character's moving shadow leaves bright specks and thin streaks on a still, light floor. Seen in `render.capture` clips at 30 fps with a walking character. Not yet checked in the live player. The probable cause is history kept where only the shadow changed.
+- **Lagging soft shadow.** When the pack in Dreadnaught lands, its soft shadow trails on the ground beside it: about 324 pixels a frame in clusters, with 153 false hits in the measure.
+- **Buckle and strap.** On the desktop at low frame rates they leave a faint second copy while the pack swings open, at full and automatic scale.
+- **ER-89, dark bar.** After a dark bar moves in front of wood in grazing light, up to 2.8 of 255 per 8×8 tile remains for a few frames, and nothing with anti-aliasing off. Rendered films show clearer trails than the live player. Find out why.
+- **Check.** Compare with a fresh frame after a camera cut at the same pose, 2, 9 and 31 ticks after the movement, at 50% and full scale. Keep the edge of the moving object steady. `crates/render/src/temporal_tests.rs` still lacks a thin moving straw.
+
+### ER-71 · Cost of distant sun shadows
+
+*Medium. Investigation only.* In the forest, most views submit about 44 million shadow triangles, down from 79 million before the last pass over the content, and all five cascades are redrawn every frame. Outdoors, median frames take 28 to 40 ms at 960×540, and the slowest 5% take 36 to 71 ms.
+
+- First record why a cascade is redrawn: sun motion, wind, changing detail or moving actors. `view.diagnose` now ranks the shadow casters of each cascade and says why each one counts as moving (ER-97).
+- Then compare with the same sun path and camera: simpler distant casters, wind that fades out in distant shadows, and the scene as it is.
+- Look at canopy gaps, slow pans, walking back, the near shadow under a moving branch, and cache reuse. Don't turn distant shade off for the whole map.
+
+### ER-88 · Simplified trees lose their crown
+
+*Medium, optional.* Conventional imports (`clustered: false`, `mergeStatic: true`) reduce all materials by one ratio. The top of a distant conifer then disappears and needles hang apart from their twigs.
+
+- **See it.** Import a spruce of 11,846 triangles with coarse targets of 5,400 and 2,220 and `threshold: 8192`, and look at it from three sides against a clear sky. The game's `tree-spruce.glb` shows it well.
+- **Options.** A mode that keeps the covered area when leaf cards are removed, a separate authored coarse mesh, or a budget per material. For masked needles, covered alpha matters more than triangle area.
+- **Check.** Alpha coverage of the top quarter, the largest gap, the shadow's outline, and the transition in both directions with the same wind phase. Also frame time and overdraw. Bark, collision and pivots stay as they are.
+
+### ER-65 · Foam on shallow, calm water
+
+*Small, optional.* A few centimetres of nearly still water turn white. The shoreline term `shore_foam` in `crates/render/src/shaders/water.wgsl` adds foam by depth (1 to 24 cm) without any motion.
+
+- Measure foam against reflection first, then add a foam gain per water body or a calm preset.
+- **See it.** A lake over an uneven bed, 0.03 m deep, flow `[0.012, -0.004]` m/s, no rain, no wake, seen from above in daylight.
+- **Check.** Calm, wind and wake side by side. Defaults of sea, river and waterfall and all water queries stay unchanged.
+
+### Smaller rendering items
+
+- **Ribbon and spark length** differs between runs of one build and between the players. It looks tied to the frame rate. Find where the segment length comes from and make it follow time. *Small.*
+- **Mirrors after everything stops** still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
+- **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
+- **Ray queries of the probes on Metal** reserve about 0.5 GB to save 0.01 to 0.3 ms a frame. The forward pass already walks the scene instead (see [mesh tracing](mesh-tracing.md)). Measure whether the probes should too. *Small.*
+
+## Streaming and materials
+
+### ER-74 · Clothing is coarse for a moment after a cold restore
+
+*Medium, optional.* A loaded recording can start far from the opening scene. Visible clothing then shows coarse tiles for 10 to 14 frames, and hasn't fully recovered when a short search ends. The compact tier has no fine tiles at all, so waiting never helps there.
+
+- First confirm with frame-aligned GPU data which stage is late.
+- Then consider a bounded preparation of the restored camera while the loading screen shows, with simulation, sound and progress held still. A missing tile must never block the load.
+- **Check.** Cold and warm, full and half resolution, both players: first frame, settled detail, disk work, time to control, memory, seek digest and number of sound cues.
+
+### ER-51 · More than 248 distinct materials in one export
+
+*Large, optional.* A model's material slot is one byte, so an export holds 248 distinct texture layers, whether or not they are visible. Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
+
+**A start exists** as commit `ecbe9a64` on the local branch `claude/er51-material-residency`, which wasn't on `origin` when this was written. It was never compiled or run. It holds the layer pool with 6 tests (nothing uses it yet), 12-bit material IDs per instance, linked IDs in `relief.rs`, and the shader side in `main.wgsl`, `material_virtual.wgsl`, `virtual_gather.wgsl` and `material_detail.wgsl`. Its paths are from before the renderer moved to `crates/render`.
+
+**Design**
+
+- A material's slot is its ID in the level and never changes. The array layer with its pixels is a separate number in its table entry, so moving a material is one table write.
+- A level with up to 248 layers works exactly as today. One with more is "paged", chosen by a constant when the shaders are linked, so ordinary levels pay nothing.
+- The first layers form an atlas with a 32-texel tile for every material, always resident. A material without a layer draws its tile: right colour and cutout, less detail, never another material's texture.
+- The other layers go to what covers most of the screen. A layer passes on from the material longest out of view, after 30 frames. One on screen loses its layer only to one covering 4 times as much, and not in its first 120 frames.
+- Texels and table are written between frames, and the table names a layer only when all of it is written.
+
+**Left to do, in order**
+
+1. Rebase, and give the new `materials/pool.rs` another name. `main` has its own file there, which ranks who keeps 1K and 2K maps by screen coverage. Take the ranking from it, so there aren't two.
+2. Declare the module and make it compile.
+3. Use the pool in `Materials`: atlas upload with the coarse packet, layer writes, table writes, and demand from the visible pieces.
+4. Add the paged variant in `materials/link.rs`, and size every table by mode and not by the new maximum of 2048, the decals' link words included.
+5. Let both players ask for the wanted layers, then add a budget like `virtualCacheMiB`, diagnostics and docs.
+
+**Traps**
+
+- 255 means "no slot" in `surfaces.rs` and `assets.rs`, so IDs above 254 break it.
+- Paged levels leave 20 bits for entity tags. Placements in streamed cells take tags too and must be counted.
+- An override or a material by slot can name a material that no visible piece uses. It must count as demand.
+- `main.wgsl` is read by several programs, so both variants need the shader tests.
+
+**Check.** Two regions of 150 different materials each, fewer than 200 visible at once: walk, sprint, teleport and turn between them in both players under two memory budgets, with a second view, rain and decals. No wrong or missing texture, a flat layer count, an unchanged replay digest, and a level of 248 or fewer that looks and costs the same as before. Then a view that needs all 300.
+
+### ER-58 · Geometry of streamed cells still loads with the map
+
+*Large, optional.* Models that only cells place now draw with their own materials, and any number of placements share one copy. That copy is still in the first download and stays resident, so many different models on one map count in full. The game's 7.5 million vertices only drop with this step. Its trees haven't been moved into cells and measured yet, which is worth doing first.
+
+What a solution needs, read from the code and not tried:
+
+1. **Cook.** A page per model that only cells place, with the bounds and ranges that the player computes at load today. Live replacement must leave those pages out of its signature.
+2. **Pool.** Detail pages load per model but are never evicted. The pool in `residency.rs` evicts and moves pages, so prototypes need that one or a second one, and piece offsets must be read each frame.
+3. **Readiness.** Keep the stand-in box until the page is in. The handover starts when the cell is live and the page is installed, whichever is later. Only drawing may wait, never the simulation.
+4. **Requests.** Want the models of live cells plus a margin, and hold a model for a while before it leaves.
+5. **Budget.** `game.budgets.geometry` would then mean the pool and not the sum of all models.
+
+### Smaller streaming items
+
+- **Distant models are boxes.** Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
+- **Lamps and flashlights don't light streamed ground.** The sun and its shadows do. See `far_field.wgsl`. *Medium.*
+- **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
+- **Shared scenery jumps** by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
+- **`desktop_stream.py`** failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
+- **Custom materials in cells.** `Visual.materials` and material instances should work on models in cells, but only a unit test covers it. Look at one in both players, with a live parameter change. *Check only.*
+
+## Captures and films
+
+### Interface in native captures
+
+*Medium. Not started.* `render.capture` uses the native preview worker by default, but only the browser worker draws the player's interface. A capture with `interface` therefore runs in the browser and says so in `backendFallback`. With `backend: "native"` it is refused.
+
+**Wanted.** `"composite"`, `"layer"` and the object form for stills and clips, equal to the browser worker at the same tick.
+
+**The behaviour to match.** `installInterface` in `tests/runtime/harness.mjs` builds the interface's input (phase, settings, cameras, viewport, captions) and steps it from tick 0. `openInterface` and `drawView` in `tools/preview.mjs` use it.
+
+**A way to build it**
+
+1. In `crates/render/src/ui.rs`, `interface_close`, `set_interface_apart`, `interface_layer` and `interface_pixels` are compiled for the browser only. Make them available natively, with a blocking `interface_pixels` like the other `_now` functions in `native.rs`.
+2. Port `interfaceHost` to Rust as a new module in `crates/desktop/src/preview_worker/`.
+3. In `session.rs`, let `handle_request` read `req["interface"]`, which the engine already sends. Load `interface.pui` after `pose`, replay from tick 0, and check that the digest hasn't changed.
+4. For a layer, write `interface-{view}.rgba` into the work folder: RGBA bytes with the colour multiplied by alpha. `preview.rs` already turns that into the PNG.
+5. Remove `interface_backend` and its test lines in `crates/engine/src/preview.rs`, and its sentence in [portable UI](portable-ui.md).
+
+**Traps**
+
+- `advance_to` moves up to four ticks at once, and `draw_view` calls it for later clip frames. The interface needs `interface_frame` and `interface_layer(game, 1, false)` on every tick, or transitions and captions come out wrong.
+- A loaded interface stays in a warm renderer and would show in the next plain capture. Close it at the start of every request.
+- For a layer, set `apart` right after loading, or the plain picture contains the interface.
+- Captions follow the `listen` rules in `harness.mjs`, including `minTicks`. A cue lasts `captionMs × 0.06` ticks. The desktop player uses real time there, so its timer can't be reused.
+- The browser reads `presentation` from the build's `manifest.json`. `preview/stage.rs` never mentions it, so check that quickly staged builds carry it.
+- `interface_pixels` takes only 8-bit formats, and a headless HDR output is 16-bit float.
+- After a level change the browser worker refuses a capture, while the native one follows with `sync_active_level`.
+
+**Check.** A small world with borders that show a hit's direction, a caption, a fade, a gauge inside the scene and a label tied to a place. Compare both workers at ticks before, during and after each of them, then with larger text, contrast, half scale, a clip, and a plain capture right after one with the interface. The plain picture must not change, and the layer laid over it must equal the composite. In the browser worker the largest difference was one brightness step. Don't use Dreadnaught during play for this: it draws nothing over the picture there, only in its menus (`phase: "paused"`).
+
+**Also open**
+
+- Compare the two workers without the interface: the first frame after a cut, and more worlds with virtual textures. Dreadnaught matched at two ticks, with a small texture pool and with a warm worker. The workers wait for texture tiles in different loops, so look there first.
+- A label tied to a place in the world showed in neither the player nor the capture of the test world. It may have been a mistake in that world.
+- Captures and films with the interface haven't run on Windows, nor on the injury route of Stillwater.
+
+### Captures of streamed worlds miss parts of the ground
+
+*Small to medium.*
+
+- With `backend: "browser"`, `render.capture` draws no streamed ground, grass or distant boxes, because the worker never asks for cell packages. A capture with the interface always takes that path today. The models in cells are there.
+- The first native capture of a streamed view can miss distant ground, because the worker stops waiting after 16 frames (`preview_worker/session.rs`). The second one is complete.
+- **Check.** The same view from both workers, cold and warm, against the desktop player.
+
+### Sending film pixels is slow
+
+*Small to medium. Worth doing before other film work.* A 24-frame preview film at 960×540 takes 32 to 39 s, or 44 to 112 s with the interface. Over 90% of the time in the page goes into sending pixels to the film worker: 8.3 MB a frame and pass, 0.7 to 1.4 s each. Replaying the game and drawing the interface take about 0.02 s.
+
+- **Request filter.** `page.route('**/*')` in `tests/runtime/cinema-worker.mjs` sends every request through the browser automation. Without it, as a test only, sending took 0.4 to 0.5 s and the film 23 to 28 s. The filter keeps the page off the network, so a replacement must be shown to stop outside requests just as well.
+- **Size.** The interface has 8 bits per channel but is sent as 32-bit floats, four times what it needs.
+
+### Films start cloth, hair and ribbons from rest
+
+*Medium.* Each film exposure starts the presentation simulation afresh. Cloth and hair hang stiff, and ribbons and `subEmitter` droplets show only what happens within the exposure. Ordinary particles are right, because each one is flown to its age.
+
+- Run the presentation simulation up to the exposure first, as plugin history already does. Ribbons could be filled in the particles' catch-up, which is a small shader change.
+- **Where.** `tests/runtime/cinema-runtime.mjs` and `crates/render/src/gpu_sim.rs`.
+- **Check.** A frame rendered alone, after a resume and in the whole film must stay identical.
+
+### Smaller film items
+
+- **Noise between runs.** The forest film differs by 1 or 2 brightness steps on up to about 115 pixels in some frames, with no tiles loaded. Start with the lighting probes. *Small.*
+- **Plugin history together with virtual textures** in one film hasn't been tested. *Small.*
+- **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
+- **Speed at master quality.** Settling tiles added about 9% in a slow shot and 27% in a very fast one. That was before the last speed-up, so time it again on a quiet machine, after the item above on sending pixels. *Small.*
+- **ER-73, long recordings.** A film of a 28,813-tick recording verifies every tick first, which took 2,364 s in the native planner. The deadline no longer cuts it off. A checkpoint tied to the build, seed and input so far would make late shots quick. It won't bring back particle history or exposure by itself. *Large, optional.*
+
+## Characters, navigation and physics
+
+### ER-92 · Reimport a character that has hit regions
+
+*Medium, optional. Not started, plan read from the code.* Importing a changed clip for a character whose actor has `hitRegions` fails with "needs a pose binding". The workaround is to detach the regions, bind and restore them.
+
+- **Cause.** `finish()` in `crates/engine/src/assets.rs` replaces the asset's settings, including the rig pin, and then validates. `plugin.animation.bind` never gets its turn.
+- **Plan.** An explicit `rebind: true` for `asset.import` that makes the new pin before `validate(p)`. `Db::edit` already works on a copy and publishes one revision, so a failure or a dry run leaves the old one alone.
+- **Trap.** `bind()` reads the model from the blob store, but `finish()` writes it there only after validation, and never on a dry run. `bind()` must take the bytes from memory.
+- **Check.** The changed clip moves both the drawn head and its hit volume, through a level change, replay, export and undo. A removed or renamed bone is refused by name. A native preview shows the new clip, since `preview/stage.rs` keeps results by hash.
+- **Look into.** An import may silently drop a pin that nothing needs at the moment. It isn't known whether anything checks sockets by name.
+
+### ER-94 · Contacts that follow the animated elbow or knee
+
+*Small, optional. Not started, plan read from the code.* A planted hand or foot aims its middle joint along the rig's fixed `forward`. In a narrow gallop this pushed a creature's elbow 305 mm outward, through a doorpost, while the wrist moved 2 mm.
+
+- **Cause.** `plant.rs` in `crates/world/src/visual/evaluator/` always passes the rig's direction to `solve()` in `motion.rs`. Without one, `solve()` already uses the animated joint.
+- **Plan.** An optional setting per contact and clip, off by default, that mixes the two directions. Fall back smoothly to the rig's direction when the limb is nearly straight, or the joint flips.
+- **Check.** With the game's `disease-pole.mjs` at tick 223, the elbow's X should stay near 310 mm. Today it is 591 mm, and the doorpost is at 580 mm. Then both hands' supports, blending, slopes, replay and reload.
+
+### Smaller character items
+
+- **ER-81, step up under a low ceiling.** The controller lifts the capsule by the whole `stepHeight` before it moves forward, and refuses the step when the ceiling stops that lift, even if the final pose fits (`stair` in `crates/world/src/physics/controller.rs`). Example: capsule 1.68 m tall with radius 0.235 m, riser 0.108 m, `stepHeight` 0.204 m, ceiling 1.85 m. Allow a partial lift, then check the whole sweep and the landing. Still refuse a ceiling below the final capsule and a riser above `stepHeight`. *Small, optional.*
+- **Trapped followers wake each other.** In `moves()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too: 5 searches in 900 ticks for two of them, where 2 would do. Keep a follower that the world stopped as an obstacle until it has a new route. Don't do this for every planning follower, or a flock routes around itself on its first tick. Measure flocks first, and keep today's rule if they get slower or stuck. *Small, low priority, because `navigate.budget` limits the cost.*
+- **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
+- **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
+
+## Sound
+
+- **ER-69, room reverb in streamed interiors.** `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
+- **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
+- **Undo of a removed parameter.** When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
+- **Redo of a live edit.** The desktop player can undo one but has no command to apply it again. *Small, low priority.*
+- **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
+- **Cue aliases** (`{'graph': 'growl', 'pitch': 0.94}`) were compared only in the offline mixer. Check them live and after a restore. *Small.*
+
+## Input and interface
+
+- **Two touchscreens on the desktop.** A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
+- **ER-87, a UI source over 48 KiB** is refused with the file's name and the limit only (`crates/interface/src/jsx.rs`). Add its size in UTF-8 bytes, and suggest `ui.initial` for fixed data. Check multibyte text on both sides of the limit, and that line numbers stay right. *Small, optional.*
+- **ER-39, a full interface atlas.** `qa.check` warns that text would be lost. Add the size of the glyph that didn't fit and the largest free space, per screen. The atlas has grown since, so check whether a real screen still needs more pages. *Small, optional.*
+- **Hot patches in rooms of SDK games.** `crates/engine/src/network/hotpatch.rs` seems to compile a replacement script without the game's libraries and behaviors. Reproduce it first. *Small.*
+
+## Startup and long frames
+
+- **An early pause on the desktop.** In 5 of 6 launches of Dreadnaught, one frame in the first 45 waited 0.46 to 1.56 s for a display image. The first frame finishes late on the GPU, and the wait grows with memory pressure (rank correlation 0.95 over 12 launches). Up to 23 frames queue behind it. Measure memory per launch and try a smaller first frame. Repeat 12 launches with free memory to confirm it. *Medium.*
+- **A stalled game clock.** The native player's clock stood still once for about 0.47 s early in a run. Not traced. *Small.*
+- **ER-46, first launch of a new build.** A cold launch is down from 44 s to roughly 11 to 14 s on an M3 Max, behind a loading screen that keeps moving. Still to measure in the game: an ordinary launch from the Finder, a repeat with fresh data, and the worst pause in the first movement. *Check only.*
+- **ER-71, frame time in the starting cabin.** Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
+- **Request threads of a debug daemon** get a 2 MiB stack when it is started outside cargo, which is too small for `run.sweep`. Give them an explicit size. *Small, low priority.*
+- **Embedded games may give up during a long shader compile.** `web/embed.mjs` ends a start after 60 s by default, the same moment as the "still compiling" message in `web/runtime.mjs` (`slowConnect`). Found by reading, not reproduced. See it by embedding a game whose third `createRenderPipelineAsync` never resolves, with `timeout` unset. A compile of 70 s should still reach `player.ready`, and a start that hangs without a message should still fail. *Small, worth doing.*
+- **Two graphics crashes while the adapter is requested** can show "Graphics unavailable" where "Graphics stopped" is right (2 of 4 such runs). Only the advice in the text is wrong. See `recover()` in `web/runtime.mjs`. *Small, low priority.*
+- **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
+
+## Not checked yet
+
+**Windows.** Nothing from the startup and loading work has run there. See also [platform checks](platform-checks.md).
+
+1. `desktop_backends.py`: Vulkan to Direct3D 12 and back, failing at the device, the compile and the scene.
+2. The loading screen during a cold compile and during a switch, and whether the window answers.
+3. A device lost while shaders compile, and a switch that changes the graphics card or quality tier.
+4. A missing `dxcompiler.dll`.
+5. A double-click start with no backend left: how long until it stops, and whether the message box appears.
+6. A scripted launch that falls back, and `live-play-edit.test.mjs`.
+7. The level's contents created on a second thread while shaders compile, and a failure there.
+8. The window title during a compile longer than 60 s.
+9. The clean-up of cook folders: `running()` in `crates/engine/src/cook_folder.rs` has never been compiled for Windows. Run `cargo test -p engine --lib cook_folder`, then kill an export while it cooks and export again.
+10. The clipboard helper in `crates/desktop/src/clipboard.rs` stops only itself there, not the programs it started. The child should be gone once the time limit has passed.
+
+**Browsers.** Loading in a hidden tab was checked in Chromium only, not in Safari or Firefox.
+
+**Particle counts in the games.** Emitters that fire in bursts take a `burst` value since ER-38. Suggested for Dreadnaught: report 6, muzzleGlow 6, plume0 3, plume1 3, plume2 2. The game sets these, not the engine.
+
+**Controllers.** Recording between the players was checked with scripted controllers, not real ones.
