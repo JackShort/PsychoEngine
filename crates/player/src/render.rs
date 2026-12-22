@@ -844,7 +844,49 @@ type Canvas=web_sys::OffscreenCanvas;
 fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::OffscreenCanvas(canvas)}
 #[cfg(not(target_arch="wasm32"))]
 use native::{Canvas,surface_target};
-async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Context>{
+// The default WebGPU device can be smaller than its adapter. Ask only for
+// the two buffer limits used by this scene's model pages. The index buffer
+// is storage-bound, the vertex buffer is not. Cluster eviction may shrink
+// either allocation further, so leave the final check to Visuals::new.
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_model_limits(adapter: &w::Limits, pages: impl Iterator<Item = (u32, u32)>) -> w::Limits {
+    let (vertices, indices) = pages.fold((0u64, 0u64), |(v, i), (nv, ni)| {
+        (v.saturating_add(u64::from(nv)), i.saturating_add(u64::from(ni)))
+    });
+    let vertex_bytes = vertices.saturating_mul(size_of::<art::visual::ModelVertex>() as u64);
+    let index_bytes = indices.saturating_mul(size_of::<u32>() as u64);
+    let mut limits = w::Limits::default();
+    limits.max_buffer_size = limits.max_buffer_size
+        .max(vertex_bytes).max(index_bytes).min(adapter.max_buffer_size);
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size
+        .max(index_bytes).min(adapter.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    limits
+}
+
+#[test]
+fn web_model_limits_follow_scene_and_adapter() {
+    let base = w::Limits::default();
+    let large = w::Limits {
+        max_buffer_size: 1 << 30,
+        max_storage_buffer_binding_size: 512 << 20,
+        max_texture_dimension_2d: base.max_texture_dimension_2d * 2,
+        ..base.clone()
+    };
+    let pages = [(4_000_000, 8_000_000), (3_600_000, 14_000_000)];
+    assert_eq!(web_model_limits(&base, pages.into_iter()), base);
+    assert_eq!(web_model_limits(&large, [(77, 21)].into_iter()), base);
+    let vertex_bytes = 7_600_000 * size_of::<art::visual::ModelVertex>() as u64;
+    assert_eq!(web_model_limits(&large, pages.into_iter()), w::Limits {
+        max_buffer_size: vertex_bytes, ..base.clone()
+    });
+    let indices = web_model_limits(&large, [(2, 80_000_000)].into_iter());
+    assert_eq!(indices.max_buffer_size, 320_000_000);
+    assert_eq!(indices.max_storage_buffer_binding_size, 320_000_000);
+    let capped = web_model_limits(&large, [(u32::MAX, u32::MAX)].into_iter());
+    assert_eq!(capped.max_buffer_size, large.max_buffer_size);
+    assert_eq!(capped.max_storage_buffer_binding_size, large.max_storage_buffer_binding_size);
+}
+async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg(target_arch="wasm32")]pages:&[art::scene::Page],#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Context>{
       #[cfg(target_arch="wasm32")]
       let instance=w::Instance::default();
       #[cfg(not(target_arch="wasm32"))]
@@ -871,7 +913,12 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg
          "etc2Available":features.contains(w::Features::TEXTURE_COMPRESSION_ETC2),
          "textureCompression":texture_format.name(),"rayQueries":requested.contains(w::Features::EXPERIMENTAL_RAY_QUERY)});
       #[cfg(target_arch="wasm32")]
-      let descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,..Default::default()};
+      let descriptor=w::DeviceDescriptor{
+          label:Some("Game renderer"),
+          required_features:requested,
+          required_limits:web_model_limits(&adapter.limits(),pages.iter().map(|p|(p.visual_vertices,p.visual_indices))),
+          ..Default::default()
+      };
       #[cfg(not(target_arch="wasm32"))]
       let descriptor=w::DeviceDescriptor{label:Some("Game renderer"),required_features:requested,required_limits:adapter.limits(),..Default::default()};
       #[cfg(target_arch="wasm32")]
@@ -1069,7 +1116,7 @@ impl Plan{
          name=>Some((Tier::new(compact,name).map_err(err)?,"player","asked for by the player")),
       };
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
-      let context=connect_surface(canvas,w,h,&options,#[cfg(not(target_arch="wasm32"))]attempt).await;
+      let context=connect_surface(canvas,w,h,&options,#[cfg(target_arch="wasm32")]&manifest.pages,#[cfg(not(target_arch="wasm32"))]attempt).await;
       #[cfg(not(target_arch="wasm32"))]
       let context=context.map_err(|e|attempt.blame(e));
       let context=context?;

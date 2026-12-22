@@ -434,16 +434,20 @@ impl Transport{
     if self.compact||stream.is_empty(){return false}
     let updated_slots=self.traced.albedo_cache.ingest_stream(stream);
     if updated_slots.is_empty()||self.traced.rows==0||self.traced.reason.is_some(){return false}
-    let changed=self.traced.summary.apply_albedo_cache(&self.traced.albedo_cache);
-    if changed==0{return false}
-    let offset=rigid::ROWS+self.traced.summary.tree_capacity as usize;
-    if !self.traced.summary.model_rows.is_empty()
-        && self.traced.summary.tree_capacity as usize + self.traced.summary.model_rows.len() <= self.traced.capacity
-    {
-        q.write_buffer(&self.acceleration,(offset*48)as u64,bytemuck::cast_slice(&self.traced.summary.model_rows));
+    // Only models that use an arriving map change. All rows of a large level
+    // are megabytes, once per map.
+    let mesh=&mut self.traced.summary;
+    let shapes=mesh.apply_albedo_slots(&self.traced.albedo_cache,&updated_slots);
+    if shapes.is_empty(){return false}
+    if mesh.tree_capacity as usize+mesh.model_rows.len()<=self.traced.capacity{
+        for run in crate::traced::runs(&shapes){
+            let (start,end)=(mesh.shapes[run.start].0,mesh.shapes[run.end-1].1);
+            let base=mesh.tree_capacity as usize;
+            q.write_buffer(&self.acceleration,((rigid::ROWS+start)*48)as u64,bytemuck::cast_slice(&mesh.model_rows[start-base..end-base]));
+        }
     }
     #[cfg(not(target_arch="wasm32"))]
-    if let Some(h)=&self.hardware{h.update_triangle_rows(q,&self.traced.summary);}
+    if let Some(h)=&self.hardware{h.update_triangle_rows(q,mesh,&shapes);}
     self.traced.dirty=true;
     true
  }
@@ -1150,5 +1154,52 @@ impl Transport{
     let rebind2=transport.install_traced(&d,&q,med_mesh);
     assert!(!rebind2,"swap fitting in 1.5x headroom must NOT reallocate acceleration");
     assert!(transport.traced.tree>0);
+
+    // A map that arrives rewrites the rows of the models that use it, in both buffers.
+    let mut lib=crate::traced::Library::new(32_768);
+    for (k,slot) in [3,4,3,3,5].into_iter().enumerate(){
+        let cube=crate::traced::cube(vec3(0.5,0.1+0.1*k as f32,0.5));
+        let surface=|_|crate::traced::TriangleSurface{row:0,material_slot:Some(slot),emissive_slot:None,uvs:[[0.1,0.1],[0.9,0.1],[0.9,0.9]],
+            base_albedo:Vec3::ONE,fallback_average:Vec3::splat(0.5),base_glow:Vec3::ZERO,fallback_emissive:Vec3::ONE,two_sided:false};
+        let surfaces:Vec<_>=cube.iter().map(surface).collect();
+        let m=lib.model_with_surfaces(&cube,&surfaces,None).unwrap();
+        assert!(lib.place(m,Mat4::from_translation(vec3(k as f32*2.,1.,-6.)),Vec3::ONE,0.,2300+k as u32));
+    }
+    transport.install_traced(&d,&q,crate::traced::assemble(&[&lib],TRACE_BASE));
+    if let Some(hw)=&transport.hardware{assert!(hw.build(&q))}
+    let before=transport.traced.summary.model_rows.clone();
+    let mut packet=b"MLV1".to_vec();
+    for word in [3u32,256,32]{packet.extend(word.to_le_bytes())}
+    for _ in 0..2{for level in 0..=8{packet.extend([200u8,40,90,255].repeat((256usize>>level).pow(2)))}}
+    assert!(transport.ingest_material_albedo(&q,&packet));
+    let mesh=&transport.traced.summary;
+    let differs=|shape:usize|{let base=mesh.tree_capacity as usize;let (a,b)=mesh.shapes[shape];mesh.shape_slice(shape)!=&before[a-base..b-base]};
+    assert_eq!([0,1,2,3,4].map(differs),[true,false,true,true,false]);
+    let read=|source:&w::Buffer,first:usize,n:usize|->Vec<[f32;12]>{
+        let module=d.create_shader_module(w::ShaderModuleDescriptor{label:None,source:w::ShaderSource::Wgsl(format!(
+            "@group(0) @binding(0) var<storage,read> a:array<vec4f>;@group(0) @binding(1) var<storage,read_write> b:array<vec4f>;
+            @compute @workgroup_size(1) fn copy(@builtin(global_invocation_id) i:vec3u){{b[i.x]=a[i.x+{}u];}}",first*3).into())});
+        let pipe=d.create_compute_pipeline(&w::ComputePipelineDescriptor{label:None,layout:None,module:&module,entry_point:Some("copy"),compilation_options:Default::default(),cache:None});
+        let (out,back)=(empty(&d,"rows",B::STORAGE|B::COPY_SRC,n*48),empty(&d,"rows read",B::MAP_READ|B::COPY_DST,n*48));
+        let bg=group(&d,&pipe,&[buf(0,source),buf(1,&out)]);
+        let mut e=d.create_command_encoder(&Default::default());
+        {let mut pass=e.begin_compute_pass(&Default::default());pass.set_pipeline(&pipe);pass.set_bind_group(0,&bg,&[]);pass.dispatch_workgroups(n as u32*3,1,1);}
+        e.copy_buffer_to_buffer(&out,0,&back,0,n as u64*48);
+        q.submit([e.finish()]);
+        back.map_async(w::MapMode::Read,..,|r|r.unwrap());
+        d.poll(w::PollType::wait_indefinitely()).unwrap();
+        bytemuck::cast_slice(&back.get_mapped_range(..).unwrap()).to_vec()
+    };
+    assert_eq!(read(&transport.acceleration,rigid::ROWS+mesh.tree_capacity as usize,mesh.model_rows.len()),mesh.model_rows);
+    #[cfg(not(target_arch="wasm32"))]
+    if let Some(hw)=&transport.hardware{
+        let mut rows=Vec::new();
+        for shape in 0..mesh.shapes.len(){
+            let slice=mesh.shape_slice(shape);let mut j=0;
+            while j<slice.len(){let n=slice[j][7]as usize;rows.extend_from_slice(&slice[j+1..j+1+n]);j+=1+n;}
+        }
+        let (buffer,first)=hw.triangle_rows();
+        assert_eq!(read(buffer,first,rows.len()),rows);
+    }
  }
 }

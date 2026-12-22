@@ -502,16 +502,29 @@ impl Mesh {
     /// surface-cache radiance update). Returns the count of textured triangles
     /// updated when `model_rows` changed.
     pub fn apply_albedo_cache(&mut self, cache: &SurfaceAlbedoCache) -> usize {
+        self.repack(cache, None).0
+    }
+    /// The same after maps arrived for `slots` alone. Returns the shapes with
+    /// a changed row, in order.
+    pub fn apply_albedo_slots(&mut self, cache: &SurfaceAlbedoCache, slots: &[u32]) -> Vec<usize> {
+        self.repack(cache, Some(slots)).1.into_iter().collect()
+    }
+    fn repack(&mut self, cache: &SurfaceAlbedoCache, slots: Option<&[u32]>) -> (usize, BTreeSet<usize>) {
+        let mut shapes = BTreeSet::new();
         if self.surfaces.is_empty() || self.model_rows.is_empty() || cache.is_empty() {
-            return 0;
+            return (0, shapes);
         }
         let mut updated = 0usize;
         let mut textured_total = 0usize;
         for surface in &self.surfaces {
-            let (albedo, emission, textured) = surface.resolve(cache);
-            if textured {
+            if surface.material_slot.is_some_and(|s| cache.get(s).is_some()) {
                 textured_total += 1;
             }
+            let uses = |slot: Option<u32>| slot.is_some_and(|s| slots.is_none_or(|list| list.contains(&s)));
+            if slots.is_some() && !uses(surface.material_slot) && !uses(surface.emissive_slot) {
+                continue;
+            }
+            let (albedo, emission, _) = surface.resolve(cache);
             let Some(row) = self.model_rows.get_mut(surface.row) else {
                 continue;
             };
@@ -519,13 +532,17 @@ impl Mesh {
             repack_triangle_row(row, albedo, emission, surface.two_sided);
             if (row[3], row[7], row[11]) != before {
                 updated += 1;
-                if let Some(full) = self.rows.get_mut(self.tree_capacity as usize + surface.row) {
+                let at = self.tree_capacity as usize + surface.row;
+                if let Some(full) = self.rows.get_mut(at) {
                     *full = *row;
+                }
+                if slots.is_some() {
+                    shapes.insert(self.shapes.partition_point(|s| s.0 <= at) - 1);
                 }
             }
         }
         self.textured_triangles = textured_total;
-        updated
+        (updated, shapes)
     }
 
     /// Apply a custom surface-cache radiance/albedo hook over textured
@@ -568,6 +585,11 @@ impl Mesh {
             &self.model_rows[start - base..end - base]
         }
     }
+}
+
+/// Neighbours in an ordered list of shapes, joined so that each run is one write.
+pub fn runs(shapes: &[usize]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    shapes.chunk_by(|a, b| a + 1 == *b).map(|run| run[0]..run[run.len() - 1] + 1)
 }
 
 /// Lay out `parts` from absolute row `base`: the instance tree, then
@@ -908,6 +930,20 @@ mod tests {
         let hit_r = trace::trace(&mesh.rows, 0, mesh.tree as usize, vec3(0.7, 0.2, 0.), -Vec3::Z, 1e-3, 10.).unwrap();
         assert!(hit_l.albedo.x > 0.7 && hit_l.albedo.z < 0.1, "left half must bounce red: {:?}", hit_l.albedo);
         assert!(hit_r.albedo.z > 0.7 && hit_r.albedo.x < 0.1, "right half must bounce blue: {:?}", hit_r.albedo);
+
+        // A map that arrives for one slot repacks its models alone, to the same rows.
+        let other = surfs.map(|s| TriangleSurface { material_slot: Some(4), ..s });
+        let mut lib = Library::new(500);
+        for s in [&surfs, &other, &surfs] {
+            let m = lib.model_with_surfaces(&[left_tri, right_tri], s, None).unwrap();
+            assert!(lib.place(m, Mat4::IDENTITY, Vec3::ONE, 0., 2010));
+        }
+        let (mut part, mut whole) = (assemble(&[&lib], 0), assemble(&[&lib], 0));
+        assert!(part.apply_albedo_slots(&cache, &[4]).is_empty());
+        assert_eq!(part.apply_albedo_slots(&cache, &[3]), [0, 2]);
+        assert_eq!(whole.apply_albedo_cache(&cache), 4);
+        assert_eq!((&part.rows, &part.model_rows, part.textured_triangles), (&whole.rows, &whole.model_rows, 4));
+        assert_eq!(runs(&[0, 2, 3, 4, 7]).collect::<Vec<_>>(), [0..1, 2..5, 7..8]);
 
         // Surface-cache radiance hook updates emission in place without rebuilding BVH.
         let hooked = mesh.update_surface_radiance(|s| (s.uvs[0][0] < 0.5).then_some((vec3(0.9, 0.4, 0.1), 4.0)));
