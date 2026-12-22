@@ -209,6 +209,12 @@ impl FrameTimingSummary {
 fn frame_end(last: Option<(u64, u64)>, others: impl Iterator<Item = (u64, u64)>) -> u64 {
     last.map_or_else(|| others.map(|(_, b)| b).max().unwrap_or(0), |(_, b)| b)
 }
+/// When the first of these passes began, leaving out empty ones and any that
+/// belong to a later frame. Local shadow maps can be drawn before every core
+/// pass, so a frame that starts with them must start there.
+fn frame_start(others: impl Iterator<Item = (u64, u64)>, end: u64) -> u64 {
+    others.filter(|&(a, b)| b > a && (end == 0 || b <= end)).map(|(a, _)| a).min().unwrap_or(u64::MAX)
+}
 // Ten core passes, UI, four authored passes, particles, volumetric lighting.
 // Preserve the original public trace row layout. Align the next block.
 const TIMELINE_QUERIES: u32 = 34;
@@ -231,6 +237,8 @@ const LIGHTING_QUERIES: u32 = LOCAL_QUERIES + 2 * LIGHTING_PAIRS as u32;
 const LEGACY_SCREEN_PASS_PAIRS: usize = 4;
 const EXTRA_SCREEN_PASS_PAIRS: usize = world::graphics::MAX_SCREEN_PASSES - LEGACY_SCREEN_PASS_PAIRS;
 const QUERIES: u32 = LIGHTING_QUERIES + 2 * EXTRA_SCREEN_PASS_PAIRS as u32;
+/// Every pair after the core passes and the interface.
+const OTHER_PAIRS: std::ops::Range<usize> = PAIRS as usize + 1..QUERIES as usize / 2;
 const STRIDE: u64 = (QUERIES as u64 * 8).next_multiple_of(w::QUERY_RESOLVE_BUFFER_ALIGNMENT);
 struct ExtraScreenPasses([Option<(u32, f32)>; EXTRA_SCREEN_PASS_PAIRS]);
 impl Default for ExtraScreenPasses {
@@ -381,7 +389,7 @@ impl Timer {
                 let mut end = if ran(PAIRS as usize - 1) {
                     let others = (0..PAIRS as usize - 1)
                         .filter(|&i| ran(i))
-                        .chain((0..LIGHTING_PAIRS).map(|i| LOCAL_QUERIES as usize / 2 + i));
+                        .chain(OTHER_PAIRS);
                     frame_end(fresh(PAIRS as usize - 1, &prev), others.filter_map(|i| fresh(i, &prev)))
                 } else {
                     0
@@ -399,15 +407,7 @@ impl Timer {
                         start = start.min(a);
                     }
                 }
-                for i in 0..LIGHTING_PAIRS {
-                    let pair = LOCAL_QUERIES as usize / 2 + i;
-                    if let Some((a, b)) = fresh(pair, &prev)
-                        && b > a
-                        && (end == 0 || b <= end)
-                    {
-                        start = start.min(a);
-                    }
-                }
+                start = start.min(frame_start(OTHER_PAIRS.filter_map(|i| fresh(i, &prev)), end));
                 if let Some((ui0, _)) = ui {
                     start = start.min(ui0);
                 }
@@ -640,6 +640,16 @@ mod tests {
         assert_eq!(frame_end(Some((41, 44)), others.into_iter()), 44);
         assert_eq!(frame_end(None, others.into_iter()), 40);
         assert_eq!(frame_end(None, [].into_iter()), 0);
+    }
+
+    #[test]
+    fn a_frame_can_start_with_a_pass_outside_the_core_ones() {
+        assert_eq!(frame_start([(12, 15), (10, 20), (3, 3)].into_iter(), 40), 10);
+        assert_eq!(frame_start([(30, 50)].into_iter(), 40), u64::MAX);
+        assert_eq!(frame_start([].into_iter(), 0), u64::MAX);
+        // The passes that shadows, authored effects and lighting record in.
+        assert_eq!(OTHER_PAIRS.start, PAIRS as usize + 1);
+        assert!(OTHER_PAIRS.contains(&18) && OTHER_PAIRS.contains(&(LOCAL_QUERIES as usize / 2 + LIGHTING_PAIRS - 1)));
     }
 
     #[test]
