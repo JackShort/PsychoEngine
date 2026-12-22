@@ -94,14 +94,14 @@ export async function openGPU({headless=true,args=[],browserName='chromium'}={})
   const pw=await import(libs)
   if(/^(1|true|yes|on)$/i.test(process.env.HEADLESS||''))headless=true
   const defaultGpu=/^(1|true|yes|on)$/i.test(process.env.DEFAULT_GPU||'')
+  // Chromium rounds GPU times to 100 us, which a fast card's passes stay under.
+  const timing=browserName==='chromium'?['--disable-dawn-features=timestamp_quantization']:[]
   const flags=browserName==='chromium'&&!defaultGpu&&(process.env.CHROMIUM||process.platform==='linux')?
     ['--enable-unsafe-webgpu',
-     // Chromium rounds GPU times to 100 us, which a fast card's passes stay under.
-     '--disable-dawn-features=timestamp_quantization',
      ...(process.platform==='darwin'?['--use-angle=metal']:
          process.platform==='linux'?['--enable-features=Vulkan','--use-gl=angle','--use-angle=vulkan']:[]),
      '--ignore-gpu-blocklist']:[]
-  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?process.env.CHROMIUM:undefined,args:[...flags,...args]})
+  const browser=await pw[browserName].launch({headless,executablePath:browserName==='chromium'?process.env.CHROMIUM:undefined,args:[...timing,...flags,...args]})
   return browser
 }
 export function observe(page){
