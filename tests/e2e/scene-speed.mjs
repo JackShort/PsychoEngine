@@ -1,4 +1,4 @@
-// GPU time per pass of one export in Chromium, for docs/parity.md.
+// GPU time per pass of one export in Chromium.
 // Draws several frames per display refresh (--bursts). With one, the display
 // paces the frames, the GPU idles between them and lowers its clock. Turns
 // shading features off one at a time (--off) and alternates the order.

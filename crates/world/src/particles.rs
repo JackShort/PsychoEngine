@@ -1533,7 +1533,7 @@ mod tests {
             );
         }
 
-        // 2. Opt-in Niagara-style GPU sim fields parse, validate, and round-trip cleanly.
+        // 2. Opt-in GPU sim fields parse, validate, and round-trip cleanly.
         let full_json = json!({
             "capacity": 512,
             "lifetime": 2.5,

@@ -1,5 +1,5 @@
 // Reconstruct from admitted birth indices (analytic path: `emit_particles`),
-// and optional ping-pong stateful GPU Niagara-style presentation simulation
+// and optional ping-pong stateful GPU presentation simulation
 // (`simulate_sub_particles` + `simulate_particles`) with 3D curl-noise turbulence,
 // point/vortex attractors, 3D scene BoxProxy BVH + Reverse-Z depth collisions,
 // connected trail ribbons / velocity-stretched sparks, and atomic sub-emitter bursts.

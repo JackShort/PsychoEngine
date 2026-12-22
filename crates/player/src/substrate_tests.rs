@@ -1,5 +1,5 @@
 //! Unit and real Metal/wgpu GPU tests for Wave 3A: Composable Material Slabs
-//! (UE5 Substrate parity), procedural/height/slope blend masks, self-shadowed
+//! (layered coats and sheen), procedural/height/slope blend masks, self-shadowed
 //! steep POM, and opt-in normal-aligned micro-displacement.
 use super::*;
 use std::collections::BTreeMap;

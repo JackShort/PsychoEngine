@@ -967,8 +967,7 @@ fn own_motion(at:vec2f)->f32{
 }
 // The lowest bit of the half-float depth in the history marks a pixel whose
 // colour cannot stand for a still detail: something moving by itself was there,
-// or all it held was replaced. Unreal's TAA keeps such a flag in its history's
-// alpha. The depth keeps nine mantissa bits, a step of at most .2%, which is
+// or all it held was replaced. The depth keeps nine mantissa bits, a step of at most .2%, which is
 // half the smallest difference the tests below act on.
 fn mark_depth(d:f32,left:bool)->f32{
     let bits=pack2x16float(vec2f(clamp(d,-65472.,65472.),0.))&0xfffeu;

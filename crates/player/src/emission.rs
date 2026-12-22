@@ -1,6 +1,6 @@
 //! Sparse GPU emitter descriptors and opt-in ping-pong stateful GPU particle simulation.
 //! Analytic emitters reconstruct directly from admitted birth indices with zero cross-frame state.
-//! Opt-in Niagara-style emitters (`gpuSim`, `turbulence`, `collideScene`, `attractor`, `ribbon`,
+//! Opt-in simulated emitters (`gpuSim`, `turbulence`, `collideScene`, `attractor`, `ribbon`,
 //! `subEmitter`) run a deterministic ping-pong compute pass reading the scene `BoxProxy` BVH and
 //! Reverse-Z depth buffer, writing into the same shared billboard/spark/ribbon sprite buffer.
 use crate::shared::Shared;

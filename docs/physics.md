@@ -244,7 +244,7 @@ Components use `c.joint(id)` to read and `c.tuneJoint(id, change)` to write. A w
 
 ## Ragdolls
 
-`world::physics::ragdoll` builds a ragdoll from a skeleton. Give it bones with names, parents and rest poses in model space. It recognises the usual humanoid names from Mixamo, Blender, Unreal and Biped rigs, or takes an explicit `regions` map from bone name to `pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin` or `foot`. Map a bone to `null` to leave it out. A full humanoid becomes 16 capsules on 15 joints. A partial skeleton becomes whatever chain it describes.
+`world::physics::ragdoll` builds a ragdoll from a skeleton. Give it bones with names, parents and rest poses in model space. It recognises the usual humanoid names of common rigs, such as Mixamo, Blender and Biped, or takes an explicit `regions` map from bone name to `pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin` or `foot`. Map a bone to `null` to leave it out. A full humanoid becomes 16 capsules on 15 joints. A partial skeleton becomes whatever chain it describes.
 
 | Joint | Kind | Limits |
 | --- | --- | --- |

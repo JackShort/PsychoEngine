@@ -135,7 +135,7 @@ These rules hold for every emitter with a `simulation`, analytic or stateful, in
 
 Use `space: "world"` for a directional effect on an actor that turns.
 
-**Hiding, stopping and destroying** differ, as they do in Unreal:
+**Hiding, stopping and destroying** differ:
 
 | Change | Live particles | Emission |
 | --- | --- | --- |
@@ -156,8 +156,6 @@ Hiding or destroying `crate` does not touch `spray`. If `spray` comes from a poo
 A hidden emitter with a rate above 0 is in mid-flow when it shows again. Set its rate to 0 as well if it should start afresh.
 
 An emitter without a `simulation` keeps no births. All its particles disappear as soon as its rate is 0 or its actor is hidden, so it suits steady smoke or dust and not bursts.
-
-Unreal 5.8 describes hiding a component as not drawing it, and skipping the simulation of [effects that are not rendered](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/NiagaraSystemVisibilityCullingSettings) as a separate culling setting. PsychoEngine has no such setting. `rate: 0` matches an Unreal 5.9 system whose [Inactive Response](https://dev.epicgames.com/documentation/unreal-engine/system-update-group-reference-for-niagara-effects-in-unreal-engine) is Complete.
 
 ### Interactive XPBD cloth & Verlet hair-strand grooms (`sim_xpbd.wgsl`)
 

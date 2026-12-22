@@ -1,4 +1,4 @@
-"""Measure example scenes in the desktop player for docs/parity.md.
+"""Measure example scenes in the desktop player.
 
   python3 tests/e2e/scene_speed.py scenes --out target/scene-speed
   python3 tests/e2e/scene_speed.py desktop target/scene-speed/canopy --modes 1080p,1440p
