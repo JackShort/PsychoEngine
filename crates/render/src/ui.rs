@@ -16,6 +16,12 @@ pub struct Overlay {
     pub(crate) depth_offset: [f32; 2],
     /// Run the interface without drawing it, as for a headset frame.
     pub(crate) hidden: bool,
+    /// The stable camera of the last scene draw, offline ones included.
+    pub(crate) camera: [f32; 16],
+    /// Leave it out of the frame, for a layer of its own.
+    pub(crate) apart: bool,
+    /// The interface alone over nothing, for a capture or a film.
+    layer: Option<w::Texture>,
     pub plane_report: Value,
     atlas: Atlas,
     pipeline: w::RenderPipeline,
@@ -162,6 +168,9 @@ impl Overlay {
             events: vec![],
             has_input: false,
             hidden: false,
+            camera: [0.; 16],
+            layer: None,
+            apart: false,
             result: String::new(),
             srgb: white,
             elapsed: 0.,
@@ -738,6 +747,103 @@ macro_rules! interface_api {
 }
 interface_api!(Renderer, false);
 interface_api!(PlanarRenderer, true);
+
+/// The interface apart from the frame, for captures and films.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl Renderer {
+    /// Drop the interface, so that later frames draw none.
+    pub fn interface_close(&mut self) {
+        self.overlay = None;
+    }
+    /// Leave the loaded interface out of drawn frames.
+    #[wasm_bindgen(setter)]
+    pub fn set_interface_apart(&mut self, on: bool) {
+        if let Some(layer) = &mut self.overlay {
+            layer.apart = on;
+        }
+    }
+    /// Run the interface for the committed tick with what `interface_frame`
+    /// passed. With `show`, also draw it over nothing, behind the depth of
+    /// the last scene draw, for `interface_pixels`.
+    pub fn interface_layer(&mut self, game: &Game, alpha: f32, show: bool) -> JsResult<()> {
+        let mut layer = self.overlay.take().ok_or_else(|| err("no UI loaded"))?;
+        let done = self.interface_pass(&mut layer, game, alpha, show);
+        self.overlay = Some(layer);
+        done
+    }
+    fn interface_pass(&self, layer: &mut Overlay, game: &Game, alpha: f32, show: bool) -> JsResult<()> {
+        let size = w::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 };
+        if show && layer.layer.as_ref().is_none_or(|t| t.size() != size) {
+            layer.layer = Some(self.device.create_texture(&w::TextureDescriptor {
+                label: Some("interface layer"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: self.config.format,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            }));
+        }
+        let mut commands = self.device.create_command_encoder(&Default::default());
+        layer.hidden = !show;
+        let camera = layer.camera;
+        let depth = self.scene_depth();
+        // A step without a picture still needs a target to pass on.
+        let target = layer.layer.as_ref().map(|t| t.create_view(&Default::default()));
+        let target = if show { target.as_ref().unwrap() } else { depth };
+        if show {
+            commands.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("clear interface layer"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations { load: w::LoadOp::Clear(w::Color::TRANSPARENT), store: w::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+        }
+        let done = layer.record(game, &self.device, &self.queue, &mut commands, target, depth, camera, alpha, None);
+        layer.hidden = false;
+        self.queue.submit([commands.finish()]);
+        done
+    }
+    /// The layer as rows of RGBA bytes, encoded for the display, its colour
+    /// multiplied by its alpha: over a picture it is `rgb + (1 - a) * picture`.
+    pub async fn interface_pixels(&self) -> JsResult<Vec<u8>> {
+        let image = self.overlay.as_ref().and_then(|l| l.layer.clone()).ok_or_else(|| err("no interface layer drawn"))?;
+        let (width, height) = (image.width(), image.height());
+        let swap = match image.format() {
+            w::TextureFormat::Bgra8Unorm => true,
+            w::TextureFormat::Rgba8Unorm => false,
+            other => return Err(err(format!("cannot read an interface layer in {other:?}"))),
+        };
+        let pitch = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let output = empty(&self.device, "interface readback", B::COPY_DST | B::MAP_READ, (pitch * height) as usize);
+        let mut commands = self.device.create_command_encoder(&Default::default());
+        commands.copy_texture_to_buffer(
+            image.as_image_copy(),
+            w::TexelCopyBufferInfo {
+                buffer: &output,
+                layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None },
+            },
+            image.size(),
+        );
+        self.queue.submit([commands.finish()]);
+        let bytes = crate::render::mapped(&output).await?;
+        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        for row in bytes.chunks_exact(pitch as usize) {
+            out.extend_from_slice(&row[..(width * 4) as usize]);
+        }
+        if swap {
+            out.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        }
+        Ok(out)
+    }
+}
 
 #[cfg(test)]
 mod tests {

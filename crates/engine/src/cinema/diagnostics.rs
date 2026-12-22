@@ -514,7 +514,7 @@ fn linear_tile(
         result["peak"] = json!(peak);
         result["componentsAboveOne"] = json!(high);
         result["thumbnail"] = json!("linear box average then display transform");
-        let png = media::display(tw, th, &samples, look)?;
+        let png = media::display(tw, th, &samples, look, None)?;
         rgb_image(crate::image::Image::decode(&png)?)?
     } else {
         result["thumbnail"] = json!(match name {

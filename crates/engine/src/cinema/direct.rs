@@ -235,6 +235,7 @@ fn setup(db: &Db, s: &Session, a: &Value, action: &str) -> Result<Value> {
         "rays",
         "shadows",
         "passes",
+        "interface",
         "subjects",
         "measures",
         "safe",

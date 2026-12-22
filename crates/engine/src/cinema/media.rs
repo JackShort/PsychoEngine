@@ -168,6 +168,7 @@ pub(super) fn display(
     height: u32,
     data: &[[f32; 4]],
     look: Look,
+    interface: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let w = width as usize;
     let h = height as usize;
@@ -240,6 +241,9 @@ pub(super) fn display(
                     .map(|v| (srgb(v) * 255. + dither).round() as u8),
             );
         }
+    }
+    if let Some(layer) = interface {
+        crate::interface_layer::blend(&mut output, layer)?;
     }
     png_bytes(width, height, &output)
 }

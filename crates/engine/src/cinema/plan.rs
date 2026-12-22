@@ -25,6 +25,8 @@ pub(super) struct Settings {
     pub sampling_seed: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_history: Option<history::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<crate::interface_layer::Interface>,
     pub stems: Vec<String>,
     // Pin the exclusive end of the mix context for new extracts while
     // retaining the original behavior of older plans without this field.
@@ -179,6 +181,7 @@ impl Settings {
             motion_pairs: None,
             sampling_seed: sampling::parse(a)?,
             plugin_history: None,
+            interface: crate::interface_layer::parse(a.get("interface"), [width, height])?,
             mix_through,
             preset: preset.into(),
             width,
@@ -206,7 +209,10 @@ impl Settings {
         self.outputs.iter().any(|s| s == name)
     }
     pub fn planes(&self) -> impl Iterator<Item = &str> {
-        std::iter::once("beauty").chain(self.passes.iter().map(String::as_str))
+        // The interface comes first, since a composite beauty takes it in.
+        self.interface.iter().map(|_| "interface")
+            .chain(std::iter::once("beauty"))
+            .chain(self.passes.iter().map(String::as_str))
     }
     pub fn images(&self, frame: u32, plane: &str) -> Vec<String> {
         if plane == "beauty" {
@@ -215,6 +221,8 @@ impl Settings {
                 .filter(|k| k.as_str() != "wav")
                 .map(|k| format!("{k}/{frame:06}.{k}"))
                 .collect()
+        } else if plane == "interface" {
+            vec![format!("interface/{frame:06}.png")]
         } else {
             vec![format!("passes/{plane}/{frame:06}.exr")]
         }
@@ -231,7 +239,8 @@ impl Settings {
         let pixels = self.width as u64 * self.height as u64;
         let count = self.frames.len() as u64;
         let per_pixel =
-            self.has("png") as u64 * 3 + self.has("exr") as u64 * 8 + 8 * self.passes.len() as u64;
+            self.has("png") as u64 * 3 + self.has("exr") as u64 * 8 + 8 * self.passes.len() as u64
+                + self.interface.is_some() as u64 * 8;
         let masks = self
             .frames
             .iter()
@@ -457,6 +466,7 @@ pub(super) fn summary(id: &str, plan: &Plan) -> Value {
         "settingsBelowMaster":{"resolution":s.width<3840||s.height<2160,"temporal":s.temporal<8,"spatial":s.spatial<4,
           "shadows":s.shadows<4096,"rays":s.rays<96,"warmup":s.warmup<8}});
     result["samplingSeed"] = json!(s.sampling_seed);
+    if let Some(v)=&s.interface { result["interface"]=json!(v); }
     if let Some(h)=&s.plugin_history {
         result["pluginHistory"]=json!(h);
     }

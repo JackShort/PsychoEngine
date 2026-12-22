@@ -1,6 +1,6 @@
 // One bounded request per line from the Rust worker. Only a verified build
 // and the fixed engine runtime are visible to the private browser origin.
-import {openGPU,installTiles} from './harness.mjs'
+import {openGPU,installTiles,installInterface} from './harness.mjs'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -34,7 +34,7 @@ function requireSpace(bytes){
 const files=new Map()
 for(const [name,item] of Object.entries(manifest.files)){
   if(/^stream\/(cells\/c|(pages|manifests|bundles)\/p)-?\d+_-?\d+_-?\d+\.json$/.test(name)||
-    /^(navigation\.tiles|orders\.psbc|levels\.json|world\.json|(actors|audio)\/[A-Za-z0-9_.-]+\.(act|wav))$/.test(name)||
+    /^(navigation\.tiles|orders\.psbc|interface\.pui|levels\.json|world\.json|(actors|audio)\/[A-Za-z0-9_.-]+\.(act|wav))$/.test(name)||
     /^(levels\/[0-9a-f]{20}\/)?(scenery\.json|world\.sky|background\.sky|scenery\/[A-Za-z0-9_.-]+\.mesh|materials\/[A-Za-z0-9_.-]+\.mat)$/.test(name)){
     files.set(name,[path.join(entry,name),item.sha256])
   }
@@ -115,6 +115,7 @@ async function start(opts){
   await page.exposeFunction('filmStep',step)
   await page.goto(origin+'/'+key+'/')
   await page.evaluate(installTiles)
+  await page.evaluate(installInterface)
   const report=await page.evaluate(async opts=>{
     const api=await import(new URL('runtime.mjs',document.baseURI).href)
     window.film=api
@@ -129,8 +130,8 @@ try{
     let report
     if(msg.op==='start')report=await start(msg)
     else{
-      if(!setup||!['plane','mix','masks'].includes(msg.op))throw Error('unknown film operation')
-      const limit=msg.op==='masks'?setup.width*setup.height*4*msg.tags.length:msg.op==='plane'?setup.width*setup.height*16:msg.samples*8
+      if(!setup||!['plane','mix','masks','interface'].includes(msg.op))throw Error('unknown film operation')
+      const limit=msg.op==='masks'?setup.width*setup.height*4*msg.tags.length:msg.op==='plane'||msg.op==='interface'?setup.width*setup.height*16:msg.samples*8
       requireSpace(Math.max(limit*2,setup.width*setup.height*64))
       sink={fd:fs.openSync(output,'w',0o600),limit,offset:0}
       steps=0;told=Date.now()

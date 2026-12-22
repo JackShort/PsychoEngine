@@ -195,8 +195,78 @@ export function installTiles(){
     return {serveTiles,settleTiles,streams:()=>!!virtual()}
   }
 }
+// The packaged interface as the player shows it in a run. It gets one frame per
+// tick from the start, so transitions and captions stand where they stood in
+// the game, whatever is drawn. Menu choices are not part of a recording, so
+// the interface has the state it opens with.
+export function installInterface(){
+  window.interfaceHost=async({r,g,read,world,presentation,size,options={},audio,profile='standard'})=>{
+    const {phase='playing',settings,viewport,size:css=size}=options
+    if(!r.interface_layer)throw Error('This build has no interface to capture. Build the project again.')
+    const pack=await read('interface.pui').catch(()=>{throw Error('This project has no interface to capture')})
+    const {audioConfig}=await import(new URL(audio,document.baseURI).href)
+    // A project that sets none has null here.
+    presentation??={}
+    const {game}=world
+    const {cues={},events:mapped={}}=audioConfig(game.play?.audio,presentation.audio)??{}
+    const cameras=Object.fromEntries(world.scene.entities.filter(e=>e.components.Camera)
+      .map(({id,components:c})=>[id,{eye:c.Transform.translation,...c.Camera}]))
+    const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialogue:1,captions:true,...settings}
+    const view={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:false,contrast:false,safeArea:[0,0,0,0],
+      ...viewport,size:css,pixelRatio:size[0]/css[0]}
+    const input=phase==='playing'?undefined:{...JSON.parse(g.bindings(JSON.stringify(presentation.controls??game.play?.controls??null),'{}')),mode:'default'}
+    const model={phase,input,title:game.name,description:game.description,selected:[],teams:game.armies,cameras,view:cameras[presentation.camera],
+      cursor:{mode:'visible',actual:'visible',supported:false,locked:false,pending:false,attempts:0},
+      display:{profile,resolution:'fixed',scale:1,relief:null,output:{requested:'sdr',mode:'sdr'},xr:{supported:false,active:false}},
+      settings:prefs,hasSave:false,persistence:{mode:'none'},touch:false}
+    let at=-1,seen=0,caption='',until=0,last=new Map()
+    // The mixer shows the caption of each cue it is given to play.
+    const listen=()=>{
+      const rows=JSON.parse(g.events(seen))
+      seen+=rows.length
+      for(const e of rows){
+        const rule=Object.hasOwn(mapped,e.kind)?mapped[e.kind]:null
+        if(e.kind!=='audio'&&!rule)continue
+        if(Number.isFinite(rule?.minTicks)){
+          if(e.tick>=last.get(e.kind)&&e.tick-last.get(e.kind)<rule.minTicks)continue
+          last.set(e.kind,e.tick)
+        }
+        const data=e.kind!=='audio'?rule:typeof e.detail==='string'?JSON.parse(e.detail):e.detail
+        if(data?.cursor&&data.action!=='play'||data?.parameter||data?.stop||data?.move)continue
+        const cue=typeof data?.cue==='string'&&Object.hasOwn(cues,data.cue)&&cues[data.cue]
+        if(cue?.caption){caption=cue.caption;until=e.tick+(cue.captionMs||2000)*.06}
+      }
+    }
+    const frame=()=>r.interface_frame(JSON.stringify({model:{...model,caption:at<until?caption:''},viewport:view,timeMs:at*1000/60,events:[]}))
+    return {
+      // Go to `tick`, which the game must reach, one tick at a time.
+      async advance(tick,step,yields){
+        if(at>tick||at<0){
+          r.interface_close()
+          r.interface_load(pack)
+          r.interface_apart=options.mode==='layer'
+          at=-1;seen=0;caption='';until=0;last=new Map()
+          await step(0)
+        }
+        while(at<tick){
+          if(at>=0)await step(at+1)
+          at++
+          if(g.tick()!==at)throw Error('Simulation ended before tick '+tick)
+          listen();frame();r.interface_layer(g,1,false)
+          if(at%64===0)await yields?.(at)
+        }
+      },
+      // The layer over the scene just drawn at this tick, as RGBA bytes.
+      async pixels(alpha=1){
+        frame();r.interface_layer(g,alpha,true)
+        return r.interface_pixels()
+      }
+    }
+  }
+}
 export async function initFixture(page,config){
   await page.evaluate(installTiles)
+  await page.evaluate(installInterface)
   return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
@@ -267,7 +337,7 @@ export async function initFixture(page,config){
         return intervals
     }
     const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
-    Object.assign(window,{r,g,wasm,draw,load,loadBackground,serveTiles,settleTiles,meta:JSON.parse(meta),world:JSON.parse(world)})
+    Object.assign(window,{r,g,wasm,fetchItem,draw,load,loadBackground,serveTiles,settleTiles,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },config)
 }

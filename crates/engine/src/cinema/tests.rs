@@ -92,7 +92,7 @@ fn pcm_and_display_encodings_are_readable() {
     assert!(media::validate_wav(&wave, 3).is_err());
     assert!(media::validate_wav(&wave[..40], 2).is_err());
     let look = media::Look::from_sample(&json!({"views":[{"weight":1,"camera":{"exposure":1}}]})).unwrap();
-    let png = media::display(8, 4, &[[0.2, 0.1, 0.05, 1.]; 32], look).unwrap();
+    let png = media::display(8, 4, &[[0.2, 0.1, 0.05, 1.]; 32], look, None).unwrap();
     let image = crate::image::Image::decode(&png).unwrap();
     assert_eq!((image.w, image.h), (8, 4));
     assert!(image.pixels.iter().all(|p| p[0] > p[1] && p[1] > p[2]));
@@ -204,7 +204,7 @@ fn grade_layers_dissolve_in_linear_display_space() {
             "grade":{"curve":"linear","gain":gain,"vignette":0,"sharpen":0,"bloom":0,"grain":0}}});
     let look = media::Look::from_sample(&json!({"views":[
         shot([1,0,0],0.75),shot([0,1,1],0.25)]})).unwrap();
-    let png = media::display(16,8,&[[0.5,0.5,0.5,1.];128], look).unwrap();
+    let png = media::display(16,8,&[[0.5,0.5,0.5,1.];128], look, None).unwrap();
     let image=crate::image::Image::decode(&png).unwrap();
     let channel=|x| (srgb(x)*255.).round() as u8;
     let expected=[channel(0.375),channel(0.125),channel(0.125)];

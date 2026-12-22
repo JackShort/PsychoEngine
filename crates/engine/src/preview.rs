@@ -2,7 +2,9 @@
 //! checked build. No development handles are ever installed in the player.
 use crate::{
     error::Args,
-    evidence, jobs, pack, project, runner,
+    evidence,
+    interface_layer::{self, Interface, Mode},
+    jobs, pack, project, runner,
     store::{self, Db, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -554,6 +556,7 @@ struct Settings {
     clip_format: String,
     pass: (&'static str, u32),
     views: Value,
+    interface: Option<Interface>,
 }
 impl Settings {
     fn read(op: &str, a: &Value) -> Result<Self> {
@@ -614,6 +617,11 @@ impl Settings {
                 "video format requires a multi-frame clip (set frames > 1 or duration)"
             );
         }
+        let interface = interface_layer::parse(a.get("interface"), [w, h])?;
+        ensure!(
+            frames == 1 || interface.as_ref().is_none_or(|v| v.mode == Mode::Composite),
+            "a clip takes interface:composite. Use film.direct for a layer of every frame"
+        );
         let clip_format = format.unwrap_or("webm");
         if frames > 1 && clip_format == "mp4" {
             ensure!(
@@ -658,6 +666,7 @@ impl Settings {
             clip_format: clip_format.into(),
             pass: (pass_name, pass_debug),
             views,
+            interface,
         })
     }
 }
@@ -678,6 +687,10 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
         ensure!(
             !background,
             "background applies to stills and clips replayed from a build"
+        );
+        ensure!(
+            a.get("interface").is_none(),
+            "interface applies to stills and clips replayed from a build. A live capture shows the player's own"
         );
         return frame::capture(db, s, a);
     }
@@ -751,6 +764,7 @@ fn produce_with(
         clip_format,
         pass: (pass_name, pass_debug),
         views,
+        interface,
     } = Settings::read(op, a)?;
     let (rev, build, dir, seal, base_hashes, base_world_sha, base_orders_sha) = match a.opt("build")
     {
@@ -831,7 +845,7 @@ fn produce_with(
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
        "views":views,"tick":tick,"warmup":warmup,"recording":replay(&a["recording"])?,"frames":frames,"fps":fps,
        "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug,
-       "debugDraw":!sweep&&a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false)}),
+       "interface":interface,"debugDraw":!sweep&&a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false)}),
         watch,
     )?;
     meta["camera"] = meta["lenses"].clone();
@@ -847,6 +861,9 @@ fn produce_with(
     if !sweep && a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false) {
         // Mark the image so it is never mistaken for a clean frame.
         meta["debugDraw"] = json!(true);
+    }
+    if let Some(v) = &interface {
+        meta["interface"] = json!(v);
     }
     if !candidate.is_null() {
         meta["candidate"] = candidate.clone()
@@ -908,6 +925,20 @@ fn produce_with(
     let mut out = meta.clone();
     out["previews"] = json!([path]);
     out["image"] = image;
+    if interface.is_some_and(|v| v.mode == Mode::Layer) {
+        let mut layers = vec![];
+        for i in 0..meta["lenses"].as_array().map_or(0, Vec::len) {
+            let raw = fs::read(scratch.0.join(format!("interface-{i}.rgba")))?;
+            ensure!(raw.len() == (w * h * 4) as usize, "incomplete interface layer");
+            let file = format!("interface-{i}.png");
+            let png = interface_layer::png(w, h, raw.as_chunks().0.iter().copied())?;
+            project::atomic(scratch.0.join(&file), &png)?;
+            let about = json!({"operation":op,"build":build,"tick":tick,"index":i,"interface":meta["interface"],"over":out["image"]["id"]});
+            let (item, path) = retain(db, &rev, &scratch.0, &file, "image/png", &about)?;
+            layers.push(json!({"image":item["id"],"path":path}));
+        }
+        out["interfaceLayers"] = json!(layers);
+    }
     let small = fs::read(scratch.0.join("thumb.jpg"))?;
     ensure!(small.len() <= 262144, "oversized preview");
     let artifact = evidence::retain(

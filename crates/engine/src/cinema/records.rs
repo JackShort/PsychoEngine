@@ -122,6 +122,10 @@ pub(super) fn channels(s: &Settings) -> Value {
     let mut map = json!({});
     for name in s.planes() {
         let (format, meaning) = match name {
+            "interface" => (
+                "16-bit RGBA PNG",
+                "the player's interface, display-encoded with straight alpha",
+            ),
             "objectId" | "materialId" => {
                 ("uint32 ID", "nearest depth-tested surface, see ids.json")
             }
@@ -245,7 +249,7 @@ impl Checks {
             report.inspect(dir, &name, &row["files"][&name], Ok(()));
         }
         if manifest["plan"] == id {
-            let history = s.planes().all(|name| {
+            let history = s.planes().filter(|name| *name != "interface").all(|name| {
                 let reported = row["reports"][name].get("pluginHistory");
                 match (&s.plugin_history,reported) {
                     (None,None)=>true,

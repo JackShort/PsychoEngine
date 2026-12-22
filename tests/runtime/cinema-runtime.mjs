@@ -1,7 +1,7 @@
 // No animation callback, wall-clock scheduling or screen capture.
 import init,* as player from './player.js'
 const {Game,Renderer}=player
-let g,r,settings,scene,wasm,tiles,settled
+let g,r,settings,scene,wasm,tiles,settled,host
 // Tell the worker that a step has finished, never that one has begun or been
 // queued. Only this and written blocks extend its deadline after the replay.
 const finished=()=>{window.filmStep().catch(()=>{})}
@@ -123,7 +123,7 @@ export async function start(config,onVerified){
   r=await Renderer.connect(canvas,g,meta,base,false,width,height,1,
     undefined,undefined,undefined,'{"wholeTextures":true}')
   tiles=window.tileStream(r,decodePage,read,{whole:true,served:finished,limit:256*1024*1024})
-  settled=undefined
+  settled=host=undefined
   await catalog()
   const sky=active?.sky??!!scene.game.environment.sky?.asset
   if(sky)r.sky(await read('world.sky'))
@@ -456,6 +456,27 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
     effects:report.effects,visibility:JSON.parse(visibility),
     wasmBytes:wasm.memory.buffer.byteLength,gpuBytes:report.memoryEstimate}
 }
+// The player's interface at a frame's own tick, over nothing. The scene draw
+// before it gives its camera, and the depth that hides markers in the world.
+export async function interface_({sample,options}){
+  const {width,height,rays,tileSize}=settings
+  host??=await window.interfaceHost({r,g,read,world:scene,size:[width,height],options,audio:'./audio.mjs',
+    presentation:JSON.parse(await read('manifest.json',true)).presentation})
+  const history=timeline&&historyReport()
+  if(history)await historyPrepare([sample],history)
+  await host.advance(sample.tick,tick=>{
+    if(g.seek(tick)!==tick||g.digest()!==settings.tickHashes[tick])throw Error('interface replay mismatch at tick '+tick)
+  },()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
+  await seek(sample)
+  if(history)historyUse(sample,history)
+  if(!r.draw(g,JSON.stringify({...sample.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
+    throw Error('GPU sample lost at tick '+sample.tick)
+  const pixels=Float32Array.from(await host.pixels(sample.camera.alpha??1),v=>v/255)
+  for(let row=0;row<height;row+=tileSize)
+    await send(new Uint8Array(pixels.buffer,row*width*16,Math.min(tileSize,height-row)*width*16))
+  return {tick:sample.tick}
+}
+export {interface_ as interface}
 export async function mix(input){
   const {soundtrack}=await import('./mix.mjs')
   let heard=0

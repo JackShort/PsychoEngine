@@ -40,6 +40,7 @@ pub mod media;
 pub mod radiance;
 pub mod grading;
 pub mod image;
+mod interface_layer;
 pub mod fab;
 pub mod assets;
 pub mod materials;

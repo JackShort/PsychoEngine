@@ -1992,7 +1992,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if !offline && let (Some(lv), Some(destination)) = (camera.live_view.as_ref().filter(|v| v.active), display.as_ref()) {
          self.encode_live_view(game, &mut commands, destination, lv)?;
       }
-      if !offline&&self.overlay.is_some()&&let Some(destination)=&display{
+      if let Some(layer)=&mut self.overlay{layer.camera=interface_clip.to_cols_array();layer.depth_offset=[jitter.x*0.5,-jitter.y*0.5];}
+      if !offline&&self.overlay.as_ref().is_some_and(|l|!l.apart)&&let Some(destination)=&display{
          journal.add(Pass::Overlay);
          let ts=self.clock.as_ref().filter(|_|camera.debug==0).map(|c|c.render(10));
          // UI and pointer projection use the stable camera after temporal resolve.
@@ -2887,7 +2888,12 @@ fn halton(n:u32)->Vec2{
 #[cfg(not(target_arch="wasm32"))]
 use native::mapped;
 #[cfg(target_arch="wasm32")]
-async fn mapped(buffer:&Buffer)->JsResult<Vec<u8>>{
+impl Renderer{
+   /// Depth of the last scene draw.
+   pub(crate) fn scene_depth(&self)->&w::TextureView{&self.targets.depth.view}
+}
+#[cfg(target_arch="wasm32")]
+pub(crate) async fn mapped(buffer:&Buffer)->JsResult<Vec<u8>>{
     let ready=js_sys::Promise::new(&mut |ok,fail|{
         buffer.map_async(w::MapMode::Read,..,move|result|{
             match result{

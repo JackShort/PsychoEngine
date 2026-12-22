@@ -820,6 +820,10 @@ pub(super) fn pass(name: &str) -> Result<(u32, bool)> {
 impl Director<'_> {
     pub fn plane(&self, frame: u32, name: &str, settings: &Settings) -> Result<Value> {
         let views = self.seq.views(frame);
+        if name == "interface" {
+            let &(s, _) = views.iter().max_by(|a, b| a.1.total_cmp(&b.1)).context("uncovered frame")?;
+            return Ok(json!({"op":"interface","sample":self.camera(s, frame as f64)?.central(),"options":settings.interface}));
+        }
         let (debug, integrate) = pass(name)?;
         let mut samples = Vec::new();
         let mut previous = None;
@@ -895,6 +899,9 @@ impl Director<'_> {
                 display.push(json!({"weight":weight,"exposure":view.exposure,"grade":view.grade}));
             }
             command["display"]=Value::Array(display);
+            if settings.interface.as_ref().is_some_and(|v|v.mode==crate::interface_layer::Mode::Composite) {
+                command["interface"]=json!(world::fingerprint(&self.plane(frame,"interface",settings)?));
+            }
         }
         Ok(command)
     }

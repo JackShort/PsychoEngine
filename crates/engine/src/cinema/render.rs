@@ -286,6 +286,11 @@ pub(super) fn execute_detailed(
             );
             progress.stage("write")?;
             let mut pixels = worker.read::<4>((s.width * s.height) as usize)?;
+            if name == "interface" {
+                let layer = pixels.iter().map(|p| p.map(|v| (v * 255.).round() as u8));
+                let bytes = crate::interface_layer::png(s.width, s.height, layer)?;
+                work.row["files"][&images[0]] = put(&dir, &images[0], &bytes)?;
+            }
             if name == "motion" && cmd["previous"].is_null() {
                 pixels.fill([0., 0., 0., 1.]);
             }
@@ -296,10 +301,15 @@ pub(super) fn execute_detailed(
                 );
                 report["linear"] = metric(&pixels);
             }
-            for image in &images {
+            for image in images.iter().filter(|_| name != "interface") {
                 let bytes = if image.ends_with(".png") {
                     let look = media::Look::from_sample(&sample)?;
-                    let png = media::display(s.width, s.height, &pixels, look)?;
+                    let layer = if cmd["interface"].is_null() {
+                        None
+                    } else {
+                        Some(fs::read(project::local(&dir, &s.images(frame, "interface")[0])?)?)
+                    };
+                    let png = media::display(s.width, s.height, &pixels, look, layer.as_deref())?;
                     let img = crate::image::Image::decode(&png)?;
                     let clipped = img.pixels.iter().filter(|v| v[..3].contains(&255)).count();
                     report["clippedFraction"] = json!(clipped as f64 / pixels.len() as f64);
