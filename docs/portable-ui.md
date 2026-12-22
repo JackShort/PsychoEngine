@@ -38,7 +38,7 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 
 - `ui.schema` returns the exact CSS properties, available lengths, selectors, helpers and event names. Use element, class, ID, descendant and state selectors, CSS custom properties, flex, grid, block and absolute layouts. Width and height conditions use `@media(min-width:700px) and (max-height:640px)`. The same block accepts `(prefers-contrast: more)` and `(prefers-reduced-motion: reduce)`, each also with `no-preference`. Unsupported properties and unsupported layout values are errors. This is a subset of CSS.
 - Use `transition` for changed properties and `@keyframes` with `animation` for timed motion. Supply deterministic `timeMs` and `atMs` in inspections. Test `reducedMotion` independently. The viewport supports `size` in CSS pixels, `scale`, `pixelRatio`, `textScale`, `safeArea` in top/right/bottom/left order, `theme`, `locale`, `variables` and `contrast`.
-- Map `fonts` from family alias to a project TTF/OTF asset ID or `builtin:mono`. Map `images` to PNG/SVG assets. Use `<image src="frame" slice={8}/>` for nine-slice panels. SVG inputs cannot fetch external references. The current atlas is 2048 square, with a 12 MiB input budget and 16,384 total quads. Inspect `draw.dropCount`, and see [text lost to a full atlas](#text-lost-to-a-full-atlas).
+- Map `fonts` from family alias to a project TTF/OTF asset ID or `builtin:mono`. Map `images` to PNG/SVG assets. Use `<image src="frame" slice={8}/>` for nine-slice panels. SVG inputs cannot fetch external references. Each image can be up to 2048 × 2048 pixels. The portable package allows 32 MiB including image pixels, code and fonts. The interface supports 16,384 total quads. Inspect `draw.dropCount`, and see [text lost to a full atlas](#text-lost-to-a-full-atlas).
 - Localize with `strings` keyed by locale, `t(key,fallback)` and `stringKey` for inspection. Use `themes` for maps of CSS custom properties. Check right-to-left text with a font that covers the chosen script.
 - Use `world={[x,y,z]}` to anchor a node in the shared world. The default depth test respects scene occlusion. `depth="always"` keeps a marker readable through surfaces. World-anchored nodes and `surface={...}` panels project cleanly into every stereo eye and split-screen view using each view's own camera projection and depth texture. Pointer handlers receive `event.detail.world` and `event.detail.ray` (plus `event.detail.hand` when triggered by a 3D WebXR ray).
 - For drag and drop use `draggable`, `dropTarget` and `onDrop`. The source is `event.detail.from`. See [drag and drop](#drag-and-drop) for payloads, typed targets and the keyboard and controller equivalent.
@@ -372,19 +372,21 @@ Input and `ui.reload` need a control attachment. Build the replacement revision 
 
 ### Text lost to a full atlas
 
-Images and glyphs share one 2048 × 2048 atlas. Images go in first, on shelves of one height each, tallest first. Glyphs use what is left and grow with the pixel ratio. When they do not fit, letters vanish from the screen while the layout, labels and semantic tree stay complete. A screen can pass at pixel ratio 1 and lose text at 2.
+Images and glyphs share one atlas. During packaging, the engine selects the smallest square that fits the images with a one-pixel border on every side and leaves at least 1,048,576 texels available for text. The sides start at 2048 pixels (16 MiB for the texture) and grow in steps of 128 to at most 4096 (64 MiB). The player repeats that calculation when opening a package. Changing screens keeps the same dimensions. Replacing a package can grow or shrink the texture. Check `draw.atlas` for the selected dimensions and `draw.atlasPixels` for occupied texels, including borders.
+
+The space reserved for text can be split into several regions. Images go in first, tallest first, each as high up as it fits, or in plain rows where that leaves more room. Glyphs then fill the space below and beside them, and grow with the pixel ratio. When they do not fit, letters vanish from the screen while the layout, labels and semantic tree stay complete. A screen can pass at pixel ratio 1 and lose text at 2.
 
 `build.create`, `pe export` and `qa.check` lay the interface out at pixel ratios 1, 2 and 3 and warn about each screen that would lose draws. A build still succeeds and carries the warning in `result.warnings`. An interface that fits adds nothing to the result. For example:
 
 ```json
 {"severity":"warning","kind":"ui_dropped_draws","target":"ui",
- "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 169 draws: 41 at pixel ratio 2, 86 at pixel ratio 3. …",
+ "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 169 draws: 18 at pixel ratio 2, 84 at pixel ratio 3. …",
  "count":2,
- "screens":[{"phase":"menu","screen":"controls","opened":["open-settings","open-controls"],"draws":169,"dropped":{"1":0,"2":41,"3":86}}],
- "images":{"count":4,"rows":2000,"freeRows":48,"coveredPercent":54,"shelves":[{"rows":640,"usedWidth":1102,"count":1,"images":["art-0"]}]}}
+ "screens":[{"phase":"menu","screen":"controls","opened":["open-settings","open-controls"],"draws":169,"dropped":{"1":0,"2":18,"3":84}}],
+ "images":{"count":4,"atlas":[2048,2048],"rows":2000,"freeRows":48,"coveredPercent":54,"openPercent":26}}
 ```
 
-`freeRows` is the full-width height left for text. A shelf with a small `usedWidth` wastes the rest of its rows, so turning, resizing or splitting its images can free space without losing texels. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:2}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
+`openPercent` is the part of the atlas left for text, and `freeRows` the rows with no image at all. The rest, beyond `coveredPercent`, is closed in above other images. A wide image below narrower ones closes in the most, so turning, resizing or splitting images can free space without losing texels. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:2}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
 
 The check starts from each player phase with the project's opening state at 1280 × 720 and presses up to 64 controls per phase, at most four deep. It does not play the game. Use `ui.test` with a `run` or your own `model` for screens that need progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
 
@@ -405,7 +407,7 @@ Before the projection fix, two frames of a stationary ticket in build `000d2f8af
 ```sh
 cargo test --offline -p interface --features compiler --lib
 cargo test --offline -p player --test portable_ui
-node tests/unit/ui-devices.mjs
+cargo test --offline -p player --lib input::
 ```
 
 Use a fresh output folder and the local Chromium environment. The first public workflow creates [Folio](../tests/fixtures/folio.ui/game.jsx) from the blank template. It exercises the animated menu, keyboard focus, virtual inventory, drag and drop, dialogue, HUD, deterministic replay, live edits and rollback. The second runs [a Psychoscript program](../tests/fixtures/panel-check.psy) on a private branch. It lowers JSX, tests and restores a headless projected click, seals the edit and exercises a standalone WebGPU export with touch, text composition and assistive activation. The final command independently checks the recorded results. See [the planar renderer](planar.md) for UI-only projects and batched 2D worlds.

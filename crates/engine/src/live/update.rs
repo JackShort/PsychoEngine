@@ -850,14 +850,29 @@ pub(super) fn plan_between_with_pose(
     let clear_preview = clear_arg
         .map(|raw| cleared_previews(raw, preview_params, params_arg, old, next, &mut issues))
         .unwrap_or_default();
-    if (!validated.is_empty() || !clear_preview.is_empty())
-        && issues.iter().all(|i| i["domain"] != "params")
-    {
-        steps.push(PlannedStep::ParamSwap {
-            values: validated,
-            preview: preview_params,
-            clear_preview,
-        });
+    if issues.iter().all(|i| i["domain"] != "params") {
+        // The player reports only parameters that its running build declares.
+        // Drop the previews of any that `next` removes while it still can, so
+        // the rollback keeps their values.
+        let (kept, removed): (Vec<_>, Vec<_>) =
+            clear_preview.into_iter().partition(|name| declares(next, name));
+        if !removed.is_empty() {
+            steps.insert(
+                0,
+                PlannedStep::ParamSwap {
+                    values: serde_json::Map::new(),
+                    preview: preview_params,
+                    clear_preview: removed,
+                },
+            );
+        }
+        if !validated.is_empty() || !kept.is_empty() {
+            steps.push(PlannedStep::ParamSwap {
+                values: validated,
+                preview: preview_params,
+                clear_preview: kept,
+            });
+        }
     }
 
     let compatible = issues.is_empty();
@@ -1087,6 +1102,10 @@ fn plugin_rollback_review(
     .map_err(anyhow::Error::msg)
 }
 
+fn declares(snap: &Snapshot, name: &str) -> bool {
+    snap.project.game.host().is_some_and(|h| h.params.contains_key(name))
+}
+
 /// Check the previews an update asks to drop. Undoing an update that added a
 /// parameter names one that only the running build declares, so either build
 /// may declare it. The player drops every preview for an empty name, which no
@@ -1106,13 +1125,10 @@ fn cleared_previews(
     if !names.is_empty() && !preview {
         issue("clear_requires_preview", &Value::Null, "clearPreview requires preview: true".into());
     }
-    let declared = |snap: &Snapshot, name: &str| {
-        snap.project.game.host().is_some_and(|h| h.params.contains_key(name))
-    };
     let mut out = Vec::new();
     for value in names {
         match value.as_str() {
-            Some(name) if !declared(old, name) && !declared(next, name) => {
+            Some(name) if !declares(old, name) && !declares(next, name) => {
                 issue("unknown_param", value, format!("unknown runtime parameter {name:?}"));
             }
             Some(name) if params.is_some_and(|p| p.get(name).is_some()) => {
@@ -1166,13 +1182,15 @@ fn rollback_arguments(
     if applied.iter().any(|item| item.kind == "sceneSwap") {
         out["poseMode"] = json!("preserve");
     }
-    if let Some(item) = applied.iter().find(|item| item.kind == "paramSwap") {
-        let params = param_rollback_payload(&item.result, preview);
-        if params["values"].as_object().is_some_and(|m| !m.is_empty()) {
-            out["params"] = params["values"].clone();
+    // Parameters removed by the new build are dropped in a step of their own.
+    for item in applied.iter().filter(|item| item.kind == "paramSwap") {
+        let step = param_rollback_payload(&item.result, preview);
+        for (name, value) in step["values"].as_object().into_iter().flatten() {
+            out["params"][name] = value.clone();
         }
-        if params["clearPreview"].as_array().is_some_and(|a| !a.is_empty()) {
-            out["clearPreview"] = params["clearPreview"].clone();
+        let clear = step["clearPreview"].as_array().filter(|names| !names.is_empty());
+        if let Some(names) = clear {
+            out["clearPreview"] = json!(names);
         }
         out["preview"] = json!(preview);
     }
@@ -1529,6 +1547,36 @@ mod tests {
             back.steps.last().unwrap().summary(),
             json!({"kind": "paramSwap", "keys": [], "preview": true, "clearPreview": ["beacon.intensity"]})
         );
+        // Undoing an update that added the parameter drops its preview while the
+        // running build still declares it, and keeps the value for a redo.
+        let mut bare = s1.project.clone();
+        bare.game.play.as_mut().unwrap().params.clear();
+        let s0 = snapshot_for(bare, "b0", "r0", "ui-ccc", "prog-1");
+        let glow = json!(["beacon.intensity"]);
+        let removal = plan_between_with_pose(
+            std::path::Path::new("."),
+            "b2",
+            "b0",
+            &s2,
+            &s0,
+            false,
+            None,
+            true,
+            Some(&glow),
+            "preserve",
+        )
+        .unwrap();
+        assert!(removal.compatible, "issues: {:?}", removal.issues);
+        assert_eq!(removal.steps[0].summary()["clearPreview"], glow);
+        assert_eq!(removal.steps.iter().filter(|step| step.kind() == "paramSwap").count(), 1);
+        let applied = [
+            json!({"rollback": {"beacon.intensity": 3.5}, "clearPreview": []}),
+            json!({"rollback": {"a": 1.0, "b": 2.0}, "clearPreview": ["a"]}),
+        ]
+        .map(|result| AppliedStep { index: 0, kind: "paramSwap", result });
+        let redo = rollback_arguments(&removal, "a1", false, true, &applied);
+        assert_eq!(redo["params"], json!({"beacon.intensity": 3.5, "b": 2.0}));
+        assert_eq!(redo["clearPreview"], json!(["a"]));
         // An empty name would drop every preview in the player.
         for (names, params, preview, code) in [
             (json!([""]), None, true, "unknown_param"),

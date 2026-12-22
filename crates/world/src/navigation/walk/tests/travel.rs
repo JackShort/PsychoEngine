@@ -122,6 +122,47 @@ fn doorway() -> (Terrain, Physics, Mesh) {
 }
 
 #[test]
+fn moving_target_updates_preserve_progress_on_a_clear_walk_edge() {
+    let t = flat();
+    let p = world();
+    let m = Mesh::bake(&open(), &t, -2., &p).unwrap();
+    let chase = |period: u32, restore: bool| {
+        let mut actors = p.clone();
+        let mut agents = Agents::default();
+        let mut targets = goals(json!({"walker":{"to":[1.25,0,0.25],"speed":2.35}}));
+        let mut x = -4.25;
+        for tick in 1..=120 {
+            if (tick - 1) % period == 0 {
+                targets.get_mut("walker").unwrap().to[0] = 1.25 + tick as f32 * 0.03;
+            }
+            if restore && tick % 7 == 0 {
+                agents = serde_json::from_slice(&serde_json::to_vec(&agents).unwrap()).unwrap();
+            }
+            let mut intents = agents.moves(&m, &t, &actors, tick, &targets).unwrap();
+            let intent = intents.remove("walker").unwrap();
+            actors
+                .apply("walker", BodyAction::MoveAndSlide(intent))
+                .unwrap();
+            actors.step_at(&t, -2., tick).unwrap();
+            let next = actors.pose("walker").unwrap().translation[0];
+            assert!(
+                next >= x - 0.0001,
+                "period {period}, tick {tick}: {x} -> {next}"
+            );
+            x = next;
+        }
+        assert!(x > 0., "period {period}: stopped at {x}");
+        x
+    };
+    let baseline = chase(121, false);
+    for period in [1, 7, 15] {
+        let run = chase(period, false);
+        assert_eq!(run, chase(period, true));
+        assert!((run - baseline).abs() < 0.01);
+    }
+}
+
+#[test]
 fn two_walkers_pass_each_other_in_a_doorway() {
     let (t, p, m) = doorway();
     let g = goals(json!({"east":{"to":[-4.25,0,0.25]},"west":{"to":[4.25,0,0.25]}}));

@@ -70,4 +70,9 @@ fn main() {
         None => std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION must be set by Cargo"),
     };
     println!("cargo:rustc-env=PSYCHOENGINE_VERSION={version}");
+    // Windows reserves 1 MiB for the main thread, where macOS and Linux give 8.
+    // This spelling is for the MSVC linker. The cross build uses Zig's.
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
 }

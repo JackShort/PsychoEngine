@@ -306,12 +306,12 @@ pub(super) fn app(db: &Db, build: &str) -> Result<(PathBuf, Project, Vec<u8>, St
 /// with byte-for-byte compatible world inputs. Pin whichever runner is chosen.
 pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
     let app = project::local(dir, &format!("app-{build}"))?;
-    let home = pack::root().canonicalize()?;
+    let home = crate::project::canonical(pack::root())?;
     let has_api = |folder: &Path| -> bool {
         fs::read_to_string(folder.join("player.js")).is_ok_and(|s| s.contains("filmStart("))
     };
     let path = if let Some(manual) = std::env::var_os("ENGINE_CINEMA_CLIENT") {
-        PathBuf::from(manual).canonicalize()?
+        crate::project::canonical(manual)?
     } else if has_api(&app) {
         app.clone()
     } else {

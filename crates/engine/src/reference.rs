@@ -59,6 +59,7 @@ pub fn component(name:&str)->Result<Value>{
     let point=json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
     let color=json!({"type":"string","pattern":"^#[0-9a-fA-F]{6}$","description":"sRGB"});
     let range=|min:f64,max:f64,unit:&str|json!({"type":"number","minimum":min,"maximum":max,"description":unit});
+    let preset=|mut field:Value,value:Value|{field["default"]=value;field};
     let convex=json!({"type":"object","description":"Closed solid for 3D bodies. Zero-based indices, outward right-hand winding. Validate with geometry.convex.",
                  "properties":{"type":{"const":"convex"},"vertices":{"type":"array","items":point,"minItems":4,"maxItems":64},
                   "triangles":{"type":"array","minItems":4,"maxItems":124,"items":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":63}}}},"required":["type","vertices","triangles"]});
@@ -187,10 +188,27 @@ pub fn component(name:&str)->Result<Value>{
             "snapRadius":range(0.05,32.,"metres, default 2"),
             "enabled":{"type":"boolean","default":true,"description":"Whether this spot is active for queries and claiming."}
         }),json!([])),
-        "Emitter"=>("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles per second"),"color":color,
-            "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
-              "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Set space:'world' for moving-emitter trails that preserve birth transforms and age out when rate drops to 0. Capacity admission precedes weather and visibility.",
-              "properties":{"space":{"type":"string","enum":["local","world"],"default":"local","description":"'local' (default) evaluates analytically from the emitter's current origin and rate; 'world' records a bounded fixed-tick history of transforms, colors and birth rates for world-space trails, pauses and replays."},
+        "Emitter"=>{
+            let turbulence=json!({"type":["object","null"],"additionalProperties":false,"description":"Curl-noise force.","properties":{
+                  "strength":preset(range(0.,100.,"peak acceleration, m/s²"),json!(2.)),"frequency":preset(range(0.01,20.,"cycles per metre"),json!(0.75)),"scrollSpeed":preset(range(0.,50.,"m/s"),json!(0.6))}});
+            let collide_scene=json!({"type":["object","null"],"additionalProperties":false,"description":"Bounce off scene geometry.","properties":{
+                  "enabled":{"type":"boolean","default":true},"friction":preset(range(0.,1.,"tangential"),json!(0.25)),"restitution":preset(range(0.,1.,"retained normal speed"),json!(0.45)),
+                  "depthBuffer":{"type":"boolean","default":true,"description":"Also bounce off surfaces found in the depth buffer."},
+                  "radiusScale":preset(range(0.1,4.,"collision radius / sprite radius"),json!(1.))}});
+            let attractor=json!({"type":["object","null"],"additionalProperties":false,"description":"Point or vortex force.","properties":{
+                  "center":{"type":"array","minItems":3,"maxItems":3,"items":range(-2000.,2000.,"metres"),"default":[0,0,0],"description":"Offset from the emitter, or a world position when local is false."},
+                  "strength":preset(range(-200.,200.,"m/s², negative repels"),json!(5.)),"radial":preset(range(-10.,10.,"weight of the pull"),json!(1.)),"swirl":preset(range(-10.,10.,"weight of the turn around axis"),json!(0.)),
+                  "axis":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"direction"),"default":[0,1,0],"description":"Swirl axis. Must not be zero."},
+                  "radius":preset(range(0.,500.,"falloff in metres, 0 for a soft inverse-distance falloff"),json!(12.)),"local":{"type":"boolean","default":true,"description":"Read center as an offset from the emitter."}}});
+            let ribbon=json!({"type":["object","null"],"additionalProperties":false,"description":"Draw each particle as a streak or a trail.","properties":{
+                  "enabled":{"type":"boolean","default":true},"width":preset(range(0.,4.,"half-width in metres, 0 for the particle radius"),json!(0.)),
+                  "segments":{"type":"integer","minimum":1,"maximum":16,"default":1,"description":"1 is a streak along the velocity, 2 or more a connected trail."},
+                  "stretch":preset(range(0.,10.,"streak length multiplier"),json!(1.))}});
+            let sub_emitter=json!({"type":["object","null"],"additionalProperties":false,"description":"Burst of small streaks where a particle hits something.","properties":{
+                  "burstCount":{"type":"integer","minimum":1,"maximum":32,"default":4,"description":"particles per hit"},"spread":preset(range(0.,50.,"m/s, random"),json!(1.5)),"speed":preset(range(0.,100.,"m/s off the surface"),json!(3.)),
+                  "color":preset(color.clone(),json!("#ffd27d")),"lifetime":preset(range(0.05,10.,"seconds"),json!(0.6)),"radius":preset(range(0.002,4.,"m at the start"),json!(0.03)),
+                  "onCollision":{"type":"boolean","default":true,"description":"Burst on a floor or scene hit."},"onWater":{"type":"boolean","default":true,"description":"Burst on entering water."}}});
+            let settings=json!({"space":{"type":"string","enum":["local","world"],"default":"local","description":"'local' (default) evaluates analytically from the emitter's current origin and rate; 'world' records a bounded fixed-tick history of transforms, colors and birth rates for world-space trails, pauses and replays."},
                 "capacity":{"type":"integer","minimum":1,"maximum":8192},"lifetime":range(0.01,30.,"seconds"),
                 "start":range(0.,86400.,"seconds"),"seed":{"type":"integer","minimum":0,"maximum":4294967295u64},
                 "velocity":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"m/s world axes")},
@@ -202,10 +220,16 @@ pub fn component(name:&str)->Result<Value>{
                 "radius":{"type":"array","minItems":2,"maxItems":2,"items":range(0.,12.,"m, start and end")},
                 "opacity":range(0.,1.,"linear"),
                 "sceneLight":{"type":"boolean","default":false,"description":"Light every sprite of this emitter, including ribbon trails and subEmitter bursts, with the scene's sun, sky and lamps. Off, each kind and trail keeps its own brightness: sparks and ribbons glow in the dark, and dust takes sun and sky but no lamps."},
+                "gpuSim":{"type":"boolean","default":false,"description":"Use the stateful GPU simulation, which steps each particle from its last state. turbulence, collideScene, attractor, ribbon and subEmitter turn it on by themselves. Presentation only: gameplay digests do not change."},
+                "turbulence":turbulence,"collideScene":collide_scene,"attractor":attractor,"ribbon":ribbon,"subEmitter":sub_emitter,
                 "spin":range(-100.,100.,"rad/s"),"aspect":range(0.02,4.,"height / width"),
                 "collision":{"type":["object","null"],"additionalProperties":false,"properties":{"floor":{"type":["number","null"],"minimum":-2000,"maximum":2000,"description":"world Y, needs negative Y acceleration"},
                   "restitution":range(0.,1.,"retained speed"),"extinguishInWater":{"type":"boolean"}}}
-            }}}),json!(["kind","rate","color"])),
+            });
+            ("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles per second"),"color":color.clone(),
+            "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
+              "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Set space:'world' for moving-emitter trails that preserve birth transforms and age out when rate drops to 0. Capacity admission precedes weather and visibility.",
+              "properties":settings}}),json!(["kind","rate","color"]))},
         "Player"=>("simulation",json!({"goal":{"type":"string"},"color":color,"radius":range(0.15,1.5,"metres"),"speed":range(0.5,12.,"metres per second"),"inventory":{"type":"object"},"dashTicks":{"type":"integer","minimum":0,"maximum":180},"rechargeTicks":{"type":"integer","minimum":0,"maximum":3600}}),json!(["goal"])),
         "Walkable"=>("simulation",json!({"size":{"type":"array","items":range(2.,104.,"metres"),"minItems":2,"maxItems":2}}),json!(["size"])),
         "Goal"=>("simulation",json!({"radius":range(0.25,12.,"metres"),"requires":{"type":"array","items":{"type":"string"}},"message":{"type":"string","maxLength":256}}),json!([])),

@@ -32,14 +32,41 @@ fn same_even_grid(a: f64, b: f64, resolve_w: u32, resolve_h: u32) -> bool {
     even(resolve_w, a) == even(resolve_w, b) && even(resolve_h, a) == even(resolve_h, b)
 }
 
+/// What the renderer reports about its own memory, in bytes.
+#[derive(Clone, Copy)]
+pub struct Memory {
+    pub bytes: f64,
+    /// The budget the renderer resolved for this game, if it reported one.
+    pub budget: Option<f64>,
+    /// The part that grows and shrinks with the render scale.
+    pub scalable: f64,
+    /// Optional shadow copies it drops as soon as space is short.
+    pub reclaim: f64,
+}
+impl Memory {
+    pub fn read(report: &Value) -> Self {
+        let cache = &report["sunCascadeRefresh"]["staticCache"];
+        Self {
+            bytes: report["memoryEstimate"].as_f64().unwrap_or(0.),
+            budget: report["tier"]["gpuBudgetMiB"].as_f64().filter(|v| *v > 0.).map(|v| v * 1048576.),
+            scalable: report["scalableTargetBytes"].as_f64().unwrap_or(0.),
+            // A fixed cache is an explicit reservation.
+            reclaim: if cache["mode"] == "auto" { cache["usedBytes"].as_f64().unwrap_or(0.) } else { 0. },
+        }
+    }
+}
+
 pub enum Scale {
     Auto,
     Fixed(f64),
 }
 pub struct Resolution {
+    compact: bool,
     ms: f64,
     gpu_budget: f64,
     memory_budget: f64,
+    memory: Value,
+    memory_stuck: bool,
     floor: f64,
     start: f64,
     pub scale: f64,
@@ -64,9 +91,13 @@ impl Resolution {
     pub fn new(compact: bool, preference: Option<f64>) -> Self {
         let start = if compact { 0.73 } else { 0.88 };
         let mut this = Self {
+            compact,
             ms: 1000. / if compact { 30. } else { 60. },
             gpu_budget: if compact { 24. } else { 12. },
+            // Until the renderer reports the budget it resolved for this game.
             memory_budget: if compact { 192. } else { 384. } * 1048576.,
+            memory: Value::Null,
+            memory_stuck: false,
             // Desktop TSR holds sharp detail cleanly down to 50% internal scale.
             floor: 0.50,
             start,
@@ -128,6 +159,8 @@ impl Resolution {
         } else {
             return false;
         }
+        self.memory = Value::Null;
+        self.memory_stuck = false;
         self.last_direction = 0;
         self.oscillations = 0;
         self.pressure_ceiling = None;
@@ -158,12 +191,33 @@ impl Resolution {
             self.intervals.remove(0);
         }
     }
+    /// Whether memory may set the scale. Only the scene's own targets shrink
+    /// with it, so when even the floor would not fit, a lower scale costs
+    /// sharpness and leaves the game over budget. Compact still takes what
+    /// little it frees, because its devices are the likeliest to run out.
+    fn weigh(&mut self, m: Memory) -> bool {
+        self.memory_budget = m.budget.unwrap_or(self.memory_budget);
+        let least = m.bytes - m.reclaim - m.scalable * (1. - (self.floor / self.scale).powi(2));
+        // Streaming moves the estimate a little all the time. Ask for 5% of
+        // room before memory takes over again.
+        let room = if self.memory_stuck { 0.95 } else { 1. };
+        self.memory_stuck = !self.compact && least > self.memory_budget * room;
+        let over = m.bytes > self.memory_budget;
+        self.memory = json!({
+            "bytes": m.bytes,
+            "budget": self.memory_budget,
+            "leastBytes": least,
+            "over": over,
+            "scaleCanFit": least <= self.memory_budget,
+        });
+        over && !self.memory_stuck
+    }
     /// `gpu` is the renderer's timing table: twelve numbers per frame, the
     /// frame id first and its total GPU milliseconds second.
     pub fn update(
         &mut self,
         frame: u32,
-        bytes: f64,
+        held: Memory,
         gpu: &[f32],
         spatial: bool,
         timestamps: bool,
@@ -190,7 +244,7 @@ impl Resolution {
             && self.intervals.len() >= 48
             && (!timestamps || frame.saturating_sub(self.seen) > 110);
         let at_floor = self.scale <= self.floor + 1e-6;
-        let memory = bytes > self.memory_budget;
+        let memory = self.weigh(held);
         // Only trigger immediate memory-only backoff while scale can still drop.
         // Once at floor, wait for a full timing window so memory pressure does not
         // wipe GPU samples every frame and starve p90 telemetry.
@@ -220,6 +274,11 @@ impl Resolution {
         let base_promotion = (self.gpu_budget * 0.65)
             .min(interval * 0.88 * (self.scale / goal).powi(2));
         let promotion = base_promotion * self.rebound_margin();
+        // Avoid promoting just to drop on memory pressure a window later.
+        let growth = held.scalable * ((goal / self.scale).powi(2) - 1.);
+        let fits = growth == 0.
+            || self.memory_stuck
+            || held.bytes - held.reclaim + growth <= self.memory_budget;
         let headroom = p90.map(|p| (self.gpu_budget - p) / self.gpu_budget);
         self.last = json!({
             "frame": frame,
@@ -229,6 +288,7 @@ impl Resolution {
             "memory": memory,
             "promotionBudget": promotion,
             "headroomRatio": headroom,
+            "fits": fits,
         });
         self.gpu.clear();
         self.intervals.clear();
@@ -240,7 +300,7 @@ impl Resolution {
             self.slow += 1;
             self.fast = 0;
             self.stable_windows = 0;
-        } else if p90.is_some_and(|p| p < promotion) && drops.is_none_or(|d| d < 0.04) {
+        } else if fits && p90.is_some_and(|p| p < promotion) && drops.is_none_or(|d| d < 0.04) {
             self.fast += 1;
             self.slow = 0;
         } else {
@@ -335,6 +395,7 @@ impl Resolution {
             "last": self.last,
             "history": self.history,
             "targetMs": self.ms,
+            "memory": self.memory,
         })
     }
 }
@@ -520,6 +581,28 @@ impl Cadence {
 mod tests {
     use super::*;
 
+    const MIB: f64 = 1048576.;
+    fn plain(mib: f64) -> Memory {
+        Memory { bytes: mib * MIB, budget: None, scalable: 0., reclaim: 0. }
+    }
+    /// Render targets follow the pixel count, everything else stays put.
+    fn held(r: &Resolution, fixed: f64, targets: f64) -> Memory {
+        let scalable = targets * r.scale.powi(2) * MIB;
+        Memory { bytes: fixed * MIB + scalable, budget: None, scalable, reclaim: 0. }
+    }
+    fn hold(r: &mut Resolution, frame: &mut u32, windows: u32, ms: f32, load: impl Fn(&Resolution, u32) -> Memory) {
+        for i in 0..windows {
+            let mut gpu = vec![];
+            for f in (*frame + 1)..=(*frame + 32) {
+                r.present(f, 16.6, 8.3);
+                gpu.extend_from_slice(&gpu_row(f, ms));
+            }
+            *frame += 32;
+            let m = load(r, i);
+            r.update(*frame, m, &gpu, true, true, 60.0);
+        }
+    }
+
     fn gpu_row(frame: u32, ms: f32) -> [f32; 12] {
         let mut row = [0.0; 12];
         row[0] = frame as f32;
@@ -529,10 +612,10 @@ mod tests {
 
     #[test]
     fn floor_memory_pressure_still_accumulates_full_gpu_timing_windows() {
-        let mut r = Resolution::new(false, None);
-        let over_mem = 450.0 * 1048576.0; // > 384 MiB standard budget
+        let mut r = Resolution::new(true, None);
+        let over_mem = plain(450.0); // > 192 MiB Compact budget
 
-        // Step 1: Drop scale from 0.88 down to floor 0.66 under memory pressure.
+        // Step 1: Drop scale from 0.73 down to the floor under memory pressure.
         let mut frame = 10u32;
         while r.scale > r.floor + 1e-6 {
             let row = gpu_row(frame, 18.0);
@@ -571,7 +654,7 @@ mod tests {
             r.present(f, 16.6, 8.3);
             gpu.extend_from_slice(&gpu_row(f, ms));
         }
-        r.update(begin + 32, 120.0 * 1048576.0, &gpu, true, true, 60.0)
+        r.update(begin + 32, plain(120.0), &gpu, true, true, 60.0)
     }
 
     #[test]
@@ -627,5 +710,54 @@ mod tests {
         assert!(r.promote_windows() >= 10, "expected damped promote_windows, got {}", r.promote_windows());
         assert!(transitions <= 4, "expected anti-chatter hysteresis to cap scale transitions (got {transitions})");
         assert!(r.scale >= 0.50 && r.scale <= 0.85, "expected TSR to settle in 0.50..0.85 (got {})", r.scale);
+    }
+
+    #[test]
+    fn memory_that_no_scale_can_fit_leaves_the_scale_to_the_gpu() {
+        let mut r = Resolution::new(false, None);
+        let mut frame = 0;
+        let game = |r: &Resolution, _| held(r, 510., 115.);
+        hold(&mut r, &mut frame, 24, 3., game);
+        assert_eq!(r.scale, 1.);
+        assert_eq!(r.report()["memory"]["over"], true);
+        assert_eq!(r.report()["memory"]["scaleCanFit"], false);
+        hold(&mut r, &mut frame, 16, 30., game);
+        assert_eq!(r.scale, r.floor);
+        hold(&mut r, &mut frame, 90, 3., game);
+        assert_eq!(r.scale, 1.);
+        assert!(r.history.iter().all(|c| c["reason"] != "memory"));
+        // Streaming near the limit does not flip the decision back and forth.
+        let edge = 384. - 115. * r.floor.powi(2);
+        let mut r = Resolution::new(false, None);
+        hold(&mut r, &mut 0, 200, 3., |r, i| held(r, edge + if i % 2 == 0 { 2. } else { -2. }, 115.));
+        assert_eq!(r.scale, 1.);
+        assert!(r.history.iter().all(|c| c["reason"] != "memory"));
+    }
+
+    #[test]
+    fn memory_lowers_the_scale_until_it_fits_and_stays_there() {
+        let mut r = Resolution::new(false, None);
+        hold(&mut r, &mut 0, 60, 3., |r, _| held(r, 310., 115.));
+        assert_eq!(r.history.len(), 1);
+        assert_eq!((r.scale, &r.history[0]["reason"]), (0.76, &json!("memory")));
+        assert_eq!(r.last["fits"], false);
+        // Compact takes what little a lower scale frees.
+        let mut r = Resolution::new(true, None);
+        hold(&mut r, &mut 0, 30, 3., |r, _| held(r, 220., 50.));
+        assert_eq!(r.scale, r.floor);
+    }
+
+    #[test]
+    fn the_reported_budget_replaces_the_default() {
+        let mib = |v: u32| v * 1048576;
+        let mut report = json!({"memoryEstimate":mib(600),"scalableTargetBytes":mib(90),"tier":{"gpuBudgetMiB":1024},
+            "sunCascadeRefresh":{"staticCache":{"mode":"auto","usedBytes":mib(16)}}});
+        let m = Memory::read(&report);
+        assert_eq!((m.bytes, m.budget, m.scalable, m.reclaim), (600. * MIB, Some(1024. * MIB), 90. * MIB, 16. * MIB));
+        let mut r = Resolution::new(false, None);
+        hold(&mut r, &mut 0, 24, 3., |_, _| m);
+        assert_eq!(r.scale, 1.);
+        report["sunCascadeRefresh"]["staticCache"]["mode"] = json!("fixed");
+        assert_eq!(Memory::read(&report).reclaim, 0.);
     }
 }

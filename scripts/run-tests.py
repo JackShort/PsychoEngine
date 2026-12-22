@@ -31,12 +31,14 @@ def select_entries(manifest, tiers, patterns):
 
 def command_for(name, meta):
     rel = f"tests/{name}"
+    # Windows cannot start a shell script by its path. Git Bash puts sh on PATH.
+    with_env = ["sh", "scripts/with-env"] if os.name == "nt" else ["./scripts/with-env"]
     if name.endswith(".mjs"):
         if meta["tier"] == "unit-node" or name.endswith(".test.mjs"):
-            return ["./scripts/with-env", "node", "--test", rel]
-        return ["./scripts/with-env", "node", rel]
+            return [*with_env, "node", "--test", rel]
+        return [*with_env, "node", rel]
     if name.endswith(".py"):
-        return ["./scripts/with-env", sys.executable, "-B", rel]
+        return [*with_env, sys.executable, "-B", rel]
     return None
 
 
@@ -101,6 +103,8 @@ def main():
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=args.timeout,
             )
             dt = time.monotonic() - t0

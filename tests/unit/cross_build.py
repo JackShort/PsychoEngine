@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -17,6 +18,7 @@ import cross_build as cross
 ARM, INTEL, LINUX, WIN = cross.TARGETS
 
 
+@unittest.skipIf(os.name == "nt", "scripts/cross_build.py requires a Mac host")
 class CrossBuild(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

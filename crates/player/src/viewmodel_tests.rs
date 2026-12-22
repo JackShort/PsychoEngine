@@ -527,7 +527,7 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
     let nodes_buf = storage_zero(256);
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-    let surfaces_buf = uniform_zero(128 * 16);
+    let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
     let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
     let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
     let world_frame_buf = empty(&d, "world frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());

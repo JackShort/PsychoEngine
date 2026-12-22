@@ -65,7 +65,7 @@ Results from this Mac on 2026-12-19, with Rust 1.99.1 and Zig 0.17.1:
 | `engine` | Built and linked: static ELF, 66,074,864 bytes, 9 min 27 s at one job | Built and linked: PE32+, 67,396,096 bytes, 8 min 51 s |
 | `desktop` | Type-checks with ALSA and udev stubbed, 52 s. Not linked. | Built and linked: PE32+, 29,910,016 bytes, system DLLs only |
 
-None of these binaries has run on its target. [Windows and Linux checks](platform-checks.md) lists what a person must check on each.
+None of these binaries has run on its target. A build made on Windows with MSVC has. [Windows and Linux checks](platform-checks.md) lists what a person must check on each.
 
 ## Tests
 

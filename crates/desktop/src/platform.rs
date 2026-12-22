@@ -7,11 +7,12 @@ use crate::audio::{
 };
 use crate::bundle::{Bundle, Res};
 use crate::display::{self, Display};
-use crate::input::{ActionQueue, Binding, Haptics, Pad, PadHub, round3};
-use crate::pacing::{Cadence, Resolution};
+use crate::input::{Pad, RumbleCapability};
+use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
+use player::input::{Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};
@@ -155,54 +156,11 @@ enum Op {
     Order(Value),
 }
 struct Sent {
-    tick: u32,
     phase: String,
     events: Vec<Value>,
     pulse: Option<Map<String, Value>>,
     values: Map<String, Value>,
-    movement: Option<[f64; 2]>,
     ms: f64,
-}
-
-/// Captured pointer displacement, in sensitivity-adjusted device counts.
-/// The native frame is synchronous. Until a tick commits, repeated samples
-/// must include the same pending motion plus any newly arrived events.
-#[derive(Default)]
-struct LookDelta {
-    pending: [f64; 2],
-    remainder: [f64; 2],
-}
-impl LookDelta {
-    fn add(&mut self, dx: f64, dy: f64, controls: &Value) {
-        let scale = controls["sensitivity"].as_f64().unwrap_or(1.);
-        let y = if controls["invertY"] == true { dy } else { -dy };
-        for (pending, delta) in self.pending.iter_mut().zip([dx, y]) {
-            let sum = *pending + delta * scale;
-            if sum.is_finite() {
-                *pending = sum;
-            }
-        }
-    }
-    fn counts(&self, i: usize) -> f64 {
-        // A half-count rounds away from zero, leaving the opposite half.
-        // Don't round it again until this axis actually moves.
-        if self.pending[i] == 0. { 0. } else { (self.pending[i] + self.remainder[i]).round() }
-    }
-    fn sample(&self, pulse: &mut Option<Map<String, Value>>) {
-        for (i, name) in ["lookDX", "lookDY"].into_iter().enumerate() {
-            let counts = self.counts(i);
-            if counts != 0. {
-                pulse.get_or_insert_with(Map::new).insert(name.into(), json!(counts.clamp(-1000., 1000.) / 1000.));
-            }
-        }
-    }
-    fn commit(&mut self) {
-        for i in 0..2 {
-            // Retire all whole counts, even when the wire value saturated.
-            self.remainder[i] = (self.pending[i] + self.remainder[i]) - self.counts(i);
-        }
-        self.pending = [0.; 2];
-    }
 }
 
 pub struct View {
@@ -251,7 +209,6 @@ pub struct Platform {
     hud: Value,
     presentation: Value,
     controls: Value,
-    axes: Vec<Binding>,
     cameras: Map<String, Value>,
     base_camera: Option<Value>,
     menu_camera: Option<Value>,
@@ -273,11 +230,7 @@ pub struct Platform {
     cut: bool,
     caption: String,
     caption_until: f64,
-    pending: Map<String, Value>,
-    pending_count: u32,
     speed: f64,
-    aim: [f64; 2],
-    look_delta: LookDelta,
     selection: Vec<u32>,
     next_id: u64,
     settings: Map<String, Value>,
@@ -290,11 +243,11 @@ pub struct Platform {
     last_input: Map<String, Value>,
     errors: VecDeque<String>,
     level_metrics: VecDeque<Value>,
-    input: ActionQueue,
+    /// The input rules, shared with the web player.
+    pub input: PlayerInput,
     /// Every connected controller, as the window host last read them.
     pub pads: Vec<Pad>,
-    pub hub: PadHub,
-    haptics: Haptics,
+    rumble: RumbleCapability,
     binding_state: Map<String, Value>,
     focused: bool,
     hidden: bool,
@@ -402,9 +355,9 @@ impl Platform {
             cursor.set(&cursor_default);
         }
         let settings = json!({"locale":"","theme":"","scale":1,"textScale":1,"variables":{},"reducedMotion":false});
-        let axes = Binding::list(&controls);
-        let mut hub = PadHub::default();
-        hub.configure(&controls["players"], &mut ActionQueue::default());
+        let mut input = PlayerInput::new(Order::Index);
+        input.haptics.enabled = haptics;
+        input.bind(&controls);
         Ok(Self {
             runtime,
             display: Display::new(window.clone(), &store, options.window_mode.as_deref(), remember),
@@ -418,7 +371,6 @@ impl Platform {
             hud: world.initial,
             presentation,
             controls,
-            axes,
             camera: base_camera.clone(),
             base_camera,
             menu_camera,
@@ -440,11 +392,7 @@ impl Platform {
             cut: true,
             caption: String::new(),
             caption_until: 0.,
-            pending: Map::new(),
-            pending_count: 0,
             speed: 1.,
-            aim: [0.; 2],
-            look_delta: LookDelta::default(),
             selection: vec![],
             next_id: 1,
             settings: settings.as_object().cloned().unwrap_or_default(),
@@ -457,10 +405,9 @@ impl Platform {
             last_input: Map::new(),
             errors: VecDeque::new(),
             level_metrics: VecDeque::new(),
-            input: ActionQueue::default(),
+            input,
             pads: vec![],
-            hub,
-            haptics: Haptics::new(haptics),
+            rumble: RumbleCapability::detect(),
             binding_state,
             focused: true,
             hidden: false,
@@ -524,27 +471,24 @@ impl Platform {
         let active = self.in_game();
         self.cursor.sync(active);
     }
-    fn press(&mut self, source: &str, binding: &Binding, down: bool) {
-        if let Some(value) = self.input.set(source, binding, down) {
-            self.device(json!({"source":source,"kind":if down{"down"}else{"up"},"binding":binding.reference,"action":binding.id,"value":value,"owner":"game"}));
+    /// Log what was just pressed or released, apart from controllers.
+    fn trace(&mut self) {
+        for c in self.input.queue.take_changes() {
+            if !c.source.starts_with("pad") {
+                self.device(json!({"source":c.source,"kind":if c.down{"down"}else{"up"},"binding":c.binding,"action":c.action,"value":c.value,"owner":"game"}));
+            }
         }
     }
     /// Drop device state and one-shot actions, but keep the interface's queued
-    /// records. A run boundary clears `pending` first.
+    /// records. A run boundary clears `input.menu` first.
     fn reset_input(&mut self) {
-        self.input.clear();
-        self.aim = [0.; 2];
-        self.look_delta = LookDelta::default();
-        self.pending.retain(|name, _| name == "uiEvents");
-        self.pending_count = self.pending.get("uiEvents").and_then(Value::as_array).map_or(0, |list| list.len() as u32);
-        self.hub.reset();
+        self.input.reset();
         self.sent_controls.clear();
     }
     fn bind(&mut self, mapping: Value) {
-        self.axes = Binding::list(&mapping);
-        self.hub.configure(&mapping["players"], &mut self.input);
+        self.input.bind(&mapping);
         self.controls = mapping;
-        self.reset_input();
+        self.sent_controls.clear();
     }
     fn route(&mut self, mut event: Value) {
         if !self.ready || self.phase == "loading" {
@@ -571,7 +515,7 @@ impl Platform {
         }
         if next != "playing" {
             self.cursor.release();
-            self.haptics.stop(&mut self.hub);
+            self.input.hub.stop();
         }
         self.reset_presentation(None);
         self.binding_state.remove("listening");
@@ -583,7 +527,7 @@ impl Platform {
         // Start already discarded the previous run's input. Preserve only
         // records sent after start or by a paused menu, never device state.
         if next != "playing" {
-            self.pending.clear();
+            self.input.menu.clear();
         }
         self.reset_input();
         self.cut = true;
@@ -648,16 +592,11 @@ impl Platform {
         let name = c["name"].as_str().unwrap_or_default();
         match c["kind"].as_str() {
             Some("input") => {
-                self.pending.insert(name.into(), c["value"].clone());
-                self.pending_count += 1;
+                self.input.menu.input(name, c["value"].clone());
                 return;
             }
             Some("event") => {
-                let list = self.pending.entry("uiEvents").or_insert_with(|| json!([]));
-                if let Some(list) = list.as_array_mut() {
-                    list.push(c["event"].clone());
-                }
-                self.pending_count += 1;
+                self.input.menu.event(c["event"].clone());
                 return;
             }
             Some("platform") => {}
@@ -670,7 +609,7 @@ impl Platform {
             "start" | "restart" => {
                 let mode = self.cursor_preference.clone().unwrap_or_else(|| self.cursor_default.clone());
                 self.cursor.set(&mode);
-                self.pending.clear();
+                self.input.menu.clear();
                 self.reset_input();
                 self.events.clear();
                 let named = d["camera"].as_str().filter(|id| !id.is_empty());
@@ -759,11 +698,11 @@ impl Platform {
                 self.resized();
             }
             "haptics" => {
-                self.haptics.enabled = d["enabled"] != false;
-                if !self.haptics.enabled {
-                    self.hub.stop();
+                self.input.haptics.enabled = d["enabled"] != false;
+                if !self.input.haptics.enabled {
+                    self.input.hub.stop();
                 }
-                let _ = self.store.set("game.input.haptics", if self.haptics.enabled { "on" } else { "off" });
+                let _ = self.store.set("game.input.haptics", if self.input.haptics.enabled { "on" } else { "off" });
             }
             "cursor" => {
                 let wanted = d["mode"].as_str().unwrap_or_default();
@@ -813,7 +752,7 @@ impl Platform {
             }
             "rebind" => {
                 let reference = d["ref"].as_str().map(String::from);
-                if truthy(&d["listen"]) && reference.as_ref().is_some_and(|r| self.axes.iter().any(|b| &b.reference == r)) {
+                if truthy(&d["listen"]) && reference.as_ref().is_some_and(|r| self.input.controls.bindings.iter().any(|b| &b.reference == r)) {
                     self.binding_state.insert("listening".into(), d["ref"].clone());
                     self.binding_state.insert("error".into(), Value::Null);
                     return;
@@ -831,22 +770,8 @@ impl Platform {
                     return;
                 };
                 let level = d["value"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.).clamp(-1., 1.);
-                let id = format!("ui{name}");
-                if let Some(previous) = self.input.source(&id).cloned().filter(|p| p.sign != level) {
-                    self.press(&id, &previous, false);
-                }
-                if level != 0. {
-                    let binding = Binding {
-                        id: name.into(),
-                        reference: String::new(),
-                        sign: level,
-                        action: self.axes.iter().any(|k| k.id == name && k.action),
-                        keys: vec![],
-                        button: None,
-                        mouse: None,
-                    };
-                    self.press(&id, &binding, true);
-                }
+                self.input.axis(name, level);
+                self.trace();
             }
             "camera" => {
                 let lens = match d["id"].as_str().filter(|id| !id.is_empty()) {
@@ -968,7 +893,7 @@ impl Platform {
                         self.selection = if load { item["selection"].as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect() } else { vec![] };
                         self.next_id = item["nextId"].as_u64().filter(|n| *n > 0).or(continued).unwrap_or(self.next_id);
                         self.speed = 1.;
-                        self.pending.clear();
+                        self.input.menu.clear();
                         self.reset_input();
                         self.entered(mode);
                     }
@@ -1009,33 +934,29 @@ impl Platform {
             }
         }
     }
-    fn poll_devices(&mut self) -> Map<String, Value> {
+    fn poll_devices(&mut self) -> Sample {
         // Every connected controller is polled. An unfocused window sees none,
         // which releases whatever they held.
         let list = if self.focused { std::mem::take(&mut self.pads) } else { vec![] };
         let menu = self.phase != "playing" || truthy(&self.feedback["modal"]) || truthy(&self.feedback["editing"]);
-        let mut routed = vec![];
-        let (mut analog, _) = self.hub.poll(&list, &self.controls, &self.axes, menu, &mut self.input, |key| routed.push(key));
+        let keys = self.input.poll(&list, menu);
         if self.focused {
             self.pads = list;
         }
-        for key in routed {
+        for key in keys {
             self.route(json!({"type":"gamepad","key":key}));
         }
-        if !self.cursor.locked && (self.aim[0] != 0. || self.aim[1] != 0.) {
-            analog.insert("lookX".into(), self.aim[0]);
-            analog.insert("lookY".into(), self.aim[1]);
-        }
-        if menu || !self.focused { Map::new() } else { self.input.sample(analog) }
+        let playing = self.phase == "playing";
+        let captured = self.cursor.locked && self.in_game();
+        self.input.sample(Moment { playing, menu, focused: self.focused, locked: self.cursor.locked, captured })
     }
 
     // Device entry points. The window and the test script both arrive here.
 
     pub fn key(&mut self, code: &str, down: bool, repeat: bool, mods: Mods, typed: Option<&str>) {
         if !down {
-            if let Some(mapped) = self.axes.iter().find(|b| b.keys.iter().any(|k| k == code)).cloned() {
-                self.press(&format!("key{code}"), &mapped, false);
-            }
+            self.input.key(code, false);
+            self.trace();
             return;
         }
         if self.composing || !self.ready {
@@ -1044,7 +965,7 @@ impl Platform {
         let editing = truthy(&self.feedback["editing"]);
         let listening = self.binding_state.get("listening").filter(|v| truthy(v)).cloned();
         if !editing && listening.is_none() && display::shortcut(code, mods)
-            && !self.axes.iter().any(|binding| binding.keys.iter().any(|key| key == code))
+            && !self.input.bound(code)
         {
             if !repeat && self.phase != "loading" {
                 self.display.toggle();
@@ -1123,22 +1044,21 @@ impl Platform {
         if repeat {
             return;
         }
-        let mapped = self.axes.iter().find(|b| b.keys.iter().any(|k| k == code)).cloned();
-        match mapped {
-            Some(mapped) if self.phase == "playing" && !truthy(&self.feedback["modal"]) && !editing => self.press(&format!("key{code}"), &mapped, true),
-            _ => {
-                // The typed character lets a select or list find an entry by
-                // name on any keyboard layout.
-                let mut key = json!({"type":"key","key":code,"shift":mods.shift});
-                if mods.alt {
-                    key["alt"] = json!(true);
-                }
-                if let Some(text) = typed.filter(|t| !editing && t.chars().count() == 1 && *t != " " && !t.chars().any(char::is_control)) {
-                    key["text"] = json!(text);
-                }
-                self.route(key)
-            }
+        if self.input.bound(code) && self.phase == "playing" && !truthy(&self.feedback["modal"]) && !editing {
+            self.input.key(code, true);
+            self.trace();
+            return;
         }
+        // The typed character lets a select or list find an entry by name on
+        // any keyboard layout.
+        let mut key = json!({"type":"key","key":code,"shift":mods.shift});
+        if mods.alt {
+            key["alt"] = json!(true);
+        }
+        if let Some(text) = typed.filter(|t| !editing && t.chars().count() == 1 && *t != " " && !t.chars().any(char::is_control)) {
+            key["text"] = json!(text);
+        }
+        self.route(key);
     }
     /// Input method composition: `composition` while it changes and
     /// `compositionend` with the committed text.
@@ -1158,40 +1078,50 @@ impl Platform {
             _ => self.route(json!({"type":"text","text":text,"node":self.last_editor})),
         }
     }
-    fn look(&mut self, dx: f64, dy: f64, touch: bool) {
-        let factor = if touch { 0.059 } else { 0.034 } * self.controls["sensitivity"].as_f64().unwrap_or(1.);
-        let limit = if self.cursor.locked { 4. } else { 1. };
-        let invert = if truthy(&self.controls["invertY"]) { 1. } else { -1. };
-        self.aim[0] = (self.aim[0] + dx * factor).clamp(-limit, limit);
-        self.aim[1] = (self.aim[1] + dy * factor * invert).clamp(-limit, limit);
-    }
     /// Relative mouse motion from the device, used while the pointer is held.
     pub fn motion(&mut self, dx: f64, dy: f64) {
-        if self.cursor.locked && self.in_game() && truthy(&self.controls["look"]) {
-            if self.controls["lookDelta"] == true {
-                self.look_delta.add(dx, dy, &self.controls);
-            } else {
-                self.look(dx, dy, false);
-            }
+        if self.cursor.locked && self.in_game() && self.input.controls.look {
+            self.input.look(dx, dy, Motion::Captured, true);
         }
+    }
+    /// Whether an interactive part of the game's interface is at this point.
+    fn on_control(&self, x: f64, y: f64) -> bool {
+        let inside = |b: &Value| {
+            let [left, top, width, height] = ["x", "y", "width", "height"].map(|k| b[k].as_f64().unwrap_or(f64::NAN));
+            x >= left && y >= top && x < left + width && y < top + height
+        };
+        self.semantics.as_array().into_iter().flatten().any(|n| truthy(&n["interactive"]) && !truthy(&n["disabled"]) && inside(&n["bounds"]))
     }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
     pub fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
         if device == "mouse" && self.cursor.locked {
             // Never route the frozen screen position into the UI under it.
             if matches!(kind, "pointerdown" | "pointerup") && self.in_game() {
-                if let Some(b) = self.axes.iter().find(|b| b.mouse == Some(button as u32)).cloned() {
-                    self.press(&format!("mouse{button}"), &b, kind == "pointerdown");
-                }
+                self.input.button(button, None, kind == "pointerdown");
+                self.trace();
             }
             return;
         }
-        if kind == "pointermove" {
-            if let (Some([px, py]), true) = (self.last_pointer, self.in_game() && truthy(&self.controls["look"])) {
-                self.look(x - px, y - py, device == "touch");
+        if device == "touch" {
+            match kind {
+                "pointerdown" => {
+                    let control = self.on_control(x, y);
+                    self.input.fingers.land(id, [x, y], control);
+                }
+                "pointermove" => {
+                    let playing = self.in_game();
+                    self.input.slide(id, [x, y], playing, self.cursor.locked);
+                }
+                _ => self.input.fingers.lift(id),
             }
+        } else {
+            if kind == "pointermove" {
+                if let (Some([px, py]), true) = (self.last_pointer, self.in_game() && self.input.controls.look) {
+                    self.input.look(x - px, y - py, Motion::Pointer, self.cursor.locked);
+                }
+            }
+            self.last_pointer = (!matches!(kind, "pointerup" | "pointercancel") || device == "mouse").then_some([x, y]);
         }
-        self.last_pointer = (!matches!(kind, "pointerup" | "pointercancel") || device == "mouse").then_some([x, y]);
         if kind == "pointercancel" {
             self.reset_input();
         }
@@ -1219,7 +1149,7 @@ impl Platform {
             self.change("paused");
         }
         self.cursor.release();
-        self.hub.stop();
+        self.input.hub.stop();
         self.focused = false;
         self.binding_state.remove("listening");
         self.device(json!({"kind":"blur","owner":"platform"}));
@@ -1236,7 +1166,7 @@ impl Platform {
             self.mixer.resume();
         } else {
             self.cursor.release();
-            self.hub.stop();
+            self.input.hub.stop();
             if self.phase == "playing" || self.phase == "replay" {
                 self.change("paused");
             }
@@ -1256,7 +1186,7 @@ impl Platform {
         }
         for gone in self.pads.iter().map(|p| p.index).filter(|i| !list.iter().any(|p| p.index == *i)).collect::<Vec<_>>() {
             self.device(json!({"kind":"disconnect","source":"pad","owner":"platform","index":gone}));
-            self.hub.drop_pad(gone, &mut self.input);
+            self.input.hub.drop_pad(gone, &mut self.input.queue);
         }
         self.pads = list;
     }
@@ -1296,7 +1226,7 @@ impl Platform {
         };
         let prior = self.feedback["focus"].clone();
         if truthy(&packet["modal"]) && !truthy(&self.feedback["modal"]) {
-            self.hub.stop();
+            self.input.hub.stop();
         }
         if (truthy(&packet["modal"]) && !truthy(&self.feedback["modal"])) || (truthy(&packet["editing"]) && !truthy(&self.feedback["editing"])) {
             self.reset_input();
@@ -1332,12 +1262,11 @@ impl Platform {
                 if !down && event["type"] != "pointerup" {
                     continue;
                 }
-                let Some(b) = self.axes.iter().find(|b| event["button"].as_u64().is_some_and(|n| b.mouse == Some(n as u32))).cloned() else {
-                    continue;
-                };
-                let key = if event["device"] == "mouse" { format!("mouse{}", event["button"]) } else { format!("point{}-{}", event["id"], event["button"]) };
+                let Some(button) = event["button"].as_i64() else { continue };
                 if !down || !consumed(i) {
-                    self.press(&key, &b, down);
+                    let pointer = (event["device"] != "mouse").then(|| event["id"].to_string());
+                    self.input.button(button, pointer.as_deref(), down);
+                    self.trace();
                 }
             }
         }
@@ -1365,7 +1294,7 @@ impl Platform {
                     self.mixer.update(tick, &state);
                     self.mixer.events(&events, tick);
                     let live = self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]);
-                    self.haptics.events(&mut self.hub, &events, tick as u64, live, all);
+                    self.input.rumble(&events, tick, live, all);
                     if let Some(rows) = acoustics {
                         self.mixer.acoustics(&rows);
                     }
@@ -1397,7 +1326,7 @@ impl Platform {
                         self.cadence.feedback(frame, &gpu);
                         let spatial = report["mode"] != "planar";
                         let timestamps = report["device"]["timestampsAvailable"] != false;
-                        if self.resolution.update(frame, report["memoryEstimate"].as_f64().unwrap_or(0.), &gpu, spatial, timestamps, self.cadence.selected).is_some() {
+                        if self.resolution.update(frame, Memory::read(&report), &gpu, spatial, timestamps, self.cadence.selected).is_some() {
                             self.view.size.scale = self.resolution.scale;
                         }
                     }
@@ -1418,7 +1347,9 @@ impl Platform {
     /// One display callback. Draws when the pacing policy says a frame is due.
     pub fn frame(&mut self, time: f64) -> Res<bool> {
         if self.display.update() {
+            // Positions from before the change would turn the view.
             self.last_pointer = None;
+            self.input.fingers = Default::default();
             self.cut = true;
             self.resized();
             self.cursor_sync();
@@ -1442,40 +1373,17 @@ impl Platform {
             sample(&mut self.intervals, ms, 180);
         }
         self.previous = time;
-        self.hub.advance_rumble(ms);
-        let values = self.poll_devices();
+        self.input.hub.advance_rumble(ms);
+        let playing = self.phase == "playing";
+        let Sample { values, pulse } = self.poll_devices();
         let ui = std::mem::take(&mut self.events);
         self.last_input = values.clone();
-        // Look deltas are displacements. Apply each to one simulation step
-        // and only retire it when that step commits.
-        let playing = self.phase == "playing";
-        let mut pulse = (self.pending_count > 0 && playing).then(|| self.pending.clone());
-        let mut movement = None;
-        let captured = self.cursor.locked && self.in_game();
-        if captured {
-            self.look_delta.sample(&mut pulse);
-        } else {
-            self.look_delta = LookDelta::default();
-        }
-        if captured && (self.aim[0] != 0. || self.aim[1] != 0.) {
-            let moved = self.aim.map(|x| x.clamp(-1., 1.));
-            let pulse = pulse.get_or_insert_with(Map::new);
-            for (i, name) in ["lookX", "lookY"].into_iter().enumerate() {
-                if moved[i] != 0. {
-                    let held = values.get(name).and_then(Value::as_f64).unwrap_or(0.);
-                    pulse.insert(name.into(), json!(round3((held + moved[i]).clamp(-1., 1.))));
-                }
-            }
-            movement = Some(moved);
-        } else {
-            self.aim = [0.; 2];
-        }
         self.sequence += 1;
         // Do not advertise a menu to scripts or accept its input until an
         // actual menu frame has been presented, even if a surface skips one.
         let loading = self.runtime.startup.as_ref().filter(|s| s.waiting());
         let phase = if self.phase == "loading" && loading.is_none() { "menu".to_owned() } else { self.phase.clone() };
-        let sent = Sent { tick: self.tick, phase, events: ui, pulse, values, movement, ms };
+        let sent = Sent { phase, events: ui, pulse, values, ms };
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
         let menu = self.phase == "menu" || self.phase == "loading";
@@ -1512,6 +1420,7 @@ impl Platform {
             selected: self.selection.clone(),
             camera: if menu { self.menu_camera.clone() } else { self.camera.clone() },
             reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
+            target_ms: 1000. / if active { self.cadence.selected } else { 30. },
         };
         let size = Size { ..self.view.size };
         let before = self.runtime.game.tick();
@@ -1522,8 +1431,8 @@ impl Platform {
                 sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
                 self.cursor.release();
                 // The lost frame's tick may have committed and delivered its records.
-                if self.runtime.game.tick() > tick {
-                    self.pending.clear();
+                if self.runtime.game.tick() > before {
+                    self.input.menu.clear();
                 }
                 self.reset_input();
                 if !self.runtime.recover(&reason) {
@@ -1538,8 +1447,15 @@ impl Platform {
         };
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
+        // The tick has used its input either way.
         if playing && self.runtime.game.tick() > before {
-            self.look_delta.commit();
+            let signature = Value::Object(sent.values.clone()).to_string();
+            if sent.pulse.is_some() || signature != self.sent_controls {
+                let shown = out.as_ref().map(|o| o.frame);
+                sample(&mut self.action_trace, json!({"tick":before+1,"frame":shown,"levels":sent.values,"pulse":sent.pulse}), 64);
+                self.sent_controls = if sent.pulse.is_some() { String::new() } else { signature };
+            }
+            self.input.commit();
         }
         self.cut = false;
         self.drain();
@@ -1557,22 +1473,6 @@ impl Platform {
         let active = self.phase == "playing" || self.phase == "replay";
         if sent.phase == self.phase && active {
             self.resolution.present(frame, sent.ms, self.cadence.refresh);
-        }
-        if tick > sent.tick && sent.phase == "playing" {
-            let signature = Value::Object(sent.values.clone()).to_string();
-            if sent.pulse.is_some() || signature != self.sent_controls {
-                sample(&mut self.action_trace, json!({"tick":sent.tick+1,"frame":frame,"levels":sent.values,"pulse":sent.pulse}), 64);
-                self.sent_controls = if sent.pulse.is_some() { String::new() } else { signature };
-            }
-            self.input.commit();
-            if let Some(moved) = sent.movement {
-                self.aim[0] -= moved[0];
-                self.aim[1] -= moved[1];
-            }
-            if sent.pulse.is_some() {
-                self.pending.clear();
-                self.pending_count = 0;
-            }
         }
         let waiting = interface.as_ref().is_some_and(|i| truthy(&i["autofocusPending"]));
         if self.phase == "loading" && sent.phase == "menu" {
@@ -1604,7 +1504,7 @@ impl Platform {
     /// Keep what can be kept before the process ends on a fault.
     pub fn failed(&mut self, reason: &str) {
         self.cursor.release();
-        self.hub.stop();
+        self.input.hub.stop();
         self.ready = false;
         self.phase = "failure".into();
         let s = self.runtime.checkpoint();
@@ -1628,13 +1528,18 @@ impl Platform {
         };
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
-        input.extend(json!({"cursor":self.cursor.read(),"padConnected":self.hub.connected(),"pads":self.hub.inspect(),"haptics":self.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
-            "levels":self.last_input,"dropped":self.input.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
+        let mut pads = self.input.hub.inspect();
+        pads["rumble"] = json!({"capability":self.rumble.to_json()});
+        if let (Some(rumble), Value::Object(fields)) = (pads["rumble"].as_object_mut(), self.input.hub.inspect_rumble()) {
+            rumble.extend(fields);
+        }
+        input.extend(json!({"cursor":self.cursor.read(),"fingers":self.input.fingers.inspect(),"padConnected":self.input.hub.connected(),"pads":pads,"haptics":self.input.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
+            "levels":self.last_input,"dropped":self.input.queue.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
         let output = self.output.state.clone();
         let mut report = json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,
             "display":self.display.inspect(&self.window),"errors":self.errors,"failure":null,"persistence":self.persistence,
             "metrics":{"occludedFrames":self.runtime.occluded_frames(),"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics,
-                "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back()},
+                "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back(),"frameTime":self.runtime.times.report()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
             "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":self.semantics},
             "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()});
@@ -1655,66 +1560,5 @@ fn text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pulse(delta: &LookDelta) -> Value {
-        let mut out = None;
-        delta.sample(&mut out);
-        out.map(Value::Object).unwrap_or(Value::Null)
-    }
-
-    #[test]
-    fn look_delta_coalesces_before_clamping_and_retries_until_commit() {
-        let mut delta = LookDelta::default();
-        let controls = json!({"sensitivity":2.});
-        delta.add(700., -800., &controls);
-        assert_eq!(pulse(&delta), json!({"lookDX":1., "lookDY":1.}));
-        // No tick committed. A reversal cancels even the excess counts.
-        delta.add(-480., 840., &controls);
-        let expected = json!({"lookDX":0.44, "lookDY":-0.08});
-        assert_eq!(pulse(&delta), expected);
-        assert_eq!(pulse(&delta), expected);
-        let mut other = Some(Map::from_iter([("lookX".into(), json!(-1)), ("fire".into(), json!(1))]));
-        delta.sample(&mut other);
-        assert_eq!(Value::Object(other.unwrap()), json!({"lookX":-1,"fire":1,"lookDX":0.44,"lookDY":-0.08}));
-        delta.commit();
-        assert_eq!(pulse(&delta), Value::Null);
-    }
-
-    #[test]
-    fn look_delta_saturation_has_no_tail() {
-        let mut delta = LookDelta::default();
-        let controls = json!({"invertY":true});
-        delta.add(-2800., 1800., &controls);
-        assert_eq!(pulse(&delta), json!({"lookDX":-1., "lookDY":1.}));
-        delta.commit();
-        assert_eq!(pulse(&delta), Value::Null);
-        delta.add(1., -1., &controls);
-        assert_eq!(pulse(&delta), json!({"lookDX":0.001,"lookDY":-0.001}));
-    }
-
-    #[test]
-    fn look_delta_keeps_subcounts_without_replaying_half_counts() {
-        let mut delta = LookDelta::default();
-        let controls = json!({"sensitivity":0.25});
-        delta.add(1., 1., &controls);
-        assert_eq!(pulse(&delta), Value::Null);
-        delta.commit();
-        delta.add(1., 1., &controls);
-        assert_eq!(pulse(&delta), json!({"lookDX":0.001,"lookDY":-0.001}));
-        delta.commit();
-        assert_eq!(pulse(&delta), Value::Null);
-        delta.commit();
-        delta.add(20., 4., &controls);
-        delta.add(-20., 0., &controls);
-        assert_eq!(pulse(&delta), json!({"lookDY":-0.001}));
-        delta.commit();
-        delta.add(2., 0., &controls);
-        assert_eq!(pulse(&delta), Value::Null);
     }
 }

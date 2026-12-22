@@ -111,7 +111,7 @@ function player(){
   const noop=()=>{},target={addEventListener:bind},activation={isActive:true}
   const ctx={ready:true,phase:'menu',startupGate:null,events:[],focused:true,document:doc,
     navigator:{userActivation:activation},surface:target,entry:target,addEventListener:bind,
-    composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},fingers:new Map(),
+    composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},rules:null,
     sound:noop,cursorSync:noop,consumeXrGesture:noop,device:noop,accessibility:noop,
     resetPresentation:noop,size:()=>({}),watchViewport:noop,view:{},cut:false}
   const {read,feedback}=vm.runInNewContext([
@@ -201,4 +201,24 @@ test('denied requests release pending state without changing reported mode',asyn
   p.set('fullscreen')
   assert(p.read().windowError)
   assert(!p.read().windowPending)
+})
+
+test('sound turned on by a game waits for a gesture and a visible page',()=>{
+  const calls=[],ctx={prefs:{sound:true},document:{hidden:false},
+    audio:{settings:()=>calls.push('settings'),unlock:()=>calls.push('unlock')}}
+  const {audio,gesture}=vm.runInNewContext([block('let quietOutput,','let composing='),
+    block('function command(','function pollDevices('),
+    ";({gesture:()=>sound(),audio:data=>command({kind:'platform',name:'audio',data})})"].join('\n'),ctx)
+  const set=data=>{calls.length=0;audio(data);return calls.join()}
+  assert.equal(set({sound:true}),'settings')
+  assert.equal(set({sound:false}),'settings')
+  calls.length=0
+  gesture()
+  assert.deepEqual(calls,[],'a gesture opened audio for a muted game')
+  ctx.document.hidden=true
+  assert.equal(set({sound:true}),'settings')
+  ctx.document.hidden=false
+  assert.equal(set({sound:true}),'settings,unlock')
+  ctx.audio.ctx={state:'running'}
+  assert.equal(set({volume:.5}),'settings')
 })

@@ -7,7 +7,7 @@
 //! reach from the menu and lays each out through the ordinary `Surface` and
 //! `Atlas`. The answer is the `dropCount` that `ui.test` reports for it.
 use super::{Surface, Viewport, model};
-use interface::draw::{Atlas, EDGE, MAX_QUADS};
+use interface::draw::{Atlas, MAX_QUADS};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use world::Project;
@@ -63,7 +63,7 @@ pub(crate) struct Report {
     cause: String,
     images: Value,
 }
-pub(crate) const HINT: &str = "Free atlas rows for text: shrink, rotate or drop interface images so they share shelves, or use fewer and smaller font sizes. Repeat one screen with ui.test, its viewport.pixelRatio and draw.dropCount.";
+pub(crate) const HINT: &str = "Free atlas space for text: shrink, turn or drop interface images, or use fewer and smaller font sizes. Repeat one screen with ui.test, its viewport.pixelRatio and draw.dropCount.";
 
 impl Report {
     /// One warning for a build result.
@@ -263,45 +263,40 @@ pub(crate) fn check(project: &Project, packed: &[u8]) -> Option<Report> {
         .collect::<Vec<_>>()
         .join(", ");
     let count = largest.len();
+    let edge = check.surface.package.atlas_edge;
     if fits.is_err() {
         return Some(Report {
             screens: vec![],
-            cause: format!("The {count} interface images do not fit the {EDGE} x {EDGE} atlas, so the interface cannot be drawn. Largest: {list}."),
+            cause: format!("The {count} interface images do not fit the {edge} x {edge} atlas, so the interface cannot be drawn. Largest: {list}."),
             images: json!({"count":count}),
         });
     }
-    // Images are packed on shelves of one height each, tallest first.
-    let mut shelves = BTreeMap::<u32, (u32, u32, Vec<&str>)>::new();
+    // Glyphs go below the lowest image of each column.
+    let mut bottoms = vec![0; edge as usize];
     let mut area = 0;
-    for (name, tile) in check.atlases[0].placed() {
-        let [w, h] = [tile.width as u32 + 2, tile.height as u32 + 2];
-        let shelf = shelves.entry(tile.y as u32 - 1).or_default();
-        shelf.0 = shelf.0.max(h);
-        shelf.1 += w;
-        shelf.2.push(name);
-        area += w * h;
+    for (_, tile) in check.atlases[0].placed() {
+        let [x, y, w, h] = tile.coords().map(|v| v as u32);
+        bottoms[x as usize - 1..(x + w) as usize + 1].iter_mut().for_each(|b| *b = (y + h + 1).max(*b));
+        area += (w + 2) * (h + 2);
     }
-    let rows = shelves.last_key_value().map_or(0, |(y, s)| y + s.0);
-    let covered = area * 100 / (EDGE * EDGE);
+    let rows = bottoms.iter().max().copied().unwrap_or(0);
+    let percent = |area: u32| area * 100 / (edge * edge);
+    let covered = percent(area);
+    let open = percent(bottoms.iter().map(|b| edge - b).sum());
     let mut cause = if count == 0 {
-        format!("No images are in the {EDGE} x {EDGE} atlas, so its text alone is too large.")
+        format!("No images are in the {edge} x {edge} atlas, so its text alone is too large.")
     } else {
         format!(
-            "The {count} interface images take {rows} of the {EDGE} atlas rows before any text and cover {covered}% of its area, which leaves {} full rows. Largest: {list}.",
-            EDGE - rows
+            "The {count} interface images cover {covered}% of the {edge} x {edge} atlas and leave {open}% open for text, with {} full rows. Largest: {list}.",
+            edge - rows
         )
     };
     if screens.iter().any(|s| s.quads) {
         cause = format!("At least one screen passes the limit of {MAX_QUADS} draws. {cause}");
     }
-    let shelves = shelves
-        .values()
-        .take(16)
-        .map(|(rows, used, names)| json!({"rows":rows,"usedWidth":used,"count":names.len(),"images":names.iter().take(8).collect::<Vec<_>>()}))
-        .collect::<Vec<_>>();
     Some(Report {
         screens,
         cause,
-        images: json!({"count":count,"atlas":[EDGE,EDGE],"rows":rows,"freeRows":EDGE-rows,"coveredPercent":covered,"shelves":shelves}),
+        images: json!({"count":count,"atlas":[edge,edge],"rows":rows,"freeRows":edge-rows,"coveredPercent":covered,"openPercent":open}),
     })
 }

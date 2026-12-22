@@ -13,9 +13,16 @@ import uuid
 root = Path(__file__).resolve().parents[1]
 
 
+def program_file(path):
+    """The file a program path names. Windows starts it without .exe but does not read it so."""
+    path = Path(path)
+    full = path.with_name(path.name + ".exe")
+    return full if os.name == "nt" and not path.is_file() and full.is_file() else path
+
+
 class Client:
     def __init__(self, binary, state=None):
-        self.binary = binary
+        self.binary = program_file(binary)
         self.env = os.environ.copy()
         if state is not None:
             self.env["ENGINE_STATE"] = str(state)
@@ -55,6 +62,7 @@ def engine_record(engine, destination, program, parameters, ui):
     """Identify both runtimes and exactly which files were submitted."""
     manifest = json.loads((destination/"manifest.json").read_text())
     entries = manifest["files"]
+    engine = program_file(engine)
     # A sealed SDK launcher selects a private binary independent of the source tree.
     for sdk in (engine.parent,engine.parent.parent.parent):
         if (sdk/"sdk.json").is_file() and engine in (sdk/"pe",sdk/"engine",sdk/"target/release/engine"):

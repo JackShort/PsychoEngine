@@ -20,19 +20,19 @@ pe --socket \\.\pipe\psychoengine-dev session.list
 
 Configure `--root` and `--grants` on the daemon. A client that passes `--socket` together with its own root or a narrowed grant list is refused before it connects. If the daemon runs with `--actor NAME`, clients pass the same `--actor`; a request for another actor is answered with an error.
 
-## The Windows named pipe was never run
+## What was checked on Windows
 
-The named-pipe endpoint was written on macOS. It compiles and links for `x86_64-pc-windows-gnu`, and nothing more has been checked. **No part of `crates/engine/src/transport/pipe.rs` has been executed on Windows or under an emulator.** That covers:
+The named pipe ran on Windows 11 on 2026-12-21, with a build made there with MSVC. These passed:
 
 - creating the pipe, accepting a connection and answering a request
-- the security descriptor: that Windows accepts it and that another account is in fact refused
-- the client's owner check, and its wait when every pipe instance is busy
-- the read and write timeouts, which poll a non-blocking pipe handle
-- a response larger than the 64 KiB pipe buffer
-- the response surviving the daemon closing its handle straight after writing
-- a daemon and a client running at different integrity levels (elevated and not)
+- a second daemon on the same name being refused, and the name being free again after the first one is killed
+- twelve clients at once, each getting its own answers
+- a silent client not holding up others
+- a 136 KB response, larger than the 64 KiB pipe buffer, arriving whole
+- a project outside the daemon's `--root` being refused
+- `tests/e2e/agent.py --socket --browser` through the pipe
 
-What does run on every host is the protocol layer described next, including the address check and the text of the security descriptor. Validate the endpoint on Windows before relying on it. A first pass is the three `bat` lines above from two terminals, then the same client line from a second user account, which must fail.
+Not checked: that a second Windows account is refused, a daemon and a client at different integrity levels (elevated and not), and the binary cross-compiled from a Mac. To check the second account, start the daemon with the `bat` line above and run the client line as another user. It must fail.
 
 ## Protocol
 
@@ -78,7 +78,7 @@ A pipe name has no path separators or control characters, and the full address i
 
 ## Tests
 
-The protocol, the connection cap, the pipe address check and the descriptor text, plus the Unix socket end to end:
+The protocol, the connection cap, the pipe address check and the descriptor text, plus the host's own endpoint end to end:
 
 ```sh
 ./scripts/with-env cargo test --locked -p engine --lib transport::

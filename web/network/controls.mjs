@@ -12,6 +12,9 @@ const PlayCursor=devices.PlayCursor??class {
   set(mode){return mode==='visible'}
 }
 
+// Its input rules also ran in the page. Newer ones live in the player module.
+export const connectInput=devices.connect??(()=>{})
+
 const visible=(el,name,value)=>{
   if(value==null)el.removeAttribute(name)
   else el.setAttribute(name,String(value))
@@ -27,7 +30,7 @@ export class SeatControls{
   #error
   #events=[]
   #keys=new ActionQueue()
-  #pad=new PadHub()
+  #pad=new PadHub(this.#keys)
   #haptics=new Haptics(this.#pad)
   #aim=[0,0]
   #pulse=Object.create(null)

@@ -23,17 +23,39 @@ pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
 pub fn save_json(path:impl AsRef<Path>,data:&impl Serialize)->Result<()>{
     let mut text=serde_json::to_string_pretty(data)?;text.push('\n');atomic(path,text)
 }
+/// The real path of an existing file or folder. Windows answers with its extended
+/// form, `\\?\C:\game`, which shells and many programs refuse. This gives the
+/// ordinary spelling wherever it names the same file.
+pub fn canonical(path:impl AsRef<Path>)->std::io::Result<PathBuf>{
+    let full=path.as_ref().canonicalize()?;
+    #[cfg(windows)]
+    if let Some(plain)=full.to_str().and_then(|s|s.strip_prefix(r"\\?\"))
+        && plain.as_bytes().get(1)==Some(&b':')
+        && std::path::absolute(plain).is_ok_and(|p|p.as_os_str()==plain) {
+        return Ok(plain.into())
+    }
+    Ok(full)
+}
+#[test]
+fn canonical_paths_are_ordinary_and_name_the_same_folder(){
+    let dir=std::env::temp_dir();
+    let path=canonical(&dir).unwrap();
+    assert!(path.is_absolute()&&!path.to_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(path.canonicalize().unwrap(),dir.canonicalize().unwrap());
+    assert_eq!(canonical(&path).unwrap(),path);
+    assert!(canonical(dir.join("psychoengine-missing-folder")).is_err());
+}
 pub fn local(base:&Path,rel:&str)->Result<PathBuf>{
     let part=Path::new(rel);
     ensure!(!rel.is_empty()&&part.components().all(|p|matches!(p,std::path::Component::Normal(_))),"relative project path required");
-    let root=base.canonicalize()?;
+    let root=canonical(base)?;
     let mut path=root.clone();
     for p in part.components(){
         path.push(p);
         if let Ok(m)=fs::symlink_metadata(&path){ensure!(!m.file_type().is_symlink(),"symbolic links cannot be project files")}
     }
     let mut probe=path.as_path();while !probe.exists(){probe=probe.parent().context("invalid path")?;}
-    ensure!(probe.canonicalize()?.starts_with(root),"out of project path");
+    ensure!(canonical(probe)?.starts_with(root),"out of project path");
     Ok(path)
 }
 fn files<T>(base:&Path,name:&str,ext:&str,load:impl Fn(&Path)->Result<T>)->Result<BTreeMap<String,T>>{
@@ -52,7 +74,13 @@ fn files<T>(base:&Path,name:&str,ext:&str,load:impl Fn(&Path)->Result<T>)->Resul
 pub fn read(base:&Path)->Result<Project>{
     let game:world::Game=json_file(local(base,"game.json")?)?;
     ensure!(valid_id(&game.scene),"invalid scene id");
-    let scene=json_file(local(base,&format!("scenes/{}.scene.json",game.scene))?)?;
+    // Scene geometry has its own schema and budgets. Stream into the typed scene
+    // so checkout can read back large worlds emitted by source::records.
+    let path=local(base,&format!("scenes/{}.scene.json",game.scene))?;
+    ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid scene file");
+    let file=fs::File::open(&path).with_context(||format!("read {}",path.display()))?;
+    let scene=serde_json::from_reader(std::io::BufReader::new(file))
+        .with_context(||format!("parse {}",path.display()))?;
     let p=Project{game,scene,
         ui:crate::source::ui(base)?,
         kits:files(base,"kits",".json",|p|json_file(p))?,

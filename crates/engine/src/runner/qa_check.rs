@@ -166,7 +166,7 @@ pub(super) fn scan_script_inputs(source: &str) -> BTreeSet<String> {
             let tail = &rest[pos + prefix.len()..];
             let ident: String = tail
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
             let ident_len = ident.len();
             if !ident.is_empty()
@@ -193,7 +193,7 @@ pub(super) fn scan_script_cues(source: &str) -> BTreeSet<String> {
     let mut i = 0;
     while i < n {
         // Match `.sound("cue")` or `sound("cue")`
-        if clean[i..].starts_with("sound(")
+        if bytes[i..].starts_with(b"sound(")
             && (i == 0 || !is_ident_char(bytes[i - 1]))
         {
             if let Some((lit, next)) = read_string_after(&clean, i + 6) {
@@ -205,7 +205,7 @@ pub(super) fn scan_script_cues(source: &str) -> BTreeSet<String> {
             }
         }
         // Match `cue:` followed by a string literal
-        if clean[i..].starts_with("cue")
+        if bytes[i..].starts_with(b"cue")
             && (i == 0 || !is_ident_char(bytes[i - 1]))
             && i + 3 < n
             && !is_ident_char(bytes[i + 3])
@@ -260,17 +260,19 @@ fn read_string_after(s: &str, mut i: usize) -> Option<(String, usize)> {
     None
 }
 
+/// Script text without its comments. Every cut is at an ASCII byte, so longer
+/// characters stay whole.
 fn strip_comments(source: &str) -> String {
     let bytes = source.as_bytes();
     let n = bytes.len();
-    let mut out = String::with_capacity(n);
+    let mut out = Vec::with_capacity(n);
     let mut i = 0;
     let mut in_str: Option<u8> = None;
     while i < n {
         if let Some(q) = in_str {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             if bytes[i] == b'\\' && i + 1 < n {
-                out.push(bytes[i + 1] as char);
+                out.push(bytes[i + 1]);
                 i += 2;
                 continue;
             }
@@ -282,7 +284,7 @@ fn strip_comments(source: &str) -> String {
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
             in_str = Some(bytes[i]);
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
             continue;
         }
@@ -298,20 +300,20 @@ fn strip_comments(source: &str) -> String {
                 i += 1;
             }
             i = (i + 2).min(n);
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn strip_comments_and_strings(source: &str) -> String {
     let clean = strip_comments(source);
     let bytes = clean.as_bytes();
     let n = bytes.len();
-    let mut out = String::with_capacity(n);
+    let mut out = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
         if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
@@ -328,13 +330,13 @@ fn strip_comments_and_strings(source: &str) -> String {
                 }
                 i += 1;
             }
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Collect every declared audio cue, graph, and soundEvent ID for a project.

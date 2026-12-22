@@ -97,7 +97,7 @@ pub fn once(db:&Connection,actor:&str,op:&str,a:&Value,work:impl FnOnce(&Connect
 }
 impl Db {
     pub fn open(root:&Path,actor:&str)->Result<Self>{
-        let root=root.canonicalize()?;
+        let root=crate::project::canonical(root)?;
         ensure!(project::local(&root,"game.json")?.is_file(),"expected game.json in project");
         let private=project::local(&root,".engine")?;
         private_dir(&private)?;

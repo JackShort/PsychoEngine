@@ -146,3 +146,38 @@ fn edit(db:&Db,s:&Session,a:&Value,v:f32)->Result<Value>{
     assert_eq!(seen.load(Ordering::Relaxed),3);
     Ok(())
 }
+
+#[test]
+fn large_scene_sync_retains_byte_conflicts_and_ordinary_record_limits() -> Result<()> {
+    let dir = Temp::new()?;
+    let db = Db::open(&dir.0, "ada")?;
+    let s = session(&db, "ada", "main")?;
+    let expected = read(&db.sql, &s.head)?;
+    let name = format!("scenes/{}.scene.json", expected.game.scene);
+    let scene = dir.0.join(&name);
+    let mut bytes = fs::read(&scene)?;
+    // Model the expansion of formatted mesh arrays without a huge scene fixture.
+    bytes.resize(32 * 1024 * 1024 + 1, b' ');
+    fs::write(&scene, &bytes)?;
+    let status = db.status(&s)?;
+    assert_eq!(status["dirty"], json!([name]));
+    assert_eq!(source::inspect(&dir.0)?[&name], digest(&bytes));
+    assert_eq!(project::read(&dir.0)?, expected);
+    let input = json!({"base":s.head, "key":"oversized", "disk":status["disk"]});
+    db.import(&s, &input)?;
+    let rev = edit(&db, &s, &json!({"base":s.head,"key":"fog"}), 1.5)?;
+    let args = json!({"base":rev["revision"],"key":"sync"});
+    db.sync(&s, &args)?;
+    assert_eq!(db.status(&s)?["dirty"], json!([]));
+    assert_eq!(fs::read(&scene)?, bytes);
+    *bytes.last_mut().unwrap() = b'\n';
+    fs::write(&scene, &bytes)?;
+    let err = db.sync(&s, &json!({"base":rev["revision"],"key":"again"})).unwrap_err();
+    assert_eq!(message("sync", &err)["code"], "disk_conflict");
+    // Other project metadata and generic JSON still have the original limits.
+    assert!(project::json_file::<Value>(&scene).is_err());
+    fs::create_dir_all(dir.0.join("documents"))?;
+    fs::write(dir.0.join("documents/padded.json"), &bytes)?;
+    assert!(source::inspect(&dir.0).is_err());
+    Ok(())
+}

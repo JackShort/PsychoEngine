@@ -7,7 +7,14 @@ import {
   tangents,rect,eyes,support,quatFromYaw,yawFromQuat,forwardOf,applyOffset,
   readInputSources,pulseSources,anchorDiegetic,Stereo,
 } from '../../web/xr.mjs'
-import {ActionQueue,PadHub,Haptics,XrInput,quantizeXrFrame} from '../../web/input.mjs'
+import {connect,Haptics,XrInput,quantizeXrFrame} from '../../web/input.mjs'
+
+// The input rules are Rust and have their own tests. Here every cue is
+// accepted and sticks have no dead zone.
+connect({radial:(x,y)=>[x,y],InputRules:class{
+  acceptHaptics(events){return JSON.stringify(JSON.parse(events).map(e=>JSON.parse(e.detail)))}
+  hapticsReached(count){this.reached=count}
+}})
 
 // An OpenGL off-axis frustum, column-major, as WebXR reports it.
 function frustum(l,r,b,t,n=0.1,f=100){
@@ -173,25 +180,27 @@ test('pulseSources and Haptics route per-hand controller rumble to hapticActuato
   assert.deepEqual(left.pulses,[{value:0.6,duration:100}])
   assert.equal(right.pulses.length,2)
 
-  // Wired through Haptics: live cues fire on the XR hand, replays & muted stay silent.
-  const hub=new PadHub()
+  // Wired through Haptics: a cue for one hand leaves the gamepads alone.
+  const pads=[]
+  const hub={rumble:cue=>pads.push(cue)}
   const xrSink={rumble:cue=>pulseSources([left,right],cue).reached}
   const haptics=new Haptics(hub,xrSink)
   const cue=(tick,detail)=>({tick,kind:'haptic',detail:JSON.stringify(detail)})
   haptics.events([cue(10,{hand:'left',strong:0.5,ticks:18})],10,{live:true})
   assert.equal(left.pulses.length,2)
   assert.deepEqual(left.pulses[1],{value:0.5,duration:300})
-  assert.equal(haptics.inspect().last.reached,1)
-  haptics.events([cue(11,{hand:'right',strong:1,ticks:6})],11,{live:false})
-  assert.equal(right.pulses.length,2)
-  haptics.events([cue(12,{hand:'bogus',strong:1,ticks:6})],12,{live:true})
-  assert.equal(haptics.inspect().invalid,1)
+  assert.equal(haptics.rules.reached,1)
+  assert.equal(pads.length,0)
+  haptics.events([cue(11,{hand:'both',strong:1,ticks:6})],11,{live:true})
+  assert.equal(haptics.rules.reached,3)
+  assert.equal(pads.length,1)
 })
 
 test('XrInput maps 6DoF controllers, comfort snap-turn, deterministic quantization, and laser-pointer UI pause/resume',()=>{
   const fire={id:'fire',sign:1,ref:'fire+',button:0,action:true}
   const map={bindings:[fire],move:true,look:true,moveDeadzone:0.15,lookDeadzone:0.15,trigger:0.45}
-  const queue=new ActionQueue()
+  const held={}
+  const queue={set:(source,{id},down)=>{held[source]=down&&id}}
   const xrIn=new XrInput()
   const routed=[]
   const snaps=[]
@@ -208,10 +217,8 @@ test('XrInput maps 6DoF controllers, comfort snap-turn, deterministic quantizati
     queue,
     e=>routed.push(e),
   )
-  const levels1=queue.sample(s1.analog);queue.commit()
-  assert.equal(levels1.fire,1)
-  assert(levels1.moveX>0.7)
-  assert(levels1.moveY>0.3)
+  assert.deepEqual(held,{'xr.right.0':'fire'})
+  assert.deepEqual(s1.analog,{moveX:0.8,moveY:0.5})
   assert.deepEqual(s1.pulse,{xrSnapTurn:1})
   assert.equal(snaps.length,1)
   assert(Math.abs(snaps[0][1]-Math.PI/6)<1e-6)

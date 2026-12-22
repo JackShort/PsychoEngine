@@ -752,7 +752,11 @@ fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::Of
 #[cfg(not(target_arch="wasm32"))]
 use native::{Canvas,surface_target};
 async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions)->JsResult<Context>{
+      #[cfg(target_arch="wasm32")]
       let instance=w::Instance::default();
+      // WGPU_BACKEND and WGPU_DX12_COMPILER choose another driver or compiler.
+      #[cfg(not(target_arch="wasm32"))]
+      let instance=w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
       let output=instance.create_surface(surface_target(canvas)).map_err(err)?;
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
@@ -1580,7 +1584,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut journal=Journal::default();
       let mut encoded=self.record_shared(&mut commands,i,&mut journal);
       if !due_rtt.is_empty(){
-         self.queue.submit([commands.finish()]);
+         self.presentation.submit(&self.queue,commands.finish());
          let base_frame=self.frame;
          let posed=layered.as_ref().unwrap_or(&game.run.state);
          let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
@@ -1644,7 +1648,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          outcome?;
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
-      let submission=self.queue.submit([commands.finish()]);
+      let submission=self.presentation.submit(&self.queue,commands.finish());
       #[cfg(not(target_arch="wasm32"))]
       if let Some(tex)=&tex{self.record_capture(tex.texture())}
       #[cfg(target_arch="wasm32")]
@@ -1676,9 +1680,10 @@ impl Renderer{
           a.push(json!({"id":"distantSun","bytes":r.distant.live_bytes()}));
       }
       bytes+=self.extensions.accounting(list.as_deref_mut());
-      if self.overlay.is_some(){
-          bytes+=crate::ui::MEMORY;
-          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"interface","bytes":crate::ui::MEMORY}));}
+      if let Some(overlay)=&self.overlay{
+          let interface_bytes=overlay.memory();
+          bytes+=interface_bytes;
+          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"interface","bytes":interface_bytes}));}
       }
       if let Some(survey)=&self.survey{
           bytes+=survey.bytes();

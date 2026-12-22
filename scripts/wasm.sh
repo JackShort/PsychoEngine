@@ -18,8 +18,8 @@ if [ "${2:-}" = "--verification" ]; then
   extras="--features verification"
   symbols=""
 fi
-python3 -B scripts/release_env.py cargo build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras
+scripts/with-env python3 -B scripts/release_env.py cargo build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras
 mkdir -p "$out"
-wasm-bindgen --target web --no-typescript $symbols --out-dir "$out" --out-name player "target/wasm32-unknown-unknown/$profile/player.wasm"
-python3 -B scripts/release_env.py verify "$out/player_bg.wasm"
+scripts/with-env wasm-bindgen --target web --no-typescript $symbols --out-dir "$out" --out-name player "target/wasm32-unknown-unknown/$profile/player.wasm"
+scripts/with-env python3 -B scripts/release_env.py verify "$out/player_bg.wasm"
 wc -c "$out/player_bg.wasm"

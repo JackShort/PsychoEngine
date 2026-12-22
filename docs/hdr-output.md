@@ -132,7 +132,7 @@ macOS reports the headroom the display has now, and it climbs once a window pres
 * Headsets get the SDR picture.
 * Film output and offline frames use the SDR transform.
 * PNG captures clip at white. The `.hdr.json` sidecar describes what lies above it.
-* Only Metal and Chromium's WebGPU ran. The Windows desktop player is built and linked from this Mac and the Linux one type-checks. Neither has run, so HDR on Direct3D 12 and Vulkan is untested. On Linux, wgpu reports no display range or headroom, so `auto` gives SDR and `hdr` assumes a headroom of 3. On Windows, nobody has seen whether the scRGB white matches SDR windows beside the game. A surface with neither extended color space falls back to SDR, with the reason `the surface has no extended-range format`. [Windows and Linux checks](platform-checks.md) lists what to check.
+* Only Metal and Chromium's WebGPU ran in HDR. The Windows desktop player has run in SDR only and the Linux one type-checks, so HDR on Direct3D 12 and Vulkan is untested. On Linux, wgpu reports no display range or headroom, so `auto` gives SDR and `hdr` assumes a headroom of 3. On Windows, nobody has seen whether the scRGB white matches SDR windows beside the game. A surface with neither extended color space falls back to SDR, with the reason `the surface has no extended-range format`. [Windows and Linux checks](platform-checks.md) lists what to check.
 * Phones were not measured. HDR doubles the surface's bytes and the bandwidth of writing it, which weighs more on a phone than on this Mac.
 
 ## Tests

@@ -1,6 +1,7 @@
 """Reproducible release assets and detached RSA/SHA-256 signatures."""
 import base64
 import gzip
+import os
 from pathlib import Path
 import re
 import shutil
@@ -43,7 +44,8 @@ def installers(out,private,version,fixture,source):
             template=template.replace("@"+name+"@",value)
         require(not re.search(r"@[A-Z_]+@",template),"Installer contains unresolved placeholders")
         write(out/f,template.encode("ascii"),f.endswith(".sh"))
-    subprocess.run(["/bin/sh","-n",out/"install.sh"],check=True)
+    # Windows has no /bin/sh path. Git Bash puts sh on PATH.
+    subprocess.run(["sh" if os.name=="nt" else "/bin/sh","-n",out/"install.sh"],check=True)
     return pub
 
 def archive(home,out):

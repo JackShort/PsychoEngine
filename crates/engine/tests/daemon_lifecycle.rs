@@ -53,6 +53,10 @@ impl TrialDir {
     }
 
     fn socket_path(&self, name: &str) -> PathBuf {
+        if cfg!(windows) {
+            let id = self.sock_dir.file_name().unwrap().to_str().unwrap();
+            return PathBuf::from(format!(r"\\.\pipe\{id}-{name}"));
+        }
         self.sock_dir.join(format!("{name}.sock"))
     }
 }
@@ -62,6 +66,17 @@ impl Drop for TrialDir {
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_dir_all(&self.sock_dir);
     }
+}
+
+/// Whether the endpoint exists. Looking a pipe up by path would connect to it.
+fn bound(socket: &Path) -> bool {
+    if cfg!(windows) {
+        let name = socket.file_name().unwrap();
+        return fs::read_dir(r"\\.\pipe\")
+            .unwrap()
+            .any(|e| e.is_ok_and(|e| e.file_name() == name));
+    }
+    fs::symlink_metadata(socket).is_ok()
 }
 
 struct DaemonGuard {
@@ -92,7 +107,7 @@ impl DaemonGuard {
         let pid = child.id();
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::symlink_metadata(&socket).is_err() {
+        while !bound(&socket) {
             if let Ok(Some(status)) = child.try_wait() {
                 let out = child.wait_with_output().unwrap();
                 panic!(
@@ -153,9 +168,13 @@ fn process_gone(pid: u32) -> bool {
     matches!(status, Ok(s) if !s.success())
 }
 
-#[cfg(not(unix))]
-fn process_gone(_pid: u32) -> bool {
-    true
+#[cfg(windows)]
+fn process_gone(pid: u32) -> bool {
+    let out = Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .unwrap();
+    out.status.success() && !String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
 fn assert_alive(client: &Client, expected_actor: &str) {
@@ -180,18 +199,19 @@ fn assert_structured_fault(op: &str, err: &anyhow::Error) -> Value {
 }
 
 #[test]
-#[cfg(unix)]
 fn daemon_survives_hostile_requests_and_recovers_after_kill() {
-    use std::os::unix::fs::PermissionsExt;
-
     let trial = TrialDir::new("life");
     let actor = "life";
     let mut daemon = DaemonGuard::spawn(&trial, actor, "d1");
-    assert_eq!(
-        fs::metadata(&daemon.socket).unwrap().permissions().mode() & 0o777,
-        0o600,
-        "daemon socket must be owner-only 0600"
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&daemon.socket).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "daemon socket must be owner-only 0600"
+        );
+    }
 
     let client = daemon.client(&trial, actor);
     assert_alive(&client, actor);
@@ -275,7 +295,7 @@ fn daemon_survives_hostile_requests_and_recovers_after_kill() {
     );
     let _ = fs::remove_file(&old_socket);
     assert!(
-        !Path::new(&old_socket).exists(),
+        !bound(&old_socket),
         "M-ALL-3: old socket file survived cleanup"
     );
 

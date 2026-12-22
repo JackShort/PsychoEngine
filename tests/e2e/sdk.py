@@ -1,8 +1,9 @@
 """Black-box G12 public authoring, rollback and replay acceptance."""
 from pathlib import Path
 import argparse, hashlib, json, os, subprocess, sys, uuid, tempfile, shutil
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"scripts"))
-from author import root, Client
+sys.path[:0]=[str(Path(__file__).resolve().parents[2]/folder) for folder in ("scripts","tests/plugins")]
+from author import root, Client, program_file
+from engine_fixture import link_folder
 
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -155,8 +156,9 @@ if __name__=="__main__":
         home=Path(temporary)
         for name in ("web","target/client"):
             shutil.copytree(root/name,home/name)
-        (home/"tests").symlink_to(root/"tests",target_is_directory=True)
-        engine=home/"engine"
-        shutil.copy2(args.engine,engine)
+        link_folder(home/"tests",root/"tests")
+        source=program_file(args.engine)
+        engine=home/("engine"+source.suffix)
+        shutil.copy2(source,engine)
         os.environ["ENGINE_HOME"]=str(home)
         run(folder,engine,args.reuse,not args.native)

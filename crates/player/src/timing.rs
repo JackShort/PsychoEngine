@@ -202,6 +202,13 @@ impl FrameTimingSummary {
         out
     }
 }
+/// When the frame's last core pass ended. Nothing in the frame waits for that
+/// pass, so Metal can copy its queries out before it writes its end, which
+/// then still holds an earlier frame's value. The latest other pass stands in:
+/// the row loses one short pass instead of being thrown away.
+fn frame_end(last: Option<(u64, u64)>, others: impl Iterator<Item = (u64, u64)>) -> u64 {
+    last.map_or_else(|| others.map(|(_, b)| b).max().unwrap_or(0), |(_, b)| b)
+}
 // Ten core passes, UI, four authored passes, particles, volumetric lighting.
 // Preserve the original public trace row layout. Align the next block.
 const TIMELINE_QUERIES: u32 = 34;
@@ -344,7 +351,10 @@ impl Timer {
                     (a != 0 && b >= a && a != prev[pair]).then_some((a, b))
                 };
                 let mut end = if ran(PAIRS as usize - 1) {
-                    t(2 * PAIRS as usize - 1)
+                    let others = (0..PAIRS as usize - 1)
+                        .filter(|&i| ran(i))
+                        .chain((0..LIGHTING_PAIRS).map(|i| LOCAL_QUERIES as usize / 2 + i));
+                    frame_end(fresh(PAIRS as usize - 1, &prev), others.filter_map(|i| fresh(i, &prev)))
                 } else {
                     0
                 };
@@ -527,6 +537,14 @@ impl Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_whose_last_pass_is_unfinished_ends_with_the_latest_other_pass() {
+        let others = [(10, 20), (15, 40), (30, 35)];
+        assert_eq!(frame_end(Some((41, 44)), others.into_iter()), 44);
+        assert_eq!(frame_end(None, others.into_iter()), 40);
+        assert_eq!(frame_end(None, [].into_iter()), 0);
+    }
 
     #[test]
     fn sequential_passes_have_unit_overlap_and_exact_attribution() {

@@ -71,6 +71,8 @@ def verify(path):
 def host(path):
     """On Apple targets the linker adds its own absolute object paths."""
     path = Path(path)
+    if os.name == "nt" and not path.suffix:
+        path = path.with_name(path.name + ".exe")
     if sys.platform == "darwin":
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             dest = Path(folder) / path.name
@@ -81,6 +83,14 @@ def host(path):
         verify(path)
 
 
+def run(command, args, env):
+    if os.name == "nt":
+        # exec on Windows starts a second process and ends this one at once,
+        # so the calling script would go on before the build had finished.
+        raise SystemExit(subprocess.run([command, *args], env=env).returncode)
+    os.execvpe(command, [command, *args], env)
+
+
 if __name__ == "__main__":
     command, *rest = sys.argv[1:]
     if command == "verify":
@@ -89,9 +99,9 @@ if __name__ == "__main__":
     elif command == "host":
         host(*rest)
     elif command == "rustc":
-        os.execvpe(command, [command, *flags(os.environ), *rest], tool_environment(os.environ))
+        run(command, [*flags(os.environ), *rest], tool_environment(os.environ))
     elif command == "cargo":
         env = for_cargo(os.environ, "wasm32-unknown-unknown" in rest)
-        os.execvpe(command, [command, *rest], env)
+        run(command, rest, env)
     else:
         raise SystemExit("Expected verify, host, rustc or cargo")

@@ -77,7 +77,7 @@ pub fn submit_script(db:&Db,s:&Session,a:&Value,service:&crate::service::Service
     let op="script.submit";
     crate::program::budget(a,true)?;
     let _=a.text("source")?;
-    let args=json!({"request":a,"grants":s.grants,"state":service.state.canonicalize()?,
+    let args=json!({"request":a,"grants":s.grants,"state":crate::project::canonical(&service.state)?,
         "cacheNamespace":service.cache_namespace()?,"fingerprint":store::request_hash(a)});
     let result=store::once(&db.sql,&s.actor,op,a,|sql|{
         store::check_active(sql,s)?;

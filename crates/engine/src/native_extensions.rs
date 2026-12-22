@@ -10,9 +10,12 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use world::Project;
 
+// Only Unix has a guest launcher.
+#[cfg_attr(not(unix), allow(dead_code))]
 mod authority;
 mod delivery;
 pub(crate) mod guide;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod process;
 mod record;
 use record::*;

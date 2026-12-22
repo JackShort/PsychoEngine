@@ -1,9 +1,13 @@
 //! The native desktop player: a window, an event loop and device adapters
 //! around the same sealed build, simulation and renderer the browser runs.
 mod audio;
+mod awake;
 mod bundle;
 mod clipboard;
 mod display;
+mod frame_time;
+// The icon grid is for the macOS Dock.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod icon;
 mod input;
 mod journey;
@@ -29,7 +33,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
@@ -166,6 +170,7 @@ impl Shell {
         }
     }
     fn visible(&mut self, visible: bool) {
+        self.runtime().times.restart();
         match self {
             Self::Platform(p) => p.visible(visible),
             Self::Journey(j) => j.visible(visible),
@@ -188,7 +193,7 @@ impl Shell {
     /// per-pad disconnect cancellations, and newly scheduled pulses.
     fn rumble(&mut self) -> RumbleBatch {
         match self {
-            Self::Platform(p) => p.hub.take_rumble(),
+            Self::Platform(p) => p.input.hub.take_rumble(),
             Self::Journey(_) => RumbleBatch::default(),
         }
     }
@@ -282,6 +287,7 @@ struct Host {
     script: Option<Script>,
     origin: Instant,
     failure: Option<String>,
+    awake: awake::Awake,
 }
 
 fn button(b: MouseButton) -> i64 {
@@ -309,7 +315,7 @@ fn pad(index: usize, g: &gilrs::Gamepad) -> Pad {
     Pad {
         index,
         id: g.name().to_string(),
-        buttons: BUTTONS.map(level),
+        buttons: BUTTONS.map(level).to_vec(),
         // Sticks read down and right as positive, as the page's do.
         axes: [g.value(Axis::LeftStickX) as f64, -g.value(Axis::LeftStickY) as f64, g.value(Axis::RightStickX) as f64, -g.value(Axis::RightStickY) as f64],
         rumble: g.is_ff_supported(),
@@ -383,6 +389,7 @@ fn png(path: &Path, image: &player::Image8) -> Res<()> {
 
 impl Host {
     fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
+        self.awake.set(true);
         if let Some(live) = &mut self.live {
             live.effects.clear();
             live.shell.failed(&reason);
@@ -512,7 +519,7 @@ impl Host {
                     Pad {
                         index: state["index"].as_u64().map_or(i, |x| x as usize),
                         id: state["id"].as_str().unwrap_or("script").into(),
-                        buttons: list("buttons", 16).try_into().unwrap_or([0.; 16]),
+                        buttons: list("buttons", 16),
                         axes: list("axes", 4).try_into().unwrap_or([0.; 4]),
                         rumble: state["rumble"] == true,
                     }
@@ -628,6 +635,8 @@ impl ApplicationHandler for Host {
             | WindowEvent::Occluded(_)
                 if scripted => {}
             WindowEvent::CloseRequested => {
+                // A hidden game may be napping. Save and exit at full speed.
+                self.awake.set(true);
                 live.effects.clear();
                 live.shell.finish();
                 event_loop.exit();
@@ -719,11 +728,13 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => live.shell.resized(),
             WindowEvent::RedrawRequested => {
+                let begin = Instant::now();
+                live.shell.runtime().times.callback(begin);
                 if let Some(gilrs) = &mut live.pads {
                     let list = pads(gilrs);
                     live.shell.pads(list);
                 }
-                let time = self.origin.elapsed().as_secs_f64() * 1000.;
+                let time = begin.duration_since(self.origin).as_secs_f64() * 1000.;
                 let presented = match live.shell.frame(time) {
                     Ok(presented) => presented,
                     Err(reason) => return self.fail(event_loop, reason),
@@ -732,7 +743,12 @@ impl ApplicationHandler for Host {
                 if let Some(gilrs) = &mut live.pads {
                     rumble(gilrs, &mut live.effects, batch);
                 }
-                match self.script(presented) {
+                let from = self.script.is_some().then(Instant::now);
+                let next = self.script(presented);
+                if let (Some(from), Some(live)) = (from, &mut self.live) {
+                    live.shell.runtime().times.script(from, Instant::now());
+                }
+                match next {
                     Ok(true) => {}
                     Ok(false) => {
                         if let Some(live) = &mut self.live {
@@ -743,17 +759,27 @@ impl ApplicationHandler for Host {
                     }
                     Err(reason) => self.fail(event_loop, reason),
                 }
+                if let Some(live) = &mut self.live {
+                    live.shell.runtime().times.returned(Instant::now());
+                }
             }
             _ => {}
         }
     }
+    fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
+        if let Some(live) = &mut self.live {
+            live.shell.runtime().times.woke(Instant::now());
+        }
+    }
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(live) = &self.live {
+        if let Some(live) = &mut self.live {
             if live.occluded {
                 // Nothing presents while hidden. Do not spin.
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            self.awake.set(awake::needed(self.script.is_some(), live.occluded, live.shell.state().0));
             live.window.request_redraw();
+            live.shell.runtime().times.idle(Instant::now());
         }
     }
 }
@@ -777,7 +803,9 @@ fn run() -> Res<()> {
     }
     let event_loop = builder.build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None };
+    let mut awake = awake::Awake::default();
+    awake.set(true);
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None, awake };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.failure {
         Some(reason) => Err(reason),

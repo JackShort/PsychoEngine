@@ -1,6 +1,7 @@
 """Offline release planning, signatures, immutable assets and failure handling."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -184,7 +185,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("--prerelease",create)
         self.assertIn("--latest=false",create)
         self.assertEqual(create[create.index("--repo")+1],d.REPO)
-        self.assertEqual({str(p) for p in folder.iterdir()},{k for k in create if k.startswith("/")})
+        self.assertEqual({str(p) for p in folder.iterdir()},{k for k in create if Path(k).is_absolute()})
         self.assertEqual(download[:4],["gh","release","download","v0.1.0"])
         self.assertNotIn("--prerelease",d.publication_commands("v0.1.0",folder,fetched,False)[0])
         shutil.copytree(folder,fetched)
@@ -200,8 +201,16 @@ class ReleaseTests(unittest.TestCase):
 
     def test_installer_fixture_never_uses_network(self):
         folder,_ = self.signed()
-        r = subprocess.run(["/bin/sh",folder/"install.sh"],env={"HOME":str(self.home),"PATH":"/usr/bin:/bin"},
-                           capture_output=True,text=True)
+        sh, env = "/bin/sh", {"HOME":str(self.home),"PATH":"/usr/bin:/bin"}
+        if os.name == "nt":
+            # Git Bash runs install.sh here, which refuses before it reads any setting.
+            sh, env = "sh", {**os.environ,"HOME":str(self.home)}
+            ps = {k:v for k,v in os.environ.items() if not k.startswith("PSYCHOENGINE_")}
+            r = subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass",
+                                "-File",folder/"install.ps1"],env={**ps,"PSYCHOENGINE_HOME":str(self.home/".local")},
+                               capture_output=True,text=True)
+        else:
+            r = subprocess.run([sh,folder/"install.sh"],env=env,capture_output=True,text=True)
         self.assertNotEqual(r.returncode,0)
         self.assertIn("PSYCHOENGINE_RELEASE_DIR",r.stderr)
         self.assertFalse((self.home/".local").exists())
@@ -211,8 +220,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("registry add --official --online",sh_text)
         self.assertIn("[switch]$NoRegistry",ps_text)
         self.assertIn("registry add --official --online",ps_text)
-        help_out = subprocess.run(["/bin/sh",folder/"install.sh","--help"],
-                                  env={"HOME":str(self.home),"PATH":"/usr/bin:/bin"},
+        help_out = subprocess.run([sh,folder/"install.sh","--help"],
+                                  env=env,
                                   capture_output=True,text=True,check=True)
         self.assertIn("--no-registry",help_out.stdout)
 

@@ -84,6 +84,8 @@ export async function listenLocal(server,address){
     if(windows)try{fs.unlinkSync(address)}catch{}
   }
 }
+// A checkout's engine. Windows cannot start the `engine` shell script.
+export const engineFile=root=>path.join(root,...(process.platform==='win32'?['target','release','engine.exe']:['engine']))
 export async function openGPU({headless=true,args=[],browserName='chromium'}={}){
   const entry=process.env.PSYCHOENGINE_PLAYWRIGHT||
     (process.env.NODE_LIB&&path.join(process.env.NODE_LIB,'playwright','index.mjs'))

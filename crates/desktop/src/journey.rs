@@ -529,6 +529,7 @@ impl Journey {
             selected: vec![],
             camera: Some(camera),
             reduced_motion: false,
+            target_ms: 1000. / if playing && !self.compact { 60. } else { 30. },
         };
         self.cut = false;
         let size = measure(&self.window, self.compact);
@@ -557,7 +558,7 @@ impl Journey {
     pub fn inspect(&mut self) -> Value {
         json!({"game":self.game["id"],"build":self.runtime.bundle.build(),"shell":"journey","phase":self.mode,"tick":self.tick,"hud":self.hud,
             "errors":self.errors,"title":self.title,"simulation":self.simulation,"camera":{"yaw":self.current.yaw,"pitch":self.current.pitch,"r":self.current.r},
-            "display":self.display.inspect(&self.window),"metrics":{"occludedFrames":self.runtime.occluded_frames(),"frames":self.sequence},"audio":self.sound.inspect(),"digest":self.runtime.game.digest()})
+            "display":self.display.inspect(&self.window),"metrics":{"occludedFrames":self.runtime.occluded_frames(),"frames":self.sequence,"frameTime":self.runtime.times.report()},"audio":self.sound.inspect(),"digest":self.runtime.game.digest()})
     }
 }
 const FOV: f64 = 49.;

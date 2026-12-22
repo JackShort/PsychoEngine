@@ -642,7 +642,8 @@ for(const name of ['main.mjs','runtime.mjs']){
 }
 await page.goto(server.url)
 try{
-  await page.waitForFunction(()=>globalThis.__surfaceSession?.status().observed>=2,null,{timeout:30000})
+  // Chrome on Windows can take a minute to compile the shaders in a new profile.
+  await page.waitForFunction(()=>globalThis.__surfaceSession?.status().observed>=2,null,{timeout:150000})
 }catch(e){
   const screen=await page.locator('body').innerText().catch(()=>'')
   throw Error([e.message,screen.slice(0,400),...errors].join(' '))

@@ -1,138 +1,79 @@
-// Several controllers, hot-plugging, local seats and rumble, without a browser.
+// Reading the browser's gamepads and driving their motors. What a controller
+// does with a button, a stick or a seat is tested in crates/player/src/input.rs.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {ActionQueue,PadHub,Haptics} from '../../web/input.mjs'
+import {connect,ActionQueue,PadHub,Haptics} from '../../web/input.mjs'
 
-const fire={id:'fire',sign:1,ref:'fire+',button:0,action:true}
-const map={bindings:[fire],move:true,look:true,moveDeadzone:.2,lookDeadzone:.2,trigger:.45}
-function pad(index,{id='pad-'+index,held=false,x=0,rumble=true}={}){
+function rig(){
+  const read=[]
+  let keys,changes
+  connect({InputRules:class{
+    pad(...args){read.push(args)}
+    poll(menu){read.push(menu);return keys}
+    changes(){const list=changes;changes=undefined;return list}
+    dropPad(index){read.push('drop '+index)}
+    rumble(...args){read.push(args);return this.effects}
+    rumbleRefused(){read.push('refused')}
+    acceptHaptics(...args){read.push(args);return JSON.stringify(this.cues??[])}
+    hapticsReached(count){read.push('reached '+count)}
+    inspectHaptics(){return '{"enabled":true,"last":null}'}
+  }})
+  const log=[],routed=[]
+  const queue=new ActionQueue((source,binding,down,value)=>log.push([source,binding.ref,binding.id,down,value]))
+  const hub=new PadHub(queue)
+  const poll=(list,menu=false)=>hub.read(list,menu,e=>routed.push(e))
+  return {hub,queue,log,routed,poll,rules:queue.rules,take:()=>read.splice(0),
+    answer:(k,c)=>{keys=k;changes=c&&JSON.stringify(c)}}
+}
+function pad(index,extra){
   const calls=[]
-  return {connected:true,index,id,calls,axes:[x,0,0,0],
-    buttons:Array.from({length:16},(_,i)=>({pressed:held&&i===0,value:held&&i===0?1:0})),
-    vibrationActuator:rumble?{playEffect:(type,options)=>{calls.push([type,options]);return Promise.resolve('complete')},
-      reset:()=>{calls.push(['reset']);return Promise.resolve()}}:undefined}
-}
-function rig(suffixes){
-  const log=[],menu=[]
-  const queue=new ActionQueue((source,binding,down)=>log.push([source,binding.id,down]))
-  const hub=new PadHub()
-  if(suffixes)hub.configure(suffixes,queue)
-  // Each sample is consumed by one committed tick, as in the player loop.
-  const poll=(list,modal=false)=>{
-    const levels={...queue.sample(hub.poll(list,map,modal,queue,e=>menu.push(e)))}
-    queue.commit()
-    return levels
-  }
-  return {hub,queue,log,menu,poll}
+  return {connected:true,index,id:'pad-'+index,calls,axes:[.5,-.25],buttons:[{pressed:true,value:.1},{pressed:false,value:.4}],
+    vibrationActuator:{playEffect:(...args)=>{calls.push(args);return Promise.resolve('complete')},reset:()=>{calls.push('reset');return Promise.resolve()}},...extra}
 }
 
-test('every controller drives a single seat and unplugging one releases only its input',()=>{
-  const {hub,poll,log}=rig()
-  // A button held while connecting must be released first.
-  assert.deepEqual(poll([pad(0,{held:true,x:1})]),{})
-  assert.deepEqual(poll([pad(0)]),{})
-  assert.deepEqual(poll([pad(0,{held:true,x:1})]),{fire:1,moveX:1})
-  // A second controller arrives mid-game, with its own neutral gate.
-  assert.deepEqual(poll([pad(0,{held:true}),pad(1,{held:true,x:-1})]),{fire:1})
-  assert.deepEqual(poll([pad(0,{held:true}),pad(1)]),{fire:1})
-  // Handing over within one poll keeps both edges: a release tick, then a press.
-  assert.deepEqual(poll([pad(0),pad(1,{held:true,x:-1})]),{moveX:-1})
-  assert.deepEqual(poll([pad(0),pad(1,{held:true,x:-1})]),{fire:1,moveX:-1})
-  assert.deepEqual(log,[['pad0','fire',true],['pad0','fire',false],['pad1.0','fire',true]])
-  // Pull the active one. The browser keeps a hole in the list.
-  assert.deepEqual(poll([pad(0),null]),{})
-  assert.deepEqual(log.at(-1),['pad1.0','fire',false])
-  assert.deepEqual(hub.inspect().pads.map(p=>[p.index,p.seat]),[[0,0]])
-  assert.deepEqual(hub.inspect().changes.map(c=>c.kind),['connect','connect','disconnect'])
-  assert.equal(hub.connected,true)
-  poll([])
-  assert.equal(hub.connected,false)
+test('each connected gamepad is read once and its keys and changes are reported',()=>{
+  const {hub,poll,take,answer,log,routed}=rig()
+  answer(['Accept','Back'],[['pad0','fire+','fire',true,1]])
+  // The browser keeps a hole in the list where a controller was pulled.
+  poll([pad(0),null,pad(2,{connected:false}),pad(3,{vibrationActuator:undefined}),pad(0,{id:'again'})],true)
+  assert.deepEqual(take(),[[0,'pad-0',[1,.4],.5,-.25,0,0,true],[3,'pad-3',[1,.4],.5,-.25,0,0,false],true])
+  assert.deepEqual(routed,[{type:'gamepad',key:'Accept'},{type:'gamepad',key:'Back'}])
+  assert.deepEqual(log,[['pad0','fire+','fire',true,1]])
+  answer()
+  hub.drop(3);hub.drop(3);hub.drop(undefined)
+  assert.deepEqual(take(),['drop 3'])
 })
 
-test('a different controller on the same index starts from neutral',()=>{
-  const {poll,log}=rig()
-  poll([pad(0)])
-  assert.deepEqual(poll([pad(0,{held:true})]),{fire:1})
-  assert.deepEqual(poll([pad(0,{id:'other',held:true,x:1})]),{})
-  assert.deepEqual(log.at(-1),['pad0','fire',false])
-  poll([pad(0,{id:'other'})])
-  assert.deepEqual(poll([pad(0,{id:'other',held:true,x:1})]),{fire:1,moveX:1})
-})
-
-test('controllers claim local seats on a press and keep them across a replug',()=>{
-  const {hub,poll,menu}=rig(['','P2','P3'])
-  const seats=()=>Object.fromEntries(hub.inspect().pads.map(p=>[p.id,p.seat]))
-  // Nothing joins while idle, and a press made during connection is ignored.
-  assert.deepEqual(poll([pad(0),pad(1,{held:true})]),{})
-  assert.deepEqual(seats(),{'pad-0':null,'pad-1':null})
-  poll([pad(0,{held:true}),pad(1)])
-  assert.deepEqual(seats(),{'pad-0':1,'pad-1':null})
-  // The joining press itself is not an action.
-  assert.deepEqual(poll([pad(0,{held:true}),pad(1)]),{})
-  poll([pad(0),pad(1,{held:true})])
-  poll([pad(0),pad(1)])
-  assert.deepEqual(seats(),{'pad-0':1,'pad-1':2})
-  assert.deepEqual(poll([pad(0,{held:true,x:1}),pad(1,{x:-1})]),{fireP2:1,moveXP2:1,moveXP3:-1})
-  // The third controller shares the keyboard's seat. A fourth has none.
-  poll([pad(0),pad(1),pad(2),pad(3)])
-  poll([pad(0),pad(1),pad(2,{held:true}),pad(3)])
-  poll([pad(0),pad(1),pad(2),pad(3,{held:true})])
-  poll([pad(0),pad(1),pad(2),pad(3)])
-  assert.deepEqual(seats(),{'pad-0':1,'pad-1':2,'pad-2':0,'pad-3':null})
-  assert.deepEqual(poll([pad(0),pad(1),pad(2,{held:true}),pad(3,{held:true})]),{fire:1})
-  // Unplug seat 2's controller. Its seat is held for it and its input clears.
-  assert.deepEqual(poll([pad(0,{held:true}),null,pad(2),pad(3)]),{fireP2:1})
-  assert.deepEqual(hub.inspect().reserved,{2:'pad-1'})
-  // It returns on another index and resumes without pressing to join.
-  poll([pad(0),pad(4,{id:'pad-1'}),pad(2),pad(3)])
-  assert.equal(seats()['pad-1'],2)
-  assert.deepEqual(poll([pad(0),pad(4,{id:'pad-1',held:true}),pad(2),pad(3)]),{fireP3:1})
-  // With the owner gone, a waiting controller may take the reserved seat.
-  poll([pad(0),null,pad(2),pad(3)])
-  poll([pad(0),null,pad(2),pad(3,{held:true})])
-  assert.deepEqual(seats(),{'pad-0':1,'pad-2':0,'pad-3':2})
-  // Menus hear every seated controller and no gameplay action leaks.
-  poll([pad(0),pad(2),pad(3)],true)
-  assert.deepEqual(poll([pad(0,{held:true}),pad(2),pad(3,{held:true})],true),{})
-  assert.deepEqual(menu,[{type:'gamepad',key:'Accept'},{type:'gamepad',key:'Accept'}])
-  // A pause forgets held buttons, never the seats.
-  hub.reset()
-  assert.deepEqual(seats(),{'pad-0':1,'pad-2':0,'pad-3':2})
-})
-
-test('rumble reaches the requested seat and only live cues play',()=>{
-  const {hub,poll}=rig(['','P2'])
-  const a=pad(0),b=pad(1),c=pad(2,{rumble:false})
-  const press=p=>({...p,buttons:p.buttons.map((v,i)=>i?v:{pressed:true,value:1})})
-  poll([a,b,c]);poll([press(a),b,c]);poll([a,press(b),c]);poll([a,b,c])
-  assert.deepEqual(hub.inspect().pads.map(p=>[p.seat,p.rumble]),[[1,true],[0,true],[null,false]])
-  const haptics=new Haptics(hub)
-  const cue=(tick,detail)=>({tick,kind:'haptic',detail:JSON.stringify(detail)})
-  haptics.events([cue(10,{seat:1,strong:.5,weak:.25,ticks:30}),{tick:10,kind:'audio',detail:'{}'}],10)
+test('effects reach the motors, and one that a device refuses is counted',()=>{
+  const {hub,poll,take,rules}=rig()
+  const legacy=[]
+  const a=pad(0),b=pad(1,{vibrationActuator:{playEffect(){throw Error('busy')}}})
+  const c=pad(2,{vibrationActuator:undefined,hapticActuators:[{pulse:(...args)=>{legacy.push(args)}}]})
+  poll([a,b,c]);take()
+  rules.effects=new Float64Array([0,.5,.25,500, 1,1,0,17, 2,.2,.6,100])
+  assert.equal(hub.rumble({seat:1,strong:.5,weak:'x',ticks:30}),2)
+  assert.deepEqual(take(),[[1,.5,0,30],'refused'])
   assert.deepEqual(a.calls,[['dual-rumble',{startDelay:0,duration:500,strongMagnitude:.5,weakMagnitude:.25}]])
-  assert.deepEqual(b.calls,[])
-  // The same batch delivered again, as after a repeated state message.
-  haptics.events([cue(10,{seat:1,strong:.5,weak:.25,ticks:30})],10)
-  assert.equal(a.calls.length,1)
-  haptics.events([cue(11,{strong:2,weak:-1,ticks:9000})],11)
-  assert.deepEqual(b.calls,[['dual-rumble',{startDelay:0,duration:5000,strongMagnitude:1,weakMagnitude:0}]])
-  assert.equal(a.calls.length,2)
-  // Replays, seeks, old ticks, a disabled preference and bad payloads stay silent.
-  haptics.events([cue(12,{strong:1,ticks:1})],12,{live:false})
-  haptics.events([cue(13,{strong:1,ticks:1})],13,{all:true})
-  haptics.events([cue(14,{strong:1,ticks:1})],40)
-  haptics.events([cue(41,{seat:9,strong:1,ticks:1}),{tick:41,kind:'haptic',detail:'{'}],41)
-  haptics.enabled=false
-  haptics.events([cue(42,{strong:1,ticks:1})],42)
-  assert.equal(a.calls.length+b.calls.length,3)
-  assert.deepEqual(haptics.inspect(),{enabled:false,delivered:2,late:1,muted:3,invalid:2,
-    last:{tick:11,strong:2,weak:-1,ticks:9000,reached:2}})
+  assert.deepEqual(legacy,[[.6,100]])
   hub.stop()
-  assert.deepEqual([a.calls.at(-1),b.calls.at(-1)],[['reset'],['reset']])
-  // One shared seat: an untouched controller on the table does not shake.
-  const solo=rig(),d=pad(0),e=pad(1)
-  solo.poll([d,e]);solo.poll([press(d),e])
-  assert.equal(solo.hub.rumble({strong:1,ticks:6}),1)
-  assert.equal(e.calls.length,0)
-  assert.equal(solo.hub.rumble({seat:1,strong:1,ticks:6}),0)
+  assert.equal(a.calls.at(-1),'reset')
+})
+
+test('only haptic events reach the rules, each with its own id',()=>{
+  const {hub,poll,take,rules}=rig()
+  poll([pad(0)]);take()
+  const haptics=new Haptics(hub)
+  haptics.events([{kind:'audio',tick:4}],4)
+  assert.deepEqual(take(),[])
+  rules.cues=[{strong:1,ticks:6}]
+  rules.effects=[0,1,0,100]
+  haptics.events([{kind:'audio',tick:5},{kind:'haptic',tick:5,detail:'{}'},{kind:'haptic',tick:5,detail:'{}',id:7}],5)
+  const [accepted,rumbled,reached]=take()
+  assert.deepEqual(JSON.parse(accepted[0]).map(e=>e.id),['5/1/{}','7'])
+  assert.deepEqual(accepted.slice(1),[5,true,false])
+  assert.deepEqual([rumbled,reached],[[undefined,1,0,6],'reached 1'])
+  haptics.enabled=false
+  haptics.events([{kind:'haptic',tick:6,detail:'{}'}],6)
+  assert.equal(take()[0][2],false)
+  assert.equal(haptics.inspect().enabled,false)
 })

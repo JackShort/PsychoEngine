@@ -91,7 +91,7 @@ fn consent_path(root:&Path,actor:&str)->Result<PathBuf>{
 }
 /// CLI-only record of a human decision. Script and MCP tools cannot grant this.
 pub fn consent(root:&Path,actor:&str,answer:&str)->Result<Value>{
-    let root=root.canonicalize()?;
+    let root=crate::project::canonical(root)?;
     let game:world::Game=project::json_file(project::local(&root,"game.json")?)?;
     ensure!(answer==ACCEPT,"acceptance required. {ACCEPT}");
     let mark=json!({"project":game.id,"location":world::fingerprint(&root),"actor":actor,"agreement":EULA,"accepted":true,"at":store::now()});

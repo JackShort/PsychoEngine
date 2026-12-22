@@ -8,6 +8,25 @@ pub(super) struct Presentation {
     covered: Covered,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) occluded_frames: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) handoff: Handoff,
+}
+
+/// Milliseconds the calling thread spent in each display step of one draw.
+/// A step the draw did not reach is `None`, which is not the same as zero.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Handoff {
+    pub acquire: Option<f64>,
+    pub submit: Option<f64>,
+    pub present: Option<f64>,
+    /// Drawn on a private target while the window was covered. Acquiring then
+    /// waits for the GPU, and nothing is presented.
+    pub offscreen: bool,
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn since(start: std::time::Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.
 }
 
 pub(super) enum DisplayFrame {
@@ -35,7 +54,28 @@ impl Presentation {
         self.covered.enabled = enabled;
     }
 
+    /// Every live draw starts here, so this also starts its [`Handoff`].
     pub(super) fn acquire(
+        &mut self,
+        output: &w::Surface<'static>,
+        device: &Device,
+        config: &w::SurfaceConfiguration,
+    ) -> JsResult<Option<DisplayFrame>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = std::time::Instant::now();
+        let frame = self.target(output, device, config);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.handoff = Handoff {
+                acquire: Some(since(start)),
+                offscreen: matches!(frame, Ok(Some(DisplayFrame::Covered(_)))),
+                ..Default::default()
+            };
+        }
+        frame
+    }
+
+    fn target(
         &mut self,
         output: &w::Surface<'static>,
         device: &Device,
@@ -64,6 +104,22 @@ impl Presentation {
         }
     }
 
+    /// Submit one of the frame's own command buffers.
+    pub(super) fn submit(
+        &mut self,
+        queue: &Queue,
+        commands: w::CommandBuffer,
+    ) -> Option<w::SubmissionIndex> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = std::time::Instant::now();
+        let submission = queue.submit([commands]);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.handoff.submit.get_or_insert(0.) += since(start);
+        }
+        submission
+    }
+
     pub(super) fn finish(
         &mut self,
         frame: DisplayFrame,
@@ -71,7 +127,15 @@ impl Presentation {
         _submission: Option<w::SubmissionIndex>,
     ) -> JsResult<()> {
         match frame {
-            DisplayFrame::Window(surface) => queue.present(surface),
+            DisplayFrame::Window(surface) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let start = std::time::Instant::now();
+                queue.present(surface);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.handoff.present = Some(since(start));
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             DisplayFrame::Covered(_) => {
                 let submission = _submission

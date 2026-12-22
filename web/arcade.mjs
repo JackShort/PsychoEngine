@@ -1,6 +1,7 @@
 // Static player for an authored game. Only the local worker can advance, save,
 // restore or replay the simulation. DOM state never becomes part of a recording.
 import {PlayerInput,keyName,padName} from './dom-input.mjs'
+import {afterRules} from './input.mjs'
 import {Display,clock} from './hud.mjs'
 import {Mixer} from './audio.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions} from './support.mjs'
@@ -739,7 +740,7 @@ try{
   if(unsupported)throw unsupported
   const surface=canvas.transferControlToOffscreen()
   worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
-  worker.onmessage=e=>{try{receive(e)}catch(error){fail(error.message)}}
+  worker.onmessage=afterRules(e=>{try{receive(e)}catch(error){fail(error.message)}},fail)
   worker.onerror=e=>fail(e.message)
   worker.onmessageerror=()=>fail('The game returned an unreadable frame.')
   post('init',{canvas:surface,build,width,height,quality,scale,renderer:outputOptions()},[surface])

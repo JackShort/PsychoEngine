@@ -28,6 +28,8 @@ pub fn encode_blocks(format:&str,rgba:&[u8],width:u32,height:u32)->JsResult<Vec<
 }
 #[wasm_bindgen]
 pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(data).map_err(err)}
+/// Input rules shared with the desktop player.
+pub mod input;
 mod instances;
 mod refinement;
 mod visbuffer;
@@ -46,7 +48,7 @@ mod gpu_sim;
 mod timing;
 mod shared;
 #[cfg(not(target_arch="wasm32"))]
-pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Image8}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
+pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Handoff,Image8}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
 /// Milliseconds since first use, like `performance.now()` on the page. It
 /// labels presentation and profiling samples and never reaches the simulation.
 /// The desktop player calls it first thing, so its launch stages start there.

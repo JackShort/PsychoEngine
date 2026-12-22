@@ -113,7 +113,7 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 | Controller | Every connected controller is read in the browser's standard layout, so button and axis numbers in `controls` are unchanged. They behave as in the page's portable shell, described in [multi-view](multi-view.md): with one player they all drive the game, and a game that declares `players` gives each controller its own seat. A button already held when a controller appears is ignored until released. Unplugging a controller releases only what it held and cancels only that controller's active rumble. Pausing, opening a modal, losing focus or hiding the window stops active rumble and suppresses new cues. Rumble plays through the system's force feedback on Windows (`gilrs-xinput`) and Linux (`gilrs-evdev`), with per-pad replacement and tail-decay state tracking. On macOS `gilrs` does not expose `GameController`/`CoreHaptics` force feedback, so hardware cues count as unsupported and `inspect` reports the platform capability and framework diagnostics under `input.pads.rumble`. |
 | Clipboard | Copy, cut and paste in a text field use the system clipboard on all three desktop platforms: `NSPasteboard` on macOS (Command+C/X/V), Win32 `CF_UNICODETEXT` via `user32`/`kernel32` on Windows (Ctrl+C/X/V), and Wayland (`wl-copy`/`wl-paste`) with X11 fallback (`xclip`, then `xsel`) under bounded subprocess timeouts on Linux. Headless sessions or Linux machines without a clipboard helper fall back gracefully to a no-op / empty paste. |
 | Touch | Touch points arrive as pointer events. |
-| Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. |
+| Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. On macOS only a hidden game that has finished loading may enter App Nap. |
 
 ### Journey games
 
@@ -250,7 +250,7 @@ The first launch of a game compiles its shaders, which takes most of that launch
 
 ### Scripted runs
 
-`--script FILE` takes a JSON array of steps and exits after the last one. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
+`--script FILE` takes a JSON array of steps and exits after the last one. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. On macOS the run also holds a process activity, so App Nap cannot slow it. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
 
 | Step | Effect |
 | --- | --- |
@@ -263,7 +263,7 @@ The first launch of a game compiles its shaders, which takes most of that launch
 | `{"pads": [{"index": 1, "id": "B", "rumble": true, "buttons": [1], "axes": [0, 0, 0, 0]}]}` | Every connected controller. A controller missing from the list is unplugged. `rumble` gives it a motor, so rumble cues count as played. |
 | `{"focus": false}`, `{"visible": false}` | Window focus and visibility. |
 | `{"import": "file.json"}` | Hand the shell a recording file, as a drop would. |
-| `{"swap": "path/to/build", "poseMode": "preserve", "params": {...}, "preview": false}` | Live-swap materials, models, scene, bytecode, interface and/or runtime parameters from another sealed build folder (`content/` or `app-<build>/`), resetting virtual-texture caches and rolling back automatically on error. |
+| `{"swap": "path/to/build", "poseMode": "preserve", "params": {...}, "preview": false}` | Live-swap materials, models, scene, bytecode, interface and/or runtime parameters from another sealed build folder (`content/` or `app-<build>/`), resetting virtual-texture caches and rolling back automatically on error. With `"preview": true`, `"clearPreview": ["name"]` drops the preview of the listed parameters. |
 | `{"rollback": true}` | Roll back the most recent desktop live swap to its previous sealed build and parameter values. |
 | `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
 | `{"record": "played.json"}` | Write `{tick, digest, recording}`. |
@@ -298,7 +298,7 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 ## Limits and what was checked
 
 - Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves, icons, the application bundle and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
-- Windows: the player builds and links for `x86_64-pc-windows-gnu` from a Mac through [the cross-build](cross-build.md). It imports only system DLLs. It has not run.
+- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The first start of each exported game compiles its shaders, which took about 20 seconds there. Windows can call the window unresponsive meanwhile. Later starts took about a second. The player that [the cross-build](cross-build.md) makes on a Mac has not run.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
 - An export is for one platform. There is no cross-platform `export.native`, no code signing and no installer. The application bundle is macOS only.

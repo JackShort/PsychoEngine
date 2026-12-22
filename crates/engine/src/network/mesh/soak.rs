@@ -245,7 +245,7 @@ impl TempDirGuard {
             std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
         fs::create_dir_all(&dir)
             .with_context(|| format!("create temporary soak directory {}", dir.display()))?;
-        let canonical = dir.canonicalize().unwrap_or(dir);
+        let canonical = crate::project::canonical(&dir).unwrap_or(dir);
         Ok(Self { path: canonical })
     }
 

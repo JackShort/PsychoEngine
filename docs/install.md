@@ -13,7 +13,7 @@ sh install.sh
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing https://github.com/JackShort/PsychoEngine/releases/latest/download/install.ps1 -OutFile install.ps1
-.\install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 For a private repository, first sign in to GitHub CLI with read access to the release. In a new folder run the matching pair.
@@ -25,14 +25,14 @@ sh install.sh --private
 
 ```powershell
 gh release download --repo JackShort/PsychoEngine --pattern install.ps1
-.\install.ps1 -PrivateRepo
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -PrivateRepo
 ```
 
 Keep tokens in the GitHub CLI credential store. Use `PSYCHOENGINE_PRIVATE=1` in the environment when running later private installs or updates. Never put credentials in a project, shell history or an MCP configuration.
 
 **Trust the installer only after checking its origin.** The release installer embeds the public key. It verifies a detached signature over the checksum list and verifies the exact versioned archive before extraction. For first use, compare the key with a separately reviewed copy. The installer itself is part of the initial trust decision. A running installation uses its existing installer and key for updates. A local rehearsal uses a separate disposable key.
 
-The installer chooses a platform and the version it was built for. To select a specific release, supply a version such as `0.1.0`. Unix needs curl, OpenSSL and tar. On Windows use Windows PowerShell 5.1 or PowerShell 7. By default the install root is `$XDG_DATA_HOME/psychoengine` or `~/.local/share/psychoengine` on Unix and `%LOCALAPPDATA%\PsychoEngine` on Windows. To change it, set `PSYCHOENGINE_HOME` to an absolute path before installing. Use `--no-path` or `-NoPath` to manage PATH yourself. Add the root's `bin` directory to PATH. Shell changes affect new terminals. On online installs, the installer also registers the pinned official first-party plugin registry (`pe registry add --official --online`, non-fatal if unreachable); pass `--no-registry` / `-NoRegistry` or set `PSYCHOENGINE_NO_REGISTRY=1` to skip it.
+The installer chooses a platform and the version it was built for. To select a specific release, supply a version such as `0.1.0`. Unix needs curl, OpenSSL and tar. On Windows use Windows PowerShell 5.1 or PowerShell 7. Windows refuses to run script files by default, so the command above allows this one file. By default the install root is `$XDG_DATA_HOME/psychoengine` or `~/.local/share/psychoengine` on Unix and `%LOCALAPPDATA%\PsychoEngine` on Windows. To change it, set `PSYCHOENGINE_HOME` to an absolute path before installing. Use `--no-path` or `-NoPath` to manage PATH yourself. Add the root's `bin` directory to PATH. Shell changes affect new terminals. On online installs, the installer also registers the pinned official first-party plugin registry (`pe registry add --official --online`, non-fatal if unreachable); pass `--no-registry` / `-NoRegistry` or set `PSYCHOENGINE_NO_REGISTRY=1` to skip it.
 
 ## Connect an agent
 

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     timing::Timer,
-    ui::{MEMORY, Overlay},
+    ui::Overlay,
 };
 #[wasm_bindgen]
 pub struct PlanarRenderer {
@@ -163,7 +163,7 @@ impl PlanarRenderer {
             .clock
             .as_mut()
             .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1, 1 << 10));
-        let submission = self.queue.submit([commands.finish()]);
+        let submission = self.presentation.submit(&self.queue, commands.finish());
         #[cfg(not(target_arch = "wasm32"))]
         self.record_capture(tex.texture());
         if let (Some(data), Some(clock)) = (sample, &mut self.clock) {
@@ -176,6 +176,7 @@ impl PlanarRenderer {
         Ok(true)
     }
     pub fn report(&self) -> String {
+        let interface_bytes = self.overlay.as_ref().map_or(0, Overlay::memory);
         let timestamps = if self.clock.is_some() { 32768 } else { 0 };
         let mut ui = self.overlay.as_ref().map(|r| r.report());
         if let Some(info) = &mut ui {
@@ -188,7 +189,7 @@ impl PlanarRenderer {
         json!({"interface":ui,"plane":self.overlay.as_ref().map(|u|&u.plane_report),"mode":"planar","device":self.device_info,
         "profile":if self.compact{"compact"}else{"standard"},"frame":self.frames,"tick":self.last_tick,
         "matrix":self.matrix(),"internal":dims(self.config.width,self.config.height,1.),
-        "memoryEstimate":MEMORY+timestamps+self.depth.bytes,"allocations":[{"id":"interface","bytes":MEMORY},
+        "memoryEstimate":interface_bytes+timestamps+self.depth.bytes,"allocations":[{"id":"interface","bytes":interface_bytes},
         {"id":"timestamps","bytes":timestamps},{"id":"depthBinding","bytes":self.depth.bytes}],
         "lighting":{"bytes":0,"unavailable":"Unlit orthographic scene"},"localLights":[],"materialBytes":0,"materials":[],
         "geometry":{"resident":[],"unavailable":"Planar scenes use the shared atlas"},"cast":{"submitted":0}}).to_string()

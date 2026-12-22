@@ -11,10 +11,12 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { engineFile } from '../runtime/harness.mjs'
 
 const execFileAsync = promisify(execFile)
-const ROOT = path.resolve(new URL('../..', import.meta.url).pathname)
-const ENGINE = path.join(ROOT, 'engine')
+const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)))
+const ENGINE = engineFile(ROOT)
 
 // Minimal PNG decoder for RGBA8/RGB8 (zlib-decompressed) to measure real rendered pixel colors.
 function decodePng(buf) {
@@ -232,8 +234,13 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     const frozenTick = paused1.tick
     const startGpuFrame = paused1.gpuFrame
     assert.ok(frozenTick > 0, 'frozen at positive tick T')
-    await delay(260)
-    const paused2 = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
+    // The first pause can hold the picture for half a second while Chrome compiles its overlay.
+    let paused2
+    for (let i = 0; i < 20; i++) {
+      await delay(260)
+      paused2 = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
+      if (paused2.gpuFrame > startGpuFrame + 2) break
+    }
     assert.equal(paused2.tick, frozenTick, 'simulation must stay frozen at tick T while paused')
     assert.ok(paused2.gpuFrame > startGpuFrame + 2, `WebGPU must keep rendering while paused (${startGpuFrame} -> ${paused2.gpuFrame})`)
 
@@ -545,7 +552,12 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.deepEqual(previewed.rollback.clearPreview, ['glow'], JSON.stringify(previewed.rollback))
     const undone = await pe(['runtime.apply', JSON.stringify({ ...previewed.rollback, requestKey: 'k-undo-param' })], sid)
     assert.equal(undone.rollback.build, b4)
-    await pe(['runtime.apply', JSON.stringify({ ...undone.rollback, requestKey: 'k-redo-param' })], sid)
+    assert.deepEqual(undone.rollback.params, { glow: 3.5 }, JSON.stringify(undone.rollback))
+    const redone = await pe(['runtime.apply', JSON.stringify({ ...undone.rollback, requestKey: 'k-redo-param' })], sid)
+    assert.deepEqual(redone.rollback.clearPreview, ['glow'], JSON.stringify(redone.rollback))
+    await pe(['runtime.apply', JSON.stringify({
+      attachment: att, fromBuild: b4, build: b4, preview: true, clearPreview: ['glow'], requestKey: 'k-drop-param',
+    })], sid)
     // Then preview it alone. The apply finds no preview left over, the undo reports the value it drops and
     // the redo sets that value again.
     const tuned = await pe(['runtime.apply', JSON.stringify({

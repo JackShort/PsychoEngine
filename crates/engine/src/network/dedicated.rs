@@ -861,9 +861,7 @@ fn run_multi_room(options: &Options, run: String) -> Result<()> {
 
     let setup_res: Result<()> = (|| {
         for spec in &specs {
-            let root = spec
-                .project
-                .canonicalize()
+            let root = crate::project::canonical(&spec.project)
                 .with_context(|| format!("no project at {}", spec.project.display()))?;
             let ctx = if let Some(ctx) = projects.get_mut(&root) {
                 ctx
@@ -1109,9 +1107,7 @@ pub fn run_host_cli(args: &[String]) -> Result<()> {
     if options.is_multi_room() {
         return run_multi_room(&options, run);
     }
-    let root = options
-        .project
-        .canonicalize()
+    let root = crate::project::canonical(&options.project)
         .with_context(|| format!("no project at {}", options.project.display()))?;
     let service = Service::local();
     let calls = Calls {

@@ -189,6 +189,32 @@ impl Agent {
             route.mesh_revision = revision.into();
         }
     }
+    /// A replanned walk starts in the cell under the feet. Its centre may
+    /// already be behind the actor on the very first, validated edge. Only
+    /// continue along that edge, never cut across a bend or enter a link
+    /// without visiting its takeoff point.
+    fn first_waypoint(v: &View<'_>, at: Point, path: &Ticket) -> Result<usize> {
+        let first = path.cells[0];
+        if !v.profile().medium.is_walk()
+            || path.links.contains_key(&0)
+            || v.layer.pick(at) != Some(first)
+        {
+            return Ok(0);
+        }
+        let origin = horizontal(v.at(first));
+        let next = path.cells.get(1).map_or(path.to, |&cell| v.at(cell));
+        let edge = horizontal(next) - origin;
+        let offset = horizontal(at) - origin;
+        let along = offset.dot(edge);
+        // The bake reserves the profile's padding on both sides. Allow only
+        // millimetre-scale controller drift within that clearance.
+        let tolerance = v.profile().padding.min(0.002);
+        let ahead = along > 0.
+            && along <= edge.length_squared()
+            && offset.perp_dot(edge).abs() <= tolerance * edge.length();
+        Ok(usize::from(ahead && v.blocked(at, next, None)?.is_none()))
+    }
+
     fn update_route(
         &mut self,
         v: &View<'_>,
@@ -280,7 +306,7 @@ impl Agent {
         self.track.total_expansions += spent;
         match result {
             Outcome::Ready(route, _) => {
-                self.track.index = 0;
+                self.track.index = Self::first_waypoint(v, at, &route)?;
                 self.track.points = route.cells.len();
                 self.route = Some(route);
                 self.search = None;

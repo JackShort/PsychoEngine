@@ -1,6 +1,6 @@
 // Test stale grant, rapid mode changes and ownership without browser privileges.
 import assert from 'node:assert/strict'
-import {LookDelta,PlayCursor} from '../../web/input.mjs'
+import {PlayCursor} from '../../web/input.mjs'
 const doc=Object.assign(new EventTarget(),{
   defaultView:{navigator:{userActivation:{isActive:true}}},
   pointerLockElement:null,
@@ -71,52 +71,3 @@ assert.equal(released,4)
 assert.equal(lost,1)
 assert.equal(surface.style.cursor,'')
 console.log('Pointer policy, activation, ownership, loss, denial and cancellation passed')
-
-const look=new LookDelta()
-const mapping={look:true,lookDelta:true,sensitivity:1}
-// Sampling a high-refresh frame that executes no ticks retires nothing.
-look.move(500,120,mapping)
-assert.deepEqual(look.sample(),{lookDX:.5,lookDY:-.12})
-look.move(-20,-120,mapping)
-assert.deepEqual(look.sample(),{lookDX:.48})
-// A reversal arriving while the worker is busy belongs to the next tick.
-look.move(-200,20,mapping)
-look.commit()
-assert.deepEqual(look.sample(),{lookDX:-.2,lookDY:-.02})
-look.commit()
-assert.equal(look.sample(),undefined)
-
-// Saturation is per impulse, with no tail, even on a fast reversal.
-look.move(1800,-2120,mapping)
-assert.deepEqual(look.sample(),{lookDX:1,lookDY:1})
-look.move(-1700,1500,mapping)
-look.commit()
-assert.deepEqual(look.sample(),{lookDX:-1,lookDY:-1})
-look.commit()
-assert.equal(look.sample(),undefined)
-
-// Fractional sensitivity, negative ties and a stationary axis after a tie.
-const fine={...mapping,sensitivity:.25,invertY:true}
-look.move(1,-1,fine)
-assert.equal(look.sample(),undefined)
-look.commit()
-look.move(1,-1,fine)
-assert.deepEqual(look.sample(),{lookDX:.001,lookDY:-.001})
-look.commit()
-look.move(4,2,fine)
-look.move(-4,0,fine)
-assert.deepEqual(look.sample(),{lookDY:.001})
-look.commit()
-look.move(2,0,fine)
-assert.equal(look.sample(),undefined)
-look.commit()
-
-// A stale commit after lock loss / blur cannot consume newly acquired input.
-look.move(80,80,mapping)
-look.sample()
-look.clear()
-look.move(-3,6,mapping)
-look.commit()
-assert.deepEqual(look.sample(),{lookDX:-.003,lookDY:-.006})
-look.commit()
-console.log('Pointer displacement, skipped ticks, in-flight reversal, saturation and reset passed')

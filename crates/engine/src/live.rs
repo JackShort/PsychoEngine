@@ -198,10 +198,11 @@ fn launch(db: &Db, s: &Session, h: &Host, a: &Value, mut command: Command) -> Re
             });
             return Ok(status);
         }
-        if start.elapsed() > Duration::from_secs(45) {
+        // The host gives up first, with a reason, after 150 seconds.
+        if start.elapsed() > Duration::from_secs(165) {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Development browser did not become ready within 45 seconds")
+            bail!("Development browser did not become ready within 165 seconds")
         }
         thread::sleep(Duration::from_millis(60));
     }
