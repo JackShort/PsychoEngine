@@ -1956,9 +1956,10 @@ fn imported_material_wetness_supports_defaults_overrides_carried_extras_and_vali
         glb((doc, bin))
     };
 
-    // 1. Default wetness is 1.0 and omitted from serialized Finish JSON; identical materials still merge.
+    // 1. Default wetness is 1.0 and omitted from serialized Finish JSON. Materials of different
+    //    names stay apart even when they look the same, so each slot can be assigned on its own.
     let plain = convert("prop.glb", &build_glb(None), &json!({})).unwrap();
-    assert_eq!(plain.imported.model.pieces.len(), 1);
+    assert_eq!(plain.imported.model.pieces.len(), 2);
     assert_eq!(plain.imported.model.pieces[0].material.wetness, 1.0);
     let json_text = serde_json::to_string(&plain.imported.model.pieces[0].material).unwrap();
     assert!(!json_text.contains("wetness"), "default wetness must be omitted: {json_text}");
@@ -1994,8 +1995,8 @@ fn imported_material_wetness_supports_defaults_overrides_carried_extras_and_vali
         &json!({"materials": {"bark": {"wetness": null}}}),
     )
     .unwrap();
-    assert_eq!(reset.imported.model.pieces.len(), 1);
-    assert_eq!(reset.imported.model.pieces[0].material.wetness, 1.0);
+    assert_eq!(reset.imported.model.pieces.len(), 2);
+    assert!(reset.imported.model.pieces.iter().all(|p| p.material.wetness == 1.0));
 
     // 4. Out-of-range and non-numeric wetness settings are rejected.
     assert!(convert("prop.glb", &build_glb(None), &json!({"wetness": -0.1})).is_err());
