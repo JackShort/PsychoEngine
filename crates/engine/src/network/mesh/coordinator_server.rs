@@ -1490,11 +1490,15 @@ mod tests {
             );
         }
 
-        let st = handle.status();
-        assert_eq!(st.topology_version, 4);
-        assert_eq!(st.active_shards, 2);
-        assert_eq!(st.rebalances_applied, 1);
-        assert!(st.idle_standby_shards.is_empty());
+        // Peers hear of a change before the coordinator publishes its status.
+        let settled = wait_until(timeout, || {
+            let st = handle.status();
+            st.topology_version == 4
+                && st.active_shards == 2
+                && st.rebalances_applied == 1
+                && st.idle_standby_shards.is_empty()
+        });
+        assert!(settled, "status after the split: {:?}", handle.status());
 
         handle.shutdown();
     }
@@ -1626,7 +1630,8 @@ mod tests {
         assert_eq!(from_dead, ShardId(0));
         assert_eq!(rec_ver, 2);
         assert_eq!(recovered, vec![hero.clone(), npc.clone()]);
-        assert_eq!(handle.status().failovers_completed, 1);
+        // Peers hear of a change before the coordinator publishes its status.
+        assert!(wait_until(timeout, || handle.status().failovers_completed == 1));
 
         // Part B: Shard 2 freezes (misses heartbeat timeout) while Shard 1 stays alive with heartbeats.
         // With no idle standbys remaining, coordinator merges Shard 2's adjacent cells into Shard 1

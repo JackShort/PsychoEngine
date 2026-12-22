@@ -3027,12 +3027,21 @@ mod tests {
         assert_eq!(dg_dec.entities.len(), 1);
         assert_eq!(dg_dec.entities[0].net_id, hero_wire_id);
 
-        let st = proxy.status();
-        assert_eq!(st.datagram_sessions, 1);
-        assert!(st.datagram_frames_sent >= 1);
-        assert!(st.datagram_frames_received >= 1);
-        assert!(st.binary_frames_sent >= 2);
-        assert!(st.inputs_forwarded >= 1);
+        // The client can read a frame before the proxy has counted it.
+        let counted_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = proxy.status();
+            if st.datagram_sessions == 1
+                && st.datagram_frames_sent >= 1
+                && st.datagram_frames_received >= 1
+                && st.binary_frames_sent >= 2
+                && st.inputs_forwarded >= 1
+            {
+                break;
+            }
+            assert!(Instant::now() < counted_deadline, "proxy status never settled: {st:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
 
         drop(wt);
         proxy.shutdown();
