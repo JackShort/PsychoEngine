@@ -166,7 +166,7 @@ pub(super) fn scan_script_inputs(source: &str) -> BTreeSet<String> {
             let tail = &rest[pos + prefix.len()..];
             let ident: String = tail
                 .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
                 .collect();
             let ident_len = ident.len();
             if !ident.is_empty()
@@ -183,81 +183,266 @@ pub(super) fn scan_script_inputs(source: &str) -> BTreeSet<String> {
     found
 }
 
-/// Lightweight deterministic extraction of literal cue names from Psychoscript `sound("foo")`,
-/// `cue: "foo"`, or `sounds: ["foo"]` expressions.
-pub(super) fn scan_script_cues(source: &str) -> BTreeSet<String> {
+/// Compile and load every script the way the runtime does, and return what is wrong with each
+/// broken one. The game, a behavior and a library are all function bodies that run with only
+/// `useLibrary` in scope. Only the game must return `step` or `orders`. An unused script has to
+/// load too, as nothing says which role it is meant for.
+fn script_errors(p: &Project) -> BTreeMap<String, String> {
+    use world::{OrderPolicy, Program};
+    let mut errors = BTreeMap::new();
+    let mut bodies = Program::default();
+    for (id, src) in &p.scripts {
+        // The script starts on the same line as a game script would, so its error positions agree.
+        let mut body = Program::default();
+        body.push_str("() => {");
+        body.push_script(&world::sdk::script_file(id), src);
+        body.push_str("\n}");
+        let mut alone = Program::default();
+        alone.push_str("const load = ");
+        alone.append(body.clone());
+        alone.push_str("\nreturn {step() { return load() }}");
+        match world::cook_rules(&alone) {
+            Ok(_) => {
+                bodies.push_str(&format!("{}: ", json!(id)));
+                bodies.append(body);
+                bodies.push_str(",\n");
+            }
+            Err(err) => {
+                errors.insert(id.clone(), format!("failed to compile: {err}"));
+            }
+        }
+    }
+    // A library that is missing or does not compile has its own error, and hides the rest.
+    let Ok(mut program) = world::sdk::library_factories(p) else {
+        return errors;
+    };
+    program.push_str("\nconst scripts = {\n");
+    program.append(bodies);
+    program.push_str(
+        "}
+return {step(input) {
+    const value = scripts[input.id]()
+    if (value === undefined || value === null) throw new Error(\"The script returns nothing\")
+    if (input.game && typeof value.step !== \"function\" && typeof value.orders !== \"function\")
+        throw new Error(\"Provide orders or step\")
+    return {}
+}}",
+    );
+    let Ok(code) = world::cook_rules(&program) else {
+        return errors;
+    };
+    let mut vm = None;
+    for id in p.scripts.keys() {
+        if errors.contains_key(id) {
+            continue;
+        }
+        // An error ends the VM, so the next script starts a new one.
+        let loaded = vm.take().map_or_else(|| world::Rules::new(&code), Ok).and_then(|mut rules| {
+            rules.bounded(&json!({"id": id, "game": *id == p.game.rules}), LOAD_STEPS)?;
+            Ok(rules)
+        });
+        match loaded {
+            Ok(rules) => vm = Some(rules),
+            Err(err) => {
+                errors.insert(id.clone(), format!("failed to load: {err}"));
+            }
+        }
+    }
+    errors
+}
+
+/// Steps one script may take to load, as when a project is compiled.
+const LOAD_STEPS: u32 = 100_000_000;
+
+/// A cue name in a script. A name built at run time keeps the literal text at
+/// its start and end, and `end` is `None` for a complete name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CueName {
+    start: String,
+    end: Option<String>,
+}
+
+impl CueName {
+    /// Whether the script can mean `name`.
+    pub(super) fn matches(&self, name: &str) -> bool {
+        match &self.end {
+            None => name == self.start,
+            Some(end) => name.strip_prefix(&self.start).is_some_and(|rest| rest.ends_with(end)),
+        }
+    }
+}
+
+impl std::fmt::Display for CueName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.end {
+            None => f.write_str(&self.start),
+            Some(end) => write!(f, "{}*{end}", self.start),
+        }
+    }
+}
+
+/// Lightweight deterministic extraction of cue names from Psychoscript `sound("foo")` and
+/// `cue: "foo"` expressions. Names without any literal text at either end are left out.
+pub(super) fn scan_script_cues(source: &str) -> BTreeSet<CueName> {
     let mut cues = BTreeSet::new();
     let clean = strip_comments(source);
     let bytes = clean.as_bytes();
     let n = bytes.len();
     let mut i = 0;
     while i < n {
-        // Match `.sound("cue")` or `sound("cue")`
-        if bytes[i..].starts_with(b"sound(")
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        let starts = i == 0 || !is_ident_char(bytes[i - 1]);
+        // Match `.sound(` or `sound(`, then `cue:`.
+        let value = if starts && bytes[i..].starts_with(b"sound(") {
+            Some(i + 6)
+        } else if starts && bytes[i..].starts_with(b"cue") {
+            let j = skip_space(bytes, i + 3);
+            (bytes.get(j) == Some(&b':')).then_some(j + 1)
+        } else {
+            None
+        };
+        if let Some(at) = value
+            && let Some(cue) = read_cue(&clean, at)
         {
-            if let Some((lit, next)) = read_string_after(&clean, i + 6) {
-                if world::valid_id(&lit) {
-                    cues.insert(lit);
-                }
-                i = next;
-                continue;
+            let valid = match &cue.end {
+                None => world::valid_id(&cue.start),
+                Some(end) => world::valid_id(&format!("a{}{end}", cue.start)),
+            };
+            if valid {
+                cues.insert(cue);
             }
-        }
-        // Match `cue:` followed by a string literal
-        if bytes[i..].starts_with(b"cue")
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && i + 3 < n
-            && !is_ident_char(bytes[i + 3])
-        {
-            let mut j = i + 3;
-            while j < n && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < n && bytes[j] == b':' {
-                if let Some((lit, next)) = read_string_after(&clean, j + 1) {
-                    if world::valid_id(&lit) {
-                        cues.insert(lit);
-                    }
-                    i = next;
-                    continue;
-                }
-            }
+            // The text of a plain literal is not code.
+            let at = skip_space(bytes, at);
+            i = match bytes[at] {
+                b'"' | b'\'' => read_literal(&clean, at).map_or(at, |(_, next)| next),
+                _ => at,
+            };
+            continue;
         }
         i += 1;
     }
     cues
 }
 
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+fn skip_space(bytes: &[u8], from: usize) -> usize {
+    from + bytes[from.min(bytes.len())..].iter().take_while(|b| b.is_ascii_whitespace()).count()
 }
 
-fn read_string_after(s: &str, mut i: usize) -> Option<(String, usize)> {
+/// Read the expression at `i` as a name: literals, joined with `+` or in a template. A value
+/// that only exists at run time stands for any text, so a name is never narrower than what the
+/// script can produce. `None` when nothing is known about it.
+fn read_cue(s: &str, i: usize) -> Option<CueName> {
     let bytes = s.as_bytes();
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    let mut parts: Vec<Option<&str>> = vec![];
+    let mut at = i;
+    loop {
+        at = skip_space(bytes, at);
+        let literal = matches!(bytes.get(at), Some(b'"' | b'\'' | b'`'));
+        let mut end = at;
+        if literal {
+            let (text, next) = read_literal(s, at)?;
+            end = skip_space(bytes, next);
+            let rest = &s[end..];
+            // The first of several alternatives, or a type annotation.
+            let whole = ["||", "??", "as ", "satisfies "].iter().any(|v| rest.starts_with(v));
+            if ends_value(bytes.get(end)) || rest.starts_with('+') || whole && parts.is_empty() {
+                parts.extend(text);
+            } else {
+                end = at;
+            }
+            if whole {
+                break;
+            }
+        }
+        if end == at {
+            end = skip_operand(s, at)?;
+            parts.push(None);
+        }
+        if bytes.get(end) != Some(&b'+') {
+            break;
+        }
+        at = end + 1;
+    }
+    if parts.iter().all(Option::is_some) {
+        return Some(CueName { start: parts.into_iter().flatten().collect(), end: None });
+    }
+    let start = parts.iter().map_while(|p| *p).collect::<String>();
+    let mut end = parts.iter().rev().map_while(|p| *p).collect::<Vec<_>>();
+    end.reverse();
+    let end = end.concat();
+    (!start.is_empty() || !end.is_empty()).then_some(CueName { start, end: Some(end) })
+}
+
+fn ends_value(b: Option<&u8>) -> bool {
+    matches!(b, None | Some(b',' | b';' | b')' | b']' | b'}'))
+}
+
+/// The position after one operand of `+`. `None` when the whole expression is not a sum, such
+/// as `a ? b : c`.
+fn skip_operand(s: &str, mut i: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0;
+    while i < bytes.len() {
+        if depth == 0 && ends_value(bytes.get(i)) {
+            break;
+        }
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                i = read_literal(s, i)?.1;
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'+' if bytes.get(i + 1) == Some(&b'+') => i += 1,
+            b'+' if depth == 0 => break,
+            b'?' if bytes.get(i + 1) == Some(&b'.') => i += 1,
+            b'?' | b':' | b'=' | b'<' | b'>' | b'|' | b'&' | b'^' if depth == 0 => return None,
+            _ => {}
+        }
         i += 1;
     }
-    if i >= bytes.len() {
-        return None;
-    }
+    Some(i)
+}
+
+/// The text of the string or template at `i`, with `None` for each `${...}`, and the position
+/// after it.
+fn read_literal(s: &str, i: usize) -> Option<(Vec<Option<&str>>, usize)> {
+    let bytes = s.as_bytes();
     let quote = bytes[i];
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    i += 1;
-    let start = i;
+    let mut parts = vec![];
+    let mut i = i + 1;
+    let mut start = i;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             i += 2;
-            continue;
+        } else if bytes[i] == quote {
+            parts.push(Some(&s[start..i]));
+            return Some((parts, i + 1));
+        } else if quote == b'`' && bytes[i..].starts_with(b"${") {
+            parts.extend([Some(&s[start..i]), None]);
+            let mut depth = 1;
+            i += 2;
+            while depth > 0 {
+                match *bytes.get(i)? {
+                    b'"' | b'\'' | b'`' => {
+                        i = read_literal(s, i)?.1;
+                        continue;
+                    }
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
         }
-        if bytes[i] == quote {
-            return Some((s[start..i].to_string(), i + 1));
-        }
-        i += 1;
     }
     None
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 /// Script text without its comments. Every cut is at an ASCII byte, so longer
@@ -385,16 +570,14 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
             );
         }
     }
-    for (script_id, src) in &p.scripts {
-        if let Err(err) = world::cook_rules(&world::Program::script(&world::sdk::script_file(script_id), src)) {
-            audit.push(
-                "error",
-                "script_compile_error",
-                format!("script/{script_id}"),
-                format!("Script '{script_id}' failed to compile: {err}"),
-                "Repair syntax or unsupported constructs in the Psychoscript source.",
-            );
-        }
+    for (script_id, err) in script_errors(p) {
+        audit.push(
+            "error",
+            "script_compile_error",
+            format!("script/{script_id}"),
+            format!("Script '{script_id}' {err}"),
+            "Repair syntax or unsupported constructs in the Psychoscript source.",
+        );
     }
 
     // SDK behaviors, libraries, and actor bindings.
@@ -836,14 +1019,18 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
     if !declared_cues.is_empty() || audio_cfg.is_object() {
         for (script_id, src) in &p.scripts {
             for cue in scan_script_cues(src) {
-                if !declared_cues.contains(&cue) && !BUILTIN_AUDIO_PRESETS.contains(&cue.as_str()) {
+                let mut known = declared_cues.iter().map(String::as_str).chain(BUILTIN_AUDIO_PRESETS.iter().copied());
+                if !known.any(|name| cue.matches(name)) {
+                    let message = if cue.end.is_some() {
+                        format!("Script '{script_id}' builds the audio cue name '{cue}', and no cue in play.audio matches it")
+                    } else {
+                        format!("Script '{script_id}' triggers audio cue '{cue}', which is not declared in play.audio")
+                    };
                     audit.push(
                         "error",
                         "broken_audio_cue_reference",
                         format!("script/{script_id}/cue/{cue}"),
-                        format!(
-                            "Script '{script_id}' triggers audio cue '{cue}', which is not declared in play.audio"
-                        ),
+                        message,
                         "Declare the cue in play.audio.cues, play.audio.graphs, or play.audio.soundEvents.",
                     );
                 }

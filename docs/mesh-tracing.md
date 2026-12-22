@@ -42,7 +42,9 @@ wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, nati
 - The linker renames the walk to `mesh_trace_walk` and adds a `mesh_trace` that takes the same arguments and keeps its rules. A shadow ray weighs each candidate and passes the back faces of closed models; any other ray takes the nearest hit, with the normal turned to face the ray and the triangle's colour times the placement's tint.
 - Both the structures and the buffer are sized for the rows the level loaded with, so replacing models rebuilds them in place without new bindings. Acceleration-structure builds/refits submit cleanly ahead of `settle_ray_queries` before both probes and forward passes run.
 
-The browser WebAssembly build and the compact profile stay strictly on the portable `trace_walk.wgsl` software walk. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` reports `models`, `instances`, `triangles`, `bytes`, `blasBuilds`, `tlasRefits`, and `reason`; it is `null` on the walk. `device.rayQueries` says whether hardware ray queries are active, and `device.rayQueryPath.stages` lists which stages use them (`["probes", "reflections", "lampShadows"]`, `["probes"]` if an adapter rejects fragment-stage ray queries while accepting compute, or `[]` on the walk).
+The browser WebAssembly build and the compact profile stay strictly on the portable `trace_walk.wgsl` software walk. `PSYCHOENGINE_RAY_QUERY=off` keeps the walk everywhere, for comparison. `renderer.report().shading.meshTracing.rayQueries` reports `models`, `instances`, `triangles`, `bytes`, `blasBuilds`, `tlasRefits`, and `reason`; it is `null` on the walk. `device.rayQueries` says whether hardware ray queries are active, and `device.rayQueryPath.stages` lists which stages use them (`["probes", "reflections", "lampShadows"]`, `["probes"]` on Metal or if an adapter rejects fragment-stage ray queries while accepting compute, or `[]` on the walk).
+
+On Metal the forward pass takes the walk by choice and only the probe update uses ray queries. For a fragment pipeline that holds a ray query the driver sets aside 1.4 to 1.5 GB on an M3 Max with macOS 27, even for one triangle and whatever the size of the picture; a compute pipeline takes about 0.5 GB. None of it appears in Metal's own count of the device's memory. The forward pass was also slower in every scene measured, see [the measurements](#measurements). `PSYCHOENGINE_RAY_QUERY=forward` traces it in hardware there too, for comparison. Vulkan and Direct3D 12 trace both and have not been measured.
 
 A device that cannot trace in hardware takes the walk for the session instead of failing. For example, wgpu can offer the feature on an adapter whose device request then fails.
 - If the device request with ray queries fails, the player requests the device again without them, as `PSYCHOENGINE_RAY_QUERY=off` would.
@@ -249,6 +251,17 @@ In the desktop player on the same machine, through Metal, at 1280 × 720 from ea
 | --- | --- | --- | --- | --- |
 | Courtyard | 9 models, 45 instances, 5,100 triangles; 553 KB of rows | 0.563 → 0.499 ms: **−0.06 to −0.10 ms**, 11 to 16 percent | 4.88 → 4.85 ms | 0.04 steps of 255 apart, two walk runs 0.003 |
 | Showcase | 22 models, 107 instances, 8,556 triangles; 926 KB of rows | 0.310 → 0.301 ms: **−0.01 to −0.04 ms**, 3 to 12 percent | 4.76 → 4.71 ms | 0.01 steps apart, two walk runs 0.61 |
+
+Those figures are from before the forward pass could trace in hardware. A later comparison on the same machine, at full scale on a high-density 1280 × 720 window with other work running, set that (`PSYCHOENGINE_RAY_QUERY=forward`) against the walk in the forward pass, two runs each in alternating order. Memory is the whole program's footprint in play.
+
+| Scene | Forward pass, ray queries → walk | Memory, ray queries → walk |
+| --- | --- | --- |
+| Reflections fixture | 13.9 → 3.8 ms | 3.3 → 1.9 GB |
+| Courtyard | 10.5 → 7.4 ms | 3.5 → 2.1 GB |
+| Showcase | 14.9 → 9.4 ms | 3.4 → 2.0 GB |
+| A forest game | 26.4 → 20.9 ms | 4.9 → 3.7 GB |
+
+The two draw the same scene. Held to 30 frames a second, so that both had drawn equally many frames, captures of the reflections fixture and the showcase were 0.01 to 2.3 steps of 255 apart, and at most 0.4 percent of the pixels differed by more than 8 steps.
 
 The hardware saves less than the traced share of the pass, which the browser measured at 0.33 to 0.39 ms in the courtyard: each probe ray still walks the box hierarchy in software first, and lights its hit with the sun's shadow, the lamps and the probe field, none of which the ray query replaces. The forward pass does not change, since its traced reflections and lamp shadows still walk. The ray-query row buffer takes 553 KB and 926 KB on top of the walk's rows, which stay in the occluder buffer for the forward pass; the acceleration structures' own memory is not reported. The compact profile, with nothing traced, builds an empty top-level structure and draws without errors.
 

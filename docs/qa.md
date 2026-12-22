@@ -19,8 +19,8 @@ Both operations are exposed through the `pe` CLI, Psychoscript `call(...)`, and 
    - Entity `parent`, `Light.whenComplete`, `Light.emissive`, prefab bindings, `Driver.bindings[*].controls`, navigation blockers/links, NPC agents/targets, and `ui.presentation` camera references.
    - Missing or corrupted asset payloads (`Prop.asset`, `Visual.asset`, WAV files, UI fonts/images).
    - Missing animation clips on `Visual.clip` and `play.animation.graphs` against model `motion` metadata, plus unreachable animation states.
-   - Missing or invalid audio cues, procedural graphs, WAV sample references, `play.audio.events` mappings, and script cue literals.
-   - Missing gameplay/library/behavior scripts, Psychoscript syntax compilation errors, unknown SDK behavior modules, and uninstalled plugin references.
+   - Missing or invalid audio cues, procedural graphs, WAV sample references, `play.audio.events` mappings, and cue names in scripts. A name built at run time, such as `'step-' + surface` or `` `${kind}-hit` ``, is an error only when no declared cue has that start and end. It is reported as `step-*` or `*-hit`.
+   - Missing gameplay/library/behavior scripts, scripts that do not compile or load (each is loaded as the runtime loads it, unused ones too, and only the game script must return `step` or `orders`), unknown SDK behavior modules, and uninstalled plugin references.
 2. **Navigation Reachability (`checks.navigation`)**:
    - When `play.navigation` is configured (or planar battle navigation is active), bakes the navigation mesh and checks for empty meshes (`navigation_empty`), disconnected walkable islands (`disconnected_nav_region`), one-way traps (`one_way_nav_trap`), and spawns/actors placed off the walkable mesh or unable to reach other regions (`unreachable_spawn`, `unreachable_nav_region`).
 3. **Control Bindings (`checks.controls`)**:

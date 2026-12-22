@@ -600,8 +600,7 @@ function changed(data){
   display.update(hud.play)
   if(!data.all&&playing()){
     audio.update(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play)
-    audio.events(data.events||[],hud.tick)
-    audio.acoustics(data.acoustics)
+    audio.events(data.events||[],hud.tick,data.acoustics)
     input?.haptics.events(data.events,hud.tick,{live:mode==='playing'&&!document.hidden})
   }
   if(mode==='playing'&&hud.outcome)result()

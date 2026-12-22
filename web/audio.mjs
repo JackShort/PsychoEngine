@@ -1035,8 +1035,12 @@ export class Mixer {
       offsetSamples:offset,clockSample:Math.round(t*48000),eventSample:(event.tick??this.tick)*800+offset,
       pan:spatial(v.at,this.camera,v.range).pan,file:(buffer||stream)?def.file:null})
   }
-  events(events,tick){
+  // `acoustics` is what a SoundProbe beside the game measured with these
+  // events. A sound that starts here takes its row along, so a wall muffles
+  // it from its first sample.
+  events(events,tick,acoustics){
     const now=this.ctx?.currentTime||0
+    const measured=new Map(Array.isArray(acoustics)?acoustics.map(r=>[r.voice,r.obstruction]):[])
     this.graphs?.batch(events,tick,now)
     if(!this.graphs&&events.length&&Number.isSafeInteger(tick)){
       let first=tick
@@ -1080,8 +1084,10 @@ export class Mixer {
       }
       const delta=(e.tick-tick)/60
       if(delta<-.2&&!(this.silent&&this.sustains(data.cue))){this.late++;this.graphs?.late(data.cue,e.tick);continue}
-      this.play(data.cue,{...data,tick:e.tick,clockTick:tick,voice:e.voice},now+clamp(.026+delta,.003,.26))
+      const obstruction=measured.get(e.voice??data.instance??data.cue)
+      this.play(data.cue,{...data,tick:e.tick,clockTick:tick,voice:e.voice,obstruction},now+clamp(.026+delta,.003,.26))
     }
+    this.acoustics(acoustics)
   }
   // The linked sound config for a SoundProbe beside the game, once the
   // graphs are ready, when the bank places sounds in 3D.

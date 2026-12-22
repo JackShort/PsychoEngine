@@ -107,7 +107,7 @@ const tick = await player.trigger('bunker.ignite', {source: 'host'})
 player.setSpeed(1)
 ```
 
-Preview writes update the following draw without advancing the simulation or entering replay history. A committed write clears that parameter's preview. Both committed writes and triggers enter the journal for the next simulation tick, so a paused game must advance to apply them.
+Preview writes update the following draw without advancing the simulation or entering replay history. A committed write clears that parameter's preview. Both committed writes and triggers enter the journal for the next simulation tick, so a paused game must advance to apply them. Until then `describeParams()` still gives the old `value` and adds the new one as `pending`.
 
 For a host that already owns a Wasm Game instance, `import {gameControls} from './embed.mjs'` and call `gameControls(game)` to get the same methods without mounting a canvas.
 

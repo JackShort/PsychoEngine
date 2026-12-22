@@ -137,7 +137,7 @@ export class Occlusion{
   // which the mixer gives the stream as its instance), then measure the
   // voices still playing from the listener's eye. `clock` is the tick the
   // events are timed by, the game's own tick when omitted. Returns the rows
-  // for `Mixer.acoustics`, or nothing when occlusion is off.
+  // for `Mixer.events`, or nothing when occlusion is off.
   measure(game,eye,events,clock){
     if(!this.probe||eye?.length!==3||!eye.every(Number.isFinite))return
     const sounds=[]
@@ -212,6 +212,7 @@ function roomSend(m,ctx,impulse){
 }
 
 const lanes=['music','ambient','effects','dialogue','ui']
+const valid=obstruction=>obstruction?.length===4
 class Continuous{
   constructor(m,bank,module){
     this.m=m
@@ -275,10 +276,12 @@ class Continuous{
     this.pending.length=0
     this.node?.port.postMessage({reset:true})
   }
-  queue(item){
-    if(this.node)this.node.port.postMessage([item])
-    else if(this.pending.length>=(this.offline?65536:4096))this.fail('Stream queue overflow')
-    else this.pending.push(item)
+  // Items queued together reach the worklet in one message, so it cannot
+  // render between them.
+  queue(...items){
+    if(this.node)this.node.port.postMessage(items)
+    else if(this.pending.length+items.length>(this.offline?65536:4096))this.fail('Stream queue overflow')
+    else this.pending.push(...items)
   }
   listener(camera,time){
     if(!camera?.eye||!camera?.target)return
@@ -290,7 +293,11 @@ class Continuous{
   submit(cue,e,time,elapsed){
     const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move}=e
     // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
-    this.queue({sample:Math.round(time*RATE),cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move,elapsed})
+    const sample=Math.round(time*RATE)
+    const start={sample,cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move,elapsed}
+    // What a probe measured before the start is heard from its first sample.
+    if(cue!=null&&valid(e.obstruction))this.queue(start,{sample,instance:instance??cue,obstruction:e.obstruction})
+    else this.queue(start)
   }
   async bake(ctx){
     if(!this.offline||!this.pending.length)return
@@ -548,13 +555,14 @@ class Sources{
     this.recent.push(row)
   }
   // Rows a SoundProbe measured beside the game: {voice, obstruction}. A
-  // voice that has not started yet takes its first row as it starts, so it
-  // never opens clear and then closes.
+  // voice that has not started yet takes them as it starts. The first row
+  // comes with the start itself, as `event.obstruction` in `play`, so a
+  // voice never opens clear and then closes.
   obstruct(rows){
     if(!this.stream||!this.m.ctx||this.offline||!Array.isArray(rows))return
     const now=this.m.ctx.currentTime+.012
     for(const {voice,obstruction} of rows){
-      if(typeof voice!=='string'||obstruction?.length!==4)continue
+      if(typeof voice!=='string'||!valid(obstruction))continue
       this.stream.queue({sample:Math.round(Math.max(now,this.starts.get(voice)??0)*RATE),instance:voice,obstruction})
     }
   }
@@ -568,15 +576,12 @@ class Sources{
     this.stream.reset()
     this.starts.clear()
     for(const [parameter,p] of parameters)if(p.tick<=tick)this.play(null,{parameter,value:p.value,...clock},now,since(p.tick))
-    const rows=[]
     for(const [instance,s] of sounds){
       if(s.tick>tick)continue
       const {id,offsetSamples,...event}=s.event
       if(this.stream.wide&&s.at)event.at=this.m.travel(s,tick),event.velocity=s.velocity
-      this.play(s.cue,{...event,instance,...clock},now,since(s.tick,offsetSamples))
-      if(s.obstruction)rows.push({voice:instance,obstruction:s.obstruction})
+      this.play(s.cue,{...event,instance,obstruction:s.obstruction,...clock},now,since(s.tick,offsetSamples))
     }
-    this.obstruct(rows)
   }
   startLoops(t){
     const m=this.m

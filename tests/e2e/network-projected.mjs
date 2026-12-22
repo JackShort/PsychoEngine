@@ -421,7 +421,7 @@ async function testSpatialAudioWiring(ctx) {
   assert.match(effSrc, /new Mixer\([\s\S]*?peer\.module/)
   assert.match(effSrc, /new Occlusion\(SoundProbe,\s*config\)/)
   assert.match(effSrc, /this\.occlusion\.measure\(peer\.game/)
-  assert.match(effSrc, /this\.mixer\.acoustics\(measured\)/)
+  assert.match(effSrc, /this\.mixer\.events\(batch,\s*peer\.tick,\s*measured\)/)
 
   // Confirm NetworkEffects runs cleanly with a projected peer (events + confirmedHUD + occlusion probe)
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-proj-audio-'))
@@ -438,8 +438,8 @@ async function testSpatialAudioWiring(ctx) {
         this.occlusion = {enabled: true, rays: 8};
         this.graphLoad = Promise.resolve();
       }
-      install(){} preload(){return Promise.resolve()} scene(){} update(){} events(){}
-      acoustics(rows){ globalThis.__projAcoustics.push(rows) }
+      install(){} preload(){return Promise.resolve()} scene(){} update(){}
+      events(batch, tick, rows){ globalThis.__projAcoustics.push(rows) }
       inspect(){ return {errors: [], worklet: Boolean(globalThis.__projMixerArgs?.mod)} }
       stop(){}
     }
@@ -481,7 +481,7 @@ async function testSpatialAudioWiring(ctx) {
   assert.equal(acousticsCalls.length, 1)
   assert.equal(acousticsCalls[0][0].obstruction[0], 0.2)
   effects.close()
-  console.log('   OK: AudioWorklet module + Occlusion.measure -> mixer.acoustics verified')
+  console.log('   OK: AudioWorklet module + Occlusion.measure -> mixer.events verified')
 }
 
 async function main() {

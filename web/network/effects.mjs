@@ -100,8 +100,7 @@ export class NetworkEffects{
     // Colliders come from the predicted game, time from the confirmed tick,
     // since a prediction can rewind. Measuring names each positional voice.
     const measured=this.occlusion&&peer.game?this.occlusion.measure(peer.game,play.camera?.eye,batch,peer.tick):null
-    if(batch.length)this.mixer.events(batch,peer.tick)
-    this.mixer.acoustics(measured)
+    this.mixer.events(batch,peer.tick,measured)
   }
   report(){
     return {cursor:this.#cursor,delivered:this.#delivered,duplicates:this.#duplicates,labels:this.#labels,

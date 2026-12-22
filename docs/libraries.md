@@ -1,22 +1,51 @@
 # Shared gameplay logic
 
-Register a script once in `game.play.sdk.libraries`. Each key is a library ID and its value is a project script ID. A script body returns a record of functions. Both `step(f)` and a behavior hook can call `useLibrary(id)`. Each call creates fresh local variables. Keep durable data under the calling behavior or game’s typed state. A function uses its caller's VM step and memory allowances. No extra world permissions are granted. Library, behavior, and game script source share the 256 KiB user gameplay script limit (excluding the engine SDK prelude). Ship the compiled bytecode, with no source text in the player.
+Register a script once in `game.play.sdk.libraries`. Each key is a library ID and its value is a project script ID. A script body returns a record of functions. Both `step(f)` and a behavior hook can call `useLibrary(id)`. Each call creates fresh local variables. Keep durable data under the calling behavior or game’s typed state. A function uses its caller's VM step and memory allowances. No extra world permissions are granted. The player ships the compiled bytecode, with no source text.
 
 A kit may supply `sdk.libraries` and matching `sdk.scripts`. Both names must begin with the kit namespace. Installation, version checking, migration and rollback follow [the kit protocol](kits.md). Use `dependencies.walk` to trace `library:ID` back to its script and forward to `orders.psbc`. A library can call another registered library. The dependency graph knows which libraries the program includes. It does not infer runtime function dispatch.
 
+## Size limits
+
+Script source, fixed data and saved state have separate limits:
+
+| What | Limit |
+| --- | --- |
+| Script source | No size limit for game, library and behavior scripts, alone or together. One API request holds at most 2 MiB, so a single `script.set` must fit in that. |
+| Fixed data in a library | No limit in bytes. It counts as script source, and does not count as state. |
+| Opening state | 32 KiB of JSON. This covers `play.state`, a level's opening state (`play.state` with the level's `state` laid over it) and the `state` of a preview series. |
+| State returned by a step | 64 KiB of JSON |
+| State of one behavior binding | 16 KiB of JSON |
+
+State limits are small because every save and checkpoint copies the state. An error over the 32 KiB or 64 KiB limit gives the actual size and the largest top-level keys.
+
+Write large tables out as literals, which cost almost no VM steps. A loop that generates a table uses the steps of the call that first needs it. One step of the world script has 250,000 by default, and a loop that pushes 20,000 values already goes over that. `qa.check` does not report this, so run the game for a few ticks. All scripts together can hold two million arrays, objects and functions at once.
+
 ## Keep fixed data out of saved state
 
-Saved state is copied into every save and checkpoint, so its size is limited. Opening state can hold 32 KiB of JSON. That covers `play.state`, a level's opening state (`play.state` with the level's `state` laid over it) and the `state` of a preview series. The state a step returns can hold 64 KiB. An error over either limit gives the actual size and the largest top-level keys.
-
-Animation samples, lookup tables and other data that never changes belong in a library, whose compiled source is not part of the state:
+Put animation samples, lookup tables, paths and other data that never changes in a library. Keep only what changes in state. Here the route is fixed and the walker's progress is saved:
 
 ```js
-// scripts/clips.psy, registered as game.play.sdk.libraries.clips
-const walk = [[0, 1.2, 0], [0.01, 1.21, 0.02] /* ... */]
-return {at: (i) => walk[i % walk.length]}
+// scripts/route.psy, registered as game.play.sdk.libraries.route
+const points = [[0, 0], [4, 0], [4, 6], [0, 6]]
+return {
+  count: points.length,
+  at: (i) => points[i % points.length]
+}
 ```
 
-With only `const` data and pure functions at the top level, the engine builds the table once and shares it between ticks. In gameplay, call `useLibrary("clips").at(f.tick)` and keep only the changing values, such as the clip name and time, in `state`.
+```js
+// The game script, with "play": {"state": {"next": 0}}
+return {step(f) {
+  const route = useLibrary("route")
+  const next = f.tick % 60 === 0 ? (f.state.next + 1) % route.count : f.state.next
+  const [x, z] = route.at(next)
+  return {state: {next}, actors: {walker: {translation: [x, 0, z]}}}
+}}
+```
+
+A save of this game holds only `{"next": 2}`, however long the route is. Do not copy the points into the returned state.
+
+With only `const` data and pure functions at the top level, the engine builds the library once and shares it between ticks. A library that is one JSON value, `return {"points": [[0, 0], [4, 0]]}`, is the fastest form for large tables.
 
 ## Test without a game instance
 
