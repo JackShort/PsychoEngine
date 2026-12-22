@@ -1,7 +1,7 @@
 // The browser owns devices, the local view and a private invitation or room
 // join code. It has no host clock controls, source files or authoring session.
 import {LobbyClient,NetworkPeer} from './network.mjs'
-import {SeatControls} from './network-controls.mjs'
+import {SeatControls,connectInput} from './network-controls.mjs'
 import {NetworkEffects,openAudio} from './network-effects.mjs'
 
 const el=id=>document.getElementById(id)
@@ -581,6 +581,8 @@ async function attachAndPlay(linkOrInvitation,connectOpts={}){
     peer=await NetworkPeer.connect(linkOrInvitation,manifest.handshake,connectOpts)
     description=peer.description
     effects=new NetworkEffects(peer,manifest,description,context)
+    // The peer has already started this module for its own copy of the game.
+    connectInput(await import('./player.js'))
     controls=new SeatControls(peer,{layout:manifest.presentation?.controls??description.controls,
       surface,entry,mirror:el('semantics'),active,unlock,execute:command,error:record})
     prepare()

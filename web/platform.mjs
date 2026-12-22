@@ -1,6 +1,6 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadHub,Haptics,ActionQueue,LookDelta,PlayCursor,XrInput} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
@@ -38,18 +38,24 @@ let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
 let saves,persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
-let rules,arrivals,speed=1,aim=[0,0],selection=[],nextId=1
+let speed=1,selection=[],nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
   contrast:matchMedia('(prefers-contrast:more)').matches}
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
-const input=new ActionQueue((source,binding,down,value)=>{
-  device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
-}),pads=new PadHub(),haptics=new Haptics(pads),xrInput=new XrInput(),levelMetrics=[]
-haptics.enabled=preference('game.input.haptics')!=='off'
+// The input rules and the devices that feed them, from the first message on.
+let rules,input,pads,haptics
+const xrInput=new XrInput(),levelMetrics=[]
+function openDevices(){
+  input=new ActionQueue((source,binding,down,value)=>{
+    device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
+  })
+  rules=input.rules;pads=new PadHub(input);haptics=new Haptics(pads)
+  haptics.enabled=preference('game.input.haptics')!=='off'
+}
 // Touch look follows each finger from its own last position, so it does not
 // depend on movementX. A finger that lands on an interactive part of the
 // game's interface, such as its own on-screen buttons, does not turn the view.
-const fingers=new Map(),lookDelta=new LookDelta()
+const fingers=new Map()
 const onControl=(x,y)=>semantics.some(({interactive,disabled,bounds:b})=>interactive&&!disabled&&b&&
   x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
 let bindingState={mode:'default'},focused=true
@@ -180,11 +186,10 @@ function setGraphics(name,mode){
 // Drop device state and one-shot actions, but keep the interface's queued
 // records. A run boundary clears the menu queue first.
 function resetInput(){
-  input.clear();aim=[0,0];lookDelta.clear();fingers.clear();pads.reset();xrInput.reset();sentControls=''
-  rules?.reset()
+  rules?.reset();fingers.clear();xrInput.reset();sentControls=''
 }
 function bind(mapping){
-   controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
+   controls=mapping;axes=controls.bindings;rules.bind(JSON.stringify(mapping));input.report();resetInput()
 }
 // Keep the trusted DOM gesture on the main thread. A command returned by the
 // worker can use that activation only in the frame that routed the gesture.
@@ -228,7 +233,7 @@ function route(event,gesture){
   events.push(routed)
 }
 function change(next){
-  if(phase!==next){if(next!=='playing'){cursor.release();haptics.stop()}
+  if(phase!==next){if(next!=='playing'){cursor.release();haptics?.stop()}
     // Keep any open WebXR session alive across pause, menu and result phases;
     // re-anchor the diegetic 3D headset panel when entering an interactive UI phase.
     if(stereo)xrDiegeticAnchor=null
@@ -495,9 +500,7 @@ function command(c,list){
     case 'axis':{
        if(!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(d.name))break
        const level=Math.max(-1,Math.min(1,+d.value||0))
-       const id='ui'+d.name,prev=input.sources.get(id)
-       if(prev&&prev.sign!==level)input.set(id,prev,false)
-       if(level)input.set(id,{id:d.name,sign:level,action:axes.some(k=>k.id===d.name&&k.action)},true)
+       rules.axis(d.name,level);input.report()
        break
     }
     case 'camera':{
@@ -550,22 +553,21 @@ function pollDevices(xrMeta,time,diegeticOn){
    let list=[]
    if(focused)try{list=[...(navigator.getGamepads?.()||[])]}catch{}
    const menu=phase!=='playing'||feedback.modal||feedback.editing
-   const analog=pads.poll(list,controls,!!menu,input,route)
+   pads.read(list,!!menu,route)
    const uiActive=!!xrMeta&&(diegeticOn||(xrMeta.inputs?.count||0)>0)
    const xrSample=xrInput.poll(xrMeta,controls,{
      menu:!!menu,uiActive,time,comfort:xrComfort,
      onSnapTurn:(dir,angle)=>stereo?.snapTurn(dir,angle),
    },input,route)
-   for(const k in xrSample.analog){
-     if(Math.abs(xrSample.analog[k])>Math.abs(analog[k]||0))analog[k]=xrSample.analog[k]
-   }
-   if(!cursor.locked&&(aim[0]||aim[1])){analog.lookX=aim[0];analog.lookY=aim[1]}
-   const values=menu||!focused?{}:input.sample(analog)
+   for(const k in xrSample.analog)rules.raise(k,xrSample.analog[k])
+   const sampled=rules.sample(phase==='playing',!!menu,focused,cursor.locked,cursor.locked&&inGame())
+   let {values={},pulse}=sampled?JSON.parse(sampled):{}
    if(phase==='playing'){
      if(xrSample.xr){values.xr=xrSample.xr;xrClearPending=false}
      else if(xrClearPending){values.xr=null}
+     if(xrSample.pulse)pulse={...pulse,...xrSample.pulse}
    }
-   return {values,xrPulse:xrSample.pulse}
+   return {values,pulse}
 }
 function actions(){
   addEventListener('keydown',e=>{
@@ -608,16 +610,14 @@ function actions(){
      if(feedback.editing&&e.key.length===1)return
      if(e.code==='Tab'||e.code==='Space'||e.code.startsWith('Arrow')||e.code==='Enter'||e.code==='Backspace')e.preventDefault()
      if(e.repeat)return
-     const mapped=axes.find(b=>b.keys.includes(e.code))
-     if(phase==='playing'&&!feedback.modal&&!feedback.editing&&mapped)input.set('key'+e.code,mapped,true)
+     if(phase==='playing'&&!feedback.modal&&!feedback.editing&&rules.bound(e.code)){rules.key(e.code,true);input.report()}
      // The typed character lets a select or list find an entry by name
      // on any keyboard layout.
      else route({type:'key',key:e.code,shift:e.shiftKey,alt:e.altKey||undefined,
        text:!feedback.editing&&e.key.length===1&&e.key!==' '?e.key:undefined},e.code==='Escape'?null:e)
   })
   addEventListener('keyup',e=>{
-     const mapped=axes.find(b=>b.keys.includes(e.code))
-     if(mapped)input.set('key'+e.code,mapped,false)
+     if(rules){rules.key(e.code,false);input.report()}
   })
   entry.addEventListener('input',e=>{
     if(e.isComposing||composing||!lastEditor)return
@@ -645,13 +645,7 @@ function actions(){
   })
   surface.addEventListener('contextmenu',e=>e.preventDefault())
   surface.addEventListener('wheel',e=>{e.preventDefault();route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY})},{passive:false})
-  function look(e,touch=false){
-     if(controls.lookDelta===true&&cursor.locked&&!touch)return lookDelta.move(e.movementX,e.movementY,controls)
-     const factor=(touch?.059:.034)*controls.sensitivity
-     const limit=cursor.locked?4:1
-     aim[0]=Math.min(limit,Math.max(-limit,aim[0]+e.movementX*factor))
-     aim[1]=Math.min(limit,Math.max(-limit,aim[1]+e.movementY*factor*(controls.invertY?1:-1)))
-  }
+  const look=(e,touch=false)=>rules.look(e.movementX,e.movementY,touch,cursor.locked)
   // Pointer lock delivers mouse deltas even at a display boundary. Raw
   // mouse events also include every button in a chord. Never route the
   // frozen screen position into the active UI under the cursor.
@@ -661,8 +655,8 @@ function actions(){
   for(const name of ['mousedown','mouseup'])document.addEventListener(name,e=>{
     if(!cursor.locked||!inGame())return
     if(name==='mousedown')sound()
-    const b=axes.find(b=>b.mouse===e.button)
-    if(b)input.set('mouse'+e.button,b,name==='mousedown')
+    rules.button(e.button,undefined,name==='mousedown')
+    input.report()
   })
   let press={t:-1e9,x:0,y:0,button:-1,count:0}
   function point(e){
@@ -693,10 +687,10 @@ function actions(){
   addEventListener('blur',()=>{
     composing=false;justCommitted=null
     if(phase==='playing'&&(cursor.locked||cursor.pending))change('paused')
-    cursor.release();haptics.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
+    cursor.release();haptics?.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
   // The next poll would notice too. Release a pulled controller's input now.
-  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});pads.drop(e.gamepad?.index,input)})
+  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});pads?.drop(e.gamepad?.index)})
   addEventListener('gamepadconnected',e=>device({kind:'connect',source:'pad',owner:'platform',index:e.gamepad?.index}))
   watchViewport(()=>{resetPresentation();view=size()})
   document.addEventListener('fullscreenchange',()=>{
@@ -725,36 +719,19 @@ function feedbackReceived(packet,list){
      for(const [i,event] of list.entries()){
        if(event.type!=='pointerdown'&&event.type!=='pointerup')continue
        if(event.device?.startsWith('xr-'))continue
-       const b=axes.find(b=>b.mouse===event.button)
-       if(!b)continue
-       const key=event.device==='mouse'?'mouse'+event.button:'point'+event.id+'-'+event.button
-       if(event.type==='pointerup'||!packet.input?.[i])input.set(key,b,event.type==='pointerdown')
+       const down=event.type==='pointerdown'
+       if(down&&packet.input?.[i])continue
+       rules.button(event.button,event.device==='mouse'?undefined:String(event.id),down)
+       input.report()
      }
    }
    if(phase!=='loading')for(const c of packet.commands||[])command(c,list)
    cursorSync()
 }
-// The input rules are the player's own Rust, which the desktop player links
-// too. The page runs them in a second instance of the worker's compiled
-// module. Messages wait, in order, until that instance is ready.
-async function openRules(module){
-  const player=await import('./player.js')
-  await player.default({module_or_path:module})
-  rules=new player.InputRules()
-}
-function arrived(message){
-  if(arrivals){arrivals.push(message);return}
-  if(message.data.type!=='world'){receive(message);return}
-  arrivals=[message]
-  openRules(message.data.player).then(()=>{
-    const list=arrivals
-    arrivals=null
-    for(const m of list)try{receive(m)}catch(e){reportError(e)}
-  },fatal)
-}
 function receive({data:d}){
  switch(d.type){
    case 'world':{
+      openDevices()
       game=d.game;hud=d.initial
       presentation=d.presentation||{}
       bind(d.mapping)
@@ -876,10 +853,7 @@ function receive({data:d}){
           sample(actionTrace,{tick:frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
           sentControls=frame.pulse?'':signature
         }
-        input.commit()
-        lookDelta.commit()
-        if(frame.movement&&aim===frame.buffer)for(let i=0;i<2;i++)aim[i]-=frame.movement[i]
-        if(frame.pulse)rules.clearMenu()
+        rules.commit()
       }
       if(d.type==='skip')break
       cameraArm=d.cameraArm
@@ -940,28 +914,9 @@ function step(time,eyes){
  }else{
    xrDiegeticAnchor=null
  }
- const {values,xrPulse}=pollDevices(eyes?.meta,time,diegeticOn),ui=events
+ const {values,pulse}=pollDevices(eyes?.meta,time,diegeticOn),ui=events
  events=[];busy=true;lastInput=values
- // Look deltas are displacements. Apply each to one simulation step and
- // only retire it when that step commits, including at high refresh rates.
- const offered=phase==='playing'&&rules.offerMenu()
- let pulse=offered?JSON.parse(offered):undefined
- if(xrPulse&&phase==='playing')pulse={...pulse,...xrPulse}
- let movement
- if(controls.lookDelta===true){
-   if(cursor.locked&&inGame()){
-     const delta=lookDelta.sample()
-     if(delta)pulse={...pulse,...delta}
-   }else lookDelta.clear()
- }
- if(cursor.locked&&inGame()&&(aim[0]||aim[1])){
-   movement=aim.map(x=>Math.max(-1,Math.min(1,x)))
-   pulse={...pulse}
-   for(const [i,name] of ['lookX','lookY'].entries()){
-     if(movement[i])pulse[name]=Math.round(1000*Math.max(-1,Math.min(1,(values[name]||0)+movement[i])))/1000
-   }
- }else aim=[0,0]
- frame={sequence:++sequence,tick,phase,events:ui,pulse,values,movement,buffer:aim,time,ms,submitted:now(),scale:view.scale,speed:active?speed:0,
+ frame={sequence:++sequence,tick,phase,events:ui,pulse,values,time,ms,submitted:now(),scale:view.scale,speed:active?speed:0,
    hz:active?cadence.selected:30,displayMs:cadence.refresh,busyCallbacks,heldCallbacks}
  busyCallbacks=heldCallbacks=0
  const activeInput=phase==='playing'?values:undefined
@@ -1049,7 +1004,7 @@ export function inspect(){
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     xr:{...xr,pendingGesture:!!xrPendingGesture,diegetic:xrDiegeticAnchor,comfort:{...xrComfort},pointer:xrInput.lastPointer,...(stereo&&{session:stereo.inspect()})},
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
-    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),fingers:[...fingers.values()].map(f=>({control:f.control})),padConnected:pads.connected,pads:pads.inspect(),haptics:haptics.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input.dropped,active:phase==='playing'}}
+    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),fingers:[...fingers.values()].map(f=>({control:f.control})),padConnected:!!pads?.connected,pads:pads?.inspect(),haptics:haptics?.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input?.dropped??0,active:phase==='playing'}}
 }
 try{
  const unsupported=webgpuIssue(surface)
@@ -1057,7 +1012,7 @@ try{
  view=size()
  const canvas=surface.transferControlToOffscreen()
  worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
- worker.addEventListener('message',arrived)
+ worker.addEventListener('message',afterRules(receive,fatal))
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  actions()
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})

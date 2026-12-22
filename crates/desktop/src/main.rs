@@ -190,7 +190,7 @@ impl Shell {
     /// per-pad disconnect cancellations, and newly scheduled pulses.
     fn rumble(&mut self) -> RumbleBatch {
         match self {
-            Self::Platform(p) => p.hub.take_rumble(),
+            Self::Platform(p) => p.input.hub.take_rumble(),
             Self::Journey(_) => RumbleBatch::default(),
         }
     }
@@ -311,7 +311,7 @@ fn pad(index: usize, g: &gilrs::Gamepad) -> Pad {
     Pad {
         index,
         id: g.name().to_string(),
-        buttons: BUTTONS.map(level),
+        buttons: BUTTONS.map(level).to_vec(),
         // Sticks read down and right as positive, as the page's do.
         axes: [g.value(Axis::LeftStickX) as f64, -g.value(Axis::LeftStickY) as f64, g.value(Axis::RightStickX) as f64, -g.value(Axis::RightStickY) as f64],
         rumble: g.is_ff_supported(),
@@ -514,7 +514,7 @@ impl Host {
                     Pad {
                         index: state["index"].as_u64().map_or(i, |x| x as usize),
                         id: state["id"].as_str().unwrap_or("script").into(),
-                        buttons: list("buttons", 16).try_into().unwrap_or([0.; 16]),
+                        buttons: list("buttons", 16),
                         axes: list("axes", 4).try_into().unwrap_or([0.; 4]),
                         rumble: state["rumble"] == true,
                     }

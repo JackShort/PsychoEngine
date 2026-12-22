@@ -1,61 +1,15 @@
 import assert from 'node:assert/strict'
-import {ActionQueue,bindings,radial} from '../../web/input.mjs'
+import {bindings} from '../../web/input.mjs'
 import {clock,project,rows} from '../../web/hud.mjs'
 import {Mixer,spatial} from '../../web/audio.mjs'
 
 const mapping=bindings({look:true,actions:[{id:'jump',key:'Space'}],axes:[{id:'vertical',positive:'KeyQ',negative:'KeyE'}]})
-const jump=mapping.find(b=>b.id==='jump')
 const forward=mapping.find(b=>b.ref==='moveY+')
 assert.deepEqual(forward.keys,['KeyW'])
 assert.equal(mapping.find(b=>b.keys.includes('ArrowUp')).id,'lookY')
 assert.equal(mapping.find(b=>b.keys.includes('KeyE')).sign,-1)
 assert.equal(bindings({move:false,actions:[]}).length,0)
 assert.equal(bindings({}, {'moveX+':'KeyJ'}).find(b=>b.ref==='moveX+').keys[0],'KeyJ')
-assert.deepEqual(radial(.12,.04,.17),[0,0])
-assert.ok(Math.abs(Math.hypot(...radial(.91,.91))-1)<1e-8)
-
-const queue=new ActionQueue()
-for(let i=0;i<2;i++){
-  queue.set('key',jump,true)
-  queue.set('key',jump,false)
-}
-assert.equal(queue.sample().jump,1)
-assert.equal(queue.sample().jump,1,'an unacknowledged tap must survive a skipped frame')
-for(const expected of [1,0,1,0]){
-  assert.equal(queue.sample().jump||0,expected)
-  queue.commit()
-}
-queue.set('primary',jump,true)
-queue.set('secondary',jump,true)
-queue.set('primary',jump,false)
-assert.equal(queue.sample().jump,1)
-queue.commit()
-assert.equal(queue.sample().jump,1,'one source is still held')
-queue.set('forward',forward,true)
-assert.deepEqual({...queue.sample({lookX:-2,moveY:.3214})},{jump:1,moveY:1,lookX:-1})
-queue.clear()
-assert.deepEqual({...queue.sample()},{})
-
-for(const held of [true,false]){
-  queue.clear()
-  queue.set('key',forward,true)
-  assert.equal(queue.sample().moveY,1)
-  if(held)queue.commit()
-  queue.set('key',forward,false)
-  queue.sample()
-  queue.set('key',forward,true)
-  queue.set('key',forward,false)
-  for(const expected of (held?[0,1,0]:[1,0,1,0])){
-    assert.equal(queue.sample().moveY||0,expected,'keep neutral between distinct taps')
-    queue.commit()
-  }
-}
-queue.set('key',forward,true)
-assert.equal(queue.sample().moveY,1)
-queue.commit()
-queue.set('key',forward,false)
-queue.set('reverse',{...forward,sign:-1},true)
-assert.equal(queue.sample().moveY,-1,'do not insert lag between opposite directions')
 assert.equal(clock(59.1),'1:00')
 assert.equal(clock(-.1),'0:00')
 const stats=rows([{id:'count',label:'Pulses'},{id:'time',value:55}],{count:0,time:null,range:{label:'Range',value:9}})
@@ -88,4 +42,4 @@ sound.scene('playing',0,true)
 sound.events([event],21)
 assert.deepEqual(captions,['Echo','Echo'])
 assert.equal(sound.inspect().scheduled,0)
-console.log('PASS action edges and dead zone, label binding, projection, attenuation, captions and seek')
+console.log('PASS label binding, projection, attenuation, captions and seek')
