@@ -441,7 +441,7 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
         let (exported_proof,compressed_only_files)=if options.active(){
             pack::copy_export_with_options(&dir,&temp,options)?
         }else{
-            for item in pack::release_files(&dir)?{
+            pack::each(&pack::release_files(&dir)?,|item|{
                 let name=item.text("path")?;
                 let variants=if item["brotli"]["only"]==1{
                     vec![format!("{name}.br")]
@@ -455,7 +455,8 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
                     fs::create_dir_all(to.parent().unwrap())?;
                     fs::copy(project::local(&dir,&file)?,&to)?;
                 }
-            }
+                Ok(())
+            })?;
             ensure!(pack::verify(&temp)?==proof,"output copy verification failed");
             (proof.clone(),0)
         };

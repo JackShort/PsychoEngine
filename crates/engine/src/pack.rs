@@ -14,6 +14,30 @@ pub(crate) use reuse::{Previous, ReuseMode};
 mod wire;
 pub use wire::{WIRE_FORMAT,warm_player};
 pub(crate) const NOTICES:&str="THIRD-PARTY-NOTICES.txt";
+/// Run `work` on every item on several threads. Results keep their order, and
+/// the first failure in that order is returned. A streamed world exports many
+/// thousand small files, and on Windows each one waits for the virus scanner.
+pub(crate) fn each<T:Sync,R:Send>(items:&[T],work:impl Fn(&T)->Result<R>+Sync)->Result<Vec<R>>{
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(8).min(items.len()/8);
+    if threads<2{return items.iter().map(work).collect()}
+    let next=AtomicUsize::new(0);
+    let mut done=std::thread::scope(|scope|{
+        let hands=(0..threads).map(|_|scope.spawn(||{
+            let mut done=vec![];
+            while let i=next.fetch_add(1,Ordering::Relaxed)&&let Some(item)=items.get(i){
+                let out=work(item);
+                // Every earlier item is already taken, so stop taking more.
+                if out.is_err(){next.fetch_max(items.len(),Ordering::Relaxed);}
+                done.push((i,out));
+            }
+            done
+        })).collect::<Vec<_>>();
+        hands.into_iter().flat_map(|h|h.join().unwrap_or_else(|e|std::panic::resume_unwind(e))).collect::<Vec<_>>()
+    });
+    done.sort_by_key(|(i,_)|*i);
+    done.into_iter().map(|(_,out)|out).collect()
+}
 fn check_notices(data:&[u8])->Result<()>{
     ensure!(std::str::from_utf8(data).is_ok_and(|s|!s.trim().is_empty()),"empty or invalid UTF-8 in {NOTICES}");
     Ok(())
@@ -356,17 +380,21 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        if entry.is_file(){ensure!(sha(&fs::read(&entry)?)==old["entry"]["sha256"],"index.html changed outside the build, export to a fresh path")}
    }
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
-   for (name,data) in &files{
+   let startup=|name:&str|name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
+   // Files that an earlier build could lend go one by one, as they share a folder.
+   let (lent,fresh):(Vec<_>,Vec<_>)=files.iter().partition(|(_,data)|reuse.could_lend(data));
+   let made=each(&fresh,|(name,data)|{
       let relative=format!("{folder}/{name}");
-      let startup=name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
-      let item=if options.active(){
-          emit_with_options(dest,&relative,data,startup,options)?
-      }else{
-          reuse.emit(dest,name,&relative,data,startup)?
-      };
+      emit_with_options(dest,&relative,data,startup(name),options)
+   })?;
+   let mut items:Vec<_>=fresh.into_iter().map(|(name,_)|name).zip(made).collect();
+   for (name,data) in lent{
+      items.push((name,reuse.emit(dest,name,&format!("{folder}/{name}"),data,startup(name))?));
+   }
+   for (name,item) in items{
       if item["brotli"]["only"]==1{compressed_only_files+=1;}
       let bytes=item["transfer"].as_u64().unwrap_or(0);
-      if startup{
+      if startup(name){
          initial_bytes+=bytes;
          if let Some(br)=item["brotli"]["bytes"].as_u64(){
              savings+=bytes.saturating_sub(br);
@@ -497,6 +525,12 @@ struct Distribution {
     limit: Option<u64>,
 }
 impl Distribution {
+    fn merge(&mut self, part: Self) {
+        self.files += part.files;
+        self.largest = self.largest.max(part.largest);
+        self.omitted_gzip += part.omitted_gzip;
+        self.compressed_only += part.compressed_only;
+    }
     fn record(&mut self, name: &str, bytes: usize) -> Result<()> {
         check_limit(name, bytes, self.limit)?;
         self.files += 1;
@@ -542,7 +576,9 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
    }
    crate::levels::verify(&local(dest,&folder)?,entries)?;
    let notice_path=format!("{folder}/{NOTICES}");
-   for item in entries.values().chain([&manifest["entry"]]){
+   let listed:Vec<_>=entries.values().chain([&manifest["entry"]]).collect();
+   for part in each(&listed,|item|{
+       let mut layout=Distribution{limit:layout.limit,..Default::default()};
        let name=item["path"].as_str().context("manifest path")?;
        let only=item["brotli"]["only"]==1;
        if only{
@@ -562,7 +598,7 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
                "Brotli digest mismatch: {name}");
            let decoded=decode_brotli(&data,expected_bytes,name)?;
            ensure!(item["sha256"]==sha(&decoded),"Brotli source mismatch: {name}");
-           continue;
+           return Ok(layout);
        }
        ensure!(item["brotli"].get("only").is_none(),"invalid compressed-only flag: {name}");
        let path=local(dest,name)?;
@@ -595,7 +631,8 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
                original.len(),transfer as usize,data.len());
            ensure!(if direct{br["direct"]==1}else{br.get("direct").is_none()},"invalid direct transfer: {name}");
        }
-   }
+       Ok(layout)
+   })?{layout.merge(part);}
    let mut proof=json!({"build":manifest["build"],"verified":entries.len()+3,"manifestSha256":sha(&bytes)});
    if hosted.is_some(){
        proof["hosted"]=json!({"verifiedFiles":layout.files,"largestFileBytes":layout.largest,
@@ -866,6 +903,21 @@ pub fn serve(dir:&Path,port:u16)->Result<()>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_on_many_files_keeps_their_order_and_reports_the_first_failure() {
+        let items: Vec<usize> = (0..1000).collect();
+        assert_eq!(each(&items, |&i| Ok(i * 2)).unwrap(), items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        for _ in 0..20 {
+            let failed = each(&items, |&i| {
+                if i == 300 { std::thread::sleep(std::time::Duration::from_millis(2)); }
+                ensure!(i < 300 || i % 7 != 6, "item {i}");
+                Ok(())
+            });
+            assert_eq!(failed.unwrap_err().to_string(), "item 300");
+        }
+        assert!(each(&items[..0], |_| Ok(())).unwrap().is_empty());
+    }
     #[test]
     fn notice_links_match_the_sealed_manifest()->Result<()>{
         for html in [

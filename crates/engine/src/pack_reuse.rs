@@ -42,6 +42,15 @@ impl Reuse {
             "inputBytes":self.input_bytes,
             "outputBytes":self.output_bytes,"failedCopies":self.misses})
     }
+    /// Whether an earlier build could hold this file. Very small files cost
+    /// less to recreate than to reopen and hash. In DevImmutable mode we lower
+    /// the threshold so unchanged JS/CSS/Wasm/assets are O(1) hardlinked with
+    /// zero gzip/brotli re-compression.
+    pub fn could_lend(&self, data: &[u8]) -> bool {
+        self.previous.as_ref().is_some_and(|p| {
+            data.len() >= if p.mode == ReuseMode::DevImmutable { 4_096 } else { 32_768 }
+        })
+    }
     pub fn emit(
         &mut self,
         dest: &Path,
@@ -50,14 +59,7 @@ impl Reuse {
         data: &[u8],
         startup: bool,
     ) -> Result<Value> {
-        // Very small files cost less to recreate than to reopen and hash.
-        // In DevImmutable mode we lower the threshold so unchanged JS/CSS/Wasm/assets
-        // are O(1) hardlinked with zero gzip/brotli re-compression.
-        let min_bytes = match self.previous.as_ref().map(|p| p.mode) {
-            Some(ReuseMode::DevImmutable) => 4_096,
-            _ => 32_768,
-        };
-        if data.len() >= min_bytes {
+        if self.could_lend(data) {
             if let Some(p) = &self.previous {
                 let m = &p.manifest;
                 let item = &m["files"][key];
