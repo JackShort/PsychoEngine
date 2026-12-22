@@ -163,7 +163,7 @@ impl PlanarRenderer {
             .clock
             .as_mut()
             .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1, 1 << 10));
-        let submission = self.queue.submit([commands.finish()]);
+        let submission = self.presentation.submit(&self.queue, commands.finish());
         #[cfg(not(target_arch = "wasm32"))]
         self.record_capture(tex.texture());
         if let (Some(data), Some(clock)) = (sample, &mut self.clock) {

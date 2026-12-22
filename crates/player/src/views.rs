@@ -164,7 +164,7 @@ impl Renderer{
         for (n,(sub,lens)) in subs.iter_mut().zip(&lenses[1..]).enumerate(){
             // The uniform and the cull counters are single buffers. Flush the
             // view that used them before writing this view's values.
-            self.queue.submit([commands.finish()]);
+            self.presentation.submit(&self.queue,commands.finish());
             commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame view")});
             let size=sub.targets.dimensions();let (width,height)=(size[0]as f32,size[1]as f32);
             let last=sub.frame;

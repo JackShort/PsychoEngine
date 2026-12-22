@@ -4,6 +4,7 @@ mod audio;
 mod bundle;
 mod clipboard;
 mod display;
+mod frame_time;
 mod icon;
 mod input;
 mod journey;
@@ -29,7 +30,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
@@ -166,6 +167,7 @@ impl Shell {
         }
     }
     fn visible(&mut self, visible: bool) {
+        self.runtime().times.restart();
         match self {
             Self::Platform(p) => p.visible(visible),
             Self::Journey(j) => j.visible(visible),
@@ -719,11 +721,13 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => live.shell.resized(),
             WindowEvent::RedrawRequested => {
+                let begin = Instant::now();
+                live.shell.runtime().times.callback(begin);
                 if let Some(gilrs) = &mut live.pads {
                     let list = pads(gilrs);
                     live.shell.pads(list);
                 }
-                let time = self.origin.elapsed().as_secs_f64() * 1000.;
+                let time = begin.duration_since(self.origin).as_secs_f64() * 1000.;
                 let presented = match live.shell.frame(time) {
                     Ok(presented) => presented,
                     Err(reason) => return self.fail(event_loop, reason),
@@ -743,17 +747,26 @@ impl ApplicationHandler for Host {
                     }
                     Err(reason) => self.fail(event_loop, reason),
                 }
+                if let Some(live) = &mut self.live {
+                    live.shell.runtime().times.returned(Instant::now());
+                }
             }
             _ => {}
         }
     }
+    fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
+        if let Some(live) = &mut self.live {
+            live.shell.runtime().times.woke(Instant::now());
+        }
+    }
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(live) = &self.live {
+        if let Some(live) = &mut self.live {
             if live.occluded {
                 // Nothing presents while hidden. Do not spin.
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             live.window.request_redraw();
+            live.shell.runtime().times.idle(Instant::now());
         }
     }
 }

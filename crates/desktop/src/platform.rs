@@ -1512,6 +1512,7 @@ impl Platform {
             selected: self.selection.clone(),
             camera: if menu { self.menu_camera.clone() } else { self.camera.clone() },
             reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
+            target_ms: 1000. / if active { self.cadence.selected } else { 30. },
         };
         let size = Size { ..self.view.size };
         let before = self.runtime.game.tick();
@@ -1634,7 +1635,7 @@ impl Platform {
         let mut report = json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,
             "display":self.display.inspect(&self.window),"errors":self.errors,"failure":null,"persistence":self.persistence,
             "metrics":{"occludedFrames":self.runtime.occluded_frames(),"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics,
-                "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back()},
+                "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back(),"frameTime":self.runtime.times.report()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
             "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":self.semantics},
             "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()});

@@ -1580,7 +1580,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut journal=Journal::default();
       let mut encoded=self.record_shared(&mut commands,i,&mut journal);
       if !due_rtt.is_empty(){
-         self.queue.submit([commands.finish()]);
+         self.presentation.submit(&self.queue,commands.finish());
          let base_frame=self.frame;
          let posed=layered.as_ref().unwrap_or(&game.run.state);
          let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
@@ -1644,7 +1644,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          outcome?;
       }
       let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
-      let submission=self.queue.submit([commands.finish()]);
+      let submission=self.presentation.submit(&self.queue,commands.finish());
       #[cfg(not(target_arch="wasm32"))]
       if let Some(tex)=&tex{self.record_capture(tex.texture())}
       #[cfg(target_arch="wasm32")]

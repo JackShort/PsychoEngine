@@ -3,6 +3,7 @@
 //! order of operations: change-only controls, fixed 60 Hz steps from a carry
 //! accumulator, a draw, then at most a few stream jobs.
 use crate::bundle::{Bundle, Res};
+use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
 use player::{CameraController, Game, Packet, PlanarRenderer, Renderer};
 use serde_json::{Map, Value, json};
@@ -67,6 +68,9 @@ impl View {
     pub fn timings(&self) -> Vec<f32> {
         both!(self, r => r.timings())
     }
+    pub fn take_handoff(&mut self) -> Option<player::Handoff> {
+        both!(self, r => r.take_handoff())
+    }
     pub fn frame_number(&self) -> u32 {
         both!(self, r => r.frame_number())
     }
@@ -117,6 +121,8 @@ pub struct FrameArgs {
     pub selected: Vec<u32>,
     pub camera: Option<Value>,
     pub reduced_motion: bool,
+    /// The interval the pacing policy aims for, in milliseconds.
+    pub target_ms: f64,
 }
 pub struct FrameOut {
     pub tick: u32,
@@ -1647,6 +1653,8 @@ pub struct Runtime {
     rx: Receiver<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     events: Vec<Event>,
     origin: Instant,
+    /// Marked by the window host too. Outlives a replaced renderer.
+    pub times: FrameTimes,
     /// Live occlusion under graphMix.spatial, opened once the mixer's graphs are ready.
     pub occlusion: Option<crate::audio::occlusion::Occlusion>,
     /// Rollback stack for desktop live swaps.
@@ -1783,6 +1791,7 @@ impl Runtime {
             rx,
             events: vec![],
             origin: Instant::now(),
+            times: FrameTimes::default(),
             occlusion: None,
             swap_history: vec![],
             bundle,
@@ -2646,6 +2655,7 @@ impl Runtime {
     /// Advance the fixed clock by the elapsed real time, then draw. `None`
     /// means the surface was not available and nothing was presented.
     pub fn frame(&mut self, size: Size, args: FrameArgs) -> Res<Option<FrameOut>> {
+        self.times.begin(args.target_ms);
         if self.view.is_none() || self.suspended {
             return Ok(None);
         }
@@ -2722,10 +2732,13 @@ impl Runtime {
         if let (Some(model), Some(_)) = (&args.interface, &self.interface) {
             view.interface_frame(&model.to_string())?;
         }
-        if !view.draw(&self.game, &Value::Object(opts).to_string())? {
+        let start = Instant::now();
+        let drawn = view.draw(&self.game, &Value::Object(opts).to_string());
+        let frame = view.frame_number();
+        self.times.draw(start, Instant::now(), view.take_handoff(), matches!(drawn, Ok(true)).then_some(frame));
+        if !drawn? {
             return Ok(None);
         }
-        let frame = view.frame_number();
         if let (Some(feed), Some(renderer)) = (&mut self.cells, view.spatial()) {
             feed.tick(&self.bundle, renderer, &self.game);
             if feed.frame % 240 == 1 {
@@ -2776,8 +2789,10 @@ impl Runtime {
             {
                 vt.insert("transfer".into(), self.virtual_pages.report());
             }
+            let gpu = view.timings();
+            self.times.gpu(&gpu, report["device"]["timestampsAvailable"] != false);
             self.events.push(Event::Statistics {
-                gpu: view.timings(),
+                gpu,
                 report,
                 level,
                 tick,

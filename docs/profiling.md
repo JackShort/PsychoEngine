@@ -18,6 +18,40 @@ macOS gives each running copy of a browser its own cache file. A browser started
 
 In the browser, level and scene changes that need new surface pipelines still create them one at a time. The desktop player compiles those together too, on its own threads. Its [launch report](native-player.md) times startup compilation separately.
 
+## Long frames in the desktop player
+
+`inspect` in a [scripted run](native-player.md) reports under `metrics.frameTime` where the main thread spent each frame. The player keeps the last 1,024 frames and always records. That costs well under a microsecond a frame and is separate from automatic resolution and pacing, which never read it.
+
+A frame starts with the redraw callback that draws it and ends where the callback that draws the next one starts. `metrics.frameMs` measures the same interval, but only in active play and over 180 frames. The frame being drawn during the inspection is not included yet. Hiding the window ends the record, so hidden time is not a long frame.
+
+`frames`, `ms`, `partsMs` and `unexplainedMs` are totals over the kept frames. `longCount` counts the frames longer than 1.5 times their target interval, and `long` lists up to 32 of them, the longest ones, in the order they were drawn. In this example the player process was paused for 0.8 seconds, which happened to fall inside `submit`:
+
+```json
+{"frame": 387, "ms": 871.739, "targetMs": 16.667,
+ "partsMs": {"eventWait": 0.007, "events": 0.004, "update": 9.329, "acquire": 8.873, "encode": 5.992,
+             "submit": 847.161, "present": 0.055, "after": 0.313, "skipped": null},
+ "unexplainedMs": 0.005, "eventWaits": 1, "longestEventWaitMs": 0.007, "offscreen": false,
+ "gpu": {"status": "pending", "spanMs": null, "passSumMs": null, "outsidePassesMs": null}}
+```
+
+| Part | Time the main thread spent |
+| --- | --- |
+| `eventWait` | Inside the system's event loop, waiting for the next event. `eventWaits` counts the waits and `longestEventWaitMs` is the longest. Many short waits are the frame limit at work. One long wait means the system did not wake the player. |
+| `events` | Delivering window and input events after a wake |
+| `update` | Input, simulation and the interface model, before the draw |
+| `acquire` | Getting a surface image. It blocks while earlier frames still hold every image, so a slow GPU or compositor appears here. |
+| `encode` | The rest of the draw: preparing and encoding the frame |
+| `submit` | Handing the frame's command buffers to the GPU, not running them |
+| `present` | Queueing the image for display, not showing it |
+| `after` | Streaming, statistics and script steps after the draw, or replacing a lost device |
+| `skipped` | Redraw callbacks that drew nothing because no frame was due |
+
+`unexplainedMs` is the frame's time minus its parts. A part that did not happen is `null`, and zero is a measurement. `frame` is `null` when the surface gave no image. `offscreen` marks a scripted frame drawn while the window was covered: `acquire` then waits for the GPU and `present` is `null`.
+
+`gpu` belongs to the listed frame, matched by ID. GPU times arrive up to about a hundred frames late, so `status` says what a `null` means: `pending` can still arrive, `missing` was skipped by the renderer although a newer frame was measured, or belonged to a replaced device, and `unavailable` has no timestamp support. `outsidePassesMs` is the part of `spanMs` that the ten named passes cannot cover. They can overlap, so it is a minimum.
+
+These are wall-clock times. A part also grows when the system runs other programs instead of the player, and nothing here names the program responsible. GPU and CPU clocks are not aligned, so a GPU span cannot be placed inside a part.
+
 ## Reading a result
 
 A first response contains the metrics, checks and `evidence` ID. Use `artifact.read` with `offset` and `bytes` to retrieve full records in chunks. `scripts/artifact.py` is a command-line reader. For the frame, CPU and GPU sample arrays see the matching `columns` array. Rows have distinct IDs. A GPU timestamp belongs to the matching submitted frame, even if received later. Missing measurements are unavailable. GPU timers can overlap, so summing individual pass times does not measure the frame. Worker encoding, simulation, callback intervals, GPU execution and display scanout are distinct. The browser does not establish physical display scanout. Memory totals are engine estimates.

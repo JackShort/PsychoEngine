@@ -10,6 +10,7 @@ use std::{
 
 /// Any window wgpu can present to, for example `Arc<winit::window::Window>`.
 pub type Canvas = w::SurfaceTarget<'static>;
+pub use super::presentation::Handoff;
 pub(super) fn surface_target(canvas: Canvas) -> w::SurfaceTarget<'static> {
     canvas
 }
@@ -193,6 +194,12 @@ impl Renderer {
     pub fn occluded_frame_count(&self) -> u32 {
         self.presentation.occluded_frames
     }
+    /// The display steps of the last draw, once. `None` when it ended before
+    /// asking for a surface.
+    pub fn take_handoff(&mut self) -> Option<Handoff> {
+        let last = std::mem::take(&mut self.presentation.handoff);
+        last.acquire.map(|_| last)
+    }
     /// Create the device, pipelines and resident world for a window.
     /// Arguments match `Renderer.connect` on the page, `options` included.
     #[allow(clippy::too_many_arguments)]
@@ -297,6 +304,12 @@ impl planar::PlanarRenderer {
     /// Completed offscreen draws since this renderer was opened.
     pub fn occluded_frame_count(&self) -> u32 {
         self.presentation.occluded_frames
+    }
+    /// The display steps of the last draw, once. `None` when it ended before
+    /// asking for a surface.
+    pub fn take_handoff(&mut self) -> Option<Handoff> {
+        let last = std::mem::take(&mut self.presentation.handoff);
+        last.acquire.map(|_| last)
     }
     pub fn open(canvas: impl Into<Canvas>, compact: bool, width: u32, height: u32) -> JsResult<Self> {
         wait(None, Self::assemble(canvas.into(), compact, width, height))
