@@ -108,6 +108,7 @@ test('connection and device recovery query the new coarse map before dispatch',a
       output:{},g:{},base:null,coarseMaterials:{19:64,81:256,7:64},
       width:640,height:360,resolveWidth:undefined,resolveHeight:undefined,scale:1,renderer:null,interfacePack:null,skyMap:null,
       backgroundRequest:false,fixedProducts:false,discardArm(){},
+      now:()=>0,opened:false,setInterval:()=>0,clearInterval(){},
       Renderer:{connect:async(...args)=>{
         connected.push(args)
         const levels=new Uint32Array(128)
@@ -195,6 +196,55 @@ test('startup pipelines compile together and come back in creation order',async(
   later.finish()
   // Without asynchronous creation the renderer builds as before.
   assert.equal(batchFor({createRenderPipeline(){},createComputePipeline(){}}),undefined)
+})
+test('a renderer that loses its device ends its own attempt before another starts',async()=>{
+  const begin=runtime.indexOf('function pipelineBatch(')
+  let tick,clock=0,stopped=0
+  const sent=[],warned=[]
+  const make=connect=>{
+    const context={
+      self:{},quality:'standard',rendererOptions:undefined,manifest:{},scenery:{},opened:false,output:{},g:{},now:()=>clock,
+      send:(type,data)=>sent.push({type,...data}),console:{warn:text=>warned.push(text)},message:e=>String(e?.message||e),
+      setTimeout,setInterval:f=>{tick=f;return 1},clearInterval(){stopped++},Renderer:{connect},
+      base:0,width:1,height:1,scale:1,fixedProducts:true,resolveWidth:0,resolveHeight:0,reduced:()=>false,connectOptions:()=>undefined
+    }
+    return vm.runInNewContext(runtime.slice(begin,runtime.indexOf('async function connect()'))+';({watchDevices,createRenderer})',context)
+  }
+  let lose
+  const lost=new Promise(resolve=>{lose=resolve})
+  const adapter={requestDevice:async()=>device},gpu={createBuffer(d){
+    if(d.mappedAtCreation)throw RangeError('too large to map')
+    return {size:d.size}
+  }}
+  const device=Object.assign(Object.create(gpu),{lost})
+  // A buffer the dead device cannot map still takes the caller's bytes, and
+  // the loss is what the attempt reports.
+  let freed=0
+  const run=make(async()=>{
+    await adapter.requestDevice()
+    const buffer=device.createBuffer({size:16,usage:1,mappedAtCreation:true})
+    assert.equal(buffer.getMappedRange(4).byteLength,12)
+    buffer.unmap()
+    lose({reason:'unknown',message:'GPU process gone'})
+    return {free(){freed++}}
+  })
+  run.watchDevices(adapter,gpu)
+  await assert.rejects(run.createRenderer(),{message:'device_lost: unknown GPU process gone'})
+  assert.deepEqual([freed,stopped],[1,1])
+  // Before there is a device there is nothing to be lost.
+  const none=make(async()=>{throw Error('no adapter')})
+  await assert.rejects(none.createRenderer(),{message:'no adapter',unavailable:true})
+  // An attempt that never ends is not followed by another.
+  const hung=make(async()=>{await adapter.requestDevice();return new Promise(()=>{})})
+  const dead=({lost:Promise.resolve({reason:'unknown',message:'gone'})})
+  adapter.requestDevice=async()=>dead
+  hung.watchDevices(adapter,gpu)
+  const ending=hung.createRenderer()
+  await new Promise(resolve=>setTimeout(resolve))
+  tick()
+  assert.equal(sent.length,0)
+  clock=59999;tick()
+  await assert.rejects(ending,{message:'device_lost: unknown gone',final:true})
 })
 test('a texture pool with room for everything leaves the queue alone',()=>{
   const layers=[{slot:3,flags:32,detailEdge:2048},{slot:5,flags:32,detailEdge:1024}]

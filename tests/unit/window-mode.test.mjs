@@ -83,14 +83,14 @@ test('the worker applies choices on connect, changes only requested targets, and
     reduced:()=>false,fixedProducts:true,connectOptions(){},pipelineBatch(){},loadGeneration:1,nextGeneration:()=>1,
     held:new Set(),failed:new Set(),interfacePack:null,skyMap:null,coarseMaterials:null,
     queueMaterials(){},discardArm(){},width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,
-    renderer:null,antiAliasing:'fxaa',
+    renderer:null,antiAliasing:'fxaa',now:()=>0,setInterval,clearInterval,
     Renderer:{connect:async(...args)=>{
       calls.push(['connect',...args.slice(5,8),...args.slice(9,11)])
       return {free(){},resize(...args){calls.push(['resize',...args])},
         setAntiAliasing(mode){calls.push(['aa',mode]);return true}}
     }}
   }
-  const api=vm.runInNewContext([block('async function connect()','function queueMaterials('),
+  const api=vm.runInNewContext([block('// The device of the newest connection','function queueMaterials('),
     block('function configureTarget(','async function render('),';({connect,configureTarget})'].join('\n'),ctx)
   await api.connect()
   const frame={width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,antiAliasing:'fxaa'}

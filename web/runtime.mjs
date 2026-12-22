@@ -216,6 +216,7 @@ const virtualPages=new VirtualPages({
   decode:(bytes,mask,format)=>Promise.resolve().then(()=>prepare(bytes,false,{mask,format})),
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
+let opened = false // Whether `ready` was sent.
 let recoveryCount = 0, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
 const reading = []
@@ -392,6 +393,71 @@ function pipelineBatch(proto=self.GPUDevice?.prototype){
     again:()=>pipelineBatch(proto)
   }
 }
+// The device of the newest connection: `lost` says why it stopped, and `since`
+// when. Null until there is a device.
+let graphics=null
+// How long a device's loss may take to be reported after a call that failed
+// because of it, and a connection may take to give up after that report.
+const lossDelay=1000,giveUp=5000
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+// Chrome throws from createBuffer when the GPU process has died and the buffer
+// should start out mapped. The renderer cannot catch that, and it would stop
+// the game's wasm instance for good. Give it memory of its own and a buffer on
+// the dead device, so that it goes on until it sees the loss.
+function watchDevices(adapter=self.GPUAdapter?.prototype,device=self.GPUDevice?.prototype){
+  if(!adapter||!device)return
+  const request=adapter.requestDevice,create=device.createBuffer
+  adapter.requestDevice=async function(...args){
+    const made=await request.apply(this,args),state={device:made,lost:null,since:0,failed:false}
+    made.lost.then(info=>{state.lost=`${info.reason} ${info.message}`;state.since=now()})
+    return (graphics=state).device
+  }
+  device.createBuffer=function(desc){
+    try{return create.call(this,desc)}
+    catch(e){
+      if(!desc.mappedAtCreation)throw e
+      const buffer=create.call(this,{label:desc.label,size:desc.size,usage:desc.usage})
+      buffer.getMappedRange=(offset=0,size=desc.size-offset)=>new ArrayBuffer(size)
+      buffer.unmap=()=>{}
+      if(graphics?.device===this)graphics.failed=true
+      // Out of memory on a device that works is still the end.
+      Promise.race([this.lost,pause(lossDelay)]).then(info=>{if(!info)setTimeout(()=>{throw e})})
+      return buffer
+    }
+  }
+}
+// Create a renderer. A device that is lost meanwhile rejects as `device_lost`,
+// whatever the first call to fail said. Only a connection that has ended may
+// be followed by another, so one that goes on without its device is `final`.
+async function createRenderer(){
+  graphics=null
+  const batch=pipelineBatch()
+  let watch
+  const stuck=new Promise((_,reject)=>{
+    watch=setInterval(()=>{
+      if(graphics?.lost&&now()-graphics.since>=giveUp)reject(Object.assign(Error('device_lost: '+graphics.lost),{final:true}))
+    },1000)
+  })
+  try{
+    const next=await Promise.race([stuck,manifest.renderer==='planar'?
+      PlanarRenderer.connect(output,reduced(),width,height):
+      Renderer.connect(output,g,JSON.stringify(scenery),base,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions(),batch)])
+    if(graphics?.failed&&!graphics.lost)await Promise.race([graphics.device.lost,pause(lossDelay)])
+    if(!graphics?.lost)return next
+    next.free()
+    throw Error('device_lost: '+graphics.lost)
+  }catch(e){
+    // Without a device the GPU process may have died before it could give one.
+    if(!graphics)throw Object.assign(Error(message(e)),{unavailable:true})
+    if(!graphics.lost)await Promise.race([graphics.device.lost,pause(lossDelay)])
+    if(!graphics.lost||e?.final)throw e
+    throw Error('device_lost: '+graphics.lost)
+  }finally{
+    clearInterval(watch)
+    // An attempt that failed half way must not keep the device's own calls.
+    batch?.finish()
+  }
+}
 async function connect() {
   const generation = nextGeneration()
   held.clear()
@@ -401,7 +467,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions(),pipelineBatch())
+  const next = await createRenderer()
   if (generation !== loadGeneration) { next.free(); return }
   // The display preference survives device loss and output/profile reconnects.
   next.setAntiAliasing?.(antiAliasing)
@@ -535,6 +601,7 @@ function connectOptions(){
 async function start(data) {
   if (!self.navigator.gpu) throw Error('WebGPU is unavailable in this browser.')
   if (!self.isSecureContext) throw Error('Open the game over HTTPS or localhost.')
+  watchDevices()
   const start = now()
   output = data.canvas
   width = data.width
@@ -623,7 +690,8 @@ async function start(data) {
   send('ready',{embed:1,build:manifest.build,device:report.device,profile:quality,roster:manifest.counts,
        renderFeatures:{spatial:!planar,antiAliasing:typeof renderer.setAntiAliasing==='function'},
        ...(interfacePack&&manifest.presentation?.startup?.waitForEarlyMaterials===true&&{earlyMaterials:earlyMaterials()}),
-       metrics:{load:loaded-start,wasm:boot-loaded,graphics:ready-boot,total:ready-start,memory:wasm.memory.buffer.byteLength}})
+       metrics:{load:loaded-start,wasm:boot-loaded,graphics:ready-boot,total:ready-start,memory:wasm.memory.buffer.byteLength,...(recoveryCount&&{restarts:recoveryCount})}})
+  opened = true
 }
 function backgroundError(e){
   recordDetailFailure('sky', {kind:'sky', id:'sky', name:'background.sky', url:levelPrefix+'background.sky', reason:message(e)}, 'Extra sky detail unavailable. Keeping the base sky.')
@@ -1090,7 +1158,21 @@ async function handle(data) {
 }
 async function recover(e,request){
    const reason = message(e)
-   if (g && (reason.includes('device_lost') || reason.includes('Device was lost')) && recoveryCount<2){
+   const lost = !e?.final && (reason.includes('device_lost') || reason.includes('Device was lost'))
+   if (g && !opened && (lost || e?.unavailable) && recoveryCount<1){
+       // Nothing was playable yet, so nothing needs saving or restoring. One
+       // new start tells a crash from a device that cannot run the game. The
+       // browser first needs a moment to replace its GPU process.
+       recoveryCount++
+       console.warn('Starting the graphics again. '+reason)
+       progress(.66,'Restarting the graphics')
+       try{
+           await pause(lossDelay)
+           await connect()
+           return true
+       }catch(second){return fatal((second?.unavailable?'device_lost: ':'')+message(second))}
+   }
+   if (g && opened && lost && recoveryCount<2){
        recoveryCount++
        suspended=true
        checkpoint('recovery')
