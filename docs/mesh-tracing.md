@@ -34,7 +34,7 @@ The hierarchy has two levels. Each model has one triangle tree in model space, b
 
 ### Native ray queries
 
-wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, native only and marked experimental. Its back ends turn it on for Vulkan, for Direct3D 12 at ray tracing tier 1.1 with shader model 6.5, and for Metal devices that support ray tracing. Where the adapter offers it, the desktop player requests it (accepting wgpu's experimental-features token) and traces both the probe update pass (`probes.wgsl`) **and** the forward pass's glossy reflections and proxy lamp shadow rays (`main.wgsl`) through `crates/player/src/ray_query.rs` and `shaders/trace_native.wgsl`:
+wgpu 31 exposes hardware ray queries as `Features::EXPERIMENTAL_RAY_QUERY`, native only and marked experimental. Its back ends turn it on for Vulkan, for Direct3D 12 at ray tracing tier 1.1 with shader model 6.5, and for Metal devices that support ray tracing. Where the adapter offers it, the desktop player requests it (accepting wgpu's experimental-features token) and traces both the probe update pass (`probes.wgsl`) **and** the forward pass's glossy reflections and proxy lamp shadow rays (`main.wgsl`) through `crates/render/src/ray_query.rs` and `shaders/trace_native.wgsl`:
 
 - Each traced model becomes one resident bottom-level structure (BLAS) of its triangles in model space, and active placements pack densely into the top-level structure (TLAS) so `hit.instance_index` indexes `traced_rows[0..active_count]` 1-to-1.
 - A second buffer (`traced_rows`) holds one row per dense active placement slot with its tint and emission, followed by every model's triangle rows in geometry order. Each instance's custom data is the row of its model's first triangle, so a hit reads the same row the walk would.
@@ -283,15 +283,15 @@ The indirect pass traces 27,504 probe rays and 2,400 box reflection probe rays a
 
 ```sh
 cargo test --locked -p art trace
-cargo test --locked -p player traced
-cargo test --locked -p player quality
-cargo test --locked -p player covered_proxies
-cargo test --locked -p player shaders_share_the_probe_lanes
-cargo test --locked -p player static_opaque_parts
-cargo test --locked -p player --test wgsl
-cargo test --locked -p player shapes_and_placements
-cargo test --locked -p player ray_query_probe_shader
-cargo test --locked -p player reference_shader
+cargo test --locked -p render traced
+cargo test --locked -p render quality
+cargo test --locked -p render covered_proxies
+cargo test --locked -p render shaders_share_the_probe_lanes
+cargo test --locked -p render static_opaque_parts
+cargo test --locked -p render --test wgsl
+cargo test --locked -p render shapes_and_placements
+cargo test --locked -p render ray_query_probe_shader
+cargo test --locked -p render reference_shader
 python3 scripts/author.py tests/fixtures/mesh-tracing.psy --out target/mesh-tracing
 node tests/e2e/mesh-tracing.mjs target/mesh-tracing
 ```

@@ -854,7 +854,7 @@ impl EmitterTrail {
     }
 
     /// Evaluate the world-space birth transform and age of one `birth` ordinal,
-    /// mirroring the binary search in `crates/player/src/shaders/emission.wgsl`.
+    /// mirroring the binary search in `crates/render/src/shaders/emission.wgsl`.
     pub fn evaluate_birth(
         &self,
         birth: u32,

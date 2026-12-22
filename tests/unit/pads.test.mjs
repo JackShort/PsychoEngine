@@ -1,5 +1,5 @@
 // Reading the browser's gamepads and driving their motors. What a controller
-// does with a button, a stick or a seat is tested in crates/player/src/input.rs.
+// does with a button, a stick or a seat is tested in crates/render/src/input.rs.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {connect,ActionQueue,PadHub,Haptics} from '../../web/input.mjs'

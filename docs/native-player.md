@@ -374,7 +374,7 @@ File names are relative to the script's folder.
 
 ## How it is built
 
-The renderer stays in `crates/player`, which now compiles for desktop targets as well as Wasm. The native graphics backends are target-specific dependencies there, so the Wasm dependency tree, and the web player's behaviour, are unchanged. A new binary crate, `crates/desktop`, holds everything a desktop host needs that a page gets from the browser: the window and event loop (`winit`), the output device (`cpal`), controllers (`gilrs`), the file loader, storage and the shells. Keeping those in their own crate means they never enter the Wasm build, the notice for a web export does not grow, and the renderer has one implementation instead of a fork.
+The renderer is in `crates/render`, which compiles for desktop targets as well as Wasm. The native graphics backends are target-specific dependencies there, so the Wasm dependency tree, and the web player's behaviour, are unchanged. A new binary crate, `crates/desktop`, holds everything a desktop host needs that a page gets from the browser: the window and event loop (`winit`), the output device (`cpal`), controllers (`gilrs`), the file loader, storage and the shells. Keeping those in their own crate means they never enter the Wasm build, the notice for a web export does not grow, and the renderer has one implementation instead of a fork.
 
 The page shell's responsibilities, and what replaces each one:
 

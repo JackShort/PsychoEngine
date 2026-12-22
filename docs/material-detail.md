@@ -180,8 +180,8 @@ A six-run alternating test of a 2K pair in Chromium at 640 × 360 measured a med
 ```sh
 cargo test -p art material::detail
 cargo test -p engine texture_detail
-cargo test -p player --lib materials::retain
-cargo test -p player --test material_detail
+cargo test -p render --lib materials::retain
+cargo test -p render --test material_detail
 ```
 
 The tests check slot layouts and byte caps, source resolution overrides, unchanged fallback tiles, masked mip preparation, transfer compatibility and sampled texture counts. The authorized glen sources and rendered captures stay outside the source tree.

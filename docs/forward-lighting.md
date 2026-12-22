@@ -17,8 +17,8 @@ Activation follows resource declarations. A dark mapped lamp can turn on later. 
 ## Verification
 
 ```sh
-cargo test -p player forward_features
-cargo test -p player --test forward_features
+cargo test -p render forward_features
+cargo test -p render --test forward_features
 ```
 
 The Rust checks cover connection-time decisions, projected levels and binding layouts for three fragment entry points. The browser fixture exports two projects that both install a weather publisher and a GPU extension reading opaque normals and object IDs. The two profiles inspect HDR, probes and attachments at publication, field release, camera override, restoration and sunset.

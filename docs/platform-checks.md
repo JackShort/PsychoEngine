@@ -35,7 +35,7 @@ The card changes its clock with the load, so GPU times differ between launches m
 
 **Stack.** Windows gives a program's main thread 1 MiB of stack, where a Mac gives 8 MiB. The player overflowed it before opening its menu. MSVC builds of the engine and player now ask for 8 MiB. The player cross-built with Zig asks for 8 MiB too, read from its header.
 
-**Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/engine/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150. With other builds running on the PC, one cold start passed that too.
+**Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/pe/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150. With other builds running on the PC, one cold start passed that too.
 
 Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPUs, film, and `pe fork`.
 
@@ -68,7 +68,7 @@ Built with Rust 1.99.1 and Zig 0.17.1 through `scripts/cross_build.py` ([cross-b
 
 Two link fixes made the Windows player link. rustc passes a DLL's export list as `-Wl,<file>.def`, and the `windows` and `winapi` crates name their import libraries with `-l`. The Zig wrapper now passes both as files. No Rust code needed changing for either target.
 
-**Shader translation.** wgpu translates WGSL at run time: to HLSL on Direct3D 12 and to SPIR-V on Vulkan. `crates/player/tests/backend_translation.rs` runs that translation on any host. It covers every module the renderer builds, the half-precision and ray-query forms, and Standard's forward pass with detail layers and virtual tiles. It writes HLSL at shader models 5.1 (FXC) and 6.0 (DXC) and SPIR-V 1.0, after resolving `override` constants as wgpu does. All 320 translations succeeded. The drivers' own compilers, FXC, DXC and the Vulkan driver, did not run.
+**Shader translation.** wgpu translates WGSL at run time: to HLSL on Direct3D 12 and to SPIR-V on Vulkan. `crates/render/tests/backend_translation.rs` runs that translation on any host. It covers every module the renderer builds, the half-precision and ray-query forms, and Standard's forward pass with detail layers and virtual tiles. It writes HLSL at shader models 5.1 (FXC) and 6.0 (DXC) and SPIR-V 1.0, after resolving `override` constants as wgpu does. All 320 translations succeeded. The drivers' own compilers, FXC, DXC and the Vulkan driver, did not run.
 
 **Validation.** The native device requests only timestamp queries, half precision, one block-compression format and ray queries, with wgpu's default limits. wgpu checks every other resource against the WebGPU core rules on every backend. So formats, bindings and limits that pass on Metal also pass validation on Direct3D 12 and Vulkan. A driver can still behave differently.
 

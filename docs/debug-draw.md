@@ -84,18 +84,18 @@ or, for a session, `export.web` with `"debugDraw": true`. This writes `"debugDra
 | Part | File |
 | --- | --- |
 | Holder kept out of state and digests | `crates/world/src/debug_draw.rs` |
-| Parser, font, pass and renderer switch | `crates/player/src/debug_draw.rs` |
-| Shader | `crates/player/src/shaders/debug_draw.wgsl` |
-| Shader validation | `crates/player/tests/debug_draw.rs` |
+| Parser, font, pass and renderer switch | `crates/render/src/debug_draw.rs` |
+| Shader | `crates/render/src/shaders/debug_draw.wgsl` |
+| Shader validation | `crates/render/tests/debug_draw.rs` |
 | Export opt-in | `debug_draw_requested` and `mark_debug_draw` in `crates/engine/src/pack.rs` |
 
-The hook into the shared render path is three edits in `crates/player/src/render.rs`: one field on `Renderer`, its default in the constructor, and one call in `draw` after the scene has been recorded. `crates/player/src/lib.rs` gains the `mod debug_draw;` line.
+The hook into the shared render path is three edits in `crates/render/src/render.rs`: one field on `Renderer`, its default in the constructor, and one call in `draw` after the scene has been recorded. `crates/render/src/lib.rs` gains the `mod debug_draw;` line.
 
 ## Tests
 
 ```sh
 ./scripts/with-env cargo test --locked -p world --lib debug_draw
-./scripts/with-env cargo test --locked -p player debug_draw
+./scripts/with-env cargo test --locked -p render debug_draw
 ./scripts/with-env cargo test --locked -p engine --lib pack::tests
 ./scripts/with-env cargo check --locked -p player --target wasm32-unknown-unknown
 ./scripts/with-env scripts/wasm.sh web

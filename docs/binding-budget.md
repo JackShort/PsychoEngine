@@ -2,10 +2,10 @@
 
 WebGPU guarantees each shader stage 16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures and 12 uniform buffers of at most 65,536 bytes each. It also guarantees a render pipeline 16 vertex attribute locations. A browser may offer more, but the player asks for no more than these defaults, so every pass must fit them on every device. This page lists what each pass that shades light binds and where the headroom is.
 
-`crates/player/tests/binding_budget.rs` links each pass's shader as the player does and lets naga list what every entry point reads. Run it with `-- --nocapture` to print the full table. The test fails if any entry point exceeds a portable limit, if a forward surface shader samples more than 13 textures with every material feature on (3 free after volumetric cloud shadows take one freed slot; 14 with live RTT `@52`/`@53` linked), if transparent glass or `vis_resolve` samples more than 15 (16 with live RTT linked), if `compose_lit` exceeds 14 sampled textures, if `ssgi_half` uses storage buffers or more than 5 sampled textures, if any cloud compute pass uses storage buffers or more than 8 sampled textures, or if any uniform binding is more than three quarters full.
+`crates/render/tests/binding_budget.rs` links each pass's shader as the player does and lets naga list what every entry point reads. Run it with `-- --nocapture` to print the full table. The test fails if any entry point exceeds a portable limit, if a forward surface shader samples more than 13 textures with every material feature on (3 free after volumetric cloud shadows take one freed slot; 14 with live RTT `@52`/`@53` linked), if transparent glass or `vis_resolve` samples more than 15 (16 with live RTT linked), if `compose_lit` exceeds 14 sampled textures, if `ssgi_half` uses storage buffers or more than 5 sampled textures, if any cloud compute pass uses storage buffers or more than 8 sampled textures, or if any uniform binding is more than three quarters full.
 
 ```
-cargo test --locked -p player --test binding_budget -- --nocapture
+cargo test --locked -p render --test binding_budget -- --nocapture
 ```
 
 ## Counts
@@ -128,11 +128,11 @@ Model per-instance payloads (176 bytes: current and previous affine rows, tint, 
 | Scenery and figures | 0–5 | 6–10 | 11 of 16 |
 | Far field | 0–2 | 2–4 | 5 of 16 |
 
-The `visual` entry point keeps a single 4-byte `u32` identity instance-ID stream at `@location(6)` (sliced per placement in `Cuts::draw`) so indirect cluster draws stay 100% portable without requiring WebGPU's optional `INDIRECT_FIRST_INSTANCE` feature and without duplicating pipelines. `visual_depth`, `visual_near`, and `visual_far` never run indirect cluster cuts and index `model_instances` directly via `@builtin(instance_index)` (6/16 locations). Every model vertex stage binds 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`), and rendered values are bit-for-bit identical. `crates/player/tests/binding_budget.rs::vertex_attribute_locations_and_visbuffer_budgets_hold` enforces these counts via Naga.
+The `visual` entry point keeps a single 4-byte `u32` identity instance-ID stream at `@location(6)` (sliced per placement in `Cuts::draw`) so indirect cluster draws stay 100% portable without requiring WebGPU's optional `INDIRECT_FIRST_INSTANCE` feature and without duplicating pipelines. `visual_depth`, `visual_near`, and `visual_far` never run indirect cluster cuts and index `model_instances` directly via `@builtin(instance_index)` (6/16 locations). Every model vertex stage binds 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`), and rendered values are bit-for-bit identical. `crates/render/tests/binding_budget.rs::vertex_attribute_locations_and_visbuffer_budgets_hold` enforces these counts via Naga.
 
 ## Visibility buffer & compute rasterizer budget
 
-Small and sub-pixel clustered opaque model patches route through a portable lock-free Reverse-Z Visibility Buffer (`crates/player/src/visbuffer.rs`, `crates/player/src/shaders/vis_raster.wgsl`, and `main.wgsl::vis_resolve`):
+Small and sub-pixel clustered opaque model patches route through a portable lock-free Reverse-Z Visibility Buffer (`crates/render/src/visbuffer.rs`, `crates/render/src/shaders/vis_raster.wgsl`, and `main.wgsl::vis_resolve`):
 
 - **Zero 64-bit atomics, zero spinlocks:** uses portable WGSL `atomic<u32>` only. Reverse-Z depths in `(0.0, 1.0]` preserve IEEE-754 order as unsigned `u32` integers under `atomicMax`.
 - **Two-stage compute raster + unpack keeps every stage inside WebGPU limits:** `refinement.wgsl::pack_cut` packs indirect dispatch arguments, atomic count, and `SwCluster` entries into a single `SwQueue` buffer at `@binding(13)` (8/8 storage buffers). `vis_raster_depth` (6/8 storage), `vis_raster_payload` (7/8 storage), and `vis_unpack` (7/8 storage, 2/4 `rgba32uint` storage textures) run in separate compute passes for guaranteed cross-pass visibility on Metal, Vulkan, and DX12.

@@ -77,7 +77,7 @@ const results={profile,set,frames,repeat,burst,viewport:[width,height],
 function others(){
   return execSync('ps -Ao pid=,ppid=,command=',{encoding:'utf8'}).split('\n').map(l=>l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean)
     .filter(m=>+m[1]!==process.pid&&+m[2]!==process.pid)
-    .map(m=>m[3]).filter(c=>/node\s+\S*tests\/\S+\.mjs|psychoengine-player|cargo test.*-p player/.test(c)&&!/cluster-measure\.mjs|^(grep|ps)\s/.test(c))
+    .map(m=>m[3]).filter(c=>/node\s+\S*tests\/\S+\.mjs|psychoengine-player|cargo test.*-p (?:player|render)/.test(c)&&!/cluster-measure\.mjs|^(grep|ps)\s/.test(c))
     .map(c=>c.slice(0,120))
 }
 async function quiet(){

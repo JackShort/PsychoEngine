@@ -139,7 +139,7 @@ macOS reports the headroom the display has now, and it climbs once a window pres
 
 ```sh
 cargo test --locked -p world grading
-cargo test --locked -p player --lib output
+cargo test --locked -p render --lib output
 node --test tests/unit/support.test.mjs
 python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
 node tests/e2e/hdr-output.mjs target/grade-study

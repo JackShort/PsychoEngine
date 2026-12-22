@@ -75,5 +75,5 @@ cargo test --locked -p world --lib network_view
 cargo test --locked -p engine --lib network::mesh
 cargo test --locked -p engine --lib network::relevancy
 cargo test --locked -p engine --lib network::room
-cargo test --locked -p engine --test mesh_soak -- --nocapture
+cargo test --locked -p pe --test mesh_soak -- --nocapture
 ```

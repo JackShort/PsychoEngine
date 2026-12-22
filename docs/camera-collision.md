@@ -80,7 +80,7 @@ The worker's `cpuMs` measures wall time for the controller call, including the J
 
 ## Repeatable checks
 
-Run `node --test tests/unit/camera-collision.test.mjs` for the worker lifecycle. Run `cargo test -p player -p world --features world/compiler --lib camera_arm` for contacts, capture limits, validation, projection and replay.
+Run `node --test tests/unit/camera-collision.test.mjs` for the worker lifecycle. Run `cargo test -p render -p world --features world/compiler --lib camera_arm` for contacts, capture limits, validation, projection and replay.
 
 Use `node tests/camera_collision.mjs GAME_ROOT PLAN.json NEW_OUTPUT standard` and repeat with `compact` in a different output directory. The game root contains the export manifest. Supply an optional recording string in `record` and a list of camera requests. The following format uses illustrative tags. Choose the build ID and object IDs from the actual export.
 

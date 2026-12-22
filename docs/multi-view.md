@@ -258,7 +258,7 @@ Run these from the repository root. `./scripts/with-env` finds the local Node, P
 ```bash
 ./scripts/with-env cargo test --locked -p world --lib arcade::
 ./scripts/with-env cargo test --locked -p interface --features compiler
-./scripts/with-env cargo test --locked -p player --lib -- lens stereo ui
+./scripts/with-env cargo test --locked -p render --lib -- lens stereo ui
 ./scripts/with-env node --test tests/unit/pads.test.mjs tests/unit/xr.test.mjs
 ```
 

@@ -213,12 +213,12 @@ A decal's texture is one surface stretched across its box: there is no tiling, a
 ## Verification
 
 ```sh
-cargo test --locked -p player quality
-cargo test --locked -p player clusters
-cargo test --locked -p player cascades
-cargo test --locked -p player decals
-cargo test --locked -p player --test material_detail
-cargo test --locked -p player --test wgsl
+cargo test --locked -p render quality
+cargo test --locked -p render clusters
+cargo test --locked -p render cascades
+cargo test --locked -p render decals
+cargo test --locked -p render --test material_detail
+cargo test --locked -p render --test wgsl
 python3 scripts/author.py tests/fixtures/lighting-depth.psy --out target/lighting-depth
 node tests/e2e/lighting-depth.mjs target/lighting-depth
 ```

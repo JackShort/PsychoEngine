@@ -87,10 +87,10 @@ The key spot's tile was 1024 texels at this view, against the earlier 256. The e
 
 Diffuse light from a rectangle is the exact irradiance of its polygon, clipped to the receiver's horizon. Light from a tube is the exact line integral of its axis.
 
-Highlights integrate the engine's own specular lobe over the source as a linearly transformed cosine (Heitz et al. 2016). A table of 24 × 24 cells, roughness against view angle, holds the transform, the lobe's reflectance, the part of it that Schlick's Fresnel term weights, and the reflectance under the lobe's clamp. [`fit_area_lobe`](../crates/player/examples/fit_area_lobe.rs) fits the table to `specular()` in `main.wgsl`, capped peak included. Run it again whenever that function changes:
+Highlights integrate the engine's own specular lobe over the source as a linearly transformed cosine (Heitz et al. 2016). A table of 24 × 24 cells, roughness against view angle, holds the transform, the lobe's reflectance, the part of it that Schlick's Fresnel term weights, and the reflectance under the lobe's clamp. [`fit_area_lobe`](../crates/render/examples/fit_area_lobe.rs) fits the table to `specular()` in `main.wgsl`, capped peak included. Run it again whenever that function changes:
 
 ```sh
-cargo run --release -p player --example fit_area_lobe > crates/player/src/area_lobe_table.rs
+cargo run --release -p render --example fit_area_lobe > crates/render/src/area_lobe_table.rs
 ```
 
 The table is stored as half floats in the lamp tables, a uniform at binding 46 that is written once and also holds the light profile gains. It adds no texture. The tables take 9,344 bytes and the shadow view book 44,032, each under three quarters of a uniform binding's 65,536 bytes: see [binding budget](binding-budget.md).
@@ -175,9 +175,9 @@ The local depth fixture took 67.2 MiB and 16.5 MiB in every view when the atlas 
 ## Verification
 
 ```sh
-cargo test --locked -p player shadows
-cargo test --locked -p player quality
-cargo test --locked -p player --test wgsl
+cargo test --locked -p render shadows
+cargo test --locked -p render quality
+cargo test --locked -p render --test wgsl
 cargo test --locked -p world illumination
 cargo test --locked -p art scene
 python3 scripts/author.py tests/fixtures/shadows.psy --out target/shadow-study --browser

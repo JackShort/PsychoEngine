@@ -184,7 +184,7 @@ Each frame the GPU poses those node boxes and root floor bounds directly from th
 
 ## Visibility buffer & compute software rasterizer
 
-Small and sub-pixel opaque clustered model patches (`Program::Plain`, non-masked, without morphs or bound deformations) bypass hardware 2 × 2 quad overshading by routing through a portable, lock-free Reverse-Z compute Visibility Buffer (`crates/player/src/visbuffer.rs`, `crates/player/src/shaders/vis_raster.wgsl`, and `main.wgsl::vis_resolve`):
+Small and sub-pixel opaque clustered model patches (`Program::Plain`, non-masked, without morphs or bound deformations) bypass hardware 2 × 2 quad overshading by routing through a portable, lock-free Reverse-Z compute Visibility Buffer (`crates/render/src/visbuffer.rs`, `crates/render/src/shaders/vis_raster.wgsl`, and `main.wgsl::vis_resolve`):
 
 1. **Classification (`refinement.wgsl::assess` & `rank_cut`):** Each visible cluster estimates its conservative projected screen diameter `ext_px` and average triangle edge `tri_px = ext_px / sqrt(tris)`. Eligible non-fallback (`parent`/`leaf`) clusters with `ext_px <= 64 px`, `tri_px <= 4 px`, and `tris <= 512` receive the `SW_RASTER` flag. Foliage and cutout clusters with `tri_px <= 6 px` also record `FOLIAGE_DENSE` telemetry (matched at cook time by `art::refinement::builder::ClusterDensity`). `rank_cut` excludes SW clusters from hardware `compacted` counts while preserving apex/shed fallback semantics; `pack_cut` appends SW clusters to `SwQueue` (`@binding(13)`), keeping `pack_cut` at 8/8 storage buffers.
 2. **Lock-free 2-pass Reverse-Z compute rasterizer (`vis_raster.wgsl`):** Uses portable `atomic<u32>` only (no 64-bit atomics, no spinlocks):
@@ -339,7 +339,7 @@ Run from the engine directory with a current release host and web client. Select
 
 ```sh
 cargo test --locked -p art --features cook
-cargo test --locked -p player
+cargo test --locked -p render
 cargo test --locked -p engine diagnostics
 python3 tests/e2e/clustered_geometry.py --out target/relief-check --agent --conventional
 python3 tests/e2e/clustered_geometry.py --out target/relief-check --compact

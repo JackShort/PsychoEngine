@@ -140,7 +140,7 @@ Use a matching browser player and CLI build. The browser harness needs Node, Pla
 
 ```sh
 cargo test --locked -p engine diagnostics
-cargo test --locked -p player --test diagnostics
+cargo test --locked -p render --test diagnostics
 python3 tests/plugins/visual_diagnostics.py --engine target/release/engine --out target/inspection-check
 ```
 

@@ -96,7 +96,7 @@ The caller flow over a real Unix socket, against a built CLI. It builds a web ga
 
 ```sh
 ./scripts/with-env scripts/wasm.sh web
-./scripts/with-env cargo build --locked --release -p engine
+./scripts/with-env cargo build --locked --release -p pe
 ./scripts/with-env python3 tests/e2e/agent.py --socket --engine target/release/engine
 ```
 

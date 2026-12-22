@@ -1,6 +1,6 @@
 // Device state belongs to this page. The simulation receives only normalized
 // action names and levels. The rules that turn devices into those levels are
-// the player's own Rust (crates/player/src/input.rs), which the desktop player
+// the player's own Rust (crates/render/src/input.rs), which the desktop player
 // uses too. This module reads the browser's devices and passes them on.
 let player
 // Use an instance of the player module that this page already has.

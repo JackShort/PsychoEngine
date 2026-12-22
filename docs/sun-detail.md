@@ -48,8 +48,8 @@ In the fixture's one-wall scene on an Apple M3 Max, the median reading was 0.13 
 ## Verification
 
 ```bash
-cargo test --locked -p player cascades
-cargo test --locked -p player quality
+cargo test --locked -p render cascades
+cargo test --locked -p render quality
 python3 scripts/author.py tests/fixtures/sun-detail.psy --out target/sun-detail --browser
 node tests/e2e/sun-detail.mjs target/sun-detail
 ```

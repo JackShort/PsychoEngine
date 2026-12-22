@@ -413,8 +413,8 @@ Before the projection fix, two frames of a stationary ticket in build `000d2f8af
 
 ```sh
 cargo test --offline -p interface --features compiler --lib
-cargo test --offline -p player --test portable_ui
-cargo test --offline -p player --lib input::
+cargo test --offline -p render --test portable_ui
+cargo test --offline -p render --lib input::
 ```
 
 Use a fresh output folder and the local Chromium environment. The first public workflow creates [Folio](../tests/fixtures/folio.ui/game.jsx) from the blank template. It exercises the animated menu, keyboard focus, virtual inventory, drag and drop, dialogue, HUD, deterministic replay, live edits and rollback. The second runs [a Psychoscript program](../tests/fixtures/panel-check.psy) on a private branch. It lowers JSX, tests and restores a headless projected click, seals the edit and exercises a standalone WebGPU export with touch, text composition and assistive activation. The final command independently checks the recorded results. See [the planar renderer](planar.md) for UI-only projects and batched 2D worlds.

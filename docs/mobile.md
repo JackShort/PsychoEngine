@@ -219,7 +219,7 @@ No journey or portable game has been exported from this tree, because exporting 
 cargo test -p art --lib material::
 scripts/with-env scripts/wasm.sh web
 TEXTURE_DUMP=$PWD/target/texture-compression cargo test -p art --lib hardware_dump -- --ignored --nocapture
-cargo test -p player --lib tier::
+cargo test -p render --lib tier::
 scripts/with-env node --test tests/unit/resolution.mjs tests/unit/embed.test.mjs tests/unit/support.test.mjs
 ```
 

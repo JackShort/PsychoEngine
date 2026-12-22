@@ -196,9 +196,9 @@ A film finds the tiles of each exposure first. The worker draws every shutter sa
 ```sh
 cargo test --locked -p art material::tiled
 cargo test --locked -p engine virtual_
-cargo test --locked -p player --lib materials::tiles
-cargo test --locked -p player --test material_detail
-cargo test --locked -p player --lib tile_feedback
+cargo test --locked -p render --lib materials::tiles
+cargo test --locked -p render --test material_detail
+cargo test --locked -p render --lib tile_feedback
 node --test tests/unit/virtual-pages.test.mjs
 python3 -B tests/e2e/virtual_texturing.py
 python3 -B tests/e2e/virtual_texturing.py --desktop

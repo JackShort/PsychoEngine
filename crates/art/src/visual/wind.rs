@@ -56,7 +56,7 @@ impl Wind {
     }
 
     /// Decode packed bits from `ModelInstance.refs.z` (`meta[2]`), mirroring
-    /// `model_wind` in `crates/player/src/shaders/main.wgsl`.
+    /// `model_wind` in `crates/render/src/shaders/main.wgsl`.
     pub fn unpack(refs_z: u32) -> Option<Self> {
         let fam = (refs_z >> 8) & 7;
         if fam != 0 && fam != 6 {
@@ -121,7 +121,7 @@ pub fn effective_wind(weather_wind: f32) -> f32 {
     }
 }
 
-/// Reference CPU displacement matching `model_wind` in `crates/player/src/shaders/main.wgsl`.
+/// Reference CPU displacement matching `model_wind` in `crates/render/src/shaders/main.wgsl`.
 pub fn displace(
     rest_p: Vec3,
     root: Vec3,
