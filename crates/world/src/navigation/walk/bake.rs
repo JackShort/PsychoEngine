@@ -751,6 +751,29 @@ impl Context<'_> {
                 // An upright capsule touches an inclined plane at an offset
                 // from its centre line. Keep the floor coordinate at the foot.
                 at[1] += p.radius * (1. / normal[1] - 1.);
+                // A rounded foot may be held above this plane by the corner
+                // of an adjacent tread. Record the walkable contact height so
+                // the step budget is checked against the actual rise, including
+                // on a sideways approach. Do not lift into a wall or ceiling.
+                let lift = p.step_height.min(p.height - 2. * p.radius);
+                if !self.empty && normal[1] >= 0.99999 && lift > 0.004 {
+                    let foot = PhysicsQuery::Sweep {
+                        shape: Shape::Sphere { radius: p.radius },
+                        translation: [x, at[1] + p.radius + lift, z],
+                        rotation: UNIT,
+                        // End just above the sampled plane to cull ordinary
+                        // flat floor triangles in the broad phase.
+                        displacement: [0., 0.003 - lift, 0.],
+                        filter: p.filter(None),
+                    };
+                    if let Some(h) = self.index.query(t, &foot)?.first()
+                        && h.normal[1] + 0.0001 >= floor_y
+                        && h.distance > 0.
+                        && lift - h.distance > 0.004
+                    {
+                        at[1] += lift - h.distance;
+                    }
+                }
                 if !self.empty
                     && let Some(h) = blocked(self.index, t, p, at, at, None)?
                 {

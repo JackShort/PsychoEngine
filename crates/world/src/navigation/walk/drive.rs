@@ -622,6 +622,57 @@ impl Agent {
         self.steer.free = false;
         let actor = v.actor.as_deref().unwrap();
         let at = v.profile().check_actor(v.physics, actor)?;
+        // If a lateral move contacts an unwalkable rounded edge without
+        // support, horizontal motion alone can neither step nor slide down
+        // it. Settle under gravity only over a verified short landing.
+        if self.track.phase == Phase::Ground && v.profile().medium.is_walk() {
+            let pose = v.physics.pose(actor).unwrap();
+            let p = v.profile();
+            if !pose.grounded
+                && p.step_height > 0.
+                && (self.track.hop > 0
+                    || pose.movement.as_ref().is_some_and(|m| {
+                        m.blocked
+                            && m.hits
+                                .iter()
+                                .any(|h| h.normal[1] > 0. && h.normal[1] < p.floor_normal())
+                    }))
+            {
+                let mut filter = p.filter(Some(actor));
+                filter.terrain = p.terrain;
+                let query = PhysicsQuery::Ray {
+                    origin: at,
+                    direction: [0., -1., 0.],
+                    distance: p.step_height,
+                    filter,
+                };
+                if let Some(h) = v.physics.query(v.terrain, &query)?.first()
+                    && h.normal[1] >= p.floor_normal()
+                    && h.distance > 0.
+                    && (h.id == GROUND_ID
+                        || v.physics
+                            .body(&h.id)
+                            .is_some_and(|b| b.kind == BodyKind::Static))
+                {
+                    if self.track.hop == 0 {
+                        self.invalidate(Block::new("supportLost", None, None));
+                        self.track.next = None;
+                        self.track.expansions = 0;
+                        self.track.status = "falling".into();
+                    }
+                    self.last = at;
+                    self.track.hop += 1;
+                    if self.track.hop > crate::HZ as u16 {
+                        self.fail(Block::new("startBlocked", None, None));
+                        return Ok(p.controller([0.; 3]));
+                    }
+                    let mut fall = hop::fall(p, self.track.hop as u32);
+                    fall.displacement[1] = fall.displacement[1].max(-h.distance);
+                    return Ok(fall);
+                }
+            }
+            self.track.hop = 0;
+        }
         if self.track.phase == Phase::Fall {
             self.last = at;
             self.track.expansions = 0;

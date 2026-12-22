@@ -77,7 +77,12 @@ impl Context<'_> {
         let dy = (a.at[1] - b.at[1]).abs();
         if dy > p.step_height + 0.004 {
             let n = p.floor_normal();
-            if a.normal[1] >= 0.99999 && b.normal[1] >= 0.99999
+            // A slight grade next to a level tread cannot justify a jump.
+            // Give the inclined side its full projected run, then require
+            // the remaining discontinuity to fit the step budget.
+            if (a.normal[1] >= 0.99999 || b.normal[1] >= 0.99999)
+                && (height(a, b.at[0], b.at[2]) - b.at[1]).abs() > p.step_height + 0.004
+                && (height(b, a.at[0], a.at[2]) - a.at[1]).abs() > p.step_height + 0.004
                 || dy * n > dist(a.at, b.at) * (1. - n * n).sqrt() + 0.003
             {
                 return Ok(false);

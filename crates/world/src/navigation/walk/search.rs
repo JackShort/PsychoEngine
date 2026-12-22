@@ -203,6 +203,88 @@ impl Search {
         let leave = cross::Leaving { toward, open, half, best: None };
         Self::begin(v, from, None, Some(leave))
     }
+    // Near the side of a riser a grounded body and an elevated sample
+    // can share a grid column. Rejoin the nearest continuous floor in the
+    // direction of the body, only if the actual capsule can get there
+    // without crossing a gap, a wall or a reserved portal.
+    fn recover_start(v: &View<'_>, from: Point, start: Cell) -> Result<Option<Cell>> {
+        let p = v.profile();
+        let cell = &v.layer.spans[start as usize];
+        let mut filter = p.filter(v.actor.as_deref());
+        filter.terrain = p.terrain;
+        // Like the ordinary corridor tests, let local avoidance resolve
+        // other moving agents. A body in motion is never a floor sample.
+        filter.limit = v.physics.len() + 1;
+        let fixed = |h: &Hit| {
+            h.id == GROUND_ID
+                || v.physics
+                    .body(&h.id)
+                    .is_some_and(|b| b.kind == BodyKind::Static)
+        };
+        let mut best = None::<(f32, Cell)>;
+        for (x, z) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let Some(column) = v.layer.grid.offset(cell.column, x, z) else {
+                continue;
+            };
+            for &n in v.layer.columns[column].iter() {
+                let next = v.at(n);
+                let distance = dist(from, next);
+                // Compare the source with the supporting plane at that point,
+                // rather than requiring a level landing on a continuous grade.
+                let normal = Vec3::from(v.layer.spans[n as usize].normal);
+                let delta = Vec3::from(next) - Vec3::from(from);
+                if delta.dot(normal).abs() > 0.004 * normal.y
+                    || distance >= dist(cell.at, next)
+                    || best.is_some_and(|b| (distance, n) >= b)
+                    || v.mesh
+                        .config
+                        .links
+                        .iter()
+                        .any(|l| !l.kind.hop() && l.crosses(from, next, p.radius))
+                {
+                    continue;
+                }
+                let query = PhysicsQuery::Sweep {
+                    shape: Shape::Capsule {
+                        radius: p.radius,
+                        half_height: p.height * 0.5 - p.radius,
+                    },
+                    translation: [from[0], from[1] + p.height * 0.5 + 0.003, from[2]],
+                    rotation: UNIT,
+                    displacement: delta.to_array(),
+                    filter: filter.clone(),
+                };
+                if v.physics.query(v.terrain, &query)?.iter().any(fixed) || v.wedged(from, next)? {
+                    continue;
+                }
+                let samples = (distance / 0.32).ceil().clamp(2., 20.) as usize;
+                let offset = p.radius * (1. / normal.y - 1.);
+                let mut supported = true;
+                for i in 1..samples {
+                    let point = Vec3::from(from).lerp(Vec3::from(next), i as f32 / samples as f32);
+                    let ray = PhysicsQuery::Ray {
+                        origin: [point.x, point.y + 0.01 - offset, point.z],
+                        direction: [0., -1., 0.],
+                        distance: 0.02,
+                        filter: filter.clone(),
+                    };
+                    if v.physics
+                        .query(v.terrain, &ray)?
+                        .into_iter()
+                        .find(fixed)
+                        .is_none_or(|h| h.normal[1] < p.floor_normal())
+                    {
+                        supported = false;
+                        break;
+                    }
+                }
+                if supported {
+                    best = Some((distance, n))
+                }
+            }
+        }
+        Ok(best.map(|(_, n)| n))
+    }
     fn begin(
         v: &View<'_>,
         from: Point,
@@ -213,6 +295,17 @@ impl Search {
             return Ok(Err(Block::new("startOffMesh", None, None)));
         };
         let mut stood = None;
+        if v.actor.is_some()
+            && v.profile().medium.is_walk()
+            && v.layer.spans[start as usize].normal[1] >= 0.99999
+            && v.at(start)[1] > from[1] + v.profile().step_height + 0.004
+        {
+            let Some(next) = Self::recover_start(v, from, start)? else {
+                return Ok(Err(Block::new("startBlocked", None, None)));
+            };
+            stood = Some(start);
+            start = next;
+        }
         let end = match to {
             Some(to) => match v.layer.pick(to) {
                 Some(end) => Some(end),
