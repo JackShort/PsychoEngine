@@ -195,6 +195,7 @@ mod tests {
                     vertex: 0,
                     vertices: 2,
                     scales: vec![0.007],
+                    blocks: vec![],
                 }),
                 ..Default::default()
             },

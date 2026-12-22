@@ -154,6 +154,7 @@ impl RawPiece {
             vertices: self.vertices.len() as u32,
             first: stream.deltas.len() as u32,
             scales: Vec::with_capacity(self.targets.len()),
+            blocks: vec![],
         };
         stream.deltas.reserve(self.target_count());
         for shape in &self.targets {
