@@ -33,7 +33,9 @@ pub fn words(mesh_id: &str) -> Result<[u32; 8]> {
 
 fn check_sizes(rig_bytes: usize, keys_bytes: usize) -> Result<()> {
     if rig_bytes > MAX_RIG_BYTES || keys_bytes > MAX_KEYS_BYTES {
-        return Err("pose binding exceeds 2 MiB rig or 12 MiB animation key budget".into());
+        return Err(format!(
+            "pose binding exceeds {MAX_RIG_BYTES} bytes of rig or {MAX_KEYS_BYTES} bytes of animation keys"
+        ));
     }
     Ok(())
 }
@@ -68,7 +70,7 @@ pub(super) fn blob(v: &Value, name: &str, max: usize, total: &mut usize) -> Resu
         .as_str()
         .ok_or_else(|| format!("pose binding needs {name}"))?;
     if text.len() > max.div_ceil(3) * 4 || text.len() > MAX_TOTAL_BYTES.saturating_sub(*total) {
-        return Err("pose binding exceeds per-model or 24 MiB scene budget".into());
+        return Err(format!("pose binding {name} exceeds {max} bytes, or {MAX_TOTAL_BYTES} bytes in the scene"));
     }
     *total += text.len();
     let decoded = STANDARD

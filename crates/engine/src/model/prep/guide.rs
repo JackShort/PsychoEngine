@@ -149,7 +149,7 @@ pub fn schema(name: &str, root: &mut Value) {
             "description":"models.prepare dryRun only on an existing rigid model. Give coarseTriangles as a hard cap. Compares conventional startup to fine geometry and measures seam-preserving area and face allocations. Read details.lodAdvice. When recommended, use recommendation.settings unchanged with the same source and base in a separate models.prepare. No asset changes during advice.",
             "required":["maxStreamBytes","maxAddedStretch","maxSilhouetteError"],
             "properties":{
-                "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824,"description":"Raw startup mesh stream, including the header. Check the final compressed export separately."},
+                "maxStreamBytes":{"type":"integer","minimum":1,"maximum":super::lod::MAX_BYTES,"description":"Raw startup mesh stream, including the header. Check the final compressed export separately."},
                 "maxAddedStretch":{"type":"number","minimum":0,"maximum":1,"description":"Allowed increase in severe UV distortion above the source per textured section, weighted by fine surface area."},
                 "maxSilhouetteError":{"type":"number","minimum":0,"maximum":1,"description":"One minus mask intersection over union, four bind views."},
                 "minMaterialContinuity":{"type":"number","minimum":0,"maximum":1},
@@ -162,12 +162,13 @@ pub fn schema(name: &str, root: &mut Value) {
                 "sourceDigest":{"type":"string","description":"Pinned asset digest."},
                 "sourceRecord":{"type":"string","description":"Optional exact metadata and grant pin from lodAdvice."},
                 "expectedDigest":{"type":"string","description":"Refuse publication unless the cooked payload matches the preview."},
-                "targets":{"type":"array","minItems":1,"maxItems":8192,"items":{"type":"integer","minimum":1,"maximum":500000}},
-                "maxStreamBytes":{"type":"integer","minimum":1,"maximum":25165824}
+                "targets":{"type":"array","minItems":1,"maxItems":super::super::MAX_PARTS,"items":{"type":"integer","minimum":1,"maximum":500000}},
+                "maxStreamBytes":{"type":"integer","minimum":1,"maximum":super::lod::MAX_BYTES}
             }},
         "clustered":{"description":"Off unless asked. True or sizes build a cluster hierarchy at cook time; \"auto\" enables clustering at build time when the model (>= 65,536 triangles) and scene (>= 262,144 dense triangles) meet clusterAdvice thresholds; omitted or false keeps conventional levels. geometry.visuals.clusterAdvice in the renderer report says whether each conventional model would likely pay.",
             "oneOf":[{"type":"boolean"},{"const":"auto"},super::refinement::options()]},
         "liveCloth":live_cloth(),
+        "liveGroom":live_groom(),
         "threshold":{"type":"integer","minimum":1,"maximum":8192,"default":112,"description":"Projected diameter in pixels for fine geometry."},
         "mergeStatic":{"type":"boolean","default":true,"description":"Merge rigid static primitives by material and deduplicate exact-attribute vertices. Large conventional opaque pieces (> 32 m, >= 4,096 triangles) are automatically split into spatially tight chunks with shared vertices so frustum and shadow culling remain effective."},
         "morphs":{"type":"boolean","default":true,"description":"Keep blend shapes, rest weights and weight animation tracks on both levels. False uses the unmodified base mesh."},
@@ -196,12 +197,33 @@ fn live_cloth() -> Value {
             "friction":range(0.,1.,0.35),"thickness":range(0.,0.25,0.004),
             "substeps":count,"iterations":count,
             "maxStretchRatio":{"type":"number","exclusiveMinimum":1,"exclusiveMaximum":10,"description":"Edges stretched past this ratio tear. Omit for cloth that never tears."},
-            "colliders":{"type":"array","maxItems":8,"items":{"oneOf":[
-                {"type":"object","additionalProperties":false,"required":["a","b","radius"],
-                    "properties":{"a":xyz,"b":xyz,"radius":{"type":"number","exclusiveMinimum":0.0001}}},
-                {"type":"object","additionalProperties":false,"required":["center","radius"],
-                    "properties":{"center":xyz,"radius":{"type":"number","exclusiveMinimum":0.0001}}}]}}
+            "colliders":colliders()
         }}]})
+}
+
+fn live_groom() -> Value {
+    let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let range = |low: f64, high: f64, default: f64| json!({"type":"number","minimum":low,"maximum":high,"default":default});
+    let mut gravity = xyz.clone();
+    gravity["default"] = json!([0, -9.81, 0]);
+    json!({"type":"object","additionalProperties":false,
+        "description":"How hair strands move while the game runs. They always move, so omit this for the defaults. gravity and wind use world axes, colliders use fitted model metres and replace the skull that is fitted when there are none.",
+        "properties":{
+            "gravity":gravity,"wind":xyz,
+            "drag":range(0.,8.,0.4),"damping":range(0.,20.,3.2),"friction":range(0.,1.,0.3),"thickness":range(0.,0.25,0.005),
+            "ftlDamping":range(0.,0.95,0.6),"inertia":range(0.,1.,0.85),
+            "maxHeadStep":{"type":"number","minimum":0.05,"maximum":20,"default":1.5,"description":"The hair starts again from rest when the head moves further than this many metres in one frame."},
+            "substeps":{"type":"integer","minimum":1,"maximum":12,"default":3},
+            "colliders":colliders()
+        }})
+}
+
+fn colliders() -> Value {
+    let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let radius = json!({"type":"number","exclusiveMinimum":0.0001});
+    json!({"type":"array","maxItems":8,"items":{"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["a","b","radius"],"properties":{"a":xyz,"b":xyz,"radius":radius}},
+        {"type":"object","additionalProperties":false,"required":["center","radius"],"properties":{"center":xyz,"radius":radius}}]}})
 }
 
 fn movement() -> Value {

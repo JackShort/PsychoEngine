@@ -17,7 +17,7 @@ return preview.details.lodAdvice
 
 | Field in limits | Meaning |
 |---|---|
-| `maxStreamBytes` | Raw startup geometry including its stream header, between 1 and 25,165,824 bytes |
+| `maxStreamBytes` | Raw startup geometry including its stream header, between 1 byte and 1 GiB |
 | `maxAddedStretch` | Maximum increase in severe UV area, a fraction from 0 to 1 |
 | `maxSilhouetteError` | Maximum mismatch against fine masks, a fraction from 0 to 1 |
 | `minMaterialContinuity` | Optional minimum of one minus matching-pixel linear RGB error |

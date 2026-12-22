@@ -955,6 +955,12 @@ mod tests{
         for key in ["gravity","wind","drag","lift","damping","stretchCompliance","shearCompliance","bendCompliance","friction","thickness","substeps","iterations","maxStretchRatio","colliders"]{
             assert!(cloth[1]["properties"][key].is_object(),"{key}");
         }
+        let hair=&d["inputSchema"]["properties"]["settings"]["properties"]["liveGroom"];
+        for key in ["gravity","wind","drag","damping","friction","thickness","ftlDamping","inertia","maxHeadStep","substeps","colliders"]{
+            assert!(hair["properties"][key].is_object(),"{key}");
+        }
+        let limit=|name:&str|d["inputSchema"]["properties"]["settings"]["properties"][name]["properties"]["maxStreamBytes"]["maximum"].clone();
+        assert_eq!((limit("lodAdvice"),limit("coarseAllocation")),(json!(1u64<<30),json!(1u64<<30)));
     }
     #[test]
     fn search_surfaces_rollback_reload_timeline_and_interchange(){
