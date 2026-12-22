@@ -1,5 +1,5 @@
 //! Controllers: buttons, sticks, local seats and rumble.
-use super::{ActionQueue, Binding, Controls, Host, Levels, Order, clamp, round, round3};
+use super::{ActionQueue, Binding, Controls, Levels, Order, clamp, round, round3};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -212,10 +212,12 @@ struct Slot {
 /// pads needs no menu. With several seats a controller claims one on its
 /// first press and keeps it. A seat stays reserved for its controller across
 /// an unplug, and only a different controller pressing with no free seat
-/// takes it.
+/// takes it. Controllers with the same name cannot be told apart, so the first
+/// to return gets the seat that was left first.
 pub struct PadHub {
-    host: Host,
+    order: Order,
     slots: Vec<Slot>,
+    /// Seats kept for controllers that left, the longest wait first.
     reserved: Vec<(usize, String)>,
     suffixes: Vec<String>,
     changes: VecDeque<Value>,
@@ -227,9 +229,9 @@ pub struct PadHub {
     batch: RumbleBatch,
 }
 impl PadHub {
-    pub fn new(host: Host) -> Self {
+    pub fn new(order: Order) -> Self {
         Self {
-            host,
+            order,
             slots: vec![],
             reserved: vec![],
             suffixes: vec![String::new()],
@@ -253,11 +255,10 @@ impl PadHub {
             return;
         }
         for slot in &mut self.slots {
-            slot.adapter.detach(queue, self.host.order);
+            slot.adapter.detach(queue, self.order);
         }
-        if self.host.seat_change_stops_rumble {
-            self.stop();
-        }
+        // An effect was meant for a seat that may now be someone else's.
+        self.stop();
         self.suffixes = list;
         self.reserved.clear();
         let seat = (self.seats() == 1).then_some(0);
@@ -293,11 +294,11 @@ impl PadHub {
     fn taken(&self, seat: usize) -> bool {
         self.slots.iter().any(|s| s.seat == Some(seat))
     }
-    /// Add a controller, in the host's order. The first one keeps the
+    /// Add a controller, in the player's order. The first one keeps the
     /// historical source names.
     fn connect(&mut self, pad: &Pad) -> usize {
         let source = if pad.index == 0 { "pad".into() } else { format!("pad{}.", pad.index) };
-        let at = match self.host.order {
+        let at = match self.order {
             Order::Arrival => self.slots.len(),
             Order::Index => self.slots.partition_point(|s| s.index < pad.index),
         };
@@ -336,7 +337,7 @@ impl PadHub {
         let Some(at) = self.slots.iter().position(|s| s.index == index) else { return };
         self.note("disconnect", at);
         let mut slot = self.slots.remove(at);
-        slot.adapter.detach(queue, self.host.order);
+        slot.adapter.detach(queue, self.order);
         let waiting = self.batch.pulses.len();
         self.batch.pulses.retain(|p| p.index != index);
         if self.active.remove(&index).is_some() || self.batch.pulses.len() < waiting {
@@ -347,9 +348,6 @@ impl PadHub {
             match self.reserved.iter_mut().find(|(s, _)| *s == seat) {
                 Some((_, name)) => *name = slot.name,
                 None => self.reserved.push((seat, slot.name)),
-            }
-            if self.host.order == Order::Index {
-                self.reserved.sort_by_key(|(seat, _)| *seat);
             }
         }
     }
@@ -376,7 +374,7 @@ impl PadHub {
             }
             let slot = &mut self.slots[at];
             if slot.seat.is_some() {
-                slot.adapter.poll(pad, controls, menu, self.host.order, queue, levels, routes);
+                slot.adapter.poll(pad, controls, menu, self.order, queue, levels, routes);
             }
         }
         let gone: Vec<usize> = self.slots.iter().map(|s| s.index).filter(|i| !present.contains(i)).collect();

@@ -41,7 +41,7 @@ A tick accepts up to eight requests. An unknown field, a value out of range or a
 
 Each request becomes one `haptic` event with the same fields in its detail. The request is never stored in the game state, so the state digest and a recording are identical with and without it. The event stream stays deterministic: a replay, a seek and a restore reproduce the same `haptic` events at the same ticks.
 
-The page plays an event on the controllers of the named seat. It plays only cues from live play that are at most 12 ticks old. Replays, seeks, restores, a paused or unfocused page and repeated state messages stay silent, and leaving play stops any running effect. The `haptics` platform command with `{"enabled": false}` turns rumble off for the player and stores the choice in `localStorage`.
+The page plays an event on the controllers of the named seat. It plays only cues from live play that are at most 12 ticks old. Replays, seeks, restores, a paused, hidden or unfocused player, an open modal and repeated state messages stay silent. Leaving play, opening a modal, hiding the window and changing the list of local seats stop any running effect. The `haptics` platform command with `{"enabled": false}` turns rumble off for the player and stores the choice in `localStorage`.
 
 In a network game the seat is the peer's seat number. A cue with a seat shakes the controllers of that peer only. A cue without one reaches every peer.
 

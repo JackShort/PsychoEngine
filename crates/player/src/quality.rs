@@ -932,3 +932,7 @@ mod tests {
         assert_eq!(run_present(0.5, TSR_RCAS, world::grading::Curve::Linear), run_present(0.5, 0, world::grading::Curve::Linear));
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "temporal_tests.rs"]
+mod temporal_tests;

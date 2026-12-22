@@ -52,10 +52,8 @@ function openDevices(){
   rules=input.rules;pads=new PadHub(input);haptics=new Haptics(pads)
   haptics.enabled=preference('game.input.haptics')!=='off'
 }
-// Touch look follows each finger from its own last position, so it does not
-// depend on movementX. A finger that lands on an interactive part of the
-// game's interface, such as its own on-screen buttons, does not turn the view.
-const fingers=new Map()
+// A finger that lands on an interactive part of the game's interface does not
+// turn the view.
 const onControl=(x,y)=>semantics.some(({interactive,disabled,bounds:b})=>interactive&&!disabled&&b&&
   x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
 let bindingState={mode:'default'},focused=true
@@ -186,10 +184,10 @@ function setGraphics(name,mode){
 // Drop device state and one-shot actions, but keep the interface's queued
 // records. A run boundary clears the menu queue first.
 function resetInput(){
-  rules?.reset();fingers.clear();xrInput.reset();sentControls=''
+  rules?.reset();xrInput.reset();sentControls=''
 }
 function bind(mapping){
-   controls=mapping;axes=controls.bindings;rules.bind(JSON.stringify(mapping));input.report();resetInput()
+   controls=mapping;axes=controls.bindings;if(rules.bind(JSON.stringify(mapping)))haptics.stop();input.report();resetInput()
 }
 // Keep the trusted DOM gesture on the main thread. A command returned by the
 // worker can use that activation only in the frame that routed the gesture.
@@ -645,7 +643,7 @@ function actions(){
   })
   surface.addEventListener('contextmenu',e=>e.preventDefault())
   surface.addEventListener('wheel',e=>{e.preventDefault();route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY})},{passive:false})
-  const look=(e,touch=false)=>rules.look(e.movementX,e.movementY,touch,cursor.locked)
+  const look=e=>rules.look(e.movementX,e.movementY,cursor.locked)
   // Pointer lock delivers mouse deltas even at a display boundary. Raw
   // mouse events also include every button in a chord. Never route the
   // frozen screen position into the active UI under the cursor.
@@ -666,20 +664,19 @@ function actions(){
      if(type==='pointerdown'){
        cursor.arm(e)
        try{surface.setPointerCapture(e.pointerId)}catch{}
-       if(device==='touch')fingers.set(e.pointerId,{x,y,control:onControl(x,y)})
+       if(device==='touch')rules?.land(e.pointerId,x,y,onControl(x,y))
        sound()
        // Second and third presses in place select a word and a line.
        const t=now(),again=t-press.t<450&&press.button===button&&Math.hypot(x-press.x,y-press.y)<6
        press={t,x,y,button,count:again?press.count%3+1:1}
        clicks=press.count
      }
-     const finger=device==='touch'&&fingers.get(e.pointerId)
-     if(finger&&type==='pointermove'){
-       if(!finger.control&&inGame()&&controls.look)look({movementX:x-finger.x,movementY:y-finger.y},true)
-       finger.x=x;finger.y=y
-     }else if(device!=='touch'&&type==='pointermove'&&inGame()&&controls.look)look(e)
+     if(type==='pointermove'){
+       if(device==='touch')rules?.slide(e.pointerId,x,y,inGame(),cursor.locked)
+       else if(inGame()&&controls.look)look(e)
+     }
      if(type==='pointercancel')resetInput()
-     if(type==='pointerup'){fingers.delete(e.pointerId);consumeXrGesture(e)}
+     if(type==='pointerup'){rules?.lift(e.pointerId);consumeXrGesture(e)}
      route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks},
        type==='pointerup'&&button===0?e:null)
   }
@@ -699,12 +696,13 @@ function actions(){
   addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
-     if(document.hidden){cursor.release();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
+     if(document.hidden){cursor.release();haptics?.stop();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
   })
 }
 function feedbackReceived(packet,list){
    if(!packet)return
    const priorFocus=feedback.focus
+   if(packet.modal&&!feedback.modal)haptics.stop()
    if((packet.modal&&!feedback.modal)||(packet.editing&&!feedback.editing))resetInput()
    feedback=packet
    for(const reason of packet.errors||[])sample(errors,reason,24)
@@ -800,7 +798,7 @@ function receive({data:d}){
       if(d.all)cameraArm=undefined
       audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
       audio?.events(d.events||[],hud.tick);audio?.acoustics(d.acoustics)
-      haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden,all:!!d.all});break
+      haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden&&!feedback.modal,all:!!d.all});break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
          const pace=cadence.feedback(d)
@@ -1004,7 +1002,7 @@ export function inspect(){
     ...(cameraArm&&phase!=='menu'&&{cameraArm}),
     xr:{...xr,pendingGesture:!!xrPendingGesture,diegetic:xrDiegeticAnchor,comfort:{...xrComfort},pointer:xrInput.lastPointer,...(stereo&&{session:stereo.inspect()})},
     ui:{backend:'wgpu',focus:feedback.focus,stack:feedback.stack,digest:feedback.digest,semantics},
-    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),fingers:[...fingers.values()].map(f=>({control:f.control})),padConnected:!!pads?.connected,pads:pads?.inspect(),haptics:haptics?.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input?.dropped??0,active:phase==='playing'}}
+    audio:audio?.inspect(),input:{...controls,...bindingState,cursor:cursor.read(),fingers:rules?JSON.parse(rules.inspectFingers()):[],padConnected:!!pads?.connected,pads:pads?.inspect(),haptics:haptics?.inspect(),trace:actionTrace.slice(),devices:deviceTrace.slice(),levels:lastInput,dropped:input?.dropped??0,active:phase==='playing'}}
 }
 try{
  const unsupported=webgpuIssue(surface)

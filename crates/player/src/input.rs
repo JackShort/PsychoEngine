@@ -18,29 +18,16 @@ pub use look::Motion;
 pub use menu::MenuQueue;
 pub use pads::{LOCAL_SEATS, Pad, PadHub, Pulse, RumbleBatch, radial};
 pub use queue::{ActionQueue, Binding, Change, Levels};
-use look::{Aim, LookDelta};
+use look::{Aim, Fingers, LookDelta};
 use serde_json::{Map, Value};
 
-/// Where the two players differ on purpose, or have so far. Every other rule
-/// in this module is the same for both.
-#[derive(Clone, Copy, Debug)]
-pub struct Host {
-    pub order: Order,
-    /// Whether a new list of local seats also stops running rumble.
-    pub seat_change_stops_rumble: bool,
-}
-impl Host {
-    pub const WEB: Host = Host { order: Order::Arrival, seat_change_stops_rumble: false };
-    pub const DESKTOP: Host = Host { order: Order::Index, seat_change_stops_rumble: true };
-}
-/// The order in which controllers, their reserved seats, the buttons they
-/// release and the sampled levels are listed. It decides which reserved seat
-/// one of two controllers with the same name returns to.
+/// The one rule on which the two players still differ: the order in which
+/// controllers, the buttons they release and the sampled levels are listed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Order {
-    /// First come, first listed.
+    /// First come, first listed, as the page does.
     Arrival,
-    /// By index, seat, button or name.
+    /// By index, seat, button or name, as the desktop player does.
     Index,
 }
 
@@ -122,20 +109,22 @@ pub struct PlayerInput {
     pub hub: PadHub,
     pub haptics: Haptics,
     pub menu: MenuQueue,
+    pub fingers: Fingers,
     aim: Aim,
     look_delta: LookDelta,
     levels: Levels,
     pulsed: bool,
 }
 impl PlayerInput {
-    pub fn new(host: Host) -> Self {
+    pub fn new(order: Order) -> Self {
         Self {
-            order: host.order,
+            order,
             controls: Controls::default(),
             queue: ActionQueue::default(),
-            hub: PadHub::new(host),
+            hub: PadHub::new(order),
             haptics: Haptics::default(),
             menu: MenuQueue::default(),
+            fingers: Fingers::default(),
             aim: Aim::default(),
             look_delta: LookDelta::default(),
             levels: Levels::default(),
@@ -152,6 +141,7 @@ impl PlayerInput {
     /// queued records. A run boundary clears `menu` first.
     pub fn reset(&mut self) {
         self.queue.clear();
+        self.fingers = Fingers::default();
         self.aim = Aim::default();
         self.look_delta = LookDelta::default();
         self.menu.reset();
@@ -196,6 +186,12 @@ impl PlayerInput {
             self.aim.add(dx, dy, motion == Motion::Touch, locked, &self.controls);
         }
     }
+    /// A finger moved. It turns the view only while the game is in play.
+    pub fn slide(&mut self, id: i64, at: [f64; 2], playing: bool, locked: bool) {
+        if let Some([dx, dy]) = self.fingers.slide(id, at).filter(|_| playing && self.controls.look) {
+            self.look(dx, dy, Motion::Touch, locked);
+        }
+    }
 
     /// Read the controllers. Returns the keys they send to the interface.
     pub fn poll(&mut self, pads: &[Pad], menu: bool) -> Vec<&'static str> {
@@ -232,17 +228,14 @@ impl PlayerInput {
         self.pulsed = pulse.is_some();
         Sample { values, pulse }
     }
-    /// A tick used the last sample's transitions, rate and menu choices.
+    /// A tick used the last sample, whether or not its frame is shown.
     pub fn commit(&mut self) {
         self.queue.commit();
         self.aim.commit();
+        self.look_delta.commit();
         if std::mem::take(&mut self.pulsed) {
             self.menu.clear();
         }
-    }
-    /// A tick used the last sample's captured displacement.
-    pub fn commit_look(&mut self) {
-        self.look_delta.commit();
     }
 
     /// Play the rumble cues among a tick's events.
@@ -272,8 +265,8 @@ mod tests {
         input: PlayerInput,
         keys: Vec<&'static str>,
     }
-    fn rig(host: Host, players: Value) -> Rig {
-        let mut input = PlayerInput::new(host);
+    fn rig(order: Order, players: Value) -> Rig {
+        let mut input = PlayerInput::new(order);
         input.bind(&json!({"bindings":[{"id":"fire","sign":1,"ref":"fire+","keys":["Space"],"button":0,"mouse":0,"action":true},{"id":"crouch","sign":1,"ref":"crouch+","keys":["KeyC"],"button":3,"action":true}],
             "move":true,"look":true,"moveDeadzone":0.2,"lookDeadzone":0.2,"trigger":0.45,"sensitivity":1,"players":players}));
         Rig { input, keys: vec![] }
@@ -314,8 +307,8 @@ mod tests {
 
     #[test]
     fn every_controller_drives_a_single_seat() {
-        for host in [Host::WEB, Host::DESKTOP] {
-            let mut r = rig(host, Value::Null);
+        for order in [Order::Arrival, Order::Index] {
+            let mut r = rig(order, Value::Null);
             // A button held while connecting must be released first.
             assert_eq!(r.poll(&[pad(0, true, 1.)]), json!({}));
             assert_eq!(r.poll(&[idle(0)]), json!({}));
@@ -345,7 +338,7 @@ mod tests {
     }
     #[test]
     fn controllers_claim_local_seats_and_keep_them_across_a_replug() {
-        let mut r = rig(Host::WEB, json!(["", "P2", "P3"]));
+        let mut r = rig(Order::Arrival, json!(["", "P2", "P3"]));
         // Nothing joins while idle, and a press made during connection is ignored.
         assert_eq!(r.poll(&[idle(0), held(1)]), json!({}));
         assert_eq!(r.seats(), json!({"pad-0":null,"pad-1":null}));
@@ -385,12 +378,13 @@ mod tests {
         r.input.reset();
         assert_eq!(r.seats(), json!({"pad-0":1,"pad-2":0,"pad-3":2}));
     }
-    /// The two players' recorded differences. See `Host`.
+    /// The two players' recorded difference. See `Order`.
     #[test]
-    fn hosts_differ_only_in_order_and_seat_changes() {
-        for (host, seat, released, stop) in [(Host::WEB, 2, ["pad3", "pad0"], false), (Host::DESKTOP, 1, ["pad0", "pad3"], true)] {
+    fn order_decides_releases_but_not_returning_seats() {
+        for (order, released) in [(Order::Arrival, ["pad3", "pad0"]), (Order::Index, ["pad0", "pad3"])] {
             // Two controllers with one name leave from seat 2 and then seat 1.
-            let mut r = rig(host, json!(["", "P2", "P3"]));
+            // The first to return gets the seat that was left first.
+            let mut r = rig(order, json!(["", "P2", "P3"]));
             let twin = |i: usize, down| named("twin", pad(i, down, 0.));
             r.poll(&[twin(0, false), twin(1, false)]);
             r.poll(&[twin(0, true), twin(1, false)]);
@@ -398,9 +392,9 @@ mod tests {
             r.poll(&[twin(0, false)]);
             r.poll(&[]);
             r.poll(&[twin(0, false)]);
-            assert_eq!(r.seats(), json!({"twin":seat}));
+            assert_eq!(r.seats(), json!({"twin":2}));
             // Unplugging releases buttons in the order they were pressed, or by index.
-            let mut r = rig(host, Value::Null);
+            let mut r = rig(order, Value::Null);
             let both = |fire: f64, crouch: f64| {
                 let mut p = idle(0);
                 (p.buttons[0], p.buttons[3]) = (fire, crouch);
@@ -412,14 +406,20 @@ mod tests {
             r.trace();
             r.input.hub.drop_pad(0, &mut r.input.queue);
             assert_eq!(r.trace(), released.map(|s| (s.to_string(), false)));
-            r.input.hub.take_rumble();
-            r.input.bind(&json!({"players":["","P2"]}));
-            assert_eq!(r.input.hub.take_rumble().stop, stop);
         }
     }
     #[test]
+    fn a_new_list_of_seats_stops_rumble() {
+        let mut r = rig(Order::Arrival, json!(["", "P2"]));
+        assert!(r.input.hub.take_rumble().stop);
+        r.input.bind(&json!({"players":["","P2"]}));
+        assert!(!r.input.hub.take_rumble().stop);
+        r.input.bind(&json!({}));
+        assert!(r.input.hub.take_rumble().stop);
+    }
+    #[test]
     fn controllers_pass_through_neutral_and_switch_menus() {
-        let mut r = rig(Host::DESKTOP, Value::Null);
+        let mut r = rig(Order::Index, Value::Null);
         let stick = |held, axes| Pad { axes, ..pad(0, held, 0.) };
         r.poll(&[stick(true, [1., 0., 0., 0.])]);
         r.poll(&[idle(0)]);
@@ -451,7 +451,7 @@ mod tests {
     }
     #[test]
     fn a_key_and_a_controller_hold_one_action_separately() {
-        let mut r = rig(Host::WEB, Value::Null);
+        let mut r = rig(Order::Arrival, Value::Null);
         let menu = Moment { menu: true, ..PLAY };
         r.poll(&[pad(0, true, 1.)]);
         // Half the dead zone still counts as neutral.
@@ -477,7 +477,7 @@ mod tests {
     }
     #[test]
     fn keys_pointers_and_the_interface_hold_actions_by_source() {
-        let mut r = rig(Host::WEB, Value::Null);
+        let mut r = rig(Order::Arrival, Value::Null);
         assert!(r.input.bound("Space") && !r.input.bound("KeyZ"));
         r.input.key("KeyZ", true);
         r.input.key("Space", true);
@@ -500,7 +500,7 @@ mod tests {
     }
     #[test]
     fn a_sample_repeats_until_its_tick_commits() {
-        let mut r = rig(Host::WEB, Value::Null);
+        let mut r = rig(Order::Arrival, Value::Null);
         let input = &mut r.input;
         input.menu.event(json!({"kind":"go"}));
         input.key("Space", true);
@@ -528,23 +528,44 @@ mod tests {
     }
     #[test]
     fn captured_displacement_leaves_the_look_axes_alone() {
-        let mut r = rig(Host::WEB, Value::Null);
+        let mut r = rig(Order::Arrival, Value::Null);
         let input = &mut r.input;
         input.controls.look_delta = true;
         input.look(50., -20., Motion::Captured, true);
         assert_eq!(input.sample(HELD).pulse, json!({"lookDX":0.05,"lookDY":0.02}).as_object().cloned());
-        // The two commits are separate, since a tick can run without being shown.
         input.commit();
-        assert_eq!(input.sample(HELD).pulse, json!({"lookDX":0.05,"lookDY":0.02}).as_object().cloned());
-        input.commit_look();
         assert_eq!(input.sample(HELD).pulse, None);
         // A finger still turns as a rate while the mouse is held.
         input.look(10., 0., Motion::Touch, true);
         assert_eq!(input.sample(HELD).pulse, json!({"lookX":0.59}).as_object().cloned());
     }
     #[test]
+    fn each_finger_turns_the_view_from_its_own_last_position() {
+        let mut r = rig(Order::Index, Value::Null);
+        let input = &mut r.input;
+        input.fingers.land(1, [100., 100.], false);
+        input.fingers.land(2, [400., 100.], false);
+        input.fingers.land(3, [10., 10.], true);
+        assert_eq!(input.fingers.inspect(), json!([{"control":false},{"control":false},{"control":true}]));
+        input.slide(1, [103., 100.], true, false);
+        input.slide(2, [402., 100.], true, false);
+        // On a control, never landed, and outside play.
+        input.slide(3, [90., 10.], true, false);
+        input.slide(4, [90., 10.], true, false);
+        input.slide(1, [110., 100.], false, false);
+        assert_eq!(input.sample(PLAY).values, json!({"lookX":0.295}).as_object().unwrap().clone());
+        // Moves outside play still count as the last position.
+        input.slide(1, [111., 100.], true, false);
+        assert_eq!(input.sample(PLAY).values, json!({"lookX":0.059}).as_object().unwrap().clone());
+        input.fingers.lift(1);
+        input.slide(1, [150., 100.], true, false);
+        input.reset();
+        input.slide(2, [450., 100.], true, false);
+        assert_eq!(input.sample(PLAY).values, Map::new());
+    }
+    #[test]
     fn rumble_reaches_the_requested_seat_and_only_live_cues_play() {
-        let mut r = rig(Host::DESKTOP, json!(["", "P2"]));
+        let mut r = rig(Order::Index, json!(["", "P2"]));
         r.input.hub.take_rumble();
         let bare = Pad { rumble: false, ..idle(2) };
         r.poll(&[idle(0), idle(1), bare.clone()]);
@@ -574,7 +595,7 @@ mod tests {
         let last = json!({"tick":11,"strong":2,"weak":-1,"ticks":9000,"reached":2});
         assert_eq!(r.input.haptics.inspect(), json!({"enabled":false,"delivered":2,"late":1,"muted":3,"invalid":7,"last":last}));
         // One shared seat: an untouched controller on the table does not shake.
-        let mut solo = rig(Host::DESKTOP, Value::Null);
+        let mut solo = rig(Order::Index, Value::Null);
         solo.poll(&[idle(0), idle(1)]);
         solo.poll(&[held(0), idle(1)]);
         assert_eq!(solo.input.hub.rumble(None, 1., 0., 6.), 1);
@@ -589,7 +610,7 @@ mod tests {
         for (ticks, ms) in [(1., 17), (0., 17), (-10., 17), (f64::NAN, 17), (f64::NEG_INFINITY, 17), (300., 5000), (9000., 5000), (f64::INFINITY, 5000)] {
             assert_eq!(Pulse::new(0, 1.75, f64::NAN, ticks), Pulse { index: 0, strong: 1., weak: 0., ms });
         }
-        let mut r = rig(Host::DESKTOP, json!(["", "P2"]));
+        let mut r = rig(Order::Index, json!(["", "P2"]));
         r.poll(&[idle(0), idle(1)]);
         r.poll(&[held(0), held(1)]);
         r.poll(&[idle(0), idle(1)]);

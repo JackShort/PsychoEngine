@@ -7,7 +7,12 @@ use crate::{
 };
 use std::rc::Rc;
 
+/// Ordinary interfaces keep their original 16 MiB texture. The 32 MiB
+/// package envelope allows less than 8M RGBA texels. Leave up to twice
+/// that area for the packing gaps, borders and dynamic font cache.
 pub const EDGE: u32 = 2048;
+pub const MAX_EDGE: u32 = EDGE * 2;
+const GLYPH_RESERVE: u32 = EDGE * EDGE / 4;
 pub const MAX_QUADS: usize = 16384;
 pub type Quad = [[f32; 4]; 8];
 
@@ -35,24 +40,30 @@ struct Tile {
 }
 /// The lower edge of the used space as `[x, y]` steps from left to right. All
 /// rows from `y` down are free as far as the next step.
-struct Skyline(Vec<[u32; 2]>);
+struct Skyline {
+    edge: u32,
+    steps: Vec<[u32; 2]>,
+}
 impl Default for Skyline {
     fn default() -> Self {
-        Self(vec![[0, 0]])
+        Self::new(EDGE)
     }
 }
 impl Skyline {
+    fn new(edge: u32) -> Self {
+        Self { edge, steps: vec![[0, 0]] }
+    }
     /// Take the topmost free position, and the leftmost of several.
     fn place(&mut self, w: u32, h: u32) -> Option<[u32; 2]> {
-        let steps = &self.0;
-        let spots = steps.iter().enumerate().take_while(|(_, s)| s[0] + w <= EDGE);
+        let steps = &self.steps;
+        let spots = steps.iter().enumerate().take_while(|(_, s)| s[0] + w <= self.edge);
         let [y, x] = spots
             .filter_map(|(i, &[x, _])| {
                 let under = steps[i..].iter().take_while(|s| s[0] < x + w);
                 Some([under.map(|s| s[1]).max()?, x])
             })
             .min()?;
-        if y + h > EDGE {
+        if y + h > self.edge {
             return None;
         }
         self.cover(x, w, y + h);
@@ -60,32 +71,32 @@ impl Skyline {
     }
     /// Move the edge down to `y` for `w` columns from `x`, where a step starts.
     fn cover(&mut self, x: u32, w: u32, y: u32) {
-        let from = self.0.partition_point(|s| s[0] < x);
-        let to = self.0.partition_point(|s| s[0] < x + w);
-        let next = self.0.get(to).map_or(EDGE, |s| s[0]);
-        let rest = (x + w < next).then(|| [x + w, self.0[to - 1][1]]);
-        self.0.splice(from..to, [[x, y]].into_iter().chain(rest));
+        let from = self.steps.partition_point(|s| s[0] < x);
+        let to = self.steps.partition_point(|s| s[0] < x + w);
+        let next = self.steps.get(to).map_or(self.edge, |s| s[0]);
+        let rest = (x + w < next).then(|| [x + w, self.steps[to - 1][1]]);
+        self.steps.splice(from..to, [[x, y]].into_iter().chain(rest));
     }
     /// Texels below the edge.
     fn open(&self) -> u32 {
-        let ends = self.0.iter().skip(1).map(|s| s[0]).chain([EDGE]);
-        self.0.iter().zip(ends).map(|(s, end)| (end - s[0]) * (EDGE - s[1])).sum()
+        let ends = self.steps.iter().skip(1).map(|s| s[0]).chain([self.edge]);
+        self.steps.iter().zip(ends).map(|(s, end)| (end - s[0]) * (self.edge - s[1])).sum()
     }
 }
 /// Positions for boxes sorted by height, and the space they leave for glyphs.
 /// The skyline is nearly always tighter. Plain rows can still win with a few
 /// large images, so keep the one that leaves more.
-fn arrange(sizes: &[[u32; 2]]) -> Option<(Vec<[u32; 2]>, Skyline)> {
-    let mut sky = Skyline::default();
+fn arrange(sizes: &[[u32; 2]], edge: u32) -> Option<(Vec<[u32; 2]>, Skyline)> {
+    let mut sky = Skyline::new(edge);
     let spots = sizes.iter().map(|&[w, h]| sky.place(w, h)).collect::<Option<Vec<_>>>();
     let tight = spots.map(|spots| (spots, sky));
-    let mut sky = Skyline::default();
+    let mut sky = Skyline::new(edge);
     let [mut x, mut y, mut strip] = [0; 3];
     let spots = sizes.iter().map(|&[w, h]| {
-        if x + w > EDGE {
+        if x + w > edge {
             [x, y, strip] = [0, y + strip, 0];
         }
-        if w > EDGE || y + h > EDGE {
+        if w > edge || y + h > edge {
             return None;
         }
         let spot = [x, y];
@@ -98,6 +109,27 @@ fn arrange(sizes: &[[u32; 2]]) -> Option<(Vec<[u32; 2]>, Skyline)> {
     // The last of equals wins.
     rows.into_iter().chain(tight).max_by_key(|(_, sky)| sky.open())
 }
+/// Use identical height ordering and gutters at cook time and on the
+/// player. Counting unpadded bytes misses both fragmentation and long
+/// narrow strips. Size stays stable across screens and camera views.
+pub(crate) fn image_edge(images: impl Iterator<Item = [u32; 2]>) -> Result<u32> {
+    let mut sizes = images.map(|s| s.map(|n| n + 2)).collect::<Vec<_>>();
+    sizes.sort_by_key(|s| std::cmp::Reverse(s[1]));
+    let area = sizes.iter().map(|[w, h]| u64::from(*w) * u64::from(*h)).sum::<u64>();
+    for edge in (EDGE..=MAX_EDGE).step_by(128) {
+        if u64::from(edge * edge) >= area + u64::from(GLYPH_RESERVE)
+            && let Some((_, sky)) = arrange(&sizes, edge)
+            && sky.open() >= GLYPH_RESERVE
+        {
+            return Ok(edge);
+        }
+    }
+    Err(format!(
+        "cannot pack {} UI images ({area} padded texels) into a {MAX_EDGE} x {MAX_EDGE} atlas with {GLYPH_RESERVE} texels for text",
+        sizes.len()
+    ))
+}
+
 #[derive(Clone, PartialEq)]
 struct AtlasCacheKey {
     digest: String,
@@ -125,6 +157,11 @@ pub struct Atlas {
     pub text: usize,
 }
 impl Atlas {
+    pub fn from_package(pkg: &Package) -> Result<Self> {
+        let mut atlas = Self::default();
+        atlas.reset(pkg)?;
+        Ok(atlas)
+    }
     fn reset(&mut self, pkg: &Package) -> Result<()> {
         self.generation += 1;
         self.source = pkg.digest.clone();
@@ -136,7 +173,7 @@ impl Atlas {
         let mut sprites = pkg.images.iter().collect::<Vec<_>>();
         sprites.sort_by_key(|(_, v)| std::cmp::Reverse(v.size[1]));
         let sizes = sprites.iter().map(|(_, v)| v.size.map(|n| n + 2)).collect::<Vec<_>>();
-        let (spots, sky) = arrange(&sizes).ok_or("UI atlas cannot pack images")?;
+        let (spots, sky) = arrange(&sizes, pkg.atlas_edge).ok_or("UI atlas cannot pack images")?;
         self.sky = sky;
         for ((key, img), spot) in sprites.into_iter().zip(spots) {
             let [w, h] = img.size;
@@ -234,7 +271,7 @@ impl Atlas {
             [x.x, y.x, t.x, depth],
             [x.y, y.y, t.y, self.pixel_ratio],
             clip.coords(),
-            src.unwrap_or_default().coords().map(|v| v / (EDGE as f32)),
+            src.unwrap_or_default().coords().map(|v| v / (self.sky.edge as f32)),
             color,
             edge,
             [radius, width, if src.is_some() { 1. } else { 0. }, 0.],
@@ -827,8 +864,11 @@ impl Atlas {
         self.draw_version = self.draw_version.wrapping_add(1);
         Ok(())
     }
+    pub fn edge(&self) -> u32 {
+        self.sky.edge
+    }
     pub fn report(&self) -> Value {
-        json!({"atlas":[EDGE,EDGE],"generation":self.generation,"glyphs":self.glyphs.len(),"images":self.images.len(),"dropCount":self.dropped,
+        json!({"atlas":[self.edge(),self.edge()],"generation":self.generation,"glyphs":self.glyphs.len(),"images":self.images.len(),"dropCount":self.dropped,
        "capacity":MAX_QUADS,"worldSurfaces":self.panels.len(),"instances":self.quads.len(),"text":self.text,"atlasPixels":self.occupied,"uploads":self.patches.len()})
     }
 }
@@ -874,7 +914,7 @@ impl Atlas {
                 [c, -s, item.position.x, -1.],
                 [s, c, item.position.y, self.pixel_ratio],
                 viewport,
-                uv.map(|f| f / EDGE as f32),
+                uv.map(|f| f / self.sky.edge as f32),
                 item.tint,
                 [0.; 4],
                 [0., 0., if item.nearest { 3. } else { 2. }, 0.],

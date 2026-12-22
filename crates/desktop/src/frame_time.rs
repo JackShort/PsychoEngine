@@ -30,12 +30,14 @@ enum Part {
     Encode,
     Submit,
     Present,
-    /// Streaming, state, statistics and script steps after the draw.
+    /// Streaming, state and statistics after the draw.
     After,
+    /// The steps of a scripted run, such as saving a picture. Play has none.
+    Script,
     /// Redraw callbacks that drew nothing because no frame was due.
     Skipped,
 }
-const PARTS: [&str; 9] = ["eventWait", "events", "update", "acquire", "encode", "submit", "present", "after", "skipped"];
+const PARTS: [&str; 10] = ["eventWait", "events", "update", "acquire", "encode", "submit", "present", "after", "script", "skipped"];
 
 #[derive(Clone, Copy)]
 struct Gpu {
@@ -162,6 +164,14 @@ impl FrameTimes {
         open.add(Part::Encode, encode);
         self.drawn = Some(end);
     }
+    /// A scripted run worked on its steps in this callback, from `start` to
+    /// `end`. The time around it keeps its own part.
+    pub fn script(&mut self, start: Instant, end: Instant) {
+        let drew = self.drawn.is_some();
+        self.returned(start);
+        self.add(Part::Script, ms(start, end));
+        *(if drew { &mut self.drawn } else { &mut self.callback }) = Some(end);
+    }
     /// The redraw callback returns.
     pub fn returned(&mut self, at: Instant) {
         if let Some(drawn) = self.drawn.take() {
@@ -273,8 +283,35 @@ mod tests {
         assert_eq!(long["frame"], 2);
         assert_eq!(long["ms"], 942.5);
         assert_eq!(long["unexplainedMs"], 30.0);
-        assert_eq!(long["partsMs"], json!({"eventWait":4.0,"events":0.5,"update":2.0,"acquire":900.0,"encode":4.0,"submit":1.0,"present":0.0,"after":1.0,"skipped":null}));
+        assert_eq!(long["partsMs"], json!({"eventWait":4.0,"events":0.5,"update":2.0,"acquire":900.0,"encode":4.0,"submit":1.0,"present":0.0,"after":1.0,"script":null,"skipped":null}));
         assert_eq!(report["ms"], 955.0);
+    }
+
+    #[test]
+    fn a_script_step_is_not_the_games_time() {
+        let (mut times, mut at) = (FrameTimes::default(), Instant::now());
+        let mut step = |ms: u64| {
+            at += Duration::from_millis(ms);
+            at
+        };
+        times.callback(step(0));
+        times.begin(16.);
+        let (start, end) = (step(2), step(5));
+        times.draw(start, end, None, Some(1));
+        // Saving a picture after the draw.
+        let (start, end) = (step(3), step(900));
+        times.script(start, end);
+        times.returned(step(1));
+        // A callback that draws nothing can still run a step.
+        times.callback(step(0));
+        let (start, end) = (step(4), step(50));
+        times.script(start, end);
+        times.returned(step(6));
+        times.callback(step(0));
+        times.begin(16.);
+        let long = &times.report()["long"][0];
+        assert_eq!((&long["ms"], &long["unexplainedMs"]), (&json!(971.0), &json!(0.0)));
+        assert_eq!((&long["partsMs"]["after"], &long["partsMs"]["script"], &long["partsMs"]["skipped"]), (&json!(4.0), &json!(950.0), &json!(10.0)));
     }
 
     #[test]

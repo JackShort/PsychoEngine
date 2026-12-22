@@ -12,7 +12,7 @@ use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
-use player::input::{Host, Moment, Motion, PlayerInput, Sample};
+use player::input::{Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};
@@ -156,7 +156,6 @@ enum Op {
     Order(Value),
 }
 struct Sent {
-    tick: u32,
     phase: String,
     events: Vec<Value>,
     pulse: Option<Map<String, Value>>,
@@ -356,7 +355,7 @@ impl Platform {
             cursor.set(&cursor_default);
         }
         let settings = json!({"locale":"","theme":"","scale":1,"textScale":1,"variables":{},"reducedMotion":false});
-        let mut input = PlayerInput::new(Host::DESKTOP);
+        let mut input = PlayerInput::new(Order::Index);
         input.haptics.enabled = haptics;
         input.bind(&controls);
         Ok(Self {
@@ -1085,6 +1084,14 @@ impl Platform {
             self.input.look(dx, dy, Motion::Captured, true);
         }
     }
+    /// Whether an interactive part of the game's interface is at this point.
+    fn on_control(&self, x: f64, y: f64) -> bool {
+        let inside = |b: &Value| {
+            let [left, top, width, height] = ["x", "y", "width", "height"].map(|k| b[k].as_f64().unwrap_or(f64::NAN));
+            x >= left && y >= top && x < left + width && y < top + height
+        };
+        self.semantics.as_array().into_iter().flatten().any(|n| truthy(&n["interactive"]) && !truthy(&n["disabled"]) && inside(&n["bounds"]))
+    }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
     pub fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
         if device == "mouse" && self.cursor.locked {
@@ -1095,13 +1102,26 @@ impl Platform {
             }
             return;
         }
-        if kind == "pointermove" {
-            if let (Some([px, py]), true) = (self.last_pointer, self.in_game() && self.input.controls.look) {
-                let motion = if device == "touch" { Motion::Touch } else { Motion::Pointer };
-                self.input.look(x - px, y - py, motion, self.cursor.locked);
+        if device == "touch" {
+            match kind {
+                "pointerdown" => {
+                    let control = self.on_control(x, y);
+                    self.input.fingers.land(id, [x, y], control);
+                }
+                "pointermove" => {
+                    let playing = self.in_game();
+                    self.input.slide(id, [x, y], playing, self.cursor.locked);
+                }
+                _ => self.input.fingers.lift(id),
             }
+        } else {
+            if kind == "pointermove" {
+                if let (Some([px, py]), true) = (self.last_pointer, self.in_game() && self.input.controls.look) {
+                    self.input.look(x - px, y - py, Motion::Pointer, self.cursor.locked);
+                }
+            }
+            self.last_pointer = (!matches!(kind, "pointerup" | "pointercancel") || device == "mouse").then_some([x, y]);
         }
-        self.last_pointer = (!matches!(kind, "pointerup" | "pointercancel") || device == "mouse").then_some([x, y]);
         if kind == "pointercancel" {
             self.reset_input();
         }
@@ -1327,7 +1347,9 @@ impl Platform {
     /// One display callback. Draws when the pacing policy says a frame is due.
     pub fn frame(&mut self, time: f64) -> Res<bool> {
         if self.display.update() {
+            // Positions from before the change would turn the view.
             self.last_pointer = None;
+            self.input.fingers = Default::default();
             self.cut = true;
             self.resized();
             self.cursor_sync();
@@ -1361,7 +1383,7 @@ impl Platform {
         // actual menu frame has been presented, even if a surface skips one.
         let loading = self.runtime.startup.as_ref().filter(|s| s.waiting());
         let phase = if self.phase == "loading" && loading.is_none() { "menu".to_owned() } else { self.phase.clone() };
-        let sent = Sent { tick: self.tick, phase, events: ui, pulse, values, ms };
+        let sent = Sent { phase, events: ui, pulse, values, ms };
         let mut input = self.controls.as_object().cloned().unwrap_or_default();
         input.extend(self.binding_state.clone());
         let menu = self.phase == "menu" || self.phase == "loading";
@@ -1409,7 +1431,7 @@ impl Platform {
                 sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
                 self.cursor.release();
                 // The lost frame's tick may have committed and delivered its records.
-                if self.runtime.game.tick() > tick {
+                if self.runtime.game.tick() > before {
                     self.input.menu.clear();
                 }
                 self.reset_input();
@@ -1425,8 +1447,15 @@ impl Platform {
         };
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
+        // The tick has used its input either way.
         if playing && self.runtime.game.tick() > before {
-            self.input.commit_look();
+            let signature = Value::Object(sent.values.clone()).to_string();
+            if sent.pulse.is_some() || signature != self.sent_controls {
+                let shown = out.as_ref().map(|o| o.frame);
+                sample(&mut self.action_trace, json!({"tick":before+1,"frame":shown,"levels":sent.values,"pulse":sent.pulse}), 64);
+                self.sent_controls = if sent.pulse.is_some() { String::new() } else { signature };
+            }
+            self.input.commit();
         }
         self.cut = false;
         self.drain();
@@ -1444,14 +1473,6 @@ impl Platform {
         let active = self.phase == "playing" || self.phase == "replay";
         if sent.phase == self.phase && active {
             self.resolution.present(frame, sent.ms, self.cadence.refresh);
-        }
-        if tick > sent.tick && sent.phase == "playing" {
-            let signature = Value::Object(sent.values.clone()).to_string();
-            if sent.pulse.is_some() || signature != self.sent_controls {
-                sample(&mut self.action_trace, json!({"tick":sent.tick+1,"frame":frame,"levels":sent.values,"pulse":sent.pulse}), 64);
-                self.sent_controls = if sent.pulse.is_some() { String::new() } else { signature };
-            }
-            self.input.commit();
         }
         let waiting = interface.as_ref().is_some_and(|i| truthy(&i["autofocusPending"]));
         if self.phase == "loading" && sent.phase == "menu" {
@@ -1512,7 +1533,7 @@ impl Platform {
         if let (Some(rumble), Value::Object(fields)) = (pads["rumble"].as_object_mut(), self.input.hub.inspect_rumble()) {
             rumble.extend(fields);
         }
-        input.extend(json!({"cursor":self.cursor.read(),"padConnected":self.input.hub.connected(),"pads":pads,"haptics":self.input.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
+        input.extend(json!({"cursor":self.cursor.read(),"fingers":self.input.fingers.inspect(),"padConnected":self.input.hub.connected(),"pads":pads,"haptics":self.input.haptics.inspect(),"trace":self.action_trace,"devices":self.device_trace,
             "levels":self.last_input,"dropped":self.input.queue.dropped,"active":self.phase=="playing"}).as_object().cloned().unwrap_or_default());
         let output = self.output.state.clone();
         let mut report = json!({"game":self.game["id"],"build":self.build,"phase":if self.started{self.phase.as_str()}else{"loading"},"tick":self.tick,"hud":self.hud,

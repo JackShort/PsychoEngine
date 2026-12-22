@@ -950,6 +950,19 @@ fn own_motion(at:vec2f)->f32{
     let still=at-uv_for(f.previous*vec4f(p,1.));
     return length((textureLoad(vectors,texel,0).xy-still)*f.screen.xy);
 }
+// The lowest bit of the half-float depth in the history marks a pixel whose
+// colour cannot stand for a still detail: something moving by itself was there,
+// or all it held was replaced. Unreal's TAA keeps such a flag in its history's
+// alpha. The depth keeps nine mantissa bits, a step of at most .2%, which is
+// half the smallest difference the tests below act on.
+fn mark_depth(d:f32,left:bool)->f32{
+    let bits=pack2x16float(vec2f(clamp(d,-65472.,65472.),0.))&0xfffeu;
+    return unpack2x16float(bits|select(0u,1u,left)).x;
+}
+fn marked(d:vec4f)->bool{
+    let bits=vec2u(pack2x16float(d.xy),pack2x16float(d.zw))&vec2u(0x00010001u);
+    return any(bits!=vec2u(0u));
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
     let half_in=px*.5;
@@ -1064,6 +1077,8 @@ fn own_motion(at:vec2f)->f32{
     }
     let velocity=movement_near.xy;
     let reactive=sat(max(movement_center.z,movement_near.z*.5));
+    let own=own_motion(best_uv);
+    let moves=own>.05;
     var cur_rgb=max(vec3f(0.),current.rgb);
     if upscaling{
         let bh_tm=select(c_tm,bh_sum/max(1e-4,bh_w),bh_w>1e-4);
@@ -1073,7 +1088,7 @@ fn own_motion(at:vec2f)->f32{
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
     if any(abs(old-.5)>vec2f(.5))||f.settings.y>0u{
-        return vec4f(cur_rgb,out_w);
+        return vec4f(cur_rgb,mark_depth(out_w,moves));
     }
     // Precompute Catmull-Rom coordinates and reuse the center tap's depth channel.
     let dim=f.screen.zw;
@@ -1167,7 +1182,7 @@ fn own_motion(at:vec2f)->f32{
     let normal_weight=mix(select(mix(base,stable_target,stable),base*layered,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
     let weight=mix(normal_weight,pan_target,pan);
     let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
-    if weight<=0.&&!(parked&&(support||edge)){return vec4f(cur_rgb,out_w);}
+    if weight<=0.&&!(parked&&(support||edge)){return vec4f(cur_rgb,mark_depth(out_w,true));}
 
     let north=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.);
     let west=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.);
@@ -1208,7 +1223,7 @@ fn own_motion(at:vec2f)->f32{
     let old_far=max(max(north.w,south.w),max(east.w,west.w));
     let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
         &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
-    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,out_w);}
+    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,mark_depth(out_w,true));}
     // The tolerance above is wide enough to take a pack for the ground under
     // it. Where whatever was here last frame stood nearer than anything here
     // now, and its colour is gone too, it moved off this surface: its history
@@ -1218,9 +1233,10 @@ fn own_motion(at:vec2f)->f32{
     let near_gap=max(.015,cur_d_abs*.004)+abs(d_slope.x)+abs(d_slope.y)+distance(f.eye.xyz,f.prev_eye.xyz);
     if !vm_case&&world_hd<min_d-near_gap&&(screen_motion>.5||old_far<min_d-near_gap){
         let missing=max(lo_y-hist_y,hist_y-hi_y);
-        if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,out_w);}
+        if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,mark_depth(out_w,true));}
     }
     var hold=0.;
+    var replaced=false;
     if (parked&&(support||shared_edge))||pan>0.{
         let n=rgb_to_ycocg(taa_tonemap(north.rgb));
         let s=rgb_to_ycocg(taa_tonemap(south.rgb));
@@ -1229,10 +1245,25 @@ fn own_motion(at:vec2f)->f32{
         let prev_lo=min(min(n,s),min(e,w));
         let prev_hi=max(max(n,s),max(e,w));
         let disjoint=max(prev_lo-hi_y,lo_y-prev_hi)-min(vec3f(.08),.55*(prev_hi-prev_lo));
-        let gap=max(disjoint.x,max(disjoint.y,disjoint.z));
+        // Judged as the display shows it, or shadows on dim ground pass for equal.
+        let gap=max(disjoint.x,max(disjoint.y,disjoint.z))/clamp(1.6*sqrt(max(hi_y.x,prev_hi.x)),.2,1.);
+        replaced=gap>.04;
         let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
         hold=(1.-smoothstep(.025,.10,gap))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
             (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive))*(1.-var_disocc);
+        // Holding is for a detail that this jitter phase missed. The rim of an
+        // object or shadow that has left looks the same, and would stay behind as
+        // an outline. mark_depth() tells them apart: the object marked the rim
+        // while it was there, and a shadow leaves replaced history right beside
+        // it. Look only where the clamp would change anything.
+        let beyond=max(lo_y-hist_y,hist_y-hi_y);
+        if hold>0.&&!moves&&max(beyond.x,max(beyond.y,beyond.z))>.004{
+            let o=inv*max(1.5,1.5/scale);
+            if marked(textureGather(3,history,interpolate_color,old-o))
+                ||marked(textureGather(3,history,interpolate_color,old+o))
+                ||marked(textureGather(3,history,interpolate_color,old+vec2f(o.x,-o.y)))
+                ||marked(textureGather(3,history,interpolate_color,old+vec2f(-o.x,o.y))){hold=0.;}
+        }
     }
     var k=mix(weight,max(weight,hold_target),hold)*(1.-var_disocc*.85);
     // Twice the jitter phases need a longer memory. In motion every sample gets
@@ -1246,11 +1277,11 @@ fn own_motion(at:vec2f)->f32{
     // Where something moves past something else, one can hold copies of the
     // other. Forget those sooner. The camera moving past both leaves none.
     if upscaling&&mismatch>.02&&!vm_case{
-        k*=1.-.08*smoothstep(.05,.25,min(mismatch,max(own_motion(best_uv),own_motion(far_uv))));
+        k*=1.-.08*smoothstep(.05,.25,min(mismatch,max(own,own_motion(far_uv))));
     }
     // After a cut, average the frames there are instead of trusting the first.
     k=min(k,1.-f.motion_ctrl.w);
-    if k<=0.{return vec4f(cur_rgb,out_w);}
+    if k<=0.{return vec4f(cur_rgb,mark_depth(out_w,moves));}
     let clipped_y=mix(clip_aabb(box_lo,box_hi,hist_y),hist_y,hold);
 
     var fresh=cur_rgb;
@@ -1277,7 +1308,7 @@ fn own_motion(at:vec2f)->f32{
     }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
     let resolved=taa_untonemap(ycocg_to_rgb(mix(fresh_y,clipped_y,k)));
-    return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),out_w);
+    return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),mark_depth(out_w,moves||replaced));
 }
 fn bloom_karis_weight(c:hp3)->hp{
     return hp(1.)/(hp(1.)+dot(c,hp3(.2126,.7152,.0722)));

@@ -1680,9 +1680,10 @@ impl Renderer{
           a.push(json!({"id":"distantSun","bytes":r.distant.live_bytes()}));
       }
       bytes+=self.extensions.accounting(list.as_deref_mut());
-      if self.overlay.is_some(){
-          bytes+=crate::ui::MEMORY;
-          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"interface","bytes":crate::ui::MEMORY}));}
+      if let Some(overlay)=&self.overlay{
+          let interface_bytes=overlay.memory();
+          bytes+=interface_bytes;
+          if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"interface","bytes":interface_bytes}));}
       }
       if let Some(survey)=&self.survey{
           bytes+=survey.bytes();

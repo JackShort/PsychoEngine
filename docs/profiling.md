@@ -29,7 +29,7 @@ A frame starts with the redraw callback that draws it and ends where the callbac
 ```json
 {"frame": 387, "ms": 871.739, "targetMs": 16.667,
  "partsMs": {"eventWait": 0.007, "events": 0.004, "update": 9.329, "acquire": 8.873, "encode": 5.992,
-             "submit": 847.161, "present": 0.055, "after": 0.313, "skipped": null},
+             "submit": 847.161, "present": 0.055, "after": 0.313, "script": null, "skipped": null},
  "unexplainedMs": 0.005, "eventWaits": 1, "longestEventWaitMs": 0.007, "offscreen": false,
  "gpu": {"status": "pending", "spanMs": null, "passSumMs": null, "outsidePassesMs": null}}
 ```
@@ -43,7 +43,8 @@ A frame starts with the redraw callback that draws it and ends where the callbac
 | `encode` | The rest of the draw: preparing and encoding the frame |
 | `submit` | Handing the frame's command buffers to the GPU, not running them |
 | `present` | Queueing the image for display, not showing it |
-| `after` | Streaming, statistics and script steps after the draw, or replacing a lost device |
+| `after` | Streaming and statistics after the draw, or replacing a lost device |
+| `script` | The scripted run's own steps, not the game. Saving a `capture` picture often takes about a second. Work a step asks for is here too, such as a live swap. It is `null` in normal play. |
 | `skipped` | Redraw callbacks that drew nothing because no frame was due |
 
 `unexplainedMs` is the frame's time minus its parts. A part that did not happen is `null`, and zero is a measurement. `frame` is `null` when the surface gave no image. `offscreen` marks a scripted frame drawn while the window was covered: `acquire` then waits for the GPU and `present` is `null`.

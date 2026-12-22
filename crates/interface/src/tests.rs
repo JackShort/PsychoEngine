@@ -1,4 +1,5 @@
 use super::*;
+mod atlas;
 mod dragging;
 mod example;
 mod groups;

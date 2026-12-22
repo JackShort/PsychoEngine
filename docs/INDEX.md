@@ -142,6 +142,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [visual-diagnostics.md](visual-diagnostics.md) | Offline paired `view.diagnose`, lossless numeric `view.buffer` channels, overlays, `view.records`, and `view.compare`. |
 | [debug-draw.md](debug-draw.md) | Presentation-only 3D world debug lines, boxes, spheres, points, and labels returned from gameplay `step`. |
 | [profiling.md](profiling.md) | WebGPU frame timing, startup/transfer metrics, sun cache budgeting, `profile.measure`, `profile.forward`, and `profile.triage`. |
+| [parity.md](parity.md) | Gaps to Unreal, Talos, Unity, Godot and Bevy per system, speed measured on a Windows PC, and ranked work packages. |
 | [instrumentation.md](instrumentation.md) | Native replay profiling (`run.profile`), custom `c.span`/`c.gauge`/`c.counter` marks, spike isolation, and Perfetto traces. |
 | [parallel-simulation.md](parallel-simulation.md) | Multi-core counterfactual simulation sweeps (`run.sweep`) with deterministic probes across up to 256 variants. |
 | [qa.md](qa.md) | Headless static preflight audits (`qa.check`) and multi-seed autonomous playtesting with minimal reproducers (`qa.playtest`). |
