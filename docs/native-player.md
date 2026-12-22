@@ -113,7 +113,7 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 | Controller | Every connected controller is read in the browser's standard layout, so button and axis numbers in `controls` are unchanged. They behave as in the page's portable shell, described in [multi-view](multi-view.md): with one player they all drive the game, and a game that declares `players` gives each controller its own seat. A button already held when a controller appears is ignored until released. Unplugging a controller releases only what it held and cancels only that controller's active rumble. Pausing, opening a modal, losing focus or hiding the window stops active rumble and suppresses new cues. Rumble plays through the system's force feedback on Windows (`gilrs-xinput`) and Linux (`gilrs-evdev`), with per-pad replacement and tail-decay state tracking. On macOS `gilrs` does not expose `GameController`/`CoreHaptics` force feedback, so hardware cues count as unsupported and `inspect` reports the platform capability and framework diagnostics under `input.pads.rumble`. |
 | Clipboard | Copy, cut and paste in a text field use the system clipboard on all three desktop platforms: `NSPasteboard` on macOS (Command+C/X/V), Win32 `CF_UNICODETEXT` via `user32`/`kernel32` on Windows (Ctrl+C/X/V), and Wayland (`wl-copy`/`wl-paste`) with X11 fallback (`xclip`, then `xsel`) under bounded subprocess timeouts on Linux. Headless sessions or Linux machines without a clipboard helper fall back gracefully to a no-op / empty paste. |
 | Touch | Touch points arrive as pointer events. |
-| Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. |
+| Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. On macOS only a hidden game that has finished loading may enter App Nap. |
 
 ### Journey games
 
@@ -250,7 +250,7 @@ The first launch of a game compiles its shaders, which takes most of that launch
 
 ### Scripted runs
 
-`--script FILE` takes a JSON array of steps and exits after the last one. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
+`--script FILE` takes a JSON array of steps and exits after the last one. The test window uses ordinary stacking. The player ignores physical keyboard, mouse, focus and visibility changes during the run. It simulates cursor capture without hiding or locking the system pointer. If the graphics backend reports a fully covered window, scripted frames and captures continue into a texture at the same size. Interactive play still pauses when hidden. On macOS the run also holds a process activity, so App Nap cannot slow it. Each step runs when its `wait` is satisfied, and is echoed to standard error with the tick and phase. A step that waits longer than two minutes fails the run.
 
 | Step | Effect |
 | --- | --- |

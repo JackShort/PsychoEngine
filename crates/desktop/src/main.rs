@@ -1,6 +1,7 @@
 //! The native desktop player: a window, an event loop and device adapters
 //! around the same sealed build, simulation and renderer the browser runs.
 mod audio;
+mod awake;
 mod bundle;
 mod clipboard;
 mod display;
@@ -284,6 +285,7 @@ struct Host {
     script: Option<Script>,
     origin: Instant,
     failure: Option<String>,
+    awake: awake::Awake,
 }
 
 fn button(b: MouseButton) -> i64 {
@@ -385,6 +387,7 @@ fn png(path: &Path, image: &player::Image8) -> Res<()> {
 
 impl Host {
     fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
+        self.awake.set(true);
         if let Some(live) = &mut self.live {
             live.effects.clear();
             live.shell.failed(&reason);
@@ -630,6 +633,8 @@ impl ApplicationHandler for Host {
             | WindowEvent::Occluded(_)
                 if scripted => {}
             WindowEvent::CloseRequested => {
+                // A hidden game may be napping. Save and exit at full speed.
+                self.awake.set(true);
                 live.effects.clear();
                 live.shell.finish();
                 event_loop.exit();
@@ -765,6 +770,7 @@ impl ApplicationHandler for Host {
                 // Nothing presents while hidden. Do not spin.
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            self.awake.set(awake::needed(self.script.is_some(), live.occluded, live.shell.state().0));
             live.window.request_redraw();
             live.shell.runtime().times.idle(Instant::now());
         }
@@ -790,7 +796,9 @@ fn run() -> Res<()> {
     }
     let event_loop = builder.build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None };
+    let mut awake = awake::Awake::default();
+    awake.set(true);
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None, awake };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.failure {
         Some(reason) => Err(reason),
