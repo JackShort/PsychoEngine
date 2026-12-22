@@ -9,6 +9,8 @@ Choose an unused location beneath the project's `dist/`. In an agent session cal
 ./engine serve /absolute/path/to/game/dist/web --port 4178
 ```
 
+An export prepares its files in a folder named `cook-<process>-<time>` in the system's temporary directory and removes it at the end. If the engine is killed before that, the next export removes the folder. It leaves the folders of engines that still run.
+
 Use an HTTP server on loopback, or HTTPS when hosting elsewhere. Ordinary file URLs cannot supply the worker and module environment. Put the root at a URL ending in a slash. A plain static host can deliver the uncompressed paths. To use precompressed copies on a host with content negotiation, preserve the original content types, serve `.gz` with `Content-Encoding: gzip` and `.br` with `Content-Encoding: br`, and vary responses by `Accept-Encoding`. Use `application/wasm` for Wasm and `text/javascript` for modules. Allow caching for versioned application paths. Revalidate the top-level index and manifest.
 
 For static hosts with a per-file size limit (such as Cloudflare Workers Static Assets at 25 MiB), pass `--max-file-bytes 26214400` or `--compressed-only` to `pe export` (or `maxFileBytes` / `compressedOnly` to `export.web`). Eligible binary assets (`.mesh`, `.act`, `.wasm`, `.pui`, `.sky`, `.mat`, `.psbc`, `scenery.json`, `levels.json` up to 64 MiB uncompressed) are written only as standalone `.br` payloads (`brotli.only: 1`, `brotli.direct: 1`), served as `application/octet-stream` without `Content-Encoding`, and decoded and SHA-256-verified in the browser worker via `transfer.mjs` even when the host negotiates `Content-Encoding: br` on other files.

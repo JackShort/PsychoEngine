@@ -256,6 +256,7 @@ pub fn export_for(p:&Project,project_dir:&Path,dest:&Path)->Result<Value>{
 pub fn export_for_with_options(p:&Project,project_dir:&Path,dest:&Path,options:ExportOptions)->Result<Value>{
     export_incremental_with_options(p,project_dir,dest,frontend()?,None,options)
 }
+#[path="cook_folder.rs"]mod cook_folder;
 struct Staging(PathBuf);
 impl Drop for Staging{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 pub fn export_with(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>)->Result<Value>{
@@ -296,12 +297,11 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    if audio["graphs"].as_object().is_none_or(|m|m.is_empty()){
        files.remove("audio-graphs.mjs");
    }
-   let temp=std::env::temp_dir().join(format!("cook-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
-   fs::create_dir(&temp)?;
-   let _guard=Staging(temp.clone());
-   let scene=cook_for(p,project_dir,&temp)?;
-   crate::levels::collect(p,&temp,&mut files)?;
-   for name in ["scenery.json","orders.psbc","world.json"]{files.insert(name.into(),fs::read(local(&temp,name)?)?);}
+   let folder=cook_folder::CookFolder::new(&std::env::temp_dir())?;
+   let temp=folder.path();
+   let scene=cook_for(p,project_dir,temp)?;
+   crate::levels::collect(p,temp,&mut files)?;
+   for name in ["scenery.json","orders.psbc","world.json"]{files.insert(name.into(),fs::read(local(temp,name)?)?);}
    if world::levels::stream::cooked::budget(p)>0{
        // Key the cache to the same stripped world the player will deserialize.
        let compiled:world::Project=world::parse_json_slice(&files["world.json"]).map_err(anyhow::Error::msg)?;
@@ -316,7 +316,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    if !index.materials.is_empty(){
       files.insert("materials/coarse.mat".into(),fs::read(temp.join("materials/coarse.mat"))?);
       for layer in &index.materials{for name in layer.streamed_files(){
-         files.insert(name.clone(),fs::read(local(&temp,&name)?)?);
+         files.insert(name.clone(),fs::read(local(temp,&name)?)?);
       }}
    }
    if !p.ui.is_null(){
@@ -339,7 +339,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    if !credit.is_empty(){files.insert("credits.txt".into(),credit.into_bytes());}
    for page in &index.pages{
       let name=format!("scenery/{}.mesh",page.name);
-      files.insert(name.clone(),fs::read(local(&temp,&name)?)?);
+      files.insert(name.clone(),fs::read(local(temp,&name)?)?);
    }
 
    let mut hash=blake3::Hasher::new();hash.update(WIRE_FORMAT.as_bytes());hash.update(template.as_bytes());hash.update(crate::VERSION.as_bytes());
