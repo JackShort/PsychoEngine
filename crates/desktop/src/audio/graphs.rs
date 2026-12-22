@@ -2,7 +2,8 @@
 //! finite graphs are rendered once into clips off the main thread, and
 //! continuous graphs run in one Rust sound bank on the output callback.
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
-use super::mixer::{Library, Meta, Mixer, bus_index, clamp, spatial, vector};
+use super::mixer::{Decoded, Library, Meta, Mixer, PCM_FILE, bus_index, clamp, spatial, vector};
+use super::streamed::{STREAM_FILE, STREAM_TOTAL};
 use player::SoundBank;
 use serde_json::{Map, Value, json};
 use std::{
@@ -37,10 +38,16 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
         return Err("Incompatible audio clock".into());
     }
     // Resolve only identities requested by the validated Rust plan. The
-    // same PCM16 bytes feed the clips and the continuous stream.
+    // same verified recordings feed the clips and the continuous stream.
     let mut files = vec![];
     if plan["samples"].is_object() {
-        let mut remaining = (plan["samples"]["limits"]["bytes"].as_u64().unwrap_or(0) as usize).min(8388608);
+        // As in web/audio-graphs.mjs, the codec is unknown until the read.
+        // Cap I/O by both allowances, then charge each validated file by kind.
+        let limits = &plan["samples"]["limits"];
+        let mut pcm = limits["bytes"].as_u64().unwrap_or(0).min(PCM_FILE as u64) as usize;
+        let mut streams = limits["streamBytes"].as_u64().unwrap_or(0).min(STREAM_TOTAL as u64) as usize;
+        let mut remaining = pcm + streams;
+        let max_file = pcm.max(streams.min(STREAM_FILE));
         let streaming: HashSet<String> = parse(&linked)?["graphs"]
             .as_object()
             .into_iter()
@@ -52,7 +59,7 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
             .collect();
         let ids: Vec<String> = plan["samples"]["files"].as_object().map(|f| f.keys().cloned().collect()).unwrap_or_default();
         for id in ids {
-            let bytes = library.sample(&id, remaining)?;
+            let bytes = library.sample_within(&id, remaining.min(max_file))?;
             remaining -= bytes.len();
             bank.bind_sample(&id, &bytes)?;
             if streaming.contains(&id) {
@@ -60,6 +67,14 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, library: &Library) 
             }
         }
         plan["samples"] = parse(&bank.inspect())?["samples"].take();
+        for (id, file) in plan["samples"]["files"].as_object().into_iter().flatten() {
+            let allowance = if file["stream"] == true { &mut streams } else { &mut pcm };
+            let size = file["bytes"].as_u64().unwrap_or(u64::MAX);
+            if size > *allowance as u64 {
+                return Err(format!("Graph sample budget exceeded: {id}"));
+            }
+            *allowance -= size as usize;
+        }
     }
     let mut clips = vec![];
     let mut continuous = false;
@@ -448,7 +463,7 @@ impl Graphs {
                 v.gain.set(gain as f32, frame);
             }
         }
-        m.file(e, id, &clip, t, pitch, false);
+        m.file(e, id, &Decoded::Clip(clip), t, pitch, false);
         if BUSES[bus] == "dialogue" || def["duck"] == true {
             Mixer::duck(e, self.duck(), t, t + duration);
         }
@@ -504,7 +519,7 @@ impl Graphs {
                 self.drop_cue(m, name, "mixerLimit", tick, false, None);
                 continue;
             };
-            m.file(e, id, &clip, t, pitch, true);
+            m.file(e, id, &Decoded::Clip(clip), t, pitch, true);
             m.add_bed(id, level, bed["rise"].as_f64().unwrap_or(0.));
         }
     }

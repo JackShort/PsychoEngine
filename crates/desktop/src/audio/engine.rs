@@ -75,12 +75,13 @@ pub enum Generator {
         pitch: f64,
         looping: bool,
     },
-    /// A streamed bed: block ADPCM decoded as it plays. It always loops.
+    /// Cooked ADPCM or FLAC decoded as a file cue, tracked voice or looping bed plays.
     Stream {
         playhead: Playhead,
         /// Position in source frames.
         position: f64,
         pitch: f64,
+        looping: bool,
     },
     Tone {
         wave: Wave,
@@ -427,15 +428,19 @@ impl Engine {
                         *position += *pitch * clip.rate / rate;
                         if clip.channels == 1 { (sample(0), sample(0)) } else { (sample(0), sample(1)) }
                     }
-                    Generator::Stream { playhead, position, pitch } => {
+                    Generator::Stream { playhead, position, pitch, looping } => {
                         let (frames, source_rate) = (playhead.stream.frames, playhead.stream.rate);
                         if *position >= frames as f64 {
+                            if !*looping {
+                                source.done = true;
+                                break;
+                            }
                             *position %= frames as f64;
                         }
                         let j = position.floor() as usize;
                         let t = (*position - j as f64) as f32;
                         let a = playhead.at(j);
-                        let b = playhead.at(if j + 1 < frames { j + 1 } else { 0 });
+                        let b = playhead.at(if j + 1 < frames { j + 1 } else if *looping { 0 } else { j });
                         *position += *pitch * source_rate / rate;
                         (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
                     }

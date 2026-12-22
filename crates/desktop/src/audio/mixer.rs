@@ -82,10 +82,13 @@ pub fn spatial(at: Option<[f64; 3]>, camera: Option<&Value>, range: f64) -> Plac
     }
 }
 
+pub const PCM_FILE: usize = 8 * 1024 * 1024;
+const DECODED_TOTAL: usize = 24 * 1024 * 1024;
+
 /// The cooker accepts little-endian PCM16 RIFF. Keep its original frame
 /// count and rate so a loop boundary never loses a frame.
 pub fn decode_pcm(bytes: &[u8], remaining: usize) -> Result<Clip, String> {
-    if bytes.len() < 12 || bytes.len() > remaining.min(8388608) {
+    if bytes.len() < 12 || bytes.len() > remaining.min(PCM_FILE) {
         return Err("Invalid PCM size or budget".into());
     }
     let u16 = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]) as usize;
@@ -123,7 +126,7 @@ pub fn decode_pcm(bytes: &[u8], remaining: usize) -> Result<Clip, String> {
         return Err("Invalid PCM format".into());
     };
     let frames = size / (2 * channels);
-    if size % (2 * channels) != 0 || frames < 1 || frames > 180 * rate || size * 2 > remaining.min(24 * 1024 * 1024) {
+    if size % (2 * channels) != 0 || frames < 1 || frames > 180 * rate || size * 2 > remaining.min(DECODED_TOTAL) {
         return Err("Invalid PCM frame count or decode budget".into());
     }
     Ok(Clip {
@@ -188,10 +191,8 @@ impl Library {
             .collect();
         Self { reader: bundle.reader(), pins }
     }
-    pub fn sample(&self, id: &str, remaining: usize) -> Result<Vec<u8>, String> {
-        self.sample_within(id, remaining.min(8388608))
-    }
-    /// A streamed bed has its own ceiling instead of the decode budget.
+    /// Bound sealed I/O before the codec is known. The loader then charges
+    /// either its PCM or its stream allowance.
     pub fn sample_within(&self, id: &str, limit: usize) -> Result<Vec<u8>, String> {
         if !source_id(id) {
             return Err("Invalid audio asset identity".into());
@@ -200,7 +201,7 @@ impl Library {
         let pin = self
             .pins
             .get(&name)
-            .filter(|p| p.bytes > 0 && p.bytes as usize <= limit)
+            .filter(|p| p.bytes > 0 && p.bytes <= limit as u64)
             .ok_or("Missing or oversized audio")?;
         self.reader.read(&name, pin)
     }
@@ -267,18 +268,50 @@ impl Prefs {
     }
 }
 
-/// A decoded cue file, or a streamed bed kept encoded.
+/// File cues, tracked voices and looping beds accept the same recordings.
+#[derive(Clone)]
 pub enum Decoded {
-    Clip(Clip),
-    Stream(Encoded),
+    Clip(Arc<Clip>),
+    Stream(Arc<Encoded>),
+}
+impl Decoded {
+    fn load(bytes: &[u8], remaining: &mut usize, streamed: &mut usize) -> Result<Self, String> {
+        match stream_info(bytes)? {
+            Some(_) if bytes.len() > *streamed => Err("Stream exceeds the stream budget".into()),
+            Some(stream) if stream.window > *remaining => Err("Stream exceeds the decode budget".into()),
+            Some(stream) => {
+                *remaining -= stream.window;
+                *streamed -= bytes.len();
+                Ok(Self::Stream(Arc::new(stream)))
+            }
+            None => {
+                let clip = decode_pcm(bytes, *remaining)?;
+                *remaining -= clip.frames * clip.channels * 4;
+                Ok(Self::Clip(Arc::new(clip)))
+            }
+        }
+    }
+    fn duration(&self) -> f64 {
+        match self {
+            Self::Clip(c) => c.duration(),
+            Self::Stream(s) => s.frames as f64 / s.rate,
+        }
+    }
+    fn generator(&self, offset: f64, pitch: f64, looping: bool) -> Generator {
+        match self {
+            Self::Clip(clip) => Generator::Clip { clip: clip.clone(), position: offset * clip.rate, pitch, looping },
+            Self::Stream(stream) => {
+                Generator::Stream { playhead: Playhead::new(stream.clone()), position: offset * stream.rate, pitch, looping }
+            }
+        }
+    }
 }
 
 pub struct Mixer {
     pub engine: Arc<Mutex<Engine>>,
     pub config: Value,
     pub prefs: Prefs,
-    files: HashMap<String, Arc<Clip>>,
-    streams: HashMap<String, Arc<Encoded>>,
+    files: HashMap<String, Decoded>,
     loading: Option<Receiver<(String, Result<Decoded, String>)>>,
     pub errors: Vec<String>,
     pub active: Vec<Meta>,
@@ -344,7 +377,6 @@ impl Mixer {
             engine,
             prefs: Prefs(prefs),
             files: HashMap::new(),
-            streams: HashMap::new(),
             loading: None,
             errors: vec![],
             active: vec![],
@@ -401,31 +433,16 @@ impl Mixer {
             }
         }
         ids.truncate(32);
-        let beds: Vec<bool> = ids.iter().map(|id| self.music["file"] == id.as_str() || self.ambient.iter().any(|a| a["file"] == id.as_str())).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         self.loading = Some(rx);
         let library = self.library.clone();
         std::thread::spawn(move || {
-            let (mut remaining, mut streamed) = (24 * 1024 * 1024usize, STREAM_TOTAL);
-            for (id, bed) in ids.into_iter().zip(beds) {
-                // Only a bed may be a stream. It is charged its window, not its length.
-                let limit = if bed { streamed.min(STREAM_FILE) } else { remaining.min(8388608) };
-                let decoded = library.sample_within(&id, limit).and_then(|mut bytes| {
-                    let size = bytes.len();
-                    match if bed { stream_info(&mut bytes)? } else { None } {
-                        Some(stream) if stream.window > remaining => Err("Stream exceeds the decode budget".into()),
-                        Some(stream) => {
-                            remaining -= stream.window;
-                            streamed -= size;
-                            Ok(Decoded::Stream(stream))
-                        }
-                        None => {
-                            let clip = decode_pcm(&bytes, remaining)?;
-                            remaining = remaining.saturating_sub(clip.frames * clip.channels * 4);
-                            Ok(Decoded::Clip(clip))
-                        }
-                    }
-                });
+            let (mut remaining, mut streamed) = (DECODED_TOTAL, STREAM_TOTAL);
+            for id in ids {
+                let limit = remaining.min(PCM_FILE).max(streamed.min(STREAM_FILE));
+                let decoded = library
+                    .sample_within(&id, limit)
+                    .and_then(|bytes| Decoded::load(&bytes, &mut remaining, &mut streamed));
                 if tx.send((id, decoded)).is_err() {
                     break;
                 }
@@ -441,14 +458,7 @@ impl Mixer {
                 match decoded {
                     Ok(decoded) => {
                         restart |= self.running && (self.music["file"] == id.as_str() || self.ambient.iter().any(|a| a["file"] == id.as_str()));
-                        match decoded {
-                            Decoded::Clip(clip) => {
-                                self.files.insert(id, Arc::new(clip));
-                            }
-                            Decoded::Stream(stream) => {
-                                self.streams.insert(id, Arc::new(stream));
-                            }
-                        }
+                        self.files.insert(id, decoded);
                     }
                     Err(reason) => self.error(format!("{id} · {reason}")),
                 }
@@ -669,16 +679,15 @@ impl Mixer {
         source.stop = Some(e.at(t + length + 0.024));
         Self::add(e, id, source);
     }
-    pub fn file(&self, e: &mut Engine, id: u64, clip: &Arc<Clip>, time: f64, pitch: f64, looping: bool) {
-        let offset = if looping { (self.tick as f64 / 60. * pitch) % clip.duration() } else { 0. };
-        let generator = Generator::Clip { clip: clip.clone(), position: offset * clip.rate, pitch, looping };
-        Self::add(e, id, Source::new(generator, e.at(time)));
-    }
-    /// A streamed bed starts where the simulation clock says, on a whole
-    /// frame, and decodes as it plays.
-    fn stream(&self, e: &mut Engine, id: u64, stream: &Arc<Encoded>, time: f64, pitch: f64) {
-        let frame = (self.tick as f64 / 60. * pitch * stream.rate).floor() as usize % stream.frames;
-        let generator = Generator::Stream { playhead: Playhead::new(stream.clone()), position: frame as f64, pitch };
+    pub fn file(&self, e: &mut Engine, id: u64, file: &Decoded, time: f64, pitch: f64, looping: bool) {
+        // Looping beds join the simulation clock. One-shots start at frame zero.
+        let elapsed = self.tick as f64 / 60. * pitch;
+        let offset = match file {
+            _ if !looping => 0.,
+            Decoded::Clip(c) => elapsed % c.duration(),
+            Decoded::Stream(s) => ((elapsed * s.rate).floor() % s.frames as f64) / s.rate,
+        };
+        let generator = file.generator(offset, pitch, looping);
         Self::add(e, id, Source::new(generator, e.at(time)));
     }
     fn texture(&self, e: &mut Engine, id: u64, parts: &[tables::Bed], t: f64) {
@@ -731,7 +740,7 @@ impl Mixer {
         let def = self.definition(cue);
         let graph = def["graph"].as_str().map(String::from);
         let clip = match &graph {
-            Some(g) => self.graphs.as_ref()?.clip(g)?,
+            Some(g) => Decoded::Clip(self.graphs.as_ref()?.clip(g)?),
             None => self.files.get(def["file"].as_str()?)?.clone(),
         };
         let rate = row["rate"].as_f64()?;
@@ -767,7 +776,7 @@ impl Mixer {
                 v.gain.set(gain as f32, e.frame.max((t * e.rate).round() as u64));
             }
         }
-        let generator = Generator::Clip { clip: clip.clone(), position: offset * clip.rate, pitch: rate, looping };
+        let generator = clip.generator(offset, rate, looping);
         Self::add(e, id, Source::new(generator, e.at(t)));
         if BUSES[bus] == "dialogue" || def["duck"] == true {
             if let Some(m) = self.meta(id) {
@@ -1089,9 +1098,8 @@ impl Mixer {
         let beds: Vec<(Value, bool)> = self.ambient.iter().map(|a| (a.clone(), false)).chain([(self.music.clone(), true)]).collect();
         for (a, music) in beds {
             let clip = a["file"].as_str().and_then(|f| self.files.get(f)).cloned();
-            let stream = a["file"].as_str().and_then(|f| self.streams.get(f)).cloned();
             let texture = if music { None } else { a["preset"].as_str().and_then(tables::texture) };
-            if clip.is_none() && stream.is_none() && texture.is_none() {
+            if clip.is_none() && texture.is_none() {
                 continue;
             }
             let level = clamp(a["gain"].as_f64().unwrap_or(1.), 0., 2.);
@@ -1103,17 +1111,16 @@ impl Mixer {
                 continue;
             };
             let pitch = clamp(a["pitch"].as_f64().unwrap_or(1.), 0.4, 2.);
-            match (&clip, &stream, texture) {
-                (Some(clip), _, _) => self.file(e, id, clip, t, pitch, true),
-                (None, Some(stream), _) => self.stream(e, id, stream, t, pitch),
-                (None, None, Some(parts)) => self.texture(e, id, parts, t),
+            match (&clip, texture) {
+                (Some(clip), _) => self.file(e, id, clip, t, pitch, true),
+                (None, Some(parts)) => self.texture(e, id, parts, t),
                 _ => {}
             }
             let rise = clamp(a["rise"].as_f64().unwrap_or(if a["preset"] == "crowd" { 1.6 } else { 0.38 }), -1., 3.);
             self.beds.push((id, level, rise));
         }
         let style = self.music["preset"].as_str().filter(|p| tables::score(p).is_some());
-        let has_file = self.music["file"].as_str().is_some_and(|f| self.files.contains_key(f) || self.streams.contains_key(f));
+        let has_file = self.music["file"].as_str().is_some_and(|f| self.files.contains_key(f));
         self.score = if has_file { None } else { style.map(String::from) };
         if let Some(style) = &self.score {
             let bpm = self.music["bpm"].as_f64().unwrap_or(tables::score(style).map_or(100., |s| s.bpm));
@@ -1210,14 +1217,23 @@ impl Mixer {
                     json!({"name":v.name,"bus":BUSES[v.bus],"gain":voice.map(|x|x.gain.value),"pan":voice.and_then(|x|x.placement.as_ref()).map(|p|p.pan.value),"layers":voice.map_or(0,|x|x.sources.len())})
                 })
                 .collect();
-            let files: Vec<Value> = m.files.iter().map(|(id, c)| json!({"id":id,"channels":c.channels,"frames":c.frames,"rate":c.rate,"bytes":c.channels*c.frames*4})).collect();
-            let streams: Vec<Value> = m.streams.iter().map(|(id, s)| json!({"id":id,"channels":s.channels,"frames":s.frames,"rate":s.rate,"encodedBytes":s.data.len(),"windowBytes":s.window})).collect();
+            let (mut files, mut streams, mut ids) = (vec![], vec![], vec![]);
+            for (id, recording) in &m.files {
+                match recording {
+                    Decoded::Clip(c) => {
+                        ids.push(id);
+                        files.push(json!({"id":id,"channels":c.channels,"frames":c.frames,"rate":c.rate,"bytes":c.channels*c.frames*4}));
+                    }
+                    Decoded::Stream(s) => streams.push(json!({"id":id,"codec":s.asset.info.codec.as_str(),"channels":s.channels,
+                        "frames":s.frames,"rate":s.rate,"encodedBytes":s.asset.encoded_len(),"windowBytes":s.window})),
+                }
+            }
             let state = if output != "running" { output } else if m.live { "running" } else { "suspended" };
             json!({"state":state,"running":m.running,"events":m.counters.events,"scheduled":m.counters.scheduled,"dropped":m.counters.dropped,
                 "duplicates":m.counters.duplicates,"late":m.counters.late,"time":e.now(),"beat":m.beat,"score":m.score,"peak":e.peak,"loudest":e.loudest,
                 "callbacks":e.callbacks,"reduction":e.reduction(),
                 "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(e.bus[i].value))).collect::<Map<String,Value>>(),
-                "master":e.master.value,"active":active,"files":m.files.keys().collect::<Vec<_>>(),"decodedFiles":files,"streams":streams,
+                "master":e.master.value,"active":active,"files":ids,"decodedFiles":files,"streams":streams,
                 "voiceLimits":{"tracked":m.budget.0,"active":m.budget.1},"virtual":m.parked.values().collect::<Vec<_>>(),
                 "virtualizations":m.counters.parkings,"promotions":m.counters.promotions,"stolen":m.counters.stolen,"realignments":m.counters.realignments,
                 "instances":m.instances.iter().filter_map(|(id,v)|{let v=m.active.iter().find(|x|x.id==*v)?;let c=v.cursor.as_ref()?;
@@ -1257,6 +1273,134 @@ fn custom_layer(a: &Value) -> Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use world::audio::codec;
+
+    // A real, seekable two-frame FLAC. Positive samples before the block
+    // boundary, negative samples in a short final block for cursor tests.
+    fn flac() -> Vec<u8> {
+        let mut bytes = b"fLaC\x00\x00\x00\x22".to_vec();
+        bytes.extend([8, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(((48000u64 << 44) | (15 << 36) | 2560).to_be_bytes());
+        bytes.extend([0; 16]);
+        bytes.extend([0x83, 0, 0, 36]);
+        let mut data = Vec::<u8>::new();
+        for (i, count, value) in [(0u8, 2048u16, 8192i16), (1, 512, -8192)] {
+            bytes.extend((u64::from(i) * 2048).to_be_bytes());
+            bytes.extend((data.len() as u64).to_be_bytes());
+            bytes.extend(count.to_be_bytes());
+            let mut frame = vec![0xff, 0xf8, 0x70, 8, i];
+            frame.extend((count - 1).to_be_bytes());
+            frame.push(codec::crc8(&frame));
+            frame.push(2); // verbatim 16-bit mono
+            for _ in 0..count {
+                frame.extend(value.to_be_bytes());
+            }
+            frame.extend(codec::crc16(&frame).to_be_bytes());
+            data.extend(frame);
+        }
+        bytes.extend(data);
+        bytes
+    }
+
+    #[test]
+    fn cooked_cues_validate_and_charge_both_budgets() {
+        let mut bytes = flac();
+        let mut decoded = 2560 * 4;
+        let mut encoded = bytes.len() - 1;
+        assert!(Decoded::load(&bytes, &mut decoded, &mut encoded).is_err());
+        encoded += 1;
+        decoded -= 1;
+        assert!(Decoded::load(&bytes, &mut decoded, &mut encoded).is_err());
+        decoded += 1;
+        let Decoded::Stream(s) = Decoded::load(&bytes, &mut decoded, &mut encoded).unwrap() else { panic!("expected a stream") };
+        assert_eq!((decoded, encoded), (0, 0));
+        let mut reader = Playhead::new(s);
+        for i in [2047, 2048, 2047, 2048, 2559, 0] {
+            assert_eq!(reader.at(i), [if i < 2048 { 0.25 } else { -0.25 }; 2]);
+        }
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(stream_info(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_sealed_mixed_stream_bank_plays_graphs_one_shots_and_cursors() {
+        use sha2::{Digest, Sha256};
+        use std::{
+            fs,
+            time::{Duration, Instant, SystemTime},
+        };
+
+        // Both recordings fit on their own, but together exceed the PCM cap.
+        let blocks = (PCM_FILE / 1024 - 1) as u32;
+        let mut ima = b"RIFF".to_vec();
+        ima.extend((52 + blocks * 1024).to_le_bytes());
+        ima.extend(b"WAVEfmt \x14\0\0\0\x11\0\x01\0");
+        ima.extend(48000u32.to_le_bytes());
+        ima.extend((48000u32 * 1024 / 2041).to_le_bytes());
+        ima.extend(b"\0\x04\x04\0\x02\0\xf9\x07fact\x04\0\0\0");
+        ima.extend((blocks * 2041).to_le_bytes());
+        ima.extend(b"data");
+        ima.extend((blocks * 1024).to_le_bytes());
+        ima.resize(codec::ADPCM_HEADER + blocks as usize * 1024, 0);
+        ima[codec::ADPCM_HEADER + 1] = 32;
+        let lossless = flac();
+        assert!(ima.len() < PCM_FILE && ima.len() + lossless.len() > PCM_FILE);
+
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pe-audio-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("audio")).unwrap();
+        let mut manifest = json!({"schema":1,"build":"audio-test","files":{}});
+        for (id, bytes) in [("long", &ima), ("short", &lossless)] {
+            let name = format!("audio/{id}.wav");
+            fs::write(dir.join(&name), bytes).unwrap();
+            manifest["files"][name] = json!({"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))});
+        }
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let library = Library::new(&Bundle::open(&dir).unwrap());
+        let config = json!({"graphs":{
+            "hit":{"duration":0.01,"gain":1,"fade":0,"nodes":[{"id":"read","type":"sample","file":"short"}]},
+            "rain":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"read","type":"sample","file":"long","loop":true}]}
+        },"cues":{"steps":{"file":"short"}}});
+        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
+        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null);
+        mixer.preload();
+        mixer.scene("playing", 1);
+        let start = Instant::now();
+        while mixer.graphs.is_none() || !mixer.files.contains_key("short") {
+            mixer.update(1, &Value::Null);
+            assert!(mixer.errors.is_empty(), "{:?}", mixer.errors);
+            assert!(start.elapsed() < Duration::from_secs(10), "audio loader timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let info = mixer.inspect("null");
+        let files = &info["graphs"]["samples"]["files"];
+        assert_eq!(files["short"]["codec"], "flac");
+        assert_eq!(files["long"]["codec"], "ima-adpcm");
+        assert_eq!(info["streams"][0]["codec"], "flac");
+        let mut out = vec![0.; 8192];
+        for cue in ["hit", "steps"] {
+            mixer.play(cue, &Value::Null);
+            engine.lock().unwrap().render(&mut out, 2);
+            assert!(out.iter().any(|&s| s > 0.001), "{cue} was silent");
+            assert!(engine.lock().unwrap().voices.is_empty(), "{cue} looped");
+        }
+        mixer.update(
+            2,
+            &json!({"soundCursors":{"walk":{"playing":true,"instance":"walk","cue":"steps",
+            "sourceRate":48000,"sourceSample":2048,"frames":2560,"rate":1,"tick":2}}}),
+        );
+        engine.lock().unwrap().render(&mut out, 2);
+        assert!(out.iter().any(|&s| s < -0.001) && out.iter().all(|&s| s <= 0.), "seek missed the short final block");
+        assert!(engine.lock().unwrap().voices.is_empty());
+
+        let mut changed = lossless;
+        changed[0] ^= 1;
+        fs::write(dir.join("audio/short.wav"), changed).unwrap();
+        assert!(library.sample_within("short", STREAM_FILE).unwrap_err().contains("Content has changed"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_source_to_the_right_pans_right_and_fades_with_distance() {
         let camera = json!({"eye":[0,0,0],"target":[0,0,-1]});

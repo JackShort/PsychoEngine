@@ -1,26 +1,15 @@
-//! Streamed music, as `streamInfo` and `streamFrames` in `web/audio.mjs`.
-//! A music-length recording is cooked as IMA ADPCM in 2041-frame blocks
-//! that each restart their own predictor. The file stays encoded in memory
-//! and the output callback decodes only the block it is playing, at the
-//! original sample rate.
+//! Cooked IMA-ADPCM and FLAC streams. The loader validates the container
+//! with the same codec as the graph bank. Each voice keeps just the two
+//! blocks needed for interpolation across a block or loop boundary.
 use std::sync::Arc;
+use world::audio::codec::{self, StreamAsset};
 
 /// The largest streamed file, and all streamed files together.
 pub const STREAM_FILE: usize = 24 * 1024 * 1024;
 pub const STREAM_TOTAL: usize = 48 * 1024 * 1024;
-pub const BLOCK: usize = 2041;
-const HEADER: usize = 60;
-const STEPS: [i32; 89] = [
-    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190,
-    209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
-    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500,
-    20350, 22385, 24623, 27086, 29794, 32767,
-];
-const MOVES: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
 
-/// One cooked stream, still encoded.
 pub struct Encoded {
-    pub data: Vec<u8>,
+    pub asset: StreamAsset,
     pub channels: usize,
     pub rate: f64,
     pub frames: usize,
@@ -28,89 +17,24 @@ pub struct Encoded {
     pub window: usize,
 }
 
-/// None for PCM. Only the exact layout the cooker writes is a stream, and
-/// then it takes the bytes.
-pub fn stream_info(bytes: &mut Vec<u8>) -> Result<Option<Encoded>, String> {
-    let b = &*bytes;
-    let u16 = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
-    let u32 = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
-    if b.len() < 24 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" || &b[12..16] != b"fmt " || u16(20) != 0x11 {
-        return Ok(None);
-    }
-    if b.len() <= HEADER || b.len() > STREAM_FILE {
+/// None for plain PCM. The extension is .wav for both cooked stream formats.
+pub fn stream_info(bytes: &[u8]) -> Result<Option<Encoded>, String> {
+    if bytes.len() > STREAM_FILE {
         return Err("Invalid stream size".into());
     }
-    let (channels, rate, frames, size) = (u16(22), u32(24), u32(48), u32(56));
-    if u32(16) != 20
-        || !(1..=2).contains(&channels)
-        || !(8000..=96000).contains(&rate)
-        || u16(32) != 1024 * channels
-        || u16(34) != 4
-        || u16(36) != 2
-        || u16(38) != BLOCK
-        || &b[40..44] != b"fact"
-        || u32(44) != 4
-        || &b[52..56] != b"data"
-    {
-        return Err("Unsupported stream layout".into());
-    }
-    if frames < 1 || size != frames.div_ceil(BLOCK) * 1024 * channels || b.len() != HEADER + size || u32(4) + 8 != b.len() {
-        return Err("Stream length mismatch".into());
-    }
-    let window = frames.min(rate * 3) * channels * 4;
-    Ok(Some(Encoded { data: std::mem::take(bytes), channels, rate: rate as f64, frames, window }))
+    let Some(asset) = codec::parse_stream(bytes)? else {
+        return Ok(None);
+    };
+    let info = asset.info;
+    let frames = usize::try_from(info.frames).map_err(|_| "Invalid stream frame count")?;
+    let window = (info.frames.min(info.rate * codec::WINDOW) * info.channels * 4) as usize;
+    Ok(Some(Encoded { asset, channels: info.channels as usize, rate: info.rate as f64, frames, window }))
 }
 
+#[cfg(test)]
 impl Encoded {
-    fn base(&self, index: usize) -> usize {
-        HEADER + index * 1024 * self.channels
-    }
-    /// The first frame of a block is stored whole in its header.
-    fn head(&self, index: usize, channel: usize) -> f32 {
-        let at = self.base(index) + 4 * channel;
-        i16::from_le_bytes([self.data[at], self.data[at + 1]]) as f32 / 32768.
-    }
-    /// Decode one whole block, interleaved, into `out`.
-    fn decode(&self, index: usize, out: &mut [f32]) {
-        let (n, d, base) = (self.channels, &self.data, self.base(index));
-        for c in 0..n {
-            let head = base + 4 * c;
-            let mut p = i16::from_le_bytes([d[head], d[head + 1]]) as i32;
-            let mut step = d[head + 2].min(88) as i32;
-            out[c] = p as f32 / 32768.;
-            let mut k = 1;
-            let mut i = base + 4 * n + 4 * c;
-            while k < BLOCK {
-                for j in 0..4 {
-                    let mut code = d[i + j] as i32;
-                    for _ in 0..2 {
-                        let size = STEPS[step as usize];
-                        let mut delta = size >> 3;
-                        if code & 4 != 0 {
-                            delta += size;
-                        }
-                        if code & 2 != 0 {
-                            delta += size >> 1;
-                        }
-                        if code & 1 != 0 {
-                            delta += size >> 2;
-                        }
-                        p = if code & 8 != 0 { (p - delta).max(-32768) } else { (p + delta).min(32767) };
-                        step = (step + MOVES[(code & 7) as usize]).clamp(0, 88);
-                        out[k * n + c] = p as f32 / 32768.;
-                        k += 1;
-                        code >>= 4;
-                    }
-                }
-                i += 4 * n;
-            }
-        }
-    }
-    /// `count` frames from frame `start`, one vector per channel. The
-    /// position wraps, so a loop needs no seam handling by the caller.
-    #[cfg(test)]
-    pub fn frames_from(&self, start: usize, count: usize) -> Vec<Vec<f32>> {
-        let mut reader = Playhead::new(Arc::new(Encoded { data: self.data.clone(), ..*self }));
+    fn frames_from(self: &Arc<Self>, start: usize, count: usize) -> Vec<Vec<f32>> {
+        let mut reader = Playhead::new(self.clone());
         let mut out = vec![Vec::with_capacity(count); self.channels];
         for i in 0..count {
             let frame = reader.at((start + i) % self.frames);
@@ -122,41 +46,47 @@ impl Encoded {
     }
 }
 
-/// Plays one stream on the output callback. It keeps the block under the
-/// play position decoded, so a block is decoded once each time it plays.
 pub struct Playhead {
     pub stream: Arc<Encoded>,
-    block: Option<usize>,
-    cache: Vec<f32>,
+    cache: [(Option<usize>, Vec<i16>); 2],
 }
 impl Playhead {
-    /// Allocate here, off the output callback.
     pub fn new(stream: Arc<Encoded>) -> Self {
-        let cache = vec![0.; BLOCK * stream.channels];
-        Self { stream, block: None, cache }
+        let samples = stream.asset.info.block_frames as usize * stream.channels;
+        let cache = std::array::from_fn(|_| (None, Vec::with_capacity(samples)));
+        Self { stream, cache }
     }
     /// The frame at `frame`, below `frames`, as left and right.
     pub fn at(&mut self, frame: usize) -> [f32; 2] {
         let s = &*self.stream;
-        let (index, offset) = (frame / BLOCK, frame % BLOCK);
-        let pick = |c: usize| c.min(s.channels - 1);
-        if self.block != Some(index) {
-            // The next frame after a block is the head of the next one,
-            // which needs no decoding.
-            if offset == 0 {
-                return [s.head(index, pick(0)), s.head(index, pick(1))];
+        let block = s.asset.info.block_frames as usize;
+        let index = frame / block;
+        if self.cache[0].0 != Some(index) {
+            self.cache.swap(0, 1);
+            let (key, samples) = &mut self.cache[0];
+            if *key != Some(index) {
+                *key = Some(index);
+                if s.asset.decode_block(index as u32, samples).is_err() {
+                    // Never replay old samples or retry a malformed block on every frame.
+                    samples.clear();
+                }
             }
-            s.decode(index, &mut self.cache);
-            self.block = Some(index);
         }
-        let n = s.channels;
-        [self.cache[offset * n + pick(0)], self.cache[offset * n + pick(1)]]
+        let samples = &self.cache[0].1;
+        if samples.is_empty() {
+            return [0.; 2];
+        }
+        let i = frame % block * s.channels;
+        [f32::from(samples[i]) / 32768., f32::from(samples[i + s.channels - 1]) / 32768.]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codec::{ADPCM_HEADER as HEADER, ADPCM_MOVES as MOVES, ADPCM_STEPS as STEPS};
+    const BLOCK: usize = codec::ADPCM_BLOCK as usize;
+
     /// The cooker's layout and arithmetic, as tests/unit/audio-stream.mjs writes
     /// it. Returns the file and what it decodes to, one vector per channel.
     fn cook(rate: u32, pcm: &[Vec<i16>]) -> (Vec<u8>, Vec<Vec<f32>>) {
@@ -238,15 +168,15 @@ mod tests {
         file[60..62].copy_from_slice(&(-3i16).to_le_bytes());
         file[62] = 5;
         file[64..68].copy_from_slice(&[7 | 15 << 4, 8 << 4, 4 | 3 << 4, 12 | 1 << 4]);
-        let s = stream_info(&mut file).unwrap().unwrap();
+        let s = Arc::new(stream_info(&file).unwrap().unwrap());
         let out: Vec<f32> = s.frames_from(0, 9)[0].iter().map(|v| v * 32768.).collect();
         assert_eq!(out, [-3., 19., -27., -21., -27., 23., 69., 13., 35.]);
     }
     #[test]
     fn a_stream_decodes_every_window_and_wraps() {
         for (rate, channels, frames) in [(48000, 2, 15000), (44100, 1, 2041), (22050, 2, 4083), (8000, 1, 1), (96000, 2, 70)] {
-            let (mut file, decoded) = cook(rate, &song(rate, frames, channels));
-            let s = stream_info(&mut file).unwrap().unwrap();
+            let (file, decoded) = cook(rate, &song(rate, frames, channels));
+            let s = Arc::new(stream_info(&file).unwrap().unwrap());
             assert_eq!((s.channels, s.rate, s.frames), (channels, rate as f64, frames));
             assert_eq!(s.window, frames.min(rate as usize * 3) * channels * 4);
             assert_eq!(s.frames_from(0, frames), decoded);
@@ -259,7 +189,7 @@ mod tests {
                 }
             }
             // A mono stream plays the same frame in both ears.
-            let mut reader = Playhead::new(Arc::new(s));
+            let mut reader = Playhead::new(s);
             let first = reader.at(0);
             assert!(channels == 2 || first[0] == first[1]);
         }
@@ -268,13 +198,14 @@ mod tests {
     fn a_bed_plays_through_the_engine_at_its_pitch_and_loops() {
         use super::super::engine::{Engine, Generator, Source, Voice};
         // Two seconds of 220 Hz at 22,050 Hz, played at 1.5 on a 48 kHz device.
-        let tone: Vec<i16> = (0..44100).map(|i| (8192. * (i as f64 * 220. / 22050. * std::f64::consts::TAU).sin()).round() as i16).collect();
-        let (mut file, _) = cook(22050, &[tone]);
-        let stream = Arc::new(stream_info(&mut file).unwrap().unwrap());
+        let tone: Vec<i16> =
+            (0..44100).map(|i| (8192. * (i as f64 * 220. / 22050. * std::f64::consts::TAU).sin()).round() as i16).collect();
+        let (file, _) = cook(22050, &[tone]);
+        let stream = Arc::new(stream_info(&file).unwrap().unwrap());
         let mut e = Engine::new(48000., 0.);
         e.master.set(1., 0);
         let mut voice = Voice { id: 1, bus: 0, gain: super::super::dsp::Param::new(1.), placement: None, sources: vec![] };
-        voice.sources.push(Source::new(Generator::Stream { playhead: Playhead::new(stream), position: 0., pitch: 1.5 }, 0));
+        voice.sources.push(Source::new(Generator::Stream { playhead: Playhead::new(stream), position: 0., pitch: 1.5, looping: true }, 0));
         e.voices.push(voice);
         // Past the loop point twice over.
         let mut out = vec![0f32; 48000 * 2 * 3];
@@ -293,8 +224,8 @@ mod tests {
         pcm[4..8].copy_from_slice(&40u32.to_le_bytes());
         pcm[8..16].copy_from_slice(b"WAVEfmt ");
         pcm[20] = 1;
-        assert!(stream_info(&mut pcm).unwrap().is_none() && pcm.len() == 48);
-        assert!(stream_info(&mut vec![0; 12]).unwrap().is_none());
+        assert!(stream_info(&pcm).unwrap().is_none() && pcm.len() == 48);
+        assert!(stream_info(&[0; 12]).unwrap().is_none());
         let edit = |at: usize, value: u8| {
             let mut copy = file.clone();
             copy[at] = value;
@@ -315,11 +246,11 @@ mod tests {
             edit(57, 0),
             edit(4, 0),
         ] {
-            assert!(stream_info(&mut bad.clone()).is_err());
+            assert!(stream_info(&bad).is_err());
         }
         let mut huge = file.clone();
         huge.resize(STREAM_FILE + 1, 0);
-        assert!(stream_info(&mut huge).is_err());
+        assert!(stream_info(&huge).is_err());
         assert!(super::super::mixer::decode_pcm(&file, 1 << 24).is_err());
     }
 }
