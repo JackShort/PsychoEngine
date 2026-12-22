@@ -18,7 +18,8 @@ function find(keys,sample){
   return Math.max(0,low-1)
 }
 
-export async function soundtrack({samples,offset,events,listeners,audio,stem,acoustics},base,build,send,plugins){
+// `progress(done,total)` hears how far the render has got, twice a second.
+export async function soundtrack({samples,offset,events,listeners,audio,stem,acoustics},base,build,send,plugins,progress){
   if(!Number.isSafeInteger(samples)||!Number.isSafeInteger(offset)||offset<0||samples<1||
      offset+samples>rate*600||!listeners?.length)throw Error('invalid PCM range or listener')
   const options={...base,...audio,cues:{...base?.cues,...audio?.cues}}
@@ -125,7 +126,8 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
   }
   await m.graphs?.stream?.bake(ctx)
   if(m.errors.length)throw Error('stream mix: '+m.errors.join(', '))
-  const rendered=await ctx.startRendering()
+  const watch=progress&&setInterval(()=>progress(Math.round(ctx.currentTime*rate),guard+offset+samples),500)
+  const rendered=await ctx.startRendering().finally(()=>clearInterval(watch))
   const l=rendered.getChannelData(0),r=rendered.getChannelData(1)
   let peak=0,clipped=0,sumSquares=0
   for(let chunk=0;chunk<samples;chunk+=65536){

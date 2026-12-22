@@ -11,13 +11,25 @@ import {initFixture,listenLocal,openGPU,previewFiles} from '../tests/runtime/har
 const dir=process.argv[2], channel=path.basename(dir)
 const engineRoot=fileURLToPath(new URL('..',import.meta.url))
 let browser, active, timer, closing=false, mixSink=null
+// What the capture is doing. `steps` counts everything it finishes, down to
+// single draws and files, so the engine can tell slow work from a stuck page.
+let work={phase:'load'}, steps=0
+// The page being used or loaded. Closing it stops whatever it is doing, even
+// inside one long call. `cancelled` covers the moments without a page.
+let current=null, cancelled=false
+const step=(phase,completed,total)=>{
+  steps++
+  if(phase)work={phase,completed,total}
+}
 const hash=data=>createHash('sha256').update(data).digest('hex')
 const origin='http://127.0.0.1/'
 async function loadScene(q){
   const {width,height,build,seal}=q
   const key=[width,height,build,seal,!!q.compact,q.candidate?.id??'sealed'].join('/')
+  step('load')
   const warm=!!browser?.isConnected()
   if(!warm){browser=await openGPU();active=null}
+  if(closing){await browser.close();throw Error('Preview is closing')}
   if(active?.key===key && !active.page.isClosed())return {warm,loaded:false}
   const manifest=fs.readFileSync(path.join(q.dir,'manifest.json'))
   if(hash(manifest)!==seal)throw Error('Manifest changed during preview')
@@ -68,8 +80,12 @@ async function loadScene(q){
   }
   const page=await browser.newPage({viewport:{width,height},serviceWorkers:'block'})
   try {
+    current=page
+    if(cancelled)throw Error('Capture cancelled')
     const deliver=previewFiles(read)
+    await page.exposeFunction('previewStep',step)
     await page.route('**/*',async route=>{
+      step()
       const url=route.request().url()
       if(url===origin)return route.fulfill({contentType:'text/html',body:'<!doctype html><style>*{margin:0}canvas{display:block;width:100vw;height:100vh}</style><canvas></canvas>'})
       if(url===origin+'__mix_chunk'&&route.request().method()==='POST'&&mixSink){
@@ -99,6 +115,7 @@ async function loadScene(q){
     })
     await page.goto(origin)
     await page.evaluate(installCoverageProbe)
+    await page.evaluate(installReplay)
     const app='app-'+build
     await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true})
     await page.evaluate(async()=>{
@@ -111,21 +128,54 @@ async function loadScene(q){
     return {warm,loaded:true}
   }catch(e){await page.close();throw e}
 }
-async function pose({tick,recording}){
-  if(recording){
-    g.restore(JSON.stringify(recording))
+// Simulate in short slices. A whole recording in one call would block the page
+// for minutes and look the same as a crash.
+function installReplay(){
+  window.advanceTo=async(tick,phase='replay',total=tick)=>{
+    for(;;){
+      const start=performance.now()
+      while(g.tick()<tick&&performance.now()-start<250){
+        const from=g.tick()
+        g.advance(Math.min(4,tick-from))
+        if(g.tick()===from)return
+      }
+      if(g.tick()>=tick)return
+      await previewStep(phase,g.tick(),total)
+    }
+  }
+  // Play the whole recording and check it, as g.restore does, then go to `tick`.
+  window.replayTo=async(recording,tick)=>{
+    if(!recording){
+      g.restore(opening)
+      return advanceTo(tick)
+    }
+    if(recording.epochs?.length)g.restore(JSON.stringify(recording))
+    else{
+      g.reset(recording.seed,recording.seat)
+      for(const input of recording.inputs)g.command(JSON.stringify(input))
+      await advanceTo(recording.ticks)
+      // `integrity` covers the seed, every input, the length and the digest.
+      const played=JSON.parse(g.save())
+      for(const key of ['version','simulation','ticks','digest','integrity'])
+        if(played[key]!==recording[key])throw Error('Recording mismatch: '+key)
+    }
     if(g.digest()!==recording.digest)throw Error('Recording digest mismatch')
     if(tick>recording.ticks)throw Error('Requested tick exceeds recording')
-    g.seek(tick)
-  }else{
-    g.restore(opening)
-    if(tick)g.advance(tick)
+    // Going back uses a snapshot when one is held. They cover the last 5,760
+    // ticks. Before that the run starts over, so take it in slices again.
+    if(recording.ticks-tick>5000){
+      g.seek(0)
+      await advanceTo(tick)
+    }else g.seek(tick)
   }
+}
+async function pose({tick,recording}){
+  await replayTo(recording,tick)
   if(g.tick()!==tick)throw Error('Run ended at '+g.tick()+', requested '+tick)
   return g.digest()
 }
 async function drawView({spec,tick,count,first,jitter=true,measureDraw,debug=0}){
-  if(tick!==g.tick())g.advance(tick-g.tick())
+  await advanceTo(tick)
   if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
   if(g.levelStatus&&JSON.parse(g.levelStatus())?.id!==openingLevel)throw Error('Level changed. Use view.diagnose for a level transition.')
   const cameras=world.scene.entities.filter(e=>e.components.Camera)
@@ -145,6 +195,7 @@ async function drawView({spec,tick,count,first,jitter=true,measureDraw,debug=0})
   const present=async(reset,extra)=>{
     await new Promise(requestAnimationFrame)
     if(!r.draw(g,JSON.stringify({...lens,...extra,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
+    await previewStep()
   }
   const observed={measureDraw:measureDraw??undefined,...(debug?{debug}:{})}
   // A held view loads all its tiles before the warmup, which starts afresh.
@@ -181,14 +232,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
   const totalSamples=offset+samples
   const targetEndTick=tick+Math.ceil(samples/800)
   const maxTick=recording?Math.min(targetEndTick,recording.ticks):targetEndTick
-  if(recording){
-    g.restore(JSON.stringify(recording))
-    if(g.digest()!==recording.digest)throw Error('Recording digest mismatch')
-    g.seek(baseTick)
-  }else{
-    g.restore(opening)
-    if(baseTick)g.advance(baseTick)
-  }
+  await replayTo(recording,baseTick)
   const [{soundtrack},{audioConfig}]=await Promise.all([
     import('./'+app+'/mix.mjs'),
     import('./'+app+'/audio.mjs')
@@ -247,7 +291,12 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
       cursor:{...row,sourceSample:whole,sourceFraction:frac,rate}
     })
   }
+  let shown=performance.now()
   for(let t=baseTick;t<=maxTick;t++){
+    if(performance.now()-shown>250){
+      await previewStep('listen',t-baseTick,maxTick-baseTick)
+      shown=performance.now()
+    }
     if(t>baseTick){
       g.advance(1)
       if(g.tick()!==t)break
@@ -315,7 +364,8 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
   }
   const report=await soundtrack(
     {samples,offset,events,listeners,audio:{}},
-    baseAudio,build,send,world.game.play?.plugins
+    baseAudio,build,send,world.game.play?.plugins,
+    (done,total)=>previewStep('audio',done,total)
   )
   return {...report,eventCount:events.length,listenerCount:listeners.length,prerollTicks}
 }
@@ -380,6 +430,8 @@ async function inspectTile({ranges,queries,measureDraw}){
 }
 async function sweep(q,status,page){
   const {width,height,warmup,work,series,jitter}=q, tiles=[], images=[]
+  const total=series.reduce((n,row)=>n+row.samples.length,0)
+  step('frames',0,total)
   try{
   for(const [index,row] of series.entries()){
     const {seed,seat}=await page.evaluate(resetSeries,{...row,code:row.state===undefined?undefined:active.code.toString("base64")})
@@ -398,6 +450,7 @@ async function sweep(q,status,page){
       const png=await page.screenshot({type:'png',timeout:15000})
       fs.writeFileSync(path.join(work,'tile-'+tiles.length+'.png'),png)
       images.push(png.toString('base64'))
+      step('frames',tiles.length+1,total)
       tiles.push({series:index,seed,seat,label,commandDigest,lens,sha256:hash(png),...(virtualTiles&&{virtualTiles}),...stamp})
     }
   }
@@ -442,12 +495,14 @@ async function sweep(q,status,page){
 }
 async function capture(q){
   const {views,width,height,tick,warmup,frames,fps,work}=q
-  const status=await loadScene(q),page=active.page
+  const status=await loadScene(q),page=current=active.page
   // The warm renderer is reused. Set the presentation-only debug pass for this request alone.
   await page.evaluate(on=>{r.set_debug_draw?.(on)},q.debugDraw===true)
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
   const lenses=[],images=[],virtualTiles=[]
+  let done=0
+  step('frames',0,views.length*frames)
   if(frames>1)fs.mkdirSync(path.join(work,'png'))
   for(const spec of views){
     for(let i=0;i<frames;i++){
@@ -456,6 +511,7 @@ async function capture(q){
       const image=await page.screenshot({type:'png',timeout:15000})
       if(i===0){images.push(image.toString('base64'));lenses.push(lens);if(tiles)virtualTiles.push(tiles)}
       if(frames>1)fs.writeFileSync(path.join(work,'png',String(i).padStart(6,'0')+'.png'),image)
+      step('frames',++done,views.length*frames)
     }
   }
   let audioReport=null
@@ -520,14 +576,36 @@ const server=net.createServer(socket=>{
     try{q=JSON.parse(input)}catch{return socket.destroy()}
     if(q.channel!==channel||closing)return socket.destroy()
     clearTimeout(timer)
+    // Closing stops a capture in progress instead of waiting behind it.
+    if(q.close){socket.end('{"closed":true}\n');return void shutdown()}
     count++
+    let state='queued'
+    // The engine hears every second that this process lives, and how far the
+    // capture has got. A request waiting its turn sees the steps of the one
+    // before it, since that is what it depends on.
+    const beat=setInterval(()=>{
+      if(socket.writable)socket.write(JSON.stringify({steps,progress:state==='queued'?{phase:'queued'}:work})+'\n')
+    },1000)
+    // The engine hangs up to cancel, and the system does it if the engine dies.
+    socket.once('close',()=>{
+      if(state==='active'){cancelled=true;current?.close().catch(()=>{})}
+      if(state!=='done')state='gone'
+    })
+    socket.resume()
+    const finish=reply=>{
+      clearInterval(beat)
+      if(state==='gone')return fs.rmSync(q.work,{recursive:true,force:true})
+      state='done'
+      socket.end(JSON.stringify(reply)+'\n')
+    }
     pending=pending.then(async()=>{
       try{
         if(closing)throw Error('Preview is closing')
-        const result=q.close?{closed:true}:await capture(q)
-        socket.end(JSON.stringify(result)+'\n')
-        if(q.close)await shutdown()
-      }catch(e){socket.end(JSON.stringify({error:String(e.message).slice(0,1600)})+'\n')}
+        if(state==='gone')throw Error('Capture cancelled')
+        state='active'
+        cancelled=false
+        finish(await capture(q))
+      }catch(e){finish({error:closing?'Preview closed before the capture finished':String(e.message).slice(0,1600)})}
       finally{if(!--count&&!closing)expire()}
     })
   })
