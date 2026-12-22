@@ -363,8 +363,7 @@ struct EmitParams {
 }
 
 // Packed auxiliary per-vertex emit descriptors at @group(1) @binding(4):
-// - Cloth: 2 vec4u per vertex -> [0] neighbors (4 physics node ids), [1] (dst_slot, node_id, has_normal, 0)
-// - Hair:  4 vec4u per vertex -> [0] guides, [1] bitcast<vec4f>(t), [2] bitcast<vec4f>(weights), [3] (dst_slot, 0, 0, 0)
+// 4 vec4u per hair vertex -> [0] guides, [1] bitcast<vec4f>(t), [2] bitcast<vec4f>(weights), [3] (dst_slot, 0, 0, 0)
 // Sharing one read-only storage binding keeps total compute storage buffers at 5 + 3 = 8 (WebGPU minimum limit).
 
 @group(1) @binding(0) var<uniform> pose_sync: PoseSyncParams;
@@ -423,37 +422,6 @@ fn xpbd_sync_pose(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
     nodes[i] = n;
-}
-
-@compute @workgroup_size(64)
-fn xpbd_emit_cloth_deltas(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= emit_params.counts.x) {
-        return;
-    }
-    let aux_base = i * 2u;
-    let neighbors = emit_aux[aux_base];
-    let dst_info = emit_aux[aux_base + 1u];
-    let n = nodes[dst_info.y];
-    let pos = n.pos_inv_mass.xyz;
-    let disp = pos - n.pin_rest.xyz;
-    var norm_out = vec4f(0.0);
-    if (dst_info.z != 0u) {
-        let p1 = nodes[neighbors.x].pos_inv_mass.xyz;
-        let p2 = nodes[neighbors.y].pos_inv_mass.xyz;
-        let p3 = nodes[neighbors.z].pos_inv_mass.xyz;
-        let p4 = nodes[neighbors.w].pos_inv_mass.xyz;
-        let na = cross(p1 - pos, p2 - pos);
-        let nb = cross(p3 - pos, p4 - pos);
-        let nsum = na + nb;
-        let nlen2 = dot(nsum, nsum);
-        if (nlen2 > 1e-12) {
-            norm_out = vec4f(nsum * inverseSqrt(nlen2), 1.0);
-        }
-    }
-    let dst = emit_params.counts.y + (dst_info.x * 8u);
-    write_delta_vec4(dst, vec4f(disp, 1.0));
-    write_delta_vec4(dst + 4u, norm_out);
 }
 
 fn sample_guide_disp(strand_idx: u32, t_param: f32) -> vec3f {

@@ -1972,7 +1972,7 @@ impl Renderer{
       let r=&self.steady;
       let cloud_bytes=r.clouds.bytes()+self.targets.clouds.bytes+r.dome.cloud_sky_bytes();
       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()
-          +r.distant.live_bytes()+r.dome.bytes+r.materials.bytes+r.world.bytes+r.transport.bytes
+          +r.distant.live_bytes()+r.dome.bytes+r.materials.bytes+r.world.gpu_bytes()+r.transport.bytes
           +r.fx.bytes()+r.hydrology.size()as usize+349524+std::mem::size_of::<Frame>();
       if let Some(a)=list.as_deref_mut(){
           a.push(json!({"id":"localShadows","bytes":r.local.bytes()}));

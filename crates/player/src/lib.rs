@@ -52,6 +52,7 @@ mod render;
 mod ui;
 mod effects;
 mod emission;
+mod cloth_wrap;
 mod gpu_sim;
 mod timing;
 mod shared;

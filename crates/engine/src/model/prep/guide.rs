@@ -189,7 +189,7 @@ fn live_cloth() -> Value {
     let count = json!({"type":"integer","minimum":1,"maximum":16,"default":4});
     let mut gravity = xyz.clone();
     gravity["default"] = json!([0, -9.81, 0]);
-    json!({"description":"Simulate the model's pieces as cloth while the game runs. True uses the defaults, false keeps a piece stiff although its material is named like cloth. Pieces with blend shapes and clustered pieces are left out. Only the coarse mesh moves, so also set threshold to 8192 and coarseTriangles high enough for a smooth cloth. gravity and wind use world axes, colliders use fitted model metres.",
+    json!({"description":"Simulate the model's pieces as cloth while the game runs. True uses the defaults, false keeps a piece stiff although its material is named like cloth. Pieces with blend shapes and clustered pieces are left out. The coarse mesh is simulated and the fine mesh follows it, so coarseTriangles sets how small the folds can be. gravity and wind use world axes, colliders use fitted model metres.",
         "oneOf":[{"type":"boolean"},{"type":"object","additionalProperties":false,"properties":{
             "gravity":gravity,"wind":xyz,
             "drag":range(0.,8.,0.45),"lift":range(0.,4.,0.12),"damping":range(0.,20.,1.8),

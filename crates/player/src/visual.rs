@@ -1363,7 +1363,8 @@ impl Planner {
                         self.requests.insert(detail.page);
                     }
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
-                    part.high=binding.map_or(gpu.loaded.is_some()&&wanted,|s|s.high(gpu.loaded.is_some(),wanted));
+                    let loaded=gpu.loaded.is_some()&&!self.pres_sim.is_fitting(part.slot);
+                    part.high=binding.map_or(loaded&&wanted,|s|s.high(loaded,wanted));
                 }
                 let section_mask = if driven { state.section_mask } else { part.section_mask };
                 // Classify rigid driven parts dynamically while they move, fade or
@@ -1825,7 +1826,7 @@ impl Planner {
                             if let Some(desc) = self.pres_sim.submit_piece(
                                 sim_key,
                                 sim_root,
-                                reset || last_high != part.high,
+                                reset,
                                 self.strands,
                             ) {
                                 let at = self.morphs.rows.len();
@@ -2640,6 +2641,7 @@ impl Visuals {
         limit: usize,
     ) {
         let frame = &mut self.planner;
+        self.bytes += frame.pres_sim.fit_fine(&self.device, &self.deltas, frame.sim_offline);
         frame.streams.begin(alpha);
         let seconds = (state.tick as f32 - (1. - alpha)).max(0.) / world::HZ as f32;
         let joints = state.host()

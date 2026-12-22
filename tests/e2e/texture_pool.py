@@ -139,9 +139,14 @@ def play(name, app, steps, out, size):
     return out
 
 
-def view(name, lens, frames=200):
+# Loading takes time, not frames: all plates need 12 to 15 seconds on a fast
+# PC, and longer while three players run at once.
+LOAD = {"ms": 30000}
+
+
+def view(name, lens, wait={"frames": 200}):
     """Move the camera, let it load, then look twice, two seconds apart."""
-    return [platform("camera", lens=lens, cut=True), {"wait": {"frames": frames}}, {"capture": name + ".png"},
+    return [platform("camera", lens=lens, cut=True), {"wait": wait}, {"capture": name + ".png"},
             {"inspect": name + ".json"}, {"wait": {"frames": 120}}, {"inspect": name + "-later.json"}]
 
 
@@ -176,9 +181,9 @@ def main():
     print("Prepared", out, flush=True)
     if args.prepare:
         return
-    route = [*view("wide", WIDE, 720), *view("near-array", above(7, 1.6)), *view("near-tiles", above(17, 1.6)), *view("back", WIDE)]
-    memory = [*view("before", WIDE, 720), platform("graphicsMemory", mib=160), *view("cut", WIDE), *view("cut-near", above(7, 1.6)),
-              platform("graphicsMemory", mib=None), {"wait": {"frames": 660}}, *view("restored", WIDE, 300)]
+    route = [*view("wide", WIDE, LOAD), *view("near-array", above(7, 1.6)), *view("near-tiles", above(17, 1.6)), *view("back", WIDE)]
+    memory = [*view("before", WIDE, LOAD), platform("graphicsMemory", mib=160), *view("cut", WIDE), *view("cut-near", above(7, 1.6)),
+              platform("graphicsMemory", mib=None), {"wait": {"frames": 660}}, *view("restored", WIDE, LOAD)]
     # Side by side, unless the GPU times matter.
     runs = [("large", apps["large"], route), ("small", apps["small"], route), ("system", apps["large"], memory)]
     with ThreadPoolExecutor(1 if args.serial else len(runs)) as pool:

@@ -4,6 +4,7 @@
 //! PsychoEngine's deterministic 60 Hz gameplay simulation (`world::Run`). Both CPU reference
 //! solvers (`XpbdClothSim`, `HairStrandGroomSim`) and the WebGPU compute runner (`GpuXpbdRunner`
 //! executing `shaders/sim_xpbd.wgsl`) share identical constraints, colliders, and bounds.
+use crate::cloth_wrap::{self, When};
 use crate::gpu;
 use art::cloth::{
     ClothCollider, ClothParams, ClothTopology, ConstraintBatch, DihedralBendConstraint,
@@ -14,6 +15,7 @@ use bytemuck::{Pod, Zeroable};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 
@@ -29,6 +31,8 @@ const MAX_LIVE_COLLIDERS: usize = 8;
 const MAX_PIECE_VERTEX_SPAN: u32 = 65_536;
 /// Maximum total delta-bank bytes reserved for presentation simulation in `Visuals::deltas`.
 const MAX_SIM_DELTA_BYTES: usize = 32 * 1024 * 1024;
+/// Vertices of a fine cloth mesh to bind per frame, about 3 ms in a browser.
+const FITTED_PER_FRAME: usize = 1024;
 /// Bytes per vertex in `deformation.wgsl` `Sample::Frame` stream banks (`[pos: vec4f, norm: vec4f]`).
 const STREAM_VERTEX_BYTES: u32 = 32;
 /// Horizontal wind direction matching `model_wind` in `main.wgsl`.
@@ -111,13 +115,6 @@ struct PoseSyncParamsGpu {
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 struct EmitParamsGpu {
     counts: [u32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug)]
-struct ClothEmitMetaGpu {
-    neighbors: [u32; 4],
-    target: [u32; 4],
 }
 
 #[repr(C)]
@@ -962,7 +959,6 @@ pub struct GpuXpbdRunner {
     solve_hair: w::ComputePipeline,
     finalize: w::ComputePipeline,
     sync_pose: w::ComputePipeline,
-    emit_cloth: w::ComputePipeline,
     emit_hair: w::ComputePipeline,
 }
 
@@ -1036,41 +1032,25 @@ fn upload_or_zero<T: Pod>(d: &Device, label: &str, usage: Usage, slice: &[T]) ->
     }
 }
 
-fn dispatch_dyn(
-    enc: &mut w::CommandEncoder,
-    label: &str,
-    pipe: &w::ComputePipeline,
-    bg: &w::BindGroup,
-    dynamic_offset: u32,
-    groups_x: u32,
-) {
+/// One pass for a whole simulation. A pass for each of its few hundred small
+/// dispatches took several milliseconds of processor time.
+fn simulation_pass(enc: &mut w::CommandEncoder) -> w::ComputePass<'_> {
+    enc.begin_compute_pass(&w::ComputePassDescriptor { label: Some("presentation simulation"), timestamp_writes: None })
+}
+
+fn dispatch_dyn(pass: &mut w::ComputePass, pipe: &w::ComputePipeline, bg: &w::BindGroup, dynamic_offset: u32, groups_x: u32) {
     if groups_x == 0 {
         return;
     }
-    let mut pass = enc.begin_compute_pass(&w::ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
     pass.set_pipeline(pipe);
     pass.set_bind_group(0, bg, &[dynamic_offset]);
     pass.dispatch_workgroups(groups_x, 1, 1);
 }
 
-fn dispatch_live(
-    enc: &mut w::CommandEncoder,
-    label: &str,
-    pipe: &w::ComputePipeline,
-    bg0: &w::BindGroup,
-    bg1: &w::BindGroup,
-    groups_x: u32,
-) {
+fn dispatch_live(pass: &mut w::ComputePass, pipe: &w::ComputePipeline, bg0: &w::BindGroup, bg1: &w::BindGroup, groups_x: u32) {
     if groups_x == 0 {
         return;
     }
-    let mut pass = enc.begin_compute_pass(&w::ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
     pass.set_pipeline(pipe);
     pass.set_bind_group(0, bg0, &[0]);
     pass.set_bind_group(1, bg1, &[]);
@@ -1157,7 +1137,6 @@ impl GpuXpbdRunner {
             solve_hair: make("xpbd_solve_hair_chains", &pl),
             finalize: make("xpbd_collide_and_finalize", &pl),
             sync_pose: make("xpbd_sync_pose", &live_pl),
-            emit_cloth: make("xpbd_emit_cloth_deltas", &live_pl),
             emit_hair: make("xpbd_emit_hair_deltas", &live_pl),
         }
     }
@@ -1443,7 +1422,6 @@ impl GpuXpbdRunner {
         &self,
         d: &Device,
         sim: &XpbdClothSim,
-        cloth_meta: &[ClothEmitMetaGpu],
         deltas: &Buffer,
     ) -> GpuLiveAttachment {
         let substeps = sim.params.substeps.clamp(1, 16);
@@ -1469,7 +1447,8 @@ impl GpuXpbdRunner {
             Usage::UNIFORM | Usage::COPY_DST,
             std::mem::size_of::<EmitParamsGpu>(),
         );
-        let emit_aux = upload_or_zero(d, "xpbd cloth emit meta", Usage::STORAGE, cloth_meta);
+        // The layout is shared with hair. `cloth_wrap` moves the vertices of cloth.
+        let emit_aux = upload_or_zero::<HairBindGpu>(d, "xpbd cloth emit meta", Usage::STORAGE, &[]);
         let live_bind_group = self.build_live_bind_group(
             d,
             &pose_sync,
@@ -1492,7 +1471,7 @@ impl GpuXpbdRunner {
             #[cfg(not(target_arch = "wasm32"))]
             emit_aux,
             live_bind_group,
-            render_vertex_count: cloth_meta.len() as u32,
+            render_vertex_count: 0,
             max_param_slots,
             bytes,
         }
@@ -1566,7 +1545,6 @@ impl GpuXpbdRunner {
         dt: f32,
         time: f32,
         reset: bool,
-        out_word_offset: u32,
     ) -> PreparedGpuDispatch {
         let (rx, ry, rz) = affine_rows(root_world);
         let (cx, cy, cz) = affine_rows(Mat4::IDENTITY);
@@ -1598,11 +1576,6 @@ impl GpuXpbdRunner {
             );
         }
         att.bufs.collider_count = col_count as u32;
-
-        let emit = EmitParamsGpu {
-            counts: [att.render_vertex_count, out_word_offset, 0, 0],
-        };
-        q.write_buffer(&att.emit_params, 0, bytemuck::bytes_of(&emit));
 
         let dt = if reset { 0.0 } else { dt.clamp(0.0, MAX_SIM_DT) };
         if dt <= 0.0 || att.bufs.node_count == 0 {
@@ -1807,7 +1780,7 @@ impl GpuXpbdRunner {
 
     fn encode_live(
         &self,
-        enc: &mut w::CommandEncoder,
+        pass: &mut w::ComputePass,
         att: &GpuLiveAttachment,
         prep: PreparedGpuDispatch,
     ) -> u64 {
@@ -1815,8 +1788,7 @@ impl GpuXpbdRunner {
         // 1. Always sync posed rest targets (and snap on reset / apply inertia carry).
         let node_groups = att.bufs.node_count.div_ceil(64);
         dispatch_live(
-            enc,
-            "xpbd sync pose",
+            pass,
             &self.sync_pose,
             &att.bufs.bind_group,
             &att.live_bind_group,
@@ -1833,24 +1805,21 @@ impl GpuXpbdRunner {
                 let off = slot * align;
                 slot += 1;
                 dispatch_dyn(
-                    enc,
-                    "hair xpbd predict",
+                    pass,
                     &self.predict,
                     &att.bufs.bind_group,
                     off,
                     node_groups,
                 );
                 dispatch_dyn(
-                    enc,
-                    "hair xpbd chains",
+                    pass,
                     &self.solve_hair,
                     &att.bufs.bind_group,
                     off,
                     strand_groups,
                 );
                 dispatch_dyn(
-                    enc,
-                    "hair xpbd finalize",
+                    pass,
                     &self.finalize,
                     &att.bufs.bind_group,
                     off,
@@ -1860,8 +1829,7 @@ impl GpuXpbdRunner {
             }
             let vert_groups = att.render_vertex_count.div_ceil(64);
             dispatch_live(
-                enc,
-                "hair emit deltas",
+                pass,
                 &self.emit_hair,
                 &att.bufs.bind_group,
                 &att.live_bind_group,
@@ -1873,8 +1841,7 @@ impl GpuXpbdRunner {
                 let predict_off = slot * align;
                 slot += 1;
                 dispatch_dyn(
-                    enc,
-                    "xpbd predict",
+                    pass,
                     &self.predict,
                     &att.bufs.bind_group,
                     predict_off,
@@ -1886,8 +1853,7 @@ impl GpuXpbdRunner {
                         let off = slot * align;
                         slot += 1;
                         dispatch_dyn(
-                            enc,
-                            "xpbd solve distance",
+                            pass,
                             &self.solve_distance,
                             &att.bufs.bind_group,
                             off,
@@ -1899,8 +1865,7 @@ impl GpuXpbdRunner {
                         let off = slot * align;
                         slot += 1;
                         dispatch_dyn(
-                            enc,
-                            "xpbd solve bend",
+                            pass,
                             &self.solve_bend,
                             &att.bufs.bind_group,
                             off,
@@ -1912,8 +1877,7 @@ impl GpuXpbdRunner {
                 let final_off = slot * align;
                 slot += 1;
                 dispatch_dyn(
-                    enc,
-                    "xpbd collide finalize",
+                    pass,
                     &self.finalize,
                     &att.bufs.bind_group,
                     final_off,
@@ -1921,16 +1885,6 @@ impl GpuXpbdRunner {
                 );
                 dispatches += 1;
             }
-            let vert_groups = att.render_vertex_count.div_ceil(64);
-            dispatch_live(
-                enc,
-                "cloth emit deltas",
-                &self.emit_cloth,
-                &att.bufs.bind_group,
-                &att.live_bind_group,
-                vert_groups,
-            );
-            dispatches += u64::from(vert_groups > 0);
         }
         dispatches
     }
@@ -1978,8 +1932,7 @@ impl GpuXpbdRunner {
             q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&p));
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
             dispatch_dyn(
-                &mut enc,
-                "xpbd predict",
+                &mut simulation_pass(&mut enc),
                 &self.predict,
                 &bufs.bind_group,
                 0,
@@ -1999,8 +1952,7 @@ impl GpuXpbdRunner {
                     q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&bp));
                     let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
                     dispatch_dyn(
-                        &mut enc,
-                        "xpbd solve distance",
+                        &mut simulation_pass(&mut enc),
                         &self.solve_distance,
                         &bufs.bind_group,
                         0,
@@ -2018,8 +1970,7 @@ impl GpuXpbdRunner {
                     q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&bp));
                     let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
                     dispatch_dyn(
-                        &mut enc,
-                        "xpbd solve bend",
+                        &mut simulation_pass(&mut enc),
                         &self.solve_bend,
                         &bufs.bind_group,
                         0,
@@ -2033,8 +1984,7 @@ impl GpuXpbdRunner {
             q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&fp));
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
             dispatch_dyn(
-                &mut enc,
-                "xpbd collide finalize",
+                &mut simulation_pass(&mut enc),
                 &self.finalize,
                 &bufs.bind_group,
                 0,
@@ -2083,24 +2033,21 @@ impl GpuXpbdRunner {
             q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&p));
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
             dispatch_dyn(
-                &mut enc,
-                "hair xpbd predict",
+                &mut simulation_pass(&mut enc),
                 &self.predict,
                 &bufs.bind_group,
                 0,
                 bufs.node_count.div_ceil(64),
             );
             dispatch_dyn(
-                &mut enc,
-                "hair xpbd chains",
+                &mut simulation_pass(&mut enc),
                 &self.solve_hair,
                 &bufs.bind_group,
                 0,
                 bufs.strand_count.div_ceil(64),
             );
             dispatch_dyn(
-                &mut enc,
-                "hair xpbd finalize",
+                &mut simulation_pass(&mut enc),
                 &self.finalize,
                 &bufs.bind_group,
                 0,
@@ -2142,6 +2089,8 @@ pub struct PartDiscovery {
 #[derive(Clone, Copy)]
 enum EntryRef {
     Cloth(usize),
+    /// The fine mesh that this cloth moves.
+    Fine(usize),
     Groom(usize),
 }
 
@@ -2149,21 +2098,16 @@ struct ClothEntry {
     sim: XpbdClothSim,
     base_wind: Vec3,
     local_colliders: Vec<ClothCollider>,
-    /// Mapping `(target_slot, physics_node_index)` for every unique render vertex in the piece.
-    vertex_map: Vec<(u32, u32)>,
-    emit_meta: Vec<ClothEmitMetaGpu>,
-    base_vertex: u32,
-    vertex_span: u32,
-    bank_offset_bytes: u32,
-    bank_bytes: u32,
+    coarse: cloth_wrap::Surface,
+    fine: Option<cloth_wrap::Surface>,
     travel: f32,
     dominant_bone: Option<(usize, usize)>,
     initialized: bool,
     submitted: bool,
     last_active_epoch: u32,
     pending_root: Mat4,
+    last_root: Mat4,
     pending_reset: bool,
-    now_offset_bytes: u32,
     gpu: Option<GpuLiveAttachment>,
     gpu_prepared: Option<PreparedGpuDispatch>,
 }
@@ -2441,10 +2385,9 @@ fn detect_dominant_bone(
 
 struct ExtractedCloth {
     sim: XpbdClothSim,
-    vertex_map: Vec<(u32, u32)>,
-    emit_meta: Vec<ClothEmitMetaGpu>,
-    base_vertex: u32,
-    vertex_span: u32,
+    wrap: Arc<cloth_wrap::Wrap>,
+    /// Vertices of the piece, without the unused ones between them.
+    unique: Vec<u32>,
     travel: f32,
 }
 
@@ -2541,59 +2484,18 @@ fn build_cloth_from_piece(
     let mut sim = XpbdClothSim::new(topo, params);
     sim.colliders = local_colliders.to_vec();
 
-    // Collect up to 2 incident triangles per physics node for atomic-free GPU normal recomputation.
-    let mut incident: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_nodes];
-    for &[a, b, c] in &triangles {
-        incident[a as usize].push((b, c));
-        incident[b as usize].push((c, a));
-        incident[c as usize].push((a, b));
-    }
-
-    let mut vertex_map = Vec::with_capacity(unique.len());
-    let mut emit_meta = Vec::with_capacity(unique.len());
-    for &vi in &unique {
-        let slot = vi - base_vertex;
-        let node = vert_to_node[&vi];
-        vertex_map.push((slot, node));
-        let v = &vertices[vi as usize];
-        let rest_n = vec3(v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32)
-            .normalize_or(Vec3::Z);
-        let p0 = sim.rest_positions[node as usize];
-        let mut valid_pairs = Vec::new();
-        for &(n1, n2) in &incident[node as usize] {
-            let e1 = sim.rest_positions[n1 as usize] - p0;
-            let e2 = sim.rest_positions[n2 as usize] - p0;
-            let cr = e1.cross(e2);
-            if cr.length_squared() > 1e-12 {
-                if cr.dot(rest_n) >= 0.0 {
-                    valid_pairs.push((n1, n2));
-                } else {
-                    valid_pairs.push((n2, n1));
-                }
-                if valid_pairs.len() == 2 {
-                    break;
-                }
-            }
-        }
-        let (neighbors, has_normal) = match valid_pairs.as_slice() {
-            [(a1, b1), (a2, b2)] => ([*a1, *b1, *a2, *b2], 1u32),
-            [(a1, b1)] => ([*a1, *b1, *a1, *b1], 1u32),
-            _ => ([node, node, node, node], 0u32),
-        };
-        emit_meta.push(ClothEmitMetaGpu {
-            neighbors,
-            target: [slot, node, has_normal, 0],
-        });
-    }
+    let mut used = vec![false; vertex_span as usize];
+    unique.iter().for_each(|v| used[(v - base_vertex) as usize] = true);
+    let piece = &vertices[base_vertex as usize..=max_vertex as usize];
+    let held = |i: usize| sim.inv_masses[i] == 0.0;
+    let wrap = cloth_wrap::Wrap::bind(&sim.rest_positions, &sim.triangles, &held, piece, &used)?;
 
     let radius = (hi - lo).length() * 0.5;
     let travel = (radius * 4.0).clamp(2.0, 24.0);
     Some(ExtractedCloth {
         sim,
-        vertex_map,
-        emit_meta,
-        base_vertex,
-        vertex_span,
+        wrap: Arc::new(wrap),
+        unique,
         travel,
     })
 }
@@ -2903,6 +2805,14 @@ fn build_groom_from_piece(
     })
 }
 
+/// A fine cloth mesh that has arrived and is being bound to its simulation.
+struct FineFitting {
+    model: usize,
+    piece: usize,
+    base_vertex: u32,
+    fitting: cloth_wrap::Fitting,
+}
+
 /// Live presentation-only XPBD cloth & hair-strand groom simulation manager wired
 /// into `Visuals` and `Renderer::draw`.
 ///
@@ -2916,6 +2826,12 @@ pub struct PresentationSim {
     pending_detail_grooms: Vec<PendingDetailGroom>,
     lookup: BTreeMap<SimPieceKey, EntryRef>,
     runner: Option<GpuXpbdRunner>,
+    /// Places kept for fine cloth meshes that have not arrived.
+    reserved_fine: Vec<cloth_wrap::Reserved>,
+    /// Fine cloth meshes without room, which stay at rest.
+    stiff_fine: usize,
+    fitting: Vec<FineFitting>,
+    wrapper: Option<cloth_wrap::Pipelines>,
     epoch: u32,
     active_draws: usize,
     delta_bank_bytes: usize,
@@ -3078,19 +2994,32 @@ impl PresentationSim {
                     &cloth_cols,
                     None,
                 ) {
-                    let unique: Vec<u32> = ext
-                        .vertex_map
-                        .iter()
-                        .map(|&(slot, _)| ext.base_vertex + slot)
-                        .collect();
-                    let dominant_bone = detect_dominant_bone(&stream.vertices, &unique, piece.skin);
+                    let dominant_bone = detect_dominant_bone(&stream.vertices, &ext.unique, piece.skin);
                     let key = SimPieceKey {
                         root_index: part.root_index,
                         part_index: part.part_index,
                         piece_index: piece_idx,
                         high_lod: false,
                     };
-                    sim.push_cloth_entry(key, ext, cloth_params.wind, cloth_cols, dominant_bone);
+                    let cloth = sim.push_cloth_entry(key, ext, cloth_params.wind, cloth_cols, dominant_bone);
+                    // The fine mesh arrives later and needs its place now.
+                    if let Some(detail) = &model.detail
+                        && let Some(&[_, corners]) = detail.ranges.get(piece_idx)
+                        && corners > 0
+                    {
+                        let all = if model.detail_vertex_count > 0 {
+                            model.detail_vertex_count
+                        } else {
+                            manifest_pages.iter().find(|p| p.id == detail.page).map_or(corners, |p| p.visual_vertices)
+                        };
+                        sim.reserved_fine.push(cloth_wrap::Reserved {
+                            model: part.model_slot,
+                            piece: piece_idx,
+                            cloth,
+                            vertices: all.min(corners),
+                            offset: 0,
+                        });
+                    }
                 }
             }
         }
@@ -3106,25 +3035,20 @@ impl PresentationSim {
         dominant_bone: Option<(usize, usize)>,
     ) -> usize {
         let idx = self.cloth.len();
-        let bank_bytes = ext.vertex_span * STREAM_VERTEX_BYTES;
         self.cloth.push(ClothEntry {
             sim: ext.sim,
             base_wind,
             local_colliders,
-            vertex_map: ext.vertex_map,
-            emit_meta: ext.emit_meta,
-            base_vertex: ext.base_vertex,
-            vertex_span: ext.vertex_span,
-            bank_offset_bytes: 0,
-            bank_bytes,
+            coarse: cloth_wrap::Surface::new(ext.wrap, ext.unique[0], 0),
+            fine: None,
             travel: ext.travel,
             dominant_bone,
             initialized: false,
             submitted: false,
             last_active_epoch: 0,
             pending_root: Mat4::IDENTITY,
+            last_root: Mat4::IDENTITY,
             pending_reset: true,
-            now_offset_bytes: 0,
             gpu: None,
             gpu_prepared: None,
         });
@@ -3235,18 +3159,19 @@ impl PresentationSim {
             let pair = bank_bytes
                 .checked_mul(2)
                 .ok_or("presentation-sim bank overflow")?;
-            total_bank_bytes = total_bank_bytes
+            let total = total_bank_bytes
                 .checked_add(pair as usize)
                 .ok_or("presentation-sim bank size overflow")?;
-            if total_bank_bytes > MAX_SIM_DELTA_BYTES {
+            if total > MAX_SIM_DELTA_BYTES {
                 return Err("presentation-sim delta banks exceed 32 MiB budget".into());
             }
             let off = at;
             at = at.checked_add(pair).ok_or("presentation-sim offset overflow")?;
+            total_bank_bytes = total;
             Ok(off)
         };
         for entry in &mut self.cloth {
-            entry.bank_offset_bytes = alloc(entry.bank_bytes)?;
+            entry.coarse.offset = alloc(entry.coarse.bank())?;
         }
         for entry in &mut self.grooms {
             entry.bank_offset_bytes = alloc(entry.bank_bytes)?;
@@ -3254,6 +3179,21 @@ impl PresentationSim {
         for pending in &mut self.pending_detail_grooms {
             pending.bank_offset_bytes = alloc(pending.bank_bytes)?;
         }
+        // A fine mesh without room stays at rest. The rest of the game runs.
+        for entry in &mut self.cloth {
+            if let Some(fine) = &mut entry.fine {
+                fine.offset = alloc(fine.bank())?;
+            }
+        }
+        let before = self.reserved_fine.len();
+        self.reserved_fine.retain_mut(|r| match alloc(r.vertices.saturating_mul(STREAM_VERTEX_BYTES)) {
+            Ok(offset) => {
+                r.offset = offset;
+                true
+            }
+            Err(_) => false,
+        });
+        self.stiff_fine += before - self.reserved_fine.len();
         self.delta_bank_bytes = total_bank_bytes;
         *rows_capacity = (at as usize).div_ceil(16);
         Ok(())
@@ -3286,9 +3226,15 @@ impl PresentationSim {
         let runner = self.runner.get_or_insert_with(|| GpuXpbdRunner::new(d));
         for entry in &mut self.cloth {
             if entry.gpu.is_none() {
-                let att = runner.attach_cloth(d, &entry.sim, &entry.emit_meta, deltas);
+                let att = runner.attach_cloth(d, &entry.sim, deltas);
                 self.gpu_buffer_bytes += att.bytes;
                 entry.gpu = Some(att);
+            }
+            let wrapper = self.wrapper.get_or_insert_with(|| cloth_wrap::Pipelines::new(d));
+            if let Some(att) = &entry.gpu {
+                for surface in std::iter::once(&mut entry.coarse).chain(&mut entry.fine) {
+                    self.gpu_buffer_bytes += surface.attach(wrapper, d, &att.bufs.nodes, deltas);
+                }
             }
         }
         for entry in &mut self.grooms {
@@ -3307,6 +3253,8 @@ impl PresentationSim {
             return;
         };
         for entry in &mut self.cloth {
+            // `attach_gpu` binds the meshes to the new buffer.
+            self.gpu_buffer_bytes -= entry.coarse.detach() + entry.fine.as_mut().map_or(0, |f| f.detach());
             if let Some(att) = &mut entry.gpu {
                 att.live_bind_group = runner.build_live_bind_group(
                     d,
@@ -3343,7 +3291,7 @@ impl PresentationSim {
         device: &Device,
         deltas: &Buffer,
     ) -> usize {
-        if self.pending_detail_grooms.is_empty() {
+        if self.pending_detail_grooms.is_empty() && self.reserved_fine.is_empty() {
             return 0;
         }
         let Some(model) = catalog.models.get(model_slot) else {
@@ -3397,7 +3345,77 @@ impl PresentationSim {
             self.grooms[idx].bank_offset_bytes = item.bank_offset_bytes;
         }
         self.pending_detail_grooms = remaining;
+        self.bind_fine(model_slot, &detail.ranges, detail_stream, detail_base);
         self.attach_gpu(device, deltas);
+        self.gpu_buffer_bytes.saturating_sub(bytes_before)
+    }
+
+    /// Start to bind the arrived fine cloth pieces of a model to their simulations.
+    fn bind_fine(&mut self, model: usize, ranges: &[[u32; 2]], stream: &art::visual::Stream, detail_base: u32) {
+        // Every placement of a model has the same meshes.
+        let mut pieces: Vec<(usize, usize, u32)> =
+            self.reserved_fine.iter().filter(|r| r.model == model).map(|r| (r.piece, r.cloth, r.vertices)).collect();
+        pieces.sort_unstable();
+        pieces.dedup_by_key(|p| p.0);
+        for (piece, cloth, room) in pieces {
+            let sim = &self.cloth[cloth].sim;
+            let start = || {
+                let &[first, count] = ranges.get(piece)?;
+                let indices = stream.indices.get(first as usize..first as usize + count as usize)?;
+                let (lo, hi) = (*indices.iter().min()?, *indices.iter().max()?);
+                let vertices = stream.vertices.get(lo as usize..=hi as usize)?;
+                if vertices.len() > room as usize {
+                    return None;
+                }
+                let mut used = vec![false; vertices.len()];
+                indices.iter().for_each(|&i| used[(i - lo) as usize] = true);
+                let pinned = |i: usize| sim.inv_masses[i] == 0.;
+                let fitting = cloth_wrap::Fitting::new(&sim.rest_positions, &sim.triangles, &pinned, vertices, &used)?;
+                Some(FineFitting { model, piece, base_vertex: detail_base + lo, fitting })
+            };
+            match start() {
+                Some(fitting) => self.fitting.push(fitting),
+                None => {
+                    let before = self.reserved_fine.len();
+                    self.reserved_fine.retain(|r| (r.model, r.piece) != (model, piece));
+                    self.stiff_fine += before - self.reserved_fine.len();
+                }
+            }
+        }
+    }
+
+    /// True while a fine cloth mesh of the model cannot move yet. The coarse
+    /// mesh stays in use until then.
+    pub fn is_fitting(&self, model: usize) -> bool {
+        self.fitting.iter().any(|f| f.model == model)
+    }
+
+    /// Continue to bind fine meshes, a part per frame, or all of them for a
+    /// film. Returns added GPU buffer bytes.
+    pub fn fit_fine(&mut self, device: &Device, deltas: &Buffer, offline: bool) -> usize {
+        let bytes_before = self.gpu_buffer_bytes;
+        while let Some(f) = self.fitting.first_mut() {
+            if !offline && !f.fitting.advance(FITTED_PER_FRAME) {
+                break;
+            }
+            let f = self.fitting.remove(0);
+            let wrap = Arc::new(f.fitting.finish());
+            let (here, rest) = std::mem::take(&mut self.reserved_fine)
+                .into_iter()
+                .partition::<Vec<_>, _>(|r| (r.model, r.piece) == (f.model, f.piece));
+            self.reserved_fine = rest;
+            for r in here {
+                self.cloth[r.cloth].fine = Some(cloth_wrap::Surface::new(wrap.clone(), f.base_vertex, r.offset));
+                let coarse = self.lookup.iter().find(|(_, e)| matches!(e, EntryRef::Cloth(i) if *i == r.cloth)).map(|(k, _)| *k);
+                if let Some(key) = coarse {
+                    self.lookup.insert(SimPieceKey { high_lod: true, ..key }, EntryRef::Fine(r.cloth));
+                }
+            }
+            self.attach_gpu(device, deltas);
+            if !offline {
+                break;
+            }
+        }
         self.gpu_buffer_bytes.saturating_sub(bytes_before)
     }
 
@@ -3407,14 +3425,14 @@ impl PresentationSim {
 
     pub fn piece_dominant_bone(&self, key: SimPieceKey) -> Option<(usize, usize)> {
         match *self.lookup.get(&key)? {
-            EntryRef::Cloth(i) => self.cloth[i].dominant_bone,
+            EntryRef::Cloth(i) | EntryRef::Fine(i) => self.cloth[i].dominant_bone,
             EntryRef::Groom(i) => self.grooms[i].dominant_bone,
         }
     }
 
     pub fn piece_travel(&self, key: SimPieceKey) -> f32 {
         match self.lookup.get(&key).copied() {
-            Some(EntryRef::Cloth(i)) => self.cloth[i].travel,
+            Some(EntryRef::Cloth(i) | EntryRef::Fine(i)) => self.cloth[i].travel,
             Some(EntryRef::Groom(i)) => self.grooms[i].travel,
             None => 0.0,
         }
@@ -3424,6 +3442,10 @@ impl PresentationSim {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.active_draws = 0;
         for entry in &mut self.cloth {
+            entry.coarse.begin_frame();
+            if let Some(fine) = &mut entry.fine {
+                fine.begin_frame();
+            }
             entry.submitted = false;
             entry.gpu_prepared = None;
         }
@@ -3458,24 +3480,23 @@ impl PresentationSim {
         let parity = self.parity();
         let epoch = self.epoch;
         match eref {
-            EntryRef::Cloth(i) => {
+            EntryRef::Cloth(i) | EntryRef::Fine(i) => {
                 let e = &mut self.cloth[i];
                 let effective_reset =
                     reset || !e.initialized || e.last_active_epoch.wrapping_add(1) != epoch;
-                let now_bytes = e.bank_offset_bytes + parity * e.bank_bytes;
-                let old_bytes = if effective_reset {
-                    now_bytes
-                } else {
-                    e.bank_offset_bytes + (1 - parity) * e.bank_bytes
-                };
+                e.last_root = e.pending_root;
                 e.pending_root = sim_root;
                 e.pending_reset = effective_reset;
                 e.submitted = true;
                 e.last_active_epoch = epoch;
-                e.now_offset_bytes = now_bytes;
                 self.active_draws += 1;
+                let surface = match (&mut e.fine, eref) {
+                    (Some(fine), EntryRef::Fine(_)) => fine,
+                    _ => &mut e.coarse,
+                };
+                let (now_bytes, old_bytes) = surface.submit(epoch, effective_reset);
                 Some(PieceStreamDesc {
-                    base_vertex: e.base_vertex,
+                    base_vertex: surface.base_vertex,
                     now_word: now_bytes / 4,
                     old_word: old_bytes / 4,
                     travel: e.travel,
@@ -3554,7 +3575,6 @@ impl PresentationSim {
                     dt,
                     entry.sim.time,
                     entry.pending_reset,
-                    entry.now_offset_bytes / 4,
                 );
                 if !entry.pending_reset {
                     entry.sim.time += dt;
@@ -3562,7 +3582,15 @@ impl PresentationSim {
                     entry.sim.time = 0.0;
                 }
                 entry.gpu_prepared = Some(prep);
+                if let Some(wrapper) = &self.wrapper {
+                    for surface in std::iter::once(&entry.coarse).chain(&entry.fine) {
+                        surface.upload(wrapper, q, entry.pending_root, entry.last_root);
+                    }
+                }
             } else {
+                for surface in std::iter::once(&entry.coarse).chain(&entry.fine) {
+                    surface.write(q, deltas, When::Before, &entry.sim, entry.last_root, &mut self.cpu_scratch);
+                }
                 entry.sim.colliders = entry
                     .local_colliders
                     .iter()
@@ -3574,23 +3602,9 @@ impl PresentationSim {
                     entry.sim.set_root_transform(entry.pending_root);
                     entry.sim.step(dt);
                 }
-                let vec4_count = entry.vertex_span as usize * 2;
-                self.cpu_scratch.clear();
-                self.cpu_scratch.resize(vec4_count, [0.0; 4]);
-                for &(slot, node_u32) in &entry.vertex_map {
-                    let ni = node_u32 as usize;
-                    let rest_w = entry.pending_root.transform_point3(entry.sim.rest_positions[ni]);
-                    let disp = entry.sim.positions[ni] - rest_w;
-                    let n = entry.sim.normals[ni];
-                    let base = slot as usize * 2;
-                    self.cpu_scratch[base] = [disp.x, disp.y, disp.z, 1.0];
-                    self.cpu_scratch[base + 1] = [n.x, n.y, n.z, 1.0];
+                for surface in std::iter::once(&entry.coarse).chain(&entry.fine) {
+                    surface.write(q, deltas, When::Now, &entry.sim, entry.pending_root, &mut self.cpu_scratch);
                 }
-                q.write_buffer(
-                    deltas,
-                    u64::from(entry.now_offset_bytes),
-                    bytemuck::cast_slice(&self.cpu_scratch),
-                );
                 entry.gpu_prepared = None;
             }
             entry.initialized = true;
@@ -3679,14 +3693,21 @@ impl PresentationSim {
             return;
         };
         let mut total_dispatches = 0u64;
+        let pass = &mut simulation_pass(enc);
         for entry in &self.cloth {
             if let (Some(att), Some(prep)) = (&entry.gpu, entry.gpu_prepared) {
-                total_dispatches += runner.encode_live(enc, att, prep);
+                let show = |pass: &mut w::ComputePass, when| {
+                    let surfaces = std::iter::once(&entry.coarse).chain(&entry.fine);
+                    self.wrapper.as_ref().map_or(0, |p| surfaces.map(|s| s.encode(p, pass, when)).sum())
+                };
+                total_dispatches += show(pass, When::Before);
+                total_dispatches += runner.encode_live(pass, att, prep);
+                total_dispatches += show(pass, When::Now);
             }
         }
         for entry in &self.grooms {
             if let (Some(att), Some(prep)) = (&entry.gpu, entry.gpu_prepared) {
-                total_dispatches += runner.encode_live(enc, att, prep);
+                total_dispatches += runner.encode_live(pass, att, prep);
             }
         }
         if total_dispatches > 0 {
@@ -3708,6 +3729,8 @@ impl PresentationSim {
             "activeCloth": 0,
             "activeGrooms": 0,
             "vertices": 0,
+            "fineVertices": 0,
+            "stiffFine": 0,
             "tears": 0,
             "bytes": 0,
             "gpuDispatches": 0,
@@ -3717,12 +3740,8 @@ impl PresentationSim {
     pub fn report(&self) -> Value {
         let active_cloth = self.cloth.iter().filter(|e| e.submitted).count();
         let active_grooms = self.grooms.iter().filter(|e| e.submitted).count();
-        let cloth_verts: usize = self
-            .cloth
-            .iter()
-            .filter(|e| e.submitted)
-            .map(|e| e.vertex_map.len())
-            .sum();
+        let fine_verts: usize = self.cloth.iter().filter_map(|e| e.fine.as_ref()).map(|f| f.vertices()).sum();
+        let cloth_verts = fine_verts + self.cloth.iter().map(|e| e.coarse.vertices()).sum::<usize>();
         let groom_verts: usize = self
             .grooms
             .iter()
@@ -3738,6 +3757,8 @@ impl PresentationSim {
             "activeCloth": active_cloth,
             "activeGrooms": active_grooms,
             "vertices": cloth_verts + groom_verts,
+            "fineVertices": fine_verts,
+            "stiffFine": self.stiff_fine,
             "tears": tears,
             "bytes": self.total_bytes(),
             "gpuDispatches": self.gpu_dispatches.load(Ordering::Relaxed),
@@ -3757,10 +3778,8 @@ impl PresentationSim {
     #[cfg(test)]
     pub fn entry_now_bank_range(&self, key: SimPieceKey) -> Option<(u32, u32)> {
         match *self.lookup.get(&key)? {
-            EntryRef::Cloth(i) => {
-                let e = &self.cloth[i];
-                Some((e.now_offset_bytes, e.bank_bytes))
-            }
+            EntryRef::Cloth(i) => Some(self.cloth[i].coarse.now_range()),
+            EntryRef::Fine(i) => self.cloth[i].fine.as_ref().map(|f| f.now_range()),
             EntryRef::Groom(i) => {
                 let e = &self.grooms[i];
                 Some((e.now_offset_bytes, e.bank_bytes))
@@ -3769,6 +3788,8 @@ impl PresentationSim {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cloth_wrap_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -3801,7 +3822,7 @@ mod tests {
         }
     }
 
-    fn gpu() -> Option<(Device, Queue)> {
+    pub(super) fn gpu() -> Option<(Device, Queue)> {
         let instance = w::Instance::default();
         let adapter = wait(
             None,
@@ -3823,7 +3844,7 @@ mod tests {
         .ok()
     }
 
-    fn read_buf<T: Pod>(d: &Device, q: &Queue, src: &Buffer, count: usize) -> Vec<T> {
+    pub(super) fn read_buf<T: Pod>(d: &Device, q: &Queue, src: &Buffer, count: usize) -> Vec<T> {
         let bytes = (count * std::mem::size_of::<T>()) as u64;
         let staging = gpu::empty(
             d,
@@ -4407,7 +4428,10 @@ mod tests {
                 author: String::new(),
                 distribute: true,
                 bytes: 0,
-                settings: Value::Null,
+                settings: json!({"liveCloth": {
+                    "wind": [0, 0, -8.5], "drag": 0.65, "substeps": 4, "iterations": 4,
+                    "colliders": [{"a": [0, -0.25, 0.14], "b": [0, -0.55, 0.14], "radius": 0.14}]
+                }}),
             },
         );
         project.scene = serde_json::from_value(json!({
@@ -4462,53 +4486,17 @@ mod tests {
             "pre-reserved detail groom bank must install without reallocating Visuals::deltas"
         );
 
-        // Also register live cloth on fine LOD (high_lod = true) so both cape AND hair strands
-        // stay live simultaneously once fine LOD is active!
-        let mut fine_cape_stream = art::visual::Stream::default();
-        let fine_cape_piece = build_cloth_panel_mesh(&mut fine_cape_stream, 5, 4, 0.55, 0.70);
-        // Offset indices to match detail_base (= base_vertices_count = 31).
+        // The simulated coarse cape moves the fine one that has just arrived.
         let detail_base = manifest.pages[0].visual_vertices;
-        let mut fine_verts = vec![
-            art::visual::ModelVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO);
-            detail_base as usize
-        ];
-        fine_verts.extend_from_slice(&fine_cape_stream.vertices);
-        let fine_indices: Vec<u32> = fine_cape_stream
-            .indices
-            .iter()
-            .map(|&i| i + detail_base)
-            .collect();
-        let _ = fine_cape_piece;
         let fine_cape_key = SimPieceKey {
             root_index: 0,
             part_index: 0,
             piece_index: 0,
             high_lod: true,
         };
-        assert!(
-            visuals
-                .register_cloth(
-                    &q,
-                    fine_cape_key,
-                    &fine_verts,
-                    &fine_indices,
-                    ClothParams {
-                        wind: vec3(0.0, 0.0, -8.5),
-                        drag_coeff: 0.65,
-                        substeps: 4,
-                        iterations: 4,
-                        ..Default::default()
-                    },
-                    vec![ClothCollider::Capsule {
-                        a: vec3(0.0, -0.25, 0.14),
-                        b: vec3(0.0, -0.55, 0.14),
-                        radius: 0.14,
-                    }],
-                    None,
-                    None,
-                )
-                .unwrap()
-        );
+        assert_eq!(visuals.presentation_sim_report()["stiffFine"], 0);
+        let sim_bytes = |v: &crate::visual::Visuals| v.presentation_sim_report()["bytes"].as_u64().unwrap() as usize;
+        let before = (visuals.bytes, sim_bytes(&visuals));
 
         let hair_key = SimPieceKey {
             root_index: 0,
@@ -4527,6 +4515,10 @@ mod tests {
         visuals.set_wind(2.0, 0.0);
         visuals.set_presentation_sim(0.0, false);
         visuals.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
+        assert!(visuals.presentation_sim_bank_range(fine_cape_key).is_some());
+        // The memory report counts the buffers of the fine cape.
+        assert!(sim_bytes(&visuals) > before.1);
+        assert_eq!(visuals.bytes - before.0, sim_bytes(&visuals) - before.1);
         assert!(visuals.has_gpu_presentation_sim());
         {
             let mut enc = d.create_command_encoder(&Default::default());
