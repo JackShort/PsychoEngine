@@ -682,8 +682,8 @@ fn extent_volume_saturates_instead_of_overflowing_or_wrapping() {
 }
 
 #[test]
-fn incremental_region_update_matches_fresh_rebuild_and_is_faster() {
-    use std::time::Instant;
+fn incremental_region_update_matches_fresh_rebuild_and_unpacks_only_new_cells() {
+    use crate::navigation::walk::tiles::UNPACKED;
     let p = walker(TRAVEL, 40);
     let mut warm = run(&p);
     let mut cold = run(&p);
@@ -788,34 +788,24 @@ fn incremental_region_update_matches_fresh_rebuild_and_is_faster() {
     restored.restore(&rec).unwrap();
     assert_eq!(restored.state.digest(), end);
 
-    // Measure warm incremental update vs fresh rebuild on a live 9-cell region.
+    // The update from a region without its last cell unpacks that cell alone.
+    // A fresh build unpacks every cell. Counted, since a busy machine can make
+    // either one the slower.
     let w = warm.stream_world().unwrap();
     let cur = live(&warm).clone();
-    // Ensure all tiles in cur and one neighbor cell are cached.
     let mut alt = cur.clone();
-    if let Some(last) = alt.cells.pop() {
-        let _ = w.tile(last.cell).unwrap();
-    }
-    // Seed cache with `alt`, then benchmark incremental transition `alt -> cur` vs `build_fresh(cur)`.
-    let mut inc_total = std::time::Duration::ZERO;
-    let mut fresh_total = std::time::Duration::ZERO;
-    for _ in 0..5 {
-        let _ = Region::build_fresh(&w, &alt, None).unwrap();
-        let t0 = Instant::now();
-        let (_, nav_inc) = Region::build(&w, &cur, None).unwrap();
-        inc_total += t0.elapsed();
-        assert_eq!(
-            nav_inc.stage.as_ref().unwrap().level.as_ref().unwrap().stream.as_ref().unwrap().stats["incremental"],
-            true
-        );
-        let t1 = Instant::now();
-        let _ = Region::build_fresh(&w, &cur, None).unwrap();
-        fresh_total += t1.elapsed();
-    }
-    assert!(
-        inc_total < fresh_total,
-        "expected warm incremental ({inc_total:?}) to beat fresh rebuild ({fresh_total:?})"
-    );
+    let added = alt.cells.pop().unwrap().cell;
+    let spans = |c| w.tile(c).unwrap().unwrap().spans();
+    let all: usize = cur.cells().into_iter().map(spans).sum();
+    let unpacked = |build: &dyn Fn() -> (Project, crate::Navigation)| {
+        let before = UNPACKED.get();
+        let (_, nav) = build();
+        (UNPACKED.get() - before, nav.stage.unwrap().level.as_ref().unwrap().stream.as_ref().unwrap().stats["incremental"].clone())
+    };
+    Region::build_fresh(&w, &alt, None).unwrap();
+    assert_eq!(unpacked(&|| Region::build(&w, &cur, None).unwrap()), (spans(added), json!(true)));
+    assert_eq!(unpacked(&|| Region::build_fresh(&w, &cur, None).unwrap()), (all, json!(false)));
+    assert!(spans(added) > 0 && spans(added) < all / 4, "{} of {all}", spans(added));
 }
 
 #[test]

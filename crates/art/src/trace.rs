@@ -124,8 +124,20 @@ pub fn hierarchy(items: &[Bounds], leaf: usize) -> (Vec<Node>, Vec<u32>) {
     (nodes, order)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Items this thread has read while building or fitting trees.
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// The items of `order`, counted in tests.
+fn read(order: &[u32]) -> std::slice::Iter<'_, u32> {
+    #[cfg(test)]
+    READ.set(READ.get() + order.len());
+    order.iter()
+}
+
 fn split(items: &[Bounds], centers: &[Vec3], order: &mut [u32], first: u32, leaf: usize, depth: u32, nodes: &mut Vec<Node>) {
-    let bounds = order.iter().fold(Bounds::EMPTY, |b, &i| b.union(items[i as usize]));
+    let bounds = read(order).fold(Bounds::EMPTY, |b, &i| b.union(items[i as usize]));
     let at = nodes.len();
     nodes.push(Node { bounds, first, count: 0, escape: 0 });
     let n = order.len();
@@ -146,7 +158,7 @@ fn split(items: &[Bounds], centers: &[Vec3], order: &mut [u32], first: u32, leaf
 /// The split position after reordering, or none for a leaf.
 fn partition(items: &[Bounds], centers: &[Vec3], order: &mut [u32], bounds: Bounds, leaf: usize) -> Option<usize> {
     let n = order.len();
-    let spread = order.iter().fold(Bounds::EMPTY, |b, &i| b.with(centers[i as usize]));
+    let spread = read(order).fold(Bounds::EMPTY, |b, &i| b.with(centers[i as usize]));
     let extent = spread.hi - spread.lo;
     let mut best = (f32::INFINITY, 0usize, 0usize);
     for axis in 0..3 {
@@ -156,7 +168,7 @@ fn partition(items: &[Bounds], centers: &[Vec3], order: &mut [u32], bounds: Boun
         let mut bins = [(Bounds::EMPTY, 0usize); BINS];
         let scale = BINS as f32 / extent[axis];
         let bin = |i: u32| (((centers[i as usize][axis] - spread.lo[axis]) * scale) as usize).min(BINS - 1);
-        for &i in order.iter() {
+        for &i in read(order) {
             let b = &mut bins[bin(i)];
             b.0 = b.0.union(items[i as usize]);
             b.1 += 1;
@@ -296,7 +308,7 @@ fn refit(shape: &[u8], order: &[u32], items: &[Bounds], nodes: &mut Vec<Node>, a
     nodes.push(Node { bounds: Bounds::EMPTY, first: *first, count, escape: 0 });
     let bounds = if count > 0 {
         let end = *first + count;
-        let b = order.get(*first as usize..end as usize)?.iter().fold(Bounds::EMPTY, |b, &i| b.union(items[i as usize]));
+        let b = read(order.get(*first as usize..end as usize)?).fold(Bounds::EMPTY, |b, &i| b.union(items[i as usize]));
         *first = end;
         b
     } else {
@@ -723,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn building_a_large_model_stays_fast() {
+    fn building_a_large_model_reads_each_triangle_a_few_times_a_level() {
         let mut d = Dice::new(5);
         let soup: Vec<Triangle> = (0..60_000)
             .map(|_| {
@@ -731,21 +743,24 @@ mod tests {
                 Triangle { points: [a, a + Vec3::X * 0.3, a + Vec3::Y * 0.3], albedo: Vec3::splat(0.5), emission: 0., two_sided: false }
             })
             .collect();
-        let start = std::time::Instant::now();
-        let m = Model::build(&soup);
-        let ms = start.elapsed().as_secs_f64() * 1e3;
-        eprintln!("{} rows for {} triangles in {ms:.0} ms", m.rows.len(), soup.len());
+        // Work is counted, not timed: a busy machine can take any time over it.
+        let reads = |f: &dyn Fn() -> Model| {
+            let before = READ.get();
+            (f(), READ.get() - before)
+        };
+        let (m, built) = reads(&|| Model::build(&soup));
+        eprintln!("{} rows for {} triangles, {built} reads", m.rows.len(), soup.len());
         // Scattered triangles share few leaves. Meshes pack tighter.
         assert!(m.rows.len() < 5 * soup.len() / 2);
-        // Unoptimized test builds are several times slower than release.
-        assert!(ms < 3000., "{ms} ms");
-        // Fitting the cooked shape is linear and gives the same rows.
+        // Five passes a level: the bounds, the centres and three axes. An even
+        // tree has log2(n) levels, and this one may be half as deep again.
+        let levels = (soup.len() as f64).log2();
+        assert!((built as f64) < 5. * 1.5 * levels * soup.len() as f64, "{built} reads");
+        // Fitting the cooked shape reads each triangle once and gives the same rows.
         let plan = Model::plan(&soup).unwrap();
-        let start = std::time::Instant::now();
-        let fitted = Model::with_plan(&soup, &plan).unwrap();
-        let fit = start.elapsed().as_secs_f64() * 1e3;
-        eprintln!("fitted in {fit:.0} ms");
-        assert!(fitted.rows == m.rows && fit < ms);
+        let (fitted, fit) = reads(&|| Model::with_plan(&soup, &plan).unwrap());
+        assert!(fitted.rows == m.rows);
+        assert_eq!(fit, soup.len());
     }
 
     #[test]
