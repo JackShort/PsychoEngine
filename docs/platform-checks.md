@@ -6,21 +6,27 @@ Everything this week ran only on a Mac (Apple M3 Max, Metal) and in Chromium's W
 
 ## Results from a Windows PC
 
-Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, on 2026-12-21. The engine, the web player and the desktop player were built there with `scripts/build.sh` and `scripts/native.sh`.
+Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, on 2026-12-21 and 22. The engine, the web player and the desktop player were built there with `scripts/build.sh` and `scripts/native.sh`.
 
 | Check | Result |
 | --- | --- |
-| Workspace Rust tests | Passed. |
-| `tests/e2e/reference.py`, `agent.py --socket --browser`, `sdk.py --native`, Echo with `--browser` | Passed. |
+| Workspace Rust tests, the clippy step of `scripts/check.sh`, the Node and Python unit suites | Passed. |
+| `verify/`: format, clippy and its property and model tests | Passed. |
+| Every script in `tests/manifest.json` | Passed, except those [listed below](#not-run-on-windows). |
 | `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
-| `tests/e2e/live-play-edit.test.mjs` | **One of two tests fails.** The first switch to a debug view compiles the lighting shader again inside one frame, and the page draws nothing for longer than an observation waits. `pe play --edit` passes. Debug views have since moved their compile off the frame, which fixed the same failure on a Mac with an empty shader cache. The test has not been run on Windows again. |
+| `tests/e2e/live-play-edit.test.mjs` | Passed. It had failed while a debug view still compiled its shaders inside one frame. They now compile off the frame. |
+| Window modes | Windowed, borderless and exclusive fullscreen, 540p, 720p and native output, TSR, FXAA and no anti-aliasing, and a changed key all took effect, and all came back on the next start. |
+| Sound | A streamed FLAC track and a streamed ADPCM bed played together on the sound device. The dumped mix holds both tones. |
+| `pe fork` | The whole cycle works: an edited renderer was built, compared, pinned, run and rolled back. A fork had left out the engine's icon, so `build` had failed on every system. |
+| Plugin SDK | `scripts/plugin-sdk.py` packaged a kit from this build, and its own `--verify` accepted it. |
+| Plugins | All 14 built and passed their tests in a scratch copy, with 14 examples and 4 compositions, in 9 minutes. `scripts/verify-plugins.sh` itself stops on every system, because published plugins have changed without a new version. |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
 | `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. |
 | Direct3D 12 with the `dxcompiler.dll` of the export | Rendered correctly, with half precision and ray queries. |
 | Direct3D 12 without it | A 3D game goes to Vulkan at once and says why. |
 | Frame rate in a small scene | 60 frames per second on a 60 Hz display, with about 4.5 ms of GPU time. |
 
-**First start.** The NVIDIA driver compiles the shaders the first time each executable runs. The seven lighting pipelines took 32 of 36 seconds when built one after another. Building those seven at the same time brought the first start from about 40 seconds to about 20. The player now compiles all its startup pipelines together on every system. Windows can mark the window as not responding until it is done. Later starts took about a second. Chrome compiles the same shaders with its own compiler, and took about a minute the first time.
+**First start.** The NVIDIA driver compiles the shaders the first time each executable runs. The seven lighting pipelines took 32 of 36 seconds when built one after another. Building those seven at the same time brought the first start from about 40 seconds to about 20. The player now compiles all its startup pipelines together on every system. The window shows the game's loading screen meanwhile. The first frame now waits only for the pipelines the opening world draws with, and the others compile behind the game: Echo's took 11 to 16 seconds. Later starts took under 3. Chrome compiles the same shaders with its own compiler. Echo's first load fell from about 55 seconds to about 13. [Shader compilation at startup](profiling.md#shader-compilation-at-startup) has the parts.
 
 **Vulkan and Direct3D 12.** The same small battle game on both, at 1920 × 1080 with the scale fixed, on 2026-12-22. Launches alternated between the two while other builds ran on the PC, so the times are upper bounds.
 
@@ -37,7 +43,20 @@ The card changes its clock with the load, so GPU times differ between launches m
 
 **Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/pe/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150. With other builds running on the PC, one cold start passed that too.
 
-Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPUs, film, and `pe fork`.
+**Laptop and display.** A menu on a 60 Hz display uses 0.14 of a core, and used 0.7 to 1.9 before the player slept between frames. A minimized game pauses and uses 0.02. Leaving exclusive fullscreen for another window minimizes the game, and returning restores it. A display scale of 125% is honored. The player recovers from a graphics device that is lost, twice in a row, and reopens a sound device that is lost. Both losses were made inside the player, by a step of its test script.
+
+**Display off.** Windows then composes the desktop only about 33 times a second. A Vulkan window follows it and shows 31 ms per frame, while Direct3D 12 keeps its own rate, 8.3 ms in the same scene. So check that the display is on before reading frame intervals.
+
+**Small files.** Windows scans each new file, so writing one costs several times what it does on a Mac. A streamed world of 4,096 cells exports 8,300 files. The export and its checks now share them among eight threads.
+
+### Not run on Windows
+
+* `motion_roster.py`, `motion-sweep.mjs`, `browser.mjs`, the banner stage of `clustered_geometry.py`, the crowd plugin's banner check and the cloth plugin's ensemble check play games whose assets are private, such as Four Banners.
+* `plugin_packages.py` stops on every system, for the reason in the plugin row above.
+* `distribution.py` needs published release archives, and `grade-film.py` needs FFmpeg.
+* The `tear/` workspace needs its Git dependency, two crates and npm packages that are not in the main lock files.
+* `parity.mjs` reads a file that nothing in the repository writes any more.
+* One GPU and one display were present. So the choice of the discrete GPU on a hybrid laptop, and moving between displays of different scales, were not tried. Nor were real sleep and resume, unplugged sound devices, HDR output, a physical controller, and AMD and Intel GPUs.
 
 **Changed since.** On 2026-12-22 the player became a windowed program on Windows, for MSVC and cross-built players alike: it opens no console, writes to the terminal that started it, and shows a failure to start in a message box. The export now writes the game's icon and name into the `.exe`. All of this has now run on Windows, as the next part says.
 
@@ -159,7 +178,7 @@ Each check names what to look at. "Report" means `metrics.graphics` in a desktop
 6. With Windows HDR off: `--output auto` gives `sdr` and the reason `the display reports a standard range`.
 7. With Windows HDR on: `--output auto` gives `hdr`, `colorSpace` `extended-srgb-linear`, and `surfaceWhite` equal to the SDR content brightness setting in nits over 80. Put the game's menu beside a Notepad window. Its white must match Notepad's white, not be brighter or dimmer. Move the SDR content brightness slider: within half a second `surfaceWhite` follows and the menu still matches.
 8. `headroom` against the display's peak over its SDR white. A highlight test, such as the output-switch fixture's white boxes, should brighten above the menu's white without clipping early.
-9. `--output hdr` with Windows HDR off. Record what the picture does. Windows composites scRGB to an SDR display, and nothing here was tested.
+9. `--output hdr` with Windows HDR off. On the PC above Vulkan offered no extended format, so the player stayed in SDR and gave that as the reason. On Direct3D 12, which may offer scRGB there, record what the picture does.
 10. Run `tests/e2e/desktop_backends.py`, on an AMD and an Intel GPU too. It plays an export on Direct3D 12 and Vulkan, and without `dxcompiler.dll`. Its report has the start-up times, `rayQueries` and half precision for each. Then start an export by double-click with `PSYCHOENGINE_BACKEND_FAIL=vulkan,dx12` set for the user. A message box must give the reasons.
 11. The controller rumble, the audio device and the icons in [the desktop player](native-player.md).
 
