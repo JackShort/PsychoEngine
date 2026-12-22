@@ -300,7 +300,7 @@ def bundled_frame(client, pinned):
     """
     data = client("script.run", input=options, source=script, requestKey="bundle30")["result"]
     frame = data["frame"]
-    assert frame["frameStamp"]["tick"] == 30 and len(frame["captures"]) == 22 and "skin" in frame["captures"]
+    assert frame["frameStamp"]["tick"] == 30 and len(frame["captures"]) == 23 and {"skin", "cloud"} <= set(frame["captures"])
     assert frame["buffers"]["depth"] == frame["buffers"]["objectIds"]
     assert data["stats"]["sight"]["tag"]["count"] == 1600
     assert data["center"]["sight"]["pixel"] == [160,90] and not data["diff"]["difference"]["changed"]

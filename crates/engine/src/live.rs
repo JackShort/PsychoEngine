@@ -577,6 +577,7 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
             audio_samples: has_audio.then_some(audio_samples),
         },
         &clip_dest,
+        &mut || Ok(()),
         || Ok(()),
     )?;
     encoding["codec"] = encoding["video"].clone();

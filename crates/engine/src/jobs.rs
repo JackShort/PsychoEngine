@@ -1,4 +1,4 @@
-//! Durable, leased builds and film renders. Only the lease owner can publish a result.
+//! Durable, leased builds, captures and film renders. Only the lease owner can publish a result.
 use crate::{assets,desktop,error::{self,Args},pack,project,store::{self,Db,Session,now,transaction,token}};
 use anyhow::{Context,Result,ensure};
 use rusqlite::{params,OptionalExtension};
@@ -112,6 +112,23 @@ pub(crate) fn submit_sweep(db:&Db,s:&Session,a:&Value,revision:&str,summary:Valu
     launch(db,s,result.text("id")?)?;
     Ok(result)
 }
+/// Queue a render.capture. `request` pins the build that the caller sealed.
+pub(crate) fn submit_capture(db:&Db,s:&Session,a:&Value,revision:&str,request:Value)->Result<Value>{
+    let op="render.capture";
+    let args=json!({"build":request["build"],"request":request,"fingerprint":store::request_hash(a)});
+    let result=store::once(&db.sql,&s.actor,op,a,|sql|{
+        store::check_active(sql,s)?;
+        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
+        let id=token(sql,"job")?;
+        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
+            params![id,s.id,revision,op,args.to_string(),now(),now()])?;
+        let receipt=json!({"id":id,"revision":revision,"build":args["build"],"state":"queued","fingerprint":args["fingerprint"]});
+        store::event(sql,"job.queued",&s.actor,&receipt)?;
+        Ok(receipt)
+    })?;
+    launch(db,s,result.text("id")?)?;
+    Ok(result)
+}
 fn stage(db:&Db,lease:&str)->Result<PathBuf>{
     project::local(&db.root,&format!(".engine/work/{}",error::id(lease)?))
 }
@@ -196,10 +213,10 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
         tx.commit()?;
         return Ok(())
     }
-    if operation.starts_with("film."){
-        let key=plan.text("plan")?;
+    let capture=operation=="render.capture";
+    if capture||operation.starts_with("film."){
         let mut last=Value::Null;
-        let result=crate::cinema::run_detailed(db,s,key,&plan["delivery"],|value|{
+        let mut report=|value:&Value|{
             // The heartbeat thread already renews the lease. Repeated polls
             // during one GPU operation need only check whether it is current.
             let active=if value==&last{
@@ -212,12 +229,14 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
                 changed==1
             };
             ensure!(active,"render cancelled or superseded");Ok(())
-        })?;
+        };
+        let result=if capture{crate::preview::background(db,s,&plan["request"],&mut report)?}
+            else{crate::cinema::run_detailed(db,s,plan.text("plan")?,&plan["delivery"],report)?};
         let tx=transaction(&db.sql)?;
         store::check_active(&tx,s)?;
         let won=tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
             params![result.to_string(),now(),id,s.id,lease])?;
-        if won==1{store::event(&tx,"job.succeeded",&s.actor,&json!({"job":id,"plan":key,"revision":rev}))?;}
+        if won==1{store::event(&tx,"job.succeeded",&s.actor,&if capture{json!({"job":id,"revision":rev})}else{json!({"job":id,"plan":plan["plan"],"revision":rev})})?;}
         tx.commit()?;
         return Ok(())
     }
@@ -258,9 +277,14 @@ fn fail(db:&Db,s:&Session,id:&str,lease:&str,err:&anyhow::Error)->Result<()>{
         reason["module"]=json!("script");
         let prior:Option<String>=tx.query_row("select result from jobs where id=? and lease=?",params![id,lease],|r|r.get(0)).optional()?.flatten();
         if let Some(v)=prior{reason["lastProgress"]=serde_json::from_str(&v)?;}
-    }else if op.starts_with("film."){
-        reason["module"]=json!("film");
-        reason["recovery"]=json!("Check film.preflight and use film.resume for the same compatible plan");
+    }else if op=="render.capture"||op.starts_with("film."){
+        if op=="render.capture"{
+            reason["module"]=json!("preview");
+            reason["recovery"]=json!("Queue the capture again with a new requestKey");
+        }else{
+            reason["module"]=json!("film");
+            reason["recovery"]=json!("Check film.preflight and use film.resume for the same compatible plan");
+        }
         let prior:Option<String>=tx.query_row("select result from jobs where id=? and session=? and state='running' and lease=?",
             params![id,s.id,lease],|r|r.get(0)).optional()?.flatten();
         if let Some(saved)=prior.and_then(|v|serde_json::from_str::<Value>(&v).ok()){

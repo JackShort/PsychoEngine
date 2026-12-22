@@ -107,7 +107,7 @@ commands!{
  "script.read" "read" "read" "revision? id" => "id source" "Read the source of one project gameplay program.";
  "script.submit" "execute" "job" "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer" => "id state revision" "Queue a background authoring script. Use await checkpoint(percent,data) for progress, job.wait for results and job.cancel to withdraw.";
  "render.sweep" "execute" "capture" "requestKey revision? build? series:array columns?:integer resolution?:array warmup?:integer profile? jitter?:boolean candidate?:object gpuRanges?:array extensionQueries?:array measureDraw?:object" => "build revision image:object previews:array tiles:array" "Compare up to 36 labelled views. Each series specifies independent seed, seat, commands, optional state, samples [{tick,camera,label}]. A candidate may replace scripts, state, plugin input bindings or exposure on this private instance. No commit. Optional gpuRanges [{plugin,resource,offset,bytes}] return same-frame counter snapshots. measureDraw {plugin,pass} instruments one OESurface draw with a coverage image, fragment counts, overlap and saturation per tile. extensionQueries [{plugin,method,args}] read pure guest methods at the committed tick.";
- "render.capture" "execute" "capture" "requestKey candidate?:object profile? jitter?:boolean revision? build? tick?:integer camera?:any views?:array source? attachment? passes?:any pass? run? hdrPoints?:array previewStops?:object resolution?:array warmup?:integer recording?:object frames?:integer duration?:number durationMs?:integer fps?:integer audio?:boolean buses?:array format? debugDraw?:boolean" => "build revision tick:integer image:object previews:array video?:object videoPath? audio?:object audioPath? hasAudio?:boolean format? duration?:number encoding?:object captures?:object buffers?:object camera?:object frameStamp?:object manifest? unavailable?:array" "Capture a still, contact sheet, diagnostic bundle, or video+audio clip. Set frames (2..600) or duration (seconds) with optional fps (1..60), audio (true for deterministic 48 kHz mix), format (webm or mp4) and optional pass (beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud, skin). Set passes array or all for single-frame synchronized images and lossless buffers. Use source live with attachment for presented pixels or live clips. Auto-build on changes. See guide preview.";
+ "render.capture" "execute" "capture" "requestKey candidate?:object profile? jitter?:boolean revision? build? tick?:integer camera?:any views?:array source? attachment? passes?:any pass? run? hdrPoints?:array previewStops?:object resolution?:array warmup?:integer recording?:object frames?:integer duration?:number durationMs?:integer fps?:integer audio?:boolean buses?:array format? debugDraw?:boolean background?:boolean" => "id? state? build revision tick:integer image:object previews:array video?:object videoPath? audio?:object audioPath? hasAudio?:boolean format? duration?:number encoding?:object captures?:object buffers?:object camera?:object frameStamp?:object manifest? unavailable?:array" "Capture a still, contact sheet, diagnostic bundle, or video+audio clip. Set frames (2..600) or duration (seconds) with optional fps (1..60), audio (true for deterministic 48 kHz mix), format (webm or mp4) and optional pass (beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud, skin). Set passes array or all for single-frame synchronized images and lossless buffers. Use source live with attachment for presented pixels or live clips. Auto-build on changes. Set background for a job id, with progress in job.status and job.cancel to stop. See guide preview.";
  "render.export" "execute" "capture" "manifest path requestKey" => "path files:array" "Export one captured frame with previews, numeric buffers and metadata to a fresh private project .engine/captures subdirectory.";
  "render.close" "execute" "capture" "" => "closed:boolean" "Release this session's private preview renderer.";
  "script.run" "execute" "program" "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer" => "result:any calls:integer usage:object previews:array thumbnails:array videos?:array audios?:array" "Run a bounded Psychoscript program with ctx and call(name,args). Calls use the session's capabilities.";
@@ -719,18 +719,48 @@ pub enum CliAction {
     Version,
     Run(CliRun),
 }
-fn read_stdin() -> Result<String> {
-    let mut out = String::new();
-    io::stdin().take(2 * 1024 * 1024 + 1).read_to_string(&mut out)?;
-    ensure!(out.len() <= 2 * 1024 * 1024, "stdin exceeds 2 MiB");
-    Ok(out)
+/// The most a command's arguments may take, and a daemon's request line.
+pub(crate) const MAX_INPUT: usize = 2 * 1024 * 1024;
+/// A larger input is read this far to say what fills it.
+const MAX_EXPLAINED: u64 = 64 << 20;
+/// The input of command `op` from a file, or from standard input for `-`.
+pub fn read_file(op: &str, path: &str) -> Result<String> {
+    if path == "-" { read_input(op, io::stdin()) } else { read_input(op, fs::File::open(path)?) }
 }
-pub fn read_file(path: &str) -> Result<String> {
-    if path == "-" {
-        return read_stdin();
+fn read_input(op: &str, input: impl Read) -> Result<String> {
+    let mut out = vec![];
+    let mut input = input.take(MAX_EXPLAINED);
+    input.by_ref().take(MAX_INPUT as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > MAX_INPUT {
+        input.read_to_end(&mut out)?;
+        bail!(oversized(op, out.len(), serde_json::from_slice(&out).ok().as_ref()));
     }
-    ensure!(fs::metadata(path)?.len() <= 2 * 1024 * 1024, "input exceeds 2 MiB");
-    Ok(fs::read_to_string(path)?)
+    Ok(String::from_utf8(out)?)
+}
+/// Why the arguments of `op` were refused: the operation or field that takes
+/// the most room, and what to send instead.
+pub(crate) fn oversized(op: &str, bytes: usize, args: Option<&Value>) -> String {
+    let size = |v: &Value| serde_json::to_vec(v).map_or(0, |b| b.len());
+    let more = if bytes as u64 >= MAX_EXPLAINED { "at least " } else { "" };
+    let mut text = format!("the input of {op} is {more}{bytes} bytes and may take {MAX_INPUT} (2 MiB)");
+    let Some((key, field)) = args.and_then(Value::as_object).and_then(|a| a.iter().max_by_key(|(_, v)| size(v))) else {
+        return text + ". Import large data with asset.import, which reads a file";
+    };
+    let field_bytes = size(field);
+    let items = field.as_array().filter(|a| a.iter().any(Value::is_object));
+    let Some((i, item)) = items.and_then(|a| a.iter().enumerate().max_by_key(|(_, v)| size(v))) else {
+        return text + &format!(". `{key}` takes {field_bytes}. Import large data with asset.import, which reads a file");
+    };
+    let label: Vec<_> = ["op", "id", "entity"].iter().filter_map(|k| item[*k].as_str()).collect();
+    let label = if label.is_empty() { String::new() } else { format!(" ({})", label.join(" ")) };
+    let largest = size(item);
+    text += &format!(". The largest of its {} {key} is {key}[{i}]{label} with {largest}", items.map_or(0, Vec::len));
+    // The rest of the command has to fit beside it.
+    text + if bytes.saturating_sub(field_bytes) + largest <= MAX_INPUT {
+        ". Send them in several commands, each with the revision the last one returned"
+    } else {
+        ", too large for any command. Split it into several objects, or import its geometry with asset.import, which reads a file, and make the collision body with geometry.fit"
+    }
 }
 fn merge(data: &mut Value, other: Value) -> Result<()> {
     let obj = other.as_object().context("expected an arguments object")?;
@@ -758,7 +788,7 @@ fn camel(key: &str) -> String {
 }
 fn positional(op: &str, value: &str) -> Result<Value> {
     if value.starts_with('{') || value == "-" && !matches!(op, "script.run" | "script.submit") {
-        let text = if value == "-" { read_stdin()? } else { value.into() };
+        let text = if value == "-" { read_file(op, value)? } else { value.into() };
         return Ok(serde_json::from_str(&text)?);
     }
     let key = match op {
@@ -774,7 +804,7 @@ fn positional(op: &str, value: &str) -> Result<Value> {
         "job.wait" | "job.status" | "job.cancel" => "job",
         "fab.inspect" => "uid",
         "fab.contents" => "digest",
-        "script.run" | "script.submit" => return Ok(json!({"source":read_file(value)?})),
+        "script.run" | "script.submit" => return Ok(json!({"source":read_file(op, value)?})),
         "plugin.package.search" => "query",
         "plugin.package.rollback" => "to",
         "plugin.package.publish" => "path",
@@ -888,7 +918,7 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
                     );
                     allowed = Some(grants.iter().map(|x| x.to_string()).collect());
                 }
-                "args" => merge(&mut data, serde_json::from_str(&read_file(&text)?)?)?,
+                "args" => merge(&mut data, serde_json::from_str(&read_file(op, &text)?)?)?,
                 _ => merge(&mut data, json!({(&key):typed(op,&key,&text)?}))?,
             }
         } else if op.is_empty() {
@@ -933,6 +963,22 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn an_oversized_input_names_its_largest_operation(){
+        let op=|id:&str,n:usize|json!({"op":"create","id":id,"pad":"x".repeat(n)});
+        let refused=|v:Value|read_input("scene.patch",v.to_string().as_bytes()).unwrap_err().to_string();
+        // Three that fit one at a time.
+        let e=refused(json!({"base":"r_1","ops":[op("a",800_000),op("ground",900_000),op("c",700_000)]}));
+        assert!(e.starts_with("the input of scene.patch is 24001")&&e.contains("may take 2097152 (2 MiB)"),"{e}");
+        assert!(e.contains("largest of its 3 ops is ops[1] (create ground) with 90003")&&e.contains("several commands"),"{e}");
+        // One that no command can hold.
+        let e=refused(json!({"base":"r_1","ops":[op("a",10),op("ground",2_300_000)]}));
+        assert!(e.contains("ops[1] (create ground)")&&e.contains("Split it")&&e.contains("geometry.fit")&&!e.contains("several commands"),"{e}");
+        // No list of operations, and no JSON.
+        let e=refused(json!({"id":"valley","recipe":{"points":vec![0;1_200_000]}}));
+        assert!(e.contains("`recipe` takes 24000"),"{e}");
+        assert!(read_input("script.run",&vec![b' ';MAX_INPUT+1][..]).unwrap_err().to_string().contains("asset.import"));
+        assert_eq!(read_input("script.run",&vec![b' ';MAX_INPUT][..]).unwrap().len(),MAX_INPUT);
+    }
     #[test] fn navigation_schema_accepts_what_the_bake_accepts(){
         let d=super::get("navigation.configure").unwrap().describe();
         let fields=&d["inputSchema"]["properties"]["value"]["properties"];

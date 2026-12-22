@@ -467,6 +467,12 @@ fn cell_offset(c: [i32; 3], origin: [i32; 3], size: u32) -> [f32; 3] {
     std::array::from_fn(|i| ((i64::from(c[i]) - i64::from(origin[i])) * i64::from(size)) as f32)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Spans this thread has unpacked from tiles, to compare the work of two builds.
+    pub(crate) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Unpack a single tile's local spans and local edges into `layer` starting at `base`.
 fn unpack_tile_local(
     tile: &Tile,
@@ -488,6 +494,8 @@ fn unpack_tile_local(
     let col_count = (k * k) as usize;
     let mut col_first = vec![u16::MAX; col_count];
     let n = packed.len();
+    #[cfg(test)]
+    UNPACKED.set(UNPACKED.get() + n);
     let mut local_ats = Vec::with_capacity(n);
 
     for i in 0..n {

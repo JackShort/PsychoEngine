@@ -16,7 +16,7 @@ use std::{
 };
 
 /// Largest accepted request line, newline included.
-pub const REQUEST_LIMIT: u64 = 2 * 1024 * 1024;
+pub const REQUEST_LIMIT: u64 = crate::registry::MAX_INPUT as u64;
 /// Largest response line a client reads, newline included.
 pub const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
 /// Connections served at once. Further connections are dropped unanswered.
@@ -64,7 +64,10 @@ pub fn serve<S: Read + Write>(
 pub fn exchange<S: Read + Write>(stream: &mut S, request: &Value) -> Result<Value> {
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
-    ensure!(bytes.len() as u64 <= REQUEST_LIMIT, "request exceeds 2 MiB");
+    ensure!(
+        bytes.len() as u64 <= REQUEST_LIMIT,
+        crate::registry::oversized(request["op"].as_str().unwrap_or("this request"), bytes.len(), request.get("args"))
+    );
     stream.write_all(&bytes)?;
     stream.flush()?;
     let mut line = vec![];
@@ -368,9 +371,10 @@ mod tests {
         let mut flood = Wire::new(vec![b'1'; RESPONSE_LIMIT as usize + 16]);
         let error = exchange(&mut flood, &json!({"id":1})).unwrap_err();
         assert!(error.to_string().contains("exceeds 8 MiB"));
-        let big = json!({"pad":"x".repeat(REQUEST_LIMIT as usize)});
+        let big = json!({"op":"scene.patch","args":{"ops":[{"op":"create","id":"ground","pad":"x".repeat(REQUEST_LIMIT as usize)}]}});
         let mut unused = Wire::new(vec![]);
-        assert!(exchange(&mut unused, &big).is_err());
+        let error = exchange(&mut unused, &big).unwrap_err().to_string();
+        assert!(error.contains("scene.patch") && error.contains("ops[0] (create ground)"), "{error}");
         assert!(unused.output.is_empty(), "an oversized request is not sent");
     }
 

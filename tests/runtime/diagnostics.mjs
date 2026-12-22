@@ -5,12 +5,14 @@ async function prepare({page,report,camera},loadAll=true){
   const start=await page.evaluate(async({tick,all,view})=>{
     if(all)await Promise.all(meta.pages.slice(1).map(p=>load(p.id)))
     if(tick)g.advance(tick)
-    await draw({...view,cut:true},8)
-    return {digest:g.digest(),tick:g.tick(),frame:JSON.parse(r.report())}
+    const tiles=all?await settleTiles(first=>draw({...view,debug:0,cut:first})):null
+    await draw({...view,cut:true,clearGi:!!tiles},8)
+    return {digest:g.digest(),tick:g.tick(),frame:JSON.parse(r.report()),tiles}
   },{tick:report.tick,all:loadAll,view})
   if(report.tick!==start.tick)throw Error('Requested tick follows the end of the battle')
   report.frame=start.frame
   report.initialDigest=start.digest
+  if(start.tiles)report.virtualTiles=start.tiles
   return view
 }
 

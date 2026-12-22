@@ -49,7 +49,7 @@ One connection carries one request and one response. Each is a single line of JS
 - `id` is a string or number and is echoed. `actor` must match the daemon's actor.
 - `schema` is optional in a request. If present and stale, the response carries the `schema_changed` fault so the client can refresh `describe` and `sdk.types`.
 - A failed operation returns `error` instead of `result`, with the same `code` and `message` the CLI prints.
-- A request line may be at most 2 MiB. A client reads at most 8 MiB of response.
+- A request line may be at most 2 MiB, as may the input of a CLI command. The error for a larger one names the operation that takes the most room and what to do instead. A client reads at most 8 MiB of response.
 - A connection that sends nothing, sends more than 2 MiB or sends something other than JSON gets `{"error":"invalid envelope"}`.
 - The daemon serves 16 connections at once. It drops further connections without answering. A worker gives up on a read or a write after 30 seconds. A client waits up to 720 seconds for the response.
 

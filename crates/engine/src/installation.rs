@@ -72,7 +72,7 @@ struct Selection {
     stdin: Option<String>,
 }
 
-fn selectors(args: &[String], mut read: impl FnMut(&str) -> Result<String>) -> Result<Selection> {
+fn selectors(args: &[String], mut read: impl FnMut(&str, &str) -> Result<String>) -> Result<Selection> {
     let mut selected = Selection::default();
     let mut op = "";
     let mut words = args.iter().map(String::as_str).peekable();
@@ -124,7 +124,7 @@ fn selectors(args: &[String], mut read: impl FnMut(&str) -> Result<String>) -> R
         let data = match source {
             None => serde_json::from_str::<Value>(word),
             Some(path) => {
-                let text = read(path)?;
+                let text = read(op, path)?;
                 let data = serde_json::from_str::<Value>(&text);
                 if path == "-" {
                     selected.stdin = Some(text);
@@ -348,10 +348,10 @@ pub fn launch(args: &mut Vec<String>) -> Result<Option<Value>> {
     ) {
         (current, Selection::default())
     } else {
-        let route = selectors(args, |path| {
+        let route = selectors(args, |op, path| {
             // A named pipe is not replayable. Leave it untouched for the CLI.
             if path == "-" || Path::new(path).is_file() {
-                crate::read_file(path)
+                crate::read_file(op, path)
             } else {
                 Ok(String::new())
             }
@@ -1013,7 +1013,7 @@ mod tests {
     }
     fn route(words: &[&str]) -> Selection {
         let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        selectors(&args, |file| {
+        selectors(&args, |_, file| {
             assert!(matches!(file, "request.json" | "-"));
             Ok(r#"{"session":"s_123","project":"game"}"#.into())
         })
@@ -1059,7 +1059,7 @@ mod tests {
             ],
         ] {
             let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-            let selected = selectors(&args, |_| panic!("unexpected input read")).unwrap();
+            let selected = selectors(&args, |_, _| panic!("unexpected input read")).unwrap();
             assert!(
                 selected.stdin.is_none()
                     && selected.project.is_none()
