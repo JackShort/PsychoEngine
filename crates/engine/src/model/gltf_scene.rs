@@ -451,8 +451,8 @@ fn carried_value(m: &gl::Material, key: &str) -> Result<Option<Value>> {
 }
 /// The import settings with those a file carries for one material:
 /// `extras.psychoengine` on the glTF material, in version 1 its `shading`,
-/// `groom`, `wind`, `wetness`, `relief` and `heightMm`, `height`, `scattering`
-/// and `cavity` textures, and a second `layer` and skin's `wrinkles`, whose
+/// `groom`, `wind`, `wetness`, `loadEarly`, `relief` and `heightMm`, `height`,
+/// `scattering` and `cavity` textures, and a second `layer` and skin's `wrinkles`, whose
 /// maps are textures of the file. A setting given
 /// for the material at import wins, and a carried one wins over a setting
 /// for the whole model.
@@ -472,7 +472,7 @@ fn carried(m: &gl::Material, name: &str, settings: &Value) -> Result<Option<Valu
     for (key, value) in fields {
         match key.as_str() {
             "version" | "height" | "layer" | "scattering" | "cavity" | "wrinkles" => {}
-            "shading" | "groom" | "wind" | "wetness" | "relief" | "heightMm" => {
+            "shading" | "groom" | "wind" | "wetness" | "loadEarly" | "relief" | "heightMm" => {
                 if settings["materials"].get(name).and_then(|m| m.get(key)).is_none() {
                     merged["materials"][name][key] = value.clone();
                 }

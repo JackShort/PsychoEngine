@@ -545,6 +545,10 @@ pub struct Finish {
     /// `0.0` keeps porous materials like dry bark matte in rain.
     #[serde(skip_serializing_if = "is_one")]
     pub wetness: f32,
+    /// Stream this material's maps as if it were already in the foreground.
+    /// Export moves the hint to the texture layers.
+    #[serde(skip_serializing_if = "is_false")]
+    pub load_early: bool,
 }
 impl Default for Finish {
     fn default() -> Self {
@@ -569,6 +573,7 @@ impl Default for Finish {
             average: [1.; 3],
             wind: None,
             wetness: 1.,
+            load_early: false,
         }
     }
 }
@@ -580,6 +585,9 @@ fn is_zero(v: &f32) -> bool {
 }
 fn is_one(v: &f32) -> bool {
     *v == 1.
+}
+fn is_false(v: &bool) -> bool {
+    !v
 }
 impl Finish {
     fn is_default(&self) -> bool {

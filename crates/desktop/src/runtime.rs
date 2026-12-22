@@ -162,6 +162,7 @@ struct MaterialRequest {
     edge: u32,
     extra: bool,
     flags: u32,
+    early: bool,
 }
 enum Loaded {
     Page(u32),
@@ -1858,7 +1859,7 @@ impl Runtime {
         self.background = self.sky.as_ref().is_some_and(|s| !s.is_empty())
             && !self.compact
             && self.scenery["backgroundWidth"].as_f64().is_some_and(|w| w != 0.);
-        let layers: Vec<(u32, u32, u32)> = self.scenery["materials"]
+        let layers: Vec<(u32, u32, u32, bool)> = self.scenery["materials"]
             .as_array()
             .into_iter()
             .flatten()
@@ -1867,27 +1868,30 @@ impl Runtime {
                     l["slot"].as_u64()? as u32,
                     l["flags"].as_u64().unwrap_or(0) as u32,
                     l["detailEdge"].as_u64().unwrap_or(0) as u32,
+                    l["loadEarly"].as_bool().unwrap_or(false),
                 ))
             })
             .collect();
-        for &(slot, flags, _) in &layers {
+        for &(slot, flags, _, early) in &layers {
             if have(slot) < edge {
                 self.requests.push(MaterialRequest {
                     slot,
                     edge,
                     extra: false,
                     flags,
+                    early,
                 });
             }
         }
         if !self.compact {
-            for &(slot, flags, detail) in &layers {
+            for &(slot, flags, detail, early) in &layers {
                 if detail != 0 && have(slot) < detail {
                     self.requests.push(MaterialRequest {
                         slot,
                         edge: detail,
                         extra: true,
                         flags,
+                        early,
                     });
                 }
             }
@@ -1917,7 +1921,12 @@ impl Runtime {
             if layer.extra && (!allow_extra || pending.contains(&layer.slot)) {
                 continue;
             }
-            let projected = coverage.get(layer.slot as usize).copied().unwrap_or(0.) as f64;
+            // `loadEarly` counts as filling the screen before its model is drawn.
+            let projected = if layer.early {
+                1.
+            } else {
+                coverage.get(layer.slot as usize).copied().unwrap_or(0.) as f64
+            };
             let shared = layer.flags & MODEL == 0;
             let area = if shared { projected.max(1. / 64.) } else { projected };
             let layer_tier = if layer.extra {
@@ -1927,7 +1936,9 @@ impl Runtime {
             } else {
                 1
             };
-            let category = if !shared {
+            let category = if layer.early {
+                3
+            } else if !shared {
                 0
             } else if layer.flags & (FUR | ARMOUR) != 0 {
                 2
@@ -1941,6 +1952,12 @@ impl Runtime {
             {
                 (best, tier, score, tie) = (Some(i), layer_tier, area, category);
             }
+        }
+        // Detail starts on an idle queue. Let it drain for hinted detail instead
+        // of refilling it with offscreen base layers.
+        let waiting = |l: &MaterialRequest| l.early && l.extra && !pending.contains(&l.slot);
+        if !allow_extra && tier < 2 && self.requests.iter().any(waiting) {
+            return None;
         }
         best.map(|i| self.requests.remove(i))
     }

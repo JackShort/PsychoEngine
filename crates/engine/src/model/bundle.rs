@@ -354,6 +354,20 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                     .get(*slot as usize)
                     .context("missing material layer")?
             }
+            // Models share pooled layers. One hint is enough for a layer.
+            if std::mem::take(&mut piece.material.load_early) {
+                let maps = [
+                    piece.material.texture,
+                    piece.material.emissive_map,
+                    piece.material.relief_map,
+                    piece.material.layer_map,
+                    piece.material.stretched_map,
+                    piece.material.compressed_map,
+                ];
+                for (layer, _) in &mut materials {
+                    layer.load_early |= maps.contains(&Some(layer.slot));
+                }
+            }
             // A relief map belongs to the colour layer it lies under. The
             // player finds it, and the height range, through that layer.
             if let (Some(base), Some(relief)) = (piece.material.texture, piece.material.relief_map) {

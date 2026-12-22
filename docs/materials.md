@@ -507,7 +507,7 @@ A character GLB needs nothing new to import. Everything below is optional, and a
 | `_FLOW` on a hair primitive | `VEC3` of floats, the mesh's own space before any node transform, any length | Root-to-tip direction at the vertex. It follows skinning. A vector with no part in the surface leaves the vertex to its UVs. | Direction from the UVs |
 | `_THICKNESS` on a skin primitive | `SCALAR` float, metres whatever the node's scale | Depth of body under the vertex, stored from 0.5 to 64 mm. Zero leaves the vertex to be measured. | Measured at the rest pose |
 | `_WIND_WEIGHT` on a standard or foliage primitive | `SCALAR` float, 0 to 1 | Opt-in bend weight for wind sway driven by `weather.wind` (0 = anchored root/wood, 1 = flexible crown tip). Stored in the fourth normal byte and evaluated across color, motion vectors, depth prepass and shadows. | Height above `rootHeight` when `wind` is enabled; rigid without `wind` |
-| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `wind`, `wetness`, `relief` and `heightMm`, and a `height` texture as `{"index":N}` | The import settings |
+| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief` and `heightMm`, and a `height` texture as `{"index":N}` | The import settings |
 | `KHR_materials_anisotropy` on a material | Strength, rotation and texture | [Anisotropy](#anisotropy) on the standard and clearcoat families | Round highlights |
 
 Positions are in metres on glTF's axes. Material names are matched exactly.
@@ -521,7 +521,7 @@ A material can carry its own settings, so a character keeps its skin and hair wh
    "groom":{"strands":4000,"widthMm":0.08}}}}
 ```
 
-`shading`, `groom`, `wind`, `wetness`, `relief` and `heightMm` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
+`shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief` and `heightMm` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
 
 `tests/character_payload.py` writes such a file, with a head, hair cards and both attributes, imports it and checks the report. Use it as the pattern for an exporter:
 

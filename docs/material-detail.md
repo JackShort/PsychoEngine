@@ -37,6 +37,25 @@ For a multi-material FBX, glTF or GLB, prefer individual overrides keyed by the 
 
 Named overrides take precedence. Allowed edges are 512 (default), 1024, 2048 and 4096. A 4096 request, or `"virtual": true` with 1024 or 2048, streams [virtual tiles](virtual-texturing.md) instead of a whole pyramid. A map pair takes the largest supported edge no greater than the requested size and the largest source image dimension in that pair. A 1K source therefore tops out at 1K. Smaller maps can still be resampled to match a paired map. Each separate emissive texture counts as another pair. Inspect `details.report.textureDetail.layers` to see the local layer index, selected edge, encoded bytes and GPU storage. The field is absent when a model has no optional layers.
 
+## Load held items early
+
+A held item that has not been raised yet covers no pixels, so on a cold start its maps wait behind everything on screen and can still be at the 64-pixel startup level when it first appears. Set `loadEarly` on the import to stream them as if the item already filled the screen. It is off by default, works at the top level or per named material, and can be carried in `extras.psychoengine.loadEarly`. A named `false` opts one material out.
+
+```json
+{
+  "textureEdge": 512,
+  "loadEarly": true,
+  "materials": {
+    "hand": {"textureEdge": 2048},
+    "strap": {"loadEarly": false}
+  }
+}
+```
+
+Hinted 512 maps go first. Hinted 1K and 2K packets follow once every visible material has its 512 map, ahead of other high packets and all offscreen maps. Models that share a pooled texture layer share the hint, so one hinted model is enough. The order is the same in the browser and the desktop player, after a level change and after `retryDetail()`.
+
+The hint only reorders downloads. It adds no bandwidth, and a player who raises the item before its files arrive still sees the lower level. Every hinted map delays the others, so keep it to a few materials. Virtual tiles still follow the camera; the hint covers only their 512 map. Reimport a model to change the setting. To hold the start until detail has loaded, use `readyWhen: 'detail-strict'` when [embedding](embed.md), at the cost of a longer cold start for the whole scene.
+
 ## Reuse an embedded material
 
 A self-contained GLB can provide one surface without importing a second actor. Use the zero-based material index reported by the importer. Choose an exact member with `settings.file` when a ZIP contains several GLBs. An explicit file pins the selection across recooks. An individual GLB needs no member path. `settings.maps` and `settings.material` select different source layouts and cannot be combined.
@@ -61,7 +80,7 @@ Use the original authorized digest. Retain any explicit flags when specifying a 
 The startup map remains 64 pixels, or 256 for priority costume and vegetation maps. The conventional 256 and 512 packets remain in the build. An upgraded slot adds one independent `materials/<slot>-<edge>.mat` file sealed by the build manifest. The profile controls the request path.
 
 * Compact stays on the conventional path. The browser requests no high packets and allocates no high-resolution textures.
-* Standard starts with the normal arrays. The worker requests each optional map after its normal material queue, checks the manifest length and SHA-256, decodes a complete mip pyramid, then copies whole rows with a 2 MiB budget per turn. Ready mesh pages can run between turns. The previous level stays active until both color and response pyramids are complete. Replacing a map or switching profiles invalidates the partial transfer. A raw packet used as a compatibility fallback still uploads synchronously. A failed transfer keeps the current maps. Current-level candidates are ordered by slot priority for normal detail, followed by the high packets in level order. This policy streams the level's declared materials independent of camera visibility.
+* Standard starts with the normal arrays. The worker requests each optional map after its normal material queue, checks the manifest length and SHA-256, decodes a complete mip pyramid, then copies whole rows with a 2 MiB budget per turn. Ready mesh pages can run between turns. The previous level stays active until both color and response pyramids are complete. Replacing a map or switching profiles invalidates the partial transfer. A raw packet used as a compatibility fallback still uploads synchronously. A failed transfer keeps the current maps. Requests are ordered by what the camera shows: visible normal maps, visible high packets, offscreen normal maps, then offscreen high packets, each by projected area. A high packet starts only while no other download is active, so in practice offscreen normal maps usually go first. The whole level still streams. [`loadEarly`](#load-held-items-early) moves chosen materials forward.
 * Offline frames load the highest declared Standard packet before accumulation. The worker fingerprint is part of the plan. Repeat a film using its sealed build and matching worker files.
 
 Each edge has its own lazily allocated array. An array uses two RGBA8 slices per declared pair for color with opacity and tangent normals with roughness and metalness. Allocation occurs on the first valid upload at that edge. Small slots consume no space in these arrays. The existing base arrays remain resident. A level may add up to 64 MiB of texture storage.

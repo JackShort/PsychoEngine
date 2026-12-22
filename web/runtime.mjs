@@ -383,11 +383,11 @@ function queueMaterials(resident){
   backgroundRequest=!!(skyMap?.length && !reduced() && scenery.backgroundWidth)
   for(const layer of layers){
     if(!(resident?.[layer.slot]>=edge))
-      materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags})
+      materialRequests.push({slot:layer.slot,edge,extra:false,flags:layer.flags,early:layer.loadEarly})
   }
   if(!reduced())for(const layer of layers){
     if(layer.detailEdge&&!(resident?.[layer.slot]>=layer.detailEdge))
-      materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags})
+      materialRequests.push({slot:layer.slot,edge:layer.detailEdge,extra:true,flags:layer.flags,early:layer.loadEarly})
   }
 }
 // Reconsider outstanding layers at dispatch, after the actual camera and poses
@@ -401,7 +401,8 @@ function nextMaterial(allowExtra=true){
   for(let i=0;i<materialRequests.length;i++){
     const layer=materialRequests[i]
     if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)))continue
-    const projected=coverage?.[layer.slot]||0
+    // `loadEarly` counts as filling the screen before its model is drawn.
+    const projected=layer.early?1:coverage?.[layer.slot]||0
     // Terrain, built-in actors and procedural foliage do not use Visual
     // bounds. Let them precede tiny props, while close-ups win immediately.
     const shared=!(layer.flags&model)
@@ -410,11 +411,14 @@ function nextMaterial(allowExtra=true){
     // offscreen base (1) -> offscreen detail (0) so unseen assets never block
     // high-resolution upgrades of hero surfaces currently on screen.
     const layerTier=layer.extra?(projected>0?2:0):(area>0?3:1)
-    const category=shared?(layer.flags&(fur|armour)?2:layer.flags&leaves?1:0):0
+    const category=layer.early?3:shared?(layer.flags&(fur|armour)?2:layer.flags&leaves?1:0):0
     if(layerTier>tier||(layerTier===tier&&(area>score||(area===score&&category>tie)))){
       best=i;tier=layerTier;score=area;tie=category
     }
   }
+  // Detail starts on an idle queue. Let it drain for hinted detail instead of
+  // refilling it with offscreen base layers.
+  if(!allowExtra&&tier<2&&materialRequests.some(l=>l.early&&l.extra&&!pendingBase.has(l.slot)))return null
   return best<0?null:materialRequests.splice(best,1)[0]
 }
 // Mobile is Compact's content (256 px materials, no extra detail or photographed
@@ -806,7 +810,7 @@ async function handle(data) {
         } else if (entry.kind === 'material') {
           failed.delete(-entry.id - 1)
           const layer = (scenery?.materials || []).find(l => l.slot === entry.id)
-          materialRequests.push({slot: entry.id, edge: entry.edge || 512, extra: !!entry.extra, flags: layer?.flags ?? 0})
+          materialRequests.push({slot: entry.id, edge: entry.edge || 512, extra: !!entry.extra, flags: layer?.flags ?? 0, early: layer?.loadEarly})
           pages.push(entry.name)
           retried++
         } else if (entry.kind === 'sky') {

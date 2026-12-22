@@ -657,6 +657,9 @@ impl Textures {
                     .context("wetness must be in 0..1 or null")? as f32
             };
         }
+        if let Some(value) = option("loadEarly") {
+            finish.load_early = value.as_bool().context("loadEarly must be a boolean")?;
+        }
         if let Some(value) = option("cutoff") {
             let value = value
                 .as_f64()

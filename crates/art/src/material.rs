@@ -59,6 +59,10 @@ pub struct Layer{
     /// Standard streams them by camera demand. Earlier manifests omit it.
     #[serde(default,rename="virtualEdge",skip_serializing_if="Option::is_none")]
     pub virtual_edge:Option<u32>,
+    /// Stream this layer as if it were already in the foreground. Set by an
+    /// imported material's `loadEarly`. Earlier manifests omit it.
+    #[serde(default,rename="loadEarly",skip_serializing_if="is_false")]
+    pub load_early:bool,
     pub slot:u32,
     pub id:String,
     pub flags:u32,
@@ -91,6 +95,7 @@ pub struct Layer{
     #[serde(default,rename="compressedMap",skip_serializing_if="Option::is_none")]
     pub compressed:Option<u32>,
 }
+fn is_false(v:&bool)->bool{!v}
 pub fn mean_coverage(rgba:&[u8])->f32{
     if rgba.len()<4{return 0.}
     let count=rgba.len()/4;
