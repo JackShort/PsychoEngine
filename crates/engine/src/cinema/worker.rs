@@ -9,9 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long one step may take: a verified stretch of replay, or a finished
+/// sample, tile, history tick, block of output or stretch of sound.
+const STALL: Duration = Duration::from_secs(1800);
+
 /// Only validated replay progress during startup can renew the worker's
-/// inactivity deadline. Readback, masks, mixing and the final report still
-/// use their original protocol. Each new browser verifies the whole take.
+/// inactivity deadline. Each new browser verifies the whole take.
 fn verification(message: &Value, data: &Value, previous: u64) -> Result<Option<u64>> {
     let Some(value) = data.get("verifiedTick") else {
         return Ok(None);
@@ -29,6 +32,20 @@ fn verification(message: &Value, data: &Value, previous: u64) -> Result<Option<u
         "invalid film verification at tick {tick}"
     );
     Ok(Some(tick))
+}
+
+/// After startup the worker counts the steps it has finished. Only a higher
+/// count renews the deadline, so a worker that repeats itself still times out.
+fn step(message: &Value, data: &Value, previous: u64) -> Result<Option<u64>> {
+    let Some(value) = data.get("step") else {
+        return Ok(None);
+    };
+    let count = value.as_u64().context("invalid film step")?;
+    ensure!(
+        message["op"] != "start" && data.get("ok").is_none() && count > previous,
+        "invalid film step {count}"
+    );
+    Ok(Some(count))
 }
 
 pub(super) struct Worker {
@@ -148,12 +165,19 @@ impl Worker {
         stdin.write_all(b"\n")?;
         stdin.flush()?;
         let mut last_progress = Instant::now();
-        let mut verified = 0;
+        let (mut verified, mut steps) = (0, 0);
         loop {
             let result = self.results.recv_timeout(Duration::from_secs(2));
             ensure!(
-                last_progress.elapsed() < Duration::from_secs(1800),
-                "film operation timed out after verification tick {verified}"
+                last_progress.elapsed() < STALL,
+                "film operation {} made no progress for {} seconds after {}",
+                message.opt("op").unwrap_or("unknown"),
+                STALL.as_secs(),
+                if message["op"] == "start" {
+                    format!("verification tick {verified}")
+                } else {
+                    format!("{steps} finished steps")
+                }
             );
             match result {
                 Ok(line) => {
@@ -162,6 +186,12 @@ impl Worker {
                     if let Some(tick) = verification(message, &data, verified)? {
                         check()?;
                         verified = tick;
+                        last_progress = Instant::now();
+                        continue;
+                    }
+                    if let Some(count) = step(message, &data, steps)? {
+                        check()?;
+                        steps = count;
                         last_progress = Instant::now();
                         continue;
                     }
@@ -242,6 +272,22 @@ impl Drop for Worker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_higher_count_is_a_finished_step() {
+        let plane = json!({"op":"plane"});
+        assert_eq!(step(&plane, &json!({"step":3}), 0).unwrap(), Some(3));
+        assert_eq!(step(&plane, &json!({"ok":true,"report":{}}), 3).unwrap(), None);
+        for (request, reply) in [
+            (&plane, json!({"step":3})),
+            (&plane, json!({"step":2})),
+            (&plane, json!({"step":"4"})),
+            (&plane, json!({"step":4,"ok":true})),
+            // Startup moves only by verified ticks.
+            (&json!({"op":"start"}), json!({"step":4})),
+        ] {
+            assert!(step(request, &reply, 3).is_err(), "{reply}");
+        }
+    }
     #[test]
     fn verification_requires_a_new_checked_tick_of_this_take() {
         let request = json!({"op":"start", "recording":{"ticks":2}, "tickHashes":["a","b","c"]});

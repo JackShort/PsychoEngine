@@ -2,6 +2,9 @@
 import init,* as player from './player.js'
 const {Game,Renderer}=player
 let g,r,settings,scene,wasm,tiles,settled
+// Tell the worker that a step has finished, never that one has begun or been
+// queued. Only this and written blocks extend its deadline after the replay.
+const finished=()=>{window.filmStep().catch(()=>{})}
 const read=async (path,text=false)=>{
   const reply=await fetch(path,{mode:'same-origin',redirect:'error'})
   if(!reply.ok)throw Error('film media unavailable: '+path)
@@ -287,7 +290,7 @@ async function historyPrepare(group,report){
       if(info.sceneDraw)report.sceneDraws++;else report.computeOnly++
       cursor=t
       if(t===tick||cache.anchors.has(t)||splits.has(t))save(t,tick)
-      if((workerSteps&7)===0)await r.filmPixels(0,1)
+      if((workerSteps&7)===0){await r.filmPixels(0,1);finished()}
     }
   }
   report.peakBytes=Math.max(report.peakBytes,rows.length*info.checkpointBytes)
@@ -316,6 +319,8 @@ async function settleViews(group){
   let n=0
   const report=await tiles.settleTiles(async()=>{
     const sample=group[n++%group.length]
+    // The loop has read back the draw before this one.
+    if(n>1)finished()
     await seek(sample)
     if(scratch)historyUse(sample,scratch)
     if(!r.draw(g,JSON.stringify({...sample.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
@@ -382,7 +387,7 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
     r.filmSample(sample.weight,n===0,channel==='motion')
     n++;weight+=sample.weight
     // Bound the backlog even for long exposures.
-    if((n&7)===0)await r.filmPixels(0,1)
+    if((n&7)===0){await r.filmPixels(0,1);finished()}
   }
   if(!n||Math.abs(weight-1)>.00001)throw Error('invalid shutter weights '+weight)
   if(measure)lastLight=await irradiance()
@@ -411,7 +416,10 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
 }
 export async function mix(input){
   const {soundtrack}=await import('./mix.mjs')
-  return soundtrack(input,scene.game.play?.audio,settings.build,send,scene.game.play?.plugins)
+  let heard=0
+  return soundtrack(input,scene.game.play?.audio,settings.build,send,scene.game.play?.plugins,position=>{
+    if(position>heard){heard=position;finished()}
+  })
 }
 
 // Draw the full depth-tested ID buffer, then isolate each requested object
@@ -431,6 +439,7 @@ export async function masks({camera:sample,tags}){
     if(!r.draw(g,JSON.stringify(opts)))throw Error('lost mask sample')
     const ids=await r.objectIds()
     if(ids.length!==width*height)throw Error('incomplete ID buffer')
+    finished()
     if(JSON.parse(await r.gpuVisibility()).requestedMask)throw Error('unresolved mask geometry')
     draws++
     return ids

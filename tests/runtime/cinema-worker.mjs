@@ -45,6 +45,16 @@ for(const file of ['audio.mjs','audio-graphs.mjs','levels.mjs'])files.set(file,[
 files.set('runtime.mjs',[path.join(home,'cinema-runtime.mjs')])
 files.set('mix.mjs',[path.join(home,'cinema-mix.mjs')])
 let sink=null
+// Finished steps of the operation at hand, told at most once a second. A stuck
+// page finishes none, so the caller's deadline runs out.
+let steps=0,told=0
+function step(){
+  if(!sink)return
+  steps++
+  if(Date.now()-told<1000)return
+  told=Date.now()
+  emit({step:steps})
+}
 const server=http.createServer(async(req,res)=>{
   try{
     const fail=()=>{res.writeHead(404);res.end()}
@@ -63,6 +73,7 @@ const server=http.createServer(async(req,res)=>{
         sink.offset+=data.length
       }
       if(before+total!==sink.offset)throw Error('partial GPU capture')
+      step()
       res.writeHead(204);res.end();return
     }
     if(req.method!=='GET')return fail()
@@ -101,6 +112,7 @@ async function start(opts){
   page.on('pageerror',e=>errors.push(e.message.slice(0,3000)))
   await page.route('**/*',route=>route.request().url().startsWith(origin+'/'+key+'/')?route.continue():route.abort())
   await page.exposeFunction('filmVerified',(tick,digest)=>{emit({verifiedTick:tick,digest})})
+  await page.exposeFunction('filmStep',step)
   await page.goto(origin+'/'+key+'/')
   await page.evaluate(installTiles)
   const report=await page.evaluate(async opts=>{
@@ -121,6 +133,7 @@ try{
       const limit=msg.op==='masks'?setup.width*setup.height*4*msg.tags.length:msg.op==='plane'?setup.width*setup.height*16:msg.samples*8
       requireSpace(Math.max(limit*2,setup.width*setup.height*64))
       sink={fd:fs.openSync(output,'w',0o600),limit,offset:0}
+      steps=0;told=Date.now()
       try{
         report=await page.evaluate(async msg=>window.film[msg.op](msg),msg)
         if(sink.offset!==limit)throw Error('truncated film data: '+sink.offset+' / '+limit)
