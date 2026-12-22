@@ -47,6 +47,7 @@ struct SimEmitter {
     attr_weights: vec4f,  // x = radial, y = swirl, z = ribbon half-width (0 = radius), w = spark stretch
     sub_color: vec4f,     // rgb = sub linear color, a = sub lifetime
     sub_cfg: vec4f,       // x = burst count, y = spread, z = speed, w = sub radius
+    carry: vec4f,         // xyz = how far a local emitter moved since the last step
 }
 struct ParticleState {
     pos_age: vec4f,       // xyz = world pos, w = age (< 0 = inactive)
@@ -591,6 +592,9 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
         st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,life),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
     }
+    // Local particles travel with their emitter. A newborn is already where the emitter is.
+    let carry=select(em.carry.xyz,vec3f(0.),just_spawned);
+    st.pos_age=vec4f(st.pos_age.xyz+carry,st.pos_age.w);
     // One step, except for a particle born some time ago: after a loaded save or in a new
     // renderer it flies its path up to now.
     let span=select(frame_dt,st.pos_age.w,just_spawned);
@@ -750,8 +754,8 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
         var any_vis=false;
         for(var k=0u;k<ribbon_segs;k=k+1u){
             let prev_slot=t_base+max(k,1u)-1u;
-            let p_a=select(state_in[prev_slot].pos_age.xyz,pos,k==0u||just_spawned);
-            let p_b=select(state_in[t_base+k].pos_age.xyz,pos,just_spawned);
+            let p_a=select(state_in[prev_slot].pos_age.xyz+carry,pos,k==0u||just_spawned);
+            let p_b=select(state_in[t_base+k].pos_age.xyz+carry,pos,just_spawned);
             state_out[t_base+k+1u]=ParticleState(vec4f(p_a,eff_width),vec4f(0.),vec4f(0.),vec4u(0u),vec4f(0.));
             let half_d=(p_b-p_a)*.5;
             let mid=(p_a+p_b)*.5;

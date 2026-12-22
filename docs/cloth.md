@@ -132,10 +132,10 @@ These rules hold for every emitter with a `simulation`, analytic or stateful, in
 | `velocity`, `spread`, `volume` | Turned by the emitter's rotation at each birth | World axes |
 | `acceleration` | World axes | World axes |
 | Color and opacity | Taken at birth | Analytic: the emitter's current ones. Stateful: taken at birth |
-| Live particles when the emitter moves | Stay where they are | Analytic: move with it. Stateful: stay where they are |
+| Live particles when the emitter moves | Stay where they are | Move with it, ribbons included. `subEmitter` droplets stay where they are |
 | A pulse that adds up to a fraction of a birth | The fraction is dropped when the rate returns to 0 | Rounded to the nearest whole birth. The rest carries over |
 
-Use `space: "world"` for a directional effect on an actor that turns.
+Use `space: "world"` for a directional effect on an actor that turns, and for an emitter that is moved to a new place for each burst. A local one would take the last burst along.
 
 **Hiding, stopping and destroying** differ:
 

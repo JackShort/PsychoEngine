@@ -84,6 +84,7 @@ struct SimEmitterGpu {
     attr_weights: [f32; 4],
     sub_color: [f32; 4],
     sub_cfg: [f32; 4],
+    carry: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -119,6 +120,9 @@ struct StatefulSite {
     first_trail_slot: u32,
     sprite_slots: u32,
     births: Births,
+    /// Where the emitter is in the prepared step, and where it was in the last recorded one.
+    at: Vec3,
+    left: Option<Vec3>,
 }
 
 /// Birth-time attributes, before the per-ordinal random spread is applied.
@@ -537,6 +541,8 @@ impl Simulation {
                     first_trail_slot,
                     sprite_slots,
                     births: Births::default(),
+                    at: position,
+                    left: None,
                 });
             } else {
                 let add_rows = config.capacity.div_ceil(64);
@@ -932,6 +938,7 @@ impl Simulation {
                 self.stepped_seconds = self.last_seconds.unwrap_or(clamped_seconds);
                 for s in &mut self.stateful_sites {
                     s.births.consumed(reset);
+                    s.left = Some(s.at);
                 }
             }
             let time_reset = self.last_seconds.is_none_or(|last| {
@@ -945,6 +952,7 @@ impl Simulation {
                 self.stepped_seconds = clamped_seconds;
                 for s in &mut self.stateful_sites {
                     s.births = Births::default();
+                    s.left = None;
                 }
             }
             // Time only moves forward here, so the fraction given up by a pause is not spent twice.
@@ -996,6 +1004,9 @@ impl Simulation {
                     color *= Vec3::from_array(pose.tint) * pose.emission;
                     opacity *= pose.opacity;
                 }
+                s.at = pos;
+                let local = c.space == world::particles::Space::Local;
+                let carry = pos - s.left.filter(|_| local).unwrap_or(pos);
                 let births = &mut s.births;
                 let first = births.taken.is_none();
                 fresh.clear();
@@ -1052,9 +1063,10 @@ impl Simulation {
                 self.born.clear();
                 self.born.extend(births.pending.iter().map(|p| {
                     let b = &p.birth;
+                    let origin = if local { pos } else { b.position };
                     // Same draws as `emit_particles`: volume, then velocity, both in emitter space.
                     let seed = world::mix(b.ordinal ^ s.site.seed);
-                    let at = b.position + b.rotation * (noise3(seed) * Vec3::from_array(c.volume));
+                    let at = origin + b.rotation * (noise3(seed) * Vec3::from_array(c.volume));
                     let velocity = b.rotation
                         * (Vec3::from_array(c.velocity)
                             + noise3(seed.wrapping_add(3)) * Vec3::from_array(c.spread));
@@ -1185,6 +1197,7 @@ impl Simulation {
                         sub.map_or(2.0, |se| se.speed),
                         sub.map_or(0.03, |se| se.radius),
                     ],
+                    carry: carry.extend(0.).to_array(),
                 });
                 running_sprite = running_sprite.saturating_add(s.sprite_slots);
             }
@@ -1923,7 +1936,7 @@ mod tests {
             std::mem::size_of::<crate::lighting::Frame>(),
         );
 
-        let mut run_frames = |sim: &mut Simulation, frames: std::ops::Range<u32>, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
+        let mut run_frames = |sim: &mut Simulation, state: &world::State, frames: std::ops::Range<u32>, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
             let mut total_scene_hits = 0u32;
             let mut total_sub_spawned = 0u32;
             let mut last_stats = vec![0u32; 8];
@@ -1933,7 +1946,7 @@ mod tests {
                 frame.settings[1] = u32::from(cut);
                 q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
                 let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-                sim.prepare_with_depth_flag(&q, &run.state, sec, 1.0, true, 0, false);
+                sim.prepare_with_depth_flag(&q, state, sec, 1.0, true, 0, false);
                 sim.record_stateful(
                     &d,
                     &mut enc,
@@ -1965,7 +1978,7 @@ mod tests {
             (last_stats, states, out_sprites)
         };
 
-        let (stats, states, out_sprites) = run_frames(&mut sim, 0..35, false);
+        let (stats, states, out_sprites) = run_frames(&mut sim, &run.state, 0..35, false);
         assert!(stats[0] > 0, "expected evaluated stateful particles, got {stats:?}");
         assert!(stats[3] > 0, "expected visible stateful sprites, got {stats:?}");
         assert!(
@@ -2011,7 +2024,7 @@ mod tests {
 
         // A new renderer at the same moment flies every live particle to where it was.
         let mut late = Simulation::new(&d, &project);
-        let (_, refilled, _) = run_frames(&mut late, 34..35, false);
+        let (_, refilled, _) = run_frames(&mut late, &run.state, 34..35, false);
         let (mut worst, mut found) = ([0f32; 2], 0);
         for old in states.iter().filter(|s| s.pos_age[3] > 0.) {
             // Over capacity, the two thin the same births differently.
@@ -2026,15 +2039,56 @@ mod tests {
         }
         assert!(found >= 40 && worst.iter().all(|m| *m < 0.01), "{found} {worst:?}");
 
+        // A local emitter takes its live particles and ribbons along. One in the world leaves them.
+        let mut moving = project.clone();
+        moving.scene.entities.remove(1);
+        let script = "return {step(f){return {actors:{ribbons:{translation:[-3+Math.max(0,f.tick-20)*.1,1,0]}}}}}";
+        moving.scripts.insert(moving.game.rules.clone(), script.into());
+        let code = world::cook_rules(script).unwrap();
+        for space in [world::particles::Space::Local, world::particles::Space::World] {
+            let e = &mut moving.scene.entities[1].components;
+            e.driver = Some(Default::default());
+            let c = e.emitter.as_mut().unwrap().simulation.as_mut().unwrap();
+            (c.space, c.capacity, c.attractor) = (space, 32, None);
+            c.ribbon.as_mut().unwrap().segments = 4;
+            let mut run = world::Run::new(&moving, &code, 7, 0).unwrap();
+            let mut sim = Simulation::new(&d, &moving);
+            let mut at = vec![];
+            for tick in [20, 40] {
+                while run.state.tick < tick {
+                    run.advance(1).unwrap();
+                    let t = run.state.tick;
+                    let (_, states, sprites) = run_frames(&mut sim, &run.state, t..t + 1, false);
+                    if t == tick {
+                        at.push((states, sprites));
+                    }
+                }
+            }
+            let gone = if space == world::particles::Space::Local { 2. } else { 0. };
+            let mut kept = 0;
+            for (i, old) in at[0].0.iter().enumerate().filter(|(_, s)| s.pos_age[3] >= 0. && s.vel_life[3] > 0.) {
+                let new = &at[1].0[i];
+                assert_eq!(new.meta[1], old.meta[1]);
+                let moved = new.pos_age[0] - old.pos_age[0] - old.vel_life[0] / 3.;
+                assert!((moved - gone).abs() < 1e-3, "{space:?} moved {moved}");
+                // The whole ribbon hangs together: no segment spans the emitter's move.
+                for s in &at[1].1[i * 4..i * 4 + 4] {
+                    assert!(s.shape[1].abs() < 0.02, "{space:?} {s:?}");
+                }
+                kept += 1;
+            }
+            assert!(kept >= 8, "{space:?} {kept}");
+        }
+
         // Starting over and re-running the same sequence reproduces identical sprites. New render
         // targets or a camera cut reset the picture's history, here on every frame, and must not
         // touch the particles.
         let mut sim_a = Simulation::new(&d, &project);
-        let (_, _, seq_a) = run_frames(&mut sim_a, 0..16, false);
+        let (_, _, seq_a) = run_frames(&mut sim_a, &run.state, 0..16, false);
         sim_a.last_seconds = None;
         sim_a.reset_pending.set(true);
         sim_a.frame_seq = 0;
-        let (_, _, seq_b) = run_frames(&mut sim_a, 0..16, true);
+        let (_, _, seq_b) = run_frames(&mut sim_a, &run.state, 0..16, true);
         assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
     }
 }

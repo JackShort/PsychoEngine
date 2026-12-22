@@ -121,7 +121,7 @@ interface EmitterRibbon { enabled?:boolean, width?:number, segments?:number, str
 interface EmitterSubEmitter { burstCount?:number, spread?:number, speed?:number, color?:string, lifetime?:number, radius?:number, onCollision?:boolean, onWater?:boolean }
 /** Authored Emitter.simulation schema (component.Emitter). Setting gpuSim, turbulence, collideScene, attractor, ribbon or subEmitter opts into the presentation-only stateful GPU compute path without affecting deterministic 60 Hz gameplay digests. */
 interface EmitterSimulation {
-  /** "world" leaves particles where they were born and turns velocity, spread and volume with the emitter. "local" (default) keeps world axes. */
+  /** "world" leaves particles where they were born and turns velocity, spread and volume with the emitter. "local" (default) keeps world axes and carries live particles along with the emitter. */
   space?:"local"|"world",
   /** Particles alive at once, default 256. */
   capacity?:number,
