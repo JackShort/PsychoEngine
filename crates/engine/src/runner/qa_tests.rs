@@ -156,7 +156,10 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
         });
         p.scripts.insert(
             "game".into(),
-            "function step(f){ return { sounds: [{ cue: 'phantom_cue' }] } }\nreturn { step }".into(),
+            "function step(f){ const n = f.tick; return { sounds: [
+                { cue: 'phantom_cue' }, { cue: 'phantom-' + n }, { cue: `${n}-phantom` },
+                { cue: 'bo' + n }, { cue: n + 'om' }, { cue: `b${n}m` }, { cue: 'bo' + 'om' },
+            ] } }\nreturn { step }".into(),
         );
     })?;
 
@@ -173,6 +176,13 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
     assert!(kinds.contains(&"broken_audio_cue_reference"), "missing audio cue ref: {issues:?}");
     assert!(kinds.contains(&"broken_script_reference"), "missing script ref: {issues:?}");
     assert!(kinds.contains(&"broken_behavior_reference"), "missing behavior ref: {issues:?}");
+
+    // A name built at run time is broken only when no declared cue can match it.
+    let cues: Vec<&str> = issues
+        .iter()
+        .filter_map(|i| i["target"].as_str()?.strip_prefix("script/game/cue/"))
+        .collect();
+    assert_eq!(cues, ["*-phantom", "phantom-*", "phantom_cue"], "{issues:?}");
 
     // Every issue carries required structured fields.
     for issue in issues {
