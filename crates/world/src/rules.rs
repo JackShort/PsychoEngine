@@ -4,6 +4,8 @@ mod names;
 mod program;
 #[cfg(any(feature="compiler",test))]
 pub use program::{Program,Source};
+#[cfg(any(feature="compiler",test))]
+pub(crate) use names::with_stack;
 mod timing;
 pub use timing::ScriptTiming;
 use crate::Result;
@@ -46,7 +48,7 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
     }else{""};
     let head=format!(r#"{lib_prelude}{}return function(input, frame) {{
       const api = (() => {{
-"#,names::READ_ONLY_BUILTINS);
+"#,names::lock_builtins());
     let wrapped=format!(r#"{head}{text}
       }})();
       if (frame) {{
