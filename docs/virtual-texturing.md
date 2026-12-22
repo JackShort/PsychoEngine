@@ -151,12 +151,12 @@ The forward pass costs 0.2 to 0.3 ms more and the whole frame 0.2 to 0.5 ms more
 * **Model swap.** The walls GLB cooked at 512 is replaced by the same GLB at 4096 with `models.swap`.
 * **Material swap.** A grid surface on a plate is replaced by the same surface at 4096 with `runtime.apply`, which plans it as a material swap.
 
-Each swap goes forward, back and forward again:
+Each swap goes forward, back and forward again. The resolution is held at full scale, 960 × 540, because at a scale of 0.72 the 512 array is enough for this view and no tile is wanted:
 
 | Swap | 512 | 4096 | 512 again | 4096 again |
 | --- | --- | --- | --- | --- |
-| Model | disabled, no feedback | 23 tiles resident of 23 wanted, from 3 page deliveries | disabled, cache emptied, attachment kept | 23 of 23, 4 deliveries |
-| Material | disabled, no feedback | 16 of 16, 2 deliveries | disabled, cache emptied, attachment kept | 16 of 16, 2 deliveries |
+| Model | disabled, no feedback | 31 tiles resident of 31 wanted, from 2 page deliveries | disabled, cache emptied, attachment kept | 31 of 31, 2 deliveries |
+| Material | disabled, no feedback | 24 of 24, 2 deliveries | disabled, cache emptied, attachment kept | 24 of 24, 2 deliveries |
 
 No tile was missing once settled, and no page failed. The cache was 65,253,888 bytes whenever it was allocated.
 

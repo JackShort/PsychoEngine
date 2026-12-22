@@ -404,6 +404,11 @@ def swap_builds(c, out, kind):
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
         dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        # A busy machine lowers the automatic resolution, where the 512 array
+        # is enough and no tile is wanted.
+        dict(op="ui.set", source=dict(version=1, css="", jsx="""
+function view(u){return u.game.phase==="playing"?<screen/>:<screen><button id="begin" autofocus onPress="begin">Start</button></screen>}
+function handle(e){if(e.action==="begin"){command("resolution",{scale:1});command("start")}}""")),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 2 if kind == "model" else 0, 0], fov=50)),
         thing,
