@@ -890,7 +890,7 @@ async function render(data) {
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
-     selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel}
+     selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip
   if(Number.isInteger(data.shadowCacheMiB))opts.shadowCacheMiB=data.shadowCacheMiB

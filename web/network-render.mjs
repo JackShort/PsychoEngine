@@ -269,7 +269,7 @@ export class NetworkView{
     const changed=this.#cut||tick<this.#lastTick||corrected||cut||Boolean(lens?.cut&&tick!==this.#lastTick)
     const visible=this.#clearance?this.#clearance.sample(actor,lens,changed):lens
     const opts={...visible,alpha,selected,seconds:Math.max(0,tick-1+alpha)/60,scale:this.#scale,
-      cut:changed,clearGi:this.#cut||corrected||tick<this.#lastTick}
+      cut:changed,clearGi:this.#cut||corrected||tick<this.#lastTick,live:true}
     this.#feedback=null
     if(ui)this.#renderer.interface_frame(JSON.stringify(ui))
     if(!this.#renderer.draw(actor,JSON.stringify(opts)))return false

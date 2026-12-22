@@ -44,7 +44,7 @@ test('unarmed and menu views never construct an index',async()=>{
   const worker=await create('off')
   worker.setup(request)
   const first=await worker.frame()
-  assert.deepEqual(first.draw,{...request,scale:1,alpha:1,seconds:0.7,selected:[],cut:true,clearGi:false})
+  assert.deepEqual(first.draw,{...request,scale:1,alpha:1,seconds:0.7,selected:[],cut:true,clearGi:false,live:true})
   assert.ok(!('cameraArm' in first.frame))
   assert.ok(!('listener' in first.state))
   const menu=await worker.frame({menu:true,time:1,camera:armed})

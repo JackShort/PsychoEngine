@@ -3091,6 +3091,7 @@ impl Runtime {
         opts.insert("selected".into(), json!(args.selected));
         opts.insert("cut".into(), json!(args.cut || self.must_refresh || cut));
         opts.insert("clearGi".into(), json!(args.rebuild || self.rebuild_level));
+        opts.insert("live".into(), json!(true));
         let views = self.seat_views(chosen, args.menu, args.reduced_motion, alpha, size);
         let split = !views.is_empty();
         if split {

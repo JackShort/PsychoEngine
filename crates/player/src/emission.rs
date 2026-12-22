@@ -684,8 +684,9 @@ impl Simulation {
     }
     /// Start over if `world` is not the game drawn so far: a loaded save or a replaced scene. The
     /// GPU state follows the game alone, so a camera cut or new render targets leave it as it is.
-    pub fn enter(&mut self, world: u32) {
-        if self.world != world {
+    /// `fresh` also starts over, for a film or a still that must not depend on earlier draws.
+    pub fn enter(&mut self, world: u32, fresh: bool) {
+        if self.world != world || fresh {
             self.world = world;
             self.last_seconds = None;
         }
@@ -948,7 +949,10 @@ impl Simulation {
             });
             self.tick = state.tick;
             if time_reset {
+                // Nothing of what was drawn before may show, not even in the droplets' seeds.
                 self.reset_pending.set(true);
+                self.clock = 0.;
+                self.frame_seq = 0;
                 self.stepped_seconds = clamped_seconds;
                 for s in &mut self.stateful_sites {
                     s.births = Births::default();
@@ -1768,7 +1772,7 @@ mod tests {
                 let mut loaded = world::Run::new(&project, &code, 7, 0).unwrap();
                 loaded.restore(&saved).unwrap();
                 let at = run.state.tick as f32 / 60.;
-                sim.enter(1);
+                sim.enter(1, false);
                 for (state, sim) in [(&run.state, &mut Simulation::new(&d, &project)), (&loaded.state, &mut sim)] {
                     sim.prepare(&q, state, at, 1., true, 0);
                     let (drawn, births) = (sim.analytic_count, &sim.stateful_sites[0].births);
@@ -2024,7 +2028,16 @@ mod tests {
 
         // A new renderer at the same moment flies every live particle to where it was.
         let mut late = Simulation::new(&d, &project);
-        let (_, refilled, _) = run_frames(&mut late, &run.state, 34..35, false);
+        let (_, refilled, alone) = run_frames(&mut late, &run.state, 34..35, false);
+        // So does a fresh start, whatever was drawn before it: a film frame rendered alone is the
+        // one from the whole film, bit for bit.
+        for before in [0..3, 0..20] {
+            let mut film = Simulation::new(&d, &project);
+            run_frames(&mut film, &run.state, before, false);
+            film.enter(0, true);
+            let (_, _, within) = run_frames(&mut film, &run.state, 34..35, false);
+            assert_eq!(alone, within);
+        }
         let (mut worst, mut found) = ([0f32; 2], 0);
         for old in states.iter().filter(|s| s.pos_age[3] > 0.) {
             // Over capacity, the two thin the same births differently.
@@ -2085,9 +2098,7 @@ mod tests {
         // touch the particles.
         let mut sim_a = Simulation::new(&d, &project);
         let (_, _, seq_a) = run_frames(&mut sim_a, &run.state, 0..16, false);
-        sim_a.last_seconds = None;
-        sim_a.reset_pending.set(true);
-        sim_a.frame_seq = 0;
+        sim_a.enter(0, true);
         let (_, _, seq_b) = run_frames(&mut sim_a, &run.state, 0..16, true);
         assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
     }
