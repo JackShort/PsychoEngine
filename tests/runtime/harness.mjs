@@ -131,7 +131,66 @@ export function previewFiles(read,chunkBytes=16*1024*1024){
       headers:{'Content-Range':'bytes '+start+'-'+(next-1)+'/'+body.length}})
   }
 }
+// The player streams virtual tiles as the camera asks for them. A picture
+// taken here must do the same, or its large materials stay at the base maps.
+// Both return null for a renderer without tiles, such as Compact.
+export function installTiles(){
+  window.tileStream=(r,prepare,read)=>{
+    const pages=new Map()
+    let held=0
+    const virtual=()=>{
+      const status=JSON.parse(r.report()).virtualTexture
+      return r.virtualRequests&&prepare&&status?.enabled&&status.feedback?status:null
+    }
+    // Hand over every tile the draws so far asked for. Returns the pages used.
+    async function serveTiles(prefix=''){
+      if(!virtual())return null
+      // Feedback maps back on its own. A readback queued last lets it all land.
+      await r.linearPixels(0,0,1,1)
+      const wanted=r.virtualRequests(),names=[]
+      for(let i=0;i<wanted.length;i+=5){
+        const [slot,detail,x,y,mask]=wanted.subarray(i,i+5)
+        const name=prefix+'materials/'+slot+'-v'+detail+'-'+x+'-'+y+'.mat'
+        let page=pages.get(name)
+        if(!page){
+          page=await read(name)
+          if(held+page.length>64*1024*1024){pages.clear();held=0}
+          pages.set(name,page)
+          held+=page.length
+        }
+        r.virtualTiles(slot,prepare(page,mask,r.virtualFormat()))
+        names.push(name)
+      }
+      return names
+    }
+    // Call `present` until a full rotation of the 2 x 2 feedback samples wants
+    // nothing more, or to the limit. A view too large for the cache settles on
+    // coarser tiles, counted by `blurredLayers`. Only beauty draws ask for
+    // tiles, so `present` must not set a debug view. The caller then cuts,
+    // which drops the history of these extra draws. They come in multiples of
+    // `period`. Cloud dither repeats every 64 frames, so whole periods keep
+    // the number a view needs from showing in the picture. `calm` is how many
+    // draws in a row must want nothing.
+    async function settleTiles(present,{prefix='',period=64,limit=256,calm=6}={}){
+      if(!virtual())return null
+      const served=new Set()
+      let frames=0,quiet=0
+      while(frames%period||frames<limit&&quiet<calm){
+        await present(frames===0)
+        frames++
+        const names=await serveTiles(prefix)
+        for(const name of names)served.add(name)
+        const {missingTiles,staged}=virtual()
+        quiet=names.length||missingTiles||staged?0:quiet+1
+      }
+      const {residentTiles,missingTiles,blurredLayers}=virtual()
+      return {frames,pages:served.size,residentTiles,missingTiles,blurredLayers,settled:quiet>=calm}
+    }
+    return {serveTiles,settleTiles}
+  }
+}
 export async function initFixture(page,config){
+  await page.evaluate(installTiles)
   return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
@@ -200,58 +259,7 @@ export async function initFixture(page,config){
         }
         return intervals
     }
-    // The player streams virtual tiles as the camera asks for them. A picture
-    // taken here must do the same, or its large materials stay at the base maps.
-    // Both return null for a renderer without tiles, such as Compact.
-    const pages=new Map()
-    let held=0
-    const virtual=()=>{
-      const status=JSON.parse(r.report()).virtualTexture
-      return r.virtualRequests&&prepare_virtual_page&&status?.enabled&&status.feedback?status:null
-    }
-    // Hand over every tile the draws so far asked for. Returns the pages used.
-    async function serveTiles(prefix=''){
-      if(!virtual())return null
-      // Feedback maps back on its own. A readback queued last lets it all land.
-      await r.linearPixels(0,0,1,1)
-      const wanted=r.virtualRequests(),names=[]
-      for(let i=0;i<wanted.length;i+=5){
-        const [slot,detail,x,y,mask]=wanted.subarray(i,i+5)
-        const name=prefix+'materials/'+slot+'-v'+detail+'-'+x+'-'+y+'.mat'
-        let page=pages.get(name)
-        if(!page){
-          page=await fetchItem(name)
-          if(held+page.length>64*1024*1024){pages.clear();held=0}
-          pages.set(name,page)
-          held+=page.length
-        }
-        r.virtualTiles(slot,prepare_virtual_page(page,mask,r.virtualFormat()))
-        names.push(name)
-      }
-      return names
-    }
-    // Call `present` until a full rotation of the 2 x 2 feedback samples wants
-    // nothing more, or to the limit. A view too large for the cache settles on
-    // coarser tiles, counted by `blurredLayers`. Only beauty draws ask for
-    // tiles, so `present` must not set a debug view. The caller then cuts,
-    // which drops the history of these extra draws. They come in multiples of
-    // `period`. Cloud dither repeats every 64 frames, so whole periods keep
-    // the number a view needs from showing in the picture.
-    async function settleTiles(present,{prefix='',period=64,limit=256}={}){
-      if(!virtual())return null
-      const served=new Set()
-      let frames=0,quiet=0
-      while(frames%period||frames<limit&&quiet<6){
-        await present(frames===0)
-        frames++
-        const names=await serveTiles(prefix)
-        for(const name of names)served.add(name)
-        const {missingTiles,staged}=virtual()
-        quiet=names.length||missingTiles||staged?0:quiet+1
-      }
-      const {residentTiles,missingTiles,blurredLayers}=virtual()
-      return {frames,pages:served.size,residentTiles,missingTiles,blurredLayers,settled:quiet>=6}
-    }
+    const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
     Object.assign(window,{r,g,wasm,draw,load,loadBackground,serveTiles,settleTiles,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },config)

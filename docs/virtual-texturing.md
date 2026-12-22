@@ -171,6 +171,8 @@ Before this round both swaps were broken. The development host refused page name
 
 The result's `virtualTiles` gives the extra `frames`, the `pages` served, `residentTiles`, `missingTiles`, `blurredLayers` and `settled`. A capture has one entry per view, a sweep has it on each tile, and `view.capture` has it in `summary`. It is absent when nothing streams, as on Compact.
 
+Films do the same. Before each exposure the worker draws all its shutter samples until they want no more tiles, then starts the exposure from its usual cut. A frame therefore never depends on the frame before it or on a resumed worker. Passes of one frame share the tiles. Each pass lists `virtualTiles` in its receipt, and a frame that cannot settle fails, as it does for missing geometry.
+
 ## Limits
 
 * Blended materials keep whole pyramids at 2048 or below. An opaque streamed material drawn see-through, for example while it fades, writes no feedback either. It samples tiles that other surfaces asked for and otherwise its array.
@@ -184,7 +186,6 @@ The result's `virtualTiles` gives the extra `frames`, the `pages` served, `resid
 * The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.
 * Feedback runs three frames behind and covers the screen in four, so new tiles appear over a few frames. The fallback is always a coarser tile or the array.
 * Decoding is the slowest step: about 1.6 ms per tile for BC7 in WebAssembly on this Mac. Phones were not measured.
-* Film renders do not stream tiles yet, so a film draws large materials from their arrays. Captures do: see [above](#captures).
 * A clip's frames after the first are drawn once each and take tiles as the player does, so a new surface sharpens over a few frames. A clip of a diagnostic `pass` keeps the tiles of its first frame, because only beauty draws ask for more.
 * Diagnostic views, including the ID view, sample tiles but write no feedback.
 

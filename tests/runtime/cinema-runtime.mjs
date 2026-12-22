@@ -1,6 +1,7 @@
 // No animation callback, wall-clock scheduling or screen capture.
-import init,{Game,Renderer} from './player.js'
-let g,r,settings,scene,wasm
+import init,* as player from './player.js'
+const {Game,Renderer}=player
+let g,r,settings,scene,wasm,tiles,settled
 const read=async (path,text=false)=>{
   const reply=await fetch(path,{mode:'same-origin',redirect:'error'})
   if(!reply.ok)throw Error('film media unavailable: '+path)
@@ -119,6 +120,8 @@ export async function start(config,onVerified){
     graph.actors?.includes(kind)?read('actors/'+kind+'.act'):new Uint8Array()))
   r=await Renderer.connect(canvas,g,meta,base,human,horse,false,width,height,1,
     undefined,undefined,undefined,'{"wholeTextures":true}')
+  tiles=window.tileStream(r,player.prepare_virtual_page,read)
+  settled=undefined
   await catalog()
   const sky=active?.sky??!!scene.game.environment.sky?.asset
   if(sky)r.sky(await read('world.sky'))
@@ -304,13 +307,36 @@ function historyUse(sample,report){
   report.seconds+=(performance.now()-started)/1000
 }
 
+// Load every virtual texture tile an exposure's samples want before it starts,
+// so a picture never depends on what an earlier frame or worker left behind.
+// The exposure begins with a cut, which drops the history of these draws.
+async function settleViews(group){
+  // The passes of one frame share their samples, and nothing evicts between.
+  const key=JSON.stringify(group.map(({tick,camera})=>[tick,camera]))
+  if(settled?.key===key)return settled.report
+  await seek(group[0])
+  const scratch=timeline&&historyReport()
+  let n=0
+  const report=await tiles.settleTiles(async()=>{
+    const sample=group[n++%group.length]
+    await seek(sample)
+    if(scratch)historyUse(sample,scratch)
+    if(!r.draw(g,JSON.stringify({...sample.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
+      throw Error('GPU sample lost at tick '+sample.tick)
+  },{prefix:levels&&!finishCells?levels.scenes[active.level]:'',period:1,
+    limit:Math.max(256,group.length*4),calm:Math.max(6,group.length)})
+  if(report&&!report.settled)throw Error('unresolved texture tiles at tick '+group[0].tick)
+  settled={key,report}
+  return report
+}
+
 export async function plane({channel,debug,samples,previous,warmup,measure,pluginHistory}){
   if(timeline?.key!==pluginHistory?.key)throw Error('mismatched plane history schedule')
   const history=timeline&&historyReport()
   const {width,height,tileSize,rays,tickHashes}=settings
   const start=performance.now()
   let n=0,weight=0,draws=0,firstLight,lastLight
-  const visits=[]
+  const visits=[],virtualTiles=[]
   const partial=new Map()
   const draw=async(sample,reset,audit=false)=>{
     const {tick,camera}=sample
@@ -327,12 +353,14 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
   for(const sample of samples){
     if(settings.delayMs)await new Promise(resolve=>setTimeout(resolve,settings.delayMs))
     let cold=sample.reset
-    if(history&&(n===0||cold)){
+    if(n===0||cold){
       let end=n+1
       while(end<samples.length&&!samples[end].reset)end++
       const group=samples.slice(n,end)
       if(channel==='motion'&&previous)group.push(previous)
-      await historyPrepare(group,history)
+      if(history)await historyPrepare(group,history)
+      const report=await settleViews(group)
+      if(report)virtualTiles.push(report)
     }
     if(channel==='motion'&&previous){
       await draw(previous,true);cold=false
@@ -378,6 +406,7 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
   delete report.cast.horseRig
   return {samples:n,draws,...(levels?{visits}:{}),seconds:(performance.now()-start)/1000,
     ...(history?{pluginHistory:history}:{}),
+    ...(virtualTiles.length?{virtualTiles}:{}),
     lighting:report.lighting,irradiance:{initial:firstLight,resolved:lastLight},
     ...(samples.at(-1).camera.filmLights?.length?{lastSampleLights:{
       tick:samples.at(-1).tick,shot:samples.at(-1).shot,
@@ -399,6 +428,7 @@ export async function masks({camera:sample,tags}){
   const {width,height,rays,tileSize}=settings
   const history=timeline&&historyReport()
   if(history)await historyPrepare([sample],history)
+  await settleViews([sample])
   await seek(sample)
   let draws=0
   const readIds=async(min,max)=>{

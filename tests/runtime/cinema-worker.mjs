@@ -1,6 +1,6 @@
 // One bounded request per line from the Rust worker. Only a verified build
 // and the fixed engine runtime are visible to the private browser origin.
-import {openGPU} from './harness.mjs'
+import {openGPU,installTiles} from './harness.mjs'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -102,6 +102,7 @@ async function start(opts){
   await page.route('**/*',route=>route.request().url().startsWith(origin+'/'+key+'/')?route.continue():route.abort())
   await page.exposeFunction('filmVerified',(tick,digest)=>{emit({verifiedTick:tick,digest})})
   await page.goto(origin+'/'+key+'/')
+  await page.evaluate(installTiles)
   const report=await page.evaluate(async opts=>{
     const api=await import(new URL('runtime.mjs',document.baseURI).href)
     window.film=api
