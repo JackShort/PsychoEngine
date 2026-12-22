@@ -36,6 +36,7 @@ pub mod reflections;
 pub mod grading;
 pub use arcade::*;
 pub mod terrain;
+pub mod landscape;
 pub mod ground;
 pub mod audio;
 pub use terrain::{Terrain,Landform,Water};

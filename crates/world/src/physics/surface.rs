@@ -7,6 +7,10 @@ use crate::Landform;
 /// The scene loader validates all authored heights once. Check indexing and
 /// noise preconditions here too so an ad-hoc malformed query cannot panic.
 pub(in crate::physics) fn check(t: &Terrain) -> Result<()> {
+    if let Some(l) = &t.landscape {
+        // Loading checked the shape. Only the lattice is indexed here.
+        return if l.bounded() { Ok(()) } else { Err("Invalid landscape dimensions".into()) };
+    }
     if !(1.0..=200.).contains(&t.wavelength)
         || !(0.0..=32.).contains(&t.relief)
         || !(-40.0..=40.).contains(&t.elevation)
@@ -35,13 +39,28 @@ pub(in crate::physics) fn check(t: &Terrain) -> Result<()> {
 }
 
 pub(in crate::physics) fn plane(t: &Terrain) -> bool {
-    t.form == Landform::Flat && t.field.is_none() && t.brushes.is_empty()
+    t.form == Landform::Flat && t.field.is_none() && t.brushes.is_empty() && t.landscape.is_none()
 }
 
-fn sample(c: Collider, t: &Terrain, mut visit: impl FnMut(Contact)) {
+/// Ground with holes is a thin sheet with two sides. A body whose centre lies
+/// well under it belongs to the space below, where the sheet is a ceiling.
+/// Half a body may sink through from either side before it changes over.
+fn under(c: Collider, t: &Terrain) -> bool {
+    if !t.has_holes() {
+        return false;
+    }
+    let b = c.bounds();
+    c.p.y + (b.max.y - b.min.y) * 0.25 < f64::from(t.height(c.p.x as f32, c.p.z as f32))
+}
+
+fn sample(c: Collider, t: &Terrain, under: bool, mut visit: impl FnMut(Contact)) {
     let flat = plane(t);
+    let holes = t.has_holes();
     let mut check = |p: V, r: f64| {
-        let (h, n) = if flat {
+        if holes && t.hole(p.x as f32, p.z as f32) {
+            return;
+        }
+        let (h, mut n) = if flat {
             (f64::from(t.elevation), V::Y)
         } else {
             let (x, z) = (p.x as f32, p.z as f32);
@@ -50,6 +69,9 @@ fn sample(c: Collider, t: &Terrain, mut visit: impl FnMut(Contact)) {
                 t.normal(x, z).as_dvec3().normalize(),
             )
         };
+        if under {
+            n = -n;
+        }
         let gap = (p.y - h) * n.y - r;
         visit(Contact {
             n,
@@ -85,7 +107,8 @@ fn sample(c: Collider, t: &Terrain, mut visit: impl FnMut(Contact)) {
                 // Lower face centres cover bumps between corners.
                 for i in 0..3 {
                     let axis = c.q * [V::X, V::Y, V::Z][i];
-                    check(c.p - axis * (axis.y.signum() * h[i]), 0.);
+                    let face = axis * (axis.y.signum() * h[i]);
+                    check(if under { c.p + face } else { c.p - face }, 0.);
                 }
             }
         }
@@ -103,7 +126,7 @@ fn sample(c: Collider, t: &Terrain, mut visit: impl FnMut(Contact)) {
                 }
                 if !flat {
                     for f in &h.faces {
-                        if (c.q * f.normal).y < 0. {
+                        if ((c.q * f.normal).y < 0.) != under {
                             let center = f.ring.iter().map(|&i| h.points[i]).sum::<V>()
                                 / (f.ring.len() as f64);
                             check(c.p + c.q * center, 0.);
@@ -119,7 +142,7 @@ fn sample(c: Collider, t: &Terrain, mut visit: impl FnMut(Contact)) {
 pub(in crate::physics) fn contacts(c: Collider, t: &Terrain, margin: f64) -> Patch {
     let mut patch = Patch::default();
     if t.form != Landform::Void {
-        sample(c, t, |v| {
+        sample(c, t, under(c, t), |v| {
             if v.gap <= margin {
                 patch.add(v);
             }
@@ -128,12 +151,12 @@ pub(in crate::physics) fn contacts(c: Collider, t: &Terrain, margin: f64) -> Pat
     patch
 }
 
-fn closest(c: Collider, t: &Terrain) -> Contact {
+fn closest(c: Collider, t: &Terrain, under: bool) -> Contact {
     let mut best = Contact {
         gap: f64::INFINITY,
         ..Default::default()
     };
-    sample(c, t, |v| {
+    sample(c, t, under, |v| {
         if v.gap < best.gap {
             best = v;
         }
@@ -146,10 +169,14 @@ pub(in crate::physics) fn cast(
     t: &Terrain,
     accept: impl Fn(Cast) -> bool,
 ) -> Option<Cast> {
-    if t.form == Landform::Void || m.bounds().min.y > 80. + CAST_EPS {
+    let top = if t.landscape.is_some() { f64::from(crate::landscape::HEIGHT) } else { 80. };
+    if t.form == Landform::Void || m.bounds().min.y > top + CAST_EPS {
         return None;
     }
-    let initial = closest(m.collider, t);
+    // A sweep changes sides only while it passes through a hole.
+    let holes = t.has_holes();
+    let mut below = under(m.collider, t);
+    let initial = closest(m.collider, t, below);
     let mut threshold = CAST_EPS;
     if initial.gap <= threshold {
         let start = Cast {
@@ -175,7 +202,7 @@ pub(in crate::physics) fn cast(
         let fraction = (initial.gap / -dy).min(1.);
         let hit = Cast {
             fraction,
-            contact: closest(m.at(fraction), t),
+            contact: closest(m.at(fraction), t, below),
             feature: Feature::NONE,
         };
         return accept(hit).then_some(hit);
@@ -186,11 +213,15 @@ pub(in crate::physics) fn cast(
     for i in 1..=steps {
         let end = i as f64 / steps as f64;
         let mut hi = end;
-        let mut contact = closest(m.at(hi), t);
+        let now = m.at(hi);
+        if holes && t.hole(now.p.x as f32, now.p.z as f32) {
+            below = under(now, t);
+        }
+        let mut contact = closest(now, t, below);
         if contact.gap <= threshold {
             for _ in 0..28 {
                 let mid = (hi + lo) * 0.5;
-                let c = closest(m.at(mid), t);
+                let c = closest(m.at(mid), t, below);
                 if c.gap <= threshold {
                     hi = mid;
                     contact = c;

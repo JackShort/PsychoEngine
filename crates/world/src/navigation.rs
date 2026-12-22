@@ -180,7 +180,7 @@ impl Clearance{
         use crate::{Landform,Water};
         const N:usize=Clearance::N;
         let t=game.terrain();
-        if t.form==Landform::Void||water.is_none()&&(t.legacy()||(t.form==Landform::Flat&&t.field.is_none()&&t.brushes.is_empty()&&t.water==Water::Dry)){return None}
+        if t.form==Landform::Void||water.is_none()&&t.landscape.is_none()&&(t.legacy()||(t.form==Landform::Flat&&t.field.is_none()&&t.brushes.is_empty()&&t.water==Water::Dry)){return None}
         // Mean height and static dry boxes determine planning clearance.
         // Moving hulls and passing waves belong to the runtime queries.
         let level=(game.environment.water_y*100.).round()as i32;
@@ -201,7 +201,11 @@ impl Clearance{
                 let z=(k/N)as f32*0.25-52.;
                 water.rest_height(x,z).is_some_and(|w|h[k]<(w*100.).round()as i32-limit)
             }else{t.water==Water::Sea&&h[k]<level-limit};
-            if dx*dx+dz*dz>max*max||flooded{cm[k]=0}
+            let closed=t.landscape.is_some()&&{
+                let (x,z)=((k%N)as f32*0.25-52.,(k/N)as f32*0.25-52.);
+                t.hole(x,z)||!t.walkable(x,z)
+            };
+            if dx*dx+dz*dz>max*max||flooded||closed{cm[k]=0}
         }
         if !cm.contains(&0){return None}
         // Two chamfer sweeps. Diagonal cost is conservative at 35 cm.

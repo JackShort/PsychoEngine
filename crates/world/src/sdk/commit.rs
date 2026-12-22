@@ -423,7 +423,9 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                         None=>None,
                     }
                 }else{Some(self.stage.water_y)};
-                json!({"height":t.height(x,z),"normal":t.normal(x,z).to_array(),"road":t.road(x,z),"water":height})
+                let mut v=json!({"height":t.height(x,z),"normal":t.normal(x,z).to_array(),"road":t.road(x,z),"water":height});
+                t.describe(x,z,&mut v);
+                v
             }
             Some("path"|"sight"|"reachable")=>{
                 let [x,z]=coord("from")?;let [u,v]=coord("to")?;

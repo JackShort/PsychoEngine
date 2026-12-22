@@ -54,7 +54,8 @@ fn ground(terrain: &world::Terrain, a: Vec3, dir: Vec3) -> Option<Vec3> {
                     hi = mid
                 }
             }
-            return Some(point(hi));
+            let p = point(hi);
+            return (!terrain.hole(p.x, p.z)).then_some(p);
         }
         last = next
     }

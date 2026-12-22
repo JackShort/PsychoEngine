@@ -651,7 +651,7 @@ fn attach_region_links(
                             let pieces = (dist(w[0], w[1]) / 0.25).ceil().max(1.) as u32;
                             for k in 1..pieces {
                                 let q = Vec3::from(w[0]).lerp(Vec3::from(w[1]), k as f32 / pieces as f32);
-                                if t.height(q.x, q.z) > q.y + 0.01 {
+                                if t.between(w[0].into(), q, 0.01) {
                                     return Err("terrainClearance");
                                 }
                             }
@@ -667,7 +667,7 @@ fn attach_region_links(
                                 let pieces = (dist(w[0], w[1]) / 0.25).ceil().max(1.) as u32;
                                 for k in 1..pieces {
                                     let q = Vec3::from(w[0]).lerp(Vec3::from(w[1]), k as f32 / pieces as f32);
-                                    if t.height(q.x, q.z) > q.y + 0.01 {
+                                    if t.between(w[0].into(), q, 0.01) {
                                         return Err("terrainClearance");
                                     }
                                 }

@@ -583,6 +583,9 @@ impl Context<'_> {
         }
         let [x, y, z] = at;
         let terrain = self.terrain;
+        if terrain.hole(x, z) || !terrain.walkable(x, z) {
+            return false;
+        }
         let height = terrain.height(x, z);
         let depth = p.step_height.max(0.08) + 0.08;
         (y - height).abs() <= depth
@@ -683,7 +686,7 @@ impl Context<'_> {
                 stats.boundary += 1;
                 return Ok(());
             }
-            if self.ground && p.terrain && t.form != Landform::Void {
+            if self.ground && p.terrain && t.form != Landform::Void && !t.hole(x, z) && t.walkable(x, z) {
                 let normal = t.normal(x, z).to_array();
                 candidates.push(([x, t.height(x, z), z], normal, GROUND_ID.into()));
             }
@@ -745,10 +748,13 @@ impl Context<'_> {
                         || !t.brushes.is_empty()
                         || t.water != Water::Dry
                         || self.has_custom_water
+                        || t.landscape.is_some()
                     {
                         for [u, v] in [[x - r, z], [x + r, z], [x, z - r], [x, z + r]] {
                             if t.normal(u, v).y + 0.0001 < floor_y
                                 || self.flooded(p, [u, t.height(u, v), v])
+                                || t.hole(u, v)
+                                || !t.walkable(u, v)
                             {
                                 bad = true;
                                 break;
@@ -762,7 +768,8 @@ impl Context<'_> {
                 } else if self.ground
                     && p.terrain
                     && t.form != Landform::Void
-                    && t.height(x, z) > at[1] + 0.005
+                    && t.floor(x, z) > at[1] + 0.005
+                    && !(t.has_holes() && t.height(x, z) > at[1] + p.height)
                 {
                     continue;
                 }

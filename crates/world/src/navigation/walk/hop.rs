@@ -264,7 +264,7 @@ impl Context<'_> {
                 let pieces = (dist(w[0], w[1]) / 0.25).ceil().max(1.) as u32;
                 for i in 1..pieces {
                     let q = Vec3::from(w[0]).lerp(Vec3::from(w[1]), i as f32 / pieces as f32);
-                    if self.terrain.height(q.x, q.z) > q.y + 0.01 {
+                    if self.terrain.between(w[0].into(), q, 0.01) {
                         return Ok(Some("terrainClearance"));
                     }
                 }

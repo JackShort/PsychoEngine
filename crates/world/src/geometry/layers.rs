@@ -60,6 +60,7 @@ impl Changes {
             || before.radius != after.radius
             || before.shore != after.shore
             || before.field != after.field
+            || before.landscape != after.landscape
             || before.wade_depth != after.wade_depth
             || before.max_grade != after.max_grade
         {
@@ -479,6 +480,7 @@ impl TerrainStack {
         }
         t.brushes.append(&mut manual_brushes);
         t.paths.append(&mut manual_paths);
+        t.changed();
         t.validate()?;
         Ok((Self { layers, orphans }, t, changes))
     }

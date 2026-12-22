@@ -366,10 +366,10 @@ impl Scene {
                 Extra::Terrain { point: [x, z] } => {
                     crate::plugin::services::validate_water_point([x, 0., z])?;
                     let normal = terrain.normal(x, z);
-                    Ok(
-                        json!({"height":terrain.height(x,z),"normal":normal.to_array(),"road":terrain.road(x,z),
-                              "ground":terrain.has_ground()}),
-                    )
+                    let mut v = json!({"height":terrain.height(x,z),"normal":normal.to_array(),"road":terrain.road(x,z),
+                              "ground":terrain.has_ground()});
+                    terrain.describe(x, z, &mut v);
+                    Ok(v)
                 }
                 Extra::PreviewMove { actor, value } => {
                     self.previews += 1;

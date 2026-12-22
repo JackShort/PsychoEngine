@@ -316,10 +316,8 @@ impl Config {
             }
             if let Some(t) = &d.terrain {
                 t.validate().map_err(|e| format!("{name}.terrain: {e}"))?;
-                if let Some(s) = &t.surfaces {
-                    s.check_assets(p)
-                        .map_err(|e| format!("{name}.terrain: {e}"))?
-                }
+                t.check_assets(p)
+                    .map_err(|e| format!("{name}.terrain: {e}"))?;
             }
             if let Some(dry) = p
                 .game

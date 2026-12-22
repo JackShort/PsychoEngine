@@ -89,7 +89,9 @@ impl Context<'_> {
         let ground = self.ground && p.terrain && self.terrain.form != Landform::Void;
         let r = p.radius + p.padding;
         for [u, v] in [[x, z], [x - r, z], [x + r, z], [x, z - r], [x, z + r]] {
-            if ground && self.terrain.height(u, v) + p.volume.clearance > y {
+            let floor = if ground { self.terrain.floor(u, v) } else { f32::NEG_INFINITY };
+            let below = self.terrain.has_holes() && floor > y + p.height + p.volume.clearance;
+            if floor + p.volume.clearance > y && !below {
                 return false;
             }
         }
