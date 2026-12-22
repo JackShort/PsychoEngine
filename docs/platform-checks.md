@@ -39,11 +39,44 @@ The card changes its clock with the load, so GPU times differ between launches m
 
 Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPUs, film, and `pe fork`.
 
-**Changed since.** On 2026-12-22 the player became a windowed program on Windows, for MSVC and cross-built players alike: it opens no console, writes to the terminal that started it, and shows a failure to start in a message box. The export now writes the game's icon and name into the `.exe`. None of this has run on Windows. The [checklist below](#a-game-exported-on-a-mac) covers it.
+**Changed since.** On 2026-12-22 the player became a windowed program on Windows, for MSVC and cross-built players alike: it opens no console, writes to the terminal that started it, and shows a failure to start in a message box. The export now writes the game's icon and name into the `.exe`. All of this has now run on Windows, as the next part says.
+
+### Exported games
+
+`tests/e2e/desktop_windows.py` ran on 2026-12-22 on the same PC, Windows 11 Home 10.0.26300 with an RTX 4090 Laptop GPU and driver 621.47. The games were exported and their player was built on this PC. `--target windows-x64` and the default gave the same program. `lantern-road`, an example that has since been removed, stands for one of them below. The test now exports `after-hours`.
+
+| Check | Result |
+| --- | --- |
+| Console window | None opened, from Explorer or from any shell. |
+| Text and exit codes | `--version` and an error reached cmd, PowerShell 7.5, Windows PowerShell and Git Bash, on a console, captured and in a file. |
+| Missing `content` | The message box named both folders, also when Explorer started the game. A `--script` or `--route` run and a run without a screen ended with exit code 1 and no box. |
+| Icon | All nine sizes from 16 to 256 pixels, for the seal and for `--icon`. The window has it too. |
+| Details | The name, also `Nächtliche Straße 灯`, the version and the file name. Task Manager reads the same field. |
+| First start, no shaders cached | 15 to 19 s on Vulkan and 19 to 37 s on Direct3D 12, with builds running beside it. The window answered within 2.8 s. Held to two processor cores it took 29 s and 44 s, and answered within 3.3 s. Windows calls a window unresponsive after 5 s. One start is an exception, described below. |
+| Loading screen | Up within 4 s and until the scene, in a game that has one. `lantern-road` has none. Its window was white for the first seconds and then black. |
+| Without `dxcompiler.dll` | The game went from Direct3D 12 to Vulkan and said why. |
+| Route `walk` of `lantern-road` | `pass`, with the digest of `dev.route`. |
+| Names and paths | A project called `aux`, a folder with spaces, `&` and non-ASCII letters, a program path of 248 characters with content at 268, and an export to a path of 397. |
+| Export while the old game runs | Refused in the same folder and made in another. The game went on. |
+| Refusals, by `tests/e2e/windows_export.py` | Wrong bytes, version and platform, and a missing receipt. |
+
+One Direct3D 12 start of `lantern-road` took 82 s and did not answer for 15.9 s, while other programs kept the processor and the graphics card busy. The test then asked Windows only after the window had answered, so it missed whether Windows called it unresponsive. It now asks during the silence, and fails if so. Fourteen more starts did not repeat it, and the cause is not known.
+
+The run found these faults, which are fixed:
+
+- A player built on Windows needed `vcruntime140.dll`, which Windows does not include. A PC without the Visual C++ package could not have started the game. The runtime is now inside the program.
+- `game.exe --version > out.txt` in cmd wrote to the console and left the file empty.
+- In Git Bash on a Windows console, error messages were lost.
+- Without a screen, the message box waited for a click that nobody could give.
+- The message box showed folders as `\\?\C:\...`.
+- `scripts/native.sh` could not replace a player or a shader compiler that was in use.
+- A game's icon with clear edges had a dark line along them. This was the same on a Mac.
+
+A game built on a Mac has still not started on Windows. Only a copy of one can show that Windows loads the program that Zig linked, that it plays on both backends, how long its Direct3D 12 starts take without the player's shader cache, and that its digests equal the Mac's.
 
 ## Windows games exported from a Mac
 
-`pe export --target windows-x64` packs a game with a player cross-built on the Mac ([how](native-player.md#export-for-windows-from-a-mac)). **No exported game has started on Windows.** This Mac has no Wine, so nothing below ran the program.
+`pe export --target windows-x64` packs a game with a player cross-built on the Mac ([how](native-player.md#export-for-windows-from-a-mac)). **None of these has started on Windows.** This Mac has no Wine, so nothing below ran the program. [Games exported on a PC](#exported-games) have.
 
 | Read on the Mac on 2026-12-22, by `tests/e2e/windows_export.py` | Result |
 | --- | --- |
@@ -87,23 +120,23 @@ Read from the code. On Windows the backend, block compression and ray queries ma
 
 ## A game exported on a Mac
 
-About ten minutes on a Windows 10 or 11 PC. On the Mac:
+About ten minutes on a Windows 10 or 11 PC. `tests/e2e/desktop_windows.py` does steps 1 to 8 by itself, except playing: [run it with `WINDOWS_GAME`](native-player.md#checking-parity) on the copied folder. On the Mac:
 
 ```sh
 ./scripts/native.sh && ./scripts/native.sh --target windows-x64
-./pe export examples/lantern-road --target windows-x64 --output dist/windows
+./pe export examples/after-hours --target windows-x64 --output dist/windows
 ```
 
-Copy `examples/lantern-road/dist/windows` to the PC, to a folder such as `C:\Games\lantern-road`.
+Copy `examples/after-hours/dist/windows` to the PC, to a folder such as `C:\Games\after-hours`.
 
-1. In Explorer, `lantern-road.exe` has the PsychoEngine seal as its icon, at small and large sizes. Properties, Details gives the name Lantern Road.
-2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds. A loading screen shows during it, and Windows should not call the window unresponsive.
+1. In Explorer, `after-hours.exe` has the PsychoEngine seal as its icon, at small and large sizes. Properties, Details gives the name After Hours.
+2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds. Until the scene appears, the window can be white and then black. Windows should not call the window unresponsive.
 3. Play with the keyboard. Check the picture and the sound, then close the window. Start it again: it opens in about a second.
-4. In Task Manager the process is called Lantern Road.
-5. In Command Prompt, in that folder: `start /wait lantern-road.exe --version` prints the engine version in the same window. `lantern-road.exe --version > out.txt` writes it to the file.
+4. In Task Manager the process is called After Hours.
+5. In Command Prompt, in that folder: `start /wait after-hours.exe --version` prints the engine version in the same window. `after-hours.exe --version > out.txt` writes it to the file and not to the window.
 6. Rename `content` to `content2` and double-click the program. A message box says "No game content found" and lists the folders it looked in. Rename it back.
-7. In PowerShell, start it on Direct3D 12: `$env:WGPU_BACKEND="dx12"; .\lantern-road.exe`. Without `dxcompiler.dll` it should go to Vulkan and still play. With the DLL in the export (see [Direct3D 12](native-player.md#direct3d-12-and-its-shader-compiler)) it should play on Direct3D 12.
-8. Copy a route from `examples/lantern-road/routes` beside the program and run `start /wait lantern-road.exe --route walk.json --report report.json`, with that file's name. In `report.json`, `verdict` is `pass` and `digest` equals `status.digest` from `./pe dev.route examples/lantern-road --route walk` on the Mac. This shows that the cross-built simulation is exact.
+7. In PowerShell, start it on Direct3D 12: `$env:WGPU_BACKEND="dx12"; .\after-hours.exe`. Without `dxcompiler.dll` it should go to Vulkan and still play. With the DLL in the export (see [Direct3D 12](native-player.md#direct3d-12-and-its-shader-compiler)) it should play on Direct3D 12.
+8. Copy a route from `examples/after-hours/routes` beside the program and run `start /wait after-hours.exe --route swish.json --report report.json`, with that file's name. In `report.json`, `verdict` is `pass` and `digest` equals `status.digest` from `./pe dev.route examples/after-hours --route swish` on the Mac. This shows that the cross-built simulation is exact.
 9. Export a game with its own icon (`--icon assets/icon.png`) and check the icon in Explorer and the taskbar.
 
 Record the result here with the Windows version and GPU.

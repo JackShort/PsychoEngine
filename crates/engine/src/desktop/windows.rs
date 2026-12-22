@@ -5,7 +5,7 @@
 //! the PE format specification describes. No code or data of the player moves.
 use super::{u16_at, u32_at};
 use anyhow::{Context, Result, ensure};
-use image::{RgbaImage, imageops};
+use image::RgbaImage;
 use std::collections::BTreeMap;
 
 const ICON: Id = Id::Number(3);
@@ -277,7 +277,7 @@ fn icon(source: &RgbaImage) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
     let mut group = vec![0, 0, 1, 0, SIDES.len() as u8, 0];
     let mut images = vec![];
     for (i, side) in SIDES.into_iter().enumerate() {
-        let image = imageops::resize(source, side, side, imageops::FilterType::Lanczos3);
+        let image = crate::pack::scaled(source, side);
         let data = if side == 256 { crate::pack::png_bytes(&image)? } else { bitmap(&image) };
         // One plane, 32 bits. A side of 0 means 256.
         group.extend_from_slice(&[side as u8, side as u8, 0, 0, 1, 0, 32, 0]);

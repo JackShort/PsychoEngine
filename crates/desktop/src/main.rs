@@ -84,11 +84,11 @@ fn arguments() -> Res<Option<Cli>> {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--help" | "-h" => {
-                println!("{USAGE}");
+                console::say(std::io::stdout(), USAGE);
                 return Ok(None);
             }
             "--version" => {
-                println!("{}", env!("CARGO_PKG_VERSION"));
+                console::say(std::io::stdout(), env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--data" => cli.data = Some(value()?.into()),
@@ -765,7 +765,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
-            eprintln!("{reason}");
+            console::say(std::io::stderr(), &reason);
             if !preview_worker {
                 console::show(&reason);
             }

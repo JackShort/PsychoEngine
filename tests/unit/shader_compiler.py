@@ -88,6 +88,25 @@ class Compiler(unittest.TestCase):
         self.assertEqual(self.run_tool("--strict").returncode, 2)
         self.assertEqual(self.run_tool("--strict", "--from", self.package((1, 9, 2607, 13))).returncode, 2)
 
+    def test_a_file_in_use_gives_up_its_name(self):
+        path = self.out / "dxcompiler.dll"
+        path.write_bytes(b"first")
+        inside = path.with_name(path.name + ".old-1")
+        inside.write_bytes(b"left by the last build")
+        # Windows refuses to delete a program or library that runs, and renames it.
+        real = Path.unlink
+        def unlink(at, **options):
+            if at == path:
+                raise PermissionError("in use")
+            real(at, **options)
+        with unittest.mock.patch.object(Path, "unlink", unlink):
+            dxc.make_way(path)
+        kept = list(self.out.iterdir())
+        self.assertEqual([f.read_bytes() for f in kept], [b"first"])
+        self.assertTrue(kept[0].name.startswith("dxcompiler.dll.old-"))
+        dxc.make_way(path)
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_the_sdk_gives_its_redistributable_copy_unless_that_is_too_old(self):
         for folder, old in [("Redist/D3D/x64", True), ("bin/10.0.9.0/x64", False), ("bin/10.0.22621.0/x64", False)]:
             path = self.root / "kit" / folder

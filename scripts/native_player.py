@@ -19,6 +19,7 @@ import sys
 
 sys.dont_write_bytecode = True
 import release_env
+import shader_compiler
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "psychoengine-player"
@@ -99,8 +100,13 @@ def cross(target, binary, jobs):
 
 def native(binary, jobs):
     command = ["cargo", "build", "--locked", "--release", "-p", "desktop", *(["--jobs", str(jobs)] if jobs else [])]
-    subprocess.run(command, cwd=ROOT, check=True, stdout=sys.stderr, env=release_env.for_cargo(os.environ))
+    # Windows does not come with vcruntime140.dll. A player that asks for it
+    # starts only where another program installed it, so it goes inside.
+    extra = ("-Ctarget-feature=+crt-static",) if os.name == "nt" else ()
+    subprocess.run(command, cwd=ROOT, check=True, stdout=sys.stderr, env=release_env.for_cargo(os.environ, extra=extra))
     # A running player keeps its file. The new one takes the name.
+    if os.name == "nt":
+        shader_compiler.make_way(binary)
     fresh = binary.with_name(binary.name + ".new")
     shutil.copy2(Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target") / "release" / binary.name, fresh)
     os.replace(fresh, binary)

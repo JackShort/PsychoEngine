@@ -1,6 +1,8 @@
-"""Export one build for this Mac and for Windows, and check the Windows folder without running it.
+"""Export one build for Windows, and check the folder without running it.
 
-Needs both players: scripts/native.sh, and scripts/native.sh --target windows-x64.
+On a Mac it exports the same build for the Mac too and compares the two. It needs both players there:
+scripts/native.sh, and scripts/native.sh --target windows-x64. On Windows it checks the PC's own player.
+desktop_windows.py runs the result.
 WINDOWS_PROOF names a file for the report. WINDOWS_KEEP names a new folder for a
 copy of the exported game, to take to a Windows PC.
 """
@@ -32,7 +34,11 @@ def unit(name):
 
 checks, compiler = unit("cross_build"), unit("shader_compiler").compiler
 
-CROSS = ROOT / "target/native/windows-x64"
+MAC = sys.platform == "darwin"
+# Where an engine folder keeps its Windows player.
+PLACE = "target/native/windows-x64" if MAC else "target/native"
+CROSS = ROOT / PLACE
+TRIPLE = "x86_64-pc-windows-" + ("gnu" if MAC else "msvc")
 RECEIPT = "psychoengine-player.json"
 
 
@@ -117,7 +123,7 @@ def check_program(path, name):
     text = resources[(16, 1, 0x409)].decode("utf-16-le", "ignore")
     for wanted in (name, path.name, "FileDescription", "ProductVersion"):
         assert wanted in text, wanted
-    # No path of this Mac, in either encoding.
+    # No path of this machine, in either encoding.
     for private in (str(Path.home()), str(ROOT)):
         assert private.encode() not in raw and private.encode("utf-16-le") not in raw
     return dict(bytes=len(raw), sha256=sha(raw), stack=stack, libraries=linkage["libraries"],
@@ -141,7 +147,7 @@ def check_folder(folder, out, expected):
 
 
 def session(p):
-    """export.native, beside the same build exported for this Mac."""
+    """export.native. On a Mac, beside the same build exported for the Mac."""
     rev = author(p)
     p.export(rev)
     (p.root / "assets/icon.png").write_bytes(icon_png(96, 64))
@@ -150,36 +156,44 @@ def session(p):
     refuse("no windows-x64 player at", target="windows-x64")
     refuse("no desktop target", target="windows")
     # A player whose bytes, version or platform are not what its receipt says.
-    home = Path(p.env["ENGINE_HOME"]) / "target/native/windows-x64"
+    home = Path(p.env["ENGINE_HOME"]) / PLACE
     shutil.copytree(CROSS, home)
     good = json.loads((home / RECEIPT).read_text())
     with (home / "psychoengine-player.exe").open("ab") as f:
         f.write(b"\0")
     refuse("differs from its build receipt", target="windows-x64")
-    shutil.copy2(HOST, home / "psychoengine-player.exe")
+    # The start of a Mac program, whose name says it is for Windows.
+    (home / "psychoengine-player.exe").write_bytes(struct.pack("<4I", 0xfeedfacf, 0x0100000c, 0, 2) + bytes(112))
     refuse("program, not windows-x64", target="windows-x64")
     shutil.copy2(CROSS / "psychoengine-player.exe", home / "psychoengine-player.exe")
     (home / RECEIPT).write_text(json.dumps(dict(good, version="0.0.1")))
     refuse("is from PsychoEngine 0.0.1", target="windows-x64")
+    (home / RECEIPT).unlink()
+    refuse("has no build receipt", target="windows-x64")
     shutil.rmtree(home)
     link_folder(home, CROSS)
     refuse("application bundle is for macOS", target="windows-x64", app=True)
     assert not (p.root / "dist/no").exists()
 
+    # The export for this machine. On Windows that is the same program.
     mac, win = export("mac"), export("win", target="windows-x64")
-    assert (mac["target"], win["target"]) == (("macos-arm64" if os.uname().machine == "arm64" else "macos-x64"), "windows-x64")
+    assert (mac["target"], win["target"]) == (("macos-arm64" if os.uname().machine == "arm64" else "macos-x64") if MAC else "windows-x64", "windows-x64")
     assert win == export("win", target="windows-x64"), "a repeated export returns its first receipt"
     mac_dir, win_dir = Path(mac["path"]), Path(win["path"])
     assert mac["manifestSha256"] == win["manifestSha256"] and tree(mac_dir / "content") == tree(win_dir / "content")
     exe = Path(win["executable"])
-    assert exe.parent == win_dir and exe.suffix == ".exe" and exe.stem == Path(mac["executable"]).name
+    assert exe.parent == win_dir and exe.suffix == ".exe" and exe.stem == Path(mac["executable"]).name.removesuffix(".exe")
     assert win["playerSha256"] == sha(exe.read_bytes())
     files = check_folder(win_dir, win, {exe.name, "THIRD-PARTY-NOTICES.txt", *win.get("shaderCompiler", {})})
     notice = (win_dir / "THIRD-PARTY-NOTICES.txt").read_text()
-    assert notice.startswith("PsychoEngine desktop player for x86_64-pc-windows-gnu") and "MinGW-w64" in notice
-    assert (mac_dir / "THIRD-PARTY-NOTICES.txt").read_text() != notice
-    # The same content for another platform is still a different export.
-    p.call("export.native", build=p.build, path="dist/mac", target="windows-x64", requestKey="over", reject="different content")
+    assert notice.startswith("PsychoEngine desktop player for " + TRIPLE) and ("MinGW-w64" in notice) == MAC
+    if MAC:
+        assert (mac_dir / "THIRD-PARTY-NOTICES.txt").read_text() != notice
+        # The same content for another platform is still a different export.
+        p.call("export.native", build=p.build, path="dist/mac", target="windows-x64", requestKey="over", reject="different content")
+    else:
+        assert tree(mac_dir) == tree(win_dir), "the default target is windows-x64"
+        refuse("a macos-arm64 machine", target="macos-arm64")
     again = export("win-again", target="windows-x64")
     assert tree(Path(again["path"])) == tree(win_dir), "two exports are the same bytes"
 
@@ -227,12 +241,14 @@ def example(p):
 
 
 if __name__ == "__main__":
-    assert sys.platform == "darwin", "this checks an export from a Mac"
+    assert sys.platform in ("darwin", "win32"), "only a Mac and a Windows PC build the Windows player"
     for path in (HOST, CROSS / "psychoengine-player.exe"):
         assert path.is_file(), "build both players: scripts/native.sh, then scripts/native.sh --target windows-x64"
     with fixture("windows-export") as (p, _):
         assert "ENGINE_HOME" in p.env, "pass --client target/client, so the test has an engine folder of its own without a Windows player"
-        p.env["ENGINE_NATIVE_PLAYER"] = str(HOST)
+        p.env.pop("ENGINE_NATIVE_PLAYER", None)
+        if MAC:
+            p.env["ENGINE_NATIVE_PLAYER"] = str(HOST)
         report = dict(session=session(p), example=example(p))
         if "WINDOWS_PROOF" in os.environ:
             Path(os.environ["WINDOWS_PROOF"]).write_text(json.dumps(report, indent=2) + "\n")

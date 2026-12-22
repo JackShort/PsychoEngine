@@ -86,8 +86,17 @@ In a checkout, `warnings` also says when the player's source has changed since i
 
 - **Icon and details.** The export writes the game's icon and name into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
 - **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
-- **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. Cmd and PowerShell do not wait for it, so use `start /wait game.exe --version` or `Start-Process -Wait`. A script that captures its output gets it as before. Started from Explorer, a failure to start shows a message box. After the game has opened, a failure also writes `last-error.txt`, as on other systems.
+- **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt`, as on other systems.
+- **Nothing to install.** The program needs only libraries that come with Windows. A player built on Windows holds Microsoft's C runtime, so a PC without the Visual C++ package can start it.
 - **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export.
+
+### Read the player's output on Windows
+
+| From | Wait, and see the text there | Capture, with the exit code |
+| --- | --- | --- |
+| Cmd | `start "" /wait game.exe --version` | In a batch file: `game.exe --version > out.txt`, then `%errorlevel%`. At the prompt: `start "" /b /wait game.exe --version > out.txt`. Without `/b`, `start` gives the program no file to write to. |
+| PowerShell | `Start-Process -Wait -NoNewWindow .\game.exe --version` | <code>$v = .\game.exe --version &#124; Out-String</code>, then `$LASTEXITCODE`. Without the pipe PowerShell does not wait and `$v` stays empty. |
+| Git Bash | `./game.exe --version` | `v=$(./game.exe --version)`, then `$?` |
 
 ## What the folder holds
 
@@ -325,11 +334,19 @@ The first launch of a game compiles its shaders, which takes most of that launch
 
 **The test.** `tests/e2e/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless. It exports the game again with an icon, and on macOS as an application bundle, and checks the icon family, the manifest entry and that the player shows the game's icon. Then it exports `examples/lantern-road` with `pe export --target native`, plays both its routes in the exported player against the headless runner, and plays the journey to its end in a window with the mix captured. Last, it plays a positional continuous voice under `graphMix.spatial` and checks its pitch in the captured mix.
 
-`tests/e2e/windows_export.py` runs on a Mac with both players built. It exports one build for the Mac and for Windows and compares them, and starts nothing. The content must be byte-identical. The Windows program must be a windowed x64 one that imports only system libraries, with the player's own sections unchanged and the game's icon and name added. A player with the wrong bytes, version or platform must be refused.
+`tests/e2e/windows_export.py` checks an export for Windows without starting it. On a Mac it needs both players, exports one build for the Mac and for Windows and compares them: the content must be byte-identical. On Windows it checks the PC's own player. The Windows program must be a windowed x64 one that imports only system libraries, with the player's own sections unchanged and the game's icon and name added. A player with the wrong bytes, version or platform must be refused.
 
 ```sh
 ./scripts/with-env python3 -B tests/e2e/windows_export.py --engine target/release/engine --client target/client
 ```
+
+`tests/e2e/desktop_windows.py` runs on Windows and asks Windows about an exported game. It starts it from cmd, both PowerShells and Git Bash and reads the text and exit codes, on a console, captured and in a file. It reads and closes the message box, reads the icon and the details as Explorer does, and starts the game with no shader cached while it asks whether the window answers. It also plays a route, a game whose name Windows reserves, and one in a path past 260 characters. `WINDOWS_GAME` runs the same checks on a game exported on another machine:
+
+```sh
+WINDOWS_GAME='C:\Games\after-hours\after-hours.exe' WINDOWS_DIGEST=DIGEST ./scripts/with-env python3 -B tests/e2e/desktop_windows.py
+```
+
+`DIGEST` is `status.digest` from `./pe dev.route examples/after-hours --route swish` on that machine.
 
 `tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
@@ -398,11 +415,11 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 ## Limits and what was checked
 
 - Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves, icons, the application bundle and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
-- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The same checks also passed on Direct3D 12. The first start of each exported game compiles its shaders, which took 16 to 20 seconds on Vulkan and 25 to 34 on Direct3D 12. That was before the player showed its [loading screen](#check-a-build) during the compile, when Windows could call the window unresponsive. The loading screen has not been run on Windows. Later starts took one to three seconds. The windowed program, its message box, the `.exe` icon and every game [exported on a Mac](#export-for-windows-from-a-mac) are also newer than those checks and have not run on Windows.
+- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The same checks also passed on Direct3D 12. The first start of each exported game compiles its shaders, which took 16 to 20 seconds on Vulkan and 25 to 34 on Direct3D 12. That was before the player showed its [loading screen](#check-a-build) during the compile, when Windows could call the window unresponsive. Later starts took one to three seconds. The loading screen, the windowed program, its message box and the `.exe` icon [were checked there later](platform-checks.md#exported-games). No game [exported on a Mac](#export-for-windows-from-a-mac) has run on Windows yet.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
 - An export is for one platform. A Mac exports for itself and Windows. There is no code signing and no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
 - One game window. A monitor must offer a matching video mode for exclusive fullscreen.
 - Network play and [native extensions](native-extensions.md) are not part of this target.
-- Before the game's files, the player is about 28 MB on a Mac, 35 MB on Windows and 40 MB for Windows from a Mac. The shader compiler adds 16 MB.
+- Before the game's files, the player is about 28 MB on a Mac, 36 MB on Windows and 40 MB for Windows from a Mac. The shader compiler adds 16 MB.

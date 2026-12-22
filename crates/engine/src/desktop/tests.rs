@@ -241,6 +241,17 @@ fn a_branded_program_keeps_its_code_and_gains_an_icon_and_a_version() {
     assert_ne!(find(&again, 16, 1).unwrap(), info);
 }
 #[test]
+fn a_clear_margin_does_not_darken_the_edge_of_an_icon() {
+    // White above, and below it the black that a clear pixel usually holds.
+    let half = image::RgbaImage::from_fn(96, 96, |_, y| image::Rgba(if y < 45 { [255; 4] } else { [0; 4] }));
+    for side in [16, 40, 256] {
+        let small = pack::scaled(&half, side);
+        assert!(small.pixels().any(|p| p[3] > 0 && p[3] < 255), "{side}");
+        assert!(small.pixels().all(|p| p[3] < 8 || p[0] > 250), "{side}");
+        assert_eq!((small.get_pixel(0, 0)[3], small.get_pixel(0, side - 1)[3]), (255, 0));
+    }
+}
+#[test]
 fn a_program_that_cannot_take_resources_is_refused() {
     let image = icon();
     let brand = Brand { name: "a", executable: "a.exe", version: "1", icon: &image };

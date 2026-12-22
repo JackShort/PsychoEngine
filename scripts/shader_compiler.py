@@ -140,9 +140,22 @@ def stage(folder, output, arch, notices=None, record=RECORD):
                 notForDistribution=[f["name"] for f in files if not reviewed.get(f["sha256"], {}).get("distribute")])
 
 
+def make_way(path):
+    """Free a name, also while a program uses the file. Windows does not delete such a file, but renames it."""
+    for old in path.parent.glob(path.name + ".old-*"):
+        try:
+            old.unlink()
+        except PermissionError:
+            pass
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        path.rename(path.with_name(f"{path.name}.old-{uuid.uuid4().hex[:8]}"))
+
+
 def clear(output):
     for name in (COMPILER, VALIDATOR):
-        (output / name).unlink(missing_ok=True)
+        make_way(output / name)
 
 
 def main():

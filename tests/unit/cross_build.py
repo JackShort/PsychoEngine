@@ -407,7 +407,7 @@ def windows_linkage(binary):
             break
         start = offset(name)
         lib = data[start:data.index(b"\0", start, start + 256)].decode("ascii").lower()
-        cross.require(not lib.startswith(("libgcc", "libstdc++", "libwinpthread", "libc++")),
+        cross.require(not lib.startswith(("libgcc", "libstdc++", "libwinpthread", "libc++", "vcruntime", "msvcp")),
                       "Unsatisfied compiler runtime DLL: " + lib)
         dlls.add(lib)
     cross.require("kernel32.dll" in dlls, "Missing system imports")

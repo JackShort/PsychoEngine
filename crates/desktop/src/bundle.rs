@@ -234,8 +234,17 @@ pub fn locate(explicit: Option<&Path>) -> Res<PathBuf> {
         "No game content found. Looked in {}",
         tried
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| shown(p))
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+/// A path as a person writes it. Windows gives a resolved path a prefix that
+/// lifts its length limit.
+fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if cfg!(windows) => rest.strip_prefix(r"UNC\").map_or_else(|| rest.to_string(), |share| format!(r"\\{share}")),
+        _ => text,
+    }
 }

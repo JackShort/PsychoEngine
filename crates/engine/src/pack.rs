@@ -649,7 +649,23 @@ fn icon_image(bytes:&[u8])->Result<::image::RgbaImage>{
     let side=decoded.w.max(decoded.h);
     let mut square=::image::RgbaImage::new(side,side);
     ::image::imageops::overlay(&mut square,&source,((side-decoded.w)/2) as i64,((side-decoded.h)/2) as i64);
-    Ok(if side>1024{::image::imageops::resize(&square,1024,1024,::image::imageops::FilterType::Lanczos3)}else{square})
+    Ok(if side>1024{scaled(&square,1024)}else{square})
+}
+/// A square icon at another size. Clear pixels hold a colour too, mostly black.
+/// Each colour counts by its alpha, so that none of it reaches the visible edge.
+pub(crate) fn scaled(image:&::image::RgbaImage,side:u32)->::image::RgbaImage{
+    use ::image::{Rgba,imageops};
+    let mut wide=::image::Rgba32FImage::new(image.width(),image.height());
+    for (to,from) in wide.pixels_mut().zip(image.pixels()){
+        let [r,g,b,a]=from.0.map(|v|v as f32/255.);
+        *to=Rgba([r*a,g*a,b*a,a]);
+    }
+    let small=imageops::resize(&wide,side,side,imageops::FilterType::Lanczos3);
+    ::image::RgbaImage::from_fn(side,side,|x,y|{
+        let [r,g,b,a]=small.get_pixel(x,y).0;
+        let byte=|v:f32|(v.clamp(0.,1.)*255.).round() as u8;
+        if a<=0.{Rgba([0;4])}else{Rgba([byte(r/a),byte(g/a),byte(b/a),byte(a)])}
+    })
 }
 pub(crate) fn png_bytes(image:&::image::RgbaImage)->Result<Vec<u8>>{
     use ::image::ImageEncoder;
@@ -675,7 +691,7 @@ fn icns(image:&::image::RgbaImage)->Result<Vec<u8>>{
     let mut body=vec![];
     // The members iconutil writes: 16 to 512 points at one and two pixels per point.
     for (kind,side) in [(b"icp4",16),(b"ic11",32),(b"icp5",32),(b"ic12",64),(b"ic07",128),(b"ic13",256),(b"ic08",256),(b"ic14",512),(b"ic09",512),(b"ic10",1024)]{
-        let png=png_bytes(&::image::imageops::resize(image,side,side,::image::imageops::FilterType::Lanczos3))?;
+        let png=png_bytes(&scaled(image,side))?;
         body.extend_from_slice(kind);
         body.extend_from_slice(&(png.len() as u32+8).to_be_bytes());
         body.extend_from_slice(&png);
