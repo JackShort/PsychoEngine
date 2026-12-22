@@ -267,32 +267,36 @@ fn sun_edge(i:u32,p:vec3f)->f32{
 // Surfaces inside the detail cascade read it first and blend into the
 // cascades beyond across its border. Probes and the far side of skin ask
 // for no filtered lookup and skip it.
+//
+// The walk goes outward to the first cascade that holds the point and blends
+// into the next one across its border. Beyond the last cascade the sun is
+// open. One call reads every cascade: the lookup is large, and each call is
+// compiled in again.
 fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
-   if wide&&f.cascade.w>0u{
-      let edge=sun_edge(SUN_DETAIL,p);
-      if edge<.985{
-         let a=sun_cascade(SUN_DETAIL,p,n,wide,px);
-         if edge<=.88{return a;}
-         return mix(a,sun_walk(p,n,wide,px),smoothstep(.88,.985,edge));
-      }
-   }
-   return sun_walk(p,n,wide,px);
-}
-// Walk outward to the first cascade that holds the point and blend into
-// the next one across its border. Beyond the last cascade the sun is open.
-fn sun_walk(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    let count=f.cascade.x;
-   var i=0u;var edge=0.;
-   for(;i<count;i++){
-      edge=sun_edge(i,p);
-      if edge<.985||i+1u==count{break;}
+   var lit=0.;var share=1.;
+   var i=SUN_DETAIL;var edge=1.;
+   if wide&&f.cascade.w>0u{edge=sun_edge(SUN_DETAIL,p);}
+   // 0 reads the detail cascade, 1 the first that holds the point, 2 the next.
+   var stage=select(1u,0u,edge<.985);
+   loop{
+      if stage==1u{
+         i=0u;edge=0.;
+         for(;i<count;i++){
+            edge=sun_edge(i,p);
+            if edge<.985||i+1u==count{break;}
+         }
+      }
+      let a=sun_cascade(i,p,n,wide,px);
+      if edge<=.88||stage==2u{lit+=share*a;break;}
+      let fade=smoothstep(.88,.985,edge);
+      // The last sphere fades to open sun. The pair alone ends at its square.
+      if stage==1u&&i+1u>=count{lit+=share*select(a,mix(a,1.,fade),count>2u);break;}
+      lit+=share*a*(1.-fade);
+      share*=fade;
+      if stage==0u{stage=1u;}else{stage=2u;i+=1u;}
    }
-   let a=sun_cascade(i,p,n,wide,px);
-   if edge<=.88{return a;}
-   let fade=smoothstep(.88,.985,edge);
-   if i+1u<count{return mix(a,sun_cascade(i+1u,p,n,wide,px),fade);}
-   // The last sphere fades to open sun. The pair alone ends at its square.
-   return select(a,mix(a,1.,fade),count>2u);
+   return lit;
 }
 fn grid_offset(coord:vec3i,dims:vec4u)->u32{
    let c=vec3u(coord);

@@ -903,73 +903,53 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    // unshadowed and atlas-mapped lights deterministically, and keeps diagnostic
    // views (lampIrradiance), offline film, Compact, skin, and hair exact.
    let ris_eligible=f.settings.z==0u&&f.settings.x==0u&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u;
-   if ris_eligible{
-      var run_floor=floor_irrad;
-      let rough_scale=sat(rough*2.);
-      var proxy_count=0u;
-      var first0=0u;var first1=0u;
-      var res0=0u;var w0=0.;
-      var res1=0u;var w1=0.;
-      var w_sum=0.;
-      for(var i=0u;i<list.count;i++){
-         let lamp=lamp_at(list,i);
-         let lamp_mode=oe_face_entries(lamp)>>24u;
-         if lamp_mode==0u||lamp_mode==3u{
-            let w=lamp_unshadowed_weight(lamp,p,n);
-            if w>0.{
-               if proxy_count==0u{first0=lamp;}
-               else if proxy_count==1u{first1=lamp;}
-               proxy_count+=1u;
-               w_sum+=w;
-               let u=ris_pair(px,f.counts.w,i);
-               if u.x*w_sum<w{res0=lamp;w0=w;}
-               if u.y*w_sum<w{res1=lamp;w1=w;}
-            }
-            continue;
-         }
-         let sample=lamp_sample_at(lamp,p,n,gn,0u,run_floor);
-         if all(sample.radiance<=vec3f(0.)){continue;}
-         if sample.cosine>0.{
-            lit.surface.diffuse+=sample.radiance*sample.cosine;
-            lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough);
-            run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
-         }
-      }
-      if proxy_count>0u{
-         var picks=1u;
-         var l0=first0;var l1=first1;
-         var s0=1.;var s1=1.;
-         if proxy_count==2u{
-            picks=2u;
-         }else if proxy_count>2u{
-            if res0==res1{
-               picks=1u;l0=res0;s0=w_sum/max(w0,1e-6);
-            }else{
-               picks=2u;l0=res0;l1=res1;
-               s0=.5*w_sum/max(w0,1e-6);
-               s1=.5*w_sum/max(w1,1e-6);
-            }
-         }
-         for(var k=0u;k<picks;k++){
-            let lamp=select(l0,l1,k==1u);
-            let inv_pdf=select(s0,s1,k==1u);
-            let sample=lamp_sample_at(lamp,p,n,gn,32u,0.);
-            if all(sample.radiance<=vec3f(0.)){continue;}
-            if sample.cosine>0.{
-               lit.surface.diffuse+=sample.radiance*(sample.cosine*inv_pdf);
-               lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough)*inv_pdf;
-            }
-         }
-      }
-      return lit;
-   }
+   var proxy_count=0u;
+   var first0=0u;var first1=0u;
+   var res0=0u;var w0=0.;
+   var res1=0u;var w1=0.;
+   var w_sum=0.;
    // Only thin skin pays for a second look at each lamp, from its far side.
+   // The reservoirs' picks follow the lamps they were drawn from.
    let looks=select(1u,2u,flesh&&s.thin.x>.004);
+   let steps=select(list.count*looks,list.count+2u,ris_eligible);
    var run_floor=floor_irrad;
    let rough_scale=select(0.,sat(rough*2.),f.settings.z==0u);
-   for(var i=0u;i<list.count*looks;i++){
-      let behind=i>=list.count;
-      let lamp=lamp_at(list,select(i,i-list.count,behind));
+   for(var i=0u;i<steps;i++){
+      let later=i>=list.count;
+      let behind=later&&!ris_eligible;
+      let picked=later&&ris_eligible;
+      var lamp=0u;
+      var inv_pdf=1.;
+      if picked{
+         let second=i>list.count;
+         if proxy_count==0u||(second&&proxy_count==1u){break;}
+         if proxy_count<=2u{lamp=select(first0,first1,second);}
+         else if res0==res1{
+            if second{break;}
+            lamp=res0;inv_pdf=w_sum/max(w0,1e-6);
+         }else{
+            lamp=select(res0,res1,second);
+            inv_pdf=.5*w_sum/max(select(w0,w1,second),1e-6);
+         }
+      }else{
+         lamp=lamp_at(list,select(i,i-list.count,behind));
+         if ris_eligible{
+            let lamp_mode=oe_face_entries(lamp)>>24u;
+            if lamp_mode==0u||lamp_mode==3u{
+               let w=lamp_unshadowed_weight(lamp,p,n);
+               if w>0.{
+                  if proxy_count==0u{first0=lamp;}
+                  else if proxy_count==1u{first1=lamp;}
+                  proxy_count+=1u;
+                  w_sum+=w;
+                  let u=ris_pair(px,f.counts.w,i);
+                  if u.x*w_sum<w{res0=lamp;w0=w;}
+                  if u.y*w_sum<w{res1=lamp;w1=w;}
+               }
+               continue;
+            }
+         }
+      }
       let origin=select(p,p-s.back*s.depth,behind);
       if behind{
          // flesh_through is zero whenever dot(s.back, wi) >= 0.3.
@@ -977,7 +957,7 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
          let tdn=dot(td,s.back);
          if tdn>0.&&tdn*tdn>=.09*dot(td,td){continue;}
       }
-      let sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),mode,run_floor);
+      let sample=lamp_sample_at(lamp,origin,n,select(gn,-gn,behind),select(mode,32u,picked),select(run_floor,0.,picked));
       if all(sample.radiance<=vec3f(0.)){continue;}
       if behind{
          lit.surface.diffuse+=sample.radiance*flesh_through(s,sample.wi);
@@ -991,8 +971,8 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
       }
       let facing=select(sample.cosine,dot(sample.wi,n),hair);
       if facing>0.{
-         lit.surface.diffuse+=sample.radiance*facing;
-         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough);
+         lit.surface.diffuse+=sample.radiance*(facing*inv_pdf);
+         lit.surface.glossy+=lamp_gloss(lamp,sample,p,n,v,f0,rough)*inv_pdf;
          run_floor=max(run_floor,luma(lit.surface.diffuse)*rough_scale);
       }
       if hair{
@@ -1461,6 +1441,10 @@ struct SurfaceState{
 fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f)->SurfaceState{
    let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);
    let kind=v.props.z;
+   // The engine's own surfaces have kinds under 64 and models have none of
+   // them. Said through `model_slot`, which is a constant in each program, a
+   // model's program leaves their code out.
+   let built=select(kind,0u,model_slot);
    vertex_frame=vec4f(0.);
    if model_slot&&abs(v.tangent.w)>.5&&(f.shading.x&SHADE_VERTEX_TANGENTS)!=0u{
        let gn=normalize(v.n+vec3f(1e-15));
@@ -1482,15 +1466,15 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    var rough=rough_base;var metal=metal_base;
    var wetness=select(f.storm.z*select(1.,v.data.z,model_slot),v.data.z,model_slot&&wet_direct);
    let lod=clamp(log2(max(.0001,dist*31./f.lens.x)),.0,7.);
-   let allow_light=kind!=17u&&v.data.x!=1001.;
+   let allow_light=built!=17u&&v.data.x!=1001.;
    var layer=coating(select(0u,v.props.w,model_slot));
-   if kind==20u{layer=Coating(5u,.69,.74,.04);}
+   if built==20u{layer=Coating(5u,.69,.74,.04);}
    var canopy=layer.family==6u;
-   var organic=kind==2u||kind==3u||kind==22u||kind==23u||canopy;
-   let flag=kind==9u||kind==25u;
-   let cloth=kind==7u||kind==8u||flag||kind==10u||kind==20u;
+   var organic=built==2u||built==3u||built==22u||built==23u||canopy;
+   let flag=built==9u||built==25u;
+   let cloth=built==7u||built==8u||flag||built==10u||built==20u;
    let badge=u32(v.dye.w);
-   if kind==1u {
+   if built==1u {
        let p=v.p.xz;let shape=detail_tex(p*.023,lod-1.);
        let fine=detail_tex(p*.159,lod);
        let speck=detail_tex(p*.524,lod+1.8);
@@ -1507,10 +1491,10 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        base=mix(base,vec3f(.173,.157,.088)*(.5+fine.a),pool*.83);
        n=normalize(n+vec3f(speck.r-.5,.0,speck.g-.5)*.186+vec3f(fine.r-.5,.0,fine.g-.5)*.209);
        ao*=.962+.119*(fine.a-.5);
-   }else if kind==4u||kind==16u||kind==5u{
+   }else if built==4u||built==16u||built==5u{
        let stone=triplanar(v.p*.26,n,lod+.94);
        var blend=.776+.434*stone.z+.122*(stone.w-.5);
-       if kind==4u{
+       if built==4u{
           let wall=vec2f(select(v.p.z,v.p.x,abs(n.z)>abs(n.x)),v.p.y);
           let y=wall.y*2.06+stone.g*.064;
           let x=wall.x*.91+floor(y)*.461+stone.r*.074;
@@ -1522,12 +1506,12 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
           let moss=smoothstep(.614,.872,stone.b)*sat(n.y+.44);
           base=mix(base,vec3f(.18,.242,.053),moss*.73);
        }
-       if kind==5u{blend*=.96+.109*sin((v.p.x+v.p.z)*44.+stone.b*7.);}
+       if built==5u{blend*=.96+.109*sin((v.p.x+v.p.z)*44.+stone.b*7.);}
        n=normalize(n+(stone.rgb-.5)*.122);
        base*=blend;
-   }else if kind==8u||kind==20u{
+   }else if built==8u||built==20u{
        base*=v.dye.rgb;
-       if kind==20u{
+       if built==20u{
           let edge=min(1.-v.uv.y,.5-abs(v.uv.x-.5));
           let blur=clamp(.58*max(length(ds),length(dt)),.001,.026);
           let band=1.-smoothstep(.018-blur,.018+blur,edge);
@@ -1537,16 +1521,16 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
           base=mix(base*vec3f(.445,.411,.381),vec3f(.477,.294,.089),thread);
           base*=.72+.28*ao;
        }
-   }else if kind==9u||kind==10u{
+   }else if built==9u||built==10u{
        base=heraldry(v.uv,v.dye.xyz,badge,flag);
-   }else if kind==13u{
+   }else if built==13u{
        base*=fur(v.data.y);
-   }else if kind==11u{
+   }else if built==11u{
        base*=vec3f(1.,.969,.904)*(.55+.51*hash1(v.data.y*63.));
-   }else if kind==12u{
+   }else if built==12u{
        base*=.46+1.08*hash1(v.data.y*18.553);
    }
-   if kind==1u&&oe_has(oe_ground_tiles)&&f.ground_layers[0].x>0u{
+   if built==1u&&oe_has(oe_ground_tiles)&&f.ground_layers[0].x>0u{
        let layer=f.ground_layers[0];let scale=f.ground_rates[0];
        let p=v.p.xz;
        let broad=detail_tex((p+vec2f(11.,9.))*.013,0.);
@@ -1587,7 +1571,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        base=ground.base*(.74+broad.b*.38+medium.b*.14);
        n=normalize(v.n+detail*.89);rough=max(.04,ground.roughness);metal=ground.metal;
        ao*=.91+broad.b*.15;
-   }else if kind==1u&&loaded(0u)&&loaded(1u){
+   }else if built==1u&&loaded(0u)&&loaded(1u){
        let p=v.p.xz;
        let broad_noise=detail_tex((p+vec2f(11.,9.))*.013,0.);
        let path=select(v.uv.x*.79,paths(p+(broad_noise.rg-.5)*.61),f.land.w>.5);
@@ -1610,34 +1594,34 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        n=normalize(v.n+vec3f(perturb.x,.0,-perturb.y)*.895);
        rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
        ao*=.9+broad_noise.b*.166;
-   }else if kind==28u&&loaded(9u){
+   }else if built==28u&&loaded(9u){
        let leather=baked(9u,v.uv*.46,max(length(ds),length(dt))*.46);
        base*=.334+3.28*leather.base;
        n=cotangent(v.n,clamp(leather.detail*3.2,vec2f(-.42),vec2f(.42)),dx,dy,ds,dt);
        rough=clamp(.43+2.68*(leather.roughness-.677),.28,.8);
-   }else if kind==4u||kind==5u||kind==16u||kind==27u{
+   }else if built==4u||built==5u||built==16u||built==27u{
        var layer=2u;
        var rate=.332;
-       if kind==5u{layer=3u;rate=.423;}
-       if kind==27u{layer=6u;rate=.211;}
-       if kind==16u{layer=select(4u,5u,base.r>base.b*1.47);rate=.51;}
+       if built==5u{layer=3u;rate=.423;}
+       if built==27u{layer=6u;rate=.211;}
+       if built==16u{layer=select(4u,5u,base.r>base.b*1.47);rate=.51;}
        if loaded(layer){
            let coord=axis_uv(v.p,v.n)*rate;
            let s=axis_uv(dx,v.n)*rate;
            let t=axis_uv(dy,v.n)*rate;
            let tile=baked(layer,coord,max(length(s),length(t)));
-           let weight=select(.865,.913,kind==4u);
+           let weight=select(.865,.913,built==4u);
            var tone=mix(vec3f(.56),v.albedo.rgb*1.38,.55);
-           if kind==5u{tone=vec3f(.294,.251,.209)+v.albedo.rgb*3.15;}
-           if kind==27u{tone=vec3f(1.396,1.112,.826);}
-           if kind==16u{tone=vec3f(.73)+v.albedo.rgb*1.16;}
+           if built==5u{tone=vec3f(.294,.251,.209)+v.albedo.rgb*3.15;}
+           if built==27u{tone=vec3f(1.396,1.112,.826);}
+           if built==16u{tone=vec3f(.73)+v.albedo.rgb*1.16;}
            base=mix(base*.57,tile.base*tone*1.33,weight);
            n=cotangent(v.n,tile.detail*.9,dx,dy,s,t);
            rough=mix(rough,tile.roughness,.9);
        }
-   }else if kind>=29u&&!model_slot{
+   }else if built>=29u&&!model_slot{
        let slot=fixed_layer(kind);
-       if loaded(slot)||(kind<32u&&surfaces.layer[slot].x>0.){
+       if loaded(slot)||(built<32u&&surfaces.layer[slot].x>0.){
            let sample=baked(v.props.w,v.uv,max(length(ds),length(dt)));
            let flags=u32(surfaces.layer[slot].z);
            n=cotangent(v.n,sample.detail*.93,dx,dy,ds,dt);
@@ -1657,13 +1641,13 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
                }
                rough=max(.56,rough);metal=0.;
            }
-           if kind>=32u&&(slot==10u||slot==11u){
+           if built>=32u&&(slot==10u||slot==11u){
               let stone=baked(2u,axis_uv(v.p,v.n)*.64,max(length(dx),length(dy))*.64);
               n=cotangent(n,stone.detail*.44,dx,dy,axis_uv(dx,v.n)*.64,axis_uv(dy,v.n)*.64);
               base*=vec3f(1.81,1.94,2.18)*(.79+stone.base*1.74);
               rough=max(rough,.68);
            }
-           if kind>=32u&&slot==23u{
+           if built>=32u&&slot==23u{
                let dye=v.albedo.rgb;
                let canvas=mix(vec3f(.863,.816,.67),dye*1.22,smoothstep(.022,.134,abs(sample.base.r-sample.base.b)));
                base=canvas*max(.042,luma(sample.base))*(1.203+smoothstep(.04,.33,luma(sample.base)));
@@ -1723,7 +1707,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            n=normalize(mix(n,detail.forward,.8*detail.iris));
        }
    }
-   if kind==17u{
+   if built==17u{
        let crag=detail_tex(vec2f(v.p.x+v.p.z*.478,v.p.y)*vec2f(.008,.0046),.54);
        let rock=triplanar(v.p*vec3f(.023,.013,.023),v.n,1.21);
        let snow=smoothstep(38.,56.,v.p.y+16.*(crag.r-.5))*smoothstep(.16,.72,v.n.y+.58*(rock.b-.5));
@@ -1731,7 +1715,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        n=normalize(v.n+(rock.rgb-.5)*.58);
        rough=.826;
    }
-   if kind==10u&&loaded(9u){
+   if built==10u&&loaded(9u){
        let grain=baked(9u,v.uv*1.4,max(length(ds),length(dt))*1.4);
        let wear=detail_tex(vec2f(v.uv.x*1.63,v.uv.y*.37)+v.data.y,lod);
        let varnish=vec3f(.274,.236,.204)+grain.base*.71;
@@ -1740,12 +1724,12 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        n=cotangent(v.n,grain.detail*.83,dx,dy,ds,dt);
        rough=grain.roughness;
    }
-   if kind==6u&&v.data.x<1000.{
+   if built==6u&&v.data.x<1000.{
        base*=.684;
        metal=max(metal,.83);
    }
    if cloth&&loaded(8u)&&dist<22.{
-       let panel=kind==20u;
+       let panel=built==20u;
        let rate=select(3.,.93,panel);
        let textile=baked(8u,v.uv*rate,max(length(ds),length(dt))*rate);
        n=cotangent(n,clamp(textile.detail*select(.41,4.13,panel),vec2f(-.49),vec2f(.49)),dx,dy,ds,dt);
@@ -1759,17 +1743,17 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            let warmth=smoothstep(.35,.894,.61*fleck.r+.31*fleck.a+.291*v.albedo.r);
            base*=mix(vec3f(.83,.88,1.23),vec3f(1.30,.99,.78),warmth);
        }
-       if kind==3u||kind==23u{
+       if built==3u||built==23u{
            let streak=detail_tex((v.p.xz+v.p.y)*.86,lod+1.83);
            n=normalize(n+(streak.rgb-.5)*.52);
            base*=.86+.34*smoothstep(.351,.639,streak.a);
        }
    }
    if cloth&&dist<12.{
-       let uv=select(v.p.xy*1.514,v.uv*.896+vec2f(v.data.y,.0),kind==20u);
+       let uv=select(v.p.xy*1.514,v.uv*.896+vec2f(v.data.y,.0),built==20u);
        let span=max(length(ds),length(dt));
-       let weave=detail_tex(uv,select(lod+2.6,log2(max(1.,span*214.)),kind==20u));
-       base*=select(.944+.121*weave.a,.648+.31*weave.a+.39*weave.b,kind==20u);
+       let weave=detail_tex(uv,select(lod+2.6,log2(max(1.,span*214.)),built==20u));
+       base*=select(.944+.121*weave.a,.648+.31*weave.a+.39*weave.b,built==20u);
    }
    var custom_alpha=-1.;
    var custom_coat=vec2f(-1.);
@@ -1809,7 +1793,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    // mesh keeps its own glow.
    var repaint=vec3f(1.);
    var painted_glow=vec3f(0.);
-   if allow_light&&kind!=15u&&layer.family!=2u&&f.decal.w!=0u{
+   if allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u{
        let paint=decals(v.p,gn,n,base,rough,dx,dy);
        repaint=paint.base/max(base,vec3f(.02));
        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
@@ -1873,6 +1857,7 @@ fn charlie_brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32)->f32{
 }
 fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
    let V=s.V;let dist=s.dist;let kind=s.kind;
+   let built=select(kind,0u,model_slot);
    let n=s.n;let gn=s.gn;let macro_n=s.macro_n;
    let base=s.base;let ao=s.ao;let rough=s.rough;let metal=s.metal;let wetness=s.wetness;
    let allow_light=s.allow_light;let layer=s.layer;
@@ -1964,7 +1949,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        skin.thin=skin_through(skin.depth,shape);
        skin.back=gn;
    }
-   let trans=select(0.,.29,organic||cloth||kind==11u);
+   let trans=select(0.,.29,organic||cloth||built==11u);
    // Reflection and transmission integrate opposite hemispheres. Approximate
    // the broad lobe with wrapped cosines and a narrow forward-scatter peak.
    let leaf_dot=dot(n,V);
@@ -2019,8 +2004,55 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    }
    if deep{lobe_axis=detail.axis;}
    let base_irrad=luma(sun*(shade*lambert+backlit))+luma(bounce*ao)*PI;
-   let lamp_floor=select(0.,base_irrad*sat(spec_rough*2.),f.settings.z==0u);
-   let tress=lamp_light(v.p,n,gn,V,f0,spec_rough,select(0u,layer.family,flesh||hair),skin,tight,broad,strand,base,layer,thin,lamp_floor,v.pos.xy);
+   // The top dielectric coat (Eye cornea, explicit `CoatSlab` over any base
+   // family, or legacy `Family::Clearcoat`), composited as stage 3 below.
+   var has_coat=false;
+   var coat_w=0.;
+   var coat_r_base=.18;
+   var coat_f0=.04;
+   var coat_tint=vec3f(1.);
+   var coat_n=n;
+   var coat_var=spec_var;
+   if detail.cornea>0.{
+       has_coat=true;
+       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
+       coat_w=detail.cornea;
+       coat_r_base=.02;
+       coat_f0=layer.reflectance;
+       coat_n=gn;
+   }else if model_slot&&((v.slab.x&255u)>0u){
+       has_coat=true;
+       coat_w=f32(v.slab.x&255u)*(1./255.);
+       coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
+       let coat_ior=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
+       coat_f0=sq((coat_ior-1.)/(coat_ior+1.));
+       let n_scale=f32((v.slab.x>>24u)&255u)*(1./255.);
+       coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
+       coat_n=normalize(mix(gn,n,n_scale)+vec3f(1e-20));
+       coat_var=mix(.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y)),spec_var,n_scale);
+   }else if model_slot&&layer.family==1u{
+       has_coat=true;
+       coat_w=layer.weight;
+       coat_r_base=layer.rough;
+       coat_f0=layer.reflectance;
+   }
+   let coat_r=sqrt(clamp(coat_r_base*coat_r_base+min(2.*coat_var,.18),.0016,1.));
+   // The coat walks the lamps again, through the one call the shader holds.
+   var tress:Tress;
+   var coat_lamps=vec3f(0.);
+   let axis_weight=lobe_axis.w;
+   for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
+       let top=slab==1u;
+       if top{lobe_axis.w=0.;}
+       let slab_rough=select(spec_rough,coat_r,top);
+       var under=layer;
+       if top{under=Coating(1u,coat_w,coat_r_base,coat_f0);}
+       let got=lamp_light(v.p,select(n,coat_n,top),gn,V,select(f0,vec3f(coat_f0),top),slab_rough,select(0u,layer.family,(flesh||hair)&&!top),
+           skin,select(tight,coat_r,top),select(broad,coat_r,top),strand,base,under,select(thin,1.,top),
+           select(0.,base_irrad*sat(slab_rough*2.),f.settings.z==0u),v.pos.xy);
+       if top{coat_lamps=got.surface.glossy;}else{tress=got;}
+   }
+   lobe_axis.w=axis_weight;
    let local=tress.surface;
    let diffuse=base*(1.-metal*.698);
    var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
@@ -2054,14 +2086,26 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    // small bright source in scattered pixels at full strength.
    var trace_rough=spec_rough;
    if deep&&lobe_axis.w>0.{trace_rough=sqrt(mix(max(.034,spec_rough*spec_rough),1.,lobe_axis.w*lobe_axis.w));}
-   let traced_env=traced_environment(v.p,gn,reflected,trace_rough,v.pos.xy,max(split.x,max(split.y,split.z))*(1.-detail.iris));
-   let local_env=traced_env+local_environment(v.p,reflected,spec_rough)*(1.-traced_env.a);
+   let coat_nv=sat(dot(coat_n,V));
+   let coat_mirror=reflect(-V,coat_n);
+   let coat_f=coat_f0+(1.-coat_f0)*pow(1.-coat_nv,5.);
+   // The coat reflects the room again, through the same lookup.
+   var local_env=vec4f(0.);
+   var coat_env=vec4f(0.);
+   for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
+       let top=slab==1u;
+       let toward_env=select(reflected,coat_mirror,top);
+       let share=select(max(split.x,max(split.y,split.z))*(1.-detail.iris),select(coat_f*coat_w,1.,detail.cornea>0.),top);
+       let hit=traced_environment(v.p,gn,toward_env,select(trace_rough,coat_r,top),v.pos.xy,share);
+       let got=hit+local_environment(v.p,toward_env,select(spec_rough,coat_r,top))*(1.-hit.a);
+       if top{coat_env=got;}else{local_env=got;}
+   }
    let far_env=env_ref;
    env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
    var sunlit_gloss=gloss_lobe(n,V,f.sun.xyz,f0,spec_rough);
    if flesh{sunlit_gloss=gloss_pair(n,V,f.sun.xyz,f0,tight,broad);}
    let brdf=local.glossy+sunlit_gloss*sun*shade;
-   let spec_scale=select(1.,.244+wetness*.648,kind==1u||organic);
+   let spec_scale=select(1.,.244+wetness*.648,built==1u||organic);
    // Reflected sky, probe, and traced environment light, kept apart from
    // lamp and sun highlights so the composite can cleanly replace specular
    // on SSR hits without darkening diffuse or double-adding traced light.
@@ -2142,38 +2186,10 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    }
    // Stage 3: Composable top dielectric clearcoat slab (Eye cornea, explicit
    // `CoatSlab` over any base family, or legacy `Family::Clearcoat`).
-   var has_coat=false;
-   var coat_w=0.;
-   var coat_r_base=.18;
-   var coat_f0=.04;
-   var coat_tint=vec3f(1.);
-   var coat_n=n;
-   var coat_var=spec_var;
    if detail.cornea>0.{
-       has_coat=true;
-       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
-       coat_w=detail.cornea;
-       coat_r_base=.02;
-       coat_f0=layer.reflectance;
-       coat_n=gn;
        spec*=1.-detail.iris;
        ambient_spec*=1.-detail.iris;
        spec_weight*=1.-detail.iris;
-   }else if model_slot&&((v.slab.x&255u)>0u){
-       has_coat=true;
-       coat_w=f32(v.slab.x&255u)*(1./255.);
-       coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
-       let coat_ior=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
-       coat_f0=sq((coat_ior-1.)/(coat_ior+1.));
-       let n_scale=f32((v.slab.x>>24u)&255u)*(1./255.);
-       coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
-       coat_n=normalize(mix(gn,n,n_scale)+vec3f(1e-20));
-       coat_var=mix(.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y)),spec_var,n_scale);
-   }else if model_slot&&layer.family==1u{
-       has_coat=true;
-       coat_w=layer.weight;
-       coat_r_base=layer.rough;
-       coat_f0=layer.reflectance;
    }
    if s.custom_coat.x>=0.{
        coat_w=sat(s.custom_coat.x);
@@ -2184,27 +2200,18 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    }
    if has_coat{
        lobe_axis.w=0.;
-       let coat_nv=sat(dot(coat_n,V));
-       let coat_mirror=reflect(-V,coat_n);
-       let coat_r=sqrt(clamp(coat_r_base*coat_r_base+min(2.*coat_var,.18),.0016,1.));
-       let coat_f=coat_f0+(1.-coat_f0)*pow(1.-coat_nv,5.);
        let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
        var sky_coat=far_env;
        if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
-       let coat_traced=traced_environment(v.p,gn,coat_mirror,coat_r,v.pos.xy,select(coat_f*coat_w,1.,detail.cornea>0.));
-       let coat_env=coat_traced+local_environment(v.p,coat_mirror,coat_r)*(1.-coat_traced.a);
        sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
        var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
        if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat_f0));}
        let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
-       let coat_floor=select(0.,base_irrad*sat(coat_r*2.),f.settings.z==0u);
-       let coat_proxy=Coating(1u,coat_w,coat_r_base,coat_f0);
-       let lamps=lamp_light(v.p,coat_n,gn,V,vec3f(coat_f0),coat_r,0u,skin,coat_r,coat_r,strand,base,coat_proxy,1.,coat_floor,v.pos.xy).surface;
        let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
        direct*=beneath;
        gi*=beneath;
        diffuse_tint*=beneath;
-       spec=spec*beneath+coat_w*(highlight+lamps.glossy)+coat_env_spec;
+       spec=spec*beneath+coat_w*(highlight+coat_lamps)+coat_env_spec;
        ambient_spec=ambient_spec*beneath+coat_env_spec;
        spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
    }
@@ -2219,7 +2226,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        }
        /*OE_RTT_SAMPLE*/
    }
-   if kind==15u{
+   if built==15u{
        var power=1.;
        if v.props.w!=0u{
            power=0.;
@@ -2277,7 +2284,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
       // share of the reflection that traced hits and box probes replace.
       case 24u:{
          let layered=has_coat||sheen_w>0.||layer.family==2u||layer.family==5u||flesh||hair;
-         let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||kind==15u);
+         let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
          c=vec3f(select(0.,1.,modelled),local_env.a,0.);
       }
       default:{}
@@ -2288,7 +2295,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    // motion of a feed's surface says nothing of the picture on it, so where the
    // picture has just changed, almost all of the history goes.
    let live_glow=((v.props.y&256u)!=0u&&luma(glow)>.25)||luma(painted_glow)>.25;
-   let reactive=max(max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&live_glow)),select(bend_stir(v.p),0.,is_viewmodel)),
+   let reactive=max(max(select(.0,.64,organic||cloth||built==15u||(model_slot&&live_glow)),select(bend_stir(v.p),0.,is_viewmodel)),
       select(0.,mix(RTT_REACTIVE.x,RTT_REACTIVE.y,picture_change),model_slot&&glow_slot>=RTT_FIRST&&glow_slot<RTT_END));
    var o:Pixel;
    // Diffuse light on skin near enough to filter, as the filter will see it
@@ -2304,14 +2311,14 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    let color_alpha=select(ambient_share,-max(.001,dist),is_viewmodel);
    o.color=vec4f(min(c,vec3f(ceiling)),color_alpha);
    // Screen reflections are sharp. Rough models use the prefiltered sky.
-   var reflection=select(.0,sat(.71-rough)+metal*.24,kind==1u||kind==6u||kind==19u);
+   var reflection=select(.0,sat(.71-rough)+metal*.24,built==1u||built==6u||built==19u);
    if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
    if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
    if flesh{reflection*=layer.rough;}
    o.motion=vec4f(velocity,reactive,reflection);
    /*OE_NORMAL_OUT*/
    /*OE_SCATTER_OUT*/
-   let gi_ok=allow_light&&!lightmapped&&f.settings.w!=3u&&layer.family!=2u&&kind!=15u;
+   let gi_ok=allow_light&&!lightmapped&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
    let indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
    /*OE_INDIRECT_OUT*/
    return o;
