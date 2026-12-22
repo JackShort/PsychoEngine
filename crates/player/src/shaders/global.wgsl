@@ -56,8 +56,8 @@ struct Frame {
     ground_rates:array<vec4f,2>,
     ground_albedo:array<vec4f,5>,
     sky_diffuse:array<vec4f,9>, // cosine-weighted, normalized by pi
-    reflection_counts:vec4u,   // active volumes, cube face width, scheduled rays, reserved
-    reflections:array<ReflectionBox,4>,
+    reflection_counts:vec4u,   // active volumes, cube face width, scheduled rays, first layer offset
+    reflections:array<ReflectionBox,64>,
     shadow_slots:array<vec4u,64>, // 256 lamps. 6 4-bit face slots + mode per lamp
     shadow_clip:array<mat4x4f,12>,
     shadow_pitch:vec4f, // one over resolution, normal bias, depth bias, reserved

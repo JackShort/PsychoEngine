@@ -141,7 +141,7 @@ impl Obstruction {
 pub struct Acoustic {
     pub voice: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample: Option<u32>,
+    pub sample: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<u32>,
     #[serde(default = "one")]
@@ -401,17 +401,17 @@ impl<'a> Tracer<'a> {
 
 struct Tracked {
     voice: String,
-    start: u32,
-    end: u32,
+    start: u64,
+    end: u64,
     at: Vec3,
     velocity: Vec3,
     /// When the source was at `at`: its start, or its latest move.
-    epoch: u32,
+    epoch: u64,
     source: Source,
-    last: Option<u32>,
+    last: Option<u64>,
 }
 struct Moved {
-    sample: u32,
+    sample: u64,
     voice: String,
     at: Option<Vec3>,
     velocity: Vec3,
@@ -446,7 +446,7 @@ impl Probe {
         for e in &request.events {
             if let Some(voice) = &e.moved {
                 moves.push(Moved {
-                    sample: mix::when(e.sample, e.tick)?.saturating_add(e.offset_samples),
+                    sample: mix::when(e.sample, e.tick)?.saturating_add(u64::from(e.offset_samples)),
                     voice: voice.clone(),
                     at: e.at.map(Vec3::from),
                     velocity: e.velocity.unwrap_or_default().into(),
@@ -464,7 +464,7 @@ impl Probe {
             if source.occlusion == 0. {
                 continue;
             }
-            let start = mix::when(e.sample, e.tick)?.saturating_add(e.offset_samples);
+            let start = mix::when(e.sample, e.tick)?.saturating_add(u64::from(e.offset_samples));
             let (voice, end) = if stream.is_some() {
                 let name = e.instance.clone().unwrap_or_else(|| e.cue.clone());
                 let stop = request
@@ -474,11 +474,11 @@ impl Probe {
                     .filter_map(|s| mix::when(s.sample, s.tick).ok())
                     .filter(|&s| s >= start)
                     .min();
-                (name, stop.map_or(u32::MAX, |s| s.saturating_add(RATE)))
+                (name, stop.map_or(u64::MAX, |s| s.saturating_add(u64::from(RATE))))
             } else {
                 let pitch = (e.pitch.unwrap_or(1.) * binding.pitch).clamp(0.22, 4.);
-                let frames = bank.plans[&binding.graph].samples as f32 / pitch * 1.25;
-                let end = e.window.map_or(start.saturating_add(frames as u32 + TICK), |w| w.until_sample);
+                let frames = bank.plans[&binding.graph].samples as f64 / f64::from(pitch) * 1.25;
+                let end = e.window.map_or(start.saturating_add(frames as u64 + u64::from(TICK)), |w| w.until_sample);
                 (e.id.clone().unwrap_or_else(|| format!("voice-{index}")), end)
             };
             sources.push(Tracked {
@@ -506,11 +506,12 @@ impl Probe {
     }
     /// Measure the voices sounding during the tick that starts at `sample`.
     /// New voices go first, then the ones measured longest ago.
-    pub fn tick(&mut self, sample: u32, eye: [f32; 3], physics: &Physics, terrain: &Terrain) -> Result<()> {
+    pub fn tick(&mut self, sample: u64, eye: [f32; 3], physics: &Physics, terrain: &Terrain) -> Result<()> {
         let scene = self.scene.clone();
         let config = &scene.spatial.occlusion;
         let eye = Vec3::from(eye);
-        let ahead = self.moves.partition_point(|m| m.sample < sample.saturating_add(TICK));
+        let next_tick = sample.saturating_add(u64::from(TICK));
+        let ahead = self.moves.partition_point(|m| m.sample < next_tick);
         for m in self.moves.drain(..ahead).collect::<Vec<_>>() {
             self.moved(&m.voice, m.at.map(Into::into), m.velocity.into(), m.sample)
         }
@@ -521,12 +522,12 @@ impl Probe {
         let mut due = (0..self.sources.len())
             .filter(|&i| {
                 let s = &self.sources[i];
-                s.start < sample.saturating_add(TICK)
+                s.start < next_tick
                     && s.end > sample
                     && s.source.distance.gain((place(s).1 - eye).length(), s.source.range) >= 0.001
             })
             .collect::<Vec<_>>();
-        due.sort_by_key(|&i| (self.sources[i].last.map_or(0, |t| u64::from(t) + 1), i));
+        due.sort_by_key(|&i| (self.sources[i].last.map_or(0, |t| t.saturating_add(1)), i));
         let mut tracer = Tracer::new(physics, terrain, config);
         for i in due {
             let (t, at) = place(&self.sources[i]);
@@ -586,7 +587,7 @@ impl Probe {
     /// Follow a trigger that starts at `start` on the mix clock under the
     /// name the host gives its voice. False when the voice needs no rays:
     /// it has no position or its occlusion is zero.
-    pub fn track(&mut self, bank: &Bank, voice: &str, e: &Trigger, start: u32) -> bool {
+    pub fn track(&mut self, bank: &Bank, voice: &str, e: &Trigger, start: u64) -> bool {
         let (Some(at), Some(binding)) = (e.at, bank.bindings.get(&e.cue)) else {
             return false;
         };
@@ -597,11 +598,11 @@ impl Probe {
         }
         let plan = &bank.plans[&binding.graph];
         let end = if plan.spec.continuous {
-            u32::MAX
+            u64::MAX
         } else {
             // Long enough for the slowest Doppler rate a live one-shot allows.
             let pitch = (e.pitch.unwrap_or(1.) * binding.pitch).clamp(0.22, 4.);
-            start.saturating_add((plan.samples as f32 / pitch * 2.) as u32 + TICK)
+            start.saturating_add((plan.samples as f64 / f64::from(pitch) * 2.) as u64 + u64::from(TICK))
         };
         self.sources.retain(|s| s.voice != voice);
         self.sources.push(Tracked {
@@ -619,7 +620,7 @@ impl Probe {
     /// Apply one sound packet of a running game: a start, a move or a stop.
     /// `voice` is the name the host gave a one-shot. A continuous sound goes
     /// by its instance. True when the packet started a voice that is measured.
-    pub fn observe(&mut self, bank: &Bank, voice: Option<&str>, e: &Trigger, sample: u32) -> bool {
+    pub fn observe(&mut self, bank: &Bank, voice: Option<&str>, e: &Trigger, sample: u64) -> bool {
         if let Some(id) = &e.moved {
             self.moved(id, e.at, e.velocity.unwrap_or_default(), sample);
             return false;
@@ -639,7 +640,7 @@ impl Probe {
         self.track(bank, name, e, sample)
     }
     /// A followed voice is at `at`, or where it had got to, from `sample` on.
-    pub fn moved(&mut self, voice: &str, at: Option<[f32; 3]>, velocity: [f32; 3], sample: u32) {
+    pub fn moved(&mut self, voice: &str, at: Option<[f32; 3]>, velocity: [f32; 3], sample: u64) {
         for s in self.sources.iter_mut().filter(|s| s.voice == voice) {
             s.at = at.map_or(s.at + s.velocity * (sample.saturating_sub(s.epoch) as f32 / HZ), Vec3::from);
             s.velocity = velocity.into();
@@ -647,14 +648,14 @@ impl Probe {
         }
     }
     /// A followed voice was stopped at `sample`. Its release is still heard.
-    pub fn halt(&mut self, voice: &str, sample: u32) {
+    pub fn halt(&mut self, voice: &str, sample: u64) {
         for s in self.sources.iter_mut().filter(|s| s.voice == voice) {
-            s.end = s.end.min(sample.saturating_add(RATE))
+            s.end = s.end.min(sample.saturating_add(u64::from(RATE)))
         }
     }
     /// Take the rows measured since the last call and forget the voices
     /// that ended before `sample`.
-    pub fn drain(&mut self, sample: u32) -> Vec<Acoustic> {
+    pub fn drain(&mut self, sample: u64) -> Vec<Acoustic> {
         self.sources.retain(|s| s.end > sample);
         std::mem::take(&mut self.rows)
     }

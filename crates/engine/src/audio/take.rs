@@ -23,9 +23,9 @@ pub(super) fn replay(
     let last = run.state.tick;
     ensure!(start <= last, "fromTick after run cursor");
     if a["mix"].get("samples").is_none() {
-        request.samples = ((last - start + 1) * TICK)
-            .saturating_sub(request.offset)
-            .min(MAX_SAMPLES.saturating_sub(request.offset));
+        request.samples = (u64::from(last - start + 1) * u64::from(TICK))
+            .saturating_sub(u64::from(request.offset))
+            .min(u64::from(MAX_SAMPLES.saturating_sub(request.offset))) as u32;
     }
     let stop = request
         .samples
@@ -35,7 +35,7 @@ pub(super) fn replay(
         request.samples > 0 && stop <= MAX_SAMPLES,
         "use up to 30 seconds per render"
     );
-    request.loop_origin = start * TICK;
+    request.loop_origin = u64::from(start) * u64::from(TICK);
     let mut outside = BTreeMap::<String, usize>::new();
     let mut controls = Vec::new();
     let mut seen = BTreeMap::new();
@@ -44,7 +44,7 @@ pub(super) fn replay(
             continue;
         }
         let t = event.tick.saturating_sub(start);
-        if t * TICK >= stop {
+        if u64::from(t) * u64::from(TICK) >= u64::from(stop) {
             continue;
         }
         let mapped = &config["events"][&event.kind];
@@ -92,7 +92,7 @@ pub(super) fn replay(
             if let Some(cmd)=trigger.stream_event(bank).map_err(anyhow::Error::msg)?{
                 request.stream_history.push(cmd);
             }
-        }else if t * TICK + trigger.offset_samples.min(TICK) < stop {
+        }else if u64::from(t) * u64::from(TICK) + u64::from(trigger.offset_samples.min(TICK)) < u64::from(stop) {
             request.events.push(trigger)
         }
     }
@@ -102,9 +102,9 @@ pub(super) fn replay(
         let Some(source_sample) = span.source_at(f64::from(at)) else {
             continue;
         };
-        let sample = (at - start) * TICK;
+        let sample = u64::from(at - start) * u64::from(TICK);
         let until_sample =
-            (((span.until - f64::from(start)) * f64::from(TICK)).ceil() as u32).min(stop);
+            (((span.until - f64::from(start)) * f64::from(TICK)).ceil() as u64).min(u64::from(stop));
         if sample >= until_sample {
             continue;
         }
@@ -129,7 +129,7 @@ pub(super) fn replay(
         });
     }
     let digest = run.state.digest();
-    let until = last.min(start + stop.div_ceil(TICK));
+    let until = last.min(start.saturating_add(stop.div_ceil(TICK)));
     // With graphMix.spatial, measure each positional voice against the
     // colliders of the tick it sounds in, as the replay passes through it.
     let mut probe = audio::Probe::new(bank, request).map_err(anyhow::Error::msg)?;
@@ -159,7 +159,7 @@ pub(super) fn replay(
         if let Some(probe) = &mut probe {
             let stage = run.nav.stage.as_ref().context("missing stage")?;
             probe
-                .tick((tick - start) * TICK, c.eye, &game.physics, &stage.terrain)
+                .tick(u64::from(tick - start) * u64::from(TICK), c.eye, &game.physics, &stage.terrain)
                 .map_err(anyhow::Error::msg)?;
         }
         request.listeners.push(Listener {

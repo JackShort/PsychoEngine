@@ -154,9 +154,9 @@ fn trace_local_radiance(id:u32){
     if id>=f.reflection_counts.z{return;}
     let side=f.reflection_counts.y;
     let dst=vec2u(id%side,(id/side)%side);
-    let layer=id/(side*side);
+    let layer=f.reflection_counts.w+id/(side*side);
     let b=f.reflections[layer/6u];
-    let p=(vec2f(dst)-.5)*2./f32(side-2u)-1.;
+    let p=(vec2f(dst)+.5)*2./f32(side)-1.;
     // WebGPU cube face order +X, -X, +Y, -Y, +Z, -Z. Texels run top down.
     var dir=vec3f(0.);
     switch layer%6u{

@@ -74,12 +74,17 @@ impl Reader {
     pub fn speed(&self) -> f64 {
         self.speed
     }
-    pub fn sample(&self, clip: &Clip, frame: u32) -> Vec2 {
+    pub fn sample(&self, clip: &Clip, frame: u64) -> Vec2 {
         let Some(_) = self.weights else {
             let data = &clip.samples;
-            return data[(frame as usize + self.offset as usize) % data.len()];
+            return data[((frame.wrapping_add(self.offset as u64)) % data.len() as u64) as usize];
         };
-        self.at(clip, f64::from(frame) * self.speed)
+        let pos = if self.looping {
+            (frame as f64 * self.speed).rem_euclid(clip.samples.len() as f64)
+        } else {
+            frame as f64 * self.speed
+        };
+        self.at(clip, pos)
     }
     /// Whether `read` can take this position: any when the reader
     /// interpolates, else only a whole frame.
@@ -98,13 +103,18 @@ impl Reader {
     pub fn at(&self, clip: &Clip, travelled: f64) -> Vec2 {
         let data = &clip.samples;
         let t = self.weights.expect("interpolated reader");
-        let x = travelled + self.offset;
-        let ix = x as i32;
-        let phase = ((x - f64::from(ix)) * (PHASES as f64)) as usize;
-        let n = data.len() as i32;
+        let raw = travelled + self.offset;
+        let x = if self.looping {
+            raw.rem_euclid(data.len() as f64)
+        } else {
+            raw
+        };
+        let ix = x.floor() as i64;
+        let phase = (((x - ix as f64) * (PHASES as f64)) as usize).min(PHASES - 1);
+        let n = data.len() as i64;
         let mut sum = Vec2::ZERO;
         for (j, &w) in t[phase].iter().enumerate() {
-            let index = ix + j as i32 - 5;
+            let index = ix + j as i64 - 5;
             if self.looping {
                 sum += data[index.rem_euclid(n) as usize] * w
             } else if (0..n).contains(&index) {

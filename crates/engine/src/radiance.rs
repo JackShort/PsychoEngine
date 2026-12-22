@@ -412,7 +412,8 @@ pub fn reflection_inspect(p: &world::Project, rev: &str, a: &Value) -> Result<Va
         "expected standard or compact"
     );
     let resolution = world::reflections::resolution(profile == "compact");
-    let rays = probes.len() as u32 * 6 * (resolution + 2) * (resolution + 2);
+    let active = probes.len().min(world::reflections::MAX_PROBES) as u32;
+    let rays = active * 6 * resolution * resolution;
     let mut rows = Vec::new();
     if let Some(query) = a.get("samples") {
         #[derive(serde::Deserialize)]
@@ -446,6 +447,7 @@ pub fn reflection_inspect(p: &world::Project, rev: &str, a: &Value) -> Result<Va
     }
     Ok(
         json!({"revision":rev,"probes":probes,"rows":rows,"profile":profile,"resolution":if probes.is_empty(){0}else{resolution},
+        "maxActiveProbes":world::reflections::MAX_PROBES,"viewDimension":"cube-array",
         "captureRays":rays,"facesPerProbe":6,"textureBytes":rays.max(6)*8,"units":"world metres. Geometric weights before ray visibility, shading, screen-space reflections and exposure.",
         "unavailable":["Occlusion and measured radiance require a rendered frame. Missed rays return their weight to the background."]}),
     )

@@ -112,8 +112,8 @@ pub const MAX_SOLDIERS:usize=1_048_576;
 pub const MAX_GROUPS:usize=65_536;
 /// Default match length and inline work batch unit.
 pub const MAX_TICKS:u32=36_000;
-/// Maximum session horizon spanning the representable 32-bit 48 kHz sample clock (~24.85 h).
-pub const MAX_PLAY_TICKS:u32=u32::MAX / audio::TICK;
+/// Maximum session horizon (~1.13 years at 60 Hz; backed by a 64-bit 48 kHz audio sample clock).
+pub const MAX_PLAY_TICKS:u32=u32::MAX / 2;
 
 #[cfg(any(test,feature="compiler"))]
 pub mod fixtures;

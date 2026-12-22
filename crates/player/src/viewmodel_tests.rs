@@ -488,7 +488,22 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
     let mat_rgb = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let mat_orm = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let sky_view = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&[48, 64, 96, 255]));
-    let local_rad = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&[0, 0, 0, 0]));
+    let local_rad = d
+        .create_texture(&w::TextureDescriptor {
+            label: Some("local_rad_cube"),
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(w::TextureViewDimension::CubeArray),
+        })
+        .create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::CubeArray),
+            ..Default::default()
+        });
     let light_profiles = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let cloud_shadow = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&white));
 

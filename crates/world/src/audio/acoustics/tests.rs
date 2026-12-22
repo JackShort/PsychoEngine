@@ -915,8 +915,8 @@ fn obstacle_edge_diffraction_attenuates_dulls_and_steers_around_corners() {
         }))
         .unwrap();
         let mut probe = Probe::new(bank, &req).unwrap().unwrap();
-        for tick in 0..60 {
-            probe.tick(tick * TICK, eye, physics, &terrain).unwrap();
+        for tick in 0..60u32 {
+            probe.tick(u64::from(tick) * u64::from(TICK), eye, physics, &terrain).unwrap();
         }
         probe.finish(&mut req);
         let diff = req.acoustics.iter().find_map(|a| a.diffraction);
@@ -989,8 +989,8 @@ fn obstacle_edge_diffraction_attenuates_dulls_and_steers_around_corners() {
     .unwrap();
     let mut walk_bank = make_bank(true);
     let mut probe = Probe::new(&walk_bank, &walk_req).unwrap().unwrap();
-    for tick in 0..60 {
-        probe.tick(tick * TICK, [1., 1.5, -1.5], &right_corner, &terrain).unwrap();
+    for tick in 0..60u32 {
+        probe.tick(u64::from(tick) * u64::from(TICK), [1., 1.5, -1.5], &right_corner, &terrain).unwrap();
     }
     probe.finish(&mut walk_req);
     assert!(walk_req.acoustics.iter().any(|a| a.diffraction.is_some()));
@@ -1002,4 +1002,37 @@ fn obstacle_edge_diffraction_attenuates_dulls_and_steers_around_corners() {
     let peak = mono.iter().fold(0f32, |m, v| m.max(v.abs()));
     let max_step = mono.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
     assert!(peak > 0.02 && max_step < peak * 0.12, "corner walk click: step={max_step} peak={peak}");
+}
+
+#[test]
+fn live_probe_operates_past_u32_sample_clock_boundary() {
+    let mut bank = tone_bank(json!({"occlusion":{"rays":1,"budget":4,"default":{"transmission":0.25,"lowpass":800}}}));
+    bank.clip("hiss").unwrap();
+    let mut physics = Physics::default();
+    wall(&mut physics, "slab", [5., 1., 0.], [0.2, 3., 3.], 1);
+    let terrain = void();
+    let mut probe = Probe::live(&bank).unwrap();
+    let eye = [0., 1., 0.];
+    // Start well past the old 24.85-hour u32::MAX sample wraparound (~28.9 hours).
+    let origin: u64 = 5_000_000_000;
+    let trigger = |v: Value| serde_json::from_value::<Trigger>(v).unwrap();
+    assert!(probe.track(&bank, "a", &trigger(json!({"cue": "hiss", "at": [10, 1, 0]})), origin));
+    assert!(probe.track(&bank, "engine", &trigger(json!({"cue": "hum", "at": [10, 1, 8], "velocity": [0, 0, -240]})), origin));
+    probe.tick(origin, eye, &physics, &terrain).unwrap();
+    let rows = probe.drain(origin);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.sample == Some(origin)));
+    assert_eq!(rows.iter().find(|r| r.voice == "a").unwrap().transmission, 0.25);
+    assert_eq!(rows.iter().find(|r| r.voice == "engine").unwrap().transmission, 1.0);
+    // Moving and halting past u32::MAX preserves exact 64-bit timestamps and cleans up voices cleanly.
+    let later = origin + 2 * u64::from(TICK);
+    probe.moved("engine", Some([10., 1., 0.]), [0.; 3], later);
+    probe.tick(later, eye, &physics, &terrain).unwrap();
+    let rows = probe.drain(later);
+    assert_eq!(rows.iter().find(|r| r.voice == "engine").unwrap().transmission, 0.25);
+    probe.halt("engine", later);
+    assert_eq!(probe.following(), 2);
+    let after_release = later + 140 * u64::from(TICK);
+    let _ = probe.drain(after_release);
+    assert_eq!(probe.following(), 0);
 }

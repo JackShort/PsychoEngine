@@ -208,7 +208,7 @@ fn linked_forward_variant_validates(){
     assert!(!src.contains("/*OE_STREAM"));
     let code=format!("{prefix}{src}");
     let module=naga::front::wgsl::parse_str(&code).unwrap_or_else(|e|panic!("{}",e.emit_to_string(&code)));
-    naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::empty())
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::CUBE_ARRAY_TEXTURES)
         .validate(&module).unwrap_or_else(|e|panic!("{}",e.emit_to_string(&code)));
 }
 #[test]

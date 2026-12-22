@@ -26,7 +26,7 @@ fn shader(name: &str) -> String {
 fn modules() -> Vec<Module> {
     use naga::back::hlsl::ShaderModel as M;
     let both: &'static [M] = &[M::V5_1, M::V6_0];
-    let module = |name: &str, code: String| Module { name: name.into(), code, capabilities: Capabilities::empty(), hlsl: both, spirv: (1, 0) };
+    let module = |name: &str, code: String| Module { name: name.into(), code, capabilities: Capabilities::CUBE_ARRAY_TEXTURES, hlsl: both, spirv: (1, 0) };
     let mut list = vec![];
     for file in ["visibility", "refinement", "vis_raster", "probes", "main", "screen", "clouds", "particles", "emission", "survey"] {
         let src = match file {

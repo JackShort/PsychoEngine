@@ -3,7 +3,7 @@ use crate::audio::acoustics::Head;
 
 #[derive(Clone, Copy)]
 pub(in crate::audio) struct Key {
-    pub sample: u32,
+    pub sample: u64,
     pub cut: bool,
     pub gains: Gains,
     pub tension: f32,
@@ -115,7 +115,7 @@ impl Key {
         self.head(Vec3::ZERO)
     }
     /// The listener at any sample. A cut holds the previous key until it lands.
-    pub fn at(keys: &[Self], sample: u32) -> Head {
+    pub fn at(keys: &[Self], sample: u64) -> Head {
         let i = keys.partition_point(|k| k.sample <= sample).saturating_sub(1);
         let left = &keys[i];
         let Some(right) = keys.get(i + 1).filter(|_| sample >= left.sample) else {

@@ -33,19 +33,19 @@ fn bank(p: &Project, film: &Value) -> Result<Option<Bank>> {
 struct Lane {
     probe: Probe,
     /// Source tick, film sample and eye of each step, one per 800 film samples.
-    steps: Vec<(u32, u32, [f32; 3])>,
+    steps: Vec<(u32, u64, [f32; 3])>,
     next: usize,
     fed: usize,
-    end: u32,
+    end: u64,
 }
 impl Lane {
-    fn step(&mut self, bank: &Bank, voices: &[(u32, Option<String>, Trigger)], (s, eye): (u32, [f32; 3]),
+    fn step(&mut self, bank: &Bank, voices: &[(u64, Option<String>, Trigger)], (s, eye): (u64, [f32; 3]),
         scene: Option<(&world::Arcade, &world::Stage)>, rows: &mut Vec<Acoustic>) -> Result<()> {
         rows.extend(self.probe.drain(s));
         // Voices still sounding from earlier windows are followed again here,
         // forgetting the ended ones so the probe's 256 voices are live ones.
         while let Some((at, voice, e)) = voices.get(self.fed)
-            && *at < s.saturating_add(TICK).min(self.end)
+            && *at < s.saturating_add(u64::from(TICK)).min(self.end)
         {
             rows.extend(self.probe.drain((*at).min(s)));
             self.probe.observe(bank, voice.as_deref(), e, *at);
@@ -78,7 +78,6 @@ pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32
         }
         let (Ok(trigger), Some(sample)) = (serde_json::from_value::<Trigger>(Value::Object(packet)),
             e["sample"].as_u64()) else { continue };
-        let sample = u32::try_from(sample)?;
         let clip = trigger.at.is_some() && trigger.moved.is_none() && trigger.stop.is_none()
             && trigger.parameter.is_none() && bank.bindings.contains_key(&trigger.cue)
             && !bank.is_continuous(&trigger.cue);
@@ -95,12 +94,11 @@ pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32
     let mut lanes = Vec::new();
     let mut skipped = BTreeSet::new();
     for &(shot, first, end) in windows {
-        let [a, b] = [first, end].map(|f| u32::try_from(seq.sample(f)));
-        let (a, b) = (a?, b?);
+        let [a, b] = [first, end].map(|f| seq.sample(f));
         let mut steps = Vec::new();
         let mut s = a;
         while s < b {
-            let frame = f64::from(s) / per_frame;
+            let frame = s as f64 / per_frame;
             let tick = (shot.time(seq, frame) + 1e-6).floor().clamp(0., f64::from(limit)) as u32;
             // A single forward replay serves a window whose source time never
             // runs backwards. During a reverse shot a voice keeps its last row.
@@ -111,7 +109,7 @@ pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32
             }
             let i = (frame.floor() as usize).clamp(first as usize, end as usize - 1);
             steps.push((tick, s, eyes[i].as_vec3().to_array()));
-            s += TICK;
+            s += u64::from(TICK);
         }
         lanes.push(Lane { probe: Probe::live(&bank).context("occlusion probe")?, steps, next: 0, fed: 0, end: b });
     }
@@ -161,7 +159,7 @@ pub(super) fn measure(d: &Director, events: &mut [Value], windows: &[(&Shot, u32
 /// them measure a voice at the same sample. A clip begins with its first
 /// measurement, as offline and live. The stream interpolates between rows,
 /// so a row inside a run of equal values changes nothing and is left out.
-fn thin(rows: Vec<Acoustic>, starts: &BTreeMap<String, u32>) -> Vec<Value> {
+fn thin(rows: Vec<Acoustic>, starts: &BTreeMap<String, u64>) -> Vec<Value> {
     let mut by_voice = BTreeMap::<String, Vec<Acoustic>>::new();
     for row in rows {
         by_voice.entry(row.voice.clone()).or_default().push(row);
@@ -187,7 +185,7 @@ fn thin(rows: Vec<Acoustic>, starts: &BTreeMap<String, u32>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn row(voice: &str, sample: u32, transmission: f32) -> Acoustic {
+    fn row(voice: &str, sample: u64, transmission: f32) -> Acoustic {
         Acoustic { voice: voice.into(), sample: Some(sample), tick: None, transmission, lowpass: 900.,
             portal_transmission: 1., portal_lowpass: 20000., diffraction: None }
     }

@@ -1788,7 +1788,22 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
     let mat_rgb = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let mat_orm = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let sky_view = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&[64, 96, 140, 255]));
-    let local_rad = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&[0, 0, 0, 0]));
+    let local_rad = d
+        .create_texture(&w::TextureDescriptor {
+            label: Some("local_rad_cube"),
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(w::TextureViewDimension::CubeArray),
+        })
+        .create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::CubeArray),
+            ..Default::default()
+        });
     let light_profiles = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let cloud_shadow = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&white));
 
@@ -2299,7 +2314,22 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
     let mat_rgb = make_tex(w::TextureFormat::Rgba8Unorm, &[[255, 0, 0, 255], [255, 181, 255, 51], [0, 0, 255, 255]]);
     let mat_orm = make_tex(w::TextureFormat::Rgba8Unorm, &[[128, 128, 204, 51], [128, 128, 0, 0], [128, 128, 128, 0]]);
     let sky_view = make_tex(w::TextureFormat::Rgba8Unorm, &[[64, 96, 140, 255]]);
-    let local_rad = make_tex(w::TextureFormat::Rgba8Unorm, &[[0; 4]; 2]);
+    let local_rad = d
+        .create_texture(&w::TextureDescriptor {
+            label: Some("local_rad_cube"),
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(w::TextureViewDimension::CubeArray),
+        })
+        .create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::CubeArray),
+            ..Default::default()
+        });
     let light_profiles = make_tex(w::TextureFormat::Rgba8Unorm, &[white, white]);
     let cloud_shadow = make_tex(w::TextureFormat::Rgba8Unorm, &[white]);
 
@@ -2662,7 +2692,22 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     let mat_rgb = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let mat_orm = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let sky_view = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&[64, 96, 140, 255]));
-    let local_rad = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&[0; 4]));
+    let local_rad = d
+        .create_texture(&w::TextureDescriptor {
+            label: Some("local_rad_cube"),
+            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(w::TextureViewDimension::CubeArray),
+        })
+        .create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::CubeArray),
+            ..Default::default()
+        });
     let light_profiles = make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white));
     let cloud_shadow = make_tex(w::TextureFormat::Rgba8Unorm, 1, Some(&white));
 

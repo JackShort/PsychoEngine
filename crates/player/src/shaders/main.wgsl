@@ -910,23 +910,9 @@ fn coverage_test(v:Varying){
 fn mix_ground(a:SurfaceSample,b:SurfaceSample,t:f32)->SurfaceSample{
    return SurfaceSample(mix(a.base,b.base,t),1.,mix(a.detail,b.detail,t),mix(a.roughness,b.roughness,t),mix(a.metal,b.metal,t));
 }
-@group(0) @binding(32) var local_radiance:texture_2d_array<f32>;
+@group(0) @binding(32) var local_radiance:texture_cube_array<f32>;
 fn local_tap(index:u32,ray:vec3f)->vec4f{
-    let a=abs(ray);
-    let major=max(a.x,max(a.y,a.z));
-    let s=select(vec3f(-1.),vec3f(1.),ray>=vec3f(0.));
-    let p=ray/max(1e-7,major);
-    var face=0u;var uv=vec2f(0.);
-    if major==a.x{
-        uv=vec2f(-s.x*p.z,-p.y);face=select(1u,0u,s.x>0.);
-    }else if major==a.y{
-        uv=vec2f(p.x,s.y*p.z);face=select(3u,2u,s.y>0.);
-    }else{
-        uv=vec2f(s.z*p.x,-p.y);face=select(5u,4u,s.z>0.);
-    }
-    let side=f32(f.reflection_counts.y);
-    let coord=uv*(.5-1./side)+.5;
-    return textureSampleLevel(local_radiance,sky_sampler,coord,i32(index*6u+face),0.);
+    return textureSampleLevel(local_radiance,sky_sampler,ray,i32(index),0.);
 }
 // Rough lobes cross cube faces in direction space. Misses contribute zero
 // radiance and zero coverage, preserving the distant lighting term.

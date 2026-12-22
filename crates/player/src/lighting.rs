@@ -19,7 +19,7 @@ pub struct AirCell {
 pub struct ReflectionBox {
     pub center_fade:Vec4, pub extent_gain:Vec4, pub capture:Vec4,
 }
-#[derive(Clone,Copy,Default,Pod,Zeroable)]
+#[derive(Clone,Copy,Pod,Zeroable)]
 #[repr(C)]
 pub struct Frame {
     pub clip:Mat4,pub previous:Mat4,pub inv_clip:Mat4,
@@ -53,6 +53,9 @@ pub struct Frame {
     /// Render-to-texture pass state: x = 0 display / (r+1) during RTT pass r,
     /// y = populated layer mask, z/w = optional hidden entity tags.
     pub rtt:[u32;4],
+}
+impl Default for Frame{
+    fn default()->Self{Self::zeroed()}
 }
 impl Frame{
     pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
@@ -262,7 +265,7 @@ pub struct Transport{
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
- pub reflection_map:Image,pub reflection_write:w::TextureView,probes:Vec<world::reflections::ReflectionProbe>,pub reflection_rays:u32,
+ pub reflection_map:Image,pub reflection_write:w::TextureView,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
  /// The traced rows as ray-query structures, where the device traces in hardware.
  #[cfg(not(target_arch="wasm32"))]pub hardware:Option<crate::ray_query::Scene>,
 }
@@ -293,19 +296,22 @@ impl Transport{
  /// `mesh` holds the traced rows from row `rigid::ROWS`. See traced.rs.
  pub fn new(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment,mut mesh:crate::traced::Mesh)->Self{
    let water_y=env.water_y;
-   let probes=env.reflection_probes.iter().take(world::reflections::MAX_PROBES).cloned().collect::<Vec<_>>();
-   // The producer writes six 2D layers per box. The forward pass uses
-   // a guard texel on each face for bilinear filtering at the seams.
-   let side=if probes.is_empty(){1}else{world::reflections::resolution(compact)+2};
+   let probe_capacity=(d.limits().max_texture_array_layers as usize/6).clamp(1,world::reflections::MAX_PROBES);
+   let all_probes=env.reflection_probes.clone();
+   let active_probe_indices=world::reflections::select_nearest(&all_probes,Vec3::ZERO,probe_capacity);
+   let probes:Vec<_>=active_probe_indices.iter().map(|&i|all_probes[i].clone()).collect();
+   // The compute producer writes six 2D array slices per probe while the forward
+   // pass reads the exact same texture as a hardware-filtered cubemap array.
+   let side=if probes.is_empty(){1}else{world::reflections::resolution(compact)};
    let layers=probes.len().max(1) as u32 * 6;
    let name="local radiance";
    let texture=d.create_texture(&w::TextureDescriptor{
        label:Some(name),size:w::Extent3d{width:side,height:side,depth_or_array_layers:layers},
        dimension:w::TextureDimension::D2,format:HDR,sample_count:1,mip_level_count:1,
        usage:w::TextureUsages::TEXTURE_BINDING|w::TextureUsages::STORAGE_BINDING,
-       view_formats:&[],texture_binding_view_dimension:None
+       view_formats:&[],texture_binding_view_dimension:Some(w::TextureViewDimension::CubeArray)
    });
-   let view=texture.create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::D2Array),
+   let view=texture.create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::CubeArray),
        usage:Some(w::TextureUsages::TEXTURE_BINDING),..Default::default()});
    let reflection_write=texture.create_view(&w::TextureViewDescriptor{dimension:Some(w::TextureViewDimension::D2Array),
        usage:Some(w::TextureUsages::STORAGE_BINDING),..Default::default()});
@@ -332,7 +338,7 @@ impl Transport{
    let changes=empty(d,"GI dirty cells",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
-   Self{rigid:rigid::Records::default(),traced,probes,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;2],heights,changes,statics,
+   Self{rigid:rigid::Records::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;2],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -465,14 +471,38 @@ impl Transport{
     let rays=if high_rays>0{high_rays.min(192)}else if self.compact{9}else{12};
     let rate=if high_rays>0{1}else if self.compact{6}else{5};
     f.trace=[self.count as u32,rays,rate,changed as u32];
+    let new_indices=world::reflections::select_nearest(&self.all_probes,focus,self.probe_capacity);
+    let probes_changed=!self.probe_initialized||new_indices!=self.active_probe_indices;
+    if probes_changed{
+        self.active_probe_indices=new_indices;
+        self.probes=self.active_probe_indices.iter().map(|&i|self.all_probes[i].clone()).collect();
+        self.probe_cursor=0;
+        self.probe_initialized=true;
+    }
     let side=self.reflection_map.width;
     let n=self.probes.len()as u32;
-    self.reflection_rays=if f.settings[3]==3||(f.settings[3]==2&&f.counts[3]>0){0}else{n*6*side*side};
-    f.reflection_counts=[n,side,self.reflection_rays,0];
-    for (b,p) in f.reflections.iter_mut().zip(&self.probes) {
-        b.center_fade=Vec3::from(p.center).extend(p.feather());
-        b.extent_gain=Vec3::from(p.half_extents).extend(p.strength);
-        b.capture=p.origin().extend(0.);
+    let (reflection_rays,first_layer)=if n==0||f.settings[3]==3||(f.settings[3]==2&&f.counts[3]>0){
+        (0,0)
+    }else if n<=4||changed||relight||probes_changed||high_rays>0||f.counts[3]==0{
+        self.probe_cursor=0;
+        (n*6*side*side,0)
+    }else{
+        let batch=if self.compact{4}else{8};
+        let start=self.probe_cursor%n;
+        let count=batch.min(n-start);
+        self.probe_cursor=(start+count)%n;
+        (count*6*side*side,start*6)
+    };
+    self.reflection_rays=reflection_rays;
+    f.reflection_counts=[n,side,self.reflection_rays,first_layer];
+    for (i,b) in f.reflections.iter_mut().enumerate() {
+        if let Some(p)=self.probes.get(i){
+            b.center_fade=Vec3::from(p.center).extend(p.feather());
+            b.extent_gain=Vec3::from(p.half_extents).extend(p.strength);
+            b.capture=p.origin().extend(0.);
+        }else{
+            *b=ReflectionBox::default();
+        }
     }
     f.air_counts[1]=lights.iter().filter(|l|l.cone[1]>0.&&l.color_watts[3]>0.).count() as u32;
     f.counts[1]=self.nodes.len()as u32;f.counts[2]=lights.len()as u32;
@@ -514,8 +544,10 @@ impl Transport{
     q.write_buffer(&self.changes,0,bytemuck::cast_slice(&self.pending));
  }
  pub fn summary(&self)->Value{
-    let mut report=json!({"reflections":{"probes":self.probes,"raysScheduled":self.reflection_rays,"bytes":self.reflection_map.bytes,
-           "resolution":self.reflection_map.width.saturating_sub(2),"storage":[self.reflection_map.width,self.reflection_map.height,self.reflection_map.texture.depth_or_array_layers()],
+    let mut report=json!({"reflections":{"probes":self.probes,"totalProbes":self.all_probes.len(),"culled":self.all_probes.len().saturating_sub(self.probes.len()),
+           "capacity":self.probe_capacity,"maxProbes":world::reflections::MAX_PROBES,"viewDimension":"cube-array",
+           "raysScheduled":self.reflection_rays,"bytes":self.reflection_map.bytes,
+           "resolution":if self.probes.is_empty(){0}else{self.reflection_map.width},"storage":[self.reflection_map.width,self.reflection_map.height,self.reflection_map.texture.depth_or_array_layers()],
            "source":"box-projected scene proxies, terrain and live lighting","timing":"included in indirect"},
         "grids":self.dims,"probeStride":PROBE_SIZE,"probes":self.count,"raysScheduled":self.rays,"dynamicBounds":self.last.len(),
         "orientedLeaves":self.rigid.rows.len(),"orientedFallbacks":self.rigid.fallbacks,"nodes":self.nodes.len(),"maskedBounds":self.nodes.iter().filter(|n|n.max[3]>0.&&n.max[3]<1.).count(),"invalidated":self.changed,"bytes":self.bytes,"lightOverflow":self.clusters.overflow,"lights":self.bright.len(),"lightClusters":self.clusters.report()});
@@ -634,5 +666,133 @@ impl Transport{
     assert_eq!(out[0].min[3],99.);
     assert_eq!(out[99].min[3],198.);
     assert!(out.iter().enumerate().all(|(i,v)|v.min[3]as usize>i&&v.min[3]as usize<=out.len()))
+ }
+ #[cfg(not(target_arch="wasm32"))]
+ #[test]
+ fn reflection_cubemap_array_supports_many_probes_and_culls_by_focus(){
+    fn wait<T>(d:Option<&w::Device>,fut:impl std::future::Future<Output=T>)->T{
+        use std::task::{Context,Poll,Wake,Waker};
+        struct Nop;
+        impl Wake for Nop{fn wake(self:std::sync::Arc<Self>){}}
+        let waker=Waker::from(std::sync::Arc::new(Nop));
+        let mut cx=Context::from_waker(&waker);
+        let mut fut=std::pin::pin!(fut);
+        loop{
+            if let Poll::Ready(v)=fut.as_mut().poll(&mut cx){return v;}
+            if let Some(d)=d{let _=d.poll(w::PollType::Poll);}
+            std::thread::yield_now();
+        }
+    }
+    let instance=w::Instance::default();
+    let Ok(adapter)=wait(None,instance.request_adapter(&w::RequestAdapterOptions{
+        power_preference:w::PowerPreference::HighPerformance,..Default::default()
+    })) else { return; };
+    let Ok((d,q))=wait(None,adapter.request_device(&w::DeviceDescriptor{
+        required_limits:adapter.limits(),..Default::default()
+    })) else { return; };
+    let mut env=world::Environment::default();
+    for i in 0..70{
+        env.reflection_probes.push(world::reflections::ReflectionProbe{
+            id:format!("probe_{i}"),
+            center:[i as f32*20.,2.,0.],
+            half_extents:[6.,4.,6.],
+            capture:None,
+            fade:None,
+            strength:1.,
+        });
+    }
+    let terrain=world::Terrain::default();
+    let manifest=Manifest::default();
+    let mut transport=Transport::new(&d,&manifest,false,&terrain,&env,crate::traced::Mesh::default());
+    let expected_cap=(d.limits().max_texture_array_layers as usize/6).clamp(1,world::reflections::MAX_PROBES);
+    assert!(expected_cap>=42,"cubemap array must support at least 42 probes (got {expected_cap})");
+    assert_eq!(transport.probe_capacity,expected_cap);
+    assert_eq!(transport.reflection_map.texture.depth_or_array_layers(),expected_cap as u32*6);
+    assert_eq!(transport.reflection_map.width,world::reflections::resolution(false));
+
+    // Frame 0 at focus=(0,2,0): keeps nearest probes starting from probe_0 and traces all active slots.
+    let mut f=Frame::default();
+    transport.update(&q,&mut f,vec3(0.,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    let side=world::reflections::resolution(false);
+    assert_eq!(f.reflection_counts,[expected_cap as u32,side,expected_cap as u32*6*side*side,0]);
+    let report=transport.summary();
+    assert_eq!(report["reflections"]["viewDimension"],"cube-array");
+    assert_eq!(report["reflections"]["totalProbes"],70);
+    assert_eq!(report["reflections"]["culled"],70-expected_cap);
+    assert_eq!(report["reflections"]["probes"][0]["id"],"probe_0");
+
+    // Steady-state frame 1 at same focus: round-robin updates a batch of 8 probes starting at layer 0.
+    f.counts[3]=1;
+    transport.update(&q,&mut f,vec3(0.,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(f.reflection_counts[2],8*6*side*side);
+    assert_eq!(f.reflection_counts[3],0);
+    f.counts[3]=2;
+    transport.update(&q,&mut f,vec3(0.,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(f.reflection_counts[2],8*6*side*side);
+    assert_eq!(f.reflection_counts[3],8*6);
+
+    // Moving focus to the far end (x = 1380) culls probe_0, activates probe_69, and triggers a full trace.
+    f.counts[3]=3;
+    transport.update(&q,&mut f,vec3(1380.,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(f.reflection_counts[2],expected_cap as u32*6*side*side);
+    assert_eq!(f.reflection_counts[3],0);
+    let far_ids:Vec<&str>=transport.probes.iter().map(|p|p.id.as_str()).collect();
+    assert!(far_ids.contains(&"probe_69")&&!far_ids.contains(&"probe_0"));
+
+    // Real GPU verification: write a distinct color into cubemap slice (probe 35, face +X) via the
+    // D2Array storage view and sample it back via the hardware texture_cube_array view.
+    let probe_idx=35u32.min(expected_cap as u32 - 1);
+    let shader_src=format!(r#"
+@group(0) @binding(0) var dst_arr: texture_storage_2d_array<rgba16float, write>;
+@compute @workgroup_size(1) fn write_probe() {{
+    for (var y = 0i; y < {side}i; y++) {{
+        for (var x = 0i; x < {side}i; x++) {{
+            textureStore(dst_arr, vec2i(x, y), {layer}i, vec4f(0.25, 0.5, 0.75, 1.0));
+        }}
+    }}
+}}
+@group(0) @binding(0) var src_cube: texture_cube_array<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<storage, read_write> out_color: vec4f;
+@compute @workgroup_size(1) fn read_probe() {{
+    out_color = textureSampleLevel(src_cube, samp, vec3f(1.0, 0.0, 0.0), {probe_idx}i, 0.0);
+}}
+"#, layer = probe_idx * 6);
+    let module=d.create_shader_module(w::ShaderModuleDescriptor{
+        label:Some("cube_array_roundtrip"),
+        source:w::ShaderSource::Wgsl(shader_src.into()),
+    });
+    let write_pipe=d.create_compute_pipeline(&w::ComputePipelineDescriptor{
+        label:Some("write_probe"),layout:None,module:&module,entry_point:Some("write_probe"),
+        compilation_options:Default::default(),cache:None,
+    });
+    let read_pipe=d.create_compute_pipeline(&w::ComputePipelineDescriptor{
+        label:Some("read_probe"),layout:None,module:&module,entry_point:Some("read_probe"),
+        compilation_options:Default::default(),cache:None,
+    });
+    let sampler=d.create_sampler(&crate::gpu::tile_sampler());
+    let out_buf=empty(&d,"cube_out",B::STORAGE|B::COPY_SRC,16);
+    let readback=empty(&d,"cube_readback",B::MAP_READ|B::COPY_DST,16);
+    let write_bg=group(&d,&write_pipe,&[tex(0,&transport.reflection_write)]);
+    let read_bg=group(&d,&read_pipe,&[tex(0,&transport.reflection_map.view),sample(1,&sampler),buf(2,&out_buf)]);
+    let mut enc=d.create_command_encoder(&Default::default());
+    {
+        let mut pass=enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&write_pipe);pass.set_bind_group(0,&write_bg,&[]);pass.dispatch_workgroups(1,1,1);
+    }
+    {
+        let mut pass=enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&read_pipe);pass.set_bind_group(0,&read_bg,&[]);pass.dispatch_workgroups(1,1,1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf,0,&readback,0,16);
+    q.submit([enc.finish()]);
+    let slice=readback.slice(..);
+    let done=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag=done.clone();
+    slice.map_async(w::MapMode::Read,move|r|{r.unwrap();flag.store(true,std::sync::atomic::Ordering::SeqCst);});
+    while !done.load(std::sync::atomic::Ordering::SeqCst){let _=d.poll(w::PollType::Poll);std::thread::yield_now();}
+    let data=slice.get_mapped_range().unwrap();
+    let rgba:&[f32]=bytemuck::cast_slice(&data);
+    assert!((rgba[0]-0.25).abs()<1e-2&&(rgba[1]-0.5).abs()<1e-2&&(rgba[2]-0.75).abs()<1e-2&&(rgba[3]-1.0).abs()<1e-2,"unexpected cubemap array sample: {rgba:?}");
  }
 }

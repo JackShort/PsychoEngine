@@ -147,11 +147,13 @@ impl SoundProbe {
             let Ok(e) = serde_json::from_value::<audio::Trigger>(row["packet"].clone()) else {
                 continue;
             };
-            let at = row["tick"].as_u64().unwrap_or(u64::from(tick)) as u32;
-            let sample = at.saturating_mul(audio::TICK).saturating_add(e.offset_samples);
+            let at = row["tick"].as_u64().unwrap_or(u64::from(tick));
+            let sample = at
+                .saturating_mul(u64::from(audio::TICK))
+                .saturating_add(u64::from(e.offset_samples));
             self.probe.observe(&self.bank, row["voice"].as_str(), &e, sample);
         }
-        let now = tick.saturating_mul(audio::TICK);
+        let now = u64::from(tick).saturating_mul(u64::from(audio::TICK));
         if let (Some(play), Some(stage)) = (state.host(), game.run.nav.stage.as_ref()) {
             self.probe.tick(now, [x, y, z], &play.physics, &stage.terrain).map_err(err)?;
         }

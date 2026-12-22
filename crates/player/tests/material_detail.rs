@@ -46,7 +46,7 @@ fn virtual_tiles_add_only_their_own_bindings_to_material_readers() {
             ]
             .join("\n");
             let module = naga::front::wgsl::parse_str(&src).unwrap();
-            let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+            let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
                 .validate(&module)
                 .unwrap();
             used(&module, &info)
@@ -92,7 +92,7 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
         .join("\n");
         let module = naga::front::wgsl::parse_str(&src).unwrap();
         check_pairs(&module, enabled);
-        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
             .validate(&module)
             .unwrap();
         let mut counts = std::collections::BTreeMap::new();
@@ -198,7 +198,7 @@ fn rtt_adds_bindings_52_and_53_only_to_forward_shading_entries() {
             .join("\n");
             let module = naga::front::wgsl::parse_str(&src).unwrap();
             check_pairs(&module, detail_on);
-            let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+            let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
                 .validate(&module)
                 .unwrap();
             used(&module, &info)

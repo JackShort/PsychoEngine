@@ -24,7 +24,7 @@ fn block(b: &naga::Block, level: usize) -> Result<u32> {
 }
 fn compile(source: &str) -> Result<naga::Module> {
     let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
+    Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
         .validate(&module)
         .map_err(|e| e.emit_to_string(source))?;
     Ok(module)

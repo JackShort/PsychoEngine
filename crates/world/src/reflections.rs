@@ -4,7 +4,10 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const MAX_PROBES: usize = 4;
+/// Maximum simultaneous active GPU reflection probes in the hardware cubemap array.
+/// Scenes may place any number of probes; the renderer selects the nearest active set
+/// bounded by `min(MAX_PROBES, device.limits().max_texture_array_layers / 6)`.
+pub const MAX_PROBES: usize = 64;
 pub const fn resolution(compact: bool) -> u32 {
     if compact { 8 } else { 18 }
 }
@@ -87,6 +90,42 @@ pub fn validate(probes: &[ReflectionProbe]) -> Result<(), String> {
     Ok(())
 }
 
+/// Select up to `limit` highest-priority reflection probes for the given `focus` point.
+/// Probes containing `focus` rank first (by highest influence, then smallest box volume
+/// so inner rooms beat outer halls), followed by nearest AABB distance. Returned indices
+/// are sorted in scene order so slot order stays deterministic.
+pub fn select_nearest(probes: &[ReflectionProbe], focus: Vec3, limit: usize) -> Vec<usize> {
+    if limit == 0 || probes.is_empty() {
+        return Vec::new();
+    }
+    if probes.len() <= limit {
+        return (0..probes.len()).collect();
+    }
+    let mut ranked: Vec<(usize, f32, f32, f32)> = probes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let extent = Vec3::from(p.half_extents);
+            let outside = ((focus - Vec3::from(p.center)).abs() - extent).max(Vec3::ZERO);
+            let dist2 = outside.length_squared();
+            let influence = if dist2 == 0. { p.influence(focus) } else { 0. };
+            let volume = extent.x * extent.y * extent.z;
+            (i, dist2, influence, volume)
+        })
+        .collect();
+    let cmp = |a: &(usize, f32, f32, f32), b: &(usize, f32, f32, f32)| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.3.total_cmp(&b.3))
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    ranked.select_nth_unstable_by(limit, cmp);
+    ranked.truncate(limit);
+    let mut out: Vec<usize> = ranked.into_iter().map(|r| r.0).collect();
+    out.sort_unstable();
+    out
+}
+
 /// Returned weights include both the boundary and roughness fade. A missed
 /// ray on the GPU returns its share to the distant environment.
 pub fn weights(probes: &[ReflectionProbe], position: Vec3, roughness: f32) -> Vec<f32> {
@@ -144,5 +183,33 @@ mod tests {
         assert_eq!(weights(&p, c, 0.8), vec![0., 0.]);
         assert_eq!(weights(&p, c + Vec3::X * 1.75, 0.), vec![0.5, 0.125]);
         assert_eq!(weights(&p, c - Vec3::X * 2., 0.), vec![0., 0.]);
+    }
+    #[test]
+    fn select_nearest_prioritizes_containing_and_closest_probes() {
+        assert_eq!(MAX_PROBES, 64);
+        let mut probes = Vec::new();
+        for i in 0..80 {
+            probes.push(ReflectionProbe {
+                id: format!("p{i}"),
+                center: [i as f32 * 20., 2., 0.],
+                half_extents: [6., 4., 6.],
+                capture: None,
+                fade: None,
+                strength: 1.,
+            });
+        }
+        // Add a large outer hall and a smaller inner room both enclosing x = 1400.
+        probes[70].half_extents = [30., 10., 30.];
+        probes[71].center = [1400., 2., 0.];
+        probes[71].half_extents = [3., 3., 3.];
+        // Focus at x = 1400 should pick the 64 closest probes (upper range), including both 70 & 71,
+        // while culling the distant probes near x = 0.
+        let active = select_nearest(&probes, Vec3::new(1400., 2., 0.), MAX_PROBES);
+        assert_eq!(active.len(), MAX_PROBES);
+        assert!(active.windows(2).all(|w| w[0] < w[1]), "active slots must stay in scene order");
+        assert!(active.contains(&70) && active.contains(&71));
+        assert!(!active.contains(&0));
+        // With a tight limit of 1, the smaller inner room probe (71) beats the outer hall (70).
+        assert_eq!(select_nearest(&probes, Vec3::new(1400., 2., 0.), 1), vec![71]);
     }
 }

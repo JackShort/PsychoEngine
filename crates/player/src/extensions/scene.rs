@@ -292,7 +292,7 @@ mod tests {
     fn valid(code: &str) {
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let module = naga::front::wgsl::parse_str(code).unwrap_or_else(|e| panic!("{}", e.emit_to_string(code)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
+        Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(code)));
     }
@@ -452,7 +452,7 @@ mod tests {
                 let src = super::super::graphics::forward(None, true, demand.feedback, rtt);
                 let linked = crate::gpu::shader_source::link(&demand.link(src), true);
                 let module = naga::front::wgsl::parse_str(&linked).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
-                Validator::new(ValidationFlags::all(), Capabilities::empty())
+                Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
                     .validate(&module)
                     .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
 

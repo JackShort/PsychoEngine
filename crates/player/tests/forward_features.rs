@@ -20,7 +20,7 @@ fn fragment_overrides_preserve_resource_layouts() {
         include_str!("../src/shaders/main.wgsl"),
     ].concat();
     let module = naga::front::wgsl::parse_str(&source).unwrap();
-    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+    let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
         .validate(&module)
         .unwrap();
     for entry in ["surface", "model_surface", "deep_surface", "vis_resolve", "transparent"] {

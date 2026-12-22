@@ -110,12 +110,12 @@ struct Glide {
     from: Head,
     to: Head,
     turn: u64,
-    span: u32,
+    span: u64,
 }
 impl Glide {
     fn at(&self, sample: u64) -> Head {
         let elapsed = sample.saturating_sub(self.turn);
-        if elapsed >= u64::from(self.span) {
+        if elapsed >= self.span {
             self.to
         } else {
             self.from.lerp(&self.to, elapsed as f32 / self.span as f32)
@@ -535,7 +535,7 @@ impl Stream {
                 }
                 None => {
                     let from = self.head.at(now);
-                    let gap = self.heard.map_or(0, |t| now - t).min(u64::from(RATE / 10)) as u32;
+                    let gap = self.heard.map_or(0, |t| now - t).min(u64::from(RATE / 10));
                     let mut to = key.still();
                     if key.cut || gap == 0 {
                         Glide { from: to, to, turn: now, span: 0 }

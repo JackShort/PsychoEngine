@@ -19,7 +19,7 @@ pub struct Trigger {
     pub id: Option<String>,
     pub cue: String,
     pub tick: Option<u32>,
-    pub sample: Option<u32>,
+    pub sample: Option<u64>,
     pub offset_samples: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
@@ -55,13 +55,13 @@ pub struct SourceWindow {
     pub rate: f64,
     #[serde(default, rename = "loop")]
     pub looping: bool,
-    pub until_sample: u32,
+    pub until_sample: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Listener {
-    pub sample: Option<u32>,
+    pub sample: Option<u64>,
     pub tick: Option<u32>,
     pub eye: [f32; 3],
     pub target: [f32; 3],
@@ -103,7 +103,7 @@ pub struct Request {
     pub events: Vec<Trigger>,
     pub listeners: Vec<Listener>,
     pub loops: bool,
-    pub loop_origin: u32,
+    pub loop_origin: u64,
     /// Replayed sample commands before loop_origin. Derived by the host from
     /// the recorded run, and excluded from the public mix request.
     #[serde(skip)]
@@ -135,8 +135,8 @@ pub struct Voice {
     pub id: String,
     pub cue: String,
     pub graph: String,
-    pub start: u32,
-    pub end: u32,
+    pub start: u64,
+    pub end: u64,
     pub bus: Bus,
     pub looping: bool,
     pub gain: f32,
@@ -155,7 +155,7 @@ pub struct Voice {
 pub struct Drop {
     pub id: String,
     pub cue: String,
-    pub sample: u32,
+    pub sample: u64,
     pub reason: &'static str,
     pub by: Option<String>,
 }
@@ -217,13 +217,12 @@ impl Mix {
     }
 }
 
-pub(in crate::audio) fn when(sample: Option<u32>, tick: Option<u32>) -> Result<u32> {
+pub(in crate::audio) fn when(sample: Option<u64>, tick: Option<u32>) -> Result<u64> {
     match (sample, tick) {
         (Some(_), Some(_)) => Err("choose either tick or sample".into()),
         (Some(n), _) => Ok(n),
-        (_, tick) => tick
-            .unwrap_or(0)
-            .checked_mul(TICK)
+        (_, tick) => u64::from(tick.unwrap_or(0))
+            .checked_mul(u64::from(TICK))
             .ok_or_else(|| "audio timestamp overflow".into()),
     }
 }
@@ -255,10 +254,10 @@ impl Trigger {
             return Err("continuous controls use sample/tick plus offsetSamples 0–799, without finite seek windows".into());
         }
         let sample = when(self.sample, self.tick)?
-            .checked_add(self.offset_samples)
+            .checked_add(u64::from(self.offset_samples))
             .ok_or("continuous clock overflow")?;
         Ok(Some(StreamEvent {
-            sample: sample.into(),
+            sample,
             instance: self.instance.clone(),
             cue: (!self.cue.is_empty()).then(|| self.cue.clone()),
             stop: self.stop.clone(),
@@ -289,7 +288,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             "render 1–{MAX_SAMPLES} sample frames including the optional offset"
         ));
     }
-    if u64::from(request.loop_origin) > u64::from(crate::MAX_PLAY_TICKS) * u64::from(TICK) {
+    if request.loop_origin > u64::from(crate::MAX_PLAY_TICKS) * u64::from(TICK) {
         return Err("loopOrigin exceeds the simulation clock".into());
     }
     bank.require_zone_irs()?;
@@ -321,7 +320,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     for row in &request.acoustics {
         if bank.has_streams() && !jobs.iter().any(|j| j.voice.id == row.voice) {
             live.push(StreamEvent {
-                sample: when(row.sample, row.tick)?.into(),
+                sample: when(row.sample, row.tick)?,
                 instance: Some(row.voice.clone()),
                 obstruction: Some(row.row()?),
                 diffraction: row.diffraction,
@@ -333,9 +332,12 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     let mut dsp = if !live.is_empty() || !request.stream_history.is_empty() {
         let mut stream = Stream::new(bank);
         if !request.stream_history.is_empty() {
-            stream.preroll(&request.stream_history, request.loop_origin.into())?;
+            stream.preroll(&request.stream_history, request.loop_origin)?;
             for e in &mut live {
-                e.sample += u64::from(request.loop_origin);
+                e.sample = e
+                    .sample
+                    .checked_add(request.loop_origin)
+                    .ok_or("continuous clock overflow")?;
             }
         }
         stream.schedule(&live)?;
@@ -352,14 +354,15 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     let mut duck = 1.;
     let mut i = 0;
     while i < stop {
-        while key + 1 < keys.len() && keys[key + 1].sample <= i {
+        let now = u64::from(i);
+        while key + 1 < keys.len() && keys[key + 1].sample <= now {
             key += 1
         }
         let left = &keys[key];
         let right = keys.get(key + 1).unwrap_or(left);
-        active.retain(|&j| jobs[j].voice.end > i);
-        while next < jobs.len() && jobs[next].voice.start <= i {
-            if jobs[next].voice.end > i {
+        active.retain(|&j| jobs[j].voice.end > now);
+        while next < jobs.len() && jobs[next].voice.start <= now {
+            if jobs[next].voice.end > now {
                 active.push(next)
             }
             next += 1;
@@ -369,19 +372,19 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
         // through this interval. No sorting or allocation in the sample loop.
         let mut end = stop;
         if key + 1 < keys.len() {
-            end = end.min(right.sample)
+            end = end.min(right.sample.min(u64::from(stop)) as u32)
         }
         if let Some(future) = jobs.get(next) {
-            end = end.min(future.voice.start)
+            end = end.min(future.voice.start.min(u64::from(stop)) as u32)
         }
         for &j in &active {
-            end = end.min(jobs[j].voice.end);
+            end = end.min(jobs[j].voice.end.min(u64::from(stop)) as u32);
             jobs[j].orient(left, right);
         }
         let ducking = active.iter().any(|&j| jobs[j].duck);
         let target = if ducking { bank.routing.duck } else { 1. };
         let speed = 1. / (1. + HZ * if ducking { 0.036 } else { 0.285 });
-        let span = right.sample - left.sample;
+        let span = right.sample.saturating_sub(left.sample);
         let reciprocal = if right.cut || span == 0 {
             0.
         } else {
@@ -389,8 +392,9 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
         };
         let gains = bank.routing.gains;
         while i < end {
+            let now = u64::from(i);
             let metered = i >= request.offset;
-            let a = i.saturating_sub(left.sample) as f32 * reciprocal;
+            let a = now.saturating_sub(left.sample) as f32 * reciprocal;
             let tension = lerp(left.tension, right.tension, a);
             // Voices of the 3D renderer bring their own room. They join the
             // buses after the listener's send so they are not sent twice.
@@ -398,11 +402,11 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             if let Some(rooms) = &mut rooms
                 && (i == 0 || i % BLOCK == 0)
             {
-                let next = (i / BLOCK + 1) * BLOCK;
-                rooms.retarget(&Key::at(&keys, next), next - i);
+                let next = u64::from((i / BLOCK + 1) * BLOCK);
+                rooms.retarget(&Key::at(&keys, next), (next - now) as u32);
             }
             let mut buses = if let Some(stream) = &mut dsp {
-                if i == left.sample {
+                if now == left.sample {
                     stream.listener(*left, keys.get(key + 1));
                 }
                 stream.frame_into(rooms.as_mut(), &mut placed)?
@@ -490,7 +494,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
         max_active,
         active_at_end: voices
             .iter()
-            .filter(|v| v.end > stop || v.looping && v.end == stop)
+            .filter(|v| v.end > u64::from(stop) || v.looping && v.end == u64::from(stop))
             .count(),
         peak: levels.peak,
         rms: levels.rms,
@@ -544,7 +548,7 @@ mod continuous_tests {
 
         // Reconstruct starts and automation from the replay before the requested
         // origin. Position in source samples, feedback and fade must all match.
-        request.loop_origin = request.offset;
+        request.loop_origin = u64::from(request.offset);
         request.offset = 0;
         let mut tail = request.events.pop().unwrap();
         tail.sample = Some(5000 - request.loop_origin);
@@ -558,5 +562,61 @@ mod continuous_tests {
         request.events.push(tail);
         let cropped = render(&mut bank, &request).unwrap();
         assert_eq!(cropped.frames, stem.frames);
+    }
+
+    #[test]
+    fn mix_and_resampled_loops_operate_past_u32_sample_boundary() {
+        // 6,000,000 ticks (~27.78 hours) -> 4,800,000,000 samples (> u32::MAX = 4,294,967,295).
+        let long_tick: u32 = 6_000_000;
+        assert!(long_tick <= crate::MAX_PLAY_TICKS);
+        let loop_origin: u64 = u64::from(long_tick) * u64::from(TICK);
+        assert!(loop_origin > u64::from(u32::MAX));
+
+        let audio = json!({
+            "graphs": {
+                "bed_exact": {"duration": 0.25, "nodes": [{"type": "oscillator", "id": "o", "hz": 220}]},
+                "bed_pitched": {"duration": 0.25, "nodes": [{"type": "oscillator", "id": "o", "hz": 220}]},
+                "drone": {"continuous": true, "nodes": [{"type": "oscillator", "id": "o", "hz": 110}]}
+            },
+            "music": {"graph": "bed_exact", "gain": 0.4},
+            "ambient": [{"graph": "bed_pitched", "pitch": 1.25, "gain": 0.3}]
+        });
+        let mut bank = Bank::compile(&audio).unwrap();
+        let mut request: Request = serde_json::from_value(json!({
+            "samples": 2400,
+            "loopOrigin": loop_origin,
+            "events": [
+                {"tick": 1, "cue": "drone", "instance": "d", "bus": "effects"},
+                {"tick": 2, "stop": "d"}
+            ]
+        }))
+        .unwrap();
+        // Preroll a historical continuous stream event right before loop_origin (> u32::MAX).
+        let pre: Trigger = serde_json::from_value(json!({
+            "sample": loop_origin - 1600,
+            "cue": "drone",
+            "instance": "hist",
+            "bus": "ambient"
+        }))
+        .unwrap();
+        request.stream_history.push(pre.stream_event(&bank).unwrap().unwrap());
+        let mix = render(&mut bank, &request).unwrap();
+        assert_eq!(mix.frames.len(), 2400);
+        assert!(mix.report.rms > 0.05 && mix.report.peak.is_finite());
+        // Verify exact period equivalence for an integer-period multiple past u32::MAX.
+        let mut zero_req = request.clone();
+        zero_req.loop_origin = 0;
+        zero_req.stream_history.clear();
+        zero_req.events.clear();
+        let ref_mix = render(&mut bank, &zero_req).unwrap();
+        let period_samples: u64 = 12_000; // 0.25 s at 48 kHz
+        // Pick a multiple of 4 * 12,000 above u32::MAX so both pitch=1.0 and pitch=1.25 align exactly.
+        let aligned_origin = ((u64::from(u32::MAX) / (period_samples * 4)) + 2) * period_samples * 4;
+        assert!(aligned_origin > u64::from(u32::MAX));
+        zero_req.loop_origin = aligned_origin;
+        let shifted = render(&mut bank, &zero_req).unwrap();
+        for (a, b) in ref_mix.frames.iter().zip(&shifted.frames) {
+            assert!((*a - *b).length() < 1e-4, "drift past u32::MAX: {a:?} vs {b:?}");
+        }
     }
 }

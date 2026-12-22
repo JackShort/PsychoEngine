@@ -24,7 +24,7 @@ fn validate_shaders() {
         let code = shader_source::link(&src, matches!(file, "main" | "probes"));
         let module = naga::front::wgsl::parse_str(&code)
             .unwrap_or_else(|e| panic!("{file}\n{}", e.emit_to_string(&code)));
-        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES);
         validator
             .validate(&module)
             .unwrap_or_else(|e| panic!("{file}\n{}\n{e:?}", e.emit_to_string(&code)));
