@@ -125,6 +125,8 @@ interface EmitterSimulation {
   velocity?:Vec3, spread?:Vec3, volume?:Vec3, acceleration?:Vec3,
   drag?:number, wind?:number, rain?:number, radius?:Vec2, opacity?:number, spin?:number, aspect?:number,
   collision?:EmitterCollision,
+  /** Light every sprite, including ribbon trails and subEmitter bursts, with the scene's sun, sky and lamps instead of its own brightness. Default false. */
+  sceneLight?:boolean,
   gpuSim?:boolean, turbulence?:EmitterTurbulence, collideScene?:EmitterSceneCollision,
   attractor?:EmitterAttractor, ribbon?:EmitterRibbon, subEmitter?:EmitterSubEmitter
 }

@@ -6,6 +6,19 @@ struct Sprite {pos:vec4f, color:vec4f, shape:vec4f}
 @group(0) @binding(2) var opaque:texture_depth_2d;
 @group(0) @binding(3) var grain:texture_2d<f32>;
 @group(0) @binding(4) var tile:sampler;
+// Added to a sprite type whose emitter sets `sceneLight`. The sprite keeps its shape
+// and takes the response of lit dust, and lamps, in place of its own brightness.
+const SCENE_LIT:u32=8u;
+// Light a small matte body scatters to the eye: forward of the sun more than back.
+fn dust_response(p:vec3f,wi:vec3f)->f32{
+    let scatter=sat(.35+dot((p-f.eye.xyz)/max(.01,length(p-f.eye.xyz)),wi)*.68);
+    return .212+.32*scatter*scatter;
+}
+fn dust_light(p:vec3f)->vec3f{
+    return sky_light(vec3f(0.,1.,0.))*.67+sunlight()*dust_response(p,f.sun.xyz);
+}
+// shader_source::scene_lit_particles links particle_lamps.wgsl in place of this line.
+fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}
 struct Billboard{
     @builtin(position) pos:vec4f,
     @location(0) local:vec2f,
@@ -16,7 +29,7 @@ struct Billboard{
 @vertex fn particle(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Billboard{
     let corners=array<vec2f,6>(vec2f(-1.,-1.),vec2f(1.,-1.),vec2f(-1.,1.),
                                vec2f(-1.,1.),vec2f(1.,-1.),vec2f(1.,1.));
-    let a=batch[i];let type_id=u32(a.shape.x);
+    let a=batch[i];let lit=u32(a.shape.x)>=SCENE_LIT;let type_id=u32(a.shape.x)%SCENE_LIT;
     let t=corners[v];
     let radius=a.pos.w;
     var out:Billboard;
@@ -52,7 +65,8 @@ struct Billboard{
         let d=length(a.pos.xyz-f.eye.xyz);
         let incident=dot((a.pos.xyz-f.eye.xyz)/max(.01,d),f.sun.xyz);
         let scatter=sat(.35+incident*.68);
-        if type_id==7u{
+        if lit{color*=dust_light(endpoint)+dust_lamps(endpoint);}
+        else if type_id==7u{
             color*=4.5+scatter*2.5;
         }else{
             color*=sky_light(vec3f(0.,1.,0.))*.55+sunlight()*(.35+.45*scatter)+vec3f(.65);
@@ -67,9 +81,9 @@ struct Billboard{
         let d=length(a.pos.xyz-f.eye.xyz);
         let incident=dot((a.pos.xyz-f.eye.xyz)/max(.01,d),f.sun.xyz);
         let scatter=sat(.35+incident*.68);
-        if type_id==0u{
-            color*=sky_light(vec3f(0.,1.,0.))*.67+sunlight()*(.212+.32*scatter*scatter);
-        }else if type_id==3u{color*=6.;}
+        if lit{color*=dust_light(a.pos.xyz)+dust_lamps(a.pos.xyz);}
+        else if type_id==0u{color*=dust_light(a.pos.xyz);}
+        else if type_id==3u{color*=6.;}
         else if type_id==2u{color*=.45+scatter*3.;}
     }
     out.local=t;out.origin=a.pos;out.rgba=vec4f(color,a.color.w);out.form=a.shape;
@@ -79,7 +93,8 @@ struct Billboard{
     let depth=textureLoad(opaque,vec2i(v.pos.xy),0);
     let t=v.local;
     let q=dot(t,t);
-    let kind=u32(v.form.x);
+    let lit=u32(v.form.x)>=SCENE_LIT;
+    let kind=u32(v.form.x)%SCENE_LIT;
     let seed=v.form.z;
     var a=v.rgba.a;
     var c=v.rgba.rgb;
@@ -114,13 +129,13 @@ struct Billboard{
             // Connected ribbon segment: smooth anti-aliased cross-section, seamless along t.y.
             let across=1.-smoothstep(.15,1.,abs(t.x));
             a*=across*across;
-            c*=1.+.6*exp(-3.5*t.x*t.x);
+            if !lit{c*=1.+.6*exp(-3.5*t.x*t.x);}
         }else if kind==7u{
             // Velocity-stretched spark: hot core + smooth tapered streak along t.y.
             let across=1.-smoothstep(.05,1.,abs(t.x));
             let along=1.-smoothstep(.35,1.,abs(t.y));
             a*=across*across*along;
-            c*=1.+1.5*exp(-4.*t.x*t.x);
+            if !lit{c*=1.+1.5*exp(-4.*t.x*t.x);}
         }else{
             a*=exp(-3.6*q)*sat(1.-q);
         }

@@ -1243,7 +1243,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             let sprites = r.fx.count + r.fx.simulation.count;
             if sprites > 0 {
-                pass.set_pipeline(&p.dust);
+                pass.set_pipeline(p.particles(&self.device, r));
                 pass.set_bind_group(0, &slot.dust, &[]);
                 pass.draw(0..6, 0..sprites);
             }

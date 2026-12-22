@@ -105,6 +105,18 @@ Existing emitters stay on the stateless analytic `emit_particles` kernel unless 
 | `ribbon` | Velocity-stretched sparks (`segments: 1`) or connected multi-segment 3D world-space ribbons (`segments: 2..16`, `width`, `stretch`) rendered in the shared `particles.wgsl` pass. |
 | `subEmitter` | Secondary impact bursts (`burstCount`, `spread`, `speed`, `color`, `lifetime`, `radius`, `onCollision`, `onWater`) allocated via an atomic sub-spawn ring cursor on collision or water entry. |
 
+Sparks and ribbons have their own brightness, so they glow in the dark. For blood, soil or debris set `sceneLight: true` in the emitter's `simulation`. It works on both kinds of emitter, analytic and stateful, and covers every sprite the emitter draws: billboards, ribbons of any length and `subEmitter` bursts. They then return the sun, sky and lamps as plain dust returns the sun and sky, and lose the hot core.
+
+```js
+simulation: {sceneLight: true, ribbon: {segments: 1}, subEmitter: {color: "#5a0a0c"}}
+```
+
+- `color`, and an actor's `tint` and `emission`, still multiply the result. Leave `emission` at 1. Do not dim it by hand for the night.
+- Without the glow, a thin streak's soft edge shows and it looks slimmer by day. Set `ribbon.width`, a half-width in metres, above the particle radius if it is hard to see.
+- Lamps cast shadows on these particles, from their shadow map or the box proxies. The sun does not, as for all dust.
+- Without the setting nothing changes. `dust`, `smoke` and `mist` keep taking the sun and sky but no lamps.
+- A scene with such an emitter draws all its particles through a second pipeline that also reads the lamps. Other scenes do not build it.
+
 Births follow the emitter's rate and the time elapsed, however long it was idle first. A short pulse gives the same number of particles at any presentation rate, up to `capacity`. Beyond that, births are thinned evenly over a lifetime. With `space: "world"`, births come from the simulated emission trail, as they do for an analytic world emitter. A pulse that rises and falls between two presented frames is kept. Position, orientation, color and opacity are taken at each birth, and the orientation turns `velocity`, `spread` and `volume`. `acceleration` stays in world axes. Turning the emitter or cutting its rate leaves live particles alone.
 
 With the default `space: "local"`, `velocity`, `spread` and `volume` stay in world axes, again as in the analytic path. Use `space: "world"` for a directional effect on an actor that turns. Use it for short pulses too: below 30 presented frames per second a local emitter can miss a one-tick pulse, because it sees only the two latest ticks of each frame.

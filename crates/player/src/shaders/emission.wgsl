@@ -34,7 +34,7 @@ struct Statistics {
     reserved:atomic<u32>,
 }
 struct SimEmitter {
-    slot_info: vec4u,     // x = first primary slot, y = capacity, z = seed, w = sprite kind
+    slot_info: vec4u,     // x = first primary slot, y = capacity, z = seed, w = sprite kind (+ SCENE_LIT)
     ribbon_info: vec4u,   // x = ribbon segments (0=billboard, 1=spark, 2..16=ribbon), y = first sprite offset, z = first trail slot, w = flags
     origin_life: vec4f,   // xyz = world origin, w = lifetime
     air: vec4f,           // x = drag, y = wind multiplier, zw = reserved
@@ -80,6 +80,7 @@ const SIM_FLAG_ATTR_LOCAL: u32 = 16u;
 const SIM_FLAG_SUB_COLLISION: u32 = 32u;
 const SIM_FLAG_SUB_WATER: u32 = 64u;
 const SIM_FLAG_FLOOR: u32 = 128u;
+const SCENE_LIT: u32 = 8u; // particles.wgsl: added to a sprite type lit by the scene
 const PARTICLE_SUB_BIT: u32 = 0x80000000u;
 const PARTICLE_FLAG_SUBMERGED: u32 = 1u;
 const PARTICLE_FLAG_BORN: u32 = 2u; // written by the CPU at birth, cleared by its first step
@@ -505,6 +506,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
     let em_idx=min((st.state_meta.x&(~PARTICLE_SUB_BIT)),max(sim_params.offsets.y,1u)-1u);
     let em=sim_emitters[em_idx];
     let flags=em.ribbon_info.w;
+    let lit=f32(em.slot_info.w&SCENE_LIT);
     let prev_p=st.pos_age.xyz;
     var vel=st.vel_life.xyz+em.accel_rain.xyz*dt;
     if em.air.x>0.{
@@ -546,10 +548,10 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
     // Emit velocity-stretched spark for energetic sub-particles, or ember billboard.
     let seg_half=vel*(min(dt,.033)*.55);
     if length(seg_half)>r*.5{
-        sprites[sprite_dst]=Simulated(vec4f(pos-seg_half,r),vec4f(st.color_alpha.rgb,alpha),vec4f(7.,seg_half.x,seg_half.y,seg_half.z));
+        sprites[sprite_dst]=Simulated(vec4f(pos-seg_half,r),vec4f(st.color_alpha.rgb,alpha),vec4f(7.+lit,seg_half.x,seg_half.y,seg_half.z));
     }else{
         let rand=f32(roll_id(st.state_meta.y)>>8u)/16777216.;
-        sprites[sprite_dst]=Simulated(vec4f(pos,r),vec4f(st.color_alpha.rgb,alpha),vec4f(3.,rand*TAU,rand,1.));
+        sprites[sprite_dst]=Simulated(vec4f(pos,r),vec4f(st.color_alpha.rgb,alpha),vec4f(3.+lit,rand*TAU,rand,1.));
     }
 }
 
@@ -564,6 +566,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let em=sim_emitters[em_idx];
     let local_slot=pid-em.slot_info.x;
     let flags=em.ribbon_info.w;
+    let lit=f32(em.slot_info.w&SCENE_LIT);
     let enabled=(flags&SIM_FLAG_ENABLED)!=0u;
     let ribbon_segs=em.ribbon_info.x;
     let stride_sprites=max(1u,ribbon_segs);
@@ -700,7 +703,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
                 sprites[spr_idx]=Simulated(
                     vec4f(s_pos,sub_r),
                     vec4f(em.sub_color.rgb,1.),
-                    vec4f(7.,seg_h.x,seg_h.y,seg_h.z),
+                    vec4f(7.+lit,seg_h.x,seg_h.y,seg_h.z),
                 );
             }
         }
@@ -745,7 +748,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
                 sprites[sprite_base+k]=Simulated(
                     vec4f(mid,seg_w),
                     vec4f(st.color_alpha.rgb,seg_a),
-                    vec4f(6.,half_d.x,half_d.y,half_d.z),
+                    vec4f(6.+lit,half_d.x,half_d.y,half_d.z),
                 );
                 any_vis=true;
             }else{
@@ -770,7 +773,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
         sprites[sprite_base]=Simulated(
             vec4f(mid,eff_width),
             vec4f(st.color_alpha.rgb,opacity),
-            vec4f(7.,half_d.x,half_d.y,half_d.z),
+            vec4f(7.+lit,half_d.x,half_d.y,half_d.z),
         );
         return;
     }

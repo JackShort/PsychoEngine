@@ -24,6 +24,8 @@ const SIM_FLAG_FLOOR: u32 = 128;
 
 /// Marks a state slot the CPU filled with a birth. Mirrors `PARTICLE_FLAG_BORN`.
 const PARTICLE_FLAG_BORN: u32 = 2;
+/// Added to the sprite type of an emitter lit by the scene. Mirrors `SCENE_LIT`.
+const SCENE_LIT: u32 = 8;
 /// Longest step the stateful kernel takes, in seconds.
 const MAX_STEP: f32 = 0.05;
 /// The web clock falls back by the unspent fraction of a tick on pause. That is not a rewind.
@@ -32,6 +34,15 @@ const PAUSE_SLIP: f32 = 1.01 / world::HZ as f32;
 const STATS_BYTES: u64 = 32;
 const STATS_PER_FRAME_CLEAR_BYTES: u64 = 24;
 const MAX_SUB_POOL: u32 = 4096;
+
+fn sprite_kind(source: &world::Emitter, config: &world::particles::Config) -> u32 {
+    let kind = match source.kind.as_str() {
+        "motes" => 2,
+        "embers" => 3,
+        _ => 0,
+    };
+    kind | if config.scene_light { SCENE_LIT } else { 0 }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -406,6 +417,8 @@ pub(super) struct Simulation {
     frame_seq: u32,
     pub capacity: u32,
     pub count: u32,
+    /// An emitter takes the scene's light, so the draw needs the lamps.
+    pub scene_lit: bool,
     limits: world::ResolvedParticleBudgets,
     adapter_clamped: bool,
     seconds: f32,
@@ -520,6 +533,10 @@ impl Simulation {
             }
         }
 
+        let scene_lit = sites
+            .iter()
+            .chain(stateful_sites.iter().map(|s| &s.site))
+            .any(|s| s.source.simulation.as_ref().is_some_and(|c| c.scene_light));
         let sub_offset = primary_slots;
         let sub_capacity = sub_demand;
         let ribbon_history_offset = sub_offset.saturating_add(sub_capacity);
@@ -615,6 +632,7 @@ impl Simulation {
             frame_seq: 0,
             capacity,
             count: 0,
+            scene_lit,
             limits,
             adapter_clamped,
             seconds: 0.,
@@ -782,11 +800,7 @@ impl Simulation {
                 }
                 (w, [0, 0, 0, 0])
             };
-            let kind = match site.source.kind.as_str() {
-                "motes" => 2,
-                "embers" => 3,
-                _ => 0,
-            };
+            let kind = sprite_kind(&site.source, c);
             let floor = c.collision.as_ref().and_then(|v| v.floor);
             let water = c.collision.as_ref().is_some_and(|v| v.extinguish_in_water);
             let bounce = if floor.is_some() {
@@ -996,11 +1010,7 @@ impl Simulation {
                     dropped: births.dropped,
                     ..c.window(s.site.source.rate, f64::from(now))
                 };
-                let kind = match s.site.source.kind.as_str() {
-                    "motes" => 2u32,
-                    "embers" => 3u32,
-                    _ => 0u32,
-                };
+                let kind = sprite_kind(&s.site.source, c);
                 let mut flags = 0u32;
                 if s.site.enabled {
                     flags |= SIM_FLAG_ENABLED;

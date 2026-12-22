@@ -189,6 +189,10 @@ pub struct Config {
     pub spin: f32,
     pub aspect: f32,
     pub collision: Option<Collision>,
+    /// Light every sprite of this emitter, trails and collision bursts included, with the
+    /// scene's sun, sky and lamps instead of its kind's own brightness.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scene_light: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub gpu_sim: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +233,7 @@ impl Default for Config {
             spin: 0.3,
             aspect: 1.,
             collision: None,
+            scene_light: false,
             gpu_sim: false,
             turbulence: None,
             collide_scene: None,
@@ -1229,6 +1234,7 @@ mod tests {
         let val = serde_json::to_value(&def).unwrap();
         let obj = val.as_object().unwrap();
         for absent in [
+            "sceneLight",
             "gpuSim",
             "turbulence",
             "collideScene",
@@ -1247,6 +1253,7 @@ mod tests {
             "capacity": 512,
             "lifetime": 2.5,
             "acceleration": [0.0, -9.81, 0.0],
+            "sceneLight": true,
             "gpuSim": true,
             "turbulence": {"strength": 4.0, "frequency": 1.2, "scrollSpeed": 1.5},
             "collideScene": {"enabled": true, "friction": 0.3, "restitution": 0.65, "depthBuffer": true, "radiusScale": 1.2},

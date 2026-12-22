@@ -136,6 +136,11 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
         &linked_global(&[world::water::WGSL, include_str!("../src/shaders/emission.wgsl")].join("\n")),
     ));
     out.extend(survey("particles", &linked_global(include_str!("../src/shaders/particles.wgsl"))));
+    // A scene with a `sceneLight` emitter (shader_source::scene_lit_particles).
+    let no_lamps = "fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}";
+    let particles = include_str!("../src/shaders/particles.wgsl");
+    assert_eq!(particles.matches(no_lamps).count(), 1);
+    out.extend(survey("particles+lamps", &lit(&particles.replace(no_lamps, include_str!("../src/shaders/particle_lamps.wgsl")))));
     out.extend(survey("sim_xpbd", include_str!("../src/shaders/sim_xpbd.wgsl")));
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
     out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));

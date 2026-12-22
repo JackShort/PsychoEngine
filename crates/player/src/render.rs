@@ -197,7 +197,10 @@ struct Programs{
     medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,simulate_stateful:crate::emission::StatefulPipelines,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
+    dust:RenderPipeline,
+    /// The same pass with lamps, built for the first scene that lights particles.
+    dust_lit:std::sync::OnceLock<RenderPipeline>,
+    compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
@@ -222,12 +225,23 @@ impl Programs{
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
-       dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
+       dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),dust_lit:Default::default(),
        compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
     }
+ }
+}
+
+impl Programs{
+ /// The particle pass for a scene. Its bind group comes from Targets::dust_group.
+ fn particles(&self,d:&Device,r:&Persistent)->&RenderPipeline{
+    if !r.fx.simulation.scene_lit{return &self.dust}
+    self.dust_lit.get_or_init(||{
+        let module=d.create_shader_module(w::ShaderModuleDescriptor{label:Some("scene-lit particles"),source:w::ShaderSource::Wgsl(shader_source::scene_lit_particles().into())});
+        raster(d,&module,"particle",Some("dust"),&[HDR],false)
+    })
  }
 }
 
@@ -435,7 +449,12 @@ impl Targets{
     ]))
  }
  pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image)->BindGroup{
-    group(d,&p.dust,&[buf(0,&r.uniform),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,r.dome.reflection_view(r.clouds.sky_coupled())),sample(23,&p.tile)])
+    let mut list=vec![buf(0,&r.uniform),buf(1,&r.fx.buffer),tex(2,&depth.view),tex(3,&r.noise),sample(4,&p.tile),tex(22,r.dome.reflection_view(r.clouds.sky_coupled())),sample(23,&p.tile)];
+    if r.fx.simulation.scene_lit{
+        list.extend([buf(13,&r.transport.acceleration),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
+            tex(33,&r.local.image.view),sample(34,&p.shadow_filter),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables)]);
+    }
+    group(d,p.particles(d,r),&list)
  }
  pub(super) fn vis_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&Image,gbuf1:&Image)->Option<[BindGroup;2]>{
     let (programs,models)=p.visuals.as_ref().zip(r.world.visuals.as_ref())?;
@@ -2160,7 +2179,7 @@ impl Renderer{
             pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.set_bind_group(1,&v.compose_indirect,&[]);pass.draw(0..3,0..1);
             let sprites=r.fx.count+r.fx.simulation.count;
             if sprites>0{
-                pass.set_pipeline(&p.dust);pass.set_bind_group(0,&v.dust,&[]);pass.draw(0..6,0..sprites);
+                pass.set_pipeline(p.particles(&self.device,r));pass.set_bind_group(0,&v.dust,&[]);pass.draw(0..6,0..sprites);
             }
         }
         self.record_viewmodel(e,i,&v.water.view,false);

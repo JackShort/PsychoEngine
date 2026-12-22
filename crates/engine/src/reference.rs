@@ -200,7 +200,9 @@ pub fn component(name:&str)->Result<Value>{
                 "drag":range(0.,20.,"horizontal damping per second"),"wind":range(-10.,10.,"drift multiplier"),
                 "rain":range(0.,1.,"fraction of opacity lost in rain"),
                 "radius":{"type":"array","minItems":2,"maxItems":2,"items":range(0.,12.,"m, start and end")},
-                "opacity":range(0.,1.,"linear"),"spin":range(-100.,100.,"rad/s"),"aspect":range(0.02,4.,"height / width"),
+                "opacity":range(0.,1.,"linear"),
+                "sceneLight":{"type":"boolean","default":false,"description":"Light every sprite of this emitter, including ribbon trails and subEmitter bursts, with the scene's sun, sky and lamps. Off, each kind and trail keeps its own brightness: sparks and ribbons glow in the dark, and dust takes sun and sky but no lamps."},
+                "spin":range(-100.,100.,"rad/s"),"aspect":range(0.02,4.,"height / width"),
                 "collision":{"type":["object","null"],"additionalProperties":false,"properties":{"floor":{"type":["number","null"],"minimum":-2000,"maximum":2000,"description":"world Y, needs negative Y acceleration"},
                   "restitution":range(0.,1.,"retained speed"),"extinguishInWater":{"type":"boolean"}}}
             }}}),json!(["kind","rate","color"])),
