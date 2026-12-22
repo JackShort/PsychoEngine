@@ -785,6 +785,8 @@ fn run() -> Res<()> {
     }
 }
 fn main() -> ExitCode {
+    // Launch stages count from here.
+    player::timestamp();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {

@@ -345,15 +345,16 @@ impl StatefulPipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str| {
-            d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        let make = |entry: &'static str| {
+            let pipeline_layout = pipeline_layout.clone();
+            crate::gpu::compute(d, module, entry.into(), move |d, module| d.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
-            })
+            }))
         };
         Self {
             layout,

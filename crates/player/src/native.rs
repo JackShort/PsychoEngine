@@ -232,6 +232,10 @@ impl Renderer {
             ),
         )
     }
+    /// When the device was ready and when its pipelines were, by `timestamp`.
+    pub fn opened(&self) -> [f64; 2] {
+        self.opened
+    }
     /// Run pending map callbacks: pass timers, plugin clocks and counters.
     pub fn pump(&self) {
         let _ = self.device.poll(w::PollType::Poll);

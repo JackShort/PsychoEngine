@@ -2,7 +2,6 @@
 use wgpu as w;
 use wgpu::util::DeviceExt;
 use w::{Buffer,Device,Texture,TextureView,TextureFormat as F,TextureUsages as T,BufferUsages as B,ShaderModule};
-use std::borrow::Cow;
 #[path="forward_features.rs"] mod forward_features;
 pub use forward_features::ForwardFeatures;
 pub const DEPTH:F=F::Depth32Float;
@@ -97,17 +96,30 @@ pub fn grain_map(d:&Device,queue:&w::Queue)->TextureView{
     texture.create_view(&Default::default())
 }
 #[path="shader_source.rs"] pub(crate) mod shader_source;
+#[cfg(not(target_arch="wasm32"))]
+pub use crate::pipeline_batch::{module,render,compute};
+/// The browser's own calls group its pipelines, so nothing is grouped here.
+#[cfg(target_arch="wasm32")]
+pub use ungrouped::{module,render,compute};
+#[cfg(target_arch="wasm32")]
+mod ungrouped{
+ use wgpu as w;
+ pub fn module(d:&w::Device,name:&str,code:String)->w::ShaderModule{d.create_shader_module(w::ShaderModuleDescriptor{label:Some(name),source:w::ShaderSource::Wgsl(code.into())})}
+ pub fn render(d:&w::Device,m:&w::ShaderModule,_:String,make:impl Fn(&w::Device,&w::ShaderModule)->w::RenderPipeline)->w::RenderPipeline{make(d,m)}
+ pub fn compute(d:&w::Device,m:&w::ShaderModule,_:String,make:impl Fn(&w::Device,&w::ShaderModule)->w::ComputePipeline)->w::ComputePipeline{make(d,m)}
+}
 pub fn shader(d:&Device,name:&str,src:&str,lighting:bool)->ShaderModule{
  let code=shader_source::link(src,lighting);
- d.create_shader_module(w::ShaderModuleDescriptor{label:Some(name),source:w::ShaderSource::Wgsl(Cow::Owned(code))})
+ module(d,name,code)
 }
 pub fn shader_f16(d:&Device,name:&str,src:&str,lighting:bool)->ShaderModule{
  let f16=d.features().contains(w::Features::SHADER_F16);
  let code=shader_source::link_with_f16(src,lighting,f16);
- d.create_shader_module(w::ShaderModuleDescriptor{label:Some(name),source:w::ShaderSource::Wgsl(Cow::Owned(code))})
+ module(d,name,code)
 }
 pub fn cs(d:&Device,shader:&ShaderModule,entry:&str)->w::ComputePipeline{
- d.create_compute_pipeline(&w::ComputePipelineDescriptor{label:Some(entry),layout:None,module:shader,entry_point:Some(entry),compilation_options:Default::default(),cache:None})
+ let name=entry.to_owned();
+ compute(d,shader,name.clone(),move|d,m|d.create_compute_pipeline(&w::ComputePipelineDescriptor{label:Some(&name),layout:None,module:m,entry_point:Some(&name),compilation_options:Default::default(),cache:None}))
 }
 const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint8x4,4=>Unorm16x2,5=>Uint32];
 const OBJECT:[w::VertexAttribute;5]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
@@ -124,7 +136,12 @@ pub fn raster(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
 pub fn forward_surface(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
  raster_with_constants(d,module,vs,Some(fs),formats,true,&features.constants())
 }
-fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
+fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&'static str,f64)])->w::RenderPipeline{
+ let recipe=format!("{vs} {fs:?} {formats:?} {depth} {constants:?}");
+ let (vs,fs,formats,constants)=(vs.to_owned(),fs.map(str::to_owned),formats.to_vec(),constants.to_vec());
+ render(d,module,recipe,move|d,m|raster_now(d,m,&vs,fs.as_deref(),&formats,depth,&constants))
+}
+fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
  let shadow=matches!(vs,"terrain_near"|"terrain_far"|"figure_near"|"figure_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
  let particles=fs==Some("dust");
  let depth_only=fs==Some("solid_depth");

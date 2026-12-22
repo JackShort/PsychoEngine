@@ -1646,6 +1646,8 @@ impl Platform {
         if let Some(startup) = &self.runtime.startup {
             report["startup"] = startup.report();
         }
+        // Everything before the material wait, whose clock starts at the first frame.
+        report["startup"]["launch"] = self.runtime.launch();
         report
     }
 }

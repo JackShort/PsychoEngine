@@ -27,17 +27,19 @@ pub fn source() -> String {
 /// The pass adds what scattering changes to the opaque colour and leaves
 /// that target's alpha, the ambient share, alone.
 pub fn pipeline(d: &w::Device) -> w::RenderPipeline {
-    let module = shader(d, "skin diffusion", &source(), false);
+    crate::gpu::render(d, &shader(d, "skin diffusion", &source(), false), "skin diffusion".into(), create)
+}
+fn create(d: &w::Device, module: &w::ShaderModule) -> w::RenderPipeline {
     let add = w::BlendComponent { src_factor: w::BlendFactor::One, dst_factor: w::BlendFactor::One, operation: w::BlendOperation::Add };
     d.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("skin diffusion"),
         layout: None,
-        vertex: w::VertexState { module: &module, entry_point: Some("fullscreen"), compilation_options: Default::default(), buffers: &[] },
+        vertex: w::VertexState { module, entry_point: Some("fullscreen"), compilation_options: Default::default(), buffers: &[] },
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
         fragment: Some(w::FragmentState {
-            module: &module,
+            module,
             entry_point: Some("skin_diffusion"),
             compilation_options: Default::default(),
             targets: &[Some(w::ColorTargetState { format: HDR, blend: Some(w::BlendState { color: add, alpha: add }), write_mask: w::ColorWrites::COLOR })],

@@ -251,6 +251,36 @@ impl Startup {
     }
 }
 
+/// Where the time before the first frame went, in milliseconds since the
+/// program began. Each stage ends when the next one starts.
+#[derive(Default)]
+struct Launch {
+    ends: Vec<(&'static str, f64)>,
+    done: bool,
+}
+impl Launch {
+    fn end(&mut self, stage: &'static str, at: f64) {
+        if !self.done {
+            self.ends.push((stage, at));
+        }
+    }
+    /// The first presented frame closes the list. A new device or level later
+    /// is not part of the launch.
+    fn presented(&mut self, at: f64) {
+        self.end("firstFrame", at);
+        self.done = true;
+    }
+    fn report(&self) -> Value {
+        let mut from = 0.;
+        let mut stages = Map::new();
+        for &(stage, at) in &self.ends {
+            stages.insert(stage.into(), json!(crate::input::round3(at - from)));
+            from = at;
+        }
+        json!({"firstFrameMs":self.done.then_some(crate::input::round3(from)),"stagesMs":stages})
+    }
+}
+
 enum Loaded {
     Page(u32),
     Material { slot: u32, edge: u32, extra: bool },
@@ -1567,6 +1597,7 @@ pub struct Runtime {
     complete: VecDeque<Item>,
     requests: Vec<MaterialRequest>,
     pub startup: Option<Startup>,
+    launch: Launch,
     /// Virtual material page streamer (LRU compressed cache + generation fencing).
     virtual_pages: VirtualPageStream,
     background: bool,
@@ -1624,6 +1655,8 @@ impl Runtime {
     ) -> Res<(Self, World)> {
         let manifest = &bundle.manifest;
         let planar = manifest["renderer"] == "planar";
+        let mut launch = Launch::default();
+        launch.end("window", player::timestamp());
         progress(0.12, "Loading game files");
         let world = bundle.text("world.json")?;
         let code = bundle.read("orders.psbc")?;
@@ -1651,6 +1684,7 @@ impl Runtime {
         } else {
             None
         };
+        launch.end("files", player::timestamp());
         let source = parse(&world);
         let game = Game::new(&world, &code)?;
         let (tx, rx) = channel();
@@ -1700,6 +1734,7 @@ impl Runtime {
             complete: VecDeque::new(),
             requests: vec![],
             startup: Startup::new(&manifest["presentation"]["startup"]),
+            launch,
             virtual_pages: VirtualPageStream::default(),
             background: false,
             active: 0,
@@ -1761,8 +1796,19 @@ impl Runtime {
         } else {
             "Preparing lighting"
         });
+        this.launch.end("world", player::timestamp());
         this.connect()?;
+        if let Some(View::Spatial(r)) = &this.view {
+            let [device, pipelines] = r.opened();
+            this.launch.end("device", device);
+            this.launch.end("pipelines", pipelines);
+        }
+        this.launch.end("scene", player::timestamp());
         Ok((this, world))
+    }
+    /// How long each part of the launch took, before the first frame.
+    pub fn launch(&self) -> Value {
+        self.launch.report()
     }
     pub fn now(&self) -> f64 {
         self.origin.elapsed().as_secs_f64() * 1000.
@@ -2639,6 +2685,9 @@ impl Runtime {
             arm["tick"] = json!(tick);
             arm["frame"] = json!(frame);
         }
+        if !self.launch.done {
+            self.launch.presented(player::timestamp());
+        }
         // The first successful draw starts the deadline. GPU initialization
         // and skipped presentations before that first frame don't consume it.
         if self.startup.as_ref().is_some_and(Startup::waiting) {
@@ -3265,6 +3314,18 @@ mod tests {
     const LAYERS: [(u32, u32, u32, bool); 3] = [
         (0, 0, 2048, false), (1, 32, 2048, true), (2, 32, 0, true),
     ];
+
+    #[test]
+    fn launch_stages_end_at_the_first_frame() {
+        let mut launch = Launch::default();
+        launch.end("window", 200.);
+        launch.end("files", 350.5);
+        assert_eq!(launch.report(), json!({"firstFrameMs":null,"stagesMs":{"window":200.0,"files":150.5}}));
+        launch.presented(400.);
+        // A replaced device connects again, long after the launch.
+        launch.end("device", 90000.);
+        assert_eq!(launch.report(), json!({"firstFrameMs":400.0,"stagesMs":{"window":200.0,"files":150.5,"firstFrame":49.5}}));
+    }
 
     #[test]
     fn startup_needs_an_explicit_opt_in_and_unresident_priority_slots() {

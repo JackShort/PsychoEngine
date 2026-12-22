@@ -82,7 +82,7 @@ Each marked layer counts once. Standard waits for its configured 1K or 2K pyrami
 
 The wait starts at the first presented frame. It ends as soon as all requested layers are ready or have failed, or the timeout expires. The default is 12,000 ms and the allowed range is 100 to 60,000 integer milliseconds. Unavailable layers keep the best resident map. Omit the option, set it to false or mark no materials to retain immediate startup. Returning to the menu and changing levels do not repeat the wait.
 
-Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. Test both rendering profiles with cold caches before choosing which layers to mark.
+Inspect `startup` in the desktop report or the web player's `inspect()` result for `ready`, `total`, `elapsedMs`, `timedOut` and an optional `failed` count. The elapsed time covers the material wait only. In the desktop report, [`startup.launch`](native-player.md) covers the time before it. Test both rendering profiles with cold caches before choosing which layers to mark.
 
 ## Reuse an embedded material
 

@@ -49,13 +49,15 @@ mod shared;
 pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Image8}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
 /// Milliseconds since first use, like `performance.now()` on the page. It
 /// labels presentation and profiling samples and never reaches the simulation.
+/// The desktop player calls it first thing, so its launch stages start there.
 #[cfg(not(target_arch="wasm32"))]
-pub(crate) fn timestamp()->f64{
+pub fn timestamp()->f64{
     static ORIGIN:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
     ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()*1000.
 }
 mod gpu;mod lighting;mod traced;
 #[cfg(not(target_arch="wasm32"))]mod ray_query;
+#[cfg(not(target_arch="wasm32"))]mod pipeline_batch;
 mod debug_draw;
 mod lamps;
 mod light_profiles;

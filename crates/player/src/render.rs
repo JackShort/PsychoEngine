@@ -93,6 +93,11 @@ struct VisualPrograms{
     vis_resolve:RenderPipeline,
 }
 fn viewmodel_blend_pipeline(d:&Device,module:&w::ShaderModule,formats:&[TextureFormat],features:ForwardFeatures)->RenderPipeline{
+    let recipe=format!("viewmodel transparent {formats:?} {:?}",features.constants());
+    let formats=formats.to_vec();
+    render(d,module,recipe,move|d,module|viewmodel_blend_now(d,module,&formats,features))
+}
+fn viewmodel_blend_now(d:&Device,module:&w::ShaderModule,formats:&[TextureFormat],features:ForwardFeatures)->RenderPipeline{
     const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Uint32x2];
     const INSTANCE_ID:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32];
     let buffers=[
@@ -172,7 +177,7 @@ impl SurfacePrograms{
        )
     };
     #[cfg(not(target_arch="wasm32"))]
-    let ((visuals,fixed,animated,coverage,sky,scenery,figures),ray_queries)=crate::ray_query::forward_module_and_build(d,&src,build);
+    let ((visuals,fixed,animated,coverage,sky,scenery,figures),ray_queries)=crate::pipeline_batch::together(d,||crate::ray_query::forward_module_and_build(d,&src,&build));
     #[cfg(target_arch="wasm32")]
     let ((visuals,fixed,animated,coverage,sky,scenery,figures),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
     Self{detail,rtt,ray_queries,visuals,fixed,animated,coverage,sky,scenery,figures}
@@ -651,6 +656,8 @@ pub struct Renderer{
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
    #[cfg(target_arch="wasm32")]reference:std::cell::RefCell<Option<diagnostics::Reference>>,
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
+   /// When the device was ready and when its pipelines were, by `timestamp`.
+   #[cfg(not(target_arch="wasm32"))]opened:[f64;2],
    #[cfg(target_arch="wasm32")]presented:crate::output::Presented,
    cells:far_field::Field,
    /// SDR or extended-range presentation, and the display's headroom.
@@ -884,9 +891,11 @@ impl Renderer{
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
       let build=||Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail,rtt);
-      // Browsers compile pipelines created one by one in sequence, which can
-      // hold the first visit for most of a minute. Build once to compile them
-      // all together, then again to take the results.
+      #[cfg(not(target_arch="wasm32"))]
+      let device_ready=crate::timestamp();
+      // Pipelines created one by one compile in sequence, which can hold the
+      // first visit for most of a minute. Build once to compile them all
+      // together, then again to take the results.
       #[cfg(target_arch="wasm32")]
       if let Some(batch)=&pipelines{
          batch.collect();
@@ -894,11 +903,15 @@ impl Renderer{
          batch.compile().await;
          batch.replay();
       }
-      #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
-      let mut program=build();
+      #[cfg(target_arch="wasm32")]
+      let program=build();
       #[cfg(target_arch="wasm32")]
       if let Some(batch)=&pipelines{batch.finish()}
+      #[cfg(not(target_arch="wasm32"))]
+      let mut program=crate::pipeline_batch::together(&device,build);
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
+      #[cfg(not(target_arch="wasm32"))]
+      let pipelines_ready=crate::timestamp();
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let shadow_size=render_budgets.sun_shadow;
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
@@ -938,7 +951,8 @@ impl Renderer{
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
          presentation:Default::default(),
          anti_aliasing:Default::default(),
-         #[cfg(not(target_arch="wasm32"))]capture:None})
+         #[cfg(not(target_arch="wasm32"))]capture:None,
+         #[cfg(not(target_arch="wasm32"))]opened:[device_ready,pipelines_ready]})
    }
    fn background_rows(&mut self,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
        let (next,publish)=self.steady.dome.background_slice(&self.device,&self.queue,data,offset).map_err(err)?;

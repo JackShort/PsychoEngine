@@ -205,7 +205,7 @@ pub async fn request_device(adapter: &w::Adapter, mut descriptor: w::DeviceDescr
 
 /// Errors of the device work `f` does, caught instead of reaching the
 /// device's handler. Native error scopes resolve at once.
-fn caught<T>(d: &w::Device, f: impl FnOnce() -> T) -> (T, Option<String>) {
+pub(crate) fn caught<T>(d: &w::Device, f: impl FnOnce() -> T) -> (T, Option<String>) {
     let scopes = [w::ErrorFilter::Validation, w::ErrorFilter::OutOfMemory, w::ErrorFilter::Internal].map(|filter| d.push_error_scope(filter));
     let value = f();
     let mut first = None;
@@ -237,10 +237,7 @@ pub fn probe_pipeline(d: &w::Device) -> w::ComputePipeline {
         linked.push_str("\nfn forced_failure()->u32{return 1.5;}\n");
     }
     let (pipeline, failure) = caught(d, || {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("probe traversal with ray queries"),
-            source: w::ShaderSource::Wgsl(linked.into()),
-        });
+        let module = crate::gpu::module(d, "probe traversal with ray queries", linked);
         crate::gpu::cs(d, &module, "update_probes")
     });
     match failure {
@@ -266,10 +263,7 @@ pub fn forward_module_and_build<T>(d: &w::Device, src: &str, build: impl Fn(&w::
     }
     let linked = crate::gpu::shader_source::link_ray_query(src);
     let (result, failure) = caught(d, || {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("forward lighting with ray queries"),
-            source: w::ShaderSource::Wgsl(linked.into()),
-        });
+        let module = crate::gpu::module(d, "forward lighting with ray queries", linked);
         build(&module)
     });
     match failure {
