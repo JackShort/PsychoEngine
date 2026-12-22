@@ -124,7 +124,7 @@ One pool holds up to 512 bricks of 8 × 8 × 8 cells, or 128 bricks on Compact. 
 
 **Drawing.** Rays march through each region at up to 512 × 288 on Standard and 320 × 180 on Compact. A full-resolution pass then adds the scene's shadows and blends by depth. Flame colour is a softened black-body curve. Hot bricks light the smoke around them. A liquid is blurred into a smooth surface field, then traced with refraction, reflection, absorption and foam. Loose particles are drawn as drops.
 
-**Shade on the scene.** The layer is projected along the sun into a small map that stores how much light is lost with depth, similar to Unreal's Beer shadow map for heterogeneous volumes [13]. A pass then darkens only the estimated sunlit part of each pixel. This works through the existing plugin interface, so the engine renderer needed no change.
+**Shade on the scene.** The layer is projected along the sun into a small map that stores how much light is lost with depth. A pass then darkens only the estimated sunlit part of each pixel. This works through the existing plugin interface, so the engine renderer needed no change.
 
 ## Limits
 
@@ -139,9 +139,9 @@ One pool holds up to 512 bricks of 8 × 8 × 8 cells, or 128 bricks on Compact. 
 
 ## Sources
 
-Where a choice was open, we looked at Unreal Engine first, then Unity, Godot and Bevy, and at published papers. We found no public documentation for fluids in Unreal Engine 6. No code was copied from any engine.
+The methods follow published papers. No code was copied.
 
-- Unreal Engine 5 simulates gas on a 3D grid and lights it by ray marching ([Niagara Fluids reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/niagara-fluids-reference-in-unreal-engine)). Its 3D liquids use FLIP particles drawn from a grid surface ([overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/fluid-simulation-in-unreal-engine---overview)). We chose the same two families.
+- Gas is simulated on a 3D grid and lit by ray marching. 3D liquids use FLIP particles drawn from a grid surface. Both are proven choices for fluids in real time.
 - PB-MPM (Lewin, [A Position Based Material Point Method](https://media.contentapi.ea.com/content/dam/ea/seed/presentations/seed-siggraph2024-pbmpm-paper.pdf), SIGGRAPH Talks 2024) was considered for mud. We kept FLIP so that water and mud share one solver, and because PB-MPM is soft at few iterations.
 
 1. J. Stam, *Stable Fluids*, SIGGRAPH 1999.
@@ -156,6 +156,5 @@ Where a choice was open, we looked at Unreal Engine first, then Unity, Godot and
 10. N. Akinci, G. Akinci and M. Teschner, *Versatile Surface Tension and Adhesion for SPH Fluids*, SIGGRAPH Asia 2013.
 11. M. Ihmsen, N. Akinci, G. Akinci and M. Teschner, *Unified Spray, Foam and Air Bubbles for Particle-Based Fluids*, The Visual Computer, 2012.
 12. M. B. Nielsen and R. Bridson, *Guide Shapes for High Resolution Naturalistic Liquid Simulation*, SIGGRAPH 2011.
-13. Epic Games, [Heterogeneous Volumes in Unreal Engine](https://dev.epicgames.com/documentation/en-us/unreal-engine/heterogeneous-volumes-in-unreal-engine).
 
 Background reading for grid fluids on a GPU: M. J. Harris, *Fast Fluid Dynamics Simulation on the GPU*, GPU Gems, 2004, and K. Crane, I. Llamas and S. Tariq, *Real-Time Simulation and Rendering of 3D Fluids*, GPU Gems 3, 2007.
