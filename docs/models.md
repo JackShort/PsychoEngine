@@ -6,6 +6,8 @@ For immutable mesh access from an asset cooker, see [Cooked mesh and skin access
 
 For a replaceable face, fitted outfit, held prop, named action set or controller shape, see [Modular characters](characters.md). It covers `models.character`, `models.assemble` and `models.cast`, including expression layers and posed garment checks.
 
+The cooker checks model counts against the project's geometry budget. Without a preset or explicit override, a visual stream may exceed the tactical preset. The file still requires addressable ranges, valid triangle indices and complete data. At playback the resident vertex and index buffers must fit the device. Check the active adapter's `maxBufferSize` and `maxStorageBufferBindingSize` before distributing a large foundation. [Clustered geometry](clustered-geometry.md) can keep eligible detail pages out of the fixed buffers.
+
 ## A working example
 
 In a blank project, submit this function body as `script.run` with a unique `requestKey`. It makes a skinned, curved marker entirely from local geometry. It inspects a pose before placing the model in the world. Change the sample credit and distribution fields for your own geometry.

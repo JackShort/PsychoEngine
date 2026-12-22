@@ -89,6 +89,17 @@ pub struct Stream {
     pub keys: Vec<Key>,
     pub deltas: Vec<MorphDelta>,
 }
+// A serialized visual page can be larger than any one project's preset.
+// The cooker and player enforce project budgets. The wire format needs
+// representable element offsets and byte spans on the target host instead.
+const ADDRESS_LIMIT: usize = world::budgets::SAFE_MAX_COUNT;
+fn addressable_geometry(vertices: usize, indices: usize) -> bool {
+    vertices <= ADDRESS_LIMIT
+        && indices <= ADDRESS_LIMIT
+        && vertices <= isize::MAX as usize / size_of::<ModelVertex>()
+        && indices <= isize::MAX as usize / size_of::<u32>()
+}
+
 impl Stream {
     pub fn byte_len(&self) -> usize {
         if self.vertices.is_empty() {
@@ -144,8 +155,7 @@ impl Stream {
         }
         let h = read::<u32>(&mut bytes, 4)?;
         if !matches!(h[0], MAGIC | MORPH_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
-            || h[1] as usize > scene::MAX_CONFIGURED_VERTICES
-            || h[2] as usize > scene::MAX_CONFIGURED_INDICES
+            || !addressable_geometry(h[1] as usize, h[2] as usize)
             || h[3] as usize > MAX_KEYS
             || h[1] == 0
             || h[2] == 0
@@ -188,8 +198,7 @@ impl Stream {
         Ok(stream)
     }
     pub fn validate(&self) -> Result<(), String> {
-        if self.vertices.len() > scene::MAX_CONFIGURED_VERTICES
-            || self.indices.len() > scene::MAX_CONFIGURED_INDICES
+        if !addressable_geometry(self.vertices.len(), self.indices.len())
             || self.keys.len() > MAX_KEYS
             || self.deltas.len() > MAX_MORPH_DELTAS
             || self.indices.len() % 3 != 0
@@ -198,7 +207,10 @@ impl Stream {
                 .iter()
                 .any(|&i| i as usize >= self.vertices.len())
         {
-            return Err("invalid visual geometry range".into());
+            return Err(format!(
+                "invalid visual geometry range ({} vertices, {} indices, {} keys, {} morph records)",
+                self.vertices.len(), self.indices.len(), self.keys.len(), self.deltas.len()
+            ));
         }
         if self.vertices.iter().any(|v| {
             v.pos.iter().chain(&v.uv).any(|x| !x.is_finite())

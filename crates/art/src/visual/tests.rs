@@ -8,6 +8,34 @@ fn visual(v: Value) -> Visual {
 }
 
 #[test]
+fn visual_page_counts_are_independent_of_authoring_presets() {
+    let vertices = scene::MAX_CONFIGURED_VERTICES + 1;
+    let indices = scene::MAX_CONFIGURED_INDICES + 3;
+    assert!(addressable_geometry(vertices, indices));
+    assert!(!addressable_geometry(ADDRESS_LIMIT + 1, 3));
+    assert!(!addressable_geometry(3, ADDRESS_LIMIT + 1));
+
+    // The header alone cannot authorize an allocation. The input must
+    // actually contain every declared byte, also for large legacy pages.
+    for magic in [MAGIC, MORPH_MAGIC, LEGACY_MAGIC, LEGACY_MORPH_MAGIC] {
+        let header = [magic, vertices as u32, indices as u32, 0];
+        let error = Stream::read(bytemuck::cast_slice(&header)).unwrap_err();
+        assert_eq!(error, "truncated model stream");
+        let bad = [magic, 3, u32::MAX, 0];
+        let error = Stream::read(bytemuck::cast_slice(&bad)).unwrap_err();
+        assert_eq!(error, "invalid visual stream header");
+    }
+
+    let stream = Stream {
+        vertices: vec![ModelVertex::zeroed()],
+        indices: vec![0, 0, 1],
+        ..Default::default()
+    };
+    let error = stream.validate().unwrap_err();
+    assert!(error.contains("1 vertices, 3 indices"), "{error}");
+}
+
+#[test]
 fn morph_pose_layer_masks_crossfades_overrides_and_reverse_seeks() {
     let mut rig = Rig::default();
     rig.nodes = vec![
