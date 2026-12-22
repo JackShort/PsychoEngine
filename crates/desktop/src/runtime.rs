@@ -64,9 +64,6 @@ impl View {
     pub fn report(&self) -> Value {
         parse(&both!(self, r => r.report()))
     }
-    pub fn matrix(&self) -> Vec<f32> {
-        both!(self, r => r.matrix())
-    }
     pub fn timings(&self) -> Vec<f32> {
         both!(self, r => r.timings())
     }
@@ -124,7 +121,6 @@ pub struct FrameOut {
     pub alpha: f64,
     pub interface: Option<Value>,
     pub camera_arm: Option<Value>,
-    pub matrix: Vec<f32>,
     /// The screen area of each local player's view, when the frame was split.
     pub views: Option<Value>,
 }
@@ -1818,16 +1814,6 @@ impl Runtime {
         self.suspended = false;
         Ok(())
     }
-    pub fn set_quality(&mut self, compact: bool) -> Res<()> {
-        if compact == self.compact {
-            return Ok(());
-        }
-        self.compact = compact;
-        self.suspended = true;
-        self.connect()?;
-        self.suspended = false;
-        Ok(())
-    }
     /// One retry on a lost device, as on the page. `Ok(false)` is fatal.
     pub fn recover(&mut self, reason: &str) -> bool {
         if !(reason.contains("device_lost") || reason.contains("Device was lost"))
@@ -2086,9 +2072,6 @@ impl Runtime {
                 }
             }
         }
-    }
-    fn settled(&self) -> bool {
-        self.requests.is_empty() && self.active == 0 && self.complete.is_empty() && !self.background
     }
     fn stream(&mut self) {
         self.collect();
@@ -2549,12 +2532,8 @@ impl Runtime {
             alpha,
             interface,
             camera_arm,
-            matrix: view.matrix(),
             views,
         }))
-    }
-    pub fn settled_detail(&self) -> bool {
-        self.settled()
     }
     pub fn checkpoint(&self) -> Snapshot {
         Snapshot {

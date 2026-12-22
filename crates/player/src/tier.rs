@@ -225,6 +225,7 @@ impl Tier {
             gpu_budget_mib,
         }
     }
+    #[cfg(test)]
     pub fn report(self) -> serde_json::Value {
         RenderBudgets {
             tier: self,

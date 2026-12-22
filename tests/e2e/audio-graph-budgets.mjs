@@ -52,16 +52,35 @@ try{
     assert.equal(samples.bytes,Object.values(files).reduce((sum,v)=>sum+v.length,0))
     return samples
   }
-  // Two individually small streams together exceed the PCM bank allowance.
+  // Two individually small streams plus a PCM clip load cleanly in both fetch and
+  // pre-supplied paths; SoundBank reports unconstrained default sample limits.
   for(const provided of [false,true]){
     const samples=await check({air:stream(5400),wind:stream(3600),click:pcm(2)},provided)
     assert(samples.files.air.stream&&samples.files.wind.stream&&!samples.files.click.stream)
+    assert(samples.limits.bytes>8*1024*1024&&samples.limits.streamBytes>48*1024*1024)
   }
-  // A single large stream is valid too. PCM still has its own 8 MiB bank.
-  await check({rain:stream(8420),click:pcm(1)})
-  await assert.rejects(check({a:pcm(50),b:pcm(50)}),/sample files exceed 8 MiB/)
+  // A single large stream (> 8 MiB, <= 24 MiB) plus PCM is valid.
+  const largeStream=await check({rain:stream(8420),click:pcm(1)})
+  assert(largeStream.files.rain.stream&&!largeStream.files.click.stream)
+  // Default SoundBank budgets are unconstrained (no legacy 8 MiB PCM cap), so
+  // two ~4.58 MiB PCM clips (~9.16 MiB total) succeed in both fetch and Map modes.
+  for(const provided of [false,true]){
+    const widePcm=await check({a:pcm(50),b:pcm(50)},provided)
+    assert(!widePcm.files.a.stream&&!widePcm.files.b.stream)
+    assert(widePcm.bytes>8*1024*1024)
+  }
+  // Web player transport caps still enforce a 24 MiB single-file limit for both
+  // streamed assets and PCM clips across fetch (sealedSample) and pre-supplied Maps.
   await assert.rejects(check({a:stream(24576)}),/oversized audio/)
   await assert.rejects(check({a:stream(24576)},true),/budget exceeded/)
+  await assert.rejects(check({a:pcm(263)}),/oversized audio/)
+  await assert.rejects(check({a:pcm(263)},true),/budget exceeded/)
+  // Combined web player transport budget (8 MiB + 48 MiB = 56 MiB) still bounds
+  // total I/O across individually valid <= 24 MiB streams and mixed stream+PCM loads.
+  await assert.rejects(check({a:stream(20480),b:stream(20480),c:stream(20480)}),/oversized audio/)
+  await assert.rejects(check({a:stream(20480),b:stream(20480),c:stream(20480)},true),/budget exceeded/)
+  await assert.rejects(check({a:stream(20480),b:stream(20480),c:pcm(180)}),/oversized audio/)
+  await assert.rejects(check({a:stream(20480),b:stream(20480),c:pcm(180)},true),/budget exceeded/)
   console.log('Audio graph file budgets passed')
 }finally{
   globalThis.fetch=originalFetch

@@ -67,10 +67,6 @@ pub(super) fn write_mip(
     }
 }
 impl Materials{
-    pub fn new(device:&w::Device,layers:&[Layer],compact:bool)->Result<Self,String>{
-        let budget=crate::tier::Tier::new(compact,None)?.virtual_budget();
-        Self::new_with_virtual_budget(device,layers,compact,budget)
-    }
     pub fn new_with_virtual_budget(device:&w::Device,layers:&[Layer],compact:bool,virtual_budget:usize)->Result<Self,String>{
         let detail=detail::Detail::new(layers)?;
         let count=layers.iter().map(|f|f.slot.saturating_add(1)).max().unwrap_or(1);

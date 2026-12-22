@@ -105,7 +105,7 @@ enum Op {
     Restore { mode: &'static str, item: Value, external: bool },
     Seek(u32),
     Rebind { reset: bool, remap: Option<Map<String, Value>>, reference: Option<String>, key: Option<Value>, loading: bool },
-    Order(u64, Value),
+    Order(Value),
 }
 struct Sent {
     tick: u32,
@@ -823,7 +823,7 @@ impl Platform {
                     if let (Some(order), Some(d)) = (order.as_object_mut(), d.as_object()) {
                         order.extend(d.clone());
                     }
-                    self.ops.push(Op::Order(id, order));
+                    self.ops.push(Op::Order(order));
                 }
             }
             // Copy and cut raised by the interface, which names the text.
@@ -925,7 +925,7 @@ impl Platform {
                     self.binding_state.insert("error".into(), json!(reason));
                 }
             },
-            Op::Order(_, command) => {
+            Op::Order(command) => {
                 if let Err(reason) = self.runtime.order(&command) {
                     self.note(reason);
                 }

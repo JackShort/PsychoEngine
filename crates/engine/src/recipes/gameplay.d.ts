@@ -106,8 +106,28 @@ type LightSource = {kind:"sphere",radius:number}|{kind:"rect",width:number,heigh
 /** Set point to true to clear an existing cone and source to null to return to a point. Shadow mode is fixed by the authored Light. */
 type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null }
   & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
-/** Only the rate (particles per second) and color of an existing emitter can change. */
+/** Only the rate (particles per second) and color of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch. */
 interface EmitterEdit { color?:string, rate?:number }
+interface EmitterCollision { floor?:number, restitution?:number, extinguishInWater?:boolean }
+/** 3D divergence-free curl-noise turbulence acceleration for stateful GPU particles. */
+interface EmitterTurbulence { strength?:number, frequency?:number, scrollSpeed?:number }
+/** Opt-in 3D scene collision (against the scene BoxProxy BVH and/or Reverse-Z depth buffer). */
+interface EmitterSceneCollision { enabled?:boolean, friction?:number, restitution?:number, depthBuffer?:boolean, radiusScale?:number }
+/** Point or vortex force center for stateful GPU particles. */
+interface EmitterAttractor { center?:Vec3, strength?:number, radial?:number, swirl?:number, axis?:Vec3, radius?:number, local?:boolean }
+/** Velocity-stretched sparks (segments === 1) or connected multi-segment 3D ribbons (segments 2..16). */
+interface EmitterRibbon { enabled?:boolean, width?:number, segments?:number, stretch?:number }
+/** Secondary impact burst emitter triggered via GPU atomic sub-spawn on collision or water entry. */
+interface EmitterSubEmitter { burstCount?:number, spread?:number, speed?:number, color?:string, lifetime?:number, radius?:number, onCollision?:boolean, onWater?:boolean }
+/** Authored Emitter.simulation schema (component.Emitter). Setting gpuSim, turbulence, collideScene, attractor, ribbon or subEmitter opts into the presentation-only stateful GPU compute path without affecting deterministic 60 Hz gameplay digests. */
+interface EmitterSimulation {
+  space?:"local"|"world", capacity?:number, lifetime?:number, start?:number, seed?:number,
+  velocity?:Vec3, spread?:Vec3, volume?:Vec3, acceleration?:Vec3,
+  drag?:number, wind?:number, rain?:number, radius?:Vec2, opacity?:number, spin?:number, aspect?:number,
+  collision?:EmitterCollision,
+  gpuSim?:boolean, turbulence?:EmitterTurbulence, collideScene?:EmitterSceneCollision,
+  attractor?:EmitterAttractor, ribbon?:EmitterRibbon, subEmitter?:EmitterSubEmitter
+}
 interface LightSnapshot {
   color:string, radius:number, lumens:number, scattering?:number,
   spot?:Required<LightSpot>, source?:LightSource, whenComplete?:string, emissive?:string
@@ -118,7 +138,10 @@ interface TransformSnapshot {
   local?:{translation:Vec3,rotation:Quat,scale:Vec3}
 }
 interface VisualSnapshot {
-  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number
+  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number,
+  roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean,
+  layerBlend?:number, layerBlendOffset?:number,
+  materials?:Record<string,MaterialOverrideSnapshot>
 }
 interface DriverSnapshot { data:unknown }
 interface AnimationSnapshot { animation?:Data, markers?:string[], rootDelta?:Vec3 }
@@ -202,12 +225,45 @@ interface AnimationChange {
   expressions?:ExpressionsRequest,
   ragdoll?:RagdollRequest
 }
+type ShadingFamily = "standard"|"clearcoat"|"glass"|"skin"|"hair"|"fabric"|"foliage"|"eye"
+/** Optional composable top dielectric clearcoat slab over any base shading family. */
+interface CoatSlab { weight?:number, roughness?:number, ior?:number, tint?:Vec3, normalScale?:number }
+/** Optional composable Charlie micro-fibre fuzz / sheen slab over the base slab and beneath any top coat. */
+interface SheenSlab { weight?:number, roughness?:number, color?:Vec3 }
+type BlendMaskMode = "scalar"|"height"|"slope"|"heightSlope"|"vertexR"|"noise"
+/** Procedural or height-aware blend mask controlling secondary material slab coverage. */
+interface BlendMask { mode?:BlendMaskMode, contrast?:number, slopeBias?:number, slopeSharpness?:number, heightBias?:number }
+/** Authored Visual.shading / model material shading declaration with composable Substrate slabs and micro-displacement. */
+interface Shading {
+  family:ShadingFamily, weight?:number, roughness?:number, ior?:number,
+  iris?:number, depth?:number, skinSpecular?:number,
+  coat?:CoatSlab, sheen?:SheenSlab, blendMask?:BlendMask,
+  displacementScale?:number, displacementFrequency?:number
+}
+/** Runtime per-material-slot patch accepted by ActorChange.materials. Pass null on a field to clear it back to authored defaults. */
 interface MaterialOverride {
   tint?:Vec3|string|null, emission?:number|null, emissionColor?:Vec3|string|null, opacity?:number|null,
   roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null,
   layerBlend?:number|null, layerBlendOffset?:number|null,
   uvOffset?:[number,number]|null, uvScale?:[number,number]|null,
-  renderTarget?:string|null
+  renderTarget?:string|null,
+  /** Top clearcoat slab weight override in [0, 1]. */
+  coatWeight?:number|null,
+  /** Top clearcoat slab roughness override in [0, 1]. */
+  coatRoughness?:number|null,
+  /** Fuzz / sheen slab weight override in [0, 1]. */
+  sheenWeight?:number|null,
+  /** Fuzz / sheen slab roughness override in [0, 1]. */
+  sheenRoughness?:number|null
+}
+/** Committed per-material-slot runtime overrides read from ActorSnapshot.materials or VisualSnapshot.materials. */
+interface MaterialOverrideSnapshot {
+  tint?:Vec3, emission?:number, emissionColor?:Vec3, opacity?:number,
+  roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean,
+  layerBlend?:number, layerBlendOffset?:number,
+  uvOffset?:[number,number], uvScale?:[number,number],
+  renderTarget?:string,
+  coatWeight?:number, coatRoughness?:number, sheenWeight?:number, sheenRoughness?:number
 }
 interface ActorChange {
   light?:LightEdit, emitter?:EmitterEdit,
@@ -291,6 +347,7 @@ type ActorSnapshot = Data & Partial<BodySnapshot> & {
   translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, sectionMask?:number, clip?:string|null, seconds?:number,
   tint?:Vec3, emission?:number, opacity?:number,
   roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean, layerBlend?:number, layerBlendOffset?:number,
+  materials?:Record<string,MaterialOverrideSnapshot>,
   light?:LightSnapshot, emitter?:EmitterSnapshot,
   animation?:Data, clipDuration?:number, clipTime?:number, clipEnded?:boolean, rootDelta?:Vec3, markers?:string[]
 }

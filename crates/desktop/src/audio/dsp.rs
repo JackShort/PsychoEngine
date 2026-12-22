@@ -41,6 +41,7 @@ impl Param {
         self.events.retain(|e| e.0 < at);
     }
     /// The level this parameter is heading for once its schedule has run.
+    #[cfg(test)]
     pub fn goal(&self) -> f32 {
         match self.events.last() {
             Some((_, Change::Set(v) | Change::Target(v, _))) => *v,

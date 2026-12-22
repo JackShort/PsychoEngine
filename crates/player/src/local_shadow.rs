@@ -269,10 +269,6 @@ fn load(view: &w::TextureView) -> Option<w::RenderPassDepthStencilAttachment<'_>
     })
 }
 impl Atlas {
-    pub fn new(d: &Device, project: &world::Project, tier: crate::tier::Tier) -> Self {
-        let max_edge = tier.resolve(project, d.limits().max_texture_dimension_2d).local_shadow_atlas;
-        Self::new_with_edge(d, project, tier, max_edge)
-    }
     pub fn new_with_edge(d: &Device, project: &world::Project, tier: crate::tier::Tier, max_edge: u32) -> Self {
         let lights = project.scene.entities.iter().filter_map(|e| e.components.light.as_ref().map(|l| (e.id.clone(), l)));
         let ids = lights.clone().map(|(id, l)| (id, l.shadow.unwrap_or_default())).collect();

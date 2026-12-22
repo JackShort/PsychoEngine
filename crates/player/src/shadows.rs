@@ -177,12 +177,14 @@ impl View {
         Self { clip, tile: word, near, far, tan: half.tan() }
     }
     /// Atlas UV origin and size.
+    #[cfg(test)]
     pub fn rect(&self) -> Vec4 {
         let size = (1u32 << (self.tile >> 28)) as f32;
         let at = |shift: u32| ((self.tile >> shift & 0xfff) << 4) as f32;
         vec4(at(0), at(12), size, size) / (1u32 << (self.tile >> 24 & 15)) as f32
     }
     /// Tile texels, near and far planes, tangent of the half angle.
+    #[cfg(test)]
     pub fn lens(&self) -> Vec4 {
         vec4((1u32 << (self.tile >> 28)) as f32, self.near, self.far, self.tan)
     }
@@ -386,6 +388,7 @@ impl Plan {
     }
     /// `faces` counts the mapped faces the project can request at most,
     /// which sizes the atlas and the plugin layers.
+    #[cfg(test)]
     pub fn with_faces(ids: Vec<(String, Shadow)>, tier: Tier, faces: usize) -> Self {
         Self::with_budget(ids, Budget::new(tier), faces)
     }

@@ -93,8 +93,9 @@ def play(binary, work, switch=None):
     steps = [{"wait": {"frames": 10}}, {"tap": "Enter"}, {"wait": {"phase": "playing"}}, {"wait": {"frames": 240}}]
     for i in range(SAMPLES):
         steps += [{"wait": {"frames": 15}}, {"inspect": f"t{i}.json"}]
-    # Both captures at the same tick, since water and clouds move.
-    steps += [{"wait": {"tick": 480}}, {"capture": "view.png"}, {"exit": True}]
+    # Synchronize both runs at the same simulation tick after the 420-frame
+    # sampling loop (240 warm-up + 12 * 15), since water and clouds move.
+    steps += [{"wait": {"tick": 720}}, {"capture": "view.png"}, {"exit": True}]
     (work/"script.json").write_text(json.dumps(steps))
     env = dict(os.environ)
     env.pop("PSYCHOENGINE_RAY_QUERY", None)

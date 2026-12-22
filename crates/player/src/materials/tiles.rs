@@ -391,6 +391,7 @@ fn array_view(t: &w::Texture) -> w::TextureView {
 }
 
 /// Cache slots along each side for a byte budget on a baseline 8192 texture.
+#[cfg(test)]
 pub fn side_for(budget: usize, format: Format) -> u32 {
     side_for_limit(budget, format, 8192)
 }

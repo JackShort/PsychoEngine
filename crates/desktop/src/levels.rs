@@ -4,10 +4,10 @@
 //! the next level is not resident yet.
 use crate::bundle::{Bundle, Pin, Reader, Res};
 use crate::runtime::{Event, View, parse};
-use player::{Game, PreparedLevel, Renderer};
+use player::{Game, PreparedLevel};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::BTreeMap,
     sync::mpsc::{Receiver, Sender, channel},
 };
 
@@ -498,106 +498,6 @@ impl Levels {
                 Err(error)
             }
         }
-    }
-}
-
-/// Catalogue pages and cell packages of a streamed world, ported from
-/// `CellFeed` in `web/levels.mjs`. The player asks the renderer what it would
-/// draw, reads a few digest-checked files at a time on other threads and
-/// installs them between frames. Arrival order only changes what is drawn.
-pub struct CellFeed {
-    limit: usize,
-    every: u64,
-    pub frame: u64,
-    flight: BTreeSet<String>,
-    ready: VecDeque<Vec<u8>>,
-    failed: BTreeMap<String, u32>,
-    bytes: u64,
-    installed: u64,
-    stats: Option<Value>,
-    tx: Sender<(String, Res<Vec<u8>>)>,
-    rx: Receiver<(String, Res<Vec<u8>>)>,
-}
-impl Default for CellFeed {
-    fn default() -> Self {
-        let (tx, rx) = channel();
-        Self {
-            limit: 4,
-            every: 8,
-            frame: 0,
-            flight: BTreeSet::new(),
-            ready: VecDeque::new(),
-            failed: BTreeMap::new(),
-            bytes: 0,
-            installed: 0,
-            stats: None,
-            tx,
-            rx,
-        }
-    }
-}
-impl CellFeed {
-    fn collect(&mut self) {
-        while let Ok((key, result)) = self.rx.try_recv() {
-            self.flight.remove(&key);
-            match result {
-                Ok(bytes) => {
-                    self.bytes += bytes.len() as u64;
-                    self.ready.push_back(bytes);
-                }
-                Err(_) => *self.failed.entry(key).or_default() += 1,
-            }
-        }
-    }
-    /// Install what arrived, then every few frames request what is missing.
-    pub fn tick(&mut self, bundle: &Bundle, renderer: &mut Renderer, game: &Game) {
-        self.collect();
-        while let Some(bytes) = self.ready.pop_front() {
-            let text = String::from_utf8(bytes).map_err(|_| "invalid text".to_string());
-            match text.and_then(|t| renderer.cell_data(&t)) {
-                Ok(()) => self.installed += 1,
-                Err(_) => {
-                    self.failed.insert("decode".into(), 1);
-                }
-            }
-        }
-        let frame = self.frame;
-        self.frame += 1;
-        if frame % self.every != 0 {
-            return;
-        }
-        let want = parse(&renderer.cell_wants(game));
-        if want.is_null() {
-            return;
-        }
-        let names = |key: &str| -> Vec<String> {
-            want[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
-        };
-        let keys = [names("cells"), names("pages")].concat();
-        self.stats = Some(want);
-        for key in keys {
-            if self.flight.len() >= self.limit {
-                break;
-            }
-            if self.flight.contains(&key) || self.failed.get(&key).is_some_and(|n| *n >= 3) {
-                continue;
-            }
-            let Ok((reader, name, pin)) = bundle.job(&key) else { continue };
-            self.flight.insert(key);
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let result = reader.read(&name, &pin);
-                let _ = tx.send((name, result));
-            });
-        }
-    }
-    pub fn report(&self) -> Value {
-        let mut out = json!({"phase":"cells","inFlight":self.flight.len(),"installed":self.installed,
-            "bytes":self.bytes,"failed":self.failed.len()});
-        if let (Some(Value::Object(stats)), Value::Object(out)) = (&self.stats, &mut out) {
-            out.extend(stats.clone());
-        }
-        out
     }
 }
 
