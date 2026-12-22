@@ -1,6 +1,6 @@
 """Generate evidence from the installed package. Resume a partial run by passing the same folder."""
 from lab import *
-from showcase import ROUTES
+from showcase import ROUTES,DETAILED
 from inspect_fields import viewer
 import argparse,subprocess
 from score import full
@@ -19,6 +19,7 @@ def verify(folder,scenes,stage):
     if stage in ('native','all'):
         if not (folder/'checks.json').exists():python('check',folder/'checks.json')
         if not (folder/'handoff.json').exists():python('handoff',folder/'handoff.json')
+        if not (folder/'planner.json').exists():python('planner',folder/'planner.json')
         for key in scenes:
             dest=folder/key
             if not (dest/'parity.json').exists():
@@ -34,6 +35,14 @@ def verify(folder,scenes,stage):
             if not(dest/'compact/frames.json').exists():python('showcase',dest,key,'--browser','--existing')
             if not(dest/'player/proof.json').exists():renderer('player',dest,REPORT=str(dest),FRAMES=str(dest/'player'))
             if key=='fountain'and not (dest/'recovery.json').exists():renderer('recover',dest)
+            if key in DETAILED:
+                if not all((dest/f'detail-{x}.json').exists()for x in ('standard','compact')):
+                    # Both profiles step the same take, so they can share the time.
+                    runs=[subprocess.Popen([SDK/'scripts/with-env','node',HERE/'detail.mjs',dest,x])for x in ('standard','compact')]
+                    assert [x.wait(timeout=720)for x in runs]==[0,0]
+                if not(dest/'film.json').exists():python('film',dest)
+                tick=ROUTES[key][2][0]
+                if not(dest/'recovery.json').exists():renderer('recover',dest,TICK=str(tick),DETAIL='1')
             if key=='vortex':
                 if not(dest/'volume.json').exists():renderer('flipbook',dest)
                 if not(dest/'cinema.json').exists():python('cinema',dest)

@@ -321,7 +321,8 @@ return;
 }
 let cover=1.-m.through;
 textureStore(radiance,pixel,vec4f(clamp(m.color,vec3f(0.),vec3f(60000.)),cover));
-textureStore(ranges,pixel,vec4f(m.front,stop,select(0.,64.,far>near),-log(max(m.through,1e-4))));
+let front=select(60000.,min(m.front,stop),cover>1e-5);
+textureStore(ranges,pixel,vec4f(front,stop,select(0.,64.,far>near),-log(max(m.through,1e-4))));
 let w=max(cover,1e-5);
 let mid=m.mean/w;
 textureStore(scattering,pixel,vec4f(m.sun,mid*cover,sqrt(max(0.,m.square/w-mid*mid))*cover,cover));

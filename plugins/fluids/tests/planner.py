@@ -1,6 +1,6 @@
 """Compare both planners with the installed guest on every preset and on random detailed regions."""
 from lab import *
-import random,subprocess
+import random,subprocess,argparse
 REPO=ROOT.parents[1]
 
 def tool(method,**args):
@@ -49,13 +49,17 @@ def compare(p,recipe,label):
     return a
 
 if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output',type=Path,nargs='?')
+    output=parser.parse_args().output
+    found={}
     rng=random.Random(71)
     with guestbuild.sandbox() as p:
         open_package(p)
         presets=tool('describe')['report']['presets']
         for name in presets:
             rows=compare(p,recipe(name),name)
-            for r in rows:print(name,json.dumps(r['standard']),json.dumps(r['compact']))
+            if rows:found[name]=rows
         for i in range(40):compare(p,dict(schema=1,name='case',regions=[region(rng)]),'case%d'%i)
         # A source between cell centers is reported by both planners.
         miss=recipe('campfire')
@@ -68,4 +72,5 @@ if __name__=='__main__':
             assert not report['ok']and where in report['issues'][0],report
             mine=plan(p,bad,'bad'+where)
             assert not mine['ok']and any(where in x['path'] for x in mine['issues']),mine['issues']
+        if output:save(output,dict(presets=found,random=40))
         print('PASS planners match the guest for',len(presets),'presets and 40 random regions')

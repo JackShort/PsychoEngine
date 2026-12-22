@@ -13,6 +13,8 @@ ROUTES={
     'mud':[(60,'slide'),(180,'around'),(300,'heap'),(300,'close',1),(480,'settled'),(480,'above',2)],
     'vortex':[(14,'source'),(74,'outbound'),(115,'prograde'),(115,'inclined',1),(115,'interior',2),(123,'polarity'),(194,'retrograde')]
 }
+# Scenes with a detailed GPU layer. tests/detail.mjs steps them tick by tick.
+DETAILED=('campfire','blaze','burst','mud')
 def launch(p,key,quick=False,definition=None):
     rev,program,config,ui=author(p,key,definition)
     p.call('workspace.sync',base=rev,requestKey='sync')

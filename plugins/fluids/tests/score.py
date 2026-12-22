@@ -1,6 +1,7 @@
 """Score one revision across CPU, sealed-player and browser runs."""
 from lab import *
 from inspect_fields import viewer
+from showcase import DETAILED
 from math import sqrt,hypot,isfinite
 import argparse
 
@@ -105,13 +106,31 @@ def one(folder,checks):
     assert ledger['seek']==ledger['restore']==ledger['native']==states[-1]['digest']
     return dict(key=key,build=a['build'],lock=a['lock'],simulation=simulation,graphics=evidence,authority=ledger)
 
+def detailed(folder,key):
+    a=read(folder/'author.json')
+    states=read(folder/'samples.json')
+    ledger=read(folder/'parity.json')
+    assert ledger['seek']==ledger['restore']==ledger['native']==states[-1]['digest']
+    profiles={}
+    for quality in ('standard','compact'):
+        d=read(folder/f'detail-{quality}.json')
+        assert d['build']==a['build']and d['first']==d['paused']==d['again']and d['sought']==d['restored']
+        cost=read(folder/quality/'frames.json')['cost']
+        profiles[quality]=dict(tick=d['tick'],steady=d['agree'],timing=cost['summaryMs'],passes=cost['passMs'],peakBytes=cost['maxBytes'])
+    film,loss=read(folder/'film.json'),read(folder/'recovery.json')
+    assert film['both']['sha256']==film['again']['sha256']
+    return dict(key=key,build=a['build'],lock=a['lock'],profiles=profiles,film=film,recovery=loss,authority=ledger)
+
 def full(folder):
     checks=read(folder/'checks.json')
     records={}
     for name in ['fountain','flood','fire','volcano','vortex']:
         records[name]=one(folder/name,checks)
         print('PASS',name,records[name]['authority']['trace'])
-    comparisons={'package':checks['package'],'templates':records}
+    for name in DETAILED:
+        records[name]=detailed(folder/name,name)
+        print('PASS',name,records[name]['authority']['trace'])
+    comparisons={'package':checks['package'],'templates':records,'planner':read(folder/'planner.json')}
     for method,path in [('edge','handoff.json'),('cinema','vortex/cinema.json'),('sprites','vortex/volume.json'),
             ('recovery','fountain/recovery.json'),('fallback','removed/after.json'),('cache','vortex/playback.json')]:
         comparisons[method]=read(folder/path)
