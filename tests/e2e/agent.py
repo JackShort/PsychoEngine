@@ -127,7 +127,7 @@ def scenario():
         assert cli("session.attach",session=sid)["revision"]==opened["revision"]
         inspect=tool(send,"call",session=sid,name="project.inspect",args={})
         assert inspect==cli("project.inspect",session=sid)
-        assert inspect["counts"]["entities"]>=1
+        assert inspect["entities"]>=1
         code='const r=await call("scene.query",{component:"Camera",fields:["name"]}); return r.rows.map(e=>e.id)'
         first=tool(send,"script_run",session=sid,source=code,requestKey="query")
         assert first["result"]==["camera"],first

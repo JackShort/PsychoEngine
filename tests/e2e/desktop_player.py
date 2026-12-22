@@ -196,8 +196,15 @@ def sha256(data):
 def example(p, window):
     """examples/after-hours through `pe export --target native`: its routes reach the headless
     digests in the exported player, and a window run plays the game's own sounds."""
+    source = ROOT/"examples/after-hours"
+    # The example's cooked models are private files outside the repository (see .gitignore).
+    needed = [json.loads(f.read_text()).get("source") for f in (source/"assets").glob("*.asset.json")]
+    missing = [name for name in needed if name and not (source/name).is_file()]
+    if missing:
+        print(f"SKIPPED examples/after-hours: {len(missing)} of its asset files are not on this machine", flush=True)
+        return dict(skipped=len(missing))
     project = p.temp/"after-hours"
-    shutil.copytree(ROOT/"examples/after-hours", project, ignore=shutil.ignore_patterns("dist"))
+    shutil.copytree(source, project, ignore=shutil.ignore_patterns("dist"))
     run = lambda *a: json.loads(subprocess.run([str(p.binary), *map(str, a)], capture_output=True, text=True,
                                                env=p.env, cwd=ROOT, timeout=600, check=True).stdout)
     out = run("export", project, "--target", "native", "--output", "dist/native")
