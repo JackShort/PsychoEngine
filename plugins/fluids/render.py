@@ -16,6 +16,8 @@ def graph():
         spec=buffer(2*80*16,channel='detail'),ground=buffer(2*1024*4,'f32',channel='ground'),
         ctl=buffer(2*96*16),tally=buffer(64*4,'atomic'),
         cells=buffer(POOL*7*4,'atomic'),
+        bodies=buffer(131072*32),fine=buffer(POOL*16,'atomic'),
+        sheet=texture(1024,640),draft=texture(1024,640),
         press=buffer(POOL*4,'f32'),rhs=buffer(POOL*4,'f32'),mask=buffer(POOL*4,'u32'),
         bricks=buffer(512*4*16),glow=texture(256,32),sunmap=texture(512,256),
         **{k:texture(512,640) for k in ('va','vb','vc','sa','sb','sc')})
@@ -42,6 +44,11 @@ def graph():
     def detail(name,source,pieces,reads,writes,groups,workgroup=(8,8,4),mode='update',**options):
         stage(name,mode,' '.join(p if '/' not in p else 'detail/'+p[1:] for p in pieces.split()),
               'spec '+reads,writes,groups,workgroup,source='detail/'+source,**options)
+        # The manifest travels with every project and every plugin.run report.
+        # Ship the detail passes without comments and indentation.
+        key=options.get('key',name)
+        lines=(line.strip() for line in shaders[key].splitlines())
+        shaders[key]='\n'.join(x for x in lines if x and (not x.startswith('//') or x.startswith('// oe:')))
     half,bricks=(32,32,1),(32,16,1)
     detail('setup','setup','/grid','flow',['ctl','tally'],(2,1,1),(1,1,1))
     detail('gasAdvect','gasAdvect','noise /coarse /grid /tap','flow ctl va sa @clamp:linearClamp',['vb','sb'],half)
@@ -50,7 +57,12 @@ def graph():
     for step in range(2):
         def part(name,source,*args,**options):
             detail(name+'AB'[step],source,*args,key=source,**options)
-        part('prepare','prepare','/grid /solids noise /forces','ctl ground bricks',['mask','cells','vb','sb'],half,params=[step,0,0,0])
+        part('scatter','scatter','/grid /pool','ctl bodies',['cells'],(512,1,1),(256,1,1))
+        part('prepare','prepare','/grid /solids noise /forces /bed /surfaceTap','ctl ground bricks sheet @clamp:linearClamp',
+             ['mask','cells','vb','sb'],half,params=[step,0,0,0])
+        for turn in range(2):
+            for color in range(2):
+                part('viscous'+'MN'[turn]+'RB'[color],'viscous','/grid /solids','ctl mask vb',['cells'],bricks,params=[color,0,0,0])
         part('divergence','divergence','/grid /mask /solids','ctl mask vc cells',['rhs','press'],half,params=[step,0,0,0])
         relax=lambda tag,color,flags:part('relax'+tag,'relax','/grid','ctl mask rhs bricks',['press'],bricks,params=[color,flags,0,0])
         relax('One',0,0)
@@ -60,16 +72,20 @@ def graph():
         relax('Three',0,3)
         relax('Four',1,1)
         part('project','project','/grid /solids','mask press vc sc',['cells','va','sa'],half,params=[step,0,0,0])
+        part('move','move','/grid /solids /pool /bed','flow ctl ground va vb',['bodies','tally'],(512,1,1),(256,1,1),params=[step,0,0,0])
+    detail('spread','spread','/grid /pool','bodies',['fine'],(512,1,1),(256,1,1))
+    detail('skinA','skin','/grid','sc:sheet',['fine','draft:sheetOut'],(64,64,1),key='skin',params=[0,0,0,0])
+    detail('skinB','skin','/grid','draft:sheet',['fine','sheet:sheetOut'],(64,64,1),key='skin',params=[1,0,0,0])
     detail('reduce','reduce','/grid /coarse','flow va sa',['bricks'],bricks)
     detail('glowFill','glow','/grid','bricks',['glow:glowOut'],bricks,(256,1,1))
-    detail('shade','shade','/grid /tap /solids /sun /thick','sa @clamp:linearClamp',['sunmap:sunmapOut'],(64,32,1),(8,8,1))
+    detail('shade','shade','/grid /tap /solids /sun /surfaceTap /thick','sa sheet @clamp:linearClamp',['sunmap:sunmapOut'],(64,32,1),(8,8,1))
     stage('illuminate','compute','common atlas','flow fields @clamp:linearClamp',['lit'],brick,block)
     stage('survey','compute','common atlas field','flow lit @clamp:linearClamp',['diagnostics'],(2,1,1),(4,1,1))
     stage('integrate','compute','common atlas noise surface normals optics preview',
           'flow lit @clamp:linearClamp @scene:scene @sky:dome @repeat:tile',
           ['radiance','ranges','scattering'],(256,288,2),(64,2,1))
-    detail('march','march','common /grid /tap /solids /sun /sunTap /window /glowTap /fire /smooth /smoke',
-           'flow ctl sa glow sunmap @clamp:linearClamp @scene:scene @sky:dome @repeat:tile',
+    detail('march','march','common /grid /tap /solids /sun /sunTap /window /glowTap /fire /smooth /smoke /surfaceTap /wet',
+           'flow ctl sa sb sheet glow sunmap @clamp:linearClamp @scene:scene @sky:dome @repeat:tile',
            ['radiance','ranges','scattering'],(64,36,2),(8,8,1),'compute')
     stage('resolve','post','common atlas noise surface normals optics lighting coverage','flow radiance ranges scattering @clamp:linearClamp @scene:scene lit @sky:dome @repeat:tile',vertices=3,lighting=dict(version=1,directional=True))
     stage('glints','draw','common atlas normals coverage','flow radiance ranges scattering @clamp:linearClamp @scene:scene lit',
@@ -79,7 +95,9 @@ def graph():
     rows=dict(instances=2,instanceRows=dict(resource='spec',stride=80*16),depth='none',lighting=dict(version=1,directional=True))
     detail('dim','dim','/grid /solids /sun /sunTap','sunmap @scene:scene @sky:dome @repeat:tile',(),None,
            mode='draw',vertices=3,blend='alpha',**rows)
-    detail('detail','detail','/grid /tap /solids /window /compose',
-           'radiance ranges scattering va @clamp:linearClamp @scene:scene',(),None,
+    detail('detail','detail','noise /grid /tap /solids /window /compose /surfaceTap /liquid',
+           'radiance ranges scattering va sheet @clamp:linearClamp @scene:scene @sky:dome @repeat:tile',(),None,
            mode='draw',vertices=6,blend='replace',**rows)
+    detail('drops','drops','/grid /solids /pool /surfaceTap','bodies sheet @clamp:linearClamp @sky:dome @repeat:tile',(),None,
+           mode='draw',vertices=6*65536,blend='alpha',**dict(rows,depth='test'))
     return dict(resources=resources,shaders=shaders,passes=passes)

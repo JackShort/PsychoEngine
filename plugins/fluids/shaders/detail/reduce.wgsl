@@ -13,7 +13,7 @@ fn cs_main(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_id) l:vec3u
         // oe:repeat 2 j
         let px=texelOf(s.g,s.c+vec3u(0u,0u,4u*j));
         let v=textureLoad(va,px,0);
-        if (v.w<1.5 && (gas || v.w>.5)){a+=vec4f(v.xyz,1.);}
+        if (v.w<1.5 && (gas || v.w>.5) && all(v.xyz<vec3f(9000.))){a+=vec4f(v.xyz,1.);}
         if (gas){
             let q=textureLoad(sa,px,0);
             let heat=saturate(q.y);
@@ -49,6 +49,9 @@ fn cs_main(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_id) l:vec3u
         }else{
             guide.y=0.;
             if (coarse.d<.002){guide=vec4f(0.);}
+            // A depth layer only knows the flow below its own surface. Jets
+            // and splashes above it stay free.
+            if (spec[80u*g.r+3u].w<3.5 && u.y*spec[80u*g.r+3u].y>coarse.bed+1.3*coarse.d+4.*g.d.y){guide=vec4f(0.);}
         }
     }
     bricks[4u*brick+2u]=clamp(guide,vec4f(-20.),vec4f(20.));

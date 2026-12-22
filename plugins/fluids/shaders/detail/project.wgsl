@@ -53,14 +53,15 @@ fn cs_main(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_id) l:vec3u
             u=0.;
             if (c[k]>0){u=solidAt(g.r,(vec3f(c)+.5-.5*vec3f(e))*g.d).v[k];}
         }
-        v[k]=u;
+        // Faces without liquid carry a sentinel that particles skip.
+        v[k]=select(9999.,u,kind==1u || near==1u || a0<.01);
         atomicStore(&cells[7u*i+2u*k],0u);
         atomicStore(&cells[7u*i+2u*k+1u],0u);
     }
     // oe:end
     if (!gas){atomicStore(&cells[7u*i+6u],0u);}
     let top=2.*spec[80u*g.r+16u].w;
-    v=clamp(v,vec3f(-top),vec3f(top));
+    v=select(clamp(v,vec3f(-top),vec3f(top)),v,v==vec3f(9999.));
     textureStore(va,px,vec4f(v,f32(kind)));
     if (gas){textureStore(sa,px,q);}
 }

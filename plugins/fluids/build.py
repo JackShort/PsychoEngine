@@ -81,7 +81,7 @@ def schema():
       # Presentation only. No query and no force ever reads the detailed state.
       'detail':command(90000,region=region,enabled=arg(B,True),share=arg(U,1,1,2),follow=arg(F,.6,0,20),
                 shadow=unit1,turbulence=arg(F,0,0,40),fuelRatio=arg(F,0,0,20),ignition=arg(F,.15,0,1),
-                burnRate=arg(F,3,0,60),coolingGain=arg(F,1,0,50),heatRelease=arg(F,1.6,0,20),expansion=arg(F,.8,0,10),
+                burnRate=arg(F,3,0,60),coolingGain=arg(F,1,0,50),buoyancyGain=arg(F,1,0,10),heatRelease=arg(F,1.6,0,20),expansion=arg(F,.8,0,10),
                 soot=arg(F,.6,0,10),flameK=arg(F,1900,800,6000),cohesion=arg(F,0,0,50),
                 yieldStress=arg(F,0,0,5000),splash=arg(F,.95,0,1),foam=arg(F,.6,0,4),
                 capacity=arg(F,0,0,1e6)),

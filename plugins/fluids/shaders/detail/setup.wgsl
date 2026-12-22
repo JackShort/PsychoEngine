@@ -1,8 +1,8 @@
 // One small bookkeeping dispatch per committed update. It compares published
 // generations and cumulative counters with the last ones this renderer saw,
 // so skipped ticks still emit the exact amount of liquid.
-// Rows: 0 kind, reset, dt, alive. 1 spawn totals. 2 drain quotas.
-// 3 birth counter, trim quota, seed count, volume. 4 generation, id, age.
+// Rows: 0 kind, reset, dt, alive. 1 running birth totals. 2 share removed by
+// each drain. 3 birth counter, share trimmed, seed count, volume. 4 generation, id, age.
 // 5 last counters. 6 last source ids. 16.. running volume of coarse cells.
 fn ahead(now:f32,last:f32) -> f32 {
     let gap=now-last+select(0.,1048576.,now<last);
@@ -18,6 +18,7 @@ fn cs_main(@builtin(workgroup_id) id:vec3u){
     let head=spec[b];
     let seen=ctl[c+4u];
     let alive=f32(atomicExchange(&tally[32u*r],0u));
+    let inside=vec4f(vec4u(atomicLoad(&tally[32u*r+2u]),atomicLoad(&tally[32u*r+3u]),atomicLoad(&tally[32u*r+4u]),atomicLoad(&tally[32u*r+5u])));
     // oe:repeat 15 i
     atomicStore(&tally[32u*r+1u+i],0u);
     // oe:end
@@ -86,8 +87,8 @@ fn cs_main(@builtin(workgroup_id) id:vec3u){
     }
     ctl[c]=vec4f(f32(g.kind),select(0.,1.,reset),dt,alive);
     ctl[c+1u]=birth;
-    ctl[c+2u]=quota;
-    let trim=select(0.,floor(max(0.,excess-.01*room)*min(1.,dt)),!reset);
+    ctl[c+2u]=min(vec4f(1.),quota/max(vec4f(1.),inside));
+    let trim=select(0.,max(0.,excess-.01*room)*min(1.,dt)/max(1.,alive),!reset);
     ctl[c+3u]=vec4f(select((births+birth.w)%1048576.,0.,reset),trim,seeds,volume);
     ctl[c+4u]=vec4f(head.z,head.x,select(seen.z+dt,0.,reset),head.w);
     ctl[c+5u]=now;

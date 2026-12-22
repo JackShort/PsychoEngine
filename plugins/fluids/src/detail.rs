@@ -34,6 +34,7 @@ pub struct Detail {
     ignition: f32,
     burn: f32,
     chill: f32,
+    lift: f32,
     release: f32,
     expansion: f32,
     soot: f32,
@@ -138,6 +139,7 @@ impl State {
             ignition: f("ignition"),
             burn: f("burnRate"),
             chill: f("coolingGain"),
+            lift: f("buoyancyGain"),
             release: f("heatRelease"),
             expansion: f("expansion"),
             soot: f("soot"),
@@ -332,7 +334,7 @@ fn describe(r: &mut [Row; ROWS], l: &Layer, d: &Detail, slot: usize, t: u32) {
     let wind = l.boundary.provider != 0 && l.boundary.provider < 3;
     r[6] = pack(a.gravity, d.follow);
     r[7] = pack(turn(l.boundary.wind), wind as u32 as f32);
-    r[8] = [m.buoyancy, m.spin, m.dissipation, m.cooling * d.chill];
+    r[8] = [m.buoyancy * d.lift, m.spin, m.dissipation, m.cooling * d.chill];
     r[9] = [d.burn, d.release, d.expansion, d.soot];
     r[10] = [d.ignition, d.turbulence, d.kelvin, d.shadow];
     r[11] = [m.nu, d.yields / m.rho, d.cohesion, d.splash];
@@ -344,7 +346,10 @@ fn describe(r: &mut [Row; ROWS], l: &Layer, d: &Detail, slot: usize, t: u32) {
     ];
     r[13] = pack(m.tint, m.sigma);
     r[14] = pack(m.absorption, m.glow);
-    r[15] = [m.ior, m.rough, m.scatter, m.drag];
+    // A depth layer needs drag to stand in for bed friction. The detailed
+    // liquid resolves the bed and its viscosity, so drag would count twice.
+    let drag = if a.solver == SHALLOW { 0. } else { m.drag };
+    r[15] = [m.ior, m.rough, m.scatter, drag];
     r[16] = [
         a.open as f32,
         d.fuel,
@@ -372,7 +377,15 @@ fn describe(r: &mut [Row; ROWS], l: &Layer, d: &Detail, slot: usize, t: u32) {
         let total = if s.drain != 0 { s.removed } else { s.admitted };
         let shape = if s.drain != 0 { -1. } else { g.shape as f32 };
         b[0] = pack(a.local(g.center), shape);
-        b[1] = pack(g.half, if on { s.rate * ramp } else { 0. });
+        // A point opening gets the cross-section its flow and speed imply.
+        let half = if g.shape == 1 || g.shape == 4 {
+            let speed = sqrt(dot(g.velocity, g.velocity)).max(0.3);
+            let widest = a.size[0].min(a.size[1]).min(a.size[2]);
+            [(0.5 * sqrt(s.rate / speed)).clamp(0.005, 0.2 * widest); 3]
+        } else {
+            g.half
+        };
+        b[1] = pack(half, if on { s.rate * ramp } else { 0. });
         b[2] = local_q(a, g.q);
         b[3] = pack(turn(g.velocity), s.heat);
         // Counters let a renderer that skipped ticks emit the exact total.

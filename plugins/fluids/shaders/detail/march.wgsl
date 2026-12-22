@@ -57,6 +57,13 @@ fn cs_main(@builtin(global_invocation_id) id:vec3u){
         }
         // oe:end
     }
+    if (g.kind==2u){
+        let hit=wetRay(g,eye,dir,near,far);
+        textureStore(radiance,pixel,vec4f(hit.foam,hit.peak,0.,hit.cover));
+        textureStore(ranges,pixel,vec4f(hit.front,stop,hit.path,hit.back));
+        textureStore(scattering,pixel,vec4f(0.));
+        return;
+    }
     let cover=1.-m.through;
     textureStore(radiance,pixel,vec4f(clamp(m.color,vec3f(0.),vec3f(60000.)),cover));
     textureStore(ranges,pixel,vec4f(m.front,stop,select(0.,64.,far>near),-log(max(m.through,1e-4))));

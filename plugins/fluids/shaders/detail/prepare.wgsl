@@ -1,13 +1,5 @@
 // Classify cells and face openings. For liquid also turn the accumulated
 // momentum into velocities, then add gravity, fields and cohesion.
-fn bedAt(g:Grid,p:vec3f) -> f32 {
-    if (spec[80u*g.r+16u].z<.5){return -1e3;}
-    let q=clamp(p.xz/spec[80u*g.r+3u].xz,vec2f(0.),vec2f(1.))*31.;
-    let a=min(vec2u(q),vec2u(30u));
-    let f=q-vec2f(a);
-    let i=1024u*g.r+a.x+32u*a.y;
-    return mix(mix(ground[i],ground[i+1u],f.x),mix(ground[i+32u],ground[i+33u],f.x),f.y);
-}
 fn gapAt(g:Grid,x:vec3f) -> f32 {
     let p=x*g.d;
     var d=solidAt(g.r,p).d;
@@ -57,8 +49,8 @@ fn cs_main(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_id) l:vec3u
         valid[k]=1.;
     }
     // oe:end
-    let foam=f32(tag&65535u)/(255.*max(1.,count));
-    textureStore(vb,px,vec4f(old,count));
+    let foam=f32(tag&65535u)/(127.*max(1.,count));
+    textureStore(vb,px,vec4f(select(vec3f(9999.),old,valid>vec3f(0.)),count));
     textureStore(sb,px,vec4f(foam,count,length(old),0.));
     let push=fieldsAt(g.r,p,old,ctl[96u*g.r+4u].z);
     let wind=spec[b+7u];
@@ -66,6 +58,12 @@ fn cs_main(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_id) l:vec3u
     if (wind.w>.5){force+=.2*(wind.xyz-old);}
     let guide=guideAt(g,x);
     let pull=(1.-exp(-spec[b+6u].w*dt))*smoothstep(.0,.3,length(old));
+    // Cohesion pulls loose liquid towards its bulk, only near the surface.
+    if (spec[b+11u].z>0. && count>0.){
+        let e=vec3f(1.,0.,0.);
+        let slope=vec3f(surfaceAt(g,x+e.xyy)-surfaceAt(g,x-e.xyy),surfaceAt(g,x+e.yxy)-surfaceAt(g,x-e.yxy),surfaceAt(g,x+e.yyx)-surfaceAt(g,x-e.yyx));
+        force+=spec[b+11u].z*slope;
+    }
     var fresh=(old+dt*force+pull*guide.xyz)/(1.+dt*spec[b+15u].w);
     // oe:repeat 3 k
     atomicStore(&cells[7u*i+2u*k],bitcast<u32>(select(0.,fresh[k],valid[k]>0.)));

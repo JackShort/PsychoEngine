@@ -22,11 +22,13 @@ fn detailOn(r:u32) -> bool {return spec[80u*r].y>.5;}
 }
 fn layerOf(r:u32,uv:vec2f,stop:f32,window:vec4f) -> Detailed {
     if (!detailOn(r)){return Detailed(vec4f(0.),60000.,60000.);}
+    if (spec[80u*r].y>1.5){return liquidDetail(r,uv,stop,window);}
     return gasDetail(r,uv,stop,window);
 }
 fn flowAt(r:u32,p:vec3f) -> vec3f {
     let g=gridOf(r);
-    return turn(spec[80u*r+2u],tap(va,g,regionPoint(r,p)/g.d).xyz);
+    let v=tap(va,g,regionPoint(r,p)/g.d).xyz;
+    return select(turn(spec[80u*r+2u],v),vec3f(0.),any(abs(v)>vec3f(200.)));
 }
 @fragment fn fs_main(q:Quad) -> OESurface {
     let uv=q.clip.xy*oe.screen.zw;
@@ -47,8 +49,9 @@ fn flowAt(r:u32,p:vec3f) -> vec3f {
     let solid=smoothstep(.06,.4,cover);
     let p=oe.eye.xyz+ray*mix(min(stop,30000.),mid,solid);
     let v=solid*flowAt(r,oe.eye.xyz+ray*mid)*(f32(min(oe.ids.y,3u))/60.);
+    let wet=spec[80u*r].y>1.5;
     let heat=saturate(bright*.6);
-    var out=oe_surface(rgb,p,p-v,cover*mix(.45,.9,heat));
-    out.color.a=bg.w;
+    var out=oe_surface(rgb,p,p-v,cover*select(mix(.45,.9,heat),.4,wet));
+    out.color.a=select(bg.w,mid,wet && cover>.5);
     return out;
 }

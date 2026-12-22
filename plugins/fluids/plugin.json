@@ -88,6 +88,7 @@
     "lib/detail.wgsl",
     "lib/dim.wgsl",
     "lib/divergence.wgsl",
+    "lib/drops.wgsl",
     "lib/fluids.wasm",
     "lib/gasAdvect.wgsl",
     "lib/gasForce.wgsl",
@@ -97,6 +98,7 @@
     "lib/integrate.wgsl",
     "lib/lift.wgsl",
     "lib/march.wgsl",
+    "lib/move.wgsl",
     "lib/prepare.wgsl",
     "lib/project.wgsl",
     "lib/reconstruct.wgsl",
@@ -104,21 +106,27 @@
     "lib/relax.wgsl",
     "lib/resolve.wgsl",
     "lib/restrict.wgsl",
+    "lib/scatter.wgsl",
     "lib/setup.wgsl",
     "lib/shade.wgsl",
+    "lib/skin.wgsl",
     "lib/splat.wgsl",
     "lib/spray.wgsl",
+    "lib/spread.wgsl",
     "lib/survey.wgsl",
+    "lib/viscous.wgsl",
     "render.py",
     "shaders/atlas.wgsl",
     "shaders/clearMass.wgsl",
     "shaders/common.wgsl",
     "shaders/coverage.wgsl",
+    "shaders/detail/bed.wgsl",
     "shaders/detail/coarse.wgsl",
     "shaders/detail/compose.wgsl",
     "shaders/detail/detail.wgsl",
     "shaders/detail/dim.wgsl",
     "shaders/detail/divergence.wgsl",
+    "shaders/detail/drops.wgsl",
     "shaders/detail/fire.wgsl",
     "shaders/detail/forces.wgsl",
     "shaders/detail/gasAdvect.wgsl",
@@ -127,22 +135,31 @@
     "shaders/detail/glowTap.wgsl",
     "shaders/detail/grid.wgsl",
     "shaders/detail/lift.wgsl",
+    "shaders/detail/liquid.wgsl",
     "shaders/detail/march.wgsl",
     "shaders/detail/mask.wgsl",
+    "shaders/detail/move.wgsl",
+    "shaders/detail/pool.wgsl",
     "shaders/detail/prepare.wgsl",
     "shaders/detail/project.wgsl",
     "shaders/detail/reduce.wgsl",
     "shaders/detail/relax.wgsl",
     "shaders/detail/restrict.wgsl",
+    "shaders/detail/scatter.wgsl",
     "shaders/detail/setup.wgsl",
     "shaders/detail/shade.wgsl",
+    "shaders/detail/skin.wgsl",
     "shaders/detail/smoke.wgsl",
     "shaders/detail/smooth.wgsl",
     "shaders/detail/solids.wgsl",
+    "shaders/detail/spread.wgsl",
     "shaders/detail/sun.wgsl",
     "shaders/detail/sunTap.wgsl",
+    "shaders/detail/surfaceTap.wgsl",
     "shaders/detail/tap.wgsl",
     "shaders/detail/thick.wgsl",
+    "shaders/detail/viscous.wgsl",
+    "shaders/detail/wet.wgsl",
     "shaders/detail/window.wgsl",
     "shaders/field.wgsl",
     "shaders/glints.wgsl",
@@ -169,12 +186,14 @@
     "src/solve.rs",
     "src/transport.rs",
     "templates/blaze.json",
+    "templates/burst.json",
     "templates/cache.psy",
     "templates/campfire.json",
     "templates/fire.json",
     "templates/flood.json",
     "templates/fountain.json",
     "templates/materials.json",
+    "templates/mud.json",
     "templates/prepare.psy",
     "templates/volcano.json",
     "templates/vortex.json",
@@ -184,6 +203,7 @@
     "tests/cases.json",
     "tests/check.py",
     "tests/cinema.py",
+    "tests/detail.mjs",
     "tests/flipbook.mjs",
     "tests/handoff.py",
     "tests/hearth.mjs",
@@ -958,6 +978,12 @@
                 "default": 1,
                 "min": 0,
                 "max": 50
+              },
+              "buoyancyGain": {
+                "type": "f32",
+                "default": 1,
+                "min": 0,
+                "max": 10
               },
               "heatRelease": {
                 "type": "f32",
@@ -2791,6 +2817,32 @@
             "format": "atomic",
             "bytes": 7340032
           },
+          "bodies": {
+            "kind": "buffer",
+            "format": "vec4f",
+            "bytes": 4194304
+          },
+          "fine": {
+            "kind": "buffer",
+            "format": "atomic",
+            "bytes": 4194304
+          },
+          "sheet": {
+            "kind": "texture",
+            "format": "rgba16float",
+            "extent": [
+              1024,
+              640
+            ]
+          },
+          "draft": {
+            "kind": "texture",
+            "format": "rgba16float",
+            "extent": [
+              1024,
+              640
+            ]
+          },
           "press": {
             "kind": "buffer",
             "format": "f32",
@@ -3125,6 +3177,43 @@
             ]
           },
           {
+            "id": "scatterA",
+            "stage": "update",
+            "shader": "scatter",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "bodies",
+                "resource": "bodies",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "groups": [
+              512,
+              1,
+              1
+            ],
+            "workgroup": [
+              256,
+              1,
+              1
+            ]
+          },
+          {
             "id": "prepareA",
             "stage": "update",
             "shader": "prepare",
@@ -3147,6 +3236,16 @@
               {
                 "name": "bricks",
                 "resource": "bricks",
+                "access": "read"
+              },
+              {
+                "name": "sheet",
+                "resource": "sheet",
+                "access": "read"
+              },
+              {
+                "name": "linearClamp",
+                "resource": "@clamp",
                 "access": "read"
               },
               {
@@ -3179,6 +3278,198 @@
             "groups": [
               32,
               32,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousMRA",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousMBA",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              1,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousNRA",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousNBA",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              1,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
               1
             ],
             "workgroup": [
@@ -3590,6 +3881,106 @@
             ]
           },
           {
+            "id": "moveA",
+            "stage": "update",
+            "shader": "move",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "flow",
+                "resource": "flow",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "ground",
+                "resource": "ground",
+                "access": "read"
+              },
+              {
+                "name": "va",
+                "resource": "va",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "bodies",
+                "resource": "bodies",
+                "access": "readWrite"
+              },
+              {
+                "name": "tally",
+                "resource": "tally",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              512,
+              1,
+              1
+            ],
+            "workgroup": [
+              256,
+              1,
+              1
+            ]
+          },
+          {
+            "id": "scatterB",
+            "stage": "update",
+            "shader": "scatter",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "bodies",
+                "resource": "bodies",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "groups": [
+              512,
+              1,
+              1
+            ],
+            "workgroup": [
+              256,
+              1,
+              1
+            ]
+          },
+          {
             "id": "prepareB",
             "stage": "update",
             "shader": "prepare",
@@ -3612,6 +4003,16 @@
               {
                 "name": "bricks",
                 "resource": "bricks",
+                "access": "read"
+              },
+              {
+                "name": "sheet",
+                "resource": "sheet",
+                "access": "read"
+              },
+              {
+                "name": "linearClamp",
+                "resource": "@clamp",
                 "access": "read"
               },
               {
@@ -3644,6 +4045,198 @@
             "groups": [
               32,
               32,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousMRB",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousMBB",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              1,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousNRB",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "viscousNBB",
+            "stage": "update",
+            "shader": "viscous",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "mask",
+                "resource": "mask",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "cells",
+                "resource": "cells",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              1,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              32,
+              16,
               1
             ],
             "workgroup": [
@@ -4055,6 +4648,187 @@
             ]
           },
           {
+            "id": "moveB",
+            "stage": "update",
+            "shader": "move",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "flow",
+                "resource": "flow",
+                "access": "read"
+              },
+              {
+                "name": "ctl",
+                "resource": "ctl",
+                "access": "read"
+              },
+              {
+                "name": "ground",
+                "resource": "ground",
+                "access": "read"
+              },
+              {
+                "name": "va",
+                "resource": "va",
+                "access": "read"
+              },
+              {
+                "name": "vb",
+                "resource": "vb",
+                "access": "read"
+              },
+              {
+                "name": "bodies",
+                "resource": "bodies",
+                "access": "readWrite"
+              },
+              {
+                "name": "tally",
+                "resource": "tally",
+                "access": "readWrite"
+              }
+            ],
+            "params": [
+              1,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              512,
+              1,
+              1
+            ],
+            "workgroup": [
+              256,
+              1,
+              1
+            ]
+          },
+          {
+            "id": "spread",
+            "stage": "update",
+            "shader": "spread",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "bodies",
+                "resource": "bodies",
+                "access": "read"
+              },
+              {
+                "name": "fine",
+                "resource": "fine",
+                "access": "readWrite"
+              }
+            ],
+            "groups": [
+              512,
+              1,
+              1
+            ],
+            "workgroup": [
+              256,
+              1,
+              1
+            ]
+          },
+          {
+            "id": "skinA",
+            "stage": "update",
+            "shader": "skin",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "sheet",
+                "resource": "sc",
+                "access": "read"
+              },
+              {
+                "name": "fine",
+                "resource": "fine",
+                "access": "readWrite"
+              },
+              {
+                "name": "sheetOut",
+                "resource": "draft",
+                "access": "write"
+              }
+            ],
+            "params": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              64,
+              64,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
+            "id": "skinB",
+            "stage": "update",
+            "shader": "skin",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "sheet",
+                "resource": "draft",
+                "access": "read"
+              },
+              {
+                "name": "fine",
+                "resource": "fine",
+                "access": "readWrite"
+              },
+              {
+                "name": "sheetOut",
+                "resource": "sheet",
+                "access": "write"
+              }
+            ],
+            "params": [
+              1,
+              0,
+              0,
+              0
+            ],
+            "groups": [
+              64,
+              64,
+              1
+            ],
+            "workgroup": [
+              8,
+              8,
+              4
+            ]
+          },
+          {
             "id": "reduce",
             "stage": "update",
             "shader": "reduce",
@@ -4141,6 +4915,11 @@
               {
                 "name": "sa",
                 "resource": "sa",
+                "access": "read"
+              },
+              {
+                "name": "sheet",
+                "resource": "sheet",
                 "access": "read"
               },
               {
@@ -4324,6 +5103,16 @@
               {
                 "name": "sa",
                 "resource": "sa",
+                "access": "read"
+              },
+              {
+                "name": "sb",
+                "resource": "sb",
+                "access": "read"
+              },
+              {
+                "name": "sheet",
+                "resource": "sheet",
                 "access": "read"
               },
               {
@@ -4586,6 +5375,11 @@
                 "access": "read"
               },
               {
+                "name": "sheet",
+                "resource": "sheet",
+                "access": "read"
+              },
+              {
                 "name": "linearClamp",
                 "resource": "@clamp",
                 "access": "read"
@@ -4593,6 +5387,16 @@
               {
                 "name": "scene",
                 "resource": "@scene",
+                "access": "read"
+              },
+              {
+                "name": "dome",
+                "resource": "@sky",
+                "access": "read"
+              },
+              {
+                "name": "tile",
+                "resource": "@repeat",
                 "access": "read"
               }
             ],
@@ -4608,12 +5412,61 @@
               "version": 1,
               "directional": true
             }
+          },
+          {
+            "id": "drops",
+            "stage": "draw",
+            "shader": "drops",
+            "bindings": [
+              {
+                "name": "spec",
+                "resource": "spec",
+                "access": "read"
+              },
+              {
+                "name": "bodies",
+                "resource": "bodies",
+                "access": "read"
+              },
+              {
+                "name": "sheet",
+                "resource": "sheet",
+                "access": "read"
+              },
+              {
+                "name": "linearClamp",
+                "resource": "@clamp",
+                "access": "read"
+              },
+              {
+                "name": "dome",
+                "resource": "@sky",
+                "access": "read"
+              },
+              {
+                "name": "tile",
+                "resource": "@repeat",
+                "access": "read"
+              }
+            ],
+            "vertices": 393216,
+            "blend": "alpha",
+            "instances": 2,
+            "instanceRows": {
+              "resource": "spec",
+              "stride": 1280
+            },
+            "depth": "test",
+            "lighting": {
+              "version": 1,
+              "directional": true
+            }
           }
         ],
         "budget": {
-          "bytes": 44968256,
-          "invocations": 24642570,
-          "vertices": 6945
+          "bytes": 63842624,
+          "invocations": 28443658,
+          "vertices": 793377
         },
         "shaderFiles": {
           "clearMass": "lib/clearMass.wgsl",
@@ -4622,12 +5475,17 @@
           "setup": "lib/setup.wgsl",
           "gasAdvect": "lib/gasAdvect.wgsl",
           "gasForce": "lib/gasForce.wgsl",
+          "scatter": "lib/scatter.wgsl",
           "prepare": "lib/prepare.wgsl",
+          "viscous": "lib/viscous.wgsl",
           "divergence": "lib/divergence.wgsl",
           "relax": "lib/relax.wgsl",
           "restrict": "lib/restrict.wgsl",
           "lift": "lib/lift.wgsl",
           "project": "lib/project.wgsl",
+          "move": "lib/move.wgsl",
+          "spread": "lib/spread.wgsl",
+          "skin": "lib/skin.wgsl",
           "reduce": "lib/reduce.wgsl",
           "glowFill": "lib/glowFill.wgsl",
           "shade": "lib/shade.wgsl",
@@ -4639,7 +5497,8 @@
           "glints": "lib/glints.wgsl",
           "spray": "lib/spray.wgsl",
           "dim": "lib/dim.wgsl",
-          "detail": "lib/detail.wgsl"
+          "detail": "lib/detail.wgsl",
+          "drops": "lib/drops.wgsl"
         }
       }
     }

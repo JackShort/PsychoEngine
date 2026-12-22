@@ -9,6 +9,8 @@ ROUTES={
     'volcano':[(10,'vent'),(54,'rush'),(171,'slope'),(171,'close',1),(171,'top',2),(302,'flow')],
     'campfire':[(30,'kindle'),(90,'flame'),(180,'steady'),(180,'close',1),(180,'side',2),(300,'late')],
     'blaze':[(40,'ignite'),(150,'spread'),(300,'rolling'),(300,'close',1),(300,'aerial',2),(420,'late')],
+    'burst':[(20,'rupture'),(90,'jet'),(240,'flood'),(240,'close',1),(420,'rising'),(420,'side',2)],
+    'mud':[(60,'slide'),(180,'around'),(300,'heap'),(300,'close',1),(480,'settled'),(480,'above',2)],
     'vortex':[(14,'source'),(74,'outbound'),(115,'prograde'),(115,'inclined',1),(115,'interior',2),(123,'polarity'),(194,'retrograde')]
 }
 def launch(p,key,quick=False,definition=None):
