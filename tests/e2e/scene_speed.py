@@ -8,7 +8,8 @@
 full internal resolution and prints GPU time per pass, CPU time, memory and
 launch stages. With an NVIDIA card it also samples the GPU clock during every
 read, because a mostly idle GPU lowers its clock and every pass then takes
-longer. `cold` starts a copy of the player under a new name, for which the
+longer. A camera that stands still keeps its shadow maps: `--move` with
+`--lens` measures one that travels. `cold` starts a copy of the player under a new name, for which the
 driver has no compiled shaders, and counts the busy threads each second.
 
 Needs `scripts/native.sh`, and `scripts/build.sh` for `scenes`.
@@ -27,7 +28,7 @@ import time
 import uuid
 
 root = Path(__file__).resolve().parents[2]
-SCENES = {"courtyard": "bench-courtyard", "canopy": "bench-canopy", "showcase": "v030-showcase",
+SCENES = {"courtyard": "bench-courtyard", "canopy": "bench-canopy", "highland": "highland", "showcase": "v030-showcase",
           "climate": "climate", "water": "water", "particles": "particles", "empty": None}
 PASSES = "culling shadowNear shadowFar giUpdate forward pyramid atmosphere reconstruct bloom transfer".split()
 EMPTY = """// @use scene
@@ -127,6 +128,12 @@ def start(work, steps, binary, scene, *flags, key=None):
                              "--script", str(work/"script.json")], cwd=work, stderr=open(work/"error.txt", "w"))
 
 
+def moved(lens, step, frames):
+    """The lens after `frames` steps of the same few metres."""
+    offset = [float(v)*frames for v in step.split(",")]
+    return lens | {k: [a+b for a, b in zip(lens[k], offset)] for k in ("eye", "target")}
+
+
 def desktop(args):
     work = root/"target/scene-speed/runs"/uuid.uuid4().hex[:8]
     modes = args.modes.split(",")
@@ -136,7 +143,12 @@ def desktop(args):
         if args.lens:
             steps += [platform("camera", lens=json.loads(args.lens), cut=True), {"wait": {"frames": 60}}]
         for k in range(args.reads):
-            steps += [{"wait": {"frames": 40}}, {"inspect": f"{mode}-{k}.json"}]
+            if args.move:
+                for n in range(k*40, k*40+40):
+                    steps += [platform("camera", lens=moved(json.loads(args.lens), args.move, n), cut=False), {"wait": {"frames": 1}}]
+            else:
+                steps += [{"wait": {"frames": 40}}]
+            steps += [{"inspect": f"{mode}-{k}.json"}]
     clock = Clock()
     flags = ["--window-mode", args.window, "--size", args.size]
     if args.profile:
@@ -167,11 +179,13 @@ def desktop(args):
         median = lambda column: round(statistics.median(r[column] or 0 for r in frames.values()), 2)
         passes = {name: median(i+2) for i, name in enumerate(PASSES)}
         total = median(1)
-        visuals = (graphics.get("geometry") or {}).get("visuals") or {}
+        geometry = graphics.get("geometry") or {}
+        visuals, land = geometry.get("visuals") or {}, geometry.get("landscape")
         out[mode] = dict(internal=graphics["internal"][:2], frames=len(frames), gpuMs=total, passes=passes,
                          unnamedMs=round(total-sum(passes.values()), 2), cpuMs=round(statistics.median(cpu), 2) if cpu else None,
                          intervalMs=state["metrics"]["frameMs"], memoryMiB=round((graphics.get("memory") or 0)/2**20),
                          triangles=visuals.get("triangles"), shadowTriangles=visuals.get("shadowTriangles"),
+                         landscape=land and {k: land[k] for k in ("patches", "groundTriangles", "coverTriangles", "shadowTriangles", "bytes")},
                          sunShadows={c["name"]: c["action"] for c in visuals.get("shadowCascades") or []}, reads=reads)
     print(json.dumps(dict(scene=str(args.scene), device=graphics["device"].get("name"), backend=graphics["device"].get("backend"),
                           launchMs=state["startup"]["launch"],
@@ -223,6 +237,7 @@ def main():
     one.add_argument("scene", type=Path)
     one.add_argument("--modes", default="1080p,1440p", help="output resolutions of the player's video settings, or native")
     one.add_argument("--lens", help="fixed camera as JSON with eye, target and fov")
+    one.add_argument("--move", help="metres the --lens moves in each measured frame, as X,Y,Z")
     one.add_argument("--key", help="key that starts the game, such as Enter, for one that opens in its own menu")
     one.add_argument("--profile", help="quality tier, or auto for the one the graphics card gets. Without it a scripted run uses the project's tier or Standard")
     one.add_argument("--reads", type=int, default=5)

@@ -5,7 +5,8 @@ normal map tilts every normal one way, an eye, a skin sample and skin with
 wrinkle maps for
 tests/fixtures/shading.assets, a decal surface with its glow for
 tests/fixtures/lighting-depth.assets, and a surface whose normal map tilts
-every normal one way for tests/fixtures/normal-frames.assets. Output is deterministic, so running
+every normal one way for tests/fixtures/normal-frames.assets, and the grass,
+rock, sand, snow and grass blades of tests/fixtures/highland.assets. Output is deterministic, so running
 this again leaves the committed files unchanged.
 
 python3 -B tests/fixtures/material_depth_assets.py
@@ -330,6 +331,62 @@ def tilt_surface(x=0.3, y=0.15, n=8):
     return archive.getvalue()
 
 
+def ground_surface(seed, low, high, bump, rough, n=128):
+    """A repeating ground tile: value noise in four octaves, coloured from
+    `low` to `high`, with the same noise as its bumps."""
+    def octave(cells, salt):
+        def corner(x, y):
+            h = zlib.crc32(struct.pack("<4i", x % cells, y % cells, salt, seed))
+            return (h & 0xffff) / 65535
+        def at(x, y):
+            u, v = x * cells / n, y * cells / n
+            i, j = math.floor(u), math.floor(v)
+            a, b = u - i, v - j
+            a, b = a * a * (3 - 2 * a), b * b * (3 - 2 * b)
+            top = corner(i, j) * (1 - a) + corner(i + 1, j) * a
+            low_ = corner(i, j + 1) * (1 - a) + corner(i + 1, j + 1) * a
+            return top * (1 - b) + low_ * b
+        return at
+    octaves = [(octave(4 << k, k), 0.5 ** (k + 1)) for k in range(4)]
+    heights = [[sum(f(x, y) * w for f, w in octaves) for x in range(n)] for y in range(n)]
+    def color(x, y):
+        t = min(1, max(0, (heights[y][x] - 0.22) / 0.5))
+        return [a + (b - a) * t for a, b in zip(low, high)] + [255]
+    def normal(x, y):
+        # +U is right and +V up the image.
+        dx = (heights[y][(x + 1) % n] - heights[y][x - 1]) * bump
+        dy = (heights[y - 1][x] - heights[(y + 1) % n][x]) * bump
+        l = math.sqrt(dx * dx + dy * dy + 1)
+        return [128 - 127 * dx / l, 128 - 127 * dy / l, 128 + 127 / l, 255]
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, pixel in [("ground_basecolor.png", color), ("ground_normal.png", normal),
+                            ("ground_roughness.png", lambda *_: (rough, rough, rough, 255))]:
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type, info.create_system = zipfile.ZIP_DEFLATED, 3
+            z.writestr(info, png(n, n, pixel))
+    return archive.getvalue()
+
+
+def blades(n=128):
+    """Eight tapered grass blades standing on the lower edge, cut out."""
+    def pixel(x, y):
+        up = (n - 1 - y) / (n - 1)
+        for k in range(8):
+            h = zlib.crc32(bytes([k, 7]))
+            root, lean, tall = (k + 0.5) / 8, ((h & 255) / 255 - 0.5) * 0.12, 0.62 + (h >> 8 & 255) / 255 * 0.36
+            if up < tall and abs(x / n - root - lean * up * up) < 0.034 * (1 - up / tall) + 0.004:
+                shade = 0.72 + 0.28 * up
+                return (142 * shade, 186 * shade, 66 * shade, 255)
+        return (120, 158, 56, 0)
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        info = zipfile.ZipInfo("blades_basecolor.png", date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type, info.create_system = zipfile.ZIP_DEFLATED, 3
+        z.writestr(info, png(n, n, pixel))
+    return archive.getvalue()
+
+
 def decal_glow(n=64):
     """A green ring on black."""
     def pixel(x, y):
@@ -377,6 +434,18 @@ def main():
     entries = [dict(id="tilt", file="tilt.zip", settings=dict(kind="surface", slot=2), **NOTICE),
                dict(id="tilt-turned", file="tilt-turned.zip", settings=dict(kind="surface", slot=12), **NOTICE)]
     (frames / "assets.json").write_text(json.dumps(entries, indent=2) + "\n")
+
+    highland = HERE / "highland.assets"
+    highland.mkdir(exist_ok=True)
+    entries = []
+    for seed, (name, low, high, bump, rough) in enumerate([
+            ("grass", (48, 66, 26), (104, 128, 56), 5, 225), ("rock", (74, 70, 66), (150, 143, 134), 9, 205),
+            ("sand", (150, 126, 88), (196, 172, 128), 3, 235), ("snow", (206, 214, 226), (246, 249, 252), 2, 150)]):
+        (highland / f"{name}.zip").write_bytes(ground_surface(seed, low, high, bump, rough))
+        entries.append(dict(id=name, file=f"{name}.zip", settings=dict(kind="surface"), **NOTICE))
+    (highland / "blades.zip").write_bytes(blades())
+    entries.append(dict(id="blades", file="blades.zip", settings=dict(kind="surface"), **NOTICE))
+    (highland / "assets.json").write_text(json.dumps(entries, indent=2) + "\n", newline="\n")
 
 
 if __name__ == "__main__":

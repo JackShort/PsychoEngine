@@ -18,6 +18,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` and its model, relief and eye variants, tiles | 13 | 5 | 5 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + native ray queries (`+rays`) | 13 | 5 | 6 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + live RTT (`@52`/`@53`) | 14 | 6 | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
+| Forward `land_surface` (a [landscape](terrain.md)’s ground), tiles | 14 (15 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
 | Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`) | 0 | 2–4 | 8,560 B (32,768 B `+params`) |
@@ -93,6 +94,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 48, 49 | `cloud_color`, `cloud_meta` | 2D textures | Half-res temporally resolved volumetric clouds (radiance + transmittance) and bilateral depth metadata; read via `textureLoad` | half-res × 8 B each | compose, `compose_lit` |
 | 50, 51 | `vis_gbuf0`, `vis_gbuf1` | 2D `rgba32uint` textures | Unpacked Visibility Buffer G-buffer (`vis_resolve`) or Phase 3 custom-material thin G-buffer (`custom_resolve`; 32 B/sample, lazy, 0 new binding slots) | internal × 16 B each (lazy) | `vis_resolve`, `custom_resolve` |
 | 52, 53 | `rtt_targets`, `rtt_sampler` | 2D array, sampler | Live RenderTarget camera atlas (optical scopes, monitors, mirrors), linked dynamically only when RTT views are active | per project (lazy) | forward shaded passes (`+rtt`) only; 0 non-forward passes |
+| 54, 55 | `land`, `land_maps` | storage, 2D array | A landscape’s heights and holes with its settings, and its maps of normals, paths, sand and painted weights | 4 B a corner; up to 2,048² (1,024²) × 4 B × 2 with mips | the ground’s own entry points (`land_*`) only |
 | 58, 59 | `traced_scene`, `traced_rows` | acceleration structure, storage | Native hardware ray-query TLAS and triangle-row lookup table (`trace_native.wgsl`, native desktop only) | per scene (dynamic refit) | `probes+rays` (8/8 storage), `forward+tiles+rays` (6/8, `vis_resolve` 7/8, `custom_resolve` 5/8) |
 
 Native probe updates and native forward shaders add the hardware ray-query acceleration structure at `@58` and its row table at `@59` (`probes+rays` stays at 8/8 storage buffers; `forward+tiles+rays` uses 6/8 on surface/transparent, 5/8 on `custom_resolve`, and 7/8 on `vis_resolve`; volumetric cloud shadows add zero storage buffers).

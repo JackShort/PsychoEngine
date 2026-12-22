@@ -11,6 +11,8 @@ const sky = {
 
 Set this object as `environment.sky` in a project edit. Yaw is in radians. Brightness and ambient are multipliers. Ambient affects illumination without brightening the visible sky. For the complete authored setup see [Witchlight](../examples/programs/witchlight.psy). Its second level rotates the same imported environment, shifts its color and reduces its energy.
 
+The ground itself is described in [Terrain with levels of detail](terrain.md).
+
 ## Cooking and inspection
 
 The default `ggx` cook preserves both sharp backdrop levels. It integrates the lower five reflection levels in linear light with 32, 96, 256, 512 and 1,024 directional samples per texel. A split-sum BRDF lookup handles view angle and material roughness. It occupies the otherwise unused alpha channel of a 128 × 64 level. The Compact profile omits the largest sky image. The nine real spherical-harmonic coefficients describe three bands of diffuse illumination. The diffuse calculation weights rows by solid angle and folds in the cosine kernel. This provides directional ambient light beyond the live irradiance grid.

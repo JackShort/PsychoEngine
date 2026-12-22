@@ -66,6 +66,15 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **See it.** A lake over an uneven bed, 0.03 m deep, flow `[0.012, -0.004]` m/s, no rain, no wake, seen from above in daylight.
 - **Check.** Calm, wind and wake side by side. Defaults of sea, river and waterfall and all water queries stay unchanged.
 
+### Bounce light on thin walls and at the edge of its range
+
+*Medium. Older than landscapes, which only make it easier to see.*
+
+- **Mottled walls.** A wall thinner than the 1.22 m between light probes shows soft dark spots, and sometimes small dark specks with hard edges. Seen on the room under the larger hole of `tests/fixtures/highland.psy`, and on the same room standing on plain flat ground. Leaving out the probes that stand below the ground makes no difference.
+- **Darker middle.** Ground lit by probes is slightly darker than ground lit by sky light alone. From far away this shows as a faint dark spot around the camera's target.
+- **Where.** `relocate` in `crates/render/src/shaders/probes.wgsl`, `grid_gather` in `light.wgsl`, and `outside` in `main.wgsl`.
+- **Check.** Capture highland from `eye:[31,2,27], target:[23,-8,15]` and from `eye:[500,160,200], target:[900,220,-300]`.
+
 ### Smaller rendering items
 
 - **Ribbon and spark length** differs between runs of one build and between the players. It looks tied to the frame rate. Find where the segment length comes from and make it follow time. *Small.*
@@ -230,6 +239,15 @@ What a solution needs, read from the code and not tried:
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
 
+### Rooms under a landscape for films and boats
+
+*Small. Read in the code, not yet seen in a game.* Bodies, rays, routes and drawing know the holes of [terrain.landscape](terrain.md). Two places still compare with the height of the missing ground:
+
+- **Film cameras.** `terrain` and `crosses` in `crates/engine/src/cinema/clearance.rs` count a camera in a room under a hole as buried, and a shot with `clearance` lifts it out (`crates/engine/src/cinema/clock.rs`).
+- **Boats.** `waterline` in `crates/world/src/physics/fluid.rs` finds no water where the ground is higher, so nothing floats in a pool under a hole.
+
+Ask `Terrain::hole` first, as `crates/interface/src/pick.rs` does. Check with a shot and a floating box in the hall of `tests/fixtures/highland.psy`.
+
 ## Sound
 
 ### ER-105 · Offline mix budget across a long battle
@@ -280,3 +298,5 @@ What a solution needs, read from the code and not tried:
 **Particle counts in the games.** Emitters that fire in bursts take a `burst` value since ER-38. Suggested for Dreadnaught: report 6, muzzleGlow 6, plume0 3, plume1 3, plume2 2. The game sets these, not the engine.
 
 **Controllers.** Recording between the players was checked with scripted controllers, not real ones.
+
+**Navigation.** The time and size of a walk mesh over a whole landscape of 4 km. So far routes were checked close to the holes of `tests/fixtures/highland.psy`.
