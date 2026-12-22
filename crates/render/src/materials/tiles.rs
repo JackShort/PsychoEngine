@@ -124,6 +124,9 @@ pub(crate) struct Residency {
     calm: u32,
     /// Layers of the latest feedback that draw with a bias.
     blurred: usize,
+    /// Films only: the tiles the page table may show. Everything else in the
+    /// cache stays hidden, so a picture depends on its own exposure alone.
+    shown: Option<HashSet<u32>>,
     frame: u64,
     stats: Stats,
 }
@@ -188,6 +191,7 @@ impl Residency {
             bias: [0; MAX_LAYERS],
             calm: 0,
             blurred: 0,
+            shown: None,
             frame: 0,
             stats: Stats::default(),
         })
@@ -227,6 +231,10 @@ impl Residency {
             if !tiles.is_empty() {
                 seen.push((slot, tiles));
             }
+        }
+        if self.shown.is_some() {
+            self.bias = [0; MAX_LAYERS];
+            self.calm = 0;
         }
         let needed = self.fit(&seen);
         self.blurred = seen.iter().filter(|s| self.bias[s.0] > 0).count();
@@ -351,6 +359,47 @@ impl Residency {
         kept.iter().enumerate().map(|(new, (_, old))| (*old, new as u32)).collect()
     }
 
+    /// Start an offline exposure: hide every tile and want none.
+    fn open(&mut self) {
+        self.shown = Some(HashSet::new());
+        self.needed.clear();
+        self.wanted.clear();
+        self.blurred = 0;
+        self.dirty = self.entries.map(|e| e.is_some());
+    }
+    /// Show the tiles the exposure wants, in slots that follow from the set
+    /// alone, because a slot's place can round a filtered read differently.
+    /// Returns the old and new slot of each tile that moved.
+    fn show(&mut self) -> Vec<(u32, u32)> {
+        let before = self.resident.clone();
+        let mut order: Vec<u32> = self.needed.iter().filter(|k| self.resident(**k)).copied().collect();
+        order.sort_unstable();
+        for (to, k) in order.into_iter().enumerate() {
+            let from = self.resident[&k] as usize;
+            if from == to {
+                continue;
+            }
+            self.owner.swap(from, to);
+            self.used.swap(from, to);
+            self.resident.insert(k, to as u32);
+            match self.owner[from] {
+                u32::MAX => {
+                    if let Some(s) = self.free.iter_mut().find(|s| **s == to as u32) {
+                        *s = from as u32;
+                    }
+                }
+                other => {
+                    self.resident.insert(other, from as u32);
+                }
+            }
+        }
+        self.shown = Some(self.needed.clone());
+        self.dirty = self.entries.map(|e| e.is_some());
+        let mut moves: Vec<_> = self.resident.iter().map(|(k, s)| (before[k], *s)).filter(|(a, b)| a != b).collect();
+        moves.sort_unstable();
+        moves
+    }
+
     /// Add tile (x, y) of `level` and every ancestor not already there.
     fn want(&self, needed: &mut HashSet<u32>, slot: u32, level: u32, mut x: u32, mut y: u32) {
         let Some(e) = self.entries[slot as usize] else { return };
@@ -450,7 +499,9 @@ impl Residency {
             let parent = 2 * t0 - ((2 * t0) >> (level + 1));
             for y in 0..count {
                 for x in 0..count {
-                    let value = match self.resident.get(&key(slot, level, x, y)) {
+                    let k = key(slot, level, x, y);
+                    let shown = self.shown.as_ref().is_none_or(|s| s.contains(&k));
+                    let value = match self.resident.get(&k).filter(|_| shown) {
                         Some(&s) => 1 << 31 | level << 16 | (s / self.side) << 8 | s % self.side,
                         None if level + 1 < e.levels => self.mirror[((e.row + y / 2) * self.width + parent + x / 2) as usize],
                         None => 0,
@@ -475,6 +526,8 @@ pub(crate) struct Tiles {
     /// Bytes the profile allows the cache. Zero turns virtual layers off.
     budget: usize,
     cache: Option<(w::Texture, w::TextureView)>,
+    /// Where a film's tiles wait while they trade slots.
+    spare: Option<w::Texture>,
     empty: w::TextureView,
     /// Binding 40: the page table's width, then its rows.
     pages: w::Buffer,
@@ -503,6 +556,15 @@ fn texture(d: &w::Device, label: &str, size: w::Extent3d, format: w::TextureForm
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
+}
+fn copy_slot(e: &mut w::CommandEncoder, from: (&w::Texture, u32, u32), to: (&w::Texture, u32, u32)) {
+    let place = |(texture, s, side)| w::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin: w::Origin3d { x: s % side * tiled::SLOT, y: s / side * tiled::SLOT, z: 0 },
+        aspect: w::TextureAspect::All,
+    };
+    e.copy_texture_to_texture(place(from), place(to), w::Extent3d { width: tiled::SLOT, height: tiled::SLOT, depth_or_array_layers: 2 });
 }
 fn array_view(t: &w::Texture) -> w::TextureView {
     t.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() })
@@ -549,6 +611,7 @@ impl Tiles {
             format,
             budget,
             cache: None,
+            spare: None,
             empty,
             pages,
             table: crate::gpu::upload(d, "virtual layers", w::BufferUsages::UNIFORM, &state.table()),
@@ -605,6 +668,7 @@ impl Tiles {
         if side == self.state.side {
             return false;
         }
+        self.spare = None;
         let (old_side, old) = (self.state.side, self.cache.take());
         let moves = self.state.resize(side);
         let Some((old, _)) = old else { return false };
@@ -612,14 +676,7 @@ impl Tiles {
         let new = &self.cache.as_ref().unwrap().0;
         let mut e = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("virtual tile cache resize") });
         for (from, to) in moves {
-            let place = |texture, s: u32, side: u32| w::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: w::Origin3d { x: s % side * tiled::SLOT, y: s / side * tiled::SLOT, z: 0 },
-                aspect: w::TextureAspect::All,
-            };
-            e.copy_texture_to_texture(place(&old, from, old_side), place(new, to, side),
-                w::Extent3d { width: tiled::SLOT, height: tiled::SLOT, depth_or_array_layers: 2 });
+            copy_slot(&mut e, (&old, from, old_side), (new, to, side));
         }
         q.submit(Some(e.finish()));
         true
@@ -639,17 +696,43 @@ impl Tiles {
         true
     }
 
+    /// Start a film exposure, whose pictures show the tiles it asks for and no
+    /// others. Requests of earlier draws are dropped.
+    pub fn open(&mut self) {
+        self.state.open();
+        self.history.clear();
+        self.seen = self.state.frame + 1;
+    }
+    /// Show the tiles the exposure asked for, once they are all here.
+    pub fn show(&mut self, d: &w::Device, q: &w::Queue) {
+        let moves = self.state.show();
+        if let Some((cache, _)) = self.cache.as_ref().filter(|_| !moves.is_empty()) {
+            let spare = self.spare.get_or_insert_with(|| texture(d, "virtual tile moves", cache.size(), cache.format()));
+            let side = self.state.side;
+            let mut e = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("virtual tile moves") });
+            for &(from, to) in &moves {
+                copy_slot(&mut e, (cache, from, side), (spare, to, side));
+            }
+            for &(_, to) in &moves {
+                copy_slot(&mut e, (spare, to, side), (cache, to, side));
+            }
+            q.submit(Some(e.finish()));
+        }
+        self.write_pages(q);
+    }
+
     /// Record the feedback gather of one view. `feedback` is the coverage
     /// attachment of the view that just drew. Every view of a frame adds
     /// its requests to the same bits: the first clears them and the last
-    /// starts their readback.
+    /// starts their readback. It reads one pixel in each `stride` by `stride`
+    /// block: `STRIDE` when live, every pixel in a film.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, gather: &w::ComputePipeline, feedback: &w::TextureView, size: [u32; 2], timer: Option<w::ComputePassTimestampWrites<'_>>, first: bool, last: bool) {
+    pub fn encode(&self, d: &w::Device, q: &w::Queue, e: &mut w::CommandEncoder, gather: &w::ComputePipeline, feedback: &w::TextureView, size: [u32; 2], stride: u32, timer: Option<w::ComputePassTimestampWrites<'_>>, first: bool, last: bool) {
         if !self.active() {
             return;
         }
         if first {
-            q.write_buffer(&self.step, 0, bytemuck::cast_slice(&[self.state.frame as u32, STRIDE, self.state.words, 0]));
+            q.write_buffer(&self.step, 0, bytemuck::cast_slice(&[self.state.frame as u32, stride, self.state.words, 0]));
             e.clear_buffer(&self.bits, 0, None);
         }
         let group = crate::gpu::group(d, gather, &[
@@ -662,7 +745,7 @@ impl Tiles {
             let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("virtual tile feedback"), timestamp_writes: timer });
             pass.set_pipeline(gather);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(size[0].div_ceil(8 * STRIDE), size[1].div_ceil(8 * STRIDE), 1);
+            pass.dispatch_workgroups(size[0].div_ceil(8 * stride), size[1].div_ceil(8 * stride), 1);
         }
         if !last {
             return;
@@ -713,7 +796,9 @@ impl Tiles {
         };
         if let Some((frame, bits)) = latest {
             self.seen = frame + 1;
-            if self.history.len() == (STRIDE * STRIDE) as usize {
+            if self.state.shown.is_some() {
+                self.history.clear();
+            } else if self.history.len() == (STRIDE * STRIDE) as usize {
                 self.history.pop_front();
             }
             self.history.push_back(bits);
@@ -727,6 +812,10 @@ impl Tiles {
         }
         let rebind = !self.staged.is_empty() && self.allocate(d);
         self.upload(q);
+        self.write_pages(q);
+        rebind
+    }
+    fn write_pages(&mut self, q: &w::Queue) {
         for e in self.state.rebuild_dirty() {
             let t0 = e.edge / tiled::TILE;
             let width = self.state.width;
@@ -735,7 +824,6 @@ impl Tiles {
             // region stay as the mirror holds them.
             q.write_buffer(&self.pages, 4 * (1 + start as u64), bytemuck::cast_slice(&self.state.mirror[start..start + (t0 * width) as usize]));
         }
-        rebind
     }
 
     pub fn requests(&self) -> Vec<u32> {
@@ -934,6 +1022,57 @@ mod tests {
         assert_eq!((r.lookup(3, 1, 5, 2) >> 16) & 15, 2);
         // Tiles under another level-2 ancestor stay on the array.
         assert_eq!(r.lookup(3, 0, 0, 0), 0);
+    }
+
+    /// Load what is wanted and show it, as a film does before an exposure.
+    fn expose(r: &mut Residency, tiles: &[(u32, u32, u32, u32)]) -> Vec<u32> {
+        r.open();
+        tick(r, tiles);
+        for k in r.wanted.clone() {
+            r.place(k).unwrap();
+        }
+        r.show();
+        r.rebuild_dirty();
+        r.mirror.clone()
+    }
+
+    #[test]
+    fn a_film_exposure_shows_its_own_tiles_whatever_the_cache_held() {
+        let layers = [layer(3, 4096), layer(9, 1024)];
+        let (first, second) = ([(3, 0, 10, 4), (9, 0, 6, 6)], [(3, 0, 11, 4), (3, 1, 9, 9)]);
+        let alone = expose(&mut Residency::new(&layers, 4).unwrap(), &second);
+        let mut r = Residency::new(&layers, 4).unwrap();
+        // Tiles nobody asked for and a layer blurred by an earlier view.
+        for (x, y) in [(0, 0), (1, 0), (5, 5)] {
+            r.place(key(3, 1, x, y)).unwrap();
+        }
+        r.bias[3] = 2;
+        let opening = expose(&mut r, &first);
+        assert_ne!(opening, alone);
+        assert!(r.resident(key(3, 1, 5, 5)));
+        assert_eq!(r.lookup(3, 1, 5, 5), 0);
+        assert_eq!(expose(&mut r, &second), alone);
+        assert_eq!(expose(&mut r, &first), opening);
+        // Tiles trade slots without losing one.
+        for (k, s) in &r.resident {
+            assert_eq!(r.owner[*s as usize], *k);
+            assert!(!r.free.contains(s));
+        }
+        assert_eq!(r.resident.len() + r.free.len(), 16);
+        assert!(r.show().is_empty());
+    }
+
+    #[test]
+    fn a_live_view_keeps_showing_every_resident_tile() {
+        let mut r = Residency::new(&[layer(3, 4096)], 4).unwrap();
+        tick(&mut r, &[(3, 0, 10, 4)]);
+        let s = r.place(key(3, 1, 5, 5)).unwrap();
+        tick(&mut r, &[(3, 0, 10, 4)]);
+        assert!(!r.needed.contains(&key(3, 1, 5, 5)));
+        assert_eq!(r.lookup(3, 1, 5, 5), 1 << 31 | 1 << 16 | (s / 4) << 8 | s % 4);
+        r.bias[3] = 1;
+        tick(&mut r, &[(3, 0, 10, 4)]);
+        assert_eq!(r.bias[3], 1);
     }
 
     #[test]

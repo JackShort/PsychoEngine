@@ -41,7 +41,7 @@ for(const [name,item] of Object.entries(manifest.files)){
 }
 files.set('manifest.json',[path.join(build,'manifest.json')])
 for(const file of ['player.js','player_bg.wasm'])files.set(file,[path.join(client,file)])
-for(const file of ['audio.mjs','audio-graphs.mjs','levels.mjs'])files.set(file,[path.join(home,'../../web/'+file)])
+for(const file of ['audio.mjs','audio-graphs.mjs','levels.mjs','materials.mjs'])files.set(file,[path.join(home,'../../web/'+file)])
 files.set('runtime.mjs',[path.join(home,'cinema-runtime.mjs')])
 files.set('mix.mjs',[path.join(home,'cinema-mix.mjs')])
 let sink=null

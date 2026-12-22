@@ -301,9 +301,14 @@ pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
     let home = crate::project::canonical(pack::root())?;
     let streamed = app.join("levels.json").is_file()
         && !serde_json::from_slice::<Value>(&fs::read(project::local(&app, "levels.json")?)?)?["stream"].is_null();
+    // Virtual textures are packed as pages named after their slot and level.
+    let tiled = serde_json::from_slice::<Value>(&fs::read(project::local(dir, "manifest.json")?)?)?["files"]
+        .as_object()
+        .is_some_and(|files| files.keys().any(|name| name.contains("materials/") && name.contains("-v")));
     let has_api = |folder: &Path| -> bool {
         fs::read_to_string(folder.join("player.js")).is_ok_and(|s| {
             s.contains("filmStart(") && (!streamed || s.contains("cellWantsAt("))
+                && (!tiled || s.contains("filmTilesOpen("))
         })
     };
     let path = if let Some(manual) = std::env::var_os("ENGINE_CINEMA_CLIENT") {
@@ -324,6 +329,7 @@ pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
     for file in [
         "web/audio.mjs",
         "web/audio-graphs.mjs",
+        "web/materials.mjs",
         "tests/runtime/harness.mjs",
         "tests/runtime/cinema-runtime.mjs",
         "tests/runtime/cinema-worker.mjs",

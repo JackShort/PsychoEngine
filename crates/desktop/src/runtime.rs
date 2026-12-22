@@ -2790,7 +2790,7 @@ impl Runtime {
                 }
             }
         }
-        let Some(View::Spatial(r)) = &self.view else {
+        let Some(View::Spatial(r)) = &mut self.view else {
             return;
         };
         let (wanted, format) = (r.virtual_requests(), r.virtual_format());

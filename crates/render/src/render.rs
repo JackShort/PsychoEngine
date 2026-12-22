@@ -66,6 +66,8 @@ struct Camera{
     shadow_attribution:bool,
     /// Freeze the sampled sun shadow attribution snapshot while inspecting or orbiting.
     freeze_shadow_attribution:bool,
+    /// Offline only: find the virtual tiles this view needs and shade nothing.
+    tiles_only:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
     #[cfg(target_arch="wasm32")]live_view:Option<diagnostics::LiveView>,
     /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
@@ -81,7 +83,7 @@ impl Default for Camera{
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -156,7 +158,7 @@ struct SurfacePrograms{
     fixed:[RenderPipeline;2],
     coverage:[RenderPipeline;2],sky:RenderPipeline,scenery:RenderPipeline,
     /// Collects the virtual tiles that the coverage pass asked for.
-    gather:Option<ComputePipeline>,
+    pub(crate) gather:Option<ComputePipeline>,
 }
 impl SurfacePrograms{
  #[allow(clippy::too_many_arguments)]
@@ -769,7 +771,7 @@ impl Targets{
 
 #[wasm_bindgen]
 pub struct Renderer{
-   pub(crate) device:Device,queue:Queue,output:Option<w::Surface<'static>>,pub(crate) config:w::SurfaceConfiguration,
+   pub(crate) device:Device,pub(crate) queue:Queue,output:Option<w::Surface<'static>>,pub(crate) config:w::SurfaceConfiguration,
    presentation:presentation::Presentation,
    pub(crate) overlay:Option<crate::ui::Overlay>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
@@ -1319,7 +1321,7 @@ impl Renderer{
       Ok(())
    }
    /// The tile cache now exists: bind it where the stand-in was.
-   fn tiles_ready(&mut self){
+   pub(crate) fn tiles_ready(&mut self){
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.extensions.material_change();self.invalidate_live_inspector();
@@ -1386,8 +1388,10 @@ impl Renderer{
    /// Virtual pages the camera needs, five numbers each: slot, level,
    /// column, row and a mask of the page's tiles.
    #[wasm_bindgen(js_name=virtualRequests)]
-   pub fn virtual_requests(&self)->Vec<u32>{
+   pub fn virtual_requests(&mut self)->Vec<u32>{
       if !self.program.signals.feedback{return vec![]}
+      // A film asks after the GPU has finished, so the last draw counts too.
+      if self.film.is_some()&&self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       self.steady.materials.virtual_requests()
    }
    /// Block format code the decoder must prepare pages in.
@@ -1759,7 +1763,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
-      let skip_maps=offline&&matches!(f.settings[2],4|12);
+      let tiles_only=offline&&camera.tiles_only;
+      let skip_maps=tiles_only||offline&&matches!(f.settings[2],4|12);
       #[cfg(target_arch="wasm32")]
       let (live_active,live_freeze,live_wants_shadows)=(
           camera.live_view.as_ref().is_some_and(|v|v.active),
@@ -1940,7 +1945,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
       let mut journal=Journal::default();
-      let mut encoded=self.record_shared(&mut commands,i,&mut journal);
+      let mut encoded=self.record_shared(&mut commands,i,tiles_only,&mut journal);
       if !due_rtt.is_empty(){
          self.presentation.submit(&self.queue,commands.finish());
          let base_frame=self.frame;
@@ -1969,7 +1974,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.viewmodel_clip=None;
           self.viewmodel_active=false;
       }
-      encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
+      if tiles_only{
+          journal.add(Pass::Forward);
+          let mut pass=commands.begin_render_pass(&w::RenderPassDescriptor{label:Some("film tile requests"),
+              color_attachments:&self.targets.forward_attachments(false,false,false)[..self.program.signals.formats().len()],
+              depth_stencil_attachment:z_attach_scene(&self.targets.depth.view),..Default::default()});
+          self.record_coverage(&mut pass,false);
+      }else{
+          encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
+      }
       if lenses.len()>1&&let Some(display)=&display{
           let shared=views::Shared{base:self.frame,cut:display_cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
@@ -2357,7 +2370,7 @@ impl Renderer{
   }
   /// Passes shared across every RTT and display view of the frame: vertex
   /// deformation, sun cascades, distant/local/cloud shadows, and DDGI probes.
-  fn record_shared(&mut self,e:&mut w::CommandEncoder,i:usize,journal:&mut Journal)->u32{
+  fn record_shared(&mut self,e:&mut w::CommandEncoder,i:usize,tiles_only:bool,journal:&mut Journal)->u32{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -2372,9 +2385,9 @@ impl Renderer{
         models.encode_presentation_sim(e);
     }
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::VertexDeform,e,&self.device,&self.queue,p,r,v,&v.color,journal);
-    // ID-only offline passes use the same depth and opacity tests without
+    // Tile-only and ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
-    if self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}
+    if tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,v,&v.color,journal);
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
@@ -2615,8 +2628,9 @@ impl Renderer{
     }
     // The coverage test has written every pixel's tile request by now.
     // Every view adds its own; the last one reads them back.
-    if let (Some(requests),Some(gather))=(v.signals.feedback.as_ref(),p.gather.as_ref()){
-        r.materials.tiles.encode(&self.device,&self.queue,e,gather,&requests.view,[requests.width,requests.height],compute(crate::timing::Timer::lighting_pair(6)),k==0,k+1>=self.ports.len());
+    // A film reads them after its `tilesOnly` draws instead.
+    if self.film.is_none()&&let (Some(requests),Some(gather))=(v.signals.feedback.as_ref(),p.gather.as_ref()){
+        r.materials.tiles.encode(&self.device,&self.queue,e,gather,&requests.view,[requests.width,requests.height],crate::materials::tiles::STRIDE,compute(crate::timing::Timer::lighting_pair(6)),k==0,k+1>=self.ports.len());
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);

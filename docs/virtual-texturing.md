@@ -173,7 +173,7 @@ Before this round both swaps were broken. The development host refused page name
 
 The result's `virtualTiles` gives the extra `frames`, the `pages` served, `residentTiles`, `missingTiles`, `blurredLayers` and `settled`. A capture has one entry per view, a sweep has it on each tile, and `view.capture` has it in `summary`. It is absent when nothing streams, as on Compact.
 
-Films do the same. Before each exposure the worker draws all its shutter samples until they want no more tiles, then starts the exposure from its usual cut. A frame therefore never depends on the frame before it or on a resumed worker. Passes of one frame share the tiles. Each pass lists `virtualTiles` in its receipt, and a frame that cannot settle fails, as it does for missing geometry.
+A film finds the tiles of each exposure first. The worker draws every shutter sample once without shading it, reads all their requests back together and loads what is missing. The exposure then shows exactly the tiles it asked for. Others may stay in the cache for the next frame, but the page table hides them, and the blur of a full cache starts afresh. A frame therefore never depends on the frame before it or on a resumed worker, even where a surface reads a tile that no pixel asked for. Cutouts are tested at their 512 array while the worker looks for tiles, so a pixel that only a finer hole uncovers can show a coarser tile. Passes of one frame share the tiles, and films without them make no extra draws. Each pass lists `virtualTiles` in its receipt, with the extra draws as `frames`. A frame whose tiles do not arrive fails, as it does for missing geometry. The live player and captures show every tile in the cache.
 
 ## Limits
 

@@ -107,9 +107,10 @@ export async function start(config,onVerified){
   timeline=config.pluginHistory
   cache=undefined
   workerSteps=0
+  module??=await WebAssembly.compileStreaming(fetch('player_bg.wasm'))
   const [world,orders,meta,base,runtime]=await Promise.all([
     read('world.json',true),read('orders.psbc'),read('scenery.json',true),
-    read('scenery/foundation.mesh'),init()
+    read('scenery/foundation.mesh'),init({module_or_path:module})
   ])
   wasm=runtime
   const {width,height,shadows,recording,tickHashes}=config
@@ -121,7 +122,7 @@ export async function start(config,onVerified){
   const canvas=new OffscreenCanvas(width,height)
   r=await Renderer.connect(canvas,g,meta,base,false,width,height,1,
     undefined,undefined,undefined,'{"wholeTextures":true}')
-  tiles=window.tileStream(r,player.prepare_virtual_page,read)
+  tiles=window.tileStream(r,decodePage,read,{whole:true,served:finished,limit:256*1024*1024})
   settled=undefined
   await catalog()
   const sky=active?.sky??!!scene.game.environment.sky?.asset
@@ -307,29 +308,71 @@ function historyUse(sample,report){
   report.seconds+=(performance.now()-started)/1000
 }
 
-// Load every virtual texture tile an exposure's samples want before it starts,
-// so a picture never depends on what an earlier frame or worker left behind.
-// The exposure begins with a cut, which drops the history of these draws.
-async function settleViews(group){
+// Decoding a page takes far longer than finding or uploading its tiles, so it
+// runs in the player's decode workers.
+const decoders=[]
+let module,jobs=0
+function decodePage(bytes,mask,format){
+  if(decoders.length<4){
+    const worker=new Worker(new URL('./materials.mjs',import.meta.url),{type:'module'})
+    const waiting=new Map()
+    worker.onmessage=({data})=>{
+      const job=waiting.get(data.id)
+      waiting.delete(data.id)
+      if(data.error)job.reject(Error(data.error));else job.resolve(data.tile)
+    }
+    worker.onerror=event=>{
+      for(const job of waiting.values())job.reject(Error('texture page decoder failed: '+event.message))
+      waiting.clear()
+    }
+    worker.postMessage({module})
+    decoders.push({worker,waiting})
+  }
+  const id=++jobs,{worker,waiting}=decoders[id%decoders.length]
+  return new Promise((resolve,reject)=>{
+    waiting.set(id,{resolve,reject})
+    worker.postMessage({id,bytes,virtual:{mask,format}},[bytes.buffer])
+  })
+}
+// Load the virtual texture tiles that the samples between two cuts want, and
+// show those alone. What an earlier frame left in the cache stays hidden, so a
+// picture never depends on the frame before it or on a resumed worker. Finding
+// the tiles takes one draw a sample that shades nothing, read back together.
+async function loadTiles(group){
+  // The next level may stream tiles where this one does not.
+  await seek(group[0])
+  if(!tiles.streams())return null
   // The passes of one frame share their samples, and nothing evicts between.
   const key=JSON.stringify(group.map(({tick,camera})=>[tick,camera]))
   if(settled?.key===key)return settled.report
-  await seek(group[0])
+  settled=undefined
+  if(!r.filmTilesOpen)throw Error('This player cannot film virtual textures. Build the project again.')
+  const prefix=levels&&!finishCells?levels.scenes[group[0].level]:''
   const scratch=timeline&&historyReport()
-  let n=0
-  const report=await tiles.settleTiles(async()=>{
-    const sample=group[n++%group.length]
-    // The loop has read back the draw before this one.
-    if(n>1)finished()
+  const start=performance.now()
+  let frames=0,pages=0
+  r.filmTilesOpen()
+  for(const sample of group){
     await seek(sample)
     if(scratch)historyUse(sample,scratch)
-    if(!r.draw(g,JSON.stringify({...sample.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
+    if(!r.draw(g,JSON.stringify({...sample.camera,tilesOnly:true,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
       throw Error('GPU sample lost at tick '+sample.tick)
-  },{prefix:levels&&!finishCells?levels.scenes[active.level]:'',period:1,
-    limit:Math.max(256,group.length*4),calm:Math.max(6,group.length)})
-  if(report&&!report.settled)throw Error('unresolved texture tiles at tick '+group[0].tick)
-  settled={key,report}
-  return report
+    r.filmTiles(!frames,++frames===group.length)
+    // Bound the backlog even for long exposures.
+    if((frames&7)===0){await r.filmPixels(0,1);finished()}
+  }
+  for(let n=0;;n++){
+    const names=await tiles.serveTiles(prefix)
+    finished()
+    if(!names.length&&!JSON.parse(r.report()).virtualTexture.staged)break
+    if(n===256)throw Error('unresolved texture tiles at tick '+group[0].tick)
+    pages+=names.length
+  }
+  r.filmTilesShow()
+  const {requestedTiles,blurredLayers}=JSON.parse(r.report()).virtualTexture
+  settled={key,report:{frames,pages,tiles:requestedTiles,blurredLayers,settled:true,
+    seconds:(performance.now()-start)/1000}}
+  return settled.report
 }
 
 export async function plane({channel,debug,samples,previous,warmup,measure,pluginHistory}){
@@ -359,9 +402,8 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
       let end=n+1
       while(end<samples.length&&!samples[end].reset)end++
       const group=samples.slice(n,end)
-      if(channel==='motion'&&previous)group.push(previous)
-      if(history)await historyPrepare(group,history)
-      const report=await settleViews(group)
+      if(history)await historyPrepare(channel==='motion'&&previous?[...group,previous]:group,history)
+      const report=await loadTiles(group)
       if(report)virtualTiles.push(report)
     }
     if(channel==='motion'&&previous){
@@ -430,7 +472,7 @@ export async function masks({camera:sample,tags}){
   const {width,height,rays,tileSize}=settings
   const history=timeline&&historyReport()
   if(history)await historyPrepare([sample],history)
-  await settleViews([sample])
+  await loadTiles([sample])
   await seek(sample)
   let draws=0
   const readIds=async(min,max)=>{

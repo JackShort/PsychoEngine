@@ -114,6 +114,31 @@ impl Renderer {
         Ok(())
     }
 
+    /// Start an exposure that shows only the virtual tiles it asks for. Draw
+    /// each of its samples with `tilesOnly` and call `filmTiles` after each,
+    /// load what `virtualRequests` lists, then call `filmTilesShow`.
+    #[wasm_bindgen(js_name = filmTilesOpen)]
+    pub fn film_tiles_open(&mut self) {
+        self.steady.materials.tiles.open();
+    }
+
+    /// Add every tile the last draw wants to the exposure's. The last sample
+    /// starts the readback.
+    #[wasm_bindgen(js_name = filmTiles)]
+    pub fn film_tiles(&mut self, first: bool, last: bool) {
+        let (Some(requests), Some(gather)) = (self.targets.signals.feedback.as_ref(), self.program.gather.as_ref()) else { return };
+        let mut cmd = self.device.create_command_encoder(&Default::default());
+        self.steady.materials.tiles.encode(&self.device, &self.queue, &mut cmd, gather, &requests.view,
+            [requests.width, requests.height], 1, None, first, last);
+        self.queue.submit([cmd.finish()]);
+    }
+
+    /// Show the loaded tiles, and only those the exposure asked for.
+    #[wasm_bindgen(js_name = filmTilesShow)]
+    pub fn film_tiles_show(&mut self) {
+        self.steady.materials.tiles.show(&self.device, &self.queue);
+    }
+
     #[wasm_bindgen(js_name = filmPixels)]
     pub async fn film_pixels(&self, row: u32, rows: u32) -> JsResult<Vec<u8>> {
         let film = self.film.as_ref().ok_or_else(|| err("film not started"))?;

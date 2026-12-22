@@ -135,7 +135,9 @@ export function previewFiles(read,chunkBytes=16*1024*1024){
 // taken here must do the same, or its large materials stay at the base maps.
 // Both return null for a renderer without tiles, such as Compact.
 export function installTiles(){
-  window.tileStream=(r,prepare,read)=>{
+  // `whole` hands over all tiles of a page and not only the wanted ones, so a
+  // moving camera finds the next ones loaded while the cache has room.
+  window.tileStream=(r,prepare,read,{whole=false,served,limit=64*1024*1024}={})=>{
     const pages=new Map()
     let held=0
     const virtual=()=>{
@@ -147,20 +149,24 @@ export function installTiles(){
       if(!virtual())return null
       // Feedback maps back on its own. A readback queued last lets it all land.
       await r.linearPixels(0,0,1,1)
-      const wanted=r.virtualRequests(),names=[]
+      const wanted=r.virtualRequests(),names=[],jobs=[]
       for(let i=0;i<wanted.length;i+=5){
         const [slot,detail,x,y,mask]=wanted.subarray(i,i+5)
         const name=prefix+'materials/'+slot+'-v'+detail+'-'+x+'-'+y+'.mat'
-        let page=pages.get(name)
-        if(!page){
-          page=await read(name)
-          if(held+page.length>64*1024*1024){pages.clear();held=0}
-          pages.set(name,page)
-          held+=page.length
+        const keep=data=>{
+          if(held+data.length>limit){pages.clear();held=0}
+          pages.set(name,data)
+          held+=data.length
+          return data
         }
-        r.virtualTiles(slot,prepare(page,mask,r.virtualFormat()))
+        const decode=(page,mask)=>prepare(page,mask,r.virtualFormat())
+        // A whole page serves later requests as it is, so keep it decoded.
+        const load=async()=>whole?pages.get(name)??keep(await decode(await read(name),0xffffffff))
+          :decode(pages.get(name)??keep(await read(name)),mask)
         names.push(name)
+        jobs.push(load().then(data=>{served?.();return [slot,data]}))
       }
+      for(const [slot,data] of await Promise.all(jobs))r.virtualTiles(slot,data)
       return names
     }
     // Call `present` until a full rotation of the 2 x 2 feedback samples wants
@@ -186,7 +192,7 @@ export function installTiles(){
       const {residentTiles,missingTiles,blurredLayers}=virtual()
       return {frames,pages:served.size,residentTiles,missingTiles,blurredLayers,settled:quiet>=calm}
     }
-    return {serveTiles,settleTiles}
+    return {serveTiles,settleTiles,streams:()=>!!virtual()}
   }
 }
 export async function initFixture(page,config){
