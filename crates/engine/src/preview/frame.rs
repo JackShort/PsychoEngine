@@ -66,6 +66,19 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let source = a.opt("source").unwrap_or("replay");
     let live = source == "live";
     ensure!(live || source == "replay", "source must be live or replay");
+    if let Some(raw_backend) = a.get("backend") {
+        let chosen = raw_backend
+            .as_str()
+            .context("backend must be auto, native or browser")?;
+        ensure!(
+            matches!(chosen, "auto" | "native" | "browser"),
+            "unsupported preview backend {chosen}; choose auto, native or browser"
+        );
+        ensure!(
+            !(live && chosen == "native"),
+            "backend \"native\" cannot be used with source \"live\"; live captures read from an existing runtime attachment"
+        );
+    }
     let mut args =
         json!({"requestKey":format!("capture/{}",world::fingerprint(&(&s.id,store::request(a)?)))});
     let allowed: &[&str] = if live {
@@ -96,8 +109,10 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     for (k, v) in a.as_object().unwrap() {
         if allowed.contains(&k.as_str()) {
             args[k] = v.clone()
-        } else if !matches!(k.as_str(), "session" | "requestKey" | "passes" | "source")
-            && !(k == "resolution" && !live)
+        } else if !matches!(
+            k.as_str(),
+            "session" | "requestKey" | "passes" | "source" | "backend"
+        ) && !(k == "resolution" && !live)
         {
             if !live && matches!(k.as_str(), "frames" | "duration" | "fps" | "audio" | "format") {
                 bail!(

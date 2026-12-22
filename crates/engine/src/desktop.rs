@@ -169,15 +169,45 @@ pub fn find(target: Option<Target>) -> Result<Player> {
 fn named() -> Option<PathBuf> {
     std::env::var_os("ENGINE_NATIVE_PLAYER").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
-/// The player this machine can start, for a route in its own process.
+fn player_bin_override() -> Option<PathBuf> {
+    std::env::var_os("PSYCHOENGINE_PLAYER_BIN").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+/// The player this machine can start, for a route or preview worker in its own process.
 pub fn local() -> Result<PathBuf> {
-    if let Some(path) = named() {
+    let exe = std::env::current_exe().ok();
+    local_in(
+        &pack::root(),
+        exe.as_deref(),
+        player_bin_override(),
+        named(),
+    )
+}
+pub(crate) fn local_in(
+    root: &Path,
+    exe: Option<&Path>,
+    player_bin: Option<PathBuf>,
+    native_player: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(path) = player_bin.filter(|p| p.is_file()) {
         return Ok(path);
     }
-    let (root, host) = (pack::root(), Target::host());
-    let path = host.folder(&root).join(host.player());
-    ensure!(path.is_file(), "missing native player. {}", host.build(&root));
-    Ok(path)
+    if let Some(path) = native_player {
+        return Ok(path);
+    }
+    let host = Target::host();
+    let bin = host.player();
+    let mut candidates = vec![host.folder(root).join(bin)];
+    if let Some(dir) = exe.and_then(Path::parent) {
+        candidates.push(dir.join(bin));
+    }
+    candidates.push(root.join("target/release").join(bin));
+    candidates.push(root.join("target/debug").join(bin));
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    bail!("missing native player. {}", host.build(root))
 }
 fn find_in(root: &Path, named: Option<PathBuf>, wanted: Option<Target>) -> Result<Player> {
     let mut other = String::new();

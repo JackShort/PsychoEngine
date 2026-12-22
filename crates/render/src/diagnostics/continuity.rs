@@ -322,7 +322,11 @@ impl Renderer {
         data["regions"] = regions(self);
         Ok(data.to_string())
     }
+}
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl Renderer {
     /// Post-composition input, motion field and both TAA surfaces as unpadded
     /// RGBA16F rows. The previous surface is invalid after a reset or cut.
     #[wasm_bindgen(js_name=diagnosticHistory)]

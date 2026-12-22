@@ -2,6 +2,7 @@
 use super::*;
 #[path = "diagnostics/continuity.rs"]
 mod continuity;
+#[cfg(target_arch = "wasm32")]
 #[path = "diagnostics/live.rs"]
 mod live;
 #[path = "diagnostics/overlay.rs"]
@@ -15,8 +16,16 @@ mod reference;
 #[path = "diagnostics/spatial.rs"]
 mod spatial;
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) use live::{LiveInspector, LiveView};
 pub(crate) use reference::Reference;
+pub use reference::ReferenceOutput;
+
+#[derive(Clone, Debug)]
+pub struct DiagnosticOutput {
+    pub buffers: std::collections::BTreeMap<String, Vec<u8>>,
+    pub report: serde_json::Value,
+}
 
 const CHANNELS: &[(&str, u32)] = &[
     ("color", 0),
@@ -80,18 +89,19 @@ impl Options {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn put(result: &js_sys::Object, name: &str, bytes: Vec<u8>) -> JsResult<()> {
     let data = js_sys::Uint8Array::from(bytes.as_slice());
     js_sys::Reflect::set(result, &JsValue::from_str(name), data.as_ref())?;
     Ok(())
 }
 
-#[wasm_bindgen]
 impl Renderer {
-    /// Capture the actual last submitted state without advancing simulation,
-    /// animation, shadows, probe age, camera or temporal history.
-    #[wasm_bindgen(js_name=diagnosticFrame)]
-    pub async fn diagnostic_frame(&self, game: &Game, text: &str) -> JsResult<JsValue> {
+    pub(crate) async fn diagnostic_frame_data(
+        &self,
+        game: &Game,
+        text: &str,
+    ) -> JsResult<DiagnosticOutput> {
         if self.frames == 0 || self.last_tick != game.tick() || self.film.is_some() {
             return Err(err(
                 "diagnostics require a committed real-time frame at the requested tick",
@@ -100,36 +110,57 @@ impl Renderer {
         let options: Options = world::parse_json(text).map_err(err)?;
         let [w, h, _, _] = self.targets.dimensions();
         options.validate(w as usize * h as usize)?;
-        let result = js_sys::Object::new();
+        let mut buffers = std::collections::BTreeMap::new();
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let oom = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
-        let data=async{
-            let lists=raster::Lists::read(self).await?;
-            let depth=raster::capture(self,&options,&lists,&result).await?;
-            let mut report=json!({"frame":self.frames,"tick":self.last_tick,"width":w,"height":h,
+        let data = async {
+            let lists = raster::Lists::read(self).await?;
+            let depth = raster::capture(self, &options, &lists, &mut buffers).await?;
+            let mut report = json!({"frame":self.frames,"tick":self.last_tick,"width":w,"height":h,
                 "isolate":options.isolate,"drawGroups":lists.report(),"matrix":self.frame.clip.to_cols_array(),
                 "inverse":self.frame.inv_clip.to_cols_array(),"drawDigest":world::fingerprint(&lists)});
-            if !options.isolate{
-                report["submissions"]=lists.submissions();
-                let mut sketch=overlay::Sketch::new(&options)?;
-                report["pose"]=pose::observe(self,game,&options,&lists,&mut sketch).await?;
-                report["physics"]=spatial::physics(game,&mut sketch);
-                report["navigation"]=spatial::navigation(game,&self.frame,&options,&mut sketch)?;
-                report["overlays"]=sketch.summary();
-                sketch.render(self,&depth,options.xray,&result).await?;
+            if !options.isolate {
+                report["submissions"] = lists.submissions();
+                let mut sketch = overlay::Sketch::new(&options)?;
+                report["pose"] = pose::observe(self, game, &options, &lists, &mut sketch).await?;
+                report["physics"] = spatial::physics(game, &mut sketch);
+                report["navigation"] = spatial::navigation(game, &self.frame, &options, &mut sketch)?;
+                report["overlays"] = sketch.summary();
+                sketch.render(self, &depth, options.xray, &mut buffers).await?;
             }
-            js_sys::Reflect::set(&result,&JsValue::from_str("report"),&JsValue::from_str(&report.to_string()))?;
-            Ok::<_,JsValue>(())
-        }.await;
+            Ok::<_, crate::Fault>(report)
+        }
+        .await;
         let a = oom.pop().await;
         let b = validation.pop().await;
         if let Some(e) = a.or(b) {
             return Err(err(e));
         }
-        data?;
+        let report = data?;
         if let Some(e) = self.fault.lock().unwrap().as_ref() {
             return Err(err(e));
         }
+        Ok(DiagnosticOutput { buffers, report })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl Renderer {
+    /// Capture the actual last submitted state without advancing simulation,
+    /// animation, shadows, probe age, camera or temporal history.
+    #[wasm_bindgen(js_name=diagnosticFrame)]
+    pub async fn diagnostic_frame(&self, game: &Game, text: &str) -> JsResult<JsValue> {
+        let output = self.diagnostic_frame_data(game, text).await?;
+        let result = js_sys::Object::new();
+        for (name, bytes) in output.buffers {
+            put(&result, &name, bytes)?;
+        }
+        js_sys::Reflect::set(
+            &result,
+            &JsValue::from_str("report"),
+            &JsValue::from_str(&output.report.to_string()),
+        )?;
         Ok(result.into())
     }
 }

@@ -216,6 +216,75 @@ impl Graphs {
             occlusion: e.stream.as_ref().filter(|s| s.wide()).map(|_| linked),
         }
     }
+    /// Switch to deterministic offline sample-accurate timing (zero real-time lead).
+    pub fn set_offline(&mut self) {
+        self.lead = 0;
+    }
+    /// Schedule a listener update at an exact 48 kHz sample in offline mode.
+    pub fn listener_offline(&mut self, e: &mut Engine, camera: Option<&Value>, sample: u64) {
+        let time = sample as f64 / SOURCE_RATE;
+        let eye = camera.and_then(|c| vector(&c["eye"]));
+        let cut = camera.is_some_and(|c| c["cut"] == true);
+        if let (Some(camera), Some(_), true) = (camera, eye, e.stream.is_some())
+            && !camera["target"].is_null()
+        {
+            let mut listener = json!({
+                "eye": camera["eye"],
+                "target": camera["target"],
+                "roll": camera["roll"].as_f64().unwrap_or(0.),
+                "cut": cut,
+            });
+            if !camera["up"].is_null() {
+                listener["up"] = camera["up"].clone();
+            }
+            if let Some(stream) = &mut e.stream {
+                stream.queue(json!({"sample": sample, "listener": listener}));
+            }
+        }
+        if !self.room {
+            return;
+        }
+        let (mut send, mut id) = (0f64, None);
+        if let Some(eye) = eye {
+            for z in self.policy()["zones"].as_array().into_iter().flatten() {
+                let (Some(center), Some(half)) = (vector(&z["center"]), vector(&z["halfExtents"])) else {
+                    continue;
+                };
+                let d = (0..3)
+                    .map(|i| ((center[i] - eye[i]).abs() - half[i]).max(0.).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                let (level, fade) = (z["send"].as_f64().unwrap_or(0.), z["fade"].as_f64().unwrap_or(0.));
+                let level = if d == 0. {
+                    level
+                } else if d >= fade {
+                    0.
+                } else {
+                    level * (1. - d / fade)
+                };
+                if level > send {
+                    send = level;
+                    id = z["id"].as_str().map(String::from);
+                }
+            }
+        }
+        let frame = e.at(time);
+        if cut {
+            e.zone_send.set(send as f32, frame);
+        } else if self.last_send != Some(send) {
+            e.zone_send.approach(send as f32, frame, 0.035);
+        }
+        self.last_send = Some(send);
+        self.zone = id;
+    }
+    /// Schedule a cue or control event at an exact offline time without real-time lookahead clamping.
+    pub fn play_offline(&mut self, m: &mut Mixer, e: &mut Engine, cue: Option<&str>, event: &Value, when: f64) {
+        let mut clean = event.clone();
+        if let Some(o) = clean.as_object_mut() {
+            o.remove("clockTick");
+        }
+        self.play(m, e, cue, &clean, when, None);
+    }
     fn policy(&self) -> &Value {
         &self.plan["graphMix"]
     }

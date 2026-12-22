@@ -13,7 +13,14 @@ struct Candidate {
     state: Option<Value>,
     exposure: Option<f32>,
 }
-pub fn prepare(db: &Db, revision: &str, build: &str, dir: &Path, a: &Value) -> Result<Value> {
+pub fn prepare(
+    db: &Db,
+    revision: &str,
+    stage_dir: &Path,
+    parent_id: &str,
+    dir: &Path,
+    a: &Value,
+) -> Result<Value> {
     let Some(raw) = a.get("candidate") else {
         return Ok(Value::Null);
     };
@@ -30,7 +37,26 @@ pub fn prepare(db: &Db, revision: &str, build: &str, dir: &Path, a: &Value) -> R
         "specify a candidate change or omit candidate"
     );
     let mut author = store::read(&db.sql, revision)?;
-    let (mut sealed, _, parent) = jobs::simulation(db, build)?;
+    let (mut sealed, parent) = if stage::is_stage_id(parent_id) {
+        let manifest_bytes = fs::read(project::local(stage_dir, "manifest.json")?)?;
+        let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+        ensure!(
+            manifest["schema"] == 1
+                && manifest["kind"] == "native-preview"
+                && manifest["build"] == parent_id,
+            "invalid preview stage manifest"
+        );
+        let world_bytes = fs::read(project::local(stage_dir, "world.json")?)?;
+        ensure!(
+            manifest["files"]["world.json"]["sha256"] == pack::sha(&world_bytes),
+            "staged world.json differs from preview manifest"
+        );
+        let world: world::Project = project::cooked_world(stage_dir)?;
+        (world, pack::sha(&manifest_bytes))
+    } else {
+        let (world, _, parent) = jobs::simulation(db, parent_id)?;
+        (world, parent)
+    };
     let mut names = BTreeSet::new();
     let mut records = vec![];
     for mut binding in c.bindings {

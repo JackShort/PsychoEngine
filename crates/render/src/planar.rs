@@ -9,7 +9,7 @@ use crate::{
 pub struct PlanarRenderer {
     pub(crate) device: Device,
     pub(super) queue: Queue,
-    output: w::Surface<'static>,
+    output: Option<w::Surface<'static>>,
     pub(super) presentation: presentation::Presentation,
     pub(crate) config: w::SurfaceConfiguration,
     pub(crate) overlay: Option<Overlay>,
@@ -37,12 +37,12 @@ impl PlanarRenderer {
         width: u32,
         height: u32,
     ) -> JsResult<PlanarRenderer> {
-        Self::assemble(canvas, compact, width, height).await
+        Self::assemble(Some(canvas), compact, width, height).await
     }
 }
 impl PlanarRenderer {
     pub(super) async fn assemble(
-        canvas: Canvas,
+        canvas: Option<Canvas>,
         compact: bool,
         width: u32,
         height: u32,
@@ -102,7 +102,9 @@ impl PlanarRenderer {
             self.presented = false;
             self.config.width = width;
             self.config.height = height;
-            self.output.configure(&self.device, &self.config)
+            if let Some(output) = &self.output {
+                output.configure(&self.device, &self.config);
+            }
         }
     }
     pub fn instrument(&mut self, enabled: bool) {
@@ -149,7 +151,7 @@ impl PlanarRenderer {
             return Err(err(reason));
         }
         let args: Options = world::parse_json(options).map_err(err)?;
-        let Some(tex) = self.presentation.acquire(&self.output, &self.device, &self.config)? else {
+        let Some(tex) = self.presentation.acquire(self.output.as_ref(), &self.device, &self.config)? else {
             return Ok(false);
         };
         let view = tex.texture().create_view(&Default::default());

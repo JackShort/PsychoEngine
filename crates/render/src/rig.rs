@@ -120,7 +120,6 @@ impl<'a> Sight<'a>{
  fn tier(&self,p:Vec3)->usize{self.0.iter().map(|v|v.tier(p)).min().unwrap()}
 }
 impl Cast{
- #[cfg(target_arch="wasm32")]
  pub(crate) fn inspection_rig(&self,kind:usize)->Option<&ensemble::Info>{
     match kind{BODY|RIDER=>self.human.as_ref(),HORSE=>self.horse.as_ref(),_=>None}.map(|rig|&rig.info)
  }

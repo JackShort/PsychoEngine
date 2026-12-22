@@ -94,7 +94,7 @@ impl Sketch {
         r: &Renderer,
         depth: &Image,
         xray: bool,
-        output: &js_sys::Object,
+        output: &mut BTreeMap<String, Vec<u8>>,
     ) -> JsResult<()> {
         if self.layers.is_empty() {
             return Ok(());
@@ -154,7 +154,7 @@ impl Sketch {
                 pass.draw(0..6, 0..lines.len() as u32);
             }
             r.queue.submit([e.finish()]);
-            put(output, name, raster::pixels(r, &target, 4).await?)?;
+            output.insert(name.clone(), raster::pixels(r, &target, 4).await?);
         }
         Ok(())
     }

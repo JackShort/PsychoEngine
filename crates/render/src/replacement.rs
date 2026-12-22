@@ -62,9 +62,9 @@ fn plan_surface_reconcile(
     }
 }
 
-struct ReconcileOutcome {
-    pipelines_rebuilt: bool,
-    targets_rebuilt: bool,
+pub(super) struct ReconcileOutcome {
+    pub(super) pipelines_rebuilt: bool,
+    pub(super) targets_rebuilt: bool,
 }
 
 fn elapsed_ms(started: f64) -> f64 {
@@ -77,7 +77,7 @@ impl Renderer {
     /// only when forward attachment formats actually change (preserving warm
     /// history/exposure/scene_copy/lens targets otherwise), and rebinds when
     /// traced acceleration storage grew.
-    fn reconcile_surface_programs(
+    pub(super) fn reconcile_surface_programs(
         &mut self,
         project: &world::Project,
         staged_bind: Option<SteadyBindings>,
@@ -161,7 +161,7 @@ impl Renderer {
         next: &Manifest,
         base: &[u8],
         coarse: &[u8],
-    ) -> Result<(Option<Visuals>, Materials, SteadyBindings), String> {
+    ) -> Result<(Option<Visuals>, Option<Materials>, SteadyBindings), String> {
         check_manifest(next)?;
         self.extensions.check_layers(next)?;
         let world = &self.steady.world;
@@ -181,7 +181,12 @@ impl Renderer {
             old.rig.compatible_rest(&new.rig)?;
             old.rig.compatible_clocks(&new.rig)?;
         }
-        material::check_initial(&next.materials, coarse)?;
+        let keep_materials = coarse.is_empty()
+            && !next.materials.is_empty()
+            && world::fingerprint(&next.materials) == world::fingerprint(&world.manifest.materials);
+        if !keep_materials {
+            material::check_initial(&next.materials, coarse)?;
+        }
         let visuals = Visuals::new(
             &self.device,
             &self.queue,
@@ -191,13 +196,25 @@ impl Renderer {
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
             &self.render_budgets,
         )?;
-        let mut materials = Materials::new(&self.device, &next.materials, self.compact, &self.render_budgets)?;
-        materials.install(&self.queue, coarse)?;
+        let materials = if keep_materials {
+            None
+        } else {
+            let mut materials = Materials::new(&self.device, &next.materials, self.compact, &self.render_budgets)?;
+            materials.install(&self.queue, coarse)?;
+            materials.inherit(
+                &self.device,
+                &self.queue,
+                &self.steady.materials,
+                &world.manifest.materials,
+                &next.materials,
+            );
+            Some(materials)
+        };
         let bindings = SteadyBindings::for_visuals(
             &self.device,
             &self.program,
             &self.steady,
-            &materials,
+            materials.as_ref().unwrap_or(&self.steady.materials),
             visuals.as_ref(),
         );
         Ok((visuals, materials, bindings))
@@ -254,7 +271,8 @@ impl Renderer {
             world::fingerprint(&manifest.pages),
         );
         let before = world.visuals.as_ref().map_or(0, |v| v.bytes) + self.steady.materials.bytes;
-        let after = visuals.as_ref().map_or(0, |v| v.bytes) + materials.bytes;
+        let mat_after = materials.as_ref().map_or(self.steady.materials.bytes, |m| m.bytes);
+        let after = visuals.as_ref().map_or(0, |v| v.bytes) + mat_after;
         world.visuals = visuals;
         let traced = world.trace(crate::lighting::TRACE_BASE);
         if !coarse.is_empty() && !self.compact {
@@ -268,7 +286,9 @@ impl Renderer {
         world.resident.retain(|&id| id < 32);
         world.requests.clear();
         world.model_generation = world.model_generation.saturating_add(1);
-        self.steady.materials = materials;
+        if let Some(materials) = materials {
+            self.steady.materials = materials;
+        }
         self.extensions.material_change();
         self.steady.local.plan.clear();
         self.steady.distant.invalidate();
@@ -291,6 +311,7 @@ impl Renderer {
             "pipelinesRebuilt":outcome.pipelines_rebuilt,"targetsRebuilt":outcome.targets_rebuilt,"tracedGrown":traced_grown,
             "invalidated":["visuals","materials","motionVectors",
                 "shadows","depthHistory","temporalAA","indirectLighting"]}).to_string();
+        *self.reference.borrow_mut() = None;
         self.invalidate_live_inspector();
         Ok(reply)
     }
@@ -374,6 +395,7 @@ impl Renderer {
             self.light_frame = 0;
             self.box_signature = "changed materials".into();
         }
+        *self.reference.borrow_mut() = None;
         self.invalidate_live_inspector();
         Ok(json!({
             "tick": expected_tick,
@@ -400,6 +422,24 @@ impl Renderer {
         coarse: Vec<u8>,
         sky: Vec<u8>,
     ) -> JsResult<String> {
+        self.replace_scene_inner(game, expected_tick, &manifest_text, &base, &[], &[], &coarse, &sky)
+            .await
+    }
+}
+
+impl Renderer {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn replace_scene_inner(
+        &mut self,
+        game: &Game,
+        expected_tick: u32,
+        manifest_text: &str,
+        base: &[u8],
+        human: &[u8],
+        horse: &[u8],
+        coarse: &[u8],
+        sky: &[u8],
+    ) -> JsResult<String> {
         let started = crate::timestamp();
         if self.film.is_some() {
             return Err(err("A film capture is in progress"));
@@ -410,10 +450,11 @@ impl Renderer {
         if let Some(reason) = self.fault.lock().unwrap().as_ref() {
             return Err(err(reason));
         }
-        let manifest: Manifest = world::parse_json(&manifest_text).map_err(err)?;
+        let manifest: Manifest = world::parse_json(manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
+        let ensemble = has_ensemble(game);
         let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, extensions::Runtime), String> {
             check_manifest(&manifest)?;
             let d = &self.device;
@@ -422,12 +463,12 @@ impl Renderer {
             let t = &self.targets;
             let mut dome = crate::dome::Dome::new(d, &game.project.game, self.compact);
             if !sky.is_empty() {
-                dome.install(q, &sky)?;
+                dome.install(q, sky)?;
             }
             let mut materials = Materials::new(d, &manifest.materials, self.compact, &self.render_budgets)?;
             if !coarse.is_empty() {
-                material::check_initial(&manifest.materials, &coarse)?;
-                materials.install(q, &coarse)?;
+                material::check_initial(&manifest.materials, coarse)?;
+                materials.install(q, coarse)?;
             }
             materials.inherit(
                 d,
@@ -436,9 +477,10 @@ impl Renderer {
                 &self.steady.world.manifest.materials,
                 &manifest.materials,
             );
-            let cast = Cast::new(&game.project);
-            let mut world = Resources::new(d, q, &game.project, manifest, &base, &self.render_budgets, &[])?;
-            let transport = Transport::new(
+            let mut cast = Cast::new(&game.project);
+            let actors = decode_actors(&game.project, &manifest, human, horse, ensemble)?;
+            let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets, &actors)?;
+            let mut transport = Transport::new(
                 d,
                 &world.manifest,
                 self.compact,
@@ -446,6 +488,12 @@ impl Renderer {
                 &game.project.game.environment,
                 world.trace(crate::lighting::TRACE_BASE),
             );
+            for actor in actors {
+                cast.install(actor.body)?;
+            }
+            if !coarse.is_empty() {
+                transport.ingest_material_albedo(q, coarse);
+            }
             world.model_generation = next_gen;
             let fx = crate::effects::Effects::new(d, &game.project, self.compact);
             let steady = Persistent {
@@ -502,6 +550,7 @@ impl Renderer {
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature = "changed scene".into();
+        *self.reference.borrow_mut() = None;
         self.invalidate_live_inspector();
         Ok(json!({
             "tick": expected_tick,

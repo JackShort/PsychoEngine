@@ -6,6 +6,7 @@ use super::*;
 #[wasm_bindgen]
 pub struct PreparedLevel {
     id: String,
+    catalog: bool,
     dimensions: [u32; 4],
     steady: Persistent,
     extensions:extensions::Runtime,
@@ -19,13 +20,18 @@ pub struct PreparedLevel {
 }
 
 impl Renderer {
+    #[allow(clippy::too_many_arguments)]
     fn stage_level(
         &self,
         project: &world::Project,
         manifest: Manifest,
         base: &[u8],
+        human: &[u8],
+        horse: &[u8],
         coarse: &[u8],
         sky: &[u8],
+        ensemble: bool,
+        catalog: bool,
     ) -> Result<PreparedLevel, String> {
         crate::stream::check_manifest(&manifest)?;
         if project
@@ -45,7 +51,7 @@ impl Renderer {
         if !sky.is_empty() {
             dome.install(q, sky)?
         }
-        if dome.panorama && !dome.ready {
+        if catalog && dome.panorama && !dome.ready {
             return Err("missing level sky".into());
         }
         let mut materials = crate::materials::Materials::new(d, &manifest.materials, self.compact, &self.render_budgets)?;
@@ -54,15 +60,20 @@ impl Renderer {
             // mip than other surfaces in the same level.
             art::material::check_initial(&manifest.materials,coarse)?;
             materials.install(q, coarse)?;
-        } else if !manifest.materials.is_empty() {
+        } else if catalog && !manifest.materials.is_empty() {
             return Err("missing level base materials".into());
         }
         materials.inherit(d,q,&self.steady.materials,&self.steady.world.manifest.materials,&manifest.materials);
-        let cast = Cast::new(project);
-        // Authored scripted actors are Visual instances. Cast dossiers belong
-        // to the separate formation and fixed-traveler modes.
-        let world = Resources::new(d, q, project, manifest, base, &self.render_budgets, &[])?;
-        let transport = Transport::new(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, world.trace(crate::lighting::TRACE_BASE));
+        let mut cast = Cast::new(project);
+        let actors = decode_actors(project, &manifest, human, horse, ensemble)?;
+        let world = Resources::new(d, q, project, manifest, base, &self.render_budgets, &actors)?;
+        let mut transport = Transport::new(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, world.trace(crate::lighting::TRACE_BASE));
+        for actor in actors {
+            cast.install(actor.body)?;
+        }
+        if !coarse.is_empty() {
+            transport.ingest_material_albedo(q, coarse);
+        }
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let steady = Persistent {
             local:local_shadow::Atlas::new_with_edge(d,project,self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
@@ -105,6 +116,7 @@ impl Renderer {
             extensions,
             native_plugins,
             id: project.scene.scene.clone(),
+            catalog,
             dimensions: t.dimensions(),
             steady,
             bind,
@@ -114,6 +126,46 @@ impl Renderer {
             compose,
             dust,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_level_with_actors(
+        &self,
+        game: &Game,
+        manifest_text: &str,
+        base: &[u8],
+        human: &[u8],
+        horse: &[u8],
+        coarse: &[u8],
+        sky: &[u8],
+    ) -> JsResult<PreparedLevel> {
+        if let Some(reason) = self.fault.lock().unwrap().as_ref() {
+            return Err(err(reason));
+        }
+        let manifest = world::parse_json(manifest_text).map_err(err)?;
+        let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
+        let staged = self.stage_level(
+            &game.project,
+            manifest,
+            base,
+            human,
+            horse,
+            coarse,
+            sky,
+            has_ensemble(game),
+            false,
+        );
+        let validation_error = validation.pop().await;
+        let memory_error = memory.pop().await;
+        if let Some(error) = validation_error.or(memory_error) {
+            return Err(err(error));
+        }
+        if let Some(reason) = self.fault.lock().unwrap().as_ref() {
+            return Err(err(reason));
+        }
+        staged.map_err(err)
     }
 }
 
@@ -159,7 +211,7 @@ impl Renderer {
         let manifest = world::parse_json(&manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
-        let staged = self.stage_level(project, manifest, &base, &coarse, &sky);
+        let staged = self.stage_level(project, manifest, &base, &[], &[], &coarse, &sky, has_ensemble(game), true);
         let validation_error = validation.pop().await;
         let memory_error = memory.pop().await;
         if let Some(error) = validation_error.or(memory_error) {
@@ -173,37 +225,54 @@ impl Renderer {
 
     #[wasm_bindgen(js_name=commitLevel)]
     pub fn commit_level(&mut self, game: &Game, level: PreparedLevel) -> JsResult<()> {
-        if self.targets.dimensions() != level.dimensions
-            || game.run.active_level().is_none_or(|s| s.id != level.id)
-        {
+        let matched = if level.catalog {
+            game.run.active_level().is_some_and(|s| s.id == level.id)
+        } else {
+            game.run
+                .active_level()
+                .map_or(game.project.scene.scene.as_str(), |s| s.id.as_str())
+                == level.id
+        };
+        if self.targets.dimensions() != level.dimensions || !matched {
             return Err(err("staged level no longer matches the current frame"));
         }
         self.extensions=level.extensions;
         self.native_plugins = level.native_plugins;
         self.steady = level.steady;
         self.rtt_slots = Default::default();
-        self.bind = if level.detail_program == self.program.detail && level.rtt_program == self.program.rtt {
-            level.bind
+        if !level.catalog {
+            self.reconcile_surface_programs(
+                &game.project,
+                Some(level.bind),
+                Some((level.select, level.dust)),
+                false,
+            );
         } else {
-            SteadyBindings::new(&self.device, &self.program, &self.steady)
-        };
-        self.targets.select = level.select;
-        if level.detail_program == self.program.detail
-            && level.rtt_program == self.program.rtt
-            && self.targets.clouds.active == self.steady.clouds.is_allocated()
-        {
-            self.targets.compose = level.compose;
-            self.targets.dust = level.dust;
-        } else {
-            self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+            self.bind = if level.detail_program == self.program.detail && level.rtt_program == self.program.rtt {
+                level.bind
+            } else {
+                SteadyBindings::new(&self.device, &self.program, &self.steady)
+            };
+            self.targets.select = level.select;
+            if level.detail_program == self.program.detail
+                && level.rtt_program == self.program.rtt
+                && self.targets.clouds.active == self.steady.clouds.is_allocated()
+            {
+                self.targets.compose = level.compose;
+                self.targets.dust = level.dust;
+            } else {
+                self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+            }
+            self.admit_tiles();
+            self.admit_rtt();
         }
-        self.admit_tiles();
-        self.admit_rtt();
         self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature.clear();
         self.cells.invalidate();
+        *self.reference.borrow_mut() = None;
+        self.invalidate_live_inspector();
         Ok(())
     }
 }

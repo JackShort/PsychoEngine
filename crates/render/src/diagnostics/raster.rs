@@ -440,7 +440,7 @@ pub(super) async fn capture(
     r: &Renderer,
     options: &Options,
     lists: &Lists,
-    result: &js_sys::Object,
+    result: &mut std::collections::BTreeMap<String, Vec<u8>>,
 ) -> JsResult<Image> {
     let d = &r.device;
     let [width, height, _, _] = r.targets.dimensions();
@@ -465,7 +465,7 @@ pub(super) async fn capture(
         let mut e = d.create_command_encoder(&Default::default());
         pipeline.draw(&mut e, r, lists, &f, &target, &depth, None, None);
         r.queue.submit([e.finish()]);
-        put(result, "sight", pixels(r, &target, 16).await?)?;
+        result.insert("sight".into(), pixels(r, &target, 16).await?);
     }
     if options.wants("cost") {
         let size = width as usize * height as usize * 16;
@@ -485,7 +485,7 @@ pub(super) async fn capture(
         let mut e = d.create_command_encoder(&Default::default());
         pipeline.draw(&mut e, r, lists, &f, &target, &depth, Some(&counters), None);
         r.queue.submit([e.finish()]);
-        put(result, "cost", r.copy_buffer(&counters).await?)?;
+        result.insert("cost".into(), r.copy_buffer(&counters).await?);
     }
     if options.wants("wireframe") {
         let lines = Lines::build(r, lists)?;
@@ -494,7 +494,7 @@ pub(super) async fn capture(
         let mut e = d.create_command_encoder(&Default::default());
         pipeline.draw(&mut e, r, lists, &f, &target, &depth, None, Some(&lines));
         r.queue.submit([e.finish()]);
-        put(result, "wireframe", pixels(r, &target, 4).await?)?;
+        result.insert("wireframe".into(), pixels(r, &target, 4).await?);
     }
     if options.wants("cloud") {
         let target = Image::with_usage(
@@ -529,7 +529,7 @@ pub(super) async fn capture(
             None,
         );
         r.queue.submit([e.finish()]);
-        put(result, "cloud", pixels(r, &target, 8).await?)?;
+        result.insert("cloud".into(), pixels(r, &target, 8).await?);
     }
     let requested = CHANNELS
         .iter()
@@ -543,7 +543,7 @@ pub(super) async fn capture(
             let mut e = d.create_command_encoder(&Default::default());
             pipeline.draw(&mut e, r, lists, &f, &target, &depth, None, None);
             r.queue.submit([e.finish()]);
-            put(result, label, pixels(r, &target, 8).await?)?;
+            result.insert(label.into(), pixels(r, &target, 8).await?);
         }
     }
     Ok(depth)

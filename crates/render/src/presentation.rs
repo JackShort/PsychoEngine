@@ -33,6 +33,8 @@ pub(super) enum DisplayFrame {
     Window(w::SurfaceTexture),
     #[cfg(not(target_arch = "wasm32"))]
     Covered(w::Texture),
+    #[cfg(not(target_arch = "wasm32"))]
+    Headless(w::Texture),
 }
 
 impl DisplayFrame {
@@ -40,7 +42,7 @@ impl DisplayFrame {
         match self {
             Self::Window(frame) => &frame.texture,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Covered(texture) => texture,
+            Self::Covered(texture) | Self::Headless(texture) => texture,
         }
     }
 }
@@ -57,7 +59,7 @@ impl Presentation {
     /// Every live draw starts here, so this also starts its [`Handoff`].
     pub(super) fn acquire(
         &mut self,
-        output: &w::Surface<'static>,
+        output: Option<&w::Surface<'static>>,
         device: &Device,
         config: &w::SurfaceConfiguration,
     ) -> JsResult<Option<DisplayFrame>> {
@@ -68,7 +70,10 @@ impl Presentation {
         {
             self.handoff = Handoff {
                 acquire: Some(since(start)),
-                offscreen: matches!(frame, Ok(Some(DisplayFrame::Covered(_)))),
+                offscreen: matches!(
+                    frame,
+                    Ok(Some(DisplayFrame::Covered(_) | DisplayFrame::Headless(_)))
+                ),
                 ..Default::default()
             };
         }
@@ -77,10 +82,21 @@ impl Presentation {
 
     fn target(
         &mut self,
-        output: &w::Surface<'static>,
+        output: Option<&w::Surface<'static>>,
         device: &Device,
         config: &w::SurfaceConfiguration,
     ) -> JsResult<Option<DisplayFrame>> {
+        let Some(output) = output else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return self.covered.acquire_headless(device, config);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (device, config);
+                return Err(err("headless presentation is not supported on wasm32"));
+            }
+        };
         use w::CurrentSurfaceTexture::*;
         let current = output.get_current_texture();
         #[cfg(not(target_arch = "wasm32"))]
@@ -143,6 +159,12 @@ impl Presentation {
                 self.covered.in_flight.push_back(submission);
                 self.occluded_frames = self.occluded_frames.saturating_add(1);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            DisplayFrame::Headless(_) => {
+                let submission = _submission
+                    .ok_or_else(|| err("device_lost: headless frame submission failed"))?;
+                self.covered.in_flight.push_back(submission);
+            }
         }
         Ok(())
     }
@@ -193,9 +215,44 @@ impl Covered {
         Ok(Some(DisplayFrame::Covered(texture.clone())))
     }
 
+    fn acquire_headless(
+        &mut self,
+        device: &Device,
+        config: &w::SurfaceConfiguration,
+    ) -> JsResult<Option<DisplayFrame>> {
+        // Throttle in-flight headless submissions without a timeout so slow
+        // software adapters never silently drop frames.
+        while self.in_flight.len() >= config.desired_maximum_frame_latency.max(1) as usize {
+            device
+                .poll(w::PollType::Wait {
+                    submission_index: self.in_flight.front().cloned(),
+                    timeout: None,
+                })
+                .map_err(err)?;
+            self.in_flight.pop_front();
+        }
+        let desc = Self::descriptor_labeled(config, "headless display");
+        if self.texture.as_ref().is_some_and(|tex| {
+            tex.size() != desc.size || tex.format() != desc.format || tex.usage() != desc.usage
+        }) {
+            self.texture = None;
+        }
+        let texture = self
+            .texture
+            .get_or_insert_with(|| device.create_texture(&desc));
+        Ok(Some(DisplayFrame::Headless(texture.clone())))
+    }
+
     fn descriptor(config: &w::SurfaceConfiguration) -> w::TextureDescriptor<'_> {
+        Self::descriptor_labeled(config, "occluded scripted display")
+    }
+
+    fn descriptor_labeled<'a>(
+        config: &'a w::SurfaceConfiguration,
+        label: &'static str,
+    ) -> w::TextureDescriptor<'a> {
         w::TextureDescriptor {
-            label: Some("occluded scripted display"),
+            label: Some(label),
             size: w::Extent3d {
                 width: config.width,
                 height: config.height,

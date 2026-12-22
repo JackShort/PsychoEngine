@@ -1,0 +1,1084 @@
+//! Fast native preview-cook and staging path.
+//!
+//! Materializes an immutable `.engine/preview-stages/stage-<hex>/` directory
+//! directly for `psychoengine-player --preview-worker`, completely bypassing
+//! `player_bg.wasm`, HTML/JS templates, gzip/Brotli compression, `pack::verify`,
+//! `native_extensions::web`, and the `jobs` `build.create` queue.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
+use world::Project;
+
+const MAX_STAGES: usize = 16;
+const MAX_CACHE_ENTRIES: usize = 16;
+const COOK_INDEX: &str = ".cook-files.json";
+const UI_META: &str = ".ui-meta.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ComponentHashes {
+    pub gpu_graph: String,
+    pub fixed_scenery: String,
+    pub visuals: String,
+    pub materials: String,
+    pub sky: String,
+    pub audio: String,
+    pub ui: String,
+    pub cook_key: String,
+    pub asset_hash: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PreparedStage {
+    pub id: String,
+    pub dir: PathBuf,
+    pub seal: String,
+    pub world_sha: String,
+    pub orders_sha: String,
+    pub hashes: ComponentHashes,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub cooked: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub exact_hit: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedFile {
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedAudioFile {
+    bytes: u64,
+    sha256: String,
+    digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedAudio {
+    audio_limits: Value,
+    files: BTreeMap<String, CachedAudioFile>,
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+pub(super) fn is_stage_id(id: &str) -> bool {
+    id.strip_prefix("stage-")
+        .is_some_and(|hex| hex.len() == 20 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn ensure_tables(sql: &rusqlite::Connection) -> Result<()> {
+    sql.execute_batch(
+        "CREATE TABLE IF NOT EXISTS preview_stage_state(
+            session TEXT PRIMARY KEY,
+            revision TEXT NOT NULL,
+            stage_id TEXT NOT NULL,
+            cook_key TEXT NOT NULL,
+            asset_hash TEXT NOT NULL,
+            gpu_graph_key TEXT NOT NULL,
+            scenery_key TEXT NOT NULL,
+            materials_key TEXT NOT NULL,
+            visuals_key TEXT NOT NULL,
+            sky_key TEXT NOT NULL,
+            audio_key TEXT NOT NULL,
+            ui_key TEXT NOT NULL,
+            updated INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS preview_stages(
+            id TEXT PRIMARY KEY,
+            revision TEXT NOT NULL,
+            manifest_sha256 TEXT NOT NULL,
+            world_sha256 TEXT NOT NULL,
+            orders_sha256 TEXT NOT NULL,
+            hashes TEXT NOT NULL,
+            created INTEGER NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+fn sha_json<T: Serialize>(value: &T) -> Result<String> {
+    Ok(pack::sha(&serde_json::to_vec(value)?))
+}
+
+fn unique_temp(parent: &Path, prefix: &str) -> Result<TempDir> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    store::private_dir(parent)?;
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = parent.join(format!(".tmp-{prefix}-{}-{nanos}-{seq}", std::process::id()));
+    fs::create_dir(&path)?;
+    Ok(TempDir(path))
+}
+
+fn install_dir(mut tmp: TempDir, dest: &Path, marker: &str) -> Result<()> {
+    let src = std::mem::take(&mut tmp.0);
+    match fs::rename(&src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) if dest.join(marker).is_file() => {
+            let _ = fs::remove_dir_all(&src);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&src);
+            Err(e.into())
+        }
+    }
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn touch_mtime(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn walk_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, CachedFile>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(!meta.file_type().is_symlink(), "unexpected symlink in cooked stage");
+        if meta.file_type().is_dir() {
+            walk_files(base, &path, out)?;
+        } else if meta.file_type().is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .context("relative stage path")?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let data = fs::read(&path)?;
+            out.insert(
+                rel,
+                CachedFile {
+                    bytes: data.len() as u64,
+                    sha256: pack::sha(&data),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn controlled(p: &Project, entity: &world::Entity) -> bool {
+    let mut current = Some(entity);
+    for _ in 0..=32 {
+        let Some(e) = current else {
+            return false;
+        };
+        if e.components.driver.is_some() || e.components.body.is_some() {
+            return true;
+        }
+        current = e.parent.as_deref().and_then(|id| p.by_id(id));
+    }
+    true
+}
+
+fn prop_ancestors(p: &Project) -> BTreeSet<&str> {
+    let mut ids = BTreeSet::new();
+    for e in &p.scene.entities {
+        if e.components.prop.is_none() {
+            continue;
+        }
+        let mut current = Some(e);
+        for _ in 0..=32 {
+            let Some(node) = current else {
+                break;
+            };
+            if !ids.insert(node.id.as_str()) {
+                break;
+            }
+            current = node.parent.as_deref().and_then(|id| p.by_id(id));
+        }
+    }
+    ids
+}
+
+/// Compute separate deterministic SHA-256 component hashes for incremental preview
+/// caching and warm worker resource diffing.
+pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
+    let host = p.game.host();
+    let gpu_graph = if p.game.gpu.is_none()
+        && p.game.package_lock.is_empty()
+        && host.is_none_or(|h| h.plugins.is_empty())
+        && p.game.plugin_configs.is_empty()
+    {
+        String::new()
+    } else {
+        sha_json(&(
+            &p.game.gpu,
+            &p.game.package_lock,
+            host.map(|h| &h.plugins),
+            &p.game.plugin_configs,
+        ))?
+    };
+
+    let geom_budget = p.budgets().geometry;
+    let level_cfg = world::levels::config(p);
+    let streamed = world::levels::stream::enabled(p);
+
+    // 1. Fixed scenery: terrain + static scenery/entities + level layout + referenced scenery meshes.
+    // Excludes scripts, gameplay state, non-sky environment lighting, camera-only transforms,
+    // and dynamic light intensity/color/spot changes so those edits take the zero-cook fast path.
+    let prop_ids = prop_ancestors(p);
+    let mut prop_assets = BTreeSet::new();
+    for e in &p.scene.entities {
+        if let Some(asset) = e.components.prop.as_ref().and_then(|v| v.asset.as_deref()) {
+            prop_assets.insert(asset);
+        }
+    }
+    let scenery_entities: Vec<_> = p
+        .scene
+        .entities
+        .iter()
+        .map(|e| {
+            let prop_affected = prop_ids.contains(e.id.as_str());
+            let light_baked = e
+                .components
+                .light
+                .as_ref()
+                .map(|l| (true, l.emissive.as_deref(), l.when_complete.as_deref()));
+            (
+                &e.id,
+                &e.parent,
+                &e.tags,
+                prop_affected.then_some(&e.components.transform),
+                prop_affected.then_some(&e.components.prop),
+                light_baked,
+                streamed.then(|| {
+                    (
+                        &e.components.transform,
+                        &e.components.body,
+                        &e.components.collider,
+                        &e.components.visual,
+                        &e.components.driver,
+                    )
+                }),
+            )
+        })
+        .collect();
+    let scenery_assets: BTreeMap<_, _> = p
+        .assets
+        .iter()
+        .filter(|(id, a)| {
+            a.format == "prototype"
+                || (matches!(a.format.as_str(), "glb" | "gltf" | "png")
+                    && prop_assets.contains(id.as_str()))
+        })
+        .map(|(id, a)| (id.as_str(), (&a.format, &a.digest, a.bytes, &a.settings)))
+        .collect();
+    let foliage_surfaces: BTreeMap<_, _> = ["spruce-tip", "pine-spray", "beech-bark", "oak-leaves"]
+        .into_iter()
+        .map(|k| {
+            (
+                k,
+                p.assets
+                    .get(k)
+                    .map(|a| (&a.format, &a.digest, a.bytes, &a.settings)),
+            )
+        })
+        .collect();
+    let fixed_scenery = sha_json(&(
+        p.game.terrain(),
+        p.game.environment.terrain_seed,
+        p.game.environment.vegetation,
+        p.game.environment.water_y,
+        &geom_budget,
+        &scenery_entities,
+        &scenery_assets,
+        &foliage_surfaces,
+        level_cfg,
+        streamed.then_some(&p.scene.prefabs),
+    ))?;
+
+    // 2. Visuals: entity visuals / animated models / actors + referenced model/actor asset hashes.
+    let visual_entities: Vec<_> = p
+        .scene
+        .entities
+        .iter()
+        .filter_map(|e| {
+            e.components
+                .visual
+                .as_ref()
+                .map(|v| (e.id.as_str(), v, controlled(p, e)))
+        })
+        .collect();
+    let visual_assets: BTreeMap<_, _> = p
+        .assets
+        .iter()
+        .filter(|(id, a)| {
+            matches!(a.format.as_str(), "model" | "actor")
+                || (matches!(a.format.as_str(), "glb" | "gltf" | "prototype")
+                    && p.scene
+                        .entities
+                        .iter()
+                        .any(|e| e.components.visual.as_ref().is_some_and(|v| v.uses(id))))
+        })
+        .map(|(id, a)| (id.as_str(), (&a.format, &a.digest, a.bytes, &a.settings)))
+        .collect();
+    let visuals = sha_json(&(&geom_budget, &visual_entities, &visual_assets))?;
+
+    // 3. Materials: surface materials + detail textures + terrain surface slots + plugin material bindings.
+    let surface_assets: BTreeMap<_, _> = p
+        .assets
+        .iter()
+        .filter(|(_, a)| a.format == "surface")
+        .map(|(id, a)| (id.as_str(), (&a.digest, a.bytes, &a.settings)))
+        .collect();
+    let level_surfaces: BTreeMap<_, _> = level_cfg
+        .map(|c| {
+            c.scenes
+                .iter()
+                .map(|(name, level)| {
+                    (
+                        name.as_str(),
+                        level.terrain.as_ref().and_then(|t| t.surfaces.as_ref()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let plugin_material_bindings: Vec<_> = host
+        .map(|h| {
+            h.plugins
+                .iter()
+                .filter_map(|(pid, module)| {
+                    let graph = module.manifest.gpu.as_ref()?;
+                    let layers: Vec<_> = graph
+                        .passes
+                        .iter()
+                        .flat_map(|pass| &pass.bindings)
+                        .filter_map(|b| world::extension_gpu::material(&b.resource))
+                        .collect();
+                    (!layers.is_empty()).then_some((pid.as_str(), layers))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let materials = sha_json(&(
+        &surface_assets,
+        &p.game.terrain().surfaces,
+        &level_surfaces,
+        &plugin_material_bindings,
+    ))?;
+
+    // 4. Sky: environment.sky + per-level sky + referenced sky asset digests.
+    let mut sky_asset_ids = BTreeSet::new();
+    if let Some(id) = p
+        .game
+        .environment
+        .sky
+        .as_ref()
+        .and_then(|s| s.asset.as_deref())
+    {
+        sky_asset_ids.insert(id);
+    }
+    let level_skies: BTreeMap<_, _> = level_cfg
+        .map(|c| {
+            c.scenes
+                .iter()
+                .map(|(name, level)| {
+                    let sky = level.environment.as_ref().and_then(|e| e.sky.as_ref());
+                    if let Some(id) = sky.and_then(|s| s.asset.as_deref()) {
+                        sky_asset_ids.insert(id);
+                    }
+                    (name.as_str(), sky)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sky_assets: BTreeMap<_, _> = sky_asset_ids
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                p.assets.get(id).map(|a| {
+                    (
+                        &a.format,
+                        &a.digest,
+                        a.bytes,
+                        &a.settings["backgroundWidth"],
+                    )
+                }),
+            )
+        })
+        .collect();
+    let sky = sha_json(&(&p.game.environment.sky, &level_skies, &sky_assets))?;
+
+    // 5. Audio: effective linked config + referenced WAV assets + asset budgets.
+    let audio_cfg = crate::audio::linked(p, &crate::audio::effective(p))?;
+    let wav_assets: BTreeMap<_, _> = p
+        .assets
+        .iter()
+        .filter(|(id, a)| a.format == "wav" && !crate::assets::users(p, id).is_empty())
+        .map(|(id, a)| (id.as_str(), (&a.digest, a.bytes, &a.settings)))
+        .collect();
+    let audio = sha_json(&(&audio_cfg, &wav_assets, p.budgets().assets))?;
+
+    // 6. Portable UI: p.ui + referenced font/image assets.
+    let ui = if p.ui.is_null() {
+        String::new()
+    } else {
+        let mut ui_asset_ids = BTreeSet::new();
+        for kind in ["fonts", "images"] {
+            if let Some(map) = p.ui[kind].as_object() {
+                for v in map.values() {
+                    if let Some(id) = v.as_str().filter(|s| *s != "builtin:mono") {
+                        ui_asset_ids.insert(id);
+                    }
+                }
+            }
+        }
+        let ui_assets: BTreeMap<_, _> = ui_asset_ids
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    p.assets
+                        .get(id)
+                        .map(|a| (&a.format, &a.digest, a.bytes, &a.settings)),
+                )
+            })
+            .collect();
+        sha_json(&(&p.ui, &ui_assets))?
+    };
+
+    let planar = p.ui["plane"].is_object();
+    // Multi-cell levels.json embeds the list of used audio/<name>.wav names.
+    let cell_audio_names: Vec<&str> = if level_cfg.is_some_and(|c| c.cells.is_some()) {
+        wav_assets.keys().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let cook_key_full = world::fingerprint(&(
+        "pe-preview-cook-v1",
+        crate::VERSION,
+        planar,
+        &fixed_scenery,
+        &visuals,
+        &materials,
+        &sky,
+        &cell_audio_names,
+    ));
+    let cook_key = cook_key_full[..20].to_string();
+    let asset_hash = sha_json(&(&cook_key, &audio, &ui))?;
+
+    Ok(ComponentHashes {
+        gpu_graph,
+        fixed_scenery,
+        visuals,
+        materials,
+        sky,
+        audio,
+        ui,
+        cook_key,
+        asset_hash,
+    })
+}
+
+pub(super) fn fingerprints_json(
+    hashes: &ComponentHashes,
+    profile: &str,
+    world_sha: &str,
+    orders_sha: &str,
+    width: u32,
+    height: u32,
+) -> Value {
+    json!({
+        "profile": profile,
+        "gpuGraph": hashes.gpu_graph,
+        "fixedScenery": hashes.fixed_scenery,
+        "visuals": hashes.visuals,
+        "materials": hashes.materials,
+        "sky": hashes.sky,
+        "world": world_sha,
+        "orders": orders_sha,
+        "width": width,
+        "height": height,
+    })
+}
+
+pub(super) fn fingerprints_for_sealed(
+    db: &Db,
+    rev: &str,
+    dir: &Path,
+) -> Result<(ComponentHashes, String, String)> {
+    let p = store::read(&db.sql, rev)?;
+    let hashes = component_hashes(&p)?;
+    let manifest: Value = project::json_file(project::local(dir, "manifest.json")?)?;
+    let world_sha = manifest["files"]["world.json"]["sha256"]
+        .as_str()
+        .context("missing world.json digest in build manifest")?
+        .to_owned();
+    let orders_sha = manifest["files"]["orders.psbc"]["sha256"]
+        .as_str()
+        .context("missing orders.psbc digest in build manifest")?
+        .to_owned();
+    Ok((hashes, world_sha, orders_sha))
+}
+
+/// Resolve an explicit `"stage-<hex>"` build ID back to its revision and verified stage dir.
+pub(super) fn locate(
+    db: &Db,
+    id: &str,
+    expected_rev: Option<&str>,
+) -> Result<(String, PreparedStage)> {
+    ensure!(is_stage_id(id), "invalid preview stage id {id}");
+    ensure_tables(&db.sql)?;
+    let row: Option<(String, String, String, String, String)> = db
+        .sql
+        .query_row(
+            "select revision, manifest_sha256, world_sha256, orders_sha256, hashes from preview_stages where id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let (revision, expected_seal, world_sha, orders_sha, hashes_raw) =
+        row.with_context(|| format!("unknown preview stage {id}"))?;
+    if let Some(want) = expected_rev {
+        ensure!(
+            want == revision,
+            "preview stage {id} belongs to revision {revision}, not {want}"
+        );
+    }
+    let dir = project::local(&db.root, &format!(".engine/preview-stages/{id}"))?;
+    let manifest_path = project::local(&dir, "manifest.json")?;
+    ensure!(
+        manifest_path.is_file(),
+        "preview stage {id} is no longer on disk; omit build to re-stage"
+    );
+    let manifest_bytes = fs::read(&manifest_path)?;
+    let seal = pack::sha(&manifest_bytes);
+    ensure!(
+        seal == expected_seal,
+        "preview stage {id} manifest differs from stored digest"
+    );
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+    ensure!(
+        manifest["schema"] == 1
+            && manifest["kind"] == "native-preview"
+            && manifest["build"] == id,
+        "invalid native preview stage manifest for {id}"
+    );
+    let hashes: ComponentHashes = serde_json::from_str(&hashes_raw)?;
+    touch_mtime(&manifest_path);
+    Ok((
+        revision,
+        PreparedStage {
+            id: id.to_owned(),
+            dir,
+            seal,
+            world_sha,
+            orders_sha,
+            hashes,
+            cooked: false,
+            exact_hit: true,
+        },
+    ))
+}
+
+fn verify_cook_cache(cook_dir: &Path) -> Result<Option<BTreeMap<String, CachedFile>>> {
+    let index_path = cook_dir.join(COOK_INDEX);
+    if !index_path.is_file() {
+        return Ok(None);
+    }
+    let files: BTreeMap<String, CachedFile> = match project::json_file(&index_path) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    for (rel, meta) in &files {
+        let path = match project::local(cook_dir, rel) {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
+        let Ok(stat) = fs::metadata(&path) else {
+            return Ok(None);
+        };
+        if !stat.is_file() || stat.len() != meta.bytes {
+            return Ok(None);
+        }
+    }
+    touch_mtime(&index_path);
+    Ok(Some(files))
+}
+
+fn ensure_cook_cache(
+    p: &Project,
+    root: &Path,
+    cache_root: &Path,
+    cook_key: &str,
+) -> Result<(PathBuf, BTreeMap<String, CachedFile>, bool)> {
+    let cook_name = format!("cook-{cook_key}");
+    let cook_dir = cache_root.join(&cook_name);
+    if let Some(files) = verify_cook_cache(&cook_dir)? {
+        return Ok((cook_dir, files, false));
+    }
+    if cook_dir.exists() {
+        let _ = fs::remove_dir_all(&cook_dir);
+    }
+    let tmp = unique_temp(cache_root, "cook")?;
+    crate::levels::cook(p, root, &tmp.0)?;
+    let mut files = BTreeMap::new();
+    walk_files(&tmp.0, &tmp.0, &mut files)?;
+    project::atomic(tmp.0.join(COOK_INDEX), serde_json::to_vec(&files)?)?;
+    install_dir(tmp, &cook_dir, COOK_INDEX)?;
+    let files = verify_cook_cache(&cook_dir)?
+        .context("cooked preview cache entry vanished immediately after install")?;
+    Ok((cook_dir, files, true))
+}
+
+fn ensure_ui_cache(
+    p: &Project,
+    root: &Path,
+    cache_root: &Path,
+    ui_hash: &str,
+) -> Result<Option<(PathBuf, CachedFile, String)>> {
+    if p.ui.is_null() {
+        return Ok(None);
+    }
+    crate::ui::validate(p)?;
+    let ui_name = format!("ui-{}", &ui_hash[..20]);
+    let ui_dir = cache_root.join(&ui_name);
+    let meta_path = ui_dir.join(UI_META);
+    let pui_path = ui_dir.join("interface.pui");
+    if meta_path.is_file()
+        && pui_path.is_file()
+        && let Ok(meta) = project::json_file::<CachedFile>(&meta_path)
+        && fs::metadata(&pui_path).is_ok_and(|m| m.is_file() && m.len() == meta.bytes)
+    {
+        touch_mtime(&meta_path);
+        return Ok(Some((pui_path, meta, ui_name)));
+    }
+    if ui_dir.exists() {
+        let _ = fs::remove_dir_all(&ui_dir);
+    }
+    let packed = crate::ui::cook(p, root)?;
+    let meta = CachedFile {
+        bytes: packed.len() as u64,
+        sha256: pack::sha(&packed),
+    };
+    let tmp = unique_temp(cache_root, "ui")?;
+    project::atomic(tmp.0.join("interface.pui"), &packed)?;
+    project::atomic(tmp.0.join(UI_META), serde_json::to_vec(&meta)?)?;
+    install_dir(tmp, &ui_dir, UI_META)?;
+    Ok(Some((ui_dir.join("interface.pui"), meta, ui_name)))
+}
+
+fn ensure_audio_cache(
+    p: &Project,
+    root: &Path,
+    cache_root: &Path,
+    audio_hash: &str,
+) -> Result<(CachedAudio, String)> {
+    let audio_name = format!("audio-{}.json", &audio_hash[..20]);
+    let cache_path = cache_root.join(&audio_name);
+    if cache_path.is_file()
+        && let Ok(cached) = project::json_file::<CachedAudio>(&cache_path)
+    {
+        let intact = cached.files.iter().all(|(rel, meta)| {
+            let Some(name) = rel
+                .strip_prefix("audio/")
+                .and_then(|s| s.strip_suffix(".wav"))
+            else {
+                return false;
+            };
+            p.assets.get(name).is_some_and(|asset| {
+                asset.digest == meta.digest
+                    && crate::assets::path(root, asset)
+                        .and_then(|path| Ok(fs::metadata(path)?))
+                        .is_ok_and(|m| m.is_file() && m.len() == meta.bytes)
+            })
+        });
+        if intact {
+            touch_mtime(&cache_path);
+            return Ok((cached, audio_name));
+        }
+    }
+    let audio_cfg = crate::audio::linked(p, &crate::audio::effective(p))?;
+    let mut wav_bytes = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    for (name, asset) in &p.assets {
+        if asset.format != "wav" || crate::assets::users(p, name).is_empty() {
+            continue;
+        }
+        let data = crate::assets::bytes(root, asset)?;
+        let rel = format!("audio/{name}.wav");
+        files.insert(
+            rel.clone(),
+            CachedAudioFile {
+                bytes: data.len() as u64,
+                sha256: pack::sha(&data),
+                digest: asset.digest.clone(),
+            },
+        );
+        wav_bytes.insert(rel, data);
+    }
+    let report = crate::audio::preflight_with_budget(&audio_cfg, &wav_bytes, p.budgets().assets)?;
+    let cached = CachedAudio {
+        audio_limits: report["limits"].clone(),
+        files,
+    };
+    project::atomic(&cache_path, serde_json::to_vec(&cached)?)?;
+    Ok((cached, audio_name))
+}
+
+fn entry_mtime(path: &Path) -> SystemTime {
+    for marker in ["manifest.json", COOK_INDEX, UI_META] {
+        let p = path.join(marker);
+        if let Ok(m) = fs::metadata(&p)
+            && let Ok(t) = m.modified()
+        {
+            return t;
+        }
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+fn prune_dir(dir: &Path, max_keep: usize, keep_names: &[&str]) -> Result<Vec<String>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    let mut protected = 0usize;
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if keep_names.contains(&name.as_str()) {
+            protected += 1;
+            continue;
+        }
+        let path = item.path();
+        entries.push((entry_mtime(&path), name, path));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let keep_other = max_keep.saturating_sub(protected);
+    let mut removed = Vec::new();
+    for (_, name, path) in entries.into_iter().skip(keep_other) {
+        let ok = if path.is_dir() {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            removed.push(name);
+        }
+    }
+    Ok(removed)
+}
+
+fn record_state(
+    db: &Db,
+    s: &Session,
+    rev: &str,
+    stage: &PreparedStage,
+) -> Result<()> {
+    let now = store::now();
+    let hashes_json = serde_json::to_string(&stage.hashes)?;
+    let tx = store::transaction(&db.sql)?;
+    tx.execute(
+        "insert or replace into preview_stages(id, revision, manifest_sha256, world_sha256, orders_sha256, hashes, created) values(?,?,?,?,?,?,?)",
+        params![
+            stage.id,
+            rev,
+            stage.seal,
+            stage.world_sha,
+            stage.orders_sha,
+            hashes_json,
+            now
+        ],
+    )?;
+    tx.execute(
+        "insert or replace into preview_stage_state(session, revision, stage_id, cook_key, asset_hash, gpu_graph_key, scenery_key, materials_key, visuals_key, sky_key, audio_key, ui_key, updated) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            s.id,
+            rev,
+            stage.id,
+            stage.hashes.cook_key,
+            stage.hashes.asset_hash,
+            stage.hashes.gpu_graph,
+            stage.hashes.fixed_scenery,
+            stage.hashes.materials,
+            stage.hashes.visuals,
+            stage.hashes.sky,
+            stage.hashes.audio,
+            stage.hashes.ui,
+            now
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Prepare (or reuse from cache) a `schema: 1`, `kind: "native-preview"` stage
+/// for `rev` without touching any web build artifacts or queues.
+pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> {
+    ensure_tables(&db.sql)?;
+
+    // Fast exact-hit check via session state when the same immutable revision
+    // is previewed again (e.g., different camera, tick, resolution, or candidate).
+    let prev: Option<(String, String)> = db
+        .sql
+        .query_row(
+            "select revision, stage_id from preview_stage_state where session=?",
+            [&s.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((prev_rev, prev_stage_id)) = prev
+        && prev_rev == rev
+        && let Ok((_, stage)) = locate(db, &prev_stage_id, Some(rev))
+    {
+        // Confirm engine version still matches before returning exact hit.
+        if let Ok(manifest) =
+            project::json_file::<Value>(stage.dir.join("manifest.json"))
+            && manifest["version"] == crate::VERSION
+        {
+            return Ok(stage);
+        }
+    }
+
+    let p = store::read(&db.sql, rev)?;
+    crate::assets::validate(&p)?;
+    let hashes = component_hashes(&p)?;
+    let orders_bytes = project::compile(&p)?;
+    let orders_sha = pack::sha(&orders_bytes);
+    let stripped = project::strip_world(&p, &db.root)?;
+    let world_bytes = serde_json::to_vec(&stripped)?;
+    let world_sha = pack::sha(&world_bytes);
+    let planar = p.ui["plane"].is_object();
+
+    let stage_hex = &world::fingerprint(&(
+        "pe-preview-stage-v1",
+        crate::VERSION,
+        &p.game.id,
+        planar,
+        &hashes.cook_key,
+        &hashes.audio,
+        &hashes.ui,
+        &world_sha,
+        &orders_sha,
+    ))[..20];
+    let stage_id = format!("stage-{stage_hex}");
+
+    let stages_root = project::local(&db.root, ".engine/preview-stages")?;
+    let cache_root = project::local(&db.root, ".engine/preview-cache")?;
+    store::private_dir(&stages_root)?;
+    store::private_dir(&cache_root)?;
+
+    let stage_dir = stages_root.join(&stage_id);
+    let manifest_path = stage_dir.join("manifest.json");
+    if manifest_path.is_file()
+        && let Ok(manifest_bytes) = fs::read(&manifest_path)
+        && let Ok(manifest) = serde_json::from_slice::<Value>(&manifest_bytes)
+        && manifest["schema"] == 1
+        && manifest["kind"] == "native-preview"
+        && manifest["build"] == stage_id
+        && manifest["version"] == crate::VERSION
+        && manifest["files"]["world.json"]["sha256"] == world_sha
+        && manifest["files"]["orders.psbc"]["sha256"] == orders_sha
+    {
+        let intact = manifest["files"]
+            .as_object()
+            .is_some_and(|map| {
+                map.iter().all(|(name, item)| {
+                    item["bytes"].as_u64().is_some_and(|len| {
+                        project::local(&stage_dir, name)
+                            .and_then(|p| Ok(fs::metadata(p)?))
+                            .is_ok_and(|m| m.is_file() && m.len() == len)
+                    })
+                })
+            });
+        if intact {
+            touch_mtime(&manifest_path);
+            let prepared = PreparedStage {
+                id: stage_id,
+                dir: stage_dir,
+                seal: pack::sha(&manifest_bytes),
+                world_sha,
+                orders_sha,
+                hashes,
+                cooked: false,
+                exact_hit: true,
+            };
+            record_state(db, s, rev, &prepared)?;
+            return Ok(prepared);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    // Cook cache lookup (skips levels::cook completely on script/lighting/camera/env-only edits!).
+    let (cook_dir, cook_files, cooked) =
+        ensure_cook_cache(&p, &db.root, &cache_root, &hashes.cook_key)?;
+    let ui_cached = ensure_ui_cache(&p, &db.root, &cache_root, &hashes.ui)?;
+    let (audio_cached, audio_cache_name) =
+        ensure_audio_cache(&p, &db.root, &cache_root, &hashes.audio)?;
+
+    // Assemble stage directory atomically via hardlinks + fresh world.json / orders.psbc.
+    let tmp_stage = unique_temp(&stages_root, "stage")?;
+    let mut manifest_files = BTreeMap::<String, Value>::new();
+
+    for (rel, meta) in &cook_files {
+        let src = project::local(&cook_dir, rel)?;
+        let dst = tmp_stage.0.join(rel);
+        link_or_copy(&src, &dst)?;
+        manifest_files.insert(
+            rel.clone(),
+            json!({
+                "path": rel,
+                "bytes": meta.bytes,
+                "sha256": meta.sha256,
+            }),
+        );
+    }
+
+    if let Some((ref pui_src, ref meta, _)) = ui_cached {
+        let dst = tmp_stage.0.join("interface.pui");
+        link_or_copy(pui_src, &dst)?;
+        manifest_files.insert(
+            "interface.pui".into(),
+            json!({
+                "path": "interface.pui",
+                "bytes": meta.bytes,
+                "sha256": meta.sha256,
+            }),
+        );
+    }
+
+    for (rel, meta) in &audio_cached.files {
+        let name = rel
+            .strip_prefix("audio/")
+            .and_then(|s| s.strip_suffix(".wav"))
+            .context("invalid audio stage path")?;
+        let asset = p.assets.get(name).context("missing referenced audio asset")?;
+        let src = crate::assets::path(&db.root, asset)?;
+        let dst = tmp_stage.0.join(rel);
+        link_or_copy(&src, &dst)?;
+        manifest_files.insert(
+            rel.clone(),
+            json!({
+                "path": rel,
+                "bytes": meta.bytes,
+                "sha256": meta.sha256,
+            }),
+        );
+    }
+
+    if world::levels::stream::cooked::budget(&p) > 0
+        && let Some(nav_bytes) =
+            world::levels::stream::cooked::bake(&stripped).map_err(anyhow::Error::msg)?
+    {
+        let nav_name = world::levels::stream::cooked::FILE;
+        project::atomic(tmp_stage.0.join(nav_name), &nav_bytes)?;
+        manifest_files.insert(
+            nav_name.into(),
+            json!({
+                "path": nav_name,
+                "bytes": nav_bytes.len(),
+                "sha256": pack::sha(&nav_bytes),
+            }),
+        );
+    }
+
+    project::atomic(tmp_stage.0.join("world.json"), &world_bytes)?;
+    manifest_files.insert(
+        "world.json".into(),
+        json!({
+            "path": "world.json",
+            "bytes": world_bytes.len(),
+            "sha256": world_sha,
+        }),
+    );
+
+    project::atomic(tmp_stage.0.join("orders.psbc"), &orders_bytes)?;
+    manifest_files.insert(
+        "orders.psbc".into(),
+        json!({
+            "path": "orders.psbc",
+            "bytes": orders_bytes.len(),
+            "sha256": orders_sha,
+        }),
+    );
+
+    let manifest = json!({
+        "schema": 1,
+        "kind": "native-preview",
+        "build": stage_id,
+        "project": p.game.id,
+        "version": crate::VERSION,
+        "renderer": if planar { "planar" } else { "spatial" },
+        "audioLimits": audio_cached.audio_limits,
+        "files": manifest_files,
+    });
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    let seal = pack::sha(&manifest_bytes);
+    project::atomic(tmp_stage.0.join("manifest.json"), &manifest_bytes)?;
+    install_dir(tmp_stage, &stage_dir, "manifest.json")?;
+
+    let prepared = PreparedStage {
+        id: stage_id.clone(),
+        dir: stage_dir,
+        seal,
+        world_sha,
+        orders_sha,
+        hashes,
+        cooked,
+        exact_hit: false,
+    };
+    record_state(db, s, rev, &prepared)?;
+
+    // Prune stale stage & cache directories (keeping latest 16 each).
+    let cook_cache_name = format!("cook-{}", prepared.hashes.cook_key);
+    let mut keep_cache = vec![cook_cache_name.as_str(), audio_cache_name.as_str()];
+    if let Some((_, _, ref ui_cache_name)) = ui_cached {
+        keep_cache.push(ui_cache_name.as_str());
+    }
+    let _ = prune_dir(&cache_root, MAX_CACHE_ENTRIES, &keep_cache);
+    if let Ok(pruned) = prune_dir(&stages_root, MAX_STAGES, &[stage_id.as_str()]) {
+        for old in pruned {
+            let _ = db
+                .sql
+                .execute("delete from preview_stages where id=?", [&old]);
+        }
+    }
+
+    Ok(prepared)
+}

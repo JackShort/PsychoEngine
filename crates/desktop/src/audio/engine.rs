@@ -290,6 +290,8 @@ pub struct Engine {
     pub zone_send: Param,
     zone: Option<Convolver>,
     limiter: Limiter,
+    /// When true, skip the interactive look-ahead limiter (used by offline WAV mixing).
+    pub bypass_limiter: bool,
     pub stream: Option<Stream>,
     noise: Vec<f32>,
     ready: VecDeque<[f32; 2]>,
@@ -337,6 +339,7 @@ impl Engine {
             zone_send: Param::new(0.),
             zone: None,
             limiter: Limiter::new(rate as f32),
+            bypass_limiter: false,
             stream: None,
             noise,
             ready: VecDeque::new(),
@@ -554,7 +557,7 @@ impl Engine {
             let master = self.master.tick(self.frame + i as u64, rate);
             let l = (mix_l[i] + room_l[i] + zone_l[i]) * master;
             let r = (mix_r[i] + room_r[i] + zone_r[i]) * master;
-            let (l, r) = self.limiter.run(l, r);
+            let (l, r) = if self.bypass_limiter { (l, r) } else { self.limiter.run(l, r) };
             self.peak = self.peak.max(l.abs()).max(r.abs());
             self.ready.push_back([l, r]);
         }

@@ -1091,13 +1091,8 @@ impl Runtime {
     }
 }
 
-#[wasm_bindgen]
 impl Renderer {
-    /// Explicit, bounded inspection. Texture rectangles are returned as
-    /// tightly packed native texels. For buffers x and width are byte counts.
-    #[cfg(target_arch = "wasm32")]
-    #[wasm_bindgen(js_name=extensionData)]
-    pub fn extension_data(
+    fn stage_extension_data(
         &self,
         plugin: &str,
         id: &str,
@@ -1105,7 +1100,7 @@ impl Renderer {
         y: u32,
         width: u32,
         height: u32,
-    ) -> JsResult<js_sys::Promise> {
+    ) -> JsResult<(Buffer, u32, u32, u32)> {
         if self.extensions.frame == 0
             || self.extensions.frame != self.frames
             || self.generation == 0
@@ -1118,13 +1113,26 @@ impl Renderer {
             .iter()
             .find(|p| p.id == plugin)
             .ok_or_else(|| err("no GPU plugin with that ID"))?;
-        let allocation = if id=="@coverage" {
-            let m=self.extensions.host.as_ref().and_then(|h|h.coverage.as_ref())
-                .filter(|m|m.key.plugin==plugin && package.passes.iter().any(|p|p.index==m.index&&p.executed))
-                .ok_or_else(||err("no coverage measurement for this package and frame"))?;
+        let allocation = if id == "@coverage" {
+            let m = self
+                .extensions
+                .host
+                .as_ref()
+                .and_then(|h| h.coverage.as_ref())
+                .filter(|m| {
+                    m.key.plugin == plugin
+                        && package
+                            .passes
+                            .iter()
+                            .any(|p| p.index == m.index && p.executed)
+                })
+                .ok_or_else(|| err("no coverage measurement for this package and frame"))?;
             &m.storage
         } else {
-            package.owned.get(id).ok_or_else(||err("unknown plugin resource"))?
+            package
+                .owned
+                .get(id)
+                .ok_or_else(|| err("unknown plugin resource"))?
         };
         let mut e = self.device.create_command_encoder(&Default::default());
         const MAX: u32 = 4 * 1024 * 1024;
@@ -1181,18 +1189,64 @@ impl Renderer {
             }
         };
         self.queue.submit([e.finish()]);
+        Ok((out, row, stride, height))
+    }
+
+    async fn read_extension_staging(
+        out: Buffer,
+        row: u32,
+        stride: u32,
+        height: u32,
+    ) -> JsResult<Vec<u8>> {
+        let mut bytes = mapped(&out).await?;
+        if row != stride {
+            for i in 1..height {
+                bytes.copy_within(
+                    (stride * i) as usize..(stride * i + row) as usize,
+                    (row * i) as usize,
+                );
+            }
+            bytes.truncate((row * height) as usize);
+        }
+        Ok(bytes)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) async fn extension_data_bytes(
+        &self,
+        plugin: &str,
+        id: &str,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> JsResult<Vec<u8>> {
+        let (out, row, stride, height) =
+            self.stage_extension_data(plugin, id, x, y, width, height)?;
+        Self::read_extension_staging(out, row, stride, height).await
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl Renderer {
+    /// Explicit, bounded inspection. Texture rectangles are returned as
+    /// tightly packed native texels. For buffers x and width are byte counts.
+    #[wasm_bindgen(js_name=extensionData)]
+    pub fn extension_data(
+        &self,
+        plugin: &str,
+        id: &str,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> JsResult<js_sys::Promise> {
+        let (out, row, stride, height) =
+            self.stage_extension_data(plugin, id, x, y, width, height)?;
         // The next mutable draw must not wait for the submitted GPU copy.
         Ok(wasm_bindgen_futures::future_to_promise(async move {
-            let mut bytes = mapped(&out).await?;
-            if row != stride {
-                for i in 1..height {
-                    bytes.copy_within(
-                        (stride * i) as usize..(stride * i + row) as usize,
-                        (row * i) as usize,
-                    );
-                }
-                bytes.truncate((row * height) as usize);
-            }
+            let bytes = Self::read_extension_staging(out, row, stride, height).await?;
             Ok(js_sys::Uint8Array::from(bytes.as_slice()).into())
         }))
     }

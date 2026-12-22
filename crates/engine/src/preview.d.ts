@@ -3,7 +3,7 @@ declare function checkpoint(percent:number, data?:unknown):Promise<{percent:numb
 type PreviewCamera = string | {eye:number[], target:number[], fov?:number, roll?:number}
 interface PreviewOptions {
   camera?:PreviewCamera, views?:PreviewCamera[], resolution?:[number,number], warmup?:number,
-  revision?:string, build?:string, tick?:number, recording?:object,
+  revision?:string, build?:string, backend?:"auto"|"native"|"browser", tick?:number, recording?:object,
   frames?:number, duration?:number, durationMs?:number, fps?:number,
   audio?:boolean, buses?:string[], format?:"webm"|"mp4",
   pass?:"beauty"|"direct"|"indirect"|"specular"|"normals"|"shadow"|"shadows"|"albedo"|"bounce"|"emission"|"fog"|"material"|"localRadiance"|"airVisibility"|"cloud"|"skin",
@@ -16,7 +16,7 @@ interface PreviewResult {
   video?:{id:string}, videoPath?:string, audio?:{id:string}, audioPath?:string,
   hasAudio?:boolean, audioUnavailable?:string, format?:"webm"|"mp4", duration?:number,
   encoding?:{decoded:number,verified:boolean,video?:string,audio?:string|null},
-  warm?:boolean, loaded?:boolean, reloaded?:boolean
+  warm?:boolean, loaded?:boolean, reloaded?:boolean|string, backend?:"native"|"browser", backendFallback?:string
 }
 interface FilmShot {
   camera?:string|(Exclude<PreviewCamera,string> & {nearMeters?:number, farMeters?:number}),

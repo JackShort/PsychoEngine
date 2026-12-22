@@ -18,7 +18,123 @@ use std::{
 };
 
 mod frame;
+mod stage;
 mod trial;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendRequest {
+    Auto,
+    Native,
+    Browser,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Native,
+    Browser,
+}
+impl Backend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Browser => "browser",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedBackend {
+    backend: Backend,
+    player_bin: Option<PathBuf>,
+    fallback: Option<&'static str>,
+}
+
+fn parse_backend_choice(value: &str) -> Result<BackendRequest> {
+    match value {
+        "auto" => Ok(BackendRequest::Auto),
+        "native" => Ok(BackendRequest::Native),
+        "browser" => Ok(BackendRequest::Browser),
+        other => bail!("unsupported preview backend {other}; choose auto, native or browser"),
+    }
+}
+
+fn parse_backend(a: &Value, env_override: Option<&str>) -> Result<BackendRequest> {
+    if let Some(raw) = a.get("backend")
+        && !raw.is_null()
+    {
+        let text = raw
+            .as_str()
+            .context("backend must be auto, native or browser")?;
+        return parse_backend_choice(text);
+    }
+    if let Some(text) = env_override.filter(|s| !s.is_empty()) {
+        return parse_backend_choice(text);
+    }
+    Ok(BackendRequest::Auto)
+}
+
+fn resolve_backend_with(
+    requested: BackendRequest,
+    local_player: Result<PathBuf>,
+) -> Result<ResolvedBackend> {
+    match requested {
+        BackendRequest::Auto => match local_player {
+            Ok(bin) => Ok(ResolvedBackend {
+                backend: Backend::Native,
+                player_bin: Some(bin),
+                fallback: None,
+            }),
+            Err(_) => Ok(ResolvedBackend {
+                backend: Backend::Browser,
+                player_bin: None,
+                fallback: Some("native player binary not found"),
+            }),
+        },
+        BackendRequest::Native => {
+            let bin = local_player.context(
+                "native preview backend requested, but psychoengine-player was not found; build it with ./scripts/native.sh or set PSYCHOENGINE_PLAYER_BIN",
+            )?;
+            Ok(ResolvedBackend {
+                backend: Backend::Native,
+                player_bin: Some(bin),
+                fallback: None,
+            })
+        }
+        BackendRequest::Browser => Ok(ResolvedBackend {
+            backend: Backend::Browser,
+            player_bin: None,
+            fallback: None,
+        }),
+    }
+}
+
+fn resolve_backend(a: &Value) -> Result<ResolvedBackend> {
+    let env_backend = std::env::var("PSYCHOENGINE_PREVIEW_BACKEND").ok();
+    let requested = parse_backend(a, env_backend.as_deref())?;
+    resolve_backend_with(requested, crate::desktop::local())
+}
+
+fn is_frame_capture(op: &str, a: &Value) -> bool {
+    op == "render.capture"
+        && [
+            "passes",
+            "source",
+            "attachment",
+            "run",
+            "hdrPoints",
+            "previewStops",
+        ]
+        .iter()
+        .any(|k| a.get(k).is_some())
+}
+
+fn ensure_worker_tables(sql: &rusqlite::Connection) -> Result<()> {
+    sql.execute_batch(
+        "CREATE TABLE IF NOT EXISTS preview_hosts(session TEXT PRIMARY KEY, channel TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS preview_workers(session TEXT NOT NULL, backend TEXT NOT NULL, channel TEXT NOT NULL, PRIMARY KEY(session, backend));",
+    )?;
+    Ok(())
+}
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -105,55 +221,96 @@ fn follow(socket: impl Read, patience: &Patience, lost: &mut bool, watch: Watch)
     }
 }
 
-fn send(db: &Db, s: &Session, mut work: Value, watch: Watch) -> Result<Value> {
+fn send(
+    db: &Db,
+    s: &Session,
+    resolved: &ResolvedBackend,
+    mut work: Value,
+    watch: Watch,
+) -> Result<Value> {
     use crate::browser::ipc;
-    db.sql.execute_batch(
-        "CREATE TABLE IF NOT EXISTS preview_hosts(session TEXT PRIMARY KEY, channel TEXT NOT NULL)",
-    )?;
-    let closing = work["close"] == true;
+    ensure_worker_tables(&db.sql)?;
+    let backend_name = resolved.backend.as_str();
     // A cold browser download must not hold the studio write transaction.
-    let mut command = if closing { None } else { Some(crate::browser::command()?) };
+    let mut command = match resolved.backend {
+        Backend::Native => {
+            let bin = resolved
+                .player_bin
+                .as_ref()
+                .context("Native preview player path unavailable")?;
+            std::process::Command::new(bin)
+        }
+        Backend::Browser => crate::browser::command()?,
+    };
     let tx = store::transaction(&db.sql)?;
-    if !closing {
-        store::check_active(&tx, s)?;
-    }
+    store::check_active(&tx, s)?;
     let previous: Option<String> = tx
         .query_row(
+            "select channel from preview_workers where session=? and backend=?",
+            params![s.id, backend_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let legacy_previous: Option<String> = if previous.is_none() && resolved.backend == Backend::Browser {
+        tx.query_row(
             "select channel from preview_hosts where session=?",
             [&s.id],
             |r| r.get(0),
         )
-        .optional()?;
+        .optional()?
+    } else {
+        None
+    };
     let connect = |key: &str| ipc::Stream::connect(ipc::directory(key).join("gpu"));
-    let (key, mut socket) = if let Some((key, socket)) =
-        previous.and_then(|key| connect(&key).ok().map(|x| (key, x)))
+    let (key, mut socket) = if let Some((key, socket)) = previous
+        .and_then(|key| connect(&key).ok().map(|x| (key, x)))
+        .or_else(|| legacy_previous.and_then(|key| connect(&key).ok().map(|x| (key, x))))
     {
+        tx.execute(
+            "insert or replace into preview_workers(session, backend, channel) values(?,?,?)",
+            params![s.id, backend_name, key],
+        )?;
+        if resolved.backend == Backend::Browser {
+            tx.execute("delete from preview_hosts where session=?", [&s.id])?;
+        }
         (key, socket)
     } else {
-        if closing {
-            tx.execute("delete from preview_hosts where session=?", [&s.id])?;
-            tx.commit()?;
-            return Ok(json!({"closed":false}));
-        }
         let key = store::token(&tx, "preview")?;
         let dir = ipc::directory(&key);
         store::private_dir(&dir)?;
         let mut startup = Scratch(dir.clone());
-        let mut child = command.as_mut().context("Preview launch unavailable")?
-            .arg(crate::project::canonical(pack::root())?.join("tools/preview.mjs"))
-            .arg(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Could not launch preview. Check browser verify")?;
+        let mut child = match resolved.backend {
+            Backend::Native => command
+                .arg("--preview-worker")
+                .arg(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("Could not launch native preview worker. Check psychoengine-player")?,
+            Backend::Browser => command
+                .arg(crate::project::canonical(pack::root())?.join("tools/preview.mjs"))
+                .arg(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("Could not launch preview. Check browser verify")?,
+        };
         let start = Instant::now();
         let socket = loop {
             if let Ok(x) = connect(&key) {
                 break x;
             }
             if child.try_wait()?.is_some() {
-                bail!("Preview worker failed to start. Check Node and tools/preview.mjs")
+                match resolved.backend {
+                    Backend::Native => {
+                        bail!("Native preview worker failed to start. Check psychoengine-player --preview-worker")
+                    }
+                    Backend::Browser => {
+                        bail!("Preview worker failed to start. Check Node and tools/preview.mjs")
+                    }
+                }
             }
             if start.elapsed() > Duration::from_secs(6) {
                 let _ = child.kill();
@@ -167,29 +324,26 @@ fn send(db: &Db, s: &Session, mut work: Value, watch: Watch) -> Result<Value> {
             let _ = child.wait();
         });
         tx.execute(
-            "insert or replace into preview_hosts values(?,?)",
-            params![s.id, key],
+            "insert or replace into preview_workers(session, backend, channel) values(?,?,?)",
+            params![s.id, backend_name, key],
         )?;
+        if resolved.backend == Backend::Browser {
+            tx.execute("delete from preview_hosts where session=?", [&s.id])?;
+        }
         (key, socket)
     };
-    if closing {
-        tx.execute("delete from preview_hosts where session=?", [&s.id])?;
-    }
     tx.commit()?;
     socket.set_read_timeout(Some(PATIENCE.silence))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
     work["channel"] = json!(key);
     writeln!(&mut socket, "{}", work)?;
-    if work["detach"] == true {
-        return Ok(json!({"closed":true}));
-    }
     let mut lost = false;
     let result = follow(socket, &PATIENCE, &mut lost, watch);
     if lost {
         // The next request starts a fresh worker instead of finding this one.
         db.sql.execute(
-            "delete from preview_hosts where session=? and channel=?",
-            params![s.id, key],
+            "delete from preview_workers where session=? and backend=? and channel=?",
+            params![s.id, backend_name, key],
         )?;
     }
     result
@@ -210,6 +364,55 @@ fn replay(recording: &Value) -> Result<Value> {
         out["inputs"] = json!(text.collect::<std::result::Result<Vec<_>, _>>()?);
     }
     Ok(out)
+}
+
+fn close_all(db: &Db, s: &Session, detach: bool) -> Result<Value> {
+    use crate::browser::ipc;
+    ensure_worker_tables(&db.sql)?;
+    let tx = store::transaction(&db.sql)?;
+    let mut channels: Vec<String> = Vec::new();
+    {
+        let mut q = tx.prepare("select channel from preview_workers where session=?")?;
+        for row in q.query_map([&s.id], |r| r.get::<_, String>(0))? {
+            channels.push(row?);
+        }
+    }
+    {
+        let mut q = tx.prepare("select channel from preview_hosts where session=?")?;
+        for row in q.query_map([&s.id], |r| r.get::<_, String>(0))? {
+            let ch = row?;
+            if !channels.contains(&ch) {
+                channels.push(ch);
+            }
+        }
+    }
+    tx.execute("delete from preview_workers where session=?", [&s.id])?;
+    tx.execute("delete from preview_hosts where session=?", [&s.id])?;
+    tx.commit()?;
+    let mut closed_any = false;
+    for key in channels {
+        let Ok(mut socket) = ipc::Stream::connect(ipc::directory(&key).join("gpu")) else {
+            continue;
+        };
+        let _ = socket.set_read_timeout(Some(PATIENCE.silence));
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(10)));
+        let mut msg = json!({"close": true, "channel": key});
+        if detach {
+            msg["detach"] = json!(true);
+        }
+        if writeln!(&mut socket, "{msg}").is_err() {
+            continue;
+        }
+        if detach {
+            closed_any = true;
+        } else {
+            let mut lost = false;
+            if follow(socket, &PATIENCE, &mut lost, &mut |_| Ok(())).is_ok() {
+                closed_any = true;
+            }
+        }
+    }
+    Ok(json!({"closed": closed_any}))
 }
 pub(crate) fn build(db: &Db, s: &Session, a: &Value, rev: &str) -> Result<String> {
     if let Some(b) = a.opt("build") {
@@ -317,16 +520,24 @@ fn retain(
 
 pub fn release(db: &Db, s: &Session) {
     // The session is already closed. Avoid waiting on GPU work during shutdown.
-    if db
+    let has_worker = db
         .sql
         .query_row(
-            "select 1 from preview_hosts where session=?",
+            "select 1 from preview_workers where session=? limit 1",
             [&s.id],
             |_| Ok(()),
         )
-        .is_ok()
-    {
-        let _ = send(db, s, json!({"close":true,"detach":true}), &mut |_| Ok(()));
+        .is_ok();
+    let has_legacy = db
+        .sql
+        .query_row(
+            "select 1 from preview_hosts where session=? limit 1",
+            [&s.id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if has_worker || has_legacy {
+        let _ = close_all(db, s, true);
     }
 }
 
@@ -453,7 +664,7 @@ impl Settings {
 
 pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
     if op == "render.close" {
-        return send(db, s, json!({"close":true}), &mut |_| Ok(()));
+        return close_all(db, s, false);
     }
     s.require("read")?;
     if let Some(r) = store::receipt(&db.sql, &s.actor, op, store::request(a)?, a)? {
@@ -463,18 +674,7 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
         return frame::export(db, s, a);
     }
     let background = a.flag("background");
-    if op == "render.capture"
-        && [
-            "passes",
-            "source",
-            "attachment",
-            "run",
-            "hdrPoints",
-            "previewStops",
-        ]
-        .iter()
-        .any(|k| a.get(k).is_some())
-    {
+    if is_frame_capture(op, a) {
         ensure!(
             !background,
             "background applies to stills and clips replayed from a build"
@@ -482,12 +682,34 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
         return frame::capture(db, s, a);
     }
     if background {
-        // Check the request and seal its build now, so the job only captures.
+        // Check the request and stage/seal its build now, so the job only captures.
         Settings::read(op, a)?;
-        let rev = runner::resolve(db, s, a)?;
+        let resolved = resolve_backend(a)?;
+        let (rev, pinned_build) = match a.opt("build") {
+            Some(explicit) if stage::is_stage_id(explicit) => {
+                ensure!(
+                    resolved.backend == Backend::Native,
+                    "native preview stage {explicit} cannot be rendered by the browser backend; omit build or use backend: \"native\""
+                );
+                let (rev, _) = stage::locate(db, explicit, a.opt("revision"))?;
+                (rev, explicit.to_owned())
+            }
+            Some(explicit) => (runner::resolve(db, s, a)?, explicit.to_owned()),
+            None if resolved.backend == Backend::Native => {
+                let rev = runner::resolve(db, s, a)?;
+                let staged = stage::prepare(db, s, &rev)?;
+                (rev, staged.id)
+            }
+            None => {
+                let rev = runner::resolve(db, s, a)?;
+                let id = build(db, s, a, &rev)?;
+                (rev, id)
+            }
+        };
         let mut request = a.clone();
-        request["build"] = json!(build(db, s, a, &rev)?);
+        request["build"] = json!(pinned_build);
         request["revision"] = json!(rev);
+        request["backend"] = json!(resolved.backend.as_str());
         return jobs::submit_capture(db, s, a, &rev, request);
     }
     let out = produce(db, s, op, a, &mut |_| store::check_active(&db.sql, s))?;
@@ -503,6 +725,18 @@ pub(crate) fn background(db: &Db, s: &Session, request: &Value, watch: Watch) ->
 }
 
 fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Value> {
+    let resolved = resolve_backend(a)?;
+    produce_with(db, s, op, a, resolved, watch)
+}
+
+fn produce_with(
+    db: &Db,
+    s: &Session,
+    op: &str,
+    a: &Value,
+    resolved: ResolvedBackend,
+    watch: Watch,
+) -> Result<Value> {
     let started = Instant::now();
     let Settings {
         size: [w, h],
@@ -518,21 +752,76 @@ fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Va
         pass: (pass_name, pass_debug),
         views,
     } = Settings::read(op, a)?;
-    let rev = runner::resolve(db, s, a)?;
-    let build = build(db, s, a, &rev)?;
-    let dir = jobs::locate(db, &build)?;
-    let seal = pack::sha(&fs::read(dir.join("manifest.json"))?);
+    let (rev, build, dir, seal, base_hashes, base_world_sha, base_orders_sha) = match a.opt("build")
+    {
+        Some(explicit) if stage::is_stage_id(explicit) => {
+            ensure!(
+                resolved.backend == Backend::Native,
+                "native preview stage {explicit} cannot be rendered by the browser backend; omit build or use backend: \"native\""
+            );
+            let (rev, staged) = stage::locate(db, explicit, a.opt("revision"))?;
+            (
+                rev,
+                staged.id,
+                staged.dir,
+                staged.seal,
+                staged.hashes,
+                staged.world_sha,
+                staged.orders_sha,
+            )
+        }
+        Some(explicit) => {
+            let rev = runner::resolve(db, s, a)?;
+            let dir = jobs::locate(db, explicit)?;
+            let seal = pack::sha(&fs::read(dir.join("manifest.json"))?);
+            let (hashes, world_sha, orders_sha) = stage::fingerprints_for_sealed(db, &rev, &dir)?;
+            (rev, explicit.to_owned(), dir, seal, hashes, world_sha, orders_sha)
+        }
+        None if resolved.backend == Backend::Native => {
+            let rev = runner::resolve(db, s, a)?;
+            let staged = stage::prepare(db, s, &rev)?;
+            (
+                rev,
+                staged.id,
+                staged.dir,
+                staged.seal,
+                staged.hashes,
+                staged.world_sha,
+                staged.orders_sha,
+            )
+        }
+        None => {
+            let rev = runner::resolve(db, s, a)?;
+            let build = build(db, s, a, &rev)?;
+            let dir = jobs::locate(db, &build)?;
+            let seal = pack::sha(&fs::read(dir.join("manifest.json"))?);
+            let (hashes, world_sha, orders_sha) = stage::fingerprints_for_sealed(db, &rev, &dir)?;
+            (rev, build, dir, seal, hashes, world_sha, orders_sha)
+        }
+    };
     let scratch = Scratch(project::local(
         &db.root,
         &format!(".engine/work/{}", store::token(&db.sql, "preview")?),
     )?);
     store::private_dir(&scratch.0)?;
-    let candidate = trial::prepare(db, &rev, &build, &scratch.0, a)?;
+    let candidate = trial::prepare(db, &rev, &dir, &build, &scratch.0, a)?;
+    let effective_world = candidate.opt("world").unwrap_or(&base_world_sha);
+    let effective_orders = candidate.opt("code").unwrap_or(&base_orders_sha);
+    let fingerprints = stage::fingerprints_json(
+        &base_hashes,
+        &profile,
+        effective_world,
+        effective_orders,
+        w,
+        h,
+    );
     let setup = started.elapsed().as_millis() as u64;
     let mut meta = send(
         db,
         s,
+        &resolved,
         json!({"build":build,"seal":seal,"dir":dir,"work":scratch.0,"width":w,"height":h,
+       "fingerprints":fingerprints,
        "series":a["series"],"columns":a["columns"],"ranges":a["gpuRanges"],"measureDraw":a["measureDraw"],"extensionQueries":a["extensionQueries"],"candidate":candidate,"compact":profile=="compact",
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
        "views":views,"tick":tick,"warmup":warmup,"recording":replay(&a["recording"])?,"frames":frames,"fps":fps,
@@ -543,6 +832,10 @@ fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Va
     meta["camera"] = meta["lenses"].clone();
     meta["profile"] = json!({"mode":"preview","warmup":warmup,"quality":profile});
     meta["operation"] = json!(op);
+    meta["backend"] = json!(resolved.backend.as_str());
+    if let Some(reason) = resolved.fallback {
+        meta["backendFallback"] = json!(reason);
+    }
     if a.get("pass").is_some() {
         meta["pass"] = json!(pass_name);
     }
@@ -561,8 +854,13 @@ fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Va
     if sweep {
         // Pin the controls at capture time. A client-supplied tile summary
         // cannot relabel an artifact from another quality, device or clock.
+        let host = if meta["browser"].is_null() {
+            json!(format!("{}/{}", resolved.backend.as_str(), crate::VERSION))
+        } else {
+            meta["browser"].clone()
+        };
         let conditions=json!({"profile":meta["profile"],"exposure":meta["exposure"],
-            "device":meta["device"],"browser":meta["browser"],"jitter":meta["jitter"],
+            "device":meta["device"],"browser":host,"backend":meta["backend"],"jitter":meta["jitter"],
             "resolution":meta["resolution"]});
         let rows = meta["tiles"]
             .as_array_mut()
@@ -785,5 +1083,661 @@ mod tests {
                 .unwrap_err()
                 .contains("No WebGPU")
         );
+    }
+
+    struct TempProject(PathBuf);
+    impl TempProject {
+        fn new(tag: &str, p: &world::Project) -> Result<Self> {
+            let id = store::token(&rusqlite::Connection::open_in_memory()?, tag)?;
+            let dir = std::env::temp_dir().join(id);
+            fs::create_dir(&dir)?;
+            project::write(&dir, p)?;
+            Ok(Self(dir))
+        }
+    }
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_session(db: &Db) -> Result<Session> {
+        let grants = ["read", "stage", "commit", "execute"].map(String::from);
+        let opened = db.new_session("ada", &json!({"branch":"main","key":"open/main"}), &grants)?;
+        db.session("ada", opened.text("session")?)
+    }
+
+    fn collect_all_rel_paths(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                collect_all_rel_paths(base, &path, out)?;
+            } else {
+                let rel = path
+                    .strip_prefix(base)?
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_prepares_native_preview_without_wasm_or_compression_and_reuses_cook_on_fast_edits()
+    -> Result<()> {
+        let template = project::template("blank")?;
+        let tmp = TempProject::new("preview_stage_fast", &template)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+
+        // Initial cold stage: must succeed with zero web artifacts (no player_bg.wasm, no .gz/.br).
+        let first = stage::prepare(&db, &s, &s.head)?;
+        assert!(first.id.starts_with("stage-"));
+        assert!(stage::is_stage_id(&first.id));
+        assert!(first.cooked, "initial stage must cook scenery");
+        assert!(!first.exact_hit);
+
+        let manifest: Value = project::json_file(first.dir.join("manifest.json"))?;
+        assert_eq!(manifest["schema"], 1);
+        assert_eq!(manifest["kind"], "native-preview");
+        assert_eq!(manifest["build"], first.id);
+        assert_eq!(manifest["project"], template.game.id);
+        assert_eq!(manifest["version"], crate::VERSION);
+        assert_eq!(manifest["renderer"], "spatial");
+        assert!(manifest["audioLimits"].is_object());
+        let files = manifest["files"].as_object().unwrap();
+        for required in ["world.json", "orders.psbc", "scenery.json", "scenery/foundation.mesh"] {
+            let entry = files.get(required).unwrap_or_else(|| panic!("missing {required}"));
+            assert_eq!(entry["path"], required);
+            let on_disk = fs::read(first.dir.join(required))?;
+            assert_eq!(entry["bytes"].as_u64(), Some(on_disk.len() as u64));
+            assert_eq!(entry["sha256"].as_str(), Some(pack::sha(&on_disk).as_str()));
+        }
+        let mut all_paths = Vec::new();
+        collect_all_rel_paths(&first.dir, &first.dir, &mut all_paths)?;
+        assert!(
+            !all_paths.iter().any(|p| p.ends_with(".gz")
+                || p.ends_with(".br")
+                || p.ends_with(".wasm")
+                || p.ends_with(".html")
+                || p.ends_with(".mjs")),
+            "native stage must not contain web/compressed artifacts: {all_paths:?}"
+        );
+
+        // Repeat stage on the exact same revision -> instant exact hit, no cook.
+        let repeat = stage::prepare(&db, &s, &s.head)?;
+        assert_eq!(repeat.id, first.id);
+        assert!(!repeat.cooked);
+        assert!(repeat.exact_hit);
+
+        // Locate an explicit stage ID back via stage::locate.
+        let (located_rev, located) = stage::locate(&db, &first.id, Some(&s.head))?;
+        assert_eq!(located_rev, s.head);
+        assert_eq!(located.seal, first.seal);
+        assert!(stage::locate(&db, &first.id, Some("r_wrong")).is_err());
+
+        // Script-only edit -> fast path skips levels::cook, updates orders.psbc, preserves scenery hashes.
+        let script_edit = db.edit(
+            &s,
+            "script.set",
+            &json!({"base": s.head, "key": "edit-script"}),
+            |p| {
+                let code = p.scripts.get_mut("game").unwrap();
+                code.push_str("\n// preview fast path comment\n");
+                Ok(json!({}))
+            },
+        )?;
+        let rev_script = script_edit.text("revision")?.to_string();
+        let s = db.session("ada", &s.id)?;
+        let after_script = stage::prepare(&db, &s, &rev_script)?;
+        assert!(!after_script.cooked, "script edit must skip levels::cook");
+        assert!(!after_script.exact_hit);
+        assert_eq!(after_script.hashes.fixed_scenery, first.hashes.fixed_scenery);
+        assert_eq!(after_script.hashes.materials, first.hashes.materials);
+        assert_eq!(after_script.hashes.visuals, first.hashes.visuals);
+        assert_eq!(after_script.hashes.sky, first.hashes.sky);
+        assert_eq!(after_script.world_sha, first.world_sha);
+
+        // Lighting / environment / camera-only edit -> fast path skips levels::cook, updates world.json.
+        let light_edit = db.edit(
+            &s,
+            "game.set",
+            &json!({"base": rev_script, "key": "edit-light-cam"}),
+            |p| {
+                p.game.environment.exposure = 1.45;
+                p.game.environment.sun_strength = 4.2;
+                p.game.environment.fog = 0.25;
+                if let Some(cam) = p.scene.entities.iter_mut().find(|e| e.components.camera.is_some())
+                {
+                    cam.components.transform.translation = [3.0, 9.0, 18.0];
+                }
+                Ok(json!({}))
+            },
+        )?;
+        let rev_light = light_edit.text("revision")?.to_string();
+        let s = db.session("ada", &s.id)?;
+        let after_light = stage::prepare(&db, &s, &rev_light)?;
+        assert!(!after_light.cooked, "lighting/environment/camera edit must skip levels::cook");
+        assert_ne!(after_light.id, after_script.id);
+        assert_ne!(after_light.world_sha, after_script.world_sha);
+        assert_eq!(after_light.orders_sha, after_script.orders_sha);
+        assert_eq!(after_light.hashes.fixed_scenery, first.hashes.fixed_scenery);
+        assert_eq!(after_light.hashes.materials, first.hashes.materials);
+        assert_eq!(after_light.hashes.visuals, first.hashes.visuals);
+        assert_eq!(after_light.hashes.sky, first.hashes.sky);
+
+        // Verify worker fingerprints JSON matches Frozen Contract 2.
+        let fp = stage::fingerprints_json(
+            &after_light.hashes,
+            "standard",
+            &after_light.world_sha,
+            &after_light.orders_sha,
+            640,
+            360,
+        );
+        assert_eq!(fp["profile"], "standard");
+        assert_eq!(fp["gpuGraph"], "");
+        assert_eq!(fp["fixedScenery"], after_light.hashes.fixed_scenery);
+        assert_eq!(fp["visuals"], after_light.hashes.visuals);
+        assert_eq!(fp["materials"], after_light.hashes.materials);
+        assert_eq!(fp["sky"], after_light.hashes.sky);
+        assert_eq!(fp["world"], after_light.world_sha);
+        assert_eq!(fp["orders"], after_light.orders_sha);
+        assert_eq!(fp["width"], 640);
+        assert_eq!(fp["height"], 360);
+
+        // Actual static scenery change invalidates fixedScenery and runs levels::cook.
+        let prop_edit = db.edit(
+            &s,
+            "scene.patch",
+            &json!({"base": rev_light, "key": "add-prop"}),
+            |p| {
+                p.scene.entities.push(world::Entity {
+                    id: "pillar_1".into(),
+                    name: "Pillar".into(),
+                    parent: None,
+                    tags: vec![],
+                    components: world::Components {
+                        transform: world::Transform::at(2.0, 0.0, -4.0),
+                        prop: Some(world::Prop::default()),
+                        ..Default::default()
+                    },
+                });
+                Ok(json!({}))
+            },
+        )?;
+        let rev_prop = prop_edit.text("revision")?.to_string();
+        let s = db.session("ada", &s.id)?;
+        let after_prop = stage::prepare(&db, &s, &rev_prop)?;
+        assert!(after_prop.cooked, "adding static scenery must run levels::cook");
+        assert_ne!(after_prop.hashes.fixed_scenery, first.hashes.fixed_scenery);
+
+        // Jumping back to rev_light hits the existing stage directly without re-cooking.
+        let rollback = stage::prepare(&db, &s, &rev_light)?;
+        assert!(!rollback.cooked);
+        assert!(rollback.exact_hit);
+        assert_eq!(rollback.id, after_light.id);
+
+        Ok(())
+    }
+
+    #[test]
+    fn trial_prepare_supports_both_native_stage_and_sealed_build() -> Result<()> {
+        let template = project::template("blank")?;
+        let tmp = TempProject::new("preview_trial_both", &template)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+
+        // 1. Native preview stage (ZERO rows in SQLite `builds` table).
+        let build_count: i64 = db
+            .sql
+            .query_row("select count(*) from builds", [], |r| r.get(0))?;
+        assert_eq!(build_count, 0);
+
+        let staged = stage::prepare(&db, &s, &s.head)?;
+        let work_stage = Scratch(project::local(&db.root, ".engine/work/trial-stage")?);
+        store::private_dir(&work_stage.0)?;
+        let args = json!({
+            "candidate": {
+                "exposure": 1.75,
+                "scripts": { "game": "return { step(f) { return {} } }" }
+            }
+        });
+        let cand_stage = trial::prepare(&db, &s.head, &staged.dir, &staged.id, &work_stage.0, &args)?;
+        assert_eq!(cand_stage["parent"], staged.seal);
+        assert_eq!(cand_stage["exposure"], 1.75);
+        assert_eq!(cand_stage["committed"], false);
+        assert_eq!(
+            pack::sha(&fs::read(work_stage.0.join("world.json"))?),
+            cand_stage["world"].as_str().unwrap()
+        );
+        assert_eq!(
+            pack::sha(&fs::read(work_stage.0.join("orders.psbc"))?),
+            cand_stage["code"].as_str().unwrap()
+        );
+
+        // 2. Sealed build (with builds + build_seals rows and app-<id>/ layout).
+        let sealed_id = "0123456789abcdef0123";
+        let sealed_dir = project::local(&db.root, &format!(".engine/builds/{sealed_id}"))?;
+        let app_dir = sealed_dir.join(format!("app-{sealed_id}"));
+        fs::create_dir_all(&app_dir)?;
+        let world_bytes = fs::read(staged.dir.join("world.json"))?;
+        let orders_bytes = fs::read(staged.dir.join("orders.psbc"))?;
+        fs::write(app_dir.join("world.json"), &world_bytes)?;
+        fs::write(app_dir.join("orders.psbc"), &orders_bytes)?;
+        let sealed_manifest = json!({
+            "schema": 1,
+            "kind": "local-webgpu",
+            "build": sealed_id,
+            "files": {
+                "world.json": { "path": format!("app-{sealed_id}/world.json"), "bytes": world_bytes.len(), "sha256": pack::sha(&world_bytes) },
+                "orders.psbc": { "path": format!("app-{sealed_id}/orders.psbc"), "bytes": orders_bytes.len(), "sha256": pack::sha(&orders_bytes) }
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&sealed_manifest)?;
+        let sealed_sha = pack::sha(&manifest_bytes);
+        fs::write(sealed_dir.join("manifest.json"), &manifest_bytes)?;
+        fs::write(app_dir.join("manifest.json"), &manifest_bytes)?;
+        db.sql.execute(
+            "insert into build_seals values(?,?,?,?)",
+            params![sealed_id, sealed_sha, "{}", "{}"],
+        )?;
+        db.sql.execute(
+            "insert into builds values(?,?,?,?)",
+            params![sealed_id, s.head, format!(".engine/builds/{sealed_id}"), store::now()],
+        )?;
+
+        let work_sealed = Scratch(project::local(&db.root, ".engine/work/trial-sealed")?);
+        store::private_dir(&work_sealed.0)?;
+        let cand_sealed =
+            trial::prepare(&db, &s.head, &sealed_dir, sealed_id, &work_sealed.0, &args)?;
+        assert_eq!(cand_sealed["parent"], sealed_sha);
+        assert_eq!(cand_sealed["exposure"], 1.75);
+        assert_eq!(cand_sealed["world"], cand_stage["world"]);
+        assert_eq!(cand_sealed["code"], cand_stage["code"]);
+        Ok(())
+    }
+
+    #[test]
+    fn backend_resolution_and_routing_rules_work_cleanly() -> Result<()> {
+        let player = PathBuf::from("/fake/psychoengine-player");
+        let missing = || Err(anyhow::anyhow!("missing native player"));
+
+        // Argument / env / default precedence.
+        assert_eq!(parse_backend(&json!({}), None)?, BackendRequest::Auto);
+        assert_eq!(parse_backend(&json!({}), Some("native"))?, BackendRequest::Native);
+        assert_eq!(parse_backend(&json!({}), Some("browser"))?, BackendRequest::Browser);
+        assert_eq!(
+            parse_backend(&json!({"backend": "browser"}), Some("native"))?,
+            BackendRequest::Browser
+        );
+        assert!(parse_backend(&json!({"backend": "vulkan"}), None).is_err());
+
+        // Auto chooses native when player exists, else falls back cleanly to browser.
+        let r_auto_native = resolve_backend_with(BackendRequest::Auto, Ok(player.clone()))?;
+        assert_eq!(r_auto_native.backend, Backend::Native);
+        assert_eq!(r_auto_native.player_bin, Some(player.clone()));
+        assert_eq!(r_auto_native.fallback, None);
+
+        let r_auto_fallback = resolve_backend_with(BackendRequest::Auto, missing())?;
+        assert_eq!(r_auto_fallback.backend, Backend::Browser);
+        assert_eq!(r_auto_fallback.player_bin, None);
+        assert_eq!(r_auto_fallback.fallback, Some("native player binary not found"));
+
+        // Native requires local player; errors cleanly when missing.
+        let r_native = resolve_backend_with(BackendRequest::Native, Ok(player.clone()))?;
+        assert_eq!(r_native.backend, Backend::Native);
+        let err = resolve_backend_with(BackendRequest::Native, missing())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("psychoengine-player"), "{err}");
+
+        // Browser always resolves to browser even when native player exists.
+        let r_browser = resolve_backend_with(BackendRequest::Browser, Ok(player))?;
+        assert_eq!(r_browser.backend, Backend::Browser);
+        assert_eq!(r_browser.fallback, None);
+
+        // Routing matrix checks: passes/source/run/previewStops go to frame::capture.
+        assert!(is_frame_capture("render.capture", &json!({"passes": ["depth"]})));
+        assert!(is_frame_capture("render.capture", &json!({"source": "live", "attachment": "a_1"})));
+        assert!(is_frame_capture("render.capture", &json!({"previewStops": {"direct": 1.0}})));
+        assert!(!is_frame_capture("render.capture", &json!({"pass": "normals"})));
+        assert!(!is_frame_capture("render.sweep", &json!({"passes": ["depth"]})));
+
+        // source: "live" rejects explicit backend: "native", accepts auto/browser,
+        // and passes: [...] routes into frame::capture cleanly.
+        let template = project::template("blank")?;
+        let tmp = TempProject::new("preview_routing", &template)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+
+        let err = dispatch(
+            &db,
+            &s,
+            "render.capture",
+            &json!({"requestKey": "live-native", "source": "live", "attachment": "att_1", "backend": "native"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("backend \"native\" cannot be used with source \"live\""),
+            "unexpected error: {err}"
+        );
+
+        let err = dispatch(
+            &db,
+            &s,
+            "render.capture",
+            &json!({"requestKey": "live-auto", "source": "live", "attachment": "att_missing", "backend": "auto"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !err.contains("not a live capture option") && !err.contains("backend"),
+            "live capture with backend:auto should reach live::dispatch, got: {err}"
+        );
+
+        // Multi-pass diagnostic capture routes to frame::capture (validates passes cleanly).
+        let err = dispatch(
+            &db,
+            &s,
+            "render.capture",
+            &json!({"requestKey": "passes-bad", "passes": ["not_a_pass"], "backend": "browser"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unsupported pass not_a_pass"),
+            "passes:[...] should route into frame::capture, got: {err}"
+        );
+        // Reject invalid option combinations inside frame::capture even when backend is supplied.
+        let err = dispatch(
+            &db,
+            &s,
+            "render.capture",
+            &json!({"requestKey": "passes-clip", "passes": ["depth"], "frames": 10, "backend": "auto"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot be combined with multi-pass diagnostic buffers"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_workers_isolate_backends_and_render_close_closes_all() -> Result<()> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let template = project::template("blank")?;
+        let tmp = TempProject::new("preview_workers_iso", &template)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        ensure_worker_tables(&db.sql)?;
+
+        let spawn_mock_worker = |tag: &str| -> Result<(String, Scratch, Arc<Mutex<Vec<Value>>>, thread::JoinHandle<()>)> {
+            let key = store::token(&db.sql, tag)?;
+            let dir = crate::browser::ipc::directory(&key);
+            store::private_dir(&dir)?;
+            let listener = UnixListener::bind(dir.join("gpu"))?;
+            let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let seen_bg = Arc::clone(&seen);
+            let handle = thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let is_close = msg["close"] == true;
+                    seen_bg.lock().unwrap().push(msg);
+                    let mut writer = stream;
+                    if is_close {
+                        let _ = writeln!(&mut writer, r#"{{"closed":true}}"#);
+                        break;
+                    } else {
+                        let _ = writeln!(&mut writer, r#"{{"ok":true,"reloaded":true}}"#);
+                    }
+                }
+            });
+            Ok((key, Scratch(dir), seen, handle))
+        };
+
+        let (native_key, _native_dir, native_seen, native_handle) = spawn_mock_worker("native")?;
+        let (browser_key, _browser_dir, browser_seen, browser_handle) = spawn_mock_worker("browser")?;
+        let (legacy_key, _legacy_dir, legacy_seen, legacy_handle) = spawn_mock_worker("legacy")?;
+
+        // Register isolated native & browser rows in preview_workers + one legacy preview_hosts row.
+        db.sql.execute(
+            "insert into preview_workers(session, backend, channel) values(?,?,?)",
+            params![s.id, "native", native_key],
+        )?;
+        db.sql.execute(
+            "insert into preview_workers(session, backend, channel) values(?,?,?)",
+            params![s.id, "browser", browser_key],
+        )?;
+        db.sql.execute(
+            "insert into preview_hosts(session, channel) values(?,?)",
+            params![s.id, legacy_key],
+        )?;
+
+        // Send a request to native worker -> only native worker sees it.
+        let native_resolved = ResolvedBackend {
+            backend: Backend::Native,
+            player_bin: Some(PathBuf::from("/unused")),
+            fallback: None,
+        };
+        let reply = send(&db, &s, &native_resolved, json!({"ping": "native"}), &mut |_| Ok(()))?;
+        assert_eq!(reply["reloaded"], true);
+        assert_eq!(native_seen.lock().unwrap().len(), 1);
+        assert_eq!(browser_seen.lock().unwrap().len(), 0);
+        assert_eq!(native_seen.lock().unwrap()[0]["ping"], "native");
+
+        // render.close closes BOTH preview_workers backends AND the legacy preview_hosts worker!
+        let closed = dispatch(&db, &s, "render.close", &json!({}))?;
+        assert_eq!(closed["closed"], true);
+        native_handle.join().unwrap();
+        browser_handle.join().unwrap();
+        legacy_handle.join().unwrap();
+
+        assert_eq!(native_seen.lock().unwrap().last().unwrap()["close"], true);
+        assert_eq!(browser_seen.lock().unwrap().last().unwrap()["close"], true);
+        assert_eq!(legacy_seen.lock().unwrap().last().unwrap()["close"], true);
+
+        let workers_left: i64 = db.sql.query_row(
+            "select count(*) from preview_workers where session=?",
+            [&s.id],
+            |r| r.get(0),
+        )?;
+        let legacy_left: i64 = db.sql.query_row(
+            "select count(*) from preview_hosts where session=?",
+            [&s.id],
+            |r| r.get(0),
+        )?;
+        assert_eq!((workers_left, legacy_left), (0, 0));
+
+        // Second render.close reports closed: false cleanly.
+        let closed_again = dispatch(&db, &s, "render.close", &json!({}))?;
+        assert_eq!(closed_again["closed"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_pruning_bounds_disk_usage_and_planar_sets_renderer() -> Result<()> {
+        let mut p = project::template("blank")?;
+        p.ui["plane"] = json!({"axis": "xy", "height": 12.0, "center": [0, 0]});
+        let tmp = TempProject::new("preview_planar_prune", &p)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+
+        let staged = stage::prepare(&db, &s, &s.head)?;
+        let manifest: Value = project::json_file(staged.dir.join("manifest.json"))?;
+        assert_eq!(manifest["renderer"], "planar");
+        assert!(manifest["files"].get("interface.pui").is_some());
+        assert!(staged.dir.join("interface.pui").is_file());
+
+        // Populate 20 dummy stage directories and ensure pruning retains at most 16.
+        let stages_root = project::local(&db.root, ".engine/preview-stages")?;
+        for i in 0..20 {
+            let dummy = stages_root.join(format!("stage-{i:020x}"));
+            fs::create_dir_all(&dummy)?;
+            fs::write(dummy.join("manifest.json"), b"{}")?;
+        }
+        // Trigger a new stage (script edit) which runs pruning.
+        let edited = db.edit(
+            &s,
+            "script.set",
+            &json!({"base": s.head, "key": "prune-trigger"}),
+            |proj| {
+                proj.scripts
+                    .get_mut("game")
+                    .unwrap()
+                    .push_str("\n// trigger prune\n");
+                Ok(json!({}))
+            },
+        )?;
+        let rev2 = edited.text("revision")?.to_string();
+        let s = db.session("ada", &s.id)?;
+        let newest = stage::prepare(&db, &s, &rev2)?;
+        assert!(!newest.cooked);
+
+        let kept: Vec<_> = fs::read_dir(&stages_root)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        assert!(kept.len() <= 16, "expected at most 16 stage dirs, found {}: {kept:?}", kept.len());
+        assert!(kept.contains(&newest.id), "active stage must not be pruned");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn produce_with_native_worker_sends_fingerprints_and_surfaces_metadata() -> Result<()> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let template = project::template("blank")?;
+        let tmp = TempProject::new("preview_native_e2e", &template)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        ensure_worker_tables(&db.sql)?;
+
+        let key = store::token(&db.sql, "native_e2e")?;
+        let sock_dir = crate::browser::ipc::directory(&key);
+        store::private_dir(&sock_dir)?;
+        let _sock_guard = Scratch(sock_dir.clone());
+        let listener = UnixListener::bind(sock_dir.join("gpu"))?;
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let req_bg = Arc::clone(&requests);
+
+        let worker = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let mut writer = stream;
+                if msg["close"] == true {
+                    let _ = writeln!(&mut writer, r#"{{"closed":true}}"#);
+                    break;
+                }
+                let work = PathBuf::from(msg["work"].as_str().unwrap());
+                // Minimal valid 1x1 PNG + tiny JPEG header bytes for thumb.
+                let png = pack::png_bytes(&::image::RgbaImage::new(1, 1)).unwrap();
+                fs::write(work.join("image.png"), &png).unwrap();
+                fs::write(work.join("thumb.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+                let is_second = !req_bg.lock().unwrap().is_empty();
+                req_bg.lock().unwrap().push(msg);
+                let reply = json!({
+                    "warm": is_second,
+                    "loaded": !is_second,
+                    "reloaded": is_second,
+                    "frames": 1,
+                    "fps": 24,
+                    "tick": 0,
+                    "digest": "0000",
+                    "warmup": 16,
+                    "lenses": [{"eye": [0, 8, 16], "target": [0, 1, 0], "fov": 52, "roll": 0}],
+                    "resolution": [640, 360]
+                });
+                let _ = writeln!(&mut writer, "{reply}");
+            }
+        });
+
+        db.sql.execute(
+            "insert into preview_workers(session, backend, channel) values(?,?,?)",
+            params![s.id, "native", key],
+        )?;
+
+        let resolved = ResolvedBackend {
+            backend: Backend::Native,
+            player_bin: Some(PathBuf::from("/unused")),
+            fallback: None,
+        };
+        let out1 = produce_with(
+            &db,
+            &s,
+            "render.capture",
+            &json!({"requestKey": "cap-1", "resolution": [640, 360], "profile": "standard"}),
+            resolved.clone(),
+            &mut |_| Ok(()),
+        )?;
+        assert_eq!(out1["backend"], "native");
+        assert_eq!(out1["reloaded"], false);
+        assert!(out1["build"].as_str().unwrap().starts_with("stage-"));
+        assert!(out1["image"]["id"].is_string());
+
+        // Second capture reuses explicit returned stage ID with a candidate exposure override.
+        let stage_id = out1["build"].as_str().unwrap().to_owned();
+        let out2 = produce_with(
+            &db,
+            &s,
+            "render.capture",
+            &json!({
+                "requestKey": "cap-2",
+                "build": stage_id,
+                "resolution": [640, 360],
+                "profile": "standard",
+                "candidate": { "exposure": 1.5 }
+            }),
+            resolved,
+            &mut |_| Ok(()),
+        )?;
+        assert_eq!(out2["backend"], "native");
+        assert_eq!(out2["reloaded"], true);
+        assert_eq!(out2["build"], stage_id);
+        assert_eq!(out2["candidate"]["exposure"], 1.5);
+
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        let fp1 = &seen[0]["fingerprints"];
+        let fp2 = &seen[1]["fingerprints"];
+        assert_eq!(fp1["profile"], "standard");
+        assert_eq!(fp1["width"], 640);
+        assert_eq!(fp1["height"], 360);
+        assert_eq!(fp1["fixedScenery"], fp2["fixedScenery"]);
+        assert_eq!(fp1["visuals"], fp2["visuals"]);
+        assert_eq!(fp1["materials"], fp2["materials"]);
+        assert_eq!(fp1["sky"], fp2["sky"]);
+        assert_eq!(fp1["gpuGraph"], fp2["gpuGraph"]);
+        assert_ne!(fp1["world"], fp2["world"]);
+        assert_eq!(fp2["world"], out2["candidate"]["world"]);
+        assert_eq!(fp2["orders"], out2["candidate"]["code"]);
+
+        let closed = dispatch(&db, &s, "render.close", &json!({}))?;
+        assert_eq!(closed["closed"], true);
+        worker.join().unwrap();
+        Ok(())
     }
 }

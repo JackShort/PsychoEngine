@@ -107,8 +107,8 @@ commands!{
  "prefab.pool" "stage" "edit" "base prefab count?:integer prefix? at?:array tags?:array components?:object overrides?:object" => "revision details:object" "Reserve a pool of flat or multi-entity Scene Graph prefab slots for atomic runtime c.spawn and c.destroy.";
  "script.read" "read" "read" "revision? id" => "id source" "Read the source of one project gameplay program.";
  "script.submit" "execute" "job" "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer" => "id state revision" "Queue a background authoring script. Use await checkpoint(percent,data) for progress, job.wait for results and job.cancel to withdraw.";
- "render.sweep" "execute" "capture" "requestKey revision? build? series:array columns?:integer resolution?:array warmup?:integer profile? jitter?:boolean candidate?:object gpuRanges?:array extensionQueries?:array measureDraw?:object" => "build revision image:object previews:array tiles:array" "Compare up to 36 labelled views. Each series specifies independent seed, seat, commands, optional state, samples [{tick,camera,label}]. A candidate may replace scripts, state, plugin input bindings or exposure on this private instance. No commit. Optional gpuRanges [{plugin,resource,offset,bytes}] return same-frame counter snapshots. measureDraw {plugin,pass} instruments one OESurface draw with a coverage image, fragment counts, overlap and saturation per tile. extensionQueries [{plugin,method,args}] read pure guest methods at the committed tick.";
- "render.capture" "execute" "capture" "requestKey candidate?:object profile? jitter?:boolean revision? build? tick?:integer camera?:any views?:array source? attachment? passes?:any pass? run? hdrPoints?:array previewStops?:object resolution?:array warmup?:integer recording?:object frames?:integer duration?:number durationMs?:integer fps?:integer audio?:boolean buses?:array format? debugDraw?:boolean background?:boolean" => "id? state? build revision tick:integer image:object previews:array video?:object videoPath? audio?:object audioPath? hasAudio?:boolean format? duration?:number encoding?:object captures?:object buffers?:object camera?:object frameStamp?:object manifest? unavailable?:array" "Capture a still, contact sheet, diagnostic bundle, or video+audio clip. Set frames (2..600) or duration (seconds) with optional fps (1..60), audio (true for deterministic 48 kHz mix), format (webm or mp4) and optional pass (beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud, skin). Set passes array or all for single-frame synchronized images and lossless buffers. Use source live with attachment for presented pixels or live clips. Auto-build on changes. Set background for a job id, with progress in job.status and job.cancel to stop. See guide preview.";
+ "render.sweep" "execute" "capture" "requestKey revision? build? backend? series:array columns?:integer resolution?:array warmup?:integer profile? jitter?:boolean candidate?:object gpuRanges?:array extensionQueries?:array measureDraw?:object" => "build revision backend? reloaded?:any image:object previews:array tiles:array" "Compare up to 36 labelled views. Each series specifies independent seed, seat, commands, optional state, samples [{tick,camera,label}]. A candidate may replace scripts, state, plugin input bindings or exposure on this private instance. No commit. Optional gpuRanges [{plugin,resource,offset,bytes}] return same-frame counter snapshots. measureDraw {plugin,pass} instruments one OESurface draw with a coverage image, fragment counts, overlap and saturation per tile. extensionQueries [{plugin,method,args}] read pure guest methods at the committed tick. Set backend to auto (default), native or browser.";
+ "render.capture" "execute" "capture" "requestKey candidate?:object profile? jitter?:boolean revision? build? backend? tick?:integer camera?:any views?:array source? attachment? passes?:any pass? run? hdrPoints?:array previewStops?:object resolution?:array warmup?:integer recording?:object frames?:integer duration?:number durationMs?:integer fps?:integer audio?:boolean buses?:array format? debugDraw?:boolean background?:boolean" => "id? state? build revision backend? reloaded?:any tick:integer image:object previews:array video?:object videoPath? audio?:object audioPath? hasAudio?:boolean format? duration?:number encoding?:object captures?:object buffers?:object camera?:object frameStamp?:object manifest? unavailable?:array" "Capture a still, contact sheet, diagnostic bundle, or video+audio clip. Set frames (2..600) or duration (seconds) with optional fps (1..60), audio (true for deterministic 48 kHz mix), format (webm or mp4) and optional pass (beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud, skin). Set passes array or all for single-frame synchronized images and lossless buffers. Use source live with attachment for presented pixels or live clips. Set backend to auto (default), native or browser. Auto-stages on changes. Set background for a job id, with progress in job.status and job.cancel to stop. See guide preview.";
  "render.export" "execute" "capture" "manifest path requestKey" => "path files:array" "Export one captured frame with previews, numeric buffers and metadata to a fresh private project .engine/captures subdirectory.";
  "render.close" "execute" "capture" "" => "closed:boolean" "Release this session's private preview renderer.";
  "script.run" "execute" "program" "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer" => "result:any calls:integer usage:object previews:array thumbnails:array videos?:array audios?:array" "Run a bounded Psychoscript program with ctx and call(name,args). Calls use the session's capabilities.";
@@ -416,6 +416,10 @@ impl Command{
         if self.name=="profile.measure"{
             result["properties"]["frameLimit"]=json!({"type":"integer","enum":[30,40,60,90,120],
                 "description":"Fixed presentation target in Hz on portable UI builds. Omit for automatic pacing. Does not change fixed simulation rate."});
+        }
+        if matches!(self.name,"render.capture"|"render.sweep"){
+            result["properties"]["backend"]=json!({"type":"string","enum":["auto","native","browser"],
+                "description":"Preview renderer backend. auto (default) uses the warm native desktop worker when psychoengine-player is available and falls back to browser otherwise."});
         }
         if matches!(self.name,"film.plan"|"film.preview"|"film.direct"){
             result["properties"]["pluginHistory"]=json!({"type":"string","enum":["ticks"],
@@ -1149,6 +1153,18 @@ mod tests{
             let a=fs::read(crate_dir.join("skills/psychoengine").join(rel)).unwrap();
             let b=fs::read(copy.join(rel)).unwrap();
             assert_eq!(a,b,"skill copy mismatch for {rel}");
+        }
+    }
+    #[test]
+    fn render_capture_and_sweep_expose_backend_selector(){
+        for op in ["render.capture","render.sweep"]{
+            let cmd=super::get(op).unwrap();
+            let desc=cmd.describe();
+            let backend=&desc["inputSchema"]["properties"]["backend"];
+            assert_eq!(backend["type"],"string","{op} backend type");
+            assert_eq!(backend["enum"],json!(["auto","native","browser"]),"{op} backend enum");
+            assert!(cmd.validate(&json!({"session":"s_1","requestKey":"k","backend":"native","series":[]})).is_ok()
+                || op=="render.capture" && cmd.validate(&json!({"session":"s_1","requestKey":"k","backend":"browser"})).is_ok());
         }
     }
 }

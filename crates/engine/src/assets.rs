@@ -118,6 +118,10 @@ fn store(blob:&Path,data:&[u8])->Result<()>{
     Ok(())
 }
 fn blob(root:&Path,hash:&str)->Result<std::path::PathBuf>{project::local(root,&format!(".engine/blobs/{}",id(hash)?))}
+pub(crate) fn path(root:&Path,asset:&Asset)->Result<std::path::PathBuf>{
+    let private=blob(root,&asset.digest)?;
+    if private.is_file(){Ok(private)}else{project::local(root,&asset.source)}
+}
 pub fn persist(root:&Path,hash:&str,data:&[u8])->Result<()>{store(&blob(root,hash)?,data)}
 pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
     let private=blob(root,&asset.digest)?;

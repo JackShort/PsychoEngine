@@ -28,11 +28,8 @@ mod deformation;
 #[path="visual_traced.rs"]
 mod traced;
 use morph::{MorphRows, Shapes};
-#[cfg(any(test, target_arch = "wasm32"))]
 #[path = "diagnostics/visual.rs"]
 mod diagnostics;
-// Read by the frame diagnostics, which exist only in the WebAssembly player.
-#[cfg(target_arch = "wasm32")]
 pub(crate) use diagnostics::{MeasuredBatch, PosedJoint, VertexPayload};
 
 #[repr(C)]

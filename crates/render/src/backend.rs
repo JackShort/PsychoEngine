@@ -14,8 +14,22 @@ use std::{cell::Cell, sync::Mutex};
 use w::{Backend, Backends};
 use wgpu as w;
 
-/// Backends that failed in this program, and why.
+/// Hardware backends that failed in this program, and why.
 static FAILED: Mutex<Vec<(Backends, String)>> = Mutex::new(Vec::new());
+/// Software fallback backends that failed in this program, and why.
+static FAILED_SOFTWARE: Mutex<Vec<(Backends, String)>> = Mutex::new(Vec::new());
+
+fn parse_software_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether `PSYCHOENGINE_SOFTWARE_GPU` asks to try software fallback adapters first.
+pub fn force_software() -> bool {
+    parse_software_env(std::env::var("PSYCHOENGINE_SOFTWARE_GPU").ok().as_deref())
+}
 
 pub fn name(backends: Backends) -> String {
     let known = [(Backends::VULKAN, "Vulkan"), (Backends::DX12, "Direct3D 12"), (Backends::METAL, "Metal"), (Backends::GL, "OpenGL")];
@@ -27,17 +41,26 @@ pub fn name(backends: Backends) -> String {
 pub struct Attempt {
     /// The backends to choose an adapter from.
     pub backends: Backends,
+    /// Whether this attempt requests a software fallback adapter.
+    pub software: bool,
     /// The chosen adapter's, or `backends` while there is none.
     used: Cell<Backends>,
     blamed: Cell<bool>,
 }
 impl Attempt {
     fn new(backends: Backends) -> Self {
-        Self { backends, used: Cell::new(backends), blamed: Cell::new(false) }
+        Self::with_software(backends, false)
+    }
+    fn with_software(backends: Backends, software: bool) -> Self {
+        Self { backends, software, used: Cell::new(backends), blamed: Cell::new(false) }
     }
     /// The attempt that opened a device on `backend`, once `open` has returned.
     pub fn resumed(backend: Backend) -> Self {
         Self::new(backend.into())
+    }
+    /// The attempt that opened a device on `backend` with its software fallback flag.
+    pub fn resumed_with(backend: Backend, software: bool) -> Self {
+        Self::with_software(backend.into(), software)
     }
     pub fn chose(&self, backend: Backend) {
         self.used.set(backend.into());
@@ -66,36 +89,82 @@ fn next(first: Backends, all: Backends, failed: Backends) -> Backends {
     let preferred = (first & all) - failed;
     if preferred.is_empty() { all - failed } else { preferred }
 }
-fn verdict(failed: &[(Backends, String)]) -> String {
+fn verdict(hw: &[(Backends, String)], sw: &[(Backends, String)]) -> String {
     let mut text = "The graphics could not start.".to_string();
-    for (backends, reason) in failed {
+    for (backends, reason) in hw {
         text += &format!("\n{}: {}", name(*backends), brief(reason));
+    }
+    for (backends, reason) in sw {
+        text += &format!("\n{} (software): {}", name(*backends), brief(reason));
     }
     text + "\nInstalling the newest driver for the graphics card usually fixes this."
 }
 
-fn attempts<T>(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, open: impl Fn(&Attempt) -> Result<T, String>) -> Result<T, String> {
+enum Phase<T> {
+    Done(Result<T, String>),
+    Exhausted,
+}
+
+fn try_phase<T>(
+    first: Backends,
+    all: Backends,
+    software: bool,
+    failed: &Mutex<Vec<(Backends, String)>>,
+    open: &impl Fn(&Attempt) -> Result<T, String>,
+) -> Phase<T> {
     loop {
         let known = failed.lock().unwrap().iter().fold(Backends::empty(), |sum, (b, _)| sum | *b);
         let left = next(first, all, known);
         if left.is_empty() {
-            return Err(verdict(&failed.lock().unwrap()));
+            return Phase::Exhausted;
         }
-        let attempt = Attempt::new(left);
+        let attempt = Attempt::with_software(left, software);
         let reason = match open(&attempt) {
             Err(reason) if attempt.blamed.get() => reason,
-            done => return done,
+            done => return Phase::Done(done),
         };
-        record(first, all, failed, attempt.used.get(), reason);
+        record(first, all, failed, attempt.used.get(), software, reason);
     }
 }
-fn record(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, used: Backends, reason: String) {
-    eprintln!("{} could not start: {reason}", name(used));
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn attempts<T>(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, open: impl Fn(&Attempt) -> Result<T, String>) -> Result<T, String> {
+    match try_phase(first, all, false, failed, &open) {
+        Phase::Done(result) => result,
+        Phase::Exhausted => Err(verdict(&failed.lock().unwrap(), &[])),
+    }
+}
+
+fn attempts_with_fallback<T>(
+    first: Backends,
+    all: Backends,
+    software_first: bool,
+    hw_failed: &Mutex<Vec<(Backends, String)>>,
+    sw_failed: &Mutex<Vec<(Backends, String)>>,
+    open: impl Fn(&Attempt) -> Result<T, String>,
+) -> Result<T, String> {
+    let order = if software_first {
+        [(true, sw_failed), (false, hw_failed)]
+    } else {
+        [(false, hw_failed), (true, sw_failed)]
+    };
+    for (software, failed) in order {
+        if let Phase::Done(result) = try_phase(first, all, software, failed, &open) {
+            return result;
+        }
+    }
+    Err(verdict(&hw_failed.lock().unwrap(), &sw_failed.lock().unwrap()))
+}
+
+fn record(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, used: Backends, software: bool, reason: String) {
+    let label = if software { format!("{} (software)", name(used)) } else { name(used) };
+    eprintln!("{label} could not start: {reason}");
     let mut failed = failed.lock().unwrap();
     failed.push((used, reason));
     let rest = next(first, all, failed.iter().fold(Backends::empty(), |sum, (b, _)| sum | *b));
     if !rest.is_empty() {
-        eprintln!("Trying {}", name(rest));
+        let next_label = if software { format!("{} (software)", name(rest)) } else { name(rest) };
+        eprintln!("Trying {next_label}");
     }
 }
 /// The backends to start with, and all there are.
@@ -103,21 +172,30 @@ fn allowed() -> (Backends, Backends) {
     let all = w::Instance::enabled_backend_features();
     (Backends::from_env().unwrap_or(all), all)
 }
-/// Open on the preferred backend, then on the others.
+/// Open on the preferred backend, then on the others, falling back to software
+/// adapters only if all hardware backends fail (or first when
+/// `PSYCHOENGINE_SOFTWARE_GPU=1` is set).
 pub fn open<T>(open: impl Fn(&Attempt) -> Result<T, String>) -> Result<T, String> {
     let (first, all) = allowed();
-    attempts(first, all, &FAILED, open)
+    attempts_with_fallback(first, all, force_software(), &FAILED, &FAILED_SOFTWARE, open)
+}
+/// Headless counterpart to [`open`], sharing the same hardware-then-software
+/// fallback policy and `PSYCHOENGINE_SOFTWARE_GPU` override.
+pub fn open_headless<T>(open: impl Fn(&Attempt) -> Result<T, String>) -> Result<T, String> {
+    let (first, all) = allowed();
+    attempts_with_fallback(first, all, force_software(), &FAILED, &FAILED_SOFTWARE, open)
 }
 /// Finish what `open` began, such as pipelines that compiled on another thread
 /// meanwhile. `Ok(None)` when the backend failed: the next `open` avoids it.
 pub fn finish<T>(attempt: &Attempt, result: Result<T, String>) -> Result<Option<T>, String> {
     let (first, all) = allowed();
-    finished(first, all, &FAILED, attempt, result)
+    let failed = if attempt.software { &FAILED_SOFTWARE } else { &FAILED };
+    finished(first, all, failed, attempt, result)
 }
 fn finished<T>(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, attempt: &Attempt, result: Result<T, String>) -> Result<Option<T>, String> {
     match result {
         Err(reason) if attempt.blamed.get() => {
-            record(first, all, failed, attempt.used.get(), reason);
+            record(first, all, failed, attempt.used.get(), attempt.software, reason);
             Ok(None)
         }
         other => other.map(Some),
@@ -126,7 +204,12 @@ fn finished<T>(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, Str
 
 /// The backends that failed before this one, for the renderer's report.
 pub fn failures() -> Value {
-    FAILED.lock().unwrap().iter().map(|(b, reason)| json!({"backend":name(*b),"reason":brief(reason)})).collect()
+    let hw = FAILED.lock().unwrap();
+    let sw = FAILED_SOFTWARE.lock().unwrap();
+    hw.iter()
+        .map(|(b, reason)| json!({"backend":name(*b),"reason":brief(reason)}))
+        .chain(sw.iter().map(|(b, reason)| json!({"backend":format!("{} (software)", name(*b)),"software":true,"reason":brief(reason)})))
+        .collect()
 }
 
 /// How wgpu compiles for Direct3D 12: with DXC through the cache in
@@ -215,5 +298,101 @@ mod tests {
         });
         assert_eq!((tried.get(), result), (1, Err("bad manifest".into())));
         assert!(failed.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn parse_software_env_recognizes_truthy_values() {
+        for truthy in ["1", "true", "TRUE", "True", "yes", "YES", " yes "] {
+            assert!(parse_software_env(Some(truthy)), "expected truthy: {truthy:?}");
+        }
+        for falsy in [None, Some(""), Some("0"), Some("false"), Some("no"), Some("2")] {
+            assert!(!parse_software_env(falsy), "expected falsy: {falsy:?}");
+        }
+    }
+    #[test]
+    fn software_fallback_runs_after_all_hardware_backends_fail() {
+        let hw = Mutex::new(Vec::new());
+        let sw = Mutex::new(Vec::new());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let res = attempts_with_fallback(BOTH, BOTH, false, &hw, &sw, |a| {
+            let used = if a.backends.contains(Backends::VULKAN) { Backend::Vulkan } else { Backend::Dx12 };
+            a.chose(used);
+            seen.borrow_mut().push((used, a.software));
+            if !a.software {
+                Err(a.blame("no hardware adapter"))
+            } else {
+                Ok((used, a.software))
+            }
+        });
+        assert_eq!(res, Ok((Backend::Vulkan, true)));
+        assert_eq!(
+            seen.into_inner(),
+            vec![(Backend::Vulkan, false), (Backend::Dx12, false), (Backend::Vulkan, true)]
+        );
+        assert_eq!(hw.lock().unwrap().len(), 2);
+        assert!(sw.lock().unwrap().is_empty());
+        // A second open skips already-failed hardware backends and goes straight to software.
+        let res2 = attempts_with_fallback(BOTH, BOTH, false, &hw, &sw, |a| {
+            assert!(a.software);
+            a.chose(Backend::Vulkan);
+            Ok(a.software)
+        });
+        assert_eq!(res2, Ok(true));
+    }
+    #[test]
+    fn software_first_override_tries_software_before_hardware() {
+        let hw = Mutex::new(Vec::new());
+        let sw = Mutex::new(Vec::new());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let res = attempts_with_fallback(BOTH, BOTH, true, &hw, &sw, |a| {
+            a.chose(Backend::Vulkan);
+            seen.borrow_mut().push(a.software);
+            Ok(a.software)
+        });
+        assert_eq!(res, Ok(true));
+        assert_eq!(seen.into_inner(), vec![true]);
+        assert!(hw.lock().unwrap().is_empty());
+        assert!(sw.lock().unwrap().is_empty());
+
+        // If software fails on all backends while software_first is set, fall back to hardware.
+        let seen2 = std::cell::RefCell::new(Vec::new());
+        let res2 = attempts_with_fallback(BOTH, BOTH, true, &hw, &sw, |a| {
+            let used = if a.backends.contains(Backends::VULKAN) { Backend::Vulkan } else { Backend::Dx12 };
+            a.chose(used);
+            seen2.borrow_mut().push((used, a.software));
+            if a.software { Err(a.blame("no software adapter")) } else { Ok((used, a.software)) }
+        });
+        assert_eq!(res2, Ok((Backend::Vulkan, false)));
+        assert_eq!(
+            seen2.into_inner(),
+            vec![(Backend::Vulkan, true), (Backend::Dx12, true), (Backend::Vulkan, false)]
+        );
+    }
+    #[test]
+    fn game_fault_does_not_trigger_software_fallback_and_software_finish_tracks_separately() {
+        let hw = Mutex::new(Vec::new());
+        let sw = Mutex::new(Vec::new());
+        let calls = Cell::new(0);
+        let res = attempts_with_fallback(BOTH, BOTH, false, &hw, &sw, |a| {
+            calls.set(calls.get() + 1);
+            a.chose(Backend::Vulkan);
+            Err::<(), _>("corrupt level".into())
+        });
+        assert_eq!((calls.get(), res), (1, Err("corrupt level".into())));
+        assert!(hw.lock().unwrap().is_empty() && sw.lock().unwrap().is_empty());
+
+        // Software failure in finish records into sw_failed without polluting hw_failed.
+        let sw_attempt = Attempt::resumed_with(Backend::Vulkan, true);
+        assert_eq!(finished::<()>(BOTH, BOTH, &sw, &sw_attempt, Err(sw_attempt.blame("sw shader failed"))), Ok(None));
+        assert!(hw.lock().unwrap().is_empty());
+        assert_eq!(sw.lock().unwrap().len(), 1);
+        // Full exhaustion verdict includes both hardware and software failure reasons.
+        let err = attempts_with_fallback(BOTH, BOTH, false, &hw, &sw, |a| {
+            let used = if a.backends.contains(Backends::VULKAN) { Backend::Vulkan } else { Backend::Dx12 };
+            a.chose(used);
+            Err::<(), _>(a.blame(if a.software { "sw broken" } else { "hw broken" }))
+        }).unwrap_err();
+        assert!(err.contains("Vulkan: hw broken"), "{err}");
+        assert!(err.contains("Vulkan (software): sw shader failed"), "{err}");
+        assert!(err.contains("Direct3D 12 (software): sw broken"), "{err}");
     }
 }

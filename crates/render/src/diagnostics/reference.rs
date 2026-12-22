@@ -106,16 +106,38 @@ fn still(r: &Renderer, bounces: u32) -> Vec<u32> {
     key
 }
 
-#[wasm_bindgen]
+#[derive(Clone, Debug)]
+pub struct ReferenceOutput {
+    pub probe: Vec<f32>,
+    pub reflection: Vec<f32>,
+    pub lamps: Vec<f32>,
+    pub color: Vec<f32>,
+    pub report: serde_json::Value,
+}
+
+fn random_seed() -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Math::random() * u32::MAX as f64) as u32
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(1);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() ^ (d.as_secs() as u32));
+        world::mix(nanos ^ n.wrapping_mul(0x9e37_79b9))
+    }
+}
+
 impl Renderer {
-    /// Add samples to the path-traced reference of the committed frame and
-    /// return per pixel, for each estimate, linear RGB and the standard
-    /// error of its luminance (-1 where no surface is): `probe` (cosine-
-    /// weighted radiance, comparable to the `bounce` channel), `reflection`
-    /// (comparable to `reflection`), `lamps` (irradiance, comparable to
-    /// `lampIrradiance`) and `color` (the whole radiance).
-    #[wasm_bindgen(js_name=referenceFrame)]
-    pub async fn reference_frame(&self, game: &Game, text: &str) -> JsResult<JsValue> {
+    pub(crate) async fn reference_frame_data(
+        &self,
+        game: &Game,
+        text: &str,
+    ) -> JsResult<ReferenceOutput> {
         if self.frames == 0 || self.last_tick != game.tick() || self.film.is_some() {
             return Err(err("the reference requires a committed real-time frame at the requested tick"));
         }
@@ -127,22 +149,22 @@ impl Renderer {
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let oom = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let key = still(self, options.bounces);
-        let started = js_sys::Date::now();
+        let started = crate::timestamp();
         if options.reset || slot.as_ref().is_none_or(|s| s.key != key) {
             let lists = raster::Lists::read(self).await?;
             *slot = Some(Reference::build(self, &lists, key));
         }
         let reference = slot.as_mut().unwrap();
-        let seed = (js_sys::Math::random() * u32::MAX as f64) as u32;
+        let seed = random_seed();
         self.queue.write_buffer(&reference.pass, 0, bytemuck::cast_slice(&[reference.width, reference.height, options.bounces, seed]));
         // Each pass is one sample a pixel. Submit a few at a time, sized to
         // about a tenth of a second, so the GPU never runs long unbroken.
         let mut done = 0;
         let mut batch = 1;
-        let traced = js_sys::Date::now();
+        let traced = crate::timestamp();
         while done < options.samples {
             let count = batch.min(options.samples - done);
-            let tick = js_sys::Date::now();
+            let tick = crate::timestamp();
             let mut e = self.device.create_command_encoder(&Default::default());
             {
                 let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor { label: Some("path-traced reference"), timestamp_writes: None });
@@ -155,11 +177,11 @@ impl Renderer {
             self.queue.submit([e.finish()]);
             self.copy_buffer(&reference.pass).await?;
             done += count;
-            let each = (js_sys::Date::now() - tick) / count as f64;
+            let each = (crate::timestamp() - tick) / count as f64;
             batch = ((100. / each.max(0.1)) as u32).clamp(1, 16);
         }
         reference.samples += done;
-        let traced_ms = js_sys::Date::now() - traced;
+        let traced_ms = crate::timestamp() - traced;
         let sums: Vec<f32> = bytemuck::pod_collect_to_vec(&self.copy_buffer(&reference.sums).await?);
         let a = oom.pop().await;
         let b = validation.pop().await;
@@ -192,17 +214,39 @@ impl Renderer {
                 surfaces += 1;
             }
         }
-        let result = js_sys::Object::new();
-        for (name, data) in ["probe", "reflection", "lamps", "color"].iter().zip(&out) {
-            js_sys::Reflect::set(&result, &JsValue::from_str(name), js_sys::Float32Array::from(data.as_slice()).as_ref())?;
-        }
         let report = json!({
             "width": reference.width, "height": reference.height, "samples": reference.samples, "added": done,
             "bounces": options.bounces, "surfacePixels": surfaces,
-            "msPerSample": traced_ms / done as f64, "ms": js_sys::Date::now() - started,
+            "msPerSample": traced_ms / done as f64, "ms": crate::timestamp() - started,
             "traced": {"instanceRows": self.steady.transport.traced.tree, "boxRows": self.frame.counts[1], "lamps": self.frame.counts[2]},
         });
-        js_sys::Reflect::set(&result, &JsValue::from_str("report"), &JsValue::from_str(&report.to_string()))?;
+        let [probe, reflection, lamps, color] = out;
+        Ok(ReferenceOutput { probe, reflection, lamps, color, report })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl Renderer {
+    /// Add samples to the path-traced reference of the committed frame and
+    /// return per pixel, for each estimate, linear RGB and the standard
+    /// error of its luminance (-1 where no surface is): `probe` (cosine-
+    /// weighted radiance, comparable to the `bounce` channel), `reflection`
+    /// (comparable to `reflection`), `lamps` (irradiance, comparable to
+    /// `lampIrradiance`) and `color` (the whole radiance).
+    #[wasm_bindgen(js_name=referenceFrame)]
+    pub async fn reference_frame(&self, game: &Game, text: &str) -> JsResult<JsValue> {
+        let output = self.reference_frame_data(game, text).await?;
+        let result = js_sys::Object::new();
+        for (name, data) in [
+            ("probe", &output.probe),
+            ("reflection", &output.reflection),
+            ("lamps", &output.lamps),
+            ("color", &output.color),
+        ] {
+            js_sys::Reflect::set(&result, &JsValue::from_str(name), js_sys::Float32Array::from(data.as_slice()).as_ref())?;
+        }
+        js_sys::Reflect::set(&result, &JsValue::from_str("report"), &JsValue::from_str(&output.report.to_string()))?;
         Ok(result.into())
     }
 }

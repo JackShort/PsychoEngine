@@ -18,7 +18,7 @@ fn scene_data<T:DeserializeOwned>(path:&Path)->Result<T>{
     serde_json::from_reader(std::io::BufReader::new(file))
         .with_context(||format!("parse {}",path.display()))
 }
-pub(super) fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{
+pub(crate) fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{
     let path=local(root,"world.json")?;
     ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid world file");
     scene_data(&path)
@@ -165,11 +165,7 @@ fn live_simulation(settings:&Value)->Vec<(&'static str,Value)>{
         (value.is_boolean()||value.is_object()).then(||(key,value.clone()))
     }).collect()
 }
-pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
-    crate::native_extensions::web(p)?;
-    let bytes=compile(p)?;
-    crate::assets::check_rights(p)?;
-    crate::levels::cook(p,root,dir)?;
+pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
     let mut c=p.clone();
     crate::plugin::global_author_registry().cook_project(root,&mut c)?;
     c.game.native_extensions.clear();
@@ -204,6 +200,14 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
         if let Some(data)=binding{asset.settings[world::plugins::simulation::bones::asset::FIELD]=data;}
         for(key,value) in live{asset.settings[key]=value;}
     }
+    Ok(c)
+}
+pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
+    crate::native_extensions::web(p)?;
+    let bytes=compile(p)?;
+    crate::assets::check_rights(p)?;
+    crate::levels::cook(p,root,dir)?;
+    let c=strip_world(p,root)?;
     atomic(dir.join("world.json"),serde_json::to_vec(&c)?)?;
     atomic(dir.join("orders.psbc"),&bytes)?;
     Ok(json!({"world":world::fingerprint(&c),"module":world::digest(&bytes),"counts":p.counts()}))

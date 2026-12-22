@@ -17,8 +17,7 @@ use frame_graph::{Journal,Pass};
 #[path="local_shadow.rs"]mod local_shadow;
 #[path="distant_shadow.rs"]mod distant_shadow;
 pub(crate) use distant_shadow::ShadowState;
-#[cfg(target_arch="wasm32")]
-#[path="diagnostics.rs"]mod diagnostics;
+#[path="diagnostics.rs"]pub(crate) mod diagnostics;
 #[path="cluster_audit.rs"]mod cluster_audit;
 #[path="scene_order.rs"]mod scene_order;
 #[path="views.rs"]mod views;
@@ -762,7 +761,7 @@ impl Targets{
 
 #[wasm_bindgen]
 pub struct Renderer{
-   pub(crate) device:Device,queue:Queue,output:w::Surface<'static>,pub(crate) config:w::SurfaceConfiguration,
+   pub(crate) device:Device,queue:Queue,output:Option<w::Surface<'static>>,pub(crate) config:w::SurfaceConfiguration,
    presentation:presentation::Presentation,
    pub(crate) overlay:Option<crate::ui::Overlay>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
@@ -780,7 +779,7 @@ pub struct Renderer{
    #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
    /// Compiles later pipelines off the frame, where the host can.
    #[cfg(target_arch="wasm32")]pub(crate) pipelines:Option<PipelineBatch>,
-   #[cfg(target_arch="wasm32")]reference:std::cell::RefCell<Option<diagnostics::Reference>>,
+   reference:std::cell::RefCell<Option<diagnostics::Reference>>,
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
    /// When the device was ready and when its pipelines were, by `timestamp`.
    #[cfg(not(target_arch="wasm32"))]opened:[f64;2],
@@ -808,9 +807,10 @@ fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier)->[u32;4]{
 }
 #[path="planar.rs"]pub(crate) mod planar;
 struct Context{
-    device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
+    device:Device,queue:Queue,output:Option<w::Surface<'static>>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
     output_mode:crate::output::Output,
+    #[cfg(not(target_arch="wasm32"))]software:bool,
     #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe,
 }
 /// Optional trailing argument of `Renderer.connect`. Absent fields keep the
@@ -908,13 +908,26 @@ fn web_model_limits_follow_scene_and_adapter() {
     assert_eq!(capped.max_buffer_size, large.max_buffer_size);
     assert_eq!(capped.max_storage_buffer_binding_size, large.max_storage_buffer_binding_size);
 }
-async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg(target_arch="wasm32")]pages:&[art::scene::Page],#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Context>{
+async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptions,#[cfg(target_arch="wasm32")]pages:&[art::scene::Page],#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Context>{
       #[cfg(target_arch="wasm32")]
       let instance=w::Instance::default();
       #[cfg(not(target_arch="wasm32"))]
       let instance=w::Instance::new(w::InstanceDescriptor{backends:attempt.backends,backend_options:crate::backend::options(),..w::InstanceDescriptor::new_without_display_handle_from_env()});
-      let output=instance.create_surface(surface_target(canvas)).map_err(err)?;
-      let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference:w::PowerPreference::HighPerformance,compatible_surface:Some(&output),..Default::default()}).await.map_err(err)?;
+      let output=match canvas{
+         Some(canvas)=>Some(instance.create_surface(surface_target(canvas)).map_err(err)?),
+         None=>{
+            #[cfg(target_arch="wasm32")]
+            return Err(err("headless rendering is not supported on wasm32"));
+            #[cfg(not(target_arch="wasm32"))]
+            None
+         }
+      };
+      #[cfg(not(target_arch="wasm32"))]
+      let software_fallback=attempt.software;
+      #[cfg(target_arch="wasm32")]
+      let software_fallback=false;
+      let power_preference=if software_fallback{w::PowerPreference::LowPower}else{w::PowerPreference::HighPerformance};
+      let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference,compatible_surface:output.as_ref(),force_fallback_adapter:software_fallback,..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       #[cfg(not(target_arch="wasm32"))]
       attempt.chose(info.backend);
@@ -927,7 +940,8 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg
       let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
       let mut device_info=json!({"name":info.name,"backend":format!("{:?}",info.backend),"vendor":info.vendor,
-         "model":format!("{:?}",info.device_type),"timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
+         "model":format!("{:?}",info.device_type),"headless":output.is_none(),"softwareFallback":software_fallback,
+         "timestampsAvailable":features.contains(w::Features::TIMESTAMP_QUERY),
          "f16Available":features.contains(w::Features::SHADER_F16),"f16Enabled":requested.contains(w::Features::SHADER_F16),
          "bcAvailable":features.contains(w::Features::TEXTURE_COMPRESSION_BC),
          "bc7Enabled":requested.contains(w::Features::TEXTURE_COMPRESSION_BC),
@@ -979,17 +993,43 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg
          *loss.lock().unwrap()=Some(format!("device_lost: {reason:?} {message}"))
       });
       let dim=dims(w,h,1.);
-      #[cfg_attr(not(target_arch="wasm32"),allow(unused_mut))]
-      let mut config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
-      #[cfg(not(target_arch="wasm32"))]
-      let mut config=native::surface_config(&output,&adapter,config);
       let hint=match options.display_range.as_deref(){None=>None,Some("high")=>Some(true),Some("standard")=>Some(false),
          Some(other)=>return Err(err(format!("unknown display range {other}: expected high or standard")))};
       if options.headroom.is_some_and(|h|!(1. ..=world::grading::MAX_HEADROOM).contains(&h)){return Err(err("headroom must be in [1,64]"))}
       let request=crate::output::Request::parse(options.output.as_deref()).map_err(err)?;
-      let output_mode=crate::output::Output::configure(&output,&adapter,&mut config,request,hint,options.headroom);
-      output.configure(&device,&config);
+      let (config,output_mode)=match &output{
+         Some(output)=>{
+            #[cfg_attr(not(target_arch="wasm32"),allow(unused_mut))]
+            let mut config=output.get_default_config(&adapter,dim[2],dim[3]).ok_or_else(||err("surface format unavailable"))?;
+            #[cfg(not(target_arch="wasm32"))]
+            let mut config=native::surface_config(output,&adapter,config);
+            let output_mode=crate::output::Output::configure(output,&adapter,&mut config,request,hint,options.headroom);
+            output.configure(&device,&config);
+            (config,output_mode)
+         }
+         None=>{
+            #[cfg(not(target_arch="wasm32"))]
+            {
+               let mut config=w::SurfaceConfiguration{
+                  usage:w::TextureUsages::RENDER_ATTACHMENT|w::TextureUsages::COPY_SRC,
+                  format:TextureFormat::Bgra8Unorm,
+                  width:dim[2],
+                  height:dim[3],
+                  present_mode:w::PresentMode::Fifo,
+                  desired_maximum_frame_latency:1,
+                  alpha_mode:w::CompositeAlphaMode::Opaque,
+                  view_formats:vec![],
+                  color_space:w::SurfaceColorSpace::Srgb,
+               };
+               let output_mode=crate::output::Output::headless(&mut config,request,options.headroom);
+               (config,output_mode)
+            }
+            #[cfg(target_arch="wasm32")]
+            unreachable!("headless rendering is not supported on wasm32")
+         }
+      };
       Ok(Context{device,queue,output,config,device_info,clock,fault,output_mode,
+         #[cfg(not(target_arch="wasm32"))]software:attempt.software,
          #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe::new(&adapter,options.graphics_memory_mib)})
 }
 /// Which path the probe rays take, and why, in the report's device.
@@ -1059,7 +1099,7 @@ impl Renderer{
    #[cfg(target_arch="wasm32")]
    #[allow(clippy::too_many_arguments)]
    async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
-      let (plan,recipe,manifest)=Plan::new(canvas,game,manifest_text,compact,w,h,scale,fixed_products,resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]),options).await?;
+      let (plan,recipe,manifest)=Plan::new(Some(canvas),game,manifest_text,compact,w,h,scale,fixed_products,resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]),options).await?;
       let device=&plan.context.device;
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       // Pipelines created one by one compile in sequence, which can hold the
@@ -1090,6 +1130,19 @@ struct Source{manifest:Manifest,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,
    /// The game has background figures, whose files must be the ones it names.
    ensemble:bool}
 fn has_ensemble(game:&Game)->bool{game.run.state.passive.as_ref().is_some_and(|p|!p.ensemble.is_empty())}
+pub(super) fn decode_actors(project:&world::Project,manifest:&Manifest,human:&[u8],horse:&[u8],ensemble:bool)->Result<Vec<art::ensemble::Outfit>,String>{
+   [("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{
+      if ensemble &&
+         let Some(pin)=project.assets.values().find(|a|a.format=="actor"&&a.settings["actor"]==key&&a.settings.get("poseBinding").is_some()) &&
+         (data.len()!=pin.bytes||world::digest(data)!=pin.digest){
+          return Some(Err(format!("ACT1 profile digest mismatch for {key}")))
+      }
+      if data.is_empty()&&!manifest.actors.iter().any(|name|name==key){return None}
+      Some(art::ensemble::Outfit::decode(data).and_then(|actor|{
+          if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
+      }))
+   }).collect()
+}
 /// The level's geometry, materials and traced scene. They take longest to
 /// create after the pipelines and need none of them, so the desktop player
 /// creates them while the pipelines compile.
@@ -1099,17 +1152,7 @@ impl Contents{
       let Source{manifest,base,human,horse,coarse,ensemble}=source;
       let compact=budgets.tier.compact();
       let mut cast=Cast::new(project);
-      let actors=[("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{
-         if ensemble &&
-            let Some(pin)=project.assets.values().find(|a|a.format=="actor"&&a.settings["actor"]==key&&a.settings.get("poseBinding").is_some()) &&
-            (data.len()!=pin.bytes||world::digest(&data)!=pin.digest){
-             return Some(Err(format!("ACT1 profile digest mismatch for {key}")))
-         }
-         if data.is_empty()&&!manifest.actors.iter().any(|name|name==key){return None}
-         Some(art::ensemble::Outfit::decode(&data).and_then(|actor|{
-             if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
-         }))
-      }).collect::<Result<Vec<_>,String>>()?;
+      let actors=decode_actors(project,&manifest,&human,&horse,ensemble)?;
       let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
       let world=Resources::new(device,queue,project,manifest,&base,budgets,&actors)?;
       let mut transport=Transport::new(device,&world.manifest,compact,project.game.terrain(),&project.game.environment,world.trace(crate::lighting::TRACE_BASE));
@@ -1127,7 +1170,7 @@ impl Contents{
 struct Plan{context:Context,choice:Choice,resolve:Option<[u32;2]>,scale:f32,rtt:bool}
 impl Plan{
    #[allow(clippy::too_many_arguments)]
-   async fn new(canvas:Canvas,game:&Game,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
+   async fn new(canvas:Option<Canvas>,game:&Game,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
       let options=ConnectOptions::parse(options)?;
       use crate::{pools,tier::Tier};
       let named=match options.tier.as_deref(){
@@ -1176,7 +1219,7 @@ impl Plan{
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
    async fn finish(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Programs,contents:Contents,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
-      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
+      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
       let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.};
       let compact=tier.compact();
@@ -1213,7 +1256,7 @@ impl Plan{
       Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,native_plugins,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
-         #[cfg(target_arch="wasm32")]reference:Default::default(),
+         reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
          presentation:Default::default(),
          anti_aliasing:Default::default(),
@@ -1369,7 +1412,8 @@ impl Renderer{
        let [rw,rh]=resolve_dims(display,self.resolve);
        let value=tier_dims(rw,rh,scale,self.tier);
        if display[0]!=self.config.width||display[1]!=self.config.height{
-          self.config.width=display[0];self.config.height=display[1];self.output.configure(&self.device,&self.config);
+          self.config.width=display[0];self.config.height=display[1];
+          if let Some(output)=&self.output{output.configure(&self.device,&self.config);}
        }
        // A split layout is sized per view by the next draw.
        if value==self.targets.dimensions()||!self.ports.is_empty(){return}
@@ -1524,7 +1568,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (n,z,near_opt.is_some()||far_opt.is_some())
       };
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
-      let tex=if offline{None}else{Some(match self.presentation.acquire(&self.output,&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
+      let tex=if offline{None}else{Some(match self.presentation.acquire(self.output.as_ref(),&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
       let display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
       let eye=Vec3::from_array(camera.eye);let focus=Vec3::from_array(camera.target);
       let size=self.targets.dimensions();let width=size[0]as f32;let height=size[1]as f32;
@@ -1592,7 +1636,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height).with_anti_aliasing(self.anti_aliasing);
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
-      if !offline{self.output_mode.refresh(&self.output);}
+      if !offline && let Some(output)=&self.output{self.output_mode.refresh(output);}
       let mut display_params=grade.compile().with_headroom(if offline{0.}else{self.output_mode.headroom(stereo)}).params;
       if offline{display_params[4].z=0.;}
       let (inv_clip,camera_dir)=crate::lens::inverse_clip_reverse_z(view,proj,jitter,eye,near,far);

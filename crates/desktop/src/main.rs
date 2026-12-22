@@ -17,6 +17,7 @@ mod journey;
 mod levels;
 mod pacing;
 mod platform;
+mod preview_worker;
 mod route;
 mod runtime;
 mod storage;
@@ -61,6 +62,7 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
+  --preview-worker DIR No window. Run a warm headless preview worker in DIR.
   --version            Print the engine version.";
 
 struct Cli {
@@ -75,9 +77,10 @@ struct Cli {
     script: Option<PathBuf>,
     route: Option<PathBuf>,
     report: Option<PathBuf>,
+    preview_worker: Option<PathBuf>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None };
+    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None, preview_worker: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -117,6 +120,7 @@ fn arguments() -> Res<Option<Cli>> {
             "--script" => cli.script = Some(value()?.into()),
             "--route" => cli.route = Some(value()?.into()),
             "--report" => cli.report = Some(value()?.into()),
+            "--preview-worker" => cli.preview_worker = Some(value()?.into()),
             other if other.starts_with('-') => return Err(format!("Unknown option {other}\n\n{USAGE}")),
             _ if cli.content.is_none() => cli.content = Some(arg.into()),
             _ => return Err(format!("Unexpected argument {arg}\n\n{USAGE}")),
@@ -834,6 +838,9 @@ fn run() -> Res<()> {
     let Some(cli) = arguments()? else {
         return Ok(());
     };
+    if let Some(dir) = &cli.preview_worker {
+        return preview_worker::run(dir);
+    }
     if let Some(route) = &cli.route {
         let report = cli.report.as_deref().ok_or("--route needs --report")?;
         return route::play(cli.content.as_deref(), route, report);
@@ -869,12 +876,17 @@ fn main() -> ExitCode {
     // Launch stages count from here.
     render::timestamp();
     register_plugins();
-    console::open();
+    let preview_worker = std::env::args_os().any(|a| a == "--preview-worker");
+    if !preview_worker {
+        console::open();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             eprintln!("{reason}");
-            console::show(&reason);
+            if !preview_worker {
+                console::show(&reason);
+            }
             ExitCode::FAILURE
         }
     }

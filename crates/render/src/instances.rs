@@ -203,7 +203,6 @@ impl Instances{
     pub fn prepare_cut(&mut self,q:&Queue,pixels:f32){
         if let Some(c)=&mut self.cuts{c.prepare(q,&self.jobs,pixels,false)}
     }
-    #[cfg(target_arch="wasm32")]
     pub(crate) fn selected(&self,lo:u32,hi:u32,draws:&[(Range<u32>,Range<u32>)])->Vec<(Range<u32>,Vec<(u32,Mat4)>)>{
         draws.iter().filter_map(|(indices,placements)|{
             let values=self.items[placements.start as usize..placements.end as usize].iter()

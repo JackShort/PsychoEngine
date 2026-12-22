@@ -224,6 +224,42 @@ impl Output {
             frames: 0,
         }
     }
+    /// Configure a headless offscreen output without querying a windowing `Surface`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn headless(
+        config: &mut w::SurfaceConfiguration,
+        request: Request,
+        headroom: Option<f32>,
+    ) -> Self {
+        let (hdr, reason) = choose(request, true, None);
+        if hdr {
+            config.format = w::TextureFormat::Rgba16Float;
+            config.color_space = w::SurfaceColorSpace::ExtendedSrgb;
+        } else {
+            config.format = w::TextureFormat::Bgra8Unorm;
+            config.color_space = w::SurfaceColorSpace::Srgb;
+        }
+        config.usage |= w::TextureUsages::COPY_SRC;
+        let (value, source) = match headroom {
+            Some(h) => (h, Source::Setting),
+            None => (WEB_HEADROOM, Source::Assumed),
+        };
+        let value = value.clamp(1., world::grading::MAX_HEADROOM);
+        Self {
+            request,
+            hdr,
+            reason,
+            range: None,
+            format: config.format,
+            linear: false,
+            white: 1.,
+            headroom: value,
+            target: value,
+            source,
+            adapter: None,
+            frames: 0,
+        }
+    }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn hdr(&self) -> bool {
         self.hdr
@@ -551,5 +587,50 @@ mod tests {
         let report = highlights(&rgb);
         assert!((report["peak"].as_f64().unwrap() - 4.).abs() < 0.02);
         assert_eq!(report["aboveWhite"], 1.);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn headless_output_configures_sdr_auto_and_hdr_without_a_surface() {
+        let base_cfg = || w::SurfaceConfiguration {
+            usage: w::TextureUsages::RENDER_ATTACHMENT,
+            format: w::TextureFormat::Bgra8Unorm,
+            width: 320,
+            height: 180,
+            present_mode: w::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: w::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: w::SurfaceColorSpace::Srgb,
+        };
+
+        let mut cfg = base_cfg();
+        let sdr = Output::headless(&mut cfg, Request::Sdr, None);
+        assert!(!sdr.hdr());
+        assert_eq!(cfg.format, w::TextureFormat::Bgra8Unorm);
+        assert_eq!(cfg.color_space, w::SurfaceColorSpace::Srgb);
+        assert!(cfg.usage.contains(w::TextureUsages::COPY_SRC));
+        assert_eq!(sdr.headroom(false), 0.);
+
+        let mut cfg = base_cfg();
+        let auto = Output::headless(&mut cfg, Request::Auto, None);
+        assert!(!auto.hdr());
+        assert_eq!(cfg.format, w::TextureFormat::Bgra8Unorm);
+        assert_eq!(cfg.color_space, w::SurfaceColorSpace::Srgb);
+
+        let mut cfg = base_cfg();
+        let hdr = Output::headless(&mut cfg, Request::Hdr, Some(4.5));
+        assert!(hdr.hdr());
+        assert_eq!(cfg.format, w::TextureFormat::Rgba16Float);
+        assert_eq!(cfg.color_space, w::SurfaceColorSpace::ExtendedSrgb);
+        assert!(cfg.usage.contains(w::TextureUsages::COPY_SRC));
+        assert_eq!(hdr.headroom(false), 4.5);
+        assert_eq!(hdr.report()["headroomSource"], "setting");
+
+        let mut cfg = base_cfg();
+        let hdr_assumed = Output::headless(&mut cfg, Request::Hdr, None);
+        assert!(hdr_assumed.hdr());
+        assert_eq!(hdr_assumed.headroom(false), WEB_HEADROOM);
+        assert_eq!(hdr_assumed.report()["headroomSource"], "assumed");
     }
 }

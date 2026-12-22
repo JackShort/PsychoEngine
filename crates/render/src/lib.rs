@@ -58,6 +58,7 @@ mod cloth_wrap;
 mod gpu_sim;
 mod timing;
 mod shared;
+pub use render::diagnostics::{DiagnosticOutput, ReferenceOutput};
 #[cfg(not(target_arch="wasm32"))]
 pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Handoff,Image8,Level,Opening}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
 /// Milliseconds since first use, like `performance.now()` on the page. It

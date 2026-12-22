@@ -1378,6 +1378,319 @@ impl Mixer {
     pub fn log(&mut self, row: Value) {
         self.remember(row);
     }
+    /// Block until all preloaded audio files and compiled sound graphs finish loading.
+    pub fn wait_ready(&mut self) -> Result<(), String> {
+        let shared = self.engine.clone();
+        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(rx) = self.loading.take() {
+            for (id, decoded) in rx {
+                match decoded {
+                    Ok(decoded) => {
+                        self.files.insert(id, decoded);
+                    }
+                    Err(reason) => self.error(format!("{id} · {reason}")),
+                }
+            }
+        }
+        if let Some(rx) = self.graph_load.take() {
+            match rx.recv() {
+                Ok(Ok(prepared)) => {
+                    let mut graphs = Graphs::new(prepared, &mut e);
+                    graphs.set_offline();
+                    self.occlusion = graphs.occlusion.clone();
+                    self.graphs = Some(graphs);
+                }
+                Ok(Err(reason)) => {
+                    self.error(reason.clone());
+                    self.graph_failure = Some(reason);
+                }
+                Err(_) => {
+                    let reason = "Audio graph loader closed unexpectedly".to_string();
+                    self.error(reason.clone());
+                    self.graph_failure = Some(reason);
+                }
+            }
+        }
+        if !self.errors.is_empty() {
+            return Err(format!("missing audio: {}", self.errors.join(", ")));
+        }
+        Ok(())
+    }
+    /// Initialize deterministic offline rendering at `start_sample` (typically the 432-sample guard).
+    pub fn offline_start(&mut self, tick: u32, start_sample: u64) {
+        let shared = self.engine.clone();
+        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
+        e.bypass_limiter = true;
+        e.master.cancel(0);
+        e.master.set(0.82, 0);
+        for bus in &mut e.bus {
+            bus.cancel(0);
+            bus.set(1.0, 0);
+        }
+        self.phase = "playing".into();
+        self.tick = tick;
+        self.live = true;
+        self.seen.clear();
+        self.last_cue.clear();
+        self.sustained.clear();
+        self.parameters.clear();
+        self.lagging = false;
+        let t = start_sample as f64 / 48000.;
+        self.running = true;
+        self.beds.clear();
+        if let Some(mut g) = self.graphs.take() {
+            g.set_offline();
+            g.start_loops(self, &mut e, t);
+            self.graphs = Some(g);
+        }
+        self.tension = -1.;
+        let beds: Vec<(Value, bool)> = self
+            .ambient
+            .iter()
+            .map(|a| (a.clone(), false))
+            .chain([(self.music.clone(), true)])
+            .collect();
+        for (a, music) in beds {
+            let clip = a["file"].as_str().and_then(|f| self.files.get(f)).cloned();
+            let texture = if music { None } else { a["preset"].as_str().and_then(tables::texture) };
+            if clip.is_none() && texture.is_none() {
+                continue;
+            }
+            let level = clamp(a["gain"].as_f64().unwrap_or(1.), 0., 2.);
+            let name = a["file"].as_str().or(a["preset"].as_str()).unwrap_or_default();
+            let mut meta = Meta::new(0, name, if music { 0 } else { 1 }, level);
+            meta.priority = 5.;
+            meta.looping = true;
+            let Some(id) = self.voice(&mut e, meta) else {
+                continue;
+            };
+            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+                v.gain.cancel(0);
+                v.gain.set(level as f32, start_sample);
+            }
+            let pitch = clamp(a["pitch"].as_f64().unwrap_or(1.), 0.4, 2.);
+            match (&clip, texture) {
+                (Some(clip), _) => self.file(&mut e, id, clip, t, pitch, true),
+                (None, Some(parts)) => self.texture(&mut e, id, parts, t),
+                _ => {}
+            }
+            let rise = clamp(
+                a["rise"].as_f64().unwrap_or(if a["preset"] == "crowd" { 1.6 } else { 0.38 }),
+                -1.,
+                3.,
+            );
+            self.beds.push((id, level, rise));
+        }
+        let style = self.music["preset"].as_str().filter(|p| tables::score(p).is_some());
+        let has_file = self.music["file"].as_str().is_some_and(|f| self.files.contains_key(f));
+        self.score = if has_file { None } else { style.map(String::from) };
+        if let Some(style) = &self.score {
+            let bpm = self.music["bpm"].as_f64().unwrap_or(tables::score(style).map_or(100., |s| s.bpm));
+            self.step = 30. / clamp(bpm, 35., 190.);
+            let seconds = self.tick as f64 / 60.;
+            self.beat = (seconds / self.step).ceil() as u64;
+            self.next = t + self.beat as f64 * self.step - seconds;
+        }
+    }
+    /// Advance offline audio state by one 60 Hz simulation tick at exact 48 kHz sample `sample`.
+    /// Requires `sample >= engine.frame` (maintained by the 432-sample guard window).
+    #[allow(clippy::too_many_arguments)]
+    pub fn offline_tick(
+        &mut self,
+        tick: u32,
+        sample: u64,
+        camera: &Value,
+        tension: f64,
+        sound_cursors: Option<&Map<String, Value>>,
+        events: &[Value],
+        acoustics: &Value,
+        cut: bool,
+    ) {
+        let shared = self.engine.clone();
+        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
+        // Retire finished voices before scheduling new ones.
+        self.active.retain(|m| e.voices.iter().any(|v| v.id == m.id));
+        let active = &self.active;
+        self.instances.retain(|_, id| active.iter().any(|m| m.id == *id));
+
+        self.tick = tick;
+        let t = sample as f64 / 48000.;
+        let mut cam = camera.clone();
+        if cut && let Some(o) = cam.as_object_mut() {
+            o.insert("cut".into(), json!(true));
+        }
+        self.camera = Some(cam);
+        let tension = clamp(tension, 0., 1.);
+
+        if sound_cursors.is_some() || !self.instances.is_empty() || !self.parked.is_empty() {
+            self.sync_cursors(&mut e, sound_cursors, t);
+        }
+        if self.tension != tension {
+            for &(id, level, rise) in &self.beds {
+                if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+                    let target = (level * (1. + tension * rise)) as f32;
+                    if cut {
+                        v.gain.set(target, sample);
+                    } else {
+                        v.gain.approach(target, sample, 0.31);
+                    }
+                }
+            }
+            self.tension = tension;
+        }
+        if let Some(g) = &mut self.graphs {
+            g.listener_offline(&mut e, self.camera.as_ref(), sample);
+        }
+        let placed: Vec<u64> = self
+            .active
+            .iter()
+            .filter(|v| v.at.is_some() && !v.ending)
+            .map(|v| v.id)
+            .collect();
+        for id in placed {
+            let Some(meta) = self.active.iter().find(|m| m.id == id) else {
+                continue;
+            };
+            let p = spatial(meta.at, self.camera.as_ref(), meta.range);
+            let rate = e.rate;
+            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+                if cut {
+                    v.gain.set((meta.level * p.gain) as f32, sample);
+                } else {
+                    v.gain.approach((meta.level * p.gain) as f32, sample, 0.024);
+                }
+                if let Some(place) = &mut v.placement {
+                    if cut {
+                        place.pan.set(p.pan as f32, sample);
+                        place.cutoff.set(p.hz.min(rate * 0.48) as f32, sample);
+                    } else {
+                        place.pan.approach(p.pan as f32, sample, 0.024);
+                        place.cutoff.approach(p.hz.min(rate * 0.48) as f32, sample, 0.024);
+                    }
+                }
+            }
+        }
+        if let Some(style) = self.score.clone() {
+            let window_end = (sample + 800) as f64 / 48000.;
+            while self.next < window_end {
+                let transpose = clamp(self.music["transpose"].as_f64().unwrap_or(0.), -24., 24.);
+                let layers = tables::score_step(&style, self.beat, tension, transpose);
+                if !layers.is_empty() {
+                    let mut meta = Meta::new(
+                        0,
+                        &style,
+                        0,
+                        clamp(self.music["gain"].as_f64().unwrap_or(1.), 0., 2.),
+                    );
+                    meta.score = true;
+                    if let Some(id) = self.voice(&mut e, meta) {
+                        let at = self.next.max(t);
+                        layers.iter().for_each(|layer| self.layer(&mut e, id, layer, at, 1.));
+                    }
+                }
+                self.beat += 1;
+                self.next += self.step;
+            }
+        }
+        // Route this tick's events directly at exact sample time `t + offsetSamples/48000`.
+        let tick_i = tick as i64;
+        for (i, ev) in events.iter().enumerate() {
+            let kind = ev["kind"].as_str().unwrap_or_default();
+            let mapping = self.config["events"].get(kind).cloned();
+            if kind != "audio" && mapping.is_none() {
+                continue;
+            }
+            self.counters.events += 1;
+            let event_tick = ev["tick"].as_i64().unwrap_or(tick_i);
+            let id = match ev["id"].as_str() {
+                Some(id) => id.to_string(),
+                None => format!(
+                    "{event_tick}/{i}/{kind}/{}",
+                    match &ev["detail"] {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    }
+                ),
+            };
+            if self.seen.contains(&id) {
+                self.counters.duplicates += 1;
+                continue;
+            }
+            if self.seen.len() >= 768 {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id);
+            let data = match (&mapping, &ev["detail"]) {
+                (Some(mapping), _) if kind != "audio" => mapping.clone(),
+                (_, Value::String(text)) => match serde_json::from_str::<Value>(text) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.counters.dropped += 1;
+                        continue;
+                    }
+                },
+                (_, other) => other.clone(),
+            };
+            if let Some(min) = mapping.as_ref().and_then(|m| m["minTicks"].as_f64()) {
+                let last = self.last_cue.get(kind).copied();
+                if last.is_some_and(|last| event_tick >= last && ((event_tick - last) as f64) < min) {
+                    continue;
+                }
+                self.last_cue.insert(kind.into(), event_tick);
+            }
+            let truthy = |v: &Value| !(v.is_null() || *v == false || *v == 0 || *v == "");
+            if truthy(&data["parameter"]) || truthy(&data["stop"]) || truthy(&data["move"]) {
+                if !self.wants_graphs {
+                    continue;
+                }
+                let mut control = data.clone();
+                control["tick"] = json!(event_tick);
+                self.track(None, &control);
+                if let Some(mut g) = self.graphs.take() {
+                    g.play_offline(self, &mut e, None, &control, t);
+                    self.graphs = Some(g);
+                }
+                continue;
+            }
+            if truthy(&data["cursor"]) {
+                continue;
+            }
+            let Some(cue) = data["cue"].as_str().filter(|c| source_id(c)) else {
+                self.counters.dropped += 1;
+                continue;
+            };
+            let mut event = data.clone();
+            event["tick"] = json!(event_tick);
+            if let Some(o) = event.as_object_mut() {
+                o.remove("clockTick");
+            }
+            match ev.get("voice").filter(|v| !v.is_null()) {
+                Some(voice) => event["voice"] = voice.clone(),
+                None => {
+                    event.as_object_mut().map(|o| o.remove("voice"));
+                }
+            }
+            let cue = cue.to_string();
+            let name = event["voice"]
+                .as_str()
+                .or(event["instance"].as_str())
+                .unwrap_or(&cue);
+            let measured = acoustics
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["voice"] == name);
+            event["obstruction"] = measured.map_or(Value::Null, |row| row["obstruction"].clone());
+            self.play_at(&mut e, &cue, &event, t);
+        }
+        self.acoustics(&mut e, acoustics);
+    }
+    /// Summary counts for offline preview audio reporting.
+    pub fn offline_summary(&self) -> (u64, u64, u64, Vec<String>) {
+        let mut files: Vec<String> = self.files.keys().cloned().collect();
+        files.sort();
+        (self.counters.events, self.counters.scheduled, self.beat, files)
+    }
     pub fn inspect(&mut self, output: &str) -> Value {
         self.with(|m, e| {
             let active: Vec<Value> = m

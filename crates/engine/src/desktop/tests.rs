@@ -289,3 +289,61 @@ fn windows_file_names_are_checked_before_a_game_ships() {
     }
     assert!(check(&[&"a".repeat(181)]).unwrap_err().contains("180"));
 }
+
+#[test]
+fn local_player_discovery_honors_override_and_fallback_order() {
+    let dir = folder();
+    let root = &dir.0;
+    let host = Target::host();
+    let bin = host.player();
+
+    let override_file = root.join("custom-player");
+    let native_env = root.join("env-native-player");
+    let native_dir_bin = host.folder(root).join(bin);
+    let exe_dir = root.join("bin");
+    let exe_path = exe_dir.join("pe");
+    let beside_pe = exe_dir.join(bin);
+    let release_bin = root.join("target/release").join(bin);
+    let debug_bin = root.join("target/debug").join(bin);
+
+    // Nothing present -> actionable error.
+    let err = local_in(root, Some(&exe_path), None, None).unwrap_err().to_string();
+    assert!(err.contains("missing native player"), "{err}");
+
+    // Nonexistent PSYCHOENGINE_PLAYER_BIN falls through to discovery.
+    fs::create_dir_all(debug_bin.parent().unwrap()).unwrap();
+    fs::write(&debug_bin, b"debug").unwrap();
+    assert_eq!(
+        local_in(root, Some(&exe_path), Some(root.join("missing")), None).unwrap(),
+        debug_bin
+    );
+
+    // target/release beats target/debug.
+    fs::create_dir_all(release_bin.parent().unwrap()).unwrap();
+    fs::write(&release_bin, b"release").unwrap();
+    assert_eq!(local_in(root, Some(&exe_path), None, None).unwrap(), release_bin);
+
+    // Beside pe beats target/{release,debug}.
+    fs::create_dir_all(&exe_dir).unwrap();
+    fs::write(&beside_pe, b"beside").unwrap();
+    assert_eq!(local_in(root, Some(&exe_path), None, None).unwrap(), beside_pe);
+
+    // target/native beats beside pe.
+    fs::create_dir_all(native_dir_bin.parent().unwrap()).unwrap();
+    fs::write(&native_dir_bin, b"native").unwrap();
+    assert_eq!(local_in(root, Some(&exe_path), None, None).unwrap(), native_dir_bin);
+
+    // ENGINE_NATIVE_PLAYER beats target/native.
+    fs::write(&native_env, b"env").unwrap();
+    assert_eq!(
+        local_in(root, Some(&exe_path), None, Some(native_env.clone())).unwrap(),
+        native_env
+    );
+
+    // PSYCHOENGINE_PLAYER_BIN (when existing file) takes highest precedence.
+    fs::write(&override_file, b"override").unwrap();
+    assert_eq!(
+        local_in(root, Some(&exe_path), Some(override_file.clone()), Some(native_env)).unwrap(),
+        override_file
+    );
+}
