@@ -139,7 +139,11 @@ function size(){
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
 }
-function resetInput(){input.clear();aim=[0,0];fingers.clear();pending={};pendingCount=0;pads.reset();xrInput.reset();sentControls=''}
+function resetInput(uiEvents){
+  input.clear();aim=[0,0];fingers.clear();pads.reset();xrInput.reset();sentControls=''
+  pendingCount=uiEvents?.length||0
+  pending=pendingCount?{uiEvents}:{}
+}
 function bind(mapping){
    controls=mapping;axes=controls.bindings;pads.configure(controls.players,input);resetInput()
 }
@@ -154,7 +158,13 @@ function change(next){
     // Keep any open WebXR session alive across pause, menu and result phases;
     // re-anchor the diegetic 3D headset panel when entering an interactive UI phase.
     if(stereo)xrDiegeticAnchor=null
-    resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick);resetInput();cut=true;previous=0}
+    resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick)
+    // Start clears the old run before posting its asynchronous reset. Keep
+    // data sent after that command, or by a paused menu, until a tick commits.
+    // Held controls, one-shot actions and look deltas always reset.
+    resetInput(next==='playing'?pending.uiEvents:undefined)
+    cut=true;previous=0
+  }
 }
 // Audio initialization can take hundreds of milliseconds on the first click.
 // Where supported, prepare a silent context during renderer creation. No

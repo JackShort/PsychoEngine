@@ -484,7 +484,14 @@ impl Platform {
         }
         self.phase = next.into();
         self.mixer.scene(next, self.tick);
+        // Start already discarded the previous run's input. Preserve only
+        // records sent after start or by a paused menu, never device state.
+        let queued = if next == "playing" { self.pending.remove("uiEvents") } else { None };
         self.reset_input();
+        if let Some(Value::Array(events)) = queued {
+            self.pending_count = events.len() as u32;
+            self.pending.insert("uiEvents".into(), Value::Array(events));
+        }
         self.cut = true;
         self.previous = 0.;
     }
