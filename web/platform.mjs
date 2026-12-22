@@ -189,7 +189,7 @@ function resetInput(){
   rules?.reset();fingers.clear();xrInput.reset();sentControls=''
 }
 function bind(mapping){
-   controls=mapping;axes=controls.bindings;rules.bind(JSON.stringify(mapping));input.report();resetInput()
+   controls=mapping;axes=controls.bindings;if(rules.bind(JSON.stringify(mapping)))haptics.stop();input.report();resetInput()
 }
 // Keep the trusted DOM gesture on the main thread. A command returned by the
 // worker can use that activation only in the frame that routed the gesture.
@@ -699,12 +699,13 @@ function actions(){
   addEventListener('pagehide',()=>{cursor.release();closeQuietOutput()})
   document.addEventListener('visibilitychange',()=>{
      previous=0
-     if(document.hidden){cursor.release();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
+     if(document.hidden){cursor.release();haptics?.stop();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
   })
 }
 function feedbackReceived(packet,list){
    if(!packet)return
    const priorFocus=feedback.focus
+   if(packet.modal&&!feedback.modal)haptics.stop()
    if((packet.modal&&!feedback.modal)||(packet.editing&&!feedback.editing))resetInput()
    feedback=packet
    for(const reason of packet.errors||[])sample(errors,reason,24)
@@ -800,7 +801,7 @@ function receive({data:d}){
       if(d.all)cameraArm=undefined
       audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
       audio?.events(d.events||[],hud.tick);audio?.acoustics(d.acoustics)
-      haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden,all:!!d.all});break
+      haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden&&!feedback.modal,all:!!d.all});break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
          const pace=cadence.feedback(d)

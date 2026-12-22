@@ -12,7 +12,7 @@ use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
-use player::input::{Host, Moment, Motion, PlayerInput, Sample};
+use player::input::{Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};
@@ -355,7 +355,7 @@ impl Platform {
             cursor.set(&cursor_default);
         }
         let settings = json!({"locale":"","theme":"","scale":1,"textScale":1,"variables":{},"reducedMotion":false});
-        let mut input = PlayerInput::new(Host::DESKTOP);
+        let mut input = PlayerInput::new(Order::Index);
         input.haptics.enabled = haptics;
         input.bind(&controls);
         Ok(Self {

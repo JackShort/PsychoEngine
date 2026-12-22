@@ -1,7 +1,7 @@
 //! The page's face of the input rules, used by `web/input.mjs`. The page has
 //! its own instance of the player module, so these calls never wait for the
 //! worker that runs the game. Structured values cross as JSON.
-use super::{ActionQueue, Binding, Controls, Host, Levels, Moment, Motion, Order, Pad, PlayerInput, Pulse, queue::Change};
+use super::{ActionQueue, Binding, Controls, Levels, Moment, Motion, Order, Pad, PlayerInput, Pulse, queue::Change};
 use crate::{JsResult, err};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -37,12 +37,13 @@ pub struct InputRules {
 impl InputRules {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        Self { input: PlayerInput::new(Host::WEB), pads: vec![] }
+        Self { input: PlayerInput::new(Order::Arrival), pads: vec![] }
     }
-    /// Take the game's controls, set up its local seats and reset.
-    pub fn bind(&mut self, mapping: &str) -> JsResult<()> {
+    /// Take the game's controls, set up its local seats and reset. True means
+    /// the seats changed, so running rumble must stop.
+    pub fn bind(&mut self, mapping: &str) -> JsResult<bool> {
         self.input.bind(&parse(mapping)?);
-        Ok(())
+        Ok(self.input.hub.take_rumble().stop)
     }
     /// Take the game's controls for one seat, keeping what is held.
     pub fn controls(&mut self, mapping: &str) -> JsResult<()> {
