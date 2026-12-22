@@ -304,7 +304,7 @@ impl Parser<'_> {
                             .replace("&amp;", "&")
                             .replace("&nbsp;", "\u{a0}"),
                     );
-                    self.out.copy(&text, start + blank);
+                    self.out.copy_shown(&text, start + blank);
                     first = false
                 }
             }

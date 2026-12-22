@@ -280,12 +280,34 @@ pub mod compiler {
         let button = &out["tree"][0]["children"][0];
         assert_eq!(button["props"]["id"], "console-tab");
         assert_eq!(button["text"], "Don't await a random Date ");
+        // Shown text may be any word. Read back as a key, it leads nowhere.
+        let run = |jsx: &str| {
+            let (_, _, code) = compile(&json!({"css":"","jsx":jsx})).unwrap();
+            world::Rules::new(&code).unwrap().frame(&json!({"state":{},"local":{},"events":[{}]}))
+        };
+        let out = run("function view(u){return <screen><text>\n prototype </text><text>constructor</text></screen>}").unwrap();
+        assert_eq!(out["tree"][0]["children"][0]["text"], "prototype");
+        assert_eq!(out["tree"][0]["children"][1]["text"], "constructor");
+        for (body, reason) in [
+            ("u[c][p].n=1", "not extensible"),
+            ("[][c][p].push=1", "read only"),
+            ("view[c]('return 1')()", "Function constructor"),
+        ] {
+            let error = run(&format!(
+                "function Key(k){{return k.children[0]}} function view(u){{return <screen/>}}
+                function handle(e,s,u){{const c=<Key>constructor</Key>, p=<Key>prototype</Key>; {body}}}"
+            ))
+            .unwrap_err();
+            assert!(error.contains(reason), "{body}: {error}");
+        }
         // The body starts at column 33 of the first line.
         for (body, name, place) in [
             ("<text>console {Date.now()}</text>", "Date", "1:48"),
             ("\n<text id={`a${console}`}/>", "console", "2:15"),
             ("<row/>\n{/* é */}<text {...u['constructor']}/>", "constructor", "2:22"),
-            ("{1 // eval\n}<text>\n  prototype</text>", "prototype", "3:3"),
+            ("{1 // eval\n}<text>\n  {'prototype'}</text>", "prototype", "3:4"),
+            ("<text id='constructor'>a</text>", "constructor", "1:42"),
+            ("<text>{u['constructor']}</text>", "constructor", "1:42"),
             ("<text random/>", "random", "1:39"),
             ("<row/>\n<Date/>", "Date", "2:2"),
         ] {

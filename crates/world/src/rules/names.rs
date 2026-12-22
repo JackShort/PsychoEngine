@@ -133,26 +133,33 @@ fn parse_and_check(script: &(impl Source + ?Sized), source: &str, head: usize) -
     if parsed.fatal_error || parsed.diagnostics.errors().next().is_some() {
         return Err("unsupported gameplay syntax".into());
     }
-    let mut quoted = Quoted(None);
+    let mut quoted = Quoted { shown: &|at| script.shown((at as usize).wrapping_sub(head)), first: None };
     quoted.visit_program(&parsed.program);
-    quoted.0.map_or(Ok(()), |(at, what)| Err(refused(script, at as usize - head, &what)))
+    quoted.first.map_or(Ok(()), |(at, what)| Err(refused(script, at as usize - head, &what)))
 }
 
-/// The first text refused as a name, and where it starts.
-struct Quoted(Option<(u32, String)>);
-impl Quoted {
+struct Quoted<'s> {
+    shown: &'s dyn Fn(u32) -> bool,
+    /// The first text refused as a name, and where it starts.
+    first: Option<(u32, String)>,
+}
+impl Quoted<'_> {
     fn refuse(&mut self, e: &Expression<'_>, names: &[&str], place: &str) {
-        if self.0.is_none()
+        if self.first.is_none()
             && let Some(text) = constant(e, LONGEST)
             && names.contains(&text.as_str())
         {
-            self.0 = Some((e.span().start, format!("{text} as {place}")));
+            self.first = Some((e.span().start, format!("{text} as {place}")));
         }
     }
 }
-impl<'a> Visit<'a> for Quoted {
+impl<'a> Visit<'a> for Quoted<'_> {
     fn visit_expression(&mut self, e: &Expression<'a>) {
-        self.refuse(e, SHARED, "a whole string");
+        // A script can read shown text back and use it as a key, but no more
+        // than one assembled at run time, which leads nowhere.
+        if !(self.shown)(e.span().start) {
+            self.refuse(e, SHARED, "a whole string");
+        }
         walk::walk_expression(self, e);
     }
     fn visit_computed_member_expression(&mut self, e: &ComputedMemberExpression<'a>) {

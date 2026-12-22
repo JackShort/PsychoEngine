@@ -82,7 +82,7 @@ The words are free in strings, template text, JSX text, attribute values and com
 
 - Code inside `${}` or a JSX `{}`, which is checked like any other code.
 - A quoted property key, such as `x["Date"]`, `{"random": 1}` or `x["ran" + "dom"]`.
-- A string that is exactly `constructor`, `prototype` or `__proto__`, since it could be used as a key. Longer text that contains the word is accepted.
+- A string that is exactly `constructor`, `prototype` or `__proto__`, since it could be used as a key. Longer text that contains the word is accepted, and so is the word alone between interface tags, as in `<text>prototype</text>`.
 
 Write names without `\u` escapes. Built-in prototypes and constructors, such as `Object` and `Array`, are read-only, so a script cannot add to or replace their members. An object can still override what it inherits.
 

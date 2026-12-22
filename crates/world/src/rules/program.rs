@@ -9,6 +9,11 @@ pub trait Source: Sync {
     fn text(&self) -> &str;
     /// `file:line:column` of a byte of the text, unless the engine added it.
     fn locate(&self, at: usize) -> Option<String>;
+    /// Whether the author wrote the string that starts here as text to show,
+    /// between interface tags, and not as a value.
+    fn shown(&self, _at: usize) -> bool {
+        false
+    }
     /// Plain text may already contain the calls that linking adds.
     fn linked(&self) -> bool {
         false
@@ -37,6 +42,9 @@ impl<T: Source + ?Sized> Source for &T {
     fn locate(&self, at: usize) -> Option<String> {
         (**self).locate(at)
     }
+    fn shown(&self, at: usize) -> bool {
+        (**self).shown(at)
+    }
     fn linked(&self) -> bool {
         (**self).linked()
     }
@@ -50,6 +58,9 @@ impl Source for Program {
         let (file, source) = &self.files[piece.file];
         (at <= piece.text.end)
             .then(|| format!("{file}:{}", position(source, piece.from + at - piece.text.start)))
+    }
+    fn shown(&self, at: usize) -> bool {
+        self.shown.binary_search(&at).is_ok()
     }
     fn linked(&self) -> bool {
         true
@@ -69,6 +80,8 @@ pub struct Program {
     files: Vec<(String, String)>,
     /// In text order.
     pieces: Vec<Piece>,
+    /// Where each string of shown text starts, in order.
+    shown: Vec<usize>,
 }
 #[derive(Debug, Clone)]
 struct Piece {
@@ -112,10 +125,16 @@ impl Program {
         self.text.push_str(text);
         self.pieces.push(Piece { text: start..self.text.len(), file: self.files.len() - 1, from });
     }
+    /// Add a string literal that stands for text the interface shows.
+    pub fn copy_shown(&mut self, literal: &str, from: usize) {
+        self.shown.push(self.text.len());
+        self.copy(literal, from);
+    }
     pub fn append(&mut self, other: Self) {
         let (start, files) = (self.text.len(), self.files.len());
         self.text.push_str(&other.text);
         self.files.extend(other.files);
+        self.shown.extend(other.shown.into_iter().map(|at| at + start));
         self.pieces.extend(other.pieces.into_iter().map(|p| Piece {
             text: p.text.start + start..p.text.end + start,
             file: p.file + files,
@@ -125,5 +144,6 @@ impl Program {
     pub fn truncate(&mut self, len: usize) {
         self.text.truncate(len);
         self.pieces.retain(|p| p.text.end <= len);
+        self.shown.retain(|at| *at < len);
     }
 }
