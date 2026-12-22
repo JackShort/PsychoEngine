@@ -268,6 +268,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    options.validate()?;
    ensure!(previous.is_none()||!dest.exists(),"reuse requires an empty staging area");
    let mut reuse=reuse::Reuse::default();
+   let mut crowded=None;
    reuse.previous=if options.active(){None}else{previous};
    let scripted=p.game.play.is_some();
    let journey=p.game.armies.is_empty()&&!scripted;
@@ -328,7 +329,9 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
       }}
    }
    if !p.ui.is_null(){
-       files.insert("interface.pui".into(),crate::ui::cook(p,project_dir)?);
+       let packed=crate::ui::cook(p,project_dir)?;
+       crowded=crate::ui::density::check(p,&packed);
+       files.insert("interface.pui".into(),packed);
        if p.ui["fonts"].get("system").is_none(){
            files.insert("ubuntu-font-license.txt".into(),include_bytes!("../../../licenses/ubuntu-font.txt").to_vec());
        }
@@ -403,6 +406,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        out["compressedOnlyFiles"]=json!(compressed_only_files);
        if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}
    }
+   if let Some(report)=crowded{out["warnings"]=json!([report.warning()]);}
    Ok(out)
 }
 pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Result<(Value,u64)>{

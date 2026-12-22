@@ -271,6 +271,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
                 out["executable"]=json!(folder.join(out.text("executable")?));
                 if let Some(app)=out.opt("app").map(|a|folder.join(a)){out["app"]=json!(app)}
                 out["build"]=web["build"].clone();
+                if let Some(warnings)=web.get("warnings"){out["warnings"]=warnings.clone();}
                 out
             }else{
                 let options=pack::ExportOptions::from_args(&data)?;

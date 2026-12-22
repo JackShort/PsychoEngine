@@ -5,6 +5,7 @@
 //! - Disconnected navigation regions and unreachable spawns when navigation is configured.
 //! - Unmapped or invalid control actions.
 //! - Dead, unfocusable, zero-area, or occluded portable UI interactive nodes.
+//! - Interface draws lost to a full atlas at common pixel densities.
 use super::*;
 use interface::{Surface, Viewport};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1372,23 +1373,6 @@ fn audit_ui(db: &Db, p: &Project, audit: &mut Audit) -> Value {
         }
     };
 
-    let controls_plan = interface::controls::resolve(interface::controls::source(p), &Value::Null)
-        .unwrap_or_else(|_| json!({}));
-    let make_model = |phase: &str| {
-        json!({
-            "phase": phase,
-            "tick": 0,
-            "state": p.game.play.as_ref().map(|v| &v.state).unwrap_or(&Value::Null),
-            "hud": p.game.play.as_ref().map(|v| &v.ui).unwrap_or(&Value::Null),
-            "title": p.game.name,
-            "description": p.game.description,
-            "input": controls_plan,
-            "selected": [],
-            "teams": p.game.armies,
-            "settings": {"sound": true},
-        })
-    };
-
     let mut interactive_checked = BTreeSet::new();
     let mut phases_checked = Vec::new();
     let viewport = Viewport::default();
@@ -1397,7 +1381,7 @@ fn audit_ui(db: &Db, p: &Project, audit: &mut Audit) -> Value {
         let Ok(mut surface) = Surface::load(&packed) else {
             break;
         };
-        let model = make_model(phase);
+        let model = crate::ui::model(p, phase);
         if let Err(err) = surface.update(&model, viewport.clone(), 0.0, None) {
             audit.push(
                 "error",
@@ -1569,6 +1553,18 @@ fn audit_ui(db: &Db, p: &Project, audit: &mut Audit) -> Value {
                     }
                 }
             }
+        }
+    }
+
+    if let Some(report) = crate::ui::density::check(p, &packed) {
+        for (target, message) in report.issues() {
+            audit.push(
+                "warning",
+                "ui_dropped_draws",
+                target,
+                message,
+                crate::ui::density::HINT,
+            );
         }
     }
 

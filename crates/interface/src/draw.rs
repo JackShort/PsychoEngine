@@ -702,6 +702,10 @@ impl Atlas {
         }
         packed
     }
+    /// Each packed image and its place in the atlas, without the 1 px frame.
+    pub fn placed(&self) -> impl Iterator<Item = (&str, Box2)> {
+        self.images.iter().map(|(name, tile)| (name.as_str(), tile.region))
+    }
     pub fn prepare(&mut self, s: &Surface) -> Result<()> {
         self.prepare_filtered(s, DrawFilter::All)
     }

@@ -13,6 +13,7 @@ use interface::{
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use world::Project;
+pub(crate) mod density;
 fn convert<T>(r: interface::Result<T>) -> Result<T> {
     r.map_err(anyhow::Error::msg)
 }
@@ -138,6 +139,27 @@ pub fn set(p: &mut Project, a: &Value) -> Result<Value> {
     }
     p.ui = a["source"].clone();
     validate(p)
+}
+/// The view model of a phase before any play, for checks without a player.
+pub(crate) fn model(p: &Project, phase: &str) -> Value {
+    let controls = interface::controls::resolve(interface::controls::source(p), &Value::Null)
+        .unwrap_or_else(|_| json!({}));
+    let mut model = json!({
+        "phase": phase,
+        "tick": 0,
+        "state": p.game.play.as_ref().map(|v| &v.state).unwrap_or(&Value::Null),
+        "hud": p.game.play.as_ref().map(|v| &v.ui).unwrap_or(&Value::Null),
+        "title": p.game.name,
+        "description": p.game.description,
+        "input": controls,
+        "selected": [],
+        "teams": p.game.armies,
+        "settings": {"sound": true},
+    });
+    if phase == "loading" {
+        model["loading"] = json!({"ready": 0, "total": 1});
+    }
+    model
 }
 pub fn cook(p: &Project, root: &Path) -> Result<Vec<u8>> {
     ensure!(

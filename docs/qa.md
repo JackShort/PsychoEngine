@@ -28,6 +28,7 @@ Both operations are exposed through the `pe` CLI, Psychoscript `call(...)`, and 
 4. **Portable UI Interactive Nodes (`checks.ui`)**:
    - Compiles and mounts the portable `crates/interface` surface across `menu` and `playing` phases.
    - Detects interactive nodes lacking handlers (`dead_ui_control`), enabled buttons/controls whose activation produces zero commands, state changes, or screen transitions (`dead_ui_control`), non-focusable interactive nodes (`unfocusable_ui_node`), zero-area/fully-clipped controls (`unfocusable_ui_node`), occluded controls with no reachable hit point (`occluded_ui_node`), and missing accessible labels (`ui_missing_label`).
+   - Opens the screens reachable from each phase at pixel ratios 1, 2 and 3 and warns about those that lose draws to a full atlas (`ui_dropped_draws`). See [text lost to a full atlas](portable-ui.md#text-lost-to-a-full-atlas).
 
 ### Example
 
