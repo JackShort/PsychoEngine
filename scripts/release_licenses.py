@@ -18,7 +18,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 WEB = "wasm32-unknown-unknown"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-WORKSPACE = {"engine", "player", "interface", "world", "art", "desktop"}
+WORKSPACE = {"pe", "pe-macros", "engine", "player", "render", "interface", "world", "art", "desktop"}
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"
 PIN = REVIEW + "_SHA256"
 PLATFORMS = {
@@ -105,7 +105,7 @@ def graph(root, env, target, lock):
     packages = {(p["name"], p["version"]): p for p in meta["packages"]}
     require(len(packages) == len(meta["packages"]), "multiple sources for one package version")
     roles = {}
-    for name, platform, role in [("engine", target, "native"), ("player", WEB, "web"), ("desktop", target, "desktop")]:
+    for name, platform, role in [("pe", target, "native"), ("player", WEB, "web"), ("desktop", target, "desktop")]:
         for edges, usage in [("normal,build", role + "-build"), ("normal,no-proc-macro", role)]:
             text = command(root, env, "cargo", "tree", "--locked", "--offline", "-p", name,
                            "--target", platform, "--edges", edges, "--prefix", "none", "--format", "{p}")

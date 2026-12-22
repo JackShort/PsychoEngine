@@ -753,7 +753,7 @@ fn checkout_freshness_with_official(
     if let Ok(mtime) = fs::metadata(home.join("Cargo.lock")).and_then(|m| m.modified()) {
         player_newest = Some((mtime, "Cargo.lock".to_string()));
     }
-    for sub in ["player", "world", "interface", "art"] {
+    for sub in ["player", "render", "world", "interface", "art"] {
         newest_source_in(home, &home.join("crates").join(sub), &mut player_newest);
     }
 

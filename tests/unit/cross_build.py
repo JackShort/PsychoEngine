@@ -79,7 +79,7 @@ class CrossBuild(unittest.TestCase):
             # Stubs never reach a build that links, nor the engine.
             self.assertEqual(cross.plan(self.options(LINUX, "--package", "desktop"))["stubbed"], [])
             self.assertEqual(cross.plan(self.options(LINUX, "--check"))["stubbed"], [])
-            self.assertEqual(cross.plan(self.options(LINUX))["command"][-4:], ["-p", "engine", "--bin", "engine"])
+            self.assertEqual(cross.plan(self.options(LINUX))["command"][-4:], ["-p", "pe", "--bin", "engine"])
         with self.assertRaises(SystemExit):
             cross.parse(["--target", LINUX, "--output", "x", "--check", "--dry-run"])
 

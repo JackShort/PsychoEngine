@@ -77,7 +77,7 @@ def resolve_engine_bin(explicit: str | None) -> Path:
         return cand
     print("==> Building `engine` binary...", flush=True)
     proc = subprocess.run(
-        ["cargo", "build", "--locked", "-p", "engine", "--bin", "engine"],
+        ["cargo", "build", "--locked", "-p", "pe", "--bin", "engine"],
         cwd=ROOT,
         env=os.environ.copy(),
     )

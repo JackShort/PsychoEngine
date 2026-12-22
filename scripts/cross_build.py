@@ -32,7 +32,7 @@ TARGETS = {
     "windows-x64": ("x86_64-pc-windows-gnu", "x86_64-windows-gnu"),
 }
 # Workspace package and executable for each --package.
-PACKAGES = {"engine": ("engine", "engine"), "desktop": ("desktop", "psychoengine-player")}
+PACKAGES = {"engine": ("pe", "engine"), "desktop": ("desktop", "psychoengine-player")}
 # System libraries the desktop player's Linux dependencies look up through
 # pkg-config at build time. A Mac has neither, so a type-check answers for them.
 STUB_LIBRARIES = ("alsa", "libudev")

@@ -105,7 +105,7 @@ impl Workspace {
         source::copy(&origin, &game, &tree(&origin)?)?;
         let cache = self.dir.join("cache");
         let host = logged(
-            cargo(&home, &cache, false)?.args(["--release", "-p", "engine"]),
+            cargo(&home, &cache, false)?.args(["--release", "-p", "pe"]),
             &log,
             "host",
         )?;

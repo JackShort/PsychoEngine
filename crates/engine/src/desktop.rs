@@ -302,7 +302,7 @@ fn source_digest(root: &Path) -> Result<Option<String>> {
         Ok(())
     }
     let mut files = vec![];
-    for name in ["Cargo.lock", "crates/art", "crates/desktop", "crates/interface", "crates/player", "crates/world"] {
+    for name in ["Cargo.lock", "crates/art", "crates/desktop", "crates/interface", "crates/render", "crates/world"] {
         if root.join(name).exists() {
             walk(&root.join(name), name.into(), &mut files)?;
         }

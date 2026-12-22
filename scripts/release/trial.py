@@ -22,20 +22,22 @@ def prepare(folder, version="0.1.0-rc.1"):
         for f in (ROOT/rel).iterdir():
             if f.is_file() and f.suffix in {".md",".mjs"}:
                 shutil.copy2(f,folder/rel/f.name)
-    manifest=folder/"crates/engine/Cargo.toml"
-    content,n=re.subn(r"(?m)^version\.workspace\s*=\s*true$",f'version = "{version}"',manifest.read_text())
-    require(n==1,"Did the engine package change?")
-    manifest.write_text(content)
+    # The library and the program that carries it report the same version.
     lock=folder/"Cargo.lock"
-    content,n=re.subn(r'(?m)^name = "engine"\nversion = "[^"]+"',f'name = "engine"\nversion = "{version}"',lock.read_text())
-    require(n==1,"Expected one native engine package in lockfile")
-    lock.write_text(content)
+    for name in ("engine","pe"):
+        manifest=folder/f"crates/{name}/Cargo.toml"
+        content,n=re.subn(r"(?m)^version\.workspace\s*=\s*true$",f'version = "{version}"',manifest.read_text())
+        require(n==1,f"Did the {name} package change?")
+        manifest.write_text(content)
+        content,n=re.subn(rf'(?m)^name = "{name}"\nversion = "[^"]+"',f'name = "{name}"\nversion = "{version}"',lock.read_text())
+        require(n==1,f"Expected one native {name} package in lockfile")
+        lock.write_text(content)
 
 def run(out):
     out=out.absolute()
     prepare(out)
     env={**os.environ,"CARGO_TARGET_DIR":str(out/"target"),"CARGO_NET_OFFLINE":"true","CARGO_BUILD_JOBS":"2"}
-    for args in [["cargo","build","--locked","--release","-p","engine"],["host","target/release/engine"]]:
+    for args in [["cargo","build","--locked","--release","-p","pe"],["host","target/release/engine"]]:
         subprocess.run(["python3","-B","scripts/release_env.py",*args],check=True,env=env,cwd=out)
     subprocess.run([out/"target/release/engine","version"],check=True,cwd=out,env=dict(env,ENGINE_HOME=str(out)))
 

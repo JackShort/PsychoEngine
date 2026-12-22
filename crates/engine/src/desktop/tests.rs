@@ -177,12 +177,12 @@ fn a_changed_source_is_reported() {
 #[test]
 fn the_source_digest_matches_the_build_script() {
     let dir = folder();
-    for (name, text) in [("Cargo.lock", "lock\n"), ("crates/desktop/src/main.rs", "fn main() {}\n"), ("crates/player/src/a.wgsl", "a"), ("crates/player/src-b/a", "b"), ("crates/player/tests/t.rs", "no"), ("crates/player/.hidden", "no")] {
+    for (name, text) in [("Cargo.lock", "lock\n"), ("crates/desktop/src/main.rs", "fn main() {}\n"), ("crates/render/src/a.wgsl", "a"), ("crates/render/src-b/a", "b"), ("crates/render/tests/t.rs", "no"), ("crates/render/.hidden", "no")] {
         let path = dir.0.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    assert_eq!(source_digest(&dir.0).unwrap().unwrap(), "9b6b48037697d41bc75e18644420c913b3e8ae062c0372cfc89dcb745ababf4f");
+    assert_eq!(source_digest(&dir.0).unwrap().unwrap(), "263e84d196cea9ef8b4b434b4929731f6149eb2bcf3e942743fc1172978175d6");
 }
 #[test]
 fn a_branded_program_keeps_its_code_and_gains_an_icon_and_a_version() {

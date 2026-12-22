@@ -36,7 +36,7 @@ function resolveEngineBin() {
   for (const c of candidates) {
     if (fsSync.existsSync(c)) return c
   }
-  throw new Error('Could not find compiled engine binary; run cargo build -p engine')
+  throw new Error('Could not find compiled engine binary; run cargo build -p pe')
 }
 
 async function runRealPe(engineBin, stateDir, args, session = null) {

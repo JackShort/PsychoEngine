@@ -14,7 +14,7 @@ import native_notices as notices
 import native_player as player
 
 
-PINNED = "9b6b48037697d41bc75e18644420c913b3e8ae062c0372cfc89dcb745ababf4f"
+PINNED = "263e84d196cea9ef8b4b434b4929731f6149eb2bcf3e942743fc1172978175d6"
 
 
 class NativePlayer(unittest.TestCase):
@@ -30,18 +30,18 @@ class NativePlayer(unittest.TestCase):
 
     def sources(self):
         for name, text in [("Cargo.lock", "lock\n"), ("crates/desktop/src/main.rs", "fn main() {}\n"),
-                           ("crates/player/src/a.wgsl", "a"), ("crates/player/src-b/a", "b"),
-                           ("crates/player/tests/t.rs", "no"), ("crates/player/.hidden", "no")]:
+                           ("crates/render/src/a.wgsl", "a"), ("crates/render/src-b/a", "b"),
+                           ("crates/render/tests/t.rs", "no"), ("crates/render/.hidden", "no")]:
             self.write(name, text)
 
     def test_source_digest_is_the_one_the_engine_computes(self):
         self.sources()
         # crates/engine/src/desktop/tests.rs pins the same value for the same files.
         self.assertEqual(player.source_digest(self.root), PINNED)
-        self.write("crates/player/tests/t.rs", "changed")
+        self.write("crates/render/tests/t.rs", "changed")
         self.write("docs/page.md", "changed")
         self.assertEqual(player.source_digest(self.root), PINNED)
-        self.write("crates/player/src/a.wgsl", "changed")
+        self.write("crates/render/src/a.wgsl", "changed")
         self.assertNotEqual(player.source_digest(self.root), PINNED)
 
     def build(self, here, target, **changes):
