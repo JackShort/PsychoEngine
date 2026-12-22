@@ -154,7 +154,8 @@ impl Config{
         let mut count=0;
         for(k,m)in &self.behaviors{
             for id in &m.plugins{
-                if !p.game.play.as_ref().is_some_and(|v|v.plugins.contains_key(id)){return Err(format!("behavior {k}: uninstalled plugin {id}"))}
+                let installed=p.game.play.as_ref().is_some_and(|v|v.plugins.contains_key(id))||p.game.plugin_configs.contains_key(id);
+                if !installed{return Err(format!("behavior {k}: uninstalled plugin {id}"))}
             }
             if !p.scripts.contains_key(&m.script){return Err(format!("behavior {k}: missing script {}",m.script))}
         }

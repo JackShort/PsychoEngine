@@ -17,6 +17,7 @@ pub mod visual;
 pub use visual::Visual;
 pub mod sdk;
 pub mod npc;
+pub mod plugin;
 pub mod plugins;
 pub mod levels;
 pub mod params;

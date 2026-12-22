@@ -53,8 +53,11 @@ fn centre(i:usize)->Pos{let r=i as i32;Pos(r%W*TILE-BOUND+25,r/W*TILE-BOUND+25)}
 fn addr(p:Pos)->usize{(((p.1+BOUND)/TILE).clamp(0,W-1)*W+((p.0+BOUND)/TILE).clamp(0,W-1)) as usize}
 impl Navigation {
     pub fn cook(p:&Project)->Self{
+        Self::cook_with_plugins(p,std::sync::Arc::new(crate::plugin::global_sim_registry()))
+    }
+    pub fn cook_with_plugins(p:&Project,plugins:std::sync::Arc<crate::plugin::PluginRegistry>)->Self{
         let ground=Clearance::bake(&p.game).map(std::sync::Arc::new);
-        let stage=p.game.host().map(|_|std::sync::Arc::new(crate::Stage::from_project(p)));
+        let stage=p.game.host().map(|_|std::sync::Arc::new(crate::Stage::from_project_with_plugins(p,plugins)));
         let mut nav=Self{ground,stage,level:p.level().unwrap_or_default(),..Default::default()};
         for e in &p.scene.entities{
             if let Some(c)=&e.components.collider{

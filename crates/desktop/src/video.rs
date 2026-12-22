@@ -2,7 +2,7 @@
 //! the render-scale governor. The scene resolves to this many pixels before
 //! the player composites the interface at the display's resolution.
 use crate::{runtime::Size, storage::Store};
-use player::Renderer;
+use render::Renderer;
 use serde_json::{Value, json};
 
 const OUTPUT: &str = "game.renderer.outputResolution";

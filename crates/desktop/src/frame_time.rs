@@ -3,7 +3,7 @@
 //! ID. Recording is a few clock reads a frame. Nothing here feeds the pacing
 //! policies. The report is built only when somebody inspects.
 use crate::input::round3;
-use player::Handoff;
+use render::Handoff;
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, time::Instant};
 

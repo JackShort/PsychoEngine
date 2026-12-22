@@ -2,7 +2,7 @@
 //! `web/audio-graphs.mjs`. It runs beside the game: `SoundProbe` reads the
 //! game's colliders and never changes the game, so replays and digests are
 //! unaffected. The rows it returns only move the stream's filters.
-use player::{Game, SoundProbe};
+use render::{Game, SoundProbe};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 

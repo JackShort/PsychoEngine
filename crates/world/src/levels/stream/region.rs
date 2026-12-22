@@ -380,9 +380,19 @@ pub(crate) fn open_in(world: &Arc<World>, at: &str) -> Result<(Project, Navigati
 }
 
 /// A fresh runtime for an opened region, used by scripted transitions.
-pub(crate) fn arcade(active: &Project, nav: Navigation, live: Live) -> Result<(crate::Arcade, Navigation)> {
+pub(crate) fn arcade_with_seed(
+    active: &Project,
+    nav: Navigation,
+    live: Live,
+    seed: u32,
+) -> Result<(crate::Arcade, Navigation)> {
     let stage = nav.stage.as_deref().ok_or("missing region stage")?;
-    let mut game = crate::Arcade::start(active, stage, active.game.play.as_ref().ok_or("missing play contract")?)?;
+    let mut game = crate::Arcade::start_with_seed(
+        active,
+        stage,
+        active.game.play.as_ref().ok_or("missing play contract")?,
+        seed,
+    )?;
     game.level.as_mut().ok_or("missing streamed level")?.stream = Some(live);
     Ok((game, nav))
 }

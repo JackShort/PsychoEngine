@@ -19,15 +19,15 @@ pub const MAIN: &[&str] = &[
     "script.run",
 ];
 pub fn domain(command: &Command) -> &'static str {
-    command.name.split('.').next().unwrap()
+    command.domain()
 }
 pub fn enabled(cmd: &Command, domains: &Set<String>) -> bool {
     MAIN.contains(&cmd.name) || domains.contains(domain(cmd))
 }
 fn available(s: &Session) -> Map<&'static str, (usize, usize)> {
     let mut out = Map::new();
-    for cmd in registry::COMMANDS {
-        let (all, allowed) = out.entry(domain(cmd)).or_insert((0, 0));
+    for cmd in registry::all_commands() {
+        let (all, allowed) = out.entry(domain(&cmd)).or_insert((0, 0));
         *all += 1;
         if cmd.grant.is_empty() || s.grants.iter().any(|g| g == cmd.grant) {
             *allowed += 1
@@ -72,8 +72,8 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
             let (active, cached) = load(&db.sql, s)?;
             let mut result = catalog(s, &active, &cached);
             if op == "toolset.schemas" {
-                let list = registry::COMMANDS
-                    .iter()
+                let list = registry::all_commands()
+                    .into_iter()
                     .filter(|c| enabled(c, &active))
                     .map(|c| {
                         let mut d = c.describe();

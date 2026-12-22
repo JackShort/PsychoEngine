@@ -4,7 +4,7 @@
 //! the next level is not resident yet.
 use crate::bundle::{Bundle, Pin, Reader, Res};
 use crate::runtime::{Event, View, parse};
-use player::{Game, PreparedLevel};
+use render::{Game, PreparedLevel};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,

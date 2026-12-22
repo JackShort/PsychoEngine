@@ -30,6 +30,7 @@ pub(super) enum Pass {
     GeometryInputs,
     Deformation,
     Extensions,
+    NativePlugin(usize, crate::plugin::RenderStage),
     Program(usize),
     Temporal,
     Spatial,
@@ -39,13 +40,13 @@ pub(super) enum Pass {
     Debug,
 }
 pub(super) struct Journal {
-    order: [Pass; 48],
+    order: [Pass; 96],
     used: usize,
 }
 impl Default for Journal {
     fn default() -> Self {
         Self {
-            order: [Pass::default(); 48],
+            order: [Pass::default(); 96],
             used: 0,
         }
     }
@@ -64,14 +65,26 @@ impl Journal {
         self.order[..self.used].iter().any(|p| matches!(p, Pass::VisRaster))
     }
     pub fn add(&mut self, pass: Pass) {
-        self.order[self.used] = pass;
-        self.used += 1;
+        if self.used < self.order.len() {
+            self.order[self.used] = pass;
+            self.used += 1;
+        }
+    }
+    pub fn native_stages_for(&self, index: usize) -> Vec<&'static str> {
+        self.order[..self.used]
+            .iter()
+            .filter_map(|p| match *p {
+                Pass::NativePlugin(i, stage) if i == index => Some(stage.name()),
+                _ => None,
+            })
+            .collect()
     }
 }
 pub(super) struct Layout {
     resources: Vec<Value>,
     stages: Vec<Value>,
     atmosphere: Option<Value>,
+    native_plugins: Vec<Value>,
 }
 impl Layout {
     fn new() -> Self {
@@ -79,6 +92,7 @@ impl Layout {
             resources: vec![],
             stages: vec![],
             atmosphere: None,
+            native_plugins: vec![],
         }
     }
     pub(super) fn persistent_image(&mut self,key:&str,img:&Image){
@@ -123,6 +137,7 @@ impl Layout {
         }
         let physical = used.values().sum::<u64>();
         json!({"frame":frame,"tick":tick,"stages":self.stages,"textures":self.resources,"atmosphere":self.atmosphere,
+               "nativePlugins":self.native_plugins,
                "logicalBytes":logical,"physicalBytes":physical,"savedBytes":logical-physical,
                "scope":"Frame targets, shadow maps and active local radiance. Persistent scene data, atlas, storage buffers, swapchain and driver-private memory are excluded from these byte totals. Intervals are inclusive."}).to_string()
     }
@@ -174,6 +189,19 @@ impl Renderer {
         let i = (self.frames.saturating_sub(1) % 2) as usize;
         let mut out = Layout::new();
         out.atmosphere = Some(self.atmosphere_layout());
+        out.native_plugins = self
+            .native_plugins
+            .iter()
+            .enumerate()
+            .map(|(idx, plugin)| {
+                json!({
+                    "id": plugin.id(),
+                    "stages": plugin.stages().iter().map(|s| s.name()).collect::<Vec<_>>(),
+                    "executedStages": self.journal.native_stages_for(idx),
+                    "report": plugin.report(),
+                })
+            })
+            .collect();
         let shadows = ["shadowNear", "shadowFar"];
         let mapped = self.steady.local.plan.entries.iter().any(|v| v.valid);
         let mut illumination = shadows.to_vec();
@@ -482,6 +510,60 @@ impl Renderer {
                     }
                 }
                 Pass::Extensions => self.extensions.describe(&mut out,false),
+                Pass::NativePlugin(idx, stage) => {
+                    if let Some(plugin) = self.native_plugins.get(idx) {
+                        use crate::plugin::RenderStage;
+                        let name = format!("plugin.{}.{}", plugin.id(), stage.name());
+                        let (reads, writes, buffers): (Vec<&str>, Vec<&str>, Vec<&str>) = match stage {
+                            RenderStage::PreCompute => (
+                                vec![],
+                                vec![],
+                                vec!["frameUniform", "lights", "lightClusters", "scene BVH"],
+                            ),
+                            RenderStage::VertexDeform => (
+                                vec![],
+                                vec![],
+                                vec!["frameUniform", "vertexDeltas"],
+                            ),
+                            RenderStage::PreShadow => (
+                                vec![],
+                                vec![],
+                                vec!["frameUniform", "lights", "scene BVH"],
+                            ),
+                            RenderStage::Opaque => (
+                                illumination.clone(),
+                                vec!["opaque", "motion", "depth"],
+                                vec!["frameUniform", "lights", "lightClusters", "scene BVH"],
+                            ),
+                            RenderStage::SkyAndAtmosphere => (
+                                vec!["scene", "depth"],
+                                vec!["scene"],
+                                vec!["frameUniform", "lights", "lightClusters"],
+                            ),
+                            RenderStage::Water => (
+                                vec!["scene", "depth"],
+                                vec!["scene", "motion", "depth"],
+                                vec!["frameUniform", "lights", "lightClusters", "scene BVH"],
+                            ),
+                            RenderStage::Translucent => (
+                                vec!["scene", "depth"],
+                                vec!["scene", "motion"],
+                                vec!["frameUniform", "lights", "lightClusters", "scene BVH"],
+                            ),
+                            RenderStage::PostLinear => (
+                                vec!["scene", "depth", "motion"],
+                                vec!["scene"],
+                                vec!["frameUniform"],
+                            ),
+                            RenderStage::Overlay => (
+                                vec![shown, "depth"],
+                                vec![shown],
+                                vec!["frameUniform"],
+                            ),
+                        };
+                        out.stage(&name, stage.kind(), &reads, &writes, &buffers);
+                    }
+                }
                 Pass::Program(n) => {
                     let p = &spec.unwrap().passes[n];
                     let inputs: Vec<_> = p.inputs.iter().map(|k| logical(k)).collect();

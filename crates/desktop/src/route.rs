@@ -1,6 +1,6 @@
 //! Headless route playback for parity checks. This is the trial that
 //! `tests/runtime/measure.mjs` runs in a browser, on the sealed files of the same
-//! build, through the same `player::Game` the window uses.
+//! build, through the same `render::Game` the window uses.
 use crate::bundle::{self, Bundle, Res};
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
@@ -16,7 +16,7 @@ pub fn play(content: Option<&Path>, route: &Path, report: &Path) -> Res<()> {
     let number = |key: &str, other: &str| route[key].as_u64().or(config[other].as_u64());
     let tiles = world::levels::stream::cooked::FILE;
     let cache = if bundle.has(tiles) { bundle.read(tiles)? } else { Vec::new() };
-    let mut game = player::Game::with_navigation(&world, &code, &cache)?;
+    let mut game = render::Game::with_navigation(&world, &code, &cache)?;
     drop(cache);
     let start = Instant::now();
     game.reset(number("seed", "seed").unwrap_or(0) as u32, route["seat"].as_u64().unwrap_or(255) as u8)?;

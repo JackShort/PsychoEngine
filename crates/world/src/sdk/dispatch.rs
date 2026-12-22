@@ -103,6 +103,26 @@ impl<'a> Turn<'a>{
         }
         if let Some(obj)=f.as_object_mut(){obj.remove("actors");}
         if sg{f["sceneGraph"]=json!(true);}
+        if !game.native_states.is_empty(){
+            let mut native_plugins=serde_json::Map::new();
+            for plugin in stage.native_plugins.iter(){
+                let id=plugin.id();
+                if !game.native_states.contains(id){continue}
+                let schema=plugin.script_schema();
+                let mut methods=serde_json::Map::new();
+                for m in &schema.methods{
+                    let mode=match m.mode.unwrap_or(crate::plugin::ScriptMethodMode::Query){
+                        crate::plugin::ScriptMethodMode::Query=>"query",
+                        crate::plugin::ScriptMethodMode::Command=>"command",
+                    };
+                    methods.insert(m.name.to_string(),json!(mode));
+                }
+                native_plugins.insert(id.to_string(),Value::Object(methods));
+            }
+            if !native_plugins.is_empty(){
+                f["nativePlugins"]=Value::Object(native_plugins);
+            }
+        }
         f["free"]=json!(free);
         f["tick"]=json!(tick);
         let remaining=if stage.budgets.simulation.is_unconstrained(){u32::MAX/2}else{4_000_000u32.saturating_mul(stage.budgets.simulation.vm_scale())};
@@ -210,6 +230,16 @@ impl<'a> Turn<'a>{
             if let Some(values)=self.frozen.get("soundParameters"){frame["soundParameters"]=values.clone()}
             if let Some(rows)=self.frozen.get("soundCursors"){frame["soundCursors"]=rows.clone()}
             if let Some(rows)=self.frozen.get("joints"){frame["joints"]=rows.clone()}
+            if let Some(rows)=self.frozen.get("nativePlugins") && !spec.plugins.is_empty(){
+                let filtered:serde_json::Map<String,Value>=rows
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k,_)|spec.plugins.contains(*k))
+                    .map(|(k,v)|(k.clone(),v.clone()))
+                    .collect();
+                if !filtered.is_empty(){frame["nativePlugins"]=Value::Object(filtered);}
+            }
             (frame,rows)
         };
         frame["mode"]=json!(mode);

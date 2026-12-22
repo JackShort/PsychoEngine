@@ -298,18 +298,38 @@ impl crate::Arcade {
         locks: &crate::Locks,
         budget: &Budget,
     ) -> Result<()> {
-        // The provider reads one frozen pre-step body set. Preserve it only
-        // in simulations with at least one body that samples this slot.
+        // The legacy Wasm provider reads one frozen pre-step body set. Preserve it only
+        // in simulations with a Wasm water provider and buoyant bodies.
         if let Some(bound) = self.water_provider(stage, tick, seed, budget)
             && self.physics.uses_buoyancy()
         {
+            let native_water = self.native_water_field(stage);
             let mut bodies = self.physics.clone();
-            bodies.step_locked(&stage.terrain, stage.water_y, tick, locks, Some(bound))?;
+            bodies.step_locked(
+                &stage.terrain,
+                stage.water_y,
+                tick,
+                locks,
+                Some(bound),
+                native_water,
+            )?;
             self.physics = bodies;
             Ok(())
         } else {
-            self.physics
-                .step_locked(&stage.terrain, stage.water_y, tick, locks, None)
+            // Native compiled WaterField borrows `self.native_states` disjointly from
+            // `&mut self.physics`: zero physics clone, zero Wasmi overhead.
+            let native_water = stage.native_plugins.iter().find_map(|plugin| {
+                let state = self.native_states.get_raw(plugin.id())?;
+                plugin.water_field(state)
+            });
+            self.physics.step_locked(
+                &stage.terrain,
+                stage.water_y,
+                tick,
+                locks,
+                None,
+                native_water,
+            )
         }
     }
 }

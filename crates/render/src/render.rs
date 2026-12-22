@@ -660,6 +660,25 @@ impl Targets{
     }
     out
  }
+ /// Preserve color, motion, and active signal attachments when resuming the
+ /// forward pass after a native `RenderStage::Opaque` plugin pass.
+ fn continue_forward_attachments(&self,scatter:bool,keep_indirect:bool)->[Option<w::RenderPassColorAttachment<'_>>;7]{
+    let mut out=[
+        attach(&self.color.view,true),
+        attach(&self.motion.view,true),
+        None,None,None,None,None,
+    ];
+    for (slot,img) in out[2..].iter_mut().zip(self.signals.iter()){
+        let mut a=attach(&img.view,true).unwrap();
+        if (!scatter&&self.signals.scatter.as_ref().is_some_and(|s|std::ptr::eq(s,img)))
+            ||(!keep_indirect&&self.signals.holds_indirect(img))
+        {
+            a.ops=w::Operations{load:w::LoadOp::Clear(w::Color::TRANSPARENT),store:w::StoreOp::Discard};
+        }
+        *slot=Some(a);
+    }
+    out
+ }
  fn ensure_lens(&mut self,d:&Device,p:&Programs,u:&Buffer,exposure:&Buffer){
     if self.post.blur.width!=self.history[0].width||self.post.blur.height!=self.history[0].height{
         self.post=PostTargets::new(d,p,u,exposure,&self.color,&self.motion,&self.history,
@@ -747,7 +766,7 @@ pub struct Renderer{
    presentation:presentation::Presentation,
    pub(crate) overlay:Option<crate::ui::Overlay>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
-   device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
+   device_info:Value,program:Programs,extensions:extensions::Runtime,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,steady:Persistent,bind:SteadyBindings,targets:Targets,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    anti_aliasing:quality::AntiAliasing,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
@@ -1148,8 +1167,9 @@ impl Plan{
       // Unknown clients, changing worlds and input timelines keep all bindings.
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
       let has_pres_sim=crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,&game.project);
+      let has_native_deform=crate::plugin::global_render_registry().active_plugins(&game.project).iter().any(|p|p.stages().contains(&crate::plugin::RenderStage::VertexDeform));
       // The compact profile never spreads light on screen, so it holds no target for it.
-      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_presentation_sim(has_pres_sim).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
+      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
       let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),demand,forward,detail,rtt};
@@ -1181,6 +1201,8 @@ impl Plan{
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
+      let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height]};
+      let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       #[cfg(not(target_arch="wasm32"))]
       if let Some(failure)=internal.pop().await{return Err(attempt.blame(failure))}
       if let Some(failure)=scope.pop().await{
@@ -1188,7 +1210,7 @@ impl Plan{
          attempt.blame(&failure);
          return Err(err(failure))
       }
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,native_plugins,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
@@ -1260,6 +1282,7 @@ impl Renderer{
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
       self.extensions.targets_changed();
+      self.resize_native_plugins();
       if let Some(film)=&mut self.film{film.rebind(&self.device,&self.targets);}
       true
    }
@@ -1352,6 +1375,7 @@ impl Renderer{
        if value==self.targets.dimensions()||!self.ports.is_empty(){return}
        self.targets=Targets::new(&self.device,&self.program,&self.steady,value,self.frame.uses_lens());
        self.extensions.targets_changed();
+       self.resize_native_plugins();
        #[cfg(target_arch="wasm32")]{self.live=None;}
        self.generation=0;
        self.viewmodel_clip=None;
@@ -1389,6 +1413,7 @@ impl Renderer{
        #[cfg(not(target_arch="wasm32"))]
        ray_query_report(&self.device,&mut report["device"]);
         // A separate member keeps the literal above inside the macro's depth.
+        report["nativePlugins"]=self.native_plugins_report();
         report["geometry"]["presentationSim"]=r.world.visuals.as_ref().map_or_else(crate::gpu_sim::PresentationSim::empty_report,|v|v.presentation_sim_report());
         report["shading"]=self.shading_report();
        report["viewmodel"]=json!({
@@ -1806,6 +1831,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if camera.debug==0||self.program.signals.deformation{self.extensions.prepare(&self.device,&self.queue,game,self.frames.wrapping_add(1),camera.alpha,offline,&f,&self.program,&self.targets,r,camera.measure_draw.as_ref(),(!camera.film_params.is_empty()).then_some(&camera.film_params)).map_err(err)?;}
       self.frame=f;
+      self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,offline);
       self.prepare_cells(game,alpha);
       self.grade=grade;self.optics=lens;self.quality=quality;
       if !self.steady.materials.detail_whole(){
@@ -2192,9 +2218,61 @@ impl Renderer{
             }
         }
   }
+  pub(super) fn resize_native_plugins(&mut self){
+        if self.native_plugins.is_empty(){return}
+        let extent=[self.targets.color.width,self.targets.color.height];
+        let gpu=crate::plugin::GpuCtx{device:&self.device,queue:&self.queue,hdr_format:HDR,depth_format:DEPTH,extent};
+        for plugin in &mut self.native_plugins{
+            plugin.resize(&gpu,extent);
+        }
+  }
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn prepare_native_plugins(&mut self,game:&Game,time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,offline:bool){
+        if self.native_plugins.is_empty(){return}
+        let extent=[self.targets.color.width,self.targets.color.height];
+        let gpu=crate::plugin::GpuCtx{device:&self.device,queue:&self.queue,hdr_format:HDR,depth_format:DEPTH,extent};
+        let frame_view=crate::plugin::FrameView{
+            clip:self.frame.clip,
+            previous_clip:self.frame.previous,
+            inverse_clip:self.frame.inv_clip,
+            eye:self.frame.eye.truncate(),
+            sun_dir:self.frame.sun.truncate(),
+            sun_strength:self.frame.sun.w,
+            weather:self.frame.weather,
+            storm:self.frame.storm,
+            screen:self.frame.screen,
+            time_seconds,
+            dt,
+            tick,
+            alpha,
+            gpu_frame:self.frames.wrapping_add(1),
+            reset,
+            camera_cut,
+            compact_profile:self.compact,
+            offline,
+            project:Some(&game.project),
+        };
+        for plugin in &mut self.native_plugins{
+            let sim=game.run.plugin_state(plugin.id());
+            plugin.prepare(&gpu,sim,&frame_view);
+        }
+  }
+  fn has_native_stage(&self,stage:crate::plugin::RenderStage)->bool{
+        self.native_plugins.iter().any(|p|p.stages().contains(&stage))
+  }
+  fn native_plugins_report(&self)->Value{
+        Value::Array(self.native_plugins.iter().enumerate().map(|(idx,plugin)|{
+            json!({
+                "id":plugin.id(),
+                "stages":plugin.stages().iter().map(|s|s.name()).collect::<Vec<_>>(),
+                "executedStages":self.journal.native_stages_for(idx),
+                "report":plugin.report(),
+            })
+        }).collect())
+  }
   /// Passes shared across every RTT and display view of the frame: vertex
   /// deformation, sun cascades, distant/local/cloud shadows, and DDGI probes.
-  fn record_shared(&self,e:&mut w::CommandEncoder,i:usize,journal:&mut Journal)->u32{
+  fn record_shared(&mut self,e:&mut w::CommandEncoder,i:usize,journal:&mut Journal)->u32{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -2202,14 +2280,17 @@ impl Renderer{
     let mut encoded=0u32;
     let render=|idx|timer.map(|clock|clock.render(idx));
     let compute=|idx|timer.map(|clock|clock.compute(idx));
+    encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreCompute,e,&self.device,&self.queue,p,r,v,&v.color,journal);
     if p.signals.deformation{self.extensions.before_geometry(e,v,geo.visuals.as_ref(),journal);}
     if let Some(models)=geo.visuals.as_ref().filter(|m|m.has_gpu_presentation_sim()){
         if !p.signals.deformation||!models.uses_deformation(){journal.add(Pass::Deformation);}
         models.encode_presentation_sim(e);
     }
+    encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::VertexDeform,e,&self.device,&self.queue,p,r,v,&v.color,journal);
     // ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
     if self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}
+    encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,v,&v.color,journal);
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
@@ -2315,7 +2396,7 @@ impl Renderer{
   /// `k` is the display view being drawn (`0` carries pass timers). Shared
   /// shadow and probe passes run once via `record_shared` before any view.
   /// Returns a bitmask of main timer passes (`0..10`) encoded for this view.
-  fn record(&self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
+  fn record(&mut self,e:&mut w::CommandEncoder,i:usize,display:Option<&w::TextureView>,cluster_depth:bool,journal:&mut Journal,k:usize)->u32{
     let p=&self.program;let r=&self.steady;let v=&self.targets;let b=&self.bind;
     let geo=&r.world;
     let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
@@ -2409,6 +2490,13 @@ impl Renderer{
             pass.draw(0..3,0..1);
         }
         self.cells.draw(&mut pass,&self.queue,&self.frame);
+        if self.has_native_stage(crate::plugin::RenderStage::Opaque){
+            drop(pass);
+            encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,v,&v.color,journal);
+            pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward continuation"),timestamp_writes:None,
+                color_attachments:&v.continue_forward_attachments(self.frame.shading[1]&1!=0,self.frame.settings[2]==0)[..p.signals.formats().len()],
+                depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
+        }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
         if let (Some(((m,program),bind)),Some(scene))=(models,v.refract.as_ref()){
             // Glass in view ends the pass here: the transparent surfaces
@@ -2496,9 +2584,13 @@ impl Renderer{
                 pass.set_pipeline(&p.particles(&self.device,r).scene);pass.set_bind_group(0,&v.dust.scene,&[]);pass.draw(0..6,0..sprites);
             }
         }
+        encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::SkyAndAtmosphere,e,&self.device,&self.queue,p,r,v,&v.water,journal);
+        encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Water,e,&self.device,&self.queue,p,r,v,&v.water,journal);
+        encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Translucent,e,&self.device,&self.queue,p,r,v,&v.water,journal);
         self.record_viewmodel(e,i,&v.water.view,false);
         self.extensions.record(e,v,journal);
         if self.extensions.advancing_history(){return encoded}
+        encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PostLinear,e,&self.device,&self.queue,p,r,v,&v.water,journal);
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
         v.custom.record(&p.graph,e,&v.water,timer);
         // Offline samples stay in scene-linear HDR. Never apply the player
@@ -2545,6 +2637,8 @@ impl Renderer{
             dispatch(e,"luminance histogram",&p.hist_build,&v.post.hist[src_idx],v.history[i].width.div_ceil(32),v.history[i].height.div_ceil(32),None);
             dispatch(e,"exposure adaptation",&p.hist_adapt,&v.post.adapt,1,1,None);
         }
+        let overlay_color=match src_idx{0=>&v.history[0],1=>&v.history[1],_=>&v.post.blur};
+        encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Overlay,e,&self.device,&self.queue,p,r,v,overlay_color,journal);
         journal.add(Pass::Present);
         encoded|=1<<9;
         self.present(e,"color grade and transfer",&p.present,&v.post.out[src_idx],display,k,render(9));
@@ -2615,6 +2709,47 @@ impl Renderer{
         models.draw_viewmodel_transparent(&mut pass);
     }
   }
+}
+#[allow(clippy::too_many_arguments)]
+fn encode_native_plugins(
+    plugins:&mut [Box<dyn crate::plugin::RenderPluginInstance>],
+    stage:crate::plugin::RenderStage,
+    e:&mut w::CommandEncoder,
+    device:&Device,
+    queue:&Queue,
+    p:&Programs,
+    r:&Persistent,
+    v:&Targets,
+    color:&Image,
+    journal:&mut Journal,
+){
+    if plugins.is_empty(){return}
+    let ctx=crate::plugin::RenderPassCtx{
+        device,
+        queue,
+        frame_uniform:&r.uniform,
+        hdr_color_view:&color.view,
+        hdr_color_texture:&color.texture,
+        depth_view:&v.depth.view,
+        depth_texture:&v.depth.texture,
+        motion_view:&v.motion.view,
+        sampler_repeat:&p.tile,
+        sampler_clamp:&p.sampler,
+        shadow_near_view:Some(&r.shadow[0].view),
+        shadow_far_view:Some(&r.shadow[1].view),
+        shadow_filter_sampler:Some(&p.shadow_filter),
+        lights_buffer:Some(&r.transport.lights),
+        light_clusters_buffer:Some(&r.transport.cluster_words),
+        box_bvh_buffer:Some(&r.transport.acceleration),
+        vertex_delta_buffer:r.world.visuals.as_ref().map(|m|&m.deltas),
+        extent:[color.width,color.height],
+    };
+    for (idx,plugin) in plugins.iter_mut().enumerate(){
+        if plugin.stages().contains(&stage){
+            journal.add(Pass::NativePlugin(idx,stage));
+            plugin.encode(stage,e,&ctx);
+        }
+    }
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_viewmodel_frame(

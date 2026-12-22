@@ -80,6 +80,7 @@ struct Invocation {
 }
 pub(super) struct Scene {
     pub(super) tick: u32,
+    seed: u32,
     pub(super) physics: Physics,
     pub(super) poses: Map<String, Presentation>,
     owns_poses: bool,
@@ -90,6 +91,8 @@ pub(super) struct Scene {
     pub(super) npc: Option<crate::npc::Storage>,
     generations: Map<String, u32>,
     extensions: Option<Barrier>,
+    native_states: Map<crate::plugin::PluginId, Box<dyn crate::plugin::PluginState>>,
+    native_extra: Map<String, Box<dyn crate::plugin::PluginState>>,
     weather: crate::climate::Weather,
     pub(super) navigation: Option<Agents>,
     pub(super) stage: Arc<Stage>,
@@ -157,10 +160,14 @@ impl<'a> Guard<'a> {
                     None,
                 )
             };
+            let (native_states, native_extra) = game.native_states.take_for_registry(&stage.native_plugins);
             *slot = Some(Scene {
                 tick,
+                seed,
                 weather: game.weather(&stage).clone(),
                 extensions,
+                native_states,
+                native_extra,
                 stage,
                 physics: std::mem::take(&mut game.physics),
                 poses,
@@ -189,6 +196,8 @@ impl<'a> Guard<'a> {
         if let Some(barrier) = scene.extensions {
             barrier.restore(game)
         }
+        game.native_states
+            .restore_from_registry(scene.native_states, scene.native_extra);
         if scene.owns_poses {
             game.poses = scene.poses;
         }
@@ -246,7 +255,9 @@ pub(super) fn begin(
             allowed: mode == "step",
             transforms: spec.is_none_or(|m| m.read.contains("Transform")),
             bodies: spec.is_none_or(|m| m.read.contains("Body")),
-            plugins: spec.filter(|_|s.extensions.is_some()).map(|m|m.plugins.clone()),
+            plugins: spec
+                .filter(|_| s.extensions.is_some() || !s.native_states.is_empty())
+                .map(|m| m.plugins.clone()),
             before: s.reservation.cache.stats(),
             ..Default::default()
         };
@@ -324,6 +335,62 @@ impl Scene {
             self.access.meter.extension_host_calls+=u64::from(cost.host_calls);
             return Ok(reply);
         }
+        if kind == "nativePlugin" {
+            fn default_args() -> Value {
+                json!({})
+            }
+            #[derive(Deserialize)]
+            #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+            enum NativeQuery {
+                NativePlugin {
+                    plugin: String,
+                    method: String,
+                    #[serde(default = "default_args")]
+                    args: Value,
+                },
+            }
+            let NativeQuery::NativePlugin {
+                plugin,
+                method,
+                args,
+            } = crate::parse_json_value(request).map_err(|e| e.to_string())?;
+            if self
+                .access
+                .plugins
+                .as_ref()
+                .is_some_and(|names| !names.contains(&plugin))
+            {
+                return Err(format!("undeclared plugin {plugin}"));
+            }
+            let sim_plugin = stage
+                .native_plugins
+                .get(&plugin)
+                .ok_or_else(|| format!("unknown plugin {plugin}"))?;
+            let state = self
+                .native_states
+                .get(sim_plugin.id())
+                .ok_or_else(|| format!("inactive plugin {plugin}"))?;
+            let schema = sim_plugin.script_schema();
+            if let Some(desc) = schema.methods.iter().find(|m| m.name == method)
+                && desc.mode == Some(crate::plugin::ScriptMethodMode::Command)
+            {
+                return Err(format!(
+                    "{plugin}.{method} is a command. Queue a command instead of querying it"
+                ));
+            }
+            let ctx = crate::plugin::QueryCtx {
+                tick: self.tick,
+                seed: self.seed,
+                stage,
+                physics: &self.physics,
+                poses: &self.poses,
+                states: &self.native_states,
+                registry: &stage.native_plugins,
+            };
+            return sim_plugin
+                .script_query(state.as_ref(), &method, &args, &ctx)
+                .map_err(|e| format!("{plugin}.{method}: {e}"));
+        }
         if !self.access.transforms {
             return Err("scene() requires Transform read access".into());
         }
@@ -396,7 +463,11 @@ impl Scene {
                 let b=&self.reservation.providers;
                 let before=b.usage();
                 let provider=self.extensions.as_ref().and_then(|s|s.water(stage,&self.physics,self.tick.saturating_sub(1),b));
-                let result=water.sample(stage, &self.physics, self.tick, request,provider);
+                let native=stage.native_plugins.iter().find_map(|p|{
+                    let state=self.native_states.get(p.id())?;
+                    p.water_field(state.as_ref())
+                });
+                let result=water.sample(stage, &self.physics, self.tick, request, provider, native);
                 self.access.meter.extension_fuel+=b.usage().fuel-before.fuel;
                 self.access.meter.extension_host_calls+=b.usage().host_calls-before.host_calls;
                 result

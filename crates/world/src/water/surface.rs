@@ -535,10 +535,48 @@ impl<'a> Field<'a> {
         seconds: f32,
         owner: Option<&str>,
         provider: Option<Water<'b>>,
+        native: Option<&'b dyn crate::plugin::services::WaterField>,
     ) -> Result<Option<Surface<'b>>>
     where
         'a: 'b,
     {
+        if let Some(field) = native
+            && let Some(sample) = field.sample(p, seconds)
+        {
+            let n = sample.normal.normalize_or_zero();
+            if !sample.height.is_finite()
+                || sample.height.abs() > 10000.
+                || !sample.velocity.is_finite()
+                || sample.velocity.abs().max_element() > 10000.
+                || !n.is_finite()
+                || n.y <= 0.0
+                || !sample.density.is_finite()
+                || sample.density < 0.0
+                || !sample.drag.is_finite()
+                || sample.drag < 0.0
+                || !sample.foam.is_finite()
+                || !sample.wake.is_finite()
+                || !sample.edge.is_finite()
+            {
+                return Err("native WaterField returned invalid surface sample".into());
+            }
+            if self.clipped(vec3(p.x, sample.height, p.z), owner) {
+                return Ok(None);
+            }
+            return Ok(Some(Surface {
+                id: "plugin.water",
+                kind: Kind::Ocean,
+                body: usize::MAX,
+                height: sample.height,
+                normal: n,
+                velocity: sample.velocity,
+                edge: sample.edge,
+                foam: sample.foam.clamp(0.0, 1.0),
+                wake: sample.wake.clamp(0.0, 1.0),
+                density: sample.density,
+                drag: sample.drag,
+            }));
+        }
         if let Some(water) = provider {
             match water.query(p.to_array())? {
                 Pick::Builtin => {}
@@ -560,6 +598,15 @@ impl<'a> Field<'a> {
         seconds: f32,
         provider: Option<Water<'_>>,
     ) -> Result<Option<Sample>> {
+        self.sample_with_native(point, seconds, provider, None)
+    }
+    pub fn sample_with_native(
+        &self,
+        point: [f32; 3],
+        seconds: f32,
+        provider: Option<Water<'_>>,
+        native: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<Option<Sample>> {
         let p = Vec3::from(point);
         if !p.is_finite() || !seconds.is_finite() || self.clipped(p, None) {
             return Ok(None);
@@ -570,7 +617,7 @@ impl<'a> Field<'a> {
             return Ok(None);
         }
         let Some(s) = self
-            .resolve(p, seconds, None, provider)?
+            .resolve(p, seconds, None, provider, native)?
             .filter(|s| floor.is_none_or(|h| h < s.height))
         else {
             return Ok(None);

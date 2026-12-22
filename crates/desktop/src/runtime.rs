@@ -5,7 +5,7 @@
 use crate::bundle::{Bundle, Res};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
-use player::{CameraController, Game, Opening, Packet, PlanarRenderer, Renderer};
+use render::{CameraController, Game, Opening, Packet, PlanarRenderer, Renderer};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -68,7 +68,7 @@ impl View {
     pub fn timings(&self) -> Vec<f32> {
         both!(self, r => r.timings())
     }
-    pub fn take_handoff(&mut self) -> Option<player::Handoff> {
+    pub fn take_handoff(&mut self) -> Option<render::Handoff> {
         both!(self, r => r.take_handoff())
     }
     pub fn frame_number(&self) -> u32 {
@@ -80,7 +80,7 @@ impl View {
     pub fn request_capture(&mut self) {
         both!(self, r => r.request_capture())
     }
-    pub fn take_capture(&mut self) -> Res<Option<player::Image8>> {
+    pub fn take_capture(&mut self) -> Res<Option<render::Image8>> {
         both!(self, r => r.take_capture())
     }
     /// The live output mode. The planar renderer always presents SDR.
@@ -1806,7 +1806,7 @@ impl Runtime {
         let manifest = &bundle.manifest;
         let planar = manifest["renderer"] == "planar";
         let mut launch = Launch::default();
-        launch.end("window", player::timestamp());
+        launch.end("window", render::timestamp());
         progress(0.12, "Loading game files");
         let world = bundle.text("world.json")?;
         let code = bundle.read("orders.psbc")?;
@@ -1836,7 +1836,7 @@ impl Runtime {
         };
         let cache_file = world::levels::stream::cooked::FILE;
         let tiles = if bundle.has(cache_file) { bundle.read(cache_file)? } else { Vec::new() };
-        launch.end("files", player::timestamp());
+        launch.end("files", render::timestamp());
         let source = parse(&world);
         let game = Game::with_navigation(&world, &code, &tiles)?;
         drop(tiles);
@@ -1956,7 +1956,7 @@ impl Runtime {
         } else {
             "Preparing lighting"
         });
-        this.launch.end("world", player::timestamp());
+        this.launch.end("world", render::timestamp());
         this.begin()?;
         // A window keeps answering while its pipelines compile, and `frame`
         // finishes the renderer. A script counts frames, so it waits here, also
@@ -2094,7 +2094,7 @@ impl Runtime {
             Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
             // Only a game with a startup gate knows the loading phase.
             self.interface.as_deref().filter(|_| self.startup.is_some()),
-            player::Level {
+            render::Level {
                 base: self.base.clone(),
                 human: self.humans.clone(),
                 horse: self.horses.clone(),
@@ -2156,7 +2156,7 @@ impl Runtime {
         self.view = Some(next);
         self.held.insert(0);
         self.must_refresh = true;
-        self.launch.end("scene", player::timestamp());
+        self.launch.end("scene", render::timestamp());
         Ok(true)
     }
     /// Whether the pipelines are still compiling, so that nothing is playable.
@@ -2211,7 +2211,7 @@ impl Runtime {
             return self.complete(None);
         }
         if opening.draw(&self.game, interface.map(Value::to_string).as_deref())? {
-            self.launch.loading.get_or_insert_with(player::timestamp);
+            self.launch.loading.get_or_insert_with(render::timestamp);
         }
         Ok(false)
     }
@@ -2509,9 +2509,9 @@ impl Runtime {
                 // presentation thread.
                 match kind {
                     Loaded::Material { edge, file, .. } => {
-                        player::prepare_tile(&bytes, format, (edge < file).then_some(edge))
+                        render::prepare_tile(&bytes, format, (edge < file).then_some(edge))
                     }
-                    Loaded::Background => player::prepare_background(&bytes),
+                    Loaded::Background => render::prepare_background(&bytes),
                     Loaded::Page(_) => Ok(bytes),
                     Loaded::Virtual { .. } => unreachable!("virtual pages use load_virtual"),
                 }
@@ -2541,7 +2541,7 @@ impl Runtime {
         };
         if let Some(bytes) = cached {
             std::thread::spawn(move || {
-                let result = player::prepare_virtual_page(&bytes, mask, format);
+                let result = render::prepare_virtual_page(&bytes, mask, format);
                 let _ = tx.send((generation, kind, None, result));
             });
             return;
@@ -2550,7 +2550,7 @@ impl Runtime {
         std::thread::spawn(move || {
             let (raw, result) = match job.and_then(|(reader, name, pin)| reader.read(&name, &pin)) {
                 Ok(bytes) => {
-                    let prepared = player::prepare_virtual_page(&bytes, mask, format);
+                    let prepared = render::prepare_virtual_page(&bytes, mask, format);
                     let raw = prepared.is_ok().then_some(bytes);
                     (raw, prepared)
                 }
@@ -3124,7 +3124,7 @@ impl Runtime {
             arm["frame"] = json!(frame);
         }
         if !self.launch.done {
-            self.launch.presented(player::timestamp());
+            self.launch.presented(render::timestamp());
         }
         // The first successful draw starts the deadline. GPU initialization
         // and skipped presentations before that first frame don't consume it.

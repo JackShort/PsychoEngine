@@ -171,6 +171,7 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     crate::assets::check_rights(p)?;
     crate::levels::cook(p,root,dir)?;
     let mut c=p.clone();
+    crate::plugin::global_author_registry().cook_project(root,&mut c)?;
     c.game.native_extensions.clear();
     // A streamed world stamps its cells from prefabs while it runs.
     let stamped=p.game.play.as_ref().and_then(|v|v.levels.as_ref()?.cells.as_ref()?.stream.as_ref()).map(|s|s.stamps.iter().map(|v|v.prefab.clone()).collect::<Vec<_>>()).unwrap_or_default();
@@ -262,6 +263,11 @@ pub fn validate(p:&Project)->Result<()>{
     crate::assets::validate(p)?;
     if !p.ui.is_null(){crate::ui::validate(p)?;}
     let _=crate::source::records(p)?;
+    let mut plugin_issues=Vec::new();
+    crate::plugin::global_author_registry().validate_project(p,&mut plugin_issues);
+    if !plugin_issues.is_empty(){
+        return crate::error::fault("validation_failed","Fix the plugin configuration and retry",json!({"issues":plugin_issues}))
+    }
     if p.game.play.is_none()&&p.game.armies.is_empty()&&p.counts().players==0{
         crate::native_extensions::validate(p)?;
         crate::packages::cook::validate_documents(p)?;

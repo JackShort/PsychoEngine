@@ -324,7 +324,7 @@ pub(crate) fn scene_graph_actor_ids_for(sg:bool,entities:&[Entity])->std::collec
     }
     entities.iter().filter_map(|e|{
         let c=&e.components;
-        let include=c.driver.is_some()||c.body.is_some()||!c.extensions.is_empty()
+        let include=c.driver.is_some()||c.body.is_some()||!c.extensions.is_empty()||!c.plugin_data.is_empty()
             ||(sg&&(e.parent.is_some()||parents_with_children.contains(e.id.as_str())));
         include.then(||e.id.clone())
     }).collect()
@@ -425,6 +425,7 @@ pub struct Stage{
     pub walk:Result<Option<std::sync::Arc<crate::navigation::walk::Mesh>>>,
     pub level:Option<crate::levels::Context>,
     pub plugins:Result<crate::plugins::Plan>,
+    pub native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
     pub audio:crate::audio::Sources,
     pub sound_bank:Result<crate::audio::EventBank>,
     pub npc:Option<crate::npc::Plan>,
@@ -451,6 +452,9 @@ pub struct Stage{
 }
 impl Stage{
     pub fn from_project(p:&Project)->Self{
+        Self::from_project_with_plugins(p,std::sync::Arc::new(crate::plugin::global_sim_registry()))
+    }
+    pub fn from_project_with_plugins(p:&Project,native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>)->Self{
         let actor_ids=scene_graph_actor_ids(p);
         let mut actor_tags=BTreeMap::new();
         let actors=p.scene.entities.iter().filter_map(|e|{
@@ -471,7 +475,7 @@ impl Stage{
         let has_gpu=p.game.gpu.is_some();
         let gpu_materials=p.game.gpu.as_ref().map(|g|g.materials.iter().map(|m|m.id.clone()).collect()).unwrap_or_default();
         let gpu_passes=p.game.gpu.as_ref().map(|g|g.passes.iter().map(|p|p.id.clone()).collect()).unwrap_or_default();
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -592,6 +596,7 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")]pub level:Option<crate::levels::Active>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub plugins:BTreeMap<String,crate::plugins::Reply>,
     #[serde(default,skip_serializing_if="crate::plugins::simulation::Storage::is_empty")]pub extensions:crate::plugins::simulation::Storage,
+    #[serde(default,skip_serializing_if="crate::plugin::PluginStates::is_empty")]pub native_states:crate::plugin::PluginStates,
     #[serde(default,skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Storage>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub locks:Option<Locks>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub weather:Option<crate::climate::Weather>,
@@ -837,9 +842,23 @@ fn apply_visual_material(pose:&mut Presentation,c:&Change)->Result<()>{
 }
 impl Arcade{
     pub fn start(p:&Project,stage:&Stage,config:&Play)->Result<Self>{
+        Self::start_with_seed(p,stage,config,p.game.seed)
+    }
+    pub fn start_with_seed(p:&Project,stage:&Stage,config:&Play,seed:u32)->Result<Self>{
         config.validate()?;
+        stage.native_plugins.validate_enabled(p.game.plugin_configs.keys())?;
         if !config.physics.hit_regions.is_empty(){stage.animated_models.as_ref().map_err(Clone::clone)?;}
         let extensions=stage.plugins.as_ref().map_err(Clone::clone)?.initialize(p)?;
+        let mut native_states=crate::plugin::PluginStates::new();
+        if !p.game.plugin_configs.is_empty(){
+            for plugin in stage.native_plugins.iter(){
+                if let Some(plugin_config)=p.game.plugin_configs.get(plugin.id()){
+                    let ctx=crate::plugin::InitCtx{project:p,config:plugin_config,seed};
+                    let state=plugin.init(&ctx).map_err(|e|format!("plugin {}.init: {e}",plugin.id()))?;
+                    native_states.insert(plugin.id().to_owned(),state);
+                }
+            }
+        }
         let navigation=stage.walk.as_ref().map_err(Clone::clone)?.as_ref().map(|_|crate::navigation::walk::Agents::default());
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
             Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,
@@ -973,13 +992,103 @@ impl Arcade{
         }
         let previous_render_targets=render_targets.clone();
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
             ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
         game.record_emitter_trails(stage,0);
         Ok(game)
+    }
+    /// Direct read access to the first active compiled plugin providing a `WaterField`.
+    pub fn native_water_field<'a>(&'a self,stage:&'a Stage)->Option<&'a dyn crate::plugin::services::WaterField>{
+        for plugin in stage.native_plugins.iter(){
+            if let Some(state)=self.native_states.get_raw(plugin.id())
+                && let Some(field)=plugin.water_field(state)
+            {
+                return Some(field);
+            }
+        }
+        None
+    }
+    /// Run a compiled plugin phase (`pre_physics`, `animation`, or `post_physics`)
+    /// across all active native plugins in topological `PluginRegistry` order.
+    pub(crate) fn run_native_phase(&mut self,stage:&Stage,tick:u32,seed:u32,phase:crate::plugin::NativePhase)->Result<()>{
+        if self.native_states.is_empty(){return Ok(())}
+        let dt=1.0/crate::HZ as f32;
+        let (mut active,extra)=self.native_states.take_for_registry(&stage.native_plugins);
+        let mut result=Ok(());
+        for plugin in stage.native_plugins.iter(){
+            let id=plugin.id();
+            let Some(mut state)=active.remove(id) else{continue};
+            let mut ctx=crate::plugin::TickCtx{
+                tick,
+                dt,
+                seed,
+                stage,
+                physics:&mut self.physics,
+                poses:&mut self.poses,
+                other_states:&active,
+                registry:&stage.native_plugins,
+            };
+            let step_res=match phase{
+                crate::plugin::NativePhase::PrePhysics=>plugin.pre_physics(state.as_mut(),&mut ctx),
+                crate::plugin::NativePhase::Animation=>plugin.animation(state.as_mut(),&mut ctx),
+                crate::plugin::NativePhase::PostPhysics=>plugin.post_physics(state.as_mut(),&mut ctx),
+            };
+            active.insert(id,state);
+            if let Err(err)=step_res{
+                result=Err(format!("plugin {id}.{phase} at tick {tick}: {err}"));
+                break;
+            }
+        }
+        self.native_states.restore_from_registry(active,extra);
+        result
+    }
+    /// Execute a queued Psychoscript command on an active compiled plugin.
+    pub(crate) fn run_native_command(&mut self,stage:&Stage,tick:u32,seed:u32,plugin_id:&str,method:&str,args:&Value)->Result<Value>{
+        let plugin=stage.native_plugins.get(plugin_id).ok_or_else(||format!("unknown plugin {plugin_id}"))?;
+        let id=plugin.id();
+        if !self.native_states.contains(id){
+            return Err(format!("inactive plugin {plugin_id}"));
+        }
+        let schema=plugin.script_schema();
+        if let Some(desc)=schema.methods.iter().find(|m|m.name==method)
+            && desc.mode==Some(crate::plugin::ScriptMethodMode::Query)
+        {
+            return Err(format!("{plugin_id}.{method} is a query, not a command"));
+        }
+        let dt=1.0/crate::HZ as f32;
+        let (mut active,extra)=self.native_states.take_for_registry(&stage.native_plugins);
+        let mut state=active.remove(id).ok_or_else(||format!("inactive plugin {plugin_id}"))?;
+        let mut ctx=crate::plugin::TickCtx{
+            tick,
+            dt,
+            seed,
+            stage,
+            physics:&mut self.physics,
+            poses:&mut self.poses,
+            other_states:&active,
+            registry:&stage.native_plugins,
+        };
+        let res=plugin
+            .script_command(state.as_mut(),method,args,&mut ctx)
+            .map_err(|e|format!("{plugin_id}.{method}: {e}"));
+        active.insert(id,state);
+        self.native_states.restore_from_registry(active,extra);
+        res
+    }
+    pub(crate) fn check_carry_plugins(
+        extensions:&crate::plugins::simulation::Storage,
+        native_states:&crate::plugin::PluginStates,
+        carry:&crate::levels::Carry,
+    )->Result<()>{
+        for id in &carry.extensions{
+            if !native_states.contains(id) && !extensions.contains(id){
+                return Err(format!("inactive simulation extension {id}"));
+            }
+        }
+        Ok(())
     }
     /// Bend volumes follow their actors' final poses and ease one tick.
     pub(crate) fn advance_bends(&mut self){
@@ -1793,7 +1902,7 @@ impl State{
                 results+=report["returned"].as_u64().unwrap_or(1) as usize;
                 report
             }else if query["type"]=="water"{
-                let sample=water.sample(stage,&game.physics,tick,&query,game.water_provider(stage,tick-1,self.seed,&providers))?;
+                let sample=water.sample(stage,&game.physics,tick,&query,game.water_provider(stage,tick-1,self.seed,&providers),game.native_water_field(stage))?;
                 results+=usize::from(!sample.is_null());
                 sample
             }else if matches!(query["type"].as_str(),Some("bone"|"hitRegions")){
@@ -1868,6 +1977,9 @@ impl State{
         if !game.extensions.is_empty()&&!locks.has("physics"){
             game.systems_owned(stage,tick,self.seed,crate::plugins::simulation::Phase::PrePhysics,changed_mass,changed_motion)?;
         }
+        if !game.native_states.is_empty()&&!locks.has("physics"){
+            game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PrePhysics)?;
+        }
         if !game.physics.is_empty()&&!locks.has("physics"){
             game.step_bodies(stage,tick,self.seed,&locks,&providers)?;
             for(id,body)in game.physics.poses(){
@@ -1904,9 +2016,15 @@ impl State{
             if !game.extensions.is_empty() && stage.plugins.as_ref().is_ok_and(|p|p.animation_hooks()) {
                 game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::Animation)?;
             }
+            if !game.native_states.is_empty(){
+                game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::Animation)?;
+            }
         }
         if posed{
             game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
+        }
+        if !game.native_states.is_empty()&&!locks.has("physics"){
+            game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PostPhysics)?;
         }
         game.record_emitter_trails(stage,tick);
         game.advance_bends();

@@ -112,12 +112,12 @@ impl Graph {
                 b.operations_per_pixel
             ));
         }
-        let common = include_str!("../../../player/src/shaders/global.wgsl");
+        let common = include_str!("../../../render/src/shaders/global.wgsl");
         if !self.materials.is_empty() {
             use crate::extension_gpu::illumination::{NATIVE_LOCAL,NATIVE_SUN};
-            let trace = include_str!("../../../player/src/shaders/trace.wgsl");
+            let trace = include_str!("../../../render/src/shaders/trace.wgsl");
             let material =
-                self.apply_materials(include_str!("../../../player/src/shaders/main.wgsl"));
+                self.apply_materials(include_str!("../../../render/src/shaders/main.wgsl"));
             compile(&[common, NATIVE_LOCAL, NATIVE_SUN, trace, &material].join("\n"))?;
         }
         for (i, p) in self.passes.iter().enumerate() {

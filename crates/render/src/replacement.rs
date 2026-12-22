@@ -140,6 +140,7 @@ impl Renderer {
                 self.frame.uses_lens(),
             );
             self.extensions.targets_changed();
+            self.resize_native_plugins();
         } else {
             if let Some((select, dust)) = staged_targets {
                 self.targets.select = select;

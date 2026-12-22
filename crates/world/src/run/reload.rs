@@ -50,6 +50,7 @@ fn topology(p:&Project)->String{
         Some((&e.id,&e.parent,&c.transform,&c.body,&c.collider,bindings))
     }).collect();
     let base=fingerprint(&(&p.game.id,&p.game.scene,&p.game.terrain,p.game.environment.water_y,p.game.play.as_ref().map(|c|(&c.physics,&c.levels,&c.plugins)),p.game.tick_limit,actors,crate::levels::layout_signature(p)));
+    let base=if !p.game.plugin_configs.is_empty(){fingerprint(&(base,"plugin-configs.v1",&p.game.plugin_configs))}else{base};
     crate::plugins::simulation::bind(p,base)
 }
 impl Run{
@@ -172,7 +173,7 @@ impl Run{
             }
         }
         let effective=Arc::new(effective);
-        let (fresh_initial,next_nav)=crate::levels::start(&effective,self.initial.seed,self.initial.player,None)?;
+        let (fresh_initial,next_nav)=crate::levels::start_with_plugins(&effective,self.initial.seed,self.initial.player,None,self.native_plugins.clone())?;
         let mut candidate=self.state.clone();
         if let (Some(cur_play),Some(fresh_play))=(candidate.play.as_mut(),fresh_initial.play.as_ref()){
             if effective.game.environment!=self.template.game.environment{

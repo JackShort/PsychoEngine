@@ -196,7 +196,7 @@ pub fn catalog() -> serde_json::Value {
 }
 /// Only compile the streamed vertex path in projects that declare it.
 pub fn link(src:String)->String {
-    src.replace("/*OE_STREAM_FUNCTIONS*/",include_str!("../../../player/src/shaders/deformation.wgsl"))
+    src.replace("/*OE_STREAM_FUNCTIONS*/",include_str!("../../../render/src/shaders/deformation.wgsl"))
         .replace("/*OE_STREAM_MORPH*/",r#"
             if (refs&0x80000000u)!=0u {row=model_deltas[oe_stream_head(refs)+3u]>>8u;}"#)
         .replace("/*OE_STREAM_VISUAL*/",r#"

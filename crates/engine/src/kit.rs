@@ -77,6 +77,15 @@ fn manifest(v: &Value) -> Result<()> {
     ] {
         ensure!(v.get(key).is_none(), "unsupported kit extension {key}");
     }
+    let required_plugins = strings(v, "requiresPlugins")?;
+    ensure!(
+        required_plugins.len() <= 32,
+        "kit {name} requires too many plugins"
+    );
+    for plugin_id in required_plugins {
+        id(plugin_id)
+            .with_context(|| format!("invalid required plugin ID {plugin_id:?} in kit {name}"))?;
+    }
     if let Some(src) = v.get("filter") {
         ensure!(
             src.is_string() && src.as_str().unwrap().len() < 16 * 1024,
@@ -175,12 +184,36 @@ fn visit<'a>(
     done.insert(k);
     Ok(())
 }
+fn check_required_plugins(p: &Project, v: &Value) -> Result<()> {
+    let required = strings(v, "requiresPlugins")?;
+    if required.is_empty() {
+        return Ok(());
+    }
+    let name = v.text("id")?;
+    let sim = world::plugin::global_sim_registry();
+    let author = crate::plugin::global_author_registry();
+    for plugin_id in required {
+        id(plugin_id)
+            .with_context(|| format!("invalid required plugin ID {plugin_id:?} in kit {name}"))?;
+        let compiled = sim.get(plugin_id).is_some() || author.contains(plugin_id);
+        ensure!(
+            compiled,
+            "kit {name} requires compiled plugin {plugin_id:?}, which is not linked into this engine build"
+        );
+        ensure!(
+            crate::plugin::is_plugin_enabled(p, plugin_id),
+            "kit {name} requires plugin {plugin_id:?} to be enabled in game.pluginConfigs before applying the kit"
+        );
+    }
+    Ok(())
+}
 pub fn validate(p: &Project) -> Result<()> {
     ensure!(p.kits.len() <= 128, "kit budget exceeded");
     let mut picked = BTreeSet::new();
     let mut declared = BTreeMap::new();
     for (k, v) in &p.kits {
         manifest(v)?;
+        check_required_plugins(p, v)?;
         content::verify(p, v)?;
         ensure!(k == v.text("id")?, "kit ID mismatch");
         visit(p, k, &mut BTreeSet::new(), &mut picked)?;
@@ -326,6 +359,7 @@ pub fn edit(root: &Path, p: &mut Project, op: &str, a: &Value) -> Result<Value> 
     resolve::install(p, v, a.get("dependencies"))
 }
 fn install(p: &mut Project, v: Value) -> Result<Value> {
+    check_required_plugins(p, &v)?;
     let digest = world::fingerprint(&v);
     let key = v.text("id")?.to_string();
     let ver = v.text("version")?.to_string();
@@ -388,7 +422,7 @@ fn install(p: &mut Project, v: Value) -> Result<Value> {
 }
 pub fn inspect(p: &Project, op: &str, a: &Value) -> Result<Value> {
     if op == "kit.list" {
-        let list=p.kits.iter().map(|(k,v)|json!({"id":k,"version":v["version"],"targets":v["targets"],"components":v["components"],"permissions":v["permissions"],"requires":v["requires"],
+        let list=p.kits.iter().map(|(k,v)|json!({"id":k,"version":v["version"],"targets":v["targets"],"components":v["components"],"permissions":v["permissions"],"requires":v["requires"],"requiresPlugins":v["requiresPlugins"],
             "generators":v["generators"].as_object().map(|m|m.keys().collect::<Vec<_>>()),
             "libraries":v["sdk"]["libraries"].as_object().map(|m|m.keys().collect::<Vec<_>>()),
             "behaviors":v["sdk"]["behaviors"].as_object().map(|m|m.keys().collect::<Vec<_>>()),"digest":world::fingerprint(v)})).collect::<Vec<_>>();
@@ -444,6 +478,71 @@ mod tests {
             let result = project::play(&p, &code, &later)?;
             assert_eq!(result["receipts"][0]["accepted"], true);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn kit_requires_plugins_rejects_legacy_plugin_key_and_missing_plugins() -> Result<()> {
+        let root = Path::new(".");
+        let mut p = project::template("blank")?;
+
+        let legacy = json!({
+            "id": "legacy.bad",
+            "version": "1.0.0",
+            "engineApi": world::ENGINE_API,
+            "license": "MIT",
+            "targets": ["headless", "web"],
+            "permissions": ["scene.read"],
+            "plugin": {}
+        });
+        assert!(
+            edit(root, &mut p, "kit.apply", &json!({"manifest": legacy}))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported kit extension plugin")
+        );
+
+        let missing = json!({
+            "id": "needs.ocean",
+            "version": "1.0.0",
+            "engineApi": world::ENGINE_API,
+            "license": "MIT",
+            "targets": ["headless", "web"],
+            "permissions": ["scene.read"],
+            "requiresPlugins": ["not_compiled_ocean"]
+        });
+        let err = edit(root, &mut p, "kit.apply", &json!({"manifest": missing}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not_compiled_ocean") && err.contains("not linked"), "{err}");
+
+        struct KitSeamPlugin;
+        impl crate::plugin::AuthorPlugin for KitSeamPlugin {
+            fn id(&self) -> world::plugin::PluginId {
+                "kitseamtest"
+            }
+        }
+        crate::plugin::register_global_author_plugin(KitSeamPlugin);
+
+        let compiled = json!({
+            "id": "needs.seam",
+            "version": "1.0.0",
+            "engineApi": world::ENGINE_API,
+            "license": "MIT",
+            "targets": ["headless", "web"],
+            "permissions": ["scene.read"],
+            "requiresPlugins": ["kitseamtest"]
+        });
+        let err = edit(root, &mut p, "kit.apply", &json!({"manifest": compiled}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("kitseamtest") && err.contains("pluginConfigs"), "{err}");
+
+        p.game
+            .plugin_configs
+            .insert("kitseamtest".into(), json!({}));
+        let receipt = edit(root, &mut p, "kit.apply", &json!({"manifest": compiled}))?;
+        assert_eq!(receipt["id"], "needs.seam");
         Ok(())
     }
 }

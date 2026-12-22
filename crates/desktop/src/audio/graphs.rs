@@ -3,7 +3,7 @@
 //! continuous graphs run in one Rust sound bank on the output callback.
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
 use super::mixer::{Decoded, Library, Meta, Mixer, Sustained, bus_index, clamp, spatial, vector};
-use player::SoundBank;
+use render::SoundBank;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},

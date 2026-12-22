@@ -12,7 +12,7 @@ use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
-use player::input::{Moment, Motion, Order, PlayerInput, Sample};
+use render::input::{Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};

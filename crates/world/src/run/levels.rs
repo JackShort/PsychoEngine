@@ -11,6 +11,11 @@ pub(super) fn matching_navigation(
     let Some(active) = state.play.as_ref().and_then(|g| g.level.as_ref()) else {
         return Ok(None);
     };
+    let plugins = base
+        .stage
+        .as_ref()
+        .map(|s| s.native_plugins.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(crate::plugin::global_sim_registry()));
     if let Some(live) = &active.stream {
         let region = base
             .stage
@@ -21,7 +26,11 @@ pub(super) fn matching_navigation(
         if region.key == live.key() {
             return Ok(None);
         }
-        return Ok(Some(levels::stream::Region::build(&region.world, live, None)?.1));
+        let mut nav = levels::stream::Region::build(&region.world, live, None)?.1;
+        if let Some(stage) = nav.stage.as_mut() {
+            std::sync::Arc::make_mut(stage).native_plugins = plugins;
+        }
+        return Ok(Some(nav));
     }
     if base
         .stage
@@ -31,7 +40,7 @@ pub(super) fn matching_navigation(
     {
         return Ok(None);
     }
-    Ok(Some(levels::scoped(p, &active.id)?.1))
+    Ok(Some(levels::scoped_with_plugins(p, &active.id, plugins)?.1))
 }
 
 impl Run {
@@ -153,7 +162,13 @@ impl Run {
         if self.loading.as_ref().is_some_and(|l| l.id() == target) {
             return;
         }
-        self.loading = Some(Loader::begin(&self.template, target, self.stream_world()));
+        self.loading = Some(Loader::begin_with_plugins(
+            &self.template,
+            target,
+            self.stream_world(),
+            self.native_plugins.clone(),
+            self.state.seed,
+        ));
     }
     pub(super) fn step_level(&mut self, next: u32) -> Result<Step> {
         let commands = self.inputs.get(&next).map(Vec::as_slice).unwrap_or(&[]);
@@ -193,7 +208,15 @@ impl Run {
             Some(
                 loader
                     .map_or_else(
-                        || levels::load_with(&self.template, to, self.stream_world().as_ref()),
+                        || {
+                            levels::load_with_plugins(
+                                &self.template,
+                                to,
+                                self.stream_world().as_ref(),
+                                self.native_plugins.clone(),
+                                self.state.seed,
+                            )
+                        },
                         |task| task.finish(&self.template),
                     )
                     .and_then(|(mut game, nav)| {

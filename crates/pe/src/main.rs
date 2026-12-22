@@ -83,7 +83,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         ensure!(raw[1..].iter().all(|s|matches!(s.as_str(),"--pretty"|"--json")),"use pe api [--pretty]");
         *pretty=raw.iter().any(|s|s=="--pretty");
         return Ok(Some(json!({"schema":&*registry::DIGEST,"engine":engine::VERSION,
-            "commands":registry::COMMANDS.iter().map(registry::Command::describe).collect::<Vec<_>>(),
+            "commands":registry::all_commands().iter().map(registry::Command::describe).collect::<Vec<_>>(),
             "declarations":registry::types(),"topics":registry::guide("start")?["sections"],"playerCache":pack::WIRE_FORMAT})))
     }
     if raw.first().is_some_and(|x|x=="cache"){
@@ -304,7 +304,15 @@ fn keep_output_from_workers(){
     }
 }
 
+/// Register all compiled-in Tier 1 plugins (`SimPlugin`, `AuthorPlugin`, etc.)
+/// once at CLI startup before command discovery or dispatch.
+fn register_plugins(){
+    // Compiled plugin crates (e.g., Phase 2 `pe-ocean`) register their
+    // `world::plugin::SimPlugin` and `engine::plugin::AuthorPlugin` here.
+}
+
 fn main(){
+    register_plugins();
     #[cfg(windows)]
     keep_output_from_workers();
     jobs::enable_cli_workers();

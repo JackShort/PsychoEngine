@@ -374,6 +374,24 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 if !self.out["level"].is_object(){return Err("transition requires a level request in value".into())}
                 json!({"requested":true})
             }
+            Some("nativePlugin")=>{
+                fn default_args()->Value{json!({})}
+                #[derive(Deserialize)]
+                #[serde(tag="type",rename_all="camelCase",deny_unknown_fields)]
+                enum NativeCmd{
+                    NativePlugin{
+                        plugin:String,
+                        method:String,
+                        #[serde(default="default_args")]
+                        args:Value,
+                    }
+                }
+                let NativeCmd::NativePlugin{plugin,method,args}=value(query)?;
+                if self.module(owner).is_some_and(|m|!m.plugins.contains(&plugin)){
+                    return Err(format!("undeclared plugin {plugin}"))
+                }
+                self.game.run_native_command(self.stage,self.tick,self.seed,&plugin,&method,&args)?
+            },
             Some("extension")=>{
                 let crate::plugins::simulation::script::Request::Extension{plugin,method,args}=value(query)?;
                 if self.module(owner).is_some_and(|m|!m.plugins.contains(&plugin)){
@@ -409,13 +427,14 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 self.visits+=report["rays"].as_u64().unwrap_or(0) as usize;
                 report
             },
-            Some("water")=>self.water.sample(self.stage,&self.game.physics,self.tick,query,self.game.water_provider(self.stage,self.tick.saturating_sub(1),self.seed,&self.providers))?,
+            Some("water")=>self.water.sample(self.stage,&self.game.physics,self.tick,query,self.game.water_provider(self.stage,self.tick.saturating_sub(1),self.seed,&self.providers),self.game.native_water_field(self.stage))?,
             Some("terrain")=>{
                 let [x,z]=coord("point")?;let t=&self.stage.terrain;
                 let provider=self.game.water_provider(self.stage,self.tick.saturating_sub(1),self.seed,&self.providers);
-                let height=if provider.is_some()||t.hydrology.is_some(){
+                let native=self.game.native_water_field(self.stage);
+                let height=if provider.is_some()||native.is_some()||t.hydrology.is_some(){
                     let (water,time)=self.water.field(self.stage,&self.game.physics,self.tick);
-                    water.resolve(glam::vec3(x,self.stage.water_y,z),time,None,provider)?.map(|s|s.height)
+                    water.resolve(glam::vec3(x,self.stage.water_y,z),time,None,provider,native)?.map(|s|s.height)
                 }else{Some(self.stage.water_y)};
                 json!({"height":t.height(x,z),"normal":t.normal(x,z).to_array(),"road":t.road(x,z),"water":height})
             }

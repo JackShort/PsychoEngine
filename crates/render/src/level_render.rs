@@ -9,6 +9,7 @@ pub struct PreparedLevel {
     dimensions: [u32; 4],
     steady: Persistent,
     extensions:extensions::Runtime,
+    native_plugins: Vec<Box<dyn crate::plugin::RenderPluginInstance>>,
     bind: SteadyBindings,
     detail_program: bool,
     rtt_program: bool,
@@ -91,8 +92,18 @@ impl Renderer {
         let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
         let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
         let extensions=extensions::Runtime::new(d,q,project,t,p,&steady)?;
+        let gpu_ctx = crate::plugin::GpuCtx {
+            device: d,
+            queue: q,
+            hdr_format: HDR,
+            depth_format: DEPTH,
+            extent: [t.color.width, t.color.height],
+        };
+        let native_plugins = crate::plugin::global_render_registry()
+            .instantiate_active(&gpu_ctx, project)?;
         Ok(PreparedLevel {
             extensions,
+            native_plugins,
             id: project.scene.scene.clone(),
             dimensions: t.dimensions(),
             steady,
@@ -168,6 +179,7 @@ impl Renderer {
             return Err(err("staged level no longer matches the current frame"));
         }
         self.extensions=level.extensions;
+        self.native_plugins = level.native_plugins;
         self.steady = level.steady;
         self.rtt_slots = Default::default();
         self.bind = if level.detail_program == self.program.detail && level.rtt_program == self.program.rtt {

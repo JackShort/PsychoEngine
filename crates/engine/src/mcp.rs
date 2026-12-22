@@ -106,7 +106,7 @@ fn may_change_resources(tool: &str, op: &str) -> bool {
     let command = if tool == "call" {
         registry::get(op).ok()
     } else {
-        registry::COMMANDS.iter().find(|c| name(c) == tool)
+        registry::all_commands().into_iter().find(|c| name(c) == tool)
     };
     !command.is_some_and(|c| matches!(c.effect, "read" | "catalog" | "preference"))
 }
@@ -116,6 +116,7 @@ impl Bridge {
             || self.domains.iter().any(|domain| {
                 domain == "*"
                     || domain == c.name
+                    || c.domain() == domain.as_str()
                     || c.name.split('.').next() == Some(domain.as_str())
             })
     }
@@ -155,7 +156,7 @@ impl Bridge {
         }
         let mut packages = vec![];
         if let Some(sid) = &id
-            && (active.contains("plugin") || self.fixed(registry::get("plugin.cook")?))
+            && (active.contains("plugin") || self.fixed(&registry::get("plugin.cook")?))
         {
             let catalog = self
                 .client
@@ -177,8 +178,8 @@ impl Bridge {
     }
     pub fn list(&self) -> Vec<Value> {
         let mut out = Vec::new();
-        for c in registry::COMMANDS.iter().filter(|c| self.direct(c)) {
-            let mut tool = json!({"name":name(c),"description":c.summary,"inputSchema":c.input(),
+        for c in registry::all_commands().into_iter().filter(|c| self.direct(c)) {
+            let mut tool = json!({"name":name(&c),"description":c.summary,"inputSchema":c.input(),
                 "annotations":{"readOnlyHint":matches!(c.effect,"read"|"catalog"|"preview"),"destructiveHint":matches!(c.effect,"edit"|"checkout"|"cancel"|"close"),
                     "idempotentHint":!matches!(c.effect,"program"|"wait"),"openWorldHint":matches!(c.effect,"acquire"|"catalog"|"program")||matches!(c.name,"native.run"|"native.verify"|"native.bake")}});
             if self.output {
@@ -256,12 +257,12 @@ impl Bridge {
             }
             return self.client.call(op, data);
         }
-        let c = registry::COMMANDS
-            .iter()
+        let c = registry::all_commands()
+            .into_iter()
             .find(|c| self.direct(c) && name(c) == tool)
             .ok_or_else(|| anyhow::anyhow!("unknown tool"))?;
         ensure!(
-            self.fixed(c) || self.active.as_deref() == args.opt("session"),
+            self.fixed(&c) || self.active.as_deref() == args.opt("session"),
             "schema loaded for a different session. Attach or call by registry name"
         );
         self.client.call(c.name, args)
@@ -271,7 +272,7 @@ impl Bridge {
         ensure!(
             tool == "call"
                 || self.packages.iter().any(|r| r["mcp"] == tool)
-                || registry::COMMANDS
+                || registry::all_commands()
                     .iter()
                     .any(|c| self.direct(c) && name(c) == tool),
             "unknown tool"

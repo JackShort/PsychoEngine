@@ -340,7 +340,7 @@ impl Arcade {
                 if level.pending.is_some() {
                     return Err("a transition is already pending".into());
                 }
-                match self.extensions.check_carry(&request.carry).and_then(|()|request.check(context, tick, limit)) {
+                match Arcade::check_carry_plugins(&self.extensions, &self.native_states, &request.carry).and_then(|()|request.check(context, tick, limit)) {
                     Ok(at) => {
                         step.events.push(Event::new(
                             tick,
@@ -386,11 +386,15 @@ pub fn presentation(p:&Project,id:&str)->Result<Project>{
     let c=config(p).ok_or("project has no levels")?;
     Layout::new(p,c)?.presentation(p,c,id)
 }
-pub(crate) fn scoped(p: &Project, id: &str) -> Result<(Project, Navigation)> {
+pub(crate) fn scoped_with_plugins(
+    p: &Project,
+    id: &str,
+    plugins: Arc<crate::plugin::PluginRegistry>,
+) -> Result<(Project, Navigation)> {
     let config = config(p).ok_or("project has no levels")?;
     let layout = Layout::new(p, config)?;
     let active = layout.project(p, config, id)?;
-    let mut nav = Navigation::cook(&active);
+    let mut nav = Navigation::cook_with_plugins(&active, plugins);
     let stage = nav
         .stage
         .as_mut()
@@ -398,8 +402,18 @@ pub(crate) fn scoped(p: &Project, id: &str) -> Result<(Project, Navigation)> {
     Arc::make_mut(stage).level = Some(layout.context(p, config, id)?);
     Ok((active, nav))
 }
+#[cfg(test)]
 pub(crate) fn start(
     p: &Arc<Project>, seed: u32, seat: u8, source: Option<Arc<stream::World>>,
+) -> Result<(State, Navigation)> {
+    start_with_plugins(p, seed, seat, source, Arc::new(crate::plugin::global_sim_registry()))
+}
+pub(crate) fn start_with_plugins(
+    p: &Arc<Project>,
+    seed: u32,
+    seat: u8,
+    source: Option<Arc<stream::World>>,
+    plugins: Arc<crate::plugin::PluginRegistry>,
 ) -> Result<(State, Navigation)> {
     if stream::enabled(p) {
         let c = config(p).unwrap();
@@ -409,18 +423,21 @@ pub(crate) fn start(
             Some(w) if Arc::ptr_eq(&w.project, p) => w,
             _ => Arc::new(stream::World::new(p.clone())?),
         };
-        let (active, nav, live) = stream::region::open_in(&world, &c.initial)?;
+        let (active, mut nav, live) = stream::region::open_in(&world, &c.initial)?;
+        if let Some(stage) = nav.stage.as_mut() {
+            Arc::make_mut(stage).native_plugins = plugins;
+        }
         let mut state = State::start(&active, &nav, seed, seat)?;
         let level = state.play.as_mut().and_then(|g| g.level.as_mut()).ok_or("missing streamed level")?;
         level.stream = Some(live);
         return Ok((state, nav));
     }
     if let Some(c) = config(p) {
-        let (active, nav) = scoped(p, &c.initial)?;
+        let (active, nav) = scoped_with_plugins(p, &c.initial, plugins)?;
         let state = State::start(&active, &nav, seed, seat)?;
         Ok((state, nav))
     } else {
-        let nav = Navigation::cook(p);
+        let nav = Navigation::cook_with_plugins(p, plugins);
         let state = State::start(p, &nav, seed, seat)?;
         Ok((state, nav))
     }
@@ -434,19 +451,39 @@ pub(crate) fn load(p: &Project, id: &str) -> Result<(Arcade, Navigation)> {
 pub(crate) fn load_with(
     p: &Project, id: &str, source: Option<&Arc<stream::World>>,
 ) -> Result<(Arcade, Navigation)> {
+    load_with_plugins(
+        p,
+        id,
+        source,
+        Arc::new(crate::plugin::global_sim_registry()),
+        p.game.seed,
+    )
+}
+
+pub(crate) fn load_with_plugins(
+    p: &Project,
+    id: &str,
+    source: Option<&Arc<stream::World>>,
+    plugins: Arc<crate::plugin::PluginRegistry>,
+    seed: u32,
+) -> Result<(Arcade, Navigation)> {
     if stream::enabled(p) {
-        let (active, nav, live) = match source {
+        let (active, mut nav, live) = match source {
             Some(w) if std::ptr::eq(w.project.as_ref(), p) => stream::region::open_in(w, id)?,
             _ => stream::region::open(p, id)?,
         };
-        return stream::region::arcade(&active, nav, live);
+        if let Some(stage) = nav.stage.as_mut() {
+            Arc::make_mut(stage).native_plugins = plugins;
+        }
+        return stream::region::arcade_with_seed(&active, nav, live, seed);
     }
-    let (active, nav) = scoped(p, id)?;
+    let (active, nav) = scoped_with_plugins(p, id, plugins)?;
     let stage = nav.stage.as_deref().ok_or("missing level stage")?;
-    let game = Arcade::start(
+    let game = Arcade::start_with_seed(
         &active,
         stage,
         active.game.play.as_ref().ok_or("missing play contract")?,
+        seed,
     )?;
     Ok((game, nav))
 }

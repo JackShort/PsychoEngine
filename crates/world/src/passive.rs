@@ -25,6 +25,7 @@ impl State {
         }
         if !locks.has("physics") {
             game.systems(stage, tick, self.seed, Phase::PrePhysics)?;
+            game.run_native_phase(stage, tick, self.seed, crate::plugin::NativePhase::PrePhysics)?;
         }
         game.previous.clone_from(&game.poses);
         game.joint_layers.advance(&locks);
@@ -53,9 +54,11 @@ impl State {
                 .timelines
                 .locomote(&mut game, &stage.terrain, tick, &locks)?;
             game.systems(stage, tick, self.seed, Phase::Animation)?;
+            game.run_native_phase(stage, tick, self.seed, crate::plugin::NativePhase::Animation)?;
         }
         if !locks.has("physics") {
             game.systems(stage, tick, self.seed, Phase::PostPhysics)?;
+            game.run_native_phase(stage, tick, self.seed, crate::plugin::NativePhase::PostPhysics)?;
         }
         game.record_emitter_trails(stage, tick);
         game.advance_bends();

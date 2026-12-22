@@ -99,6 +99,7 @@ impl Renderer{
         if sizes[0]!=self.targets.dimensions(){
             self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.frame.uses_lens());
             self.extensions.targets_changed();
+            self.resize_native_plugins();
             self.generation=0;
             self.viewmodel_clip=None;
         }
@@ -222,6 +223,7 @@ impl Renderer{
             }
             let mut journal=Journal::default();
             self.enter(sub,&mut f);
+            self.prepare_native_plugins(game,camera.seconds,0.,game.run.state.tick,alpha,reset,shared.cut,false);
             self.record(&mut commands,shared.history,Some(display),shared.cluster_depth,&mut journal,n+1);
             self.enter(sub,&mut f);
             sub.frame=f;sub.generation+=1;

@@ -43,12 +43,13 @@ impl<'a> Queries<'a> {
         tick: u32,
         query: &Value,
         provider: Option<crate::plugins::simulation::providers::Water<'_>>,
+        native: Option<&dyn crate::plugin::services::WaterField>,
     ) -> Result<Value> {
         let Request::Water { point } =
             crate::parse_json_value(query).map_err(|e| format!("water request: {e}"))?;
         validate_point(point)?;
         let (field, seconds) = self.field(stage, physics, tick);
-        serde_json::to_value(field.sample_with(point, seconds, provider)?)
+        serde_json::to_value(field.sample_with_native(point, seconds, provider, native)?)
             .map_err(|e| e.to_string())
     }
 }

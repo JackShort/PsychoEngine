@@ -1,0 +1,1217 @@
+//! Authoring-side Tier 1 compiled plugin contract and dynamic command/schema registries.
+//!
+//! Compiled plugin crates implement [`AuthorPlugin`] alongside their runtime [`world::plugin::SimPlugin`]
+//! and register once at CLI startup (`pe`). Dynamic commands, component schemas, project validation,
+//! and cooking integrate directly into the shared operation registry, MCP bridge, Psychoscript
+//! declarations, and transactional store without secondary VMs or ABI marshalling.
+use crate::{
+    error::fault,
+    registry::Command,
+    service::{GRANTS, Service},
+    store::{Db, Session},
+};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+    sync::{Arc, OnceLock, RwLock},
+};
+use world::{Project, Run, plugin::PluginId};
+
+/// Handler signature for a dynamically registered authoring command.
+pub type CommandHandler = Arc<dyn Fn(&AuthorCtx<'_>, &Value) -> Result<Value> + Send + Sync>;
+
+/// Authoring execution context passed to compiled [`AuthorPlugin`] command handlers.
+///
+/// Wraps the active [`Service`] and optional session (`Db` + `Session`) and exposes
+/// clean transactional helpers so plugin handlers never need private engine internals.
+pub struct AuthorCtx<'a> {
+    pub service: &'a Service,
+    pub session: Option<(&'a Db, &'a Session)>,
+}
+
+impl<'a> AuthorCtx<'a> {
+    pub fn new(service: &'a Service, session: Option<(&'a Db, &'a Session)>) -> Self {
+        Self { service, session }
+    }
+
+    pub fn service(&self) -> &'a Service {
+        self.service
+    }
+
+    pub fn active_session(&self) -> Result<(&'a Db, &'a Session)> {
+        self.session.ok_or_else(|| {
+            crate::error::Fault(json!({
+                "code": "session_required",
+                "message": "This command requires an active session"
+            }))
+            .into()
+        })
+    }
+
+    pub fn db(&self) -> Result<&'a Db> {
+        Ok(self.active_session()?.0)
+    }
+
+    pub fn session(&self) -> Result<&'a Session> {
+        Ok(self.active_session()?.1)
+    }
+
+    pub fn root(&self) -> Result<&'a Path> {
+        Ok(self.db()?.root.as_path())
+    }
+
+    pub fn head(&self) -> Result<&'a str> {
+        Ok(self.session()?.head.as_str())
+    }
+
+    /// Read an immutable project snapshot at `revision` (or the current session branch head).
+    pub fn read_project(&self, revision: Option<&str>) -> Result<(String, Project)> {
+        let (db, s) = self.active_session()?;
+        let rev = revision.unwrap_or(&s.head).to_string();
+        let project = crate::store::read(&db.sql, &rev)?;
+        Ok((rev, project))
+    }
+
+    /// Apply a transactional, validated, idempotent project edit against the session branch head.
+    pub fn edit(
+        &self,
+        op: &str,
+        args: &Value,
+        apply: impl FnOnce(&mut Project) -> Result<Value>,
+    ) -> Result<Value> {
+        let (db, s) = self.active_session()?;
+        db.edit(s, op, args, apply)
+    }
+
+    /// Replay a committed run in read-only mode for inspection (requires the `execute` grant).
+    pub fn inspect_run(&self, run_id: &str) -> Result<(String, Run)> {
+        let (db, s) = self.active_session()?;
+        s.require("execute")?;
+        crate::runner::read_only_take(db, s, run_id)
+    }
+
+    /// Resolve a target revision from `build` or `revision` arguments (falling back to session head).
+    pub fn resolve_revision(&self, args: &Value) -> Result<String> {
+        let (db, s) = self.active_session()?;
+        crate::runner::resolve(db, s, args)
+    }
+
+    /// Invoke another registered operation through the same [`Service`] capability ceiling.
+    pub fn call(&self, op: &str, args: Value) -> Result<Value> {
+        self.service.call(op, args)
+    }
+}
+
+/// Metadata and handler definition for a dynamically registered plugin authoring command.
+#[derive(Clone)]
+pub struct CommandDef {
+    pub name: &'static str,
+    pub domain: &'static str,
+    pub grant: &'static str,
+    pub effect: &'static str,
+    pub signature: &'static str,
+    pub result: &'static str,
+    pub summary: &'static str,
+    pub handler: CommandHandler,
+}
+
+impl fmt::Debug for CommandDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandDef")
+            .field("name", &self.name)
+            .field("domain", &self.domain)
+            .field("grant", &self.grant)
+            .field("effect", &self.effect)
+            .field("signature", &self.signature)
+            .field("result", &self.result)
+            .field("summary", &self.summary)
+            .finish()
+    }
+}
+
+impl CommandDef {
+    pub fn as_command(&self) -> Command {
+        Command {
+            name: self.name,
+            domain: self.domain,
+            grant: self.grant,
+            effect: self.effect,
+            signature: self.signature,
+            result: self.result,
+            summary: self.summary,
+        }
+    }
+}
+
+/// Metadata and JSON Schema definition for a plugin-contributed component schema.
+#[derive(Clone, Debug)]
+pub struct SchemaDef {
+    pub name: &'static str,
+    pub plugin: PluginId,
+    pub summary: &'static str,
+    pub schema: Value,
+}
+
+impl SchemaDef {
+    /// Format as a `schema.describe` response matching built-in component schemas.
+    pub fn describe(&self) -> Value {
+        json!({
+            "name": self.name,
+            "version": 1,
+            "class": "plugin",
+            "plugin": self.plugin,
+            "grant": "stage",
+            "summary": self.summary,
+            "schema": self.schema,
+        })
+    }
+
+    /// Format as a `topics::describe` / `search` component topic entry.
+    pub fn topic_entry(&self) -> Value {
+        json!({
+            "name": format!("component.{}", self.name),
+            "kind": "component",
+            "summary": self.summary,
+            "version": 1,
+            "targets": ["cli", "mcp", "psychoscript"],
+            "inputSchema": self.schema,
+            "class": "plugin",
+            "plugin": self.plugin,
+            "defaults": Value::Null,
+            "rules": [],
+        })
+    }
+}
+
+/// Dynamic registry of plugin-contributed authoring commands.
+#[derive(Default, Clone, Debug)]
+pub struct CommandRegistry {
+    commands: BTreeMap<String, CommandDef>,
+}
+
+impl CommandRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, cmd: CommandDef) -> Result<()> {
+        ensure!(!cmd.name.is_empty(), "plugin command name cannot be empty");
+        ensure!(
+            cmd.name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+                && !cmd.name.starts_with('.')
+                && !cmd.name.ends_with('.')
+                && !cmd.name.contains(".."),
+            "invalid plugin command name {:?}",
+            cmd.name
+        );
+        ensure!(
+            !cmd.domain.is_empty() && world::valid_id(cmd.domain),
+            "invalid plugin command domain {:?} for {}",
+            cmd.domain,
+            cmd.name
+        );
+        ensure!(
+            cmd.grant.is_empty() || GRANTS.contains(&cmd.grant),
+            "unknown grant {:?} on plugin command {}",
+            cmd.grant,
+            cmd.name
+        );
+        ensure!(
+            !cmd.effect.is_empty(),
+            "plugin command {} must specify an effect",
+            cmd.name
+        );
+        ensure!(
+            !matches!(cmd.effect, "edit" | "preview" | "run" | "live") || !cmd.grant.is_empty(),
+            "plugin command {} with effect {:?} requires a non-empty grant",
+            cmd.name,
+            cmd.effect
+        );
+        ensure!(
+            !cmd.summary.trim().is_empty(),
+            "plugin command {} must provide a non-empty summary",
+            cmd.name
+        );
+
+        let mcp_name = cmd.name.replace('.', "_");
+        for builtin in crate::registry::COMMANDS {
+            ensure!(
+                builtin.name != cmd.name,
+                "plugin command {} collides with built-in command",
+                cmd.name
+            );
+            ensure!(
+                builtin.name.replace('.', "_") != mcp_name,
+                "plugin command {} collides with built-in MCP tool {}",
+                cmd.name,
+                mcp_name
+            );
+        }
+        ensure!(
+            !self.commands.contains_key(cmd.name),
+            "duplicate plugin command registration: {}",
+            cmd.name
+        );
+        for existing in self.commands.values() {
+            ensure!(
+                existing.name.replace('.', "_") != mcp_name,
+                "plugin command {} collides with MCP tool name of {}",
+                cmd.name,
+                existing.name
+            );
+        }
+
+        self.commands.insert(cmd.name.to_string(), cmd);
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CommandDef> {
+        self.commands.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &CommandDef> {
+        self.commands.values()
+    }
+
+    pub fn domains(&self) -> Vec<&'static str> {
+        let mut set = BTreeSet::new();
+        for cmd in self.commands.values() {
+            set.insert(cmd.domain);
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+}
+
+/// Dynamic registry of plugin-contributed component schemas.
+#[derive(Default, Clone, Debug)]
+pub struct SchemaRegistry {
+    schemas: BTreeMap<String, SchemaDef>,
+}
+
+impl SchemaRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, def: SchemaDef) -> Result<()> {
+        ensure!(
+            world::valid_id(def.name),
+            "invalid plugin schema name {:?}",
+            def.name
+        );
+        ensure!(
+            world::valid_id(def.plugin),
+            "invalid plugin ID {:?} for schema {}",
+            def.plugin,
+            def.name
+        );
+        ensure!(
+            !def.summary.trim().is_empty(),
+            "plugin schema {} must provide a non-empty summary",
+            def.name
+        );
+        ensure!(
+            def.schema.is_object(),
+            "plugin schema {} must be a JSON Schema object",
+            def.name
+        );
+        ensure!(
+            !crate::reference::COMPONENTS.contains(&def.name),
+            "plugin schema {} collides with built-in component",
+            def.name
+        );
+        ensure!(
+            !self.schemas.contains_key(def.name),
+            "duplicate plugin schema registration: {}",
+            def.name
+        );
+        self.schemas.insert(def.name.to_string(), def);
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&SchemaDef> {
+        self.schemas.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &SchemaDef> {
+        self.schemas.values()
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.schemas.values().map(|def| def.name).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.schemas.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.schemas.is_empty()
+    }
+}
+
+/// Authoring-side trait implemented by Tier 1 compiled plugin crates.
+pub trait AuthorPlugin: Send + Sync + 'static {
+    fn id(&self) -> PluginId;
+
+    fn register_commands(&self, _reg: &mut CommandRegistry) -> Result<()> {
+        Ok(())
+    }
+
+    fn register_schemas(&self, _reg: &mut SchemaRegistry) -> Result<()> {
+        Ok(())
+    }
+
+    fn validate_project(&self, _project: &Project, _issues: &mut Vec<Value>) {}
+
+    fn cook(&self, _root: &Path, _project: &mut Project) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns `true` when `plugin_id` is enabled in `project.game.plugin_configs`.
+pub fn is_plugin_enabled(project: &Project, plugin_id: &str) -> bool {
+    match project.game.plugin_configs.get(plugin_id) {
+        None => false,
+        Some(Value::Bool(false)) => false,
+        Some(Value::Object(map)) if map.get("enabled") == Some(&Value::Bool(false)) => false,
+        Some(_) => true,
+    }
+}
+
+/// Registry of compiled-in [`AuthorPlugin`] implementations along with their merged
+/// [`CommandRegistry`] and [`SchemaRegistry`].
+#[derive(Default, Clone)]
+pub struct AuthorPluginRegistry {
+    plugins: BTreeMap<PluginId, Arc<dyn AuthorPlugin>>,
+    commands: CommandRegistry,
+    schemas: SchemaRegistry,
+}
+
+impl AuthorPluginRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register<P: AuthorPlugin>(&mut self, plugin: P) -> Result<()> {
+        self.register_arc(Arc::new(plugin))
+    }
+
+    pub fn register_arc(&mut self, plugin: Arc<dyn AuthorPlugin>) -> Result<()> {
+        let id = plugin.id();
+        ensure!(world::valid_id(id), "invalid author plugin ID {id:?}");
+        ensure!(
+            !self.plugins.contains_key(id),
+            "duplicate author plugin registration: {id}"
+        );
+
+        let mut next_commands = self.commands.clone();
+        let mut next_schemas = self.schemas.clone();
+        plugin.register_commands(&mut next_commands)?;
+        plugin.register_schemas(&mut next_schemas)?;
+
+        self.commands = next_commands;
+        self.schemas = next_schemas;
+        self.plugins.insert(id, plugin);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Arc<dyn AuthorPlugin>> {
+        self.plugins.get(id)
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.plugins.contains_key(id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn AuthorPlugin>> {
+        self.plugins.values()
+    }
+
+    pub fn ids(&self) -> Vec<PluginId> {
+        self.plugins.keys().copied().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty()
+    }
+
+    pub fn commands(&self) -> &CommandRegistry {
+        &self.commands
+    }
+
+    pub fn schemas(&self) -> &SchemaRegistry {
+        &self.schemas
+    }
+
+    pub fn command(&self, name: &str) -> Option<&CommandDef> {
+        self.commands.get(name)
+    }
+
+    pub fn schema(&self, name: &str) -> Option<&SchemaDef> {
+        self.schemas.get(name)
+    }
+
+    /// Invoke [`AuthorPlugin::validate_project`] for every registered plugin active in
+    /// `project.game.plugin_configs`.
+    pub fn validate_project(&self, project: &Project, issues: &mut Vec<Value>) {
+        for plugin_id in project.game.plugin_configs.keys() {
+            if !is_plugin_enabled(project, plugin_id) {
+                continue;
+            }
+            if let Some(plugin) = self.plugins.get(plugin_id.as_str()) {
+                plugin.validate_project(project, issues);
+            }
+        }
+    }
+
+    /// Invoke [`AuthorPlugin::cook`] for every registered plugin active in
+    /// `project.game.plugin_configs`.
+    pub fn cook_project(&self, root: &Path, project: &mut Project) -> Result<()> {
+        let active: Vec<String> = project
+            .game
+            .plugin_configs
+            .keys()
+            .filter(|id| is_plugin_enabled(project, id))
+            .cloned()
+            .collect();
+        for plugin_id in active {
+            if let Some(plugin) = self.plugins.get(plugin_id.as_str()) {
+                plugin.cook(root, project)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn global_store() -> &'static RwLock<AuthorPluginRegistry> {
+    static GLOBAL: OnceLock<RwLock<AuthorPluginRegistry>> = OnceLock::new();
+    GLOBAL.get_or_init(|| RwLock::new(AuthorPluginRegistry::new()))
+}
+
+/// Register a compiled-in [`AuthorPlugin`] globally (idempotent for duplicate IDs during startup).
+pub fn register_global_author_plugin<P: AuthorPlugin>(plugin: P) {
+    let mut reg = global_store().write().expect("author plugin registry lock");
+    if reg.get(plugin.id()).is_none() {
+        reg.register(plugin)
+            .expect("valid compiled author plugin registration");
+    }
+}
+
+/// Snapshot of all globally registered compiled [`AuthorPlugin`]s.
+pub fn global_author_registry() -> AuthorPluginRegistry {
+    global_store()
+        .read()
+        .expect("author plugin registry lock")
+        .clone()
+}
+
+/// Helper for rejecting an invalid sessionless call inside a handler if needed.
+#[allow(dead_code)]
+pub(crate) fn require_session<'a>(ctx: &AuthorCtx<'a>) -> Result<(&'a Db, &'a Session)> {
+    match ctx.session {
+        Some(pair) => Ok(pair),
+        None => fault(
+            "session_required",
+            "This command requires an active session",
+            json!({}),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        error::{self, Args},
+        kit,
+        mcp::Bridge,
+        project, registry,
+        service::Service,
+        topics,
+        transport::Client,
+    };
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{
+            Once,
+            atomic::{AtomicU32, Ordering},
+        },
+    };
+
+    const TEST_PLUGIN_ID: &str = "testauthor";
+    const TEST_SIM_ONLY_ID: &str = "testsimonly";
+
+    struct TestAuthorPlugin;
+
+    impl AuthorPlugin for TestAuthorPlugin {
+        fn id(&self) -> PluginId {
+            TEST_PLUGIN_ID
+        }
+
+        fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
+            reg.register(CommandDef {
+                name: "testauthor.ping",
+                domain: "testauthor",
+                grant: "",
+                effect: "read",
+                signature: "label?",
+                result: "pong:boolean label",
+                summary: "Sessionless ping command for synthetic author plugin testing.",
+                handler: Arc::new(|_ctx, args| {
+                    Ok(json!({
+                        "pong": true,
+                        "label": args.opt("label").unwrap_or("default"),
+                    }))
+                }),
+            })?;
+
+            reg.register(CommandDef {
+                name: "testauthor.inspect",
+                domain: "testauthor",
+                grant: "read",
+                effect: "read",
+                signature: "revision?",
+                result: "revision enabled:boolean config:any",
+                summary: "Inspect synthetic testauthor plugin configuration at a project revision.",
+                handler: Arc::new(|ctx, args| {
+                    let (rev, proj) = ctx.read_project(args.opt("revision"))?;
+                    let enabled = is_plugin_enabled(&proj, TEST_PLUGIN_ID);
+                    let config = proj
+                        .game
+                        .plugin_configs
+                        .get(TEST_PLUGIN_ID)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    Ok(json!({
+                        "revision": rev,
+                        "enabled": enabled,
+                        "config": config,
+                    }))
+                }),
+            })?;
+
+            reg.register(CommandDef {
+                name: "testauthor.configure",
+                domain: "testauthor",
+                grant: "stage",
+                effect: "edit",
+                signature: "base value:object",
+                result: "revision details:object",
+                summary: "Update synthetic testauthor plugin configuration transactionally.",
+                handler: Arc::new(|ctx, args| {
+                    ctx.edit("testauthor.configure", args, |proj| {
+                        let val = args["value"].clone();
+                        proj.game
+                            .plugin_configs
+                            .insert(TEST_PLUGIN_ID.to_string(), val.clone());
+                        Ok(json!({"plugin": TEST_PLUGIN_ID, "config": val}))
+                    })
+                }),
+            })?;
+
+            Ok(())
+        }
+
+        fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {
+            reg.register(SchemaDef {
+                name: "TestAuthorWidget",
+                plugin: TEST_PLUGIN_ID,
+                summary: "Synthetic widget component registered by TestAuthorPlugin.",
+                schema: json!({
+                    "type": "object",
+                    "required": ["power"],
+                    "properties": {
+                        "power": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+                    },
+                    "additionalProperties": false
+                }),
+            })?;
+            Ok(())
+        }
+
+        fn validate_project(&self, project: &Project, issues: &mut Vec<Value>) {
+            if let Some(cfg) = project.game.plugin_configs.get(TEST_PLUGIN_ID) {
+                if cfg.get("power").and_then(Value::as_f64).is_some_and(|v| v < 0.0) {
+                    issues.push(json!({
+                        "rule": "testauthor.power_range",
+                        "path": "game.pluginConfigs.testauthor.power",
+                        "message": "testauthor.power must be non-negative"
+                    }));
+                }
+            }
+        }
+
+        fn cook(&self, _root: &Path, project: &mut Project) -> Result<()> {
+            if let Some(Value::Object(map)) = project.game.plugin_configs.get_mut(TEST_PLUGIN_ID) {
+                map.insert("cooked".into(), json!(true));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct DummySimState;
+
+    impl world::plugin::PluginState for DummySimState {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn world::plugin::PluginState> {
+            Box::new(self.clone())
+        }
+        fn snapshot(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn restore(&mut self, _bytes: &[u8]) -> world::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestSimOnlyPlugin;
+
+    impl world::plugin::SimPlugin for TestSimOnlyPlugin {
+        fn id(&self) -> PluginId {
+            TEST_SIM_ONLY_ID
+        }
+        fn init(&self, _ctx: &world::plugin::InitCtx<'_>) -> world::Result<Box<dyn world::plugin::PluginState>> {
+            Ok(Box::new(DummySimState))
+        }
+    }
+
+    fn ensure_test_plugins_registered() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            register_global_author_plugin(TestAuthorPlugin);
+            // Idempotent repeat call must not panic.
+            register_global_author_plugin(TestAuthorPlugin);
+            world::plugin::register_global_sim_plugin(TestSimOnlyPlugin);
+        });
+    }
+
+    struct TempEnv {
+        root: PathBuf,
+        project: PathBuf,
+        service: Service,
+    }
+
+    impl TempEnv {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "pe-author-plugin-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let project = root.join("game");
+            let mut service = Service::local();
+            service.actor = "plugintest".into();
+            service.scope = Some(root.clone());
+            service.state = root.join("state");
+            Self {
+                root,
+                project,
+                service,
+            }
+        }
+
+        fn create_and_open(&self, capabilities: Option<Value>) -> (String, String) {
+            let created = self
+                .service
+                .call(
+                    "project.create",
+                    json!({
+                        "path": self.project,
+                        "template": "blank",
+                        "id": "plugintest",
+                        "requestKey": "create-1"
+                    }),
+                )
+                .unwrap();
+            let mut open_args = json!({
+                "project": self.project,
+                "branch": "main",
+                "requestKey": "open-1"
+            });
+            if let Some(caps) = capabilities {
+                open_args["capabilities"] = caps;
+            }
+            let opened = self.service.call("session.open", open_args).unwrap();
+            (
+                opened["session"].as_str().unwrap().to_string(),
+                created["revision"].as_str().unwrap().to_string(),
+            )
+        }
+    }
+
+    impl Drop for TempEnv {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn registries_reject_collisions_and_invalid_definitions() {
+        let mut cmds = CommandRegistry::new();
+        let noop: CommandHandler = Arc::new(|_, _| Ok(json!({})));
+
+        // Built-in name collision rejected.
+        assert!(
+            cmds.register(CommandDef {
+                name: "scene.query",
+                domain: "scene",
+                grant: "read",
+                effect: "read",
+                signature: "",
+                result: "",
+                summary: "duplicate builtin",
+                handler: noop.clone(),
+            })
+            .is_err()
+        );
+
+        // Edit without grant rejected.
+        assert!(
+            cmds.register(CommandDef {
+                name: "dummy.edit",
+                domain: "dummy",
+                grant: "",
+                effect: "edit",
+                signature: "base",
+                result: "revision",
+                summary: "missing grant",
+                handler: noop.clone(),
+            })
+            .is_err()
+        );
+
+        // Valid command + duplicate rejection.
+        cmds.register(CommandDef {
+            name: "dummy.read",
+            domain: "dummy",
+            grant: "read",
+            effect: "read",
+            signature: "",
+            result: "",
+            summary: "ok",
+            handler: noop.clone(),
+        })
+        .unwrap();
+        assert_eq!(cmds.domains(), vec!["dummy"]);
+        assert!(
+            cmds.register(CommandDef {
+                name: "dummy.read",
+                domain: "dummy",
+                grant: "read",
+                effect: "read",
+                signature: "",
+                result: "",
+                summary: "dup",
+                handler: noop,
+            })
+            .is_err()
+        );
+
+        let mut schemas = SchemaRegistry::new();
+        // Built-in component collision rejected.
+        assert!(
+            schemas
+                .register(SchemaDef {
+                    name: "Transform",
+                    plugin: "dummy",
+                    summary: "collides",
+                    schema: json!({"type": "object"}),
+                })
+                .is_err()
+        );
+        schemas
+            .register(SchemaDef {
+                name: "DummyComp",
+                plugin: "dummy",
+                summary: "dummy component",
+                schema: json!({"type": "object"}),
+            })
+            .unwrap();
+        assert_eq!(schemas.names(), vec!["DummyComp"]);
+        assert!(
+            schemas
+                .register(SchemaDef {
+                    name: "DummyComp",
+                    plugin: "dummy",
+                    summary: "dup",
+                    schema: json!({"type": "object"}),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn author_plugin_discovery_dispatch_grants_schemas_and_validation() -> Result<()> {
+        ensure_test_plugins_registered();
+
+        // 1. Dynamic command discovery: registry::get, search, describe, types.
+        let read_cmd = registry::get("testauthor.inspect")?;
+        assert_eq!(read_cmd.name, "testauthor.inspect");
+        assert_eq!(read_cmd.domain(), "testauthor");
+        assert_eq!(read_cmd.grant, "read");
+
+        let edit_cmd = registry::get("testauthor.configure")?;
+        assert_eq!(edit_cmd.effect, "edit");
+        assert_eq!(edit_cmd.grant, "stage");
+
+        let searched = registry::search(&json!({"query": "testauthor.configure", "kind": "operation"}))?;
+        let names: Vec<&str> = searched["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(names.contains(&"testauthor.configure"), "search missing plugin op: {names:?}");
+
+        let comp_search = registry::search(&json!({"query": "TestAuthorWidget", "kind": "component"}))?;
+        let comp_hits: Vec<&str> = comp_search["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(
+            comp_hits.contains(&"component.TestAuthorWidget"),
+            "search missing plugin component: {comp_hits:?}"
+        );
+
+        let described_cmd = topics::describe("testauthor.configure")?;
+        assert_eq!(described_cmd["name"], "testauthor.configure");
+        let described_comp = topics::describe("component.TestAuthorWidget")?;
+        assert_eq!(described_comp["name"], "component.TestAuthorWidget");
+        assert_eq!(described_comp["plugin"], TEST_PLUGIN_ID);
+
+        let decls = registry::types();
+        assert!(decls.contains("declare function call(name: \"testauthor.inspect\""));
+        assert!(decls.contains("declare function call(name: \"testauthor.configure\""));
+        assert!(decls.contains("declare function call(name: \"testauthor.ping\""));
+
+        // 2. Sessionless dispatch + schema.list / schema.describe.
+        let env = TempEnv::new();
+        let ping = env
+            .service
+            .call("testauthor.ping", json!({"label": "hello"}))?;
+        assert_eq!(ping, json!({"pong": true, "label": "hello"}));
+
+        let schema_list = env.service.call("schema.list", json!({}))?;
+        let comps: Vec<&str> = schema_list["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(comps.contains(&"Transform"));
+        assert!(comps.contains(&"TestAuthorWidget"));
+
+        let schema_desc = env
+            .service
+            .call("schema.describe", json!({"name": "TestAuthorWidget"}))?;
+        assert_eq!(schema_desc["name"], "TestAuthorWidget");
+        assert_eq!(schema_desc["plugin"], TEST_PLUGIN_ID);
+        assert_eq!(schema_desc["schema"]["properties"]["power"]["type"], "number");
+
+        // 3. Session-scoped read + edit dispatch + dryRun + transactional commit.
+        let (sid, head) = env.create_and_open(None);
+
+        let before = env
+            .service
+            .call("testauthor.inspect", json!({"session": sid}))?;
+        assert_eq!(before["enabled"], false);
+        assert_eq!(before["revision"], head);
+
+        // dryRun preview does not advance head.
+        let dry = env.service.call(
+            "testauthor.configure",
+            json!({
+                "session": sid,
+                "base": head,
+                "value": {"power": 42.0},
+                "dryRun": true
+            }),
+        )?;
+        assert_eq!(dry["dryRun"], true);
+        assert_eq!(dry["details"]["config"]["power"], 42.0);
+
+        // Commit valid config.
+        let edited = env.service.call(
+            "testauthor.configure",
+            json!({
+                "session": sid,
+                "base": head,
+                "value": {"power": 42.0},
+                "requestKey": "cfg-1"
+            }),
+        )?;
+        let rev2 = edited["revision"].as_str().unwrap().to_string();
+        assert_ne!(rev2, head);
+
+        let after = env
+            .service
+            .call("testauthor.inspect", json!({"session": sid}))?;
+        assert_eq!(after["enabled"], true);
+        assert_eq!(after["config"]["power"], 42.0);
+        assert_eq!(after["revision"], rev2);
+
+        // project.validate passes for valid config.
+        let valid_report = env
+            .service
+            .call("project.validate", json!({"session": sid}))?;
+        assert_eq!(valid_report["verdict"], "pass");
+
+        // Invalid config rejected transactionally by edit via AuthorPlugin::validate_project.
+        let bad_edit = env.service.call(
+            "testauthor.configure",
+            json!({
+                "session": sid,
+                "base": rev2,
+                "value": {"power": -5.0},
+                "requestKey": "cfg-bad"
+            }),
+        );
+        let bad_msg = error::message("testauthor.configure", &bad_edit.unwrap_err());
+        assert_eq!(bad_msg["code"], "validation_failed");
+        assert_eq!(bad_msg["issues"][0]["rule"], "testauthor.power_range");
+
+        // Toolset & MCP discovery surface dynamic plugin domain.
+        let toolsets = env
+            .service
+            .call("toolset.list", json!({"session": sid}))?;
+        assert!(
+            toolsets["domains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["domain"] == "testauthor" && d["count"] == 3),
+            "toolset.list missing testauthor domain: {toolsets}"
+        );
+        env.service.call(
+            "toolset.load",
+            json!({"session": sid, "domains": ["testauthor"], "requestKey": "ts-load-1"}),
+        )?;
+        let mut bridge = Bridge::new(
+            Client {
+                service: env.service.clone(),
+                socket: None,
+            },
+            vec![],
+            true,
+            Some(&sid),
+        );
+        let listed = bridge
+            .reply(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .unwrap();
+        let mcp_tools: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(mcp_tools.contains(&"testauthor_inspect"));
+        assert!(mcp_tools.contains(&"testauthor_configure"));
+
+        // 4. Grant enforcement: read-only session cannot invoke stage/edit plugin command.
+        let ro_opened = env.service.call(
+            "session.open",
+            json!({
+                "project": env.project,
+                "capabilities": ["read"],
+                "requestKey": "open-ro"
+            }),
+        )?;
+        let ro_sid = ro_opened["session"].as_str().unwrap();
+        let ro_head = ro_opened["revision"].as_str().unwrap();
+
+        // Read command succeeds on read-only session.
+        let ro_read = env
+            .service
+            .call("testauthor.inspect", json!({"session": ro_sid}))?;
+        assert_eq!(ro_read["enabled"], true);
+
+        // Edit command fails with capability_denied.
+        let denied = env.service.call(
+            "testauthor.configure",
+            json!({
+                "session": ro_sid,
+                "base": ro_head,
+                "value": {"power": 10.0},
+                "requestKey": "ro-deny-1"
+            }),
+        );
+        let denied_msg = error::message("testauthor.configure", &denied.unwrap_err());
+        assert_eq!(denied_msg["code"], "capability_denied");
+        assert_eq!(denied_msg["capability"], "stage");
+
+        // 5. project.validate surfaces AuthorPlugin::validate_project issues for active plugins.
+        let invalid_env = TempEnv::new();
+        let mut invalid_proj = project::template("blank")?;
+        invalid_proj
+            .game
+            .plugin_configs
+            .insert(TEST_PLUGIN_ID.to_string(), json!({"power": -9.0}));
+        project::write(&invalid_env.project, &invalid_proj)?;
+        let invalid_open = invalid_env.service.call(
+            "session.open",
+            json!({
+                "project": invalid_env.project,
+                "branch": "main",
+                "requestKey": "open-invalid"
+            }),
+        )?;
+        let invalid_sid = invalid_open["session"].as_str().unwrap();
+        let validation = invalid_env
+            .service
+            .call("project.validate", json!({"session": invalid_sid}))?;
+        assert_eq!(validation["verdict"], "fail");
+        assert!(
+            validation["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["rule"] == "testauthor.power_range"),
+            "expected plugin validation issue, got: {validation}"
+        );
+
+        // 6. Cook hook mutates active plugin config cleanly.
+        let mut cooked_proj = project::template("blank")?;
+        cooked_proj
+            .game
+            .plugin_configs
+            .insert(TEST_PLUGIN_ID.to_string(), json!({"power": 12.0}));
+        global_author_registry().cook_project(&env.project, &mut cooked_proj)?;
+        assert_eq!(
+            cooked_proj.game.plugin_configs[TEST_PLUGIN_ID]["cooked"],
+            json!(true)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn kit_requires_plugins_seam_enforces_compiled_and_enabled_plugins() -> Result<()> {
+        ensure_test_plugins_registered();
+
+        let root = Path::new(".");
+        let base_manifest = |extra: Value| {
+            let mut m = json!({
+                "id": "seam.demo",
+                "version": "1.0.0",
+                "engineApi": world::ENGINE_API,
+                "license": "MIT",
+                "targets": ["headless", "web"],
+                "permissions": ["scene.read"]
+            });
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    m[k] = v.clone();
+                }
+            }
+            m
+        };
+
+        // Legacy "plugin" key must still be rejected.
+        let mut p = project::template("blank")?;
+        let err = kit::edit(
+            root,
+            &mut p,
+            "kit.apply",
+            &json!({"manifest": base_manifest(json!({"plugin": {"wat": ""}}))}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported kit extension plugin"),
+            "unexpected error: {err:#}"
+        );
+
+        // Invalid plugin ID in requiresPlugins is rejected.
+        let err = kit::edit(
+            root,
+            &mut p,
+            "kit.apply",
+            &json!({"manifest": base_manifest(json!({"requiresPlugins": ["../evil"]}))}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid required plugin ID"),
+            "unexpected error: {err:#}"
+        );
+
+        // Uncompiled plugin is rejected with a clear error.
+        let err = kit::edit(
+            root,
+            &mut p,
+            "kit.apply",
+            &json!({"manifest": base_manifest(json!({"requiresPlugins": ["missing_plugin"]}))}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("missing_plugin") && err.to_string().contains("not linked"),
+            "unexpected error: {err:#}"
+        );
+
+        // Compiled AuthorPlugin that is NOT enabled in game.plugin_configs is rejected.
+        let err = kit::edit(
+            root,
+            &mut p,
+            "kit.apply",
+            &json!({"manifest": base_manifest(json!({"requiresPlugins": [TEST_PLUGIN_ID]}))}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(TEST_PLUGIN_ID) && err.to_string().contains("pluginConfigs"),
+            "unexpected error: {err:#}"
+        );
+
+        // Compiled AuthorPlugin AND SimPlugin-only plugin both succeed once enabled in game.plugin_configs.
+        p.game
+            .plugin_configs
+            .insert(TEST_PLUGIN_ID.to_string(), json!({"power": 5.0}));
+        p.game
+            .plugin_configs
+            .insert(TEST_SIM_ONLY_ID.to_string(), json!({}));
+        let receipt = kit::edit(
+            root,
+            &mut p,
+            "kit.apply",
+            &json!({"manifest": base_manifest(json!({"requiresPlugins": [TEST_PLUGIN_ID, TEST_SIM_ONLY_ID]}))}),
+        )?;
+        assert_eq!(receipt["id"], "seam.demo");
+        assert_eq!(receipt["version"], "1.0.0");
+
+        // Disabling a required plugin afterward fails kit::validate.
+        p.game
+            .plugin_configs
+            .insert(TEST_PLUGIN_ID.to_string(), json!({"enabled": false}));
+        let val_err = kit::validate(&p).unwrap_err();
+        assert!(
+            val_err.to_string().contains(TEST_PLUGIN_ID),
+            "unexpected validate error: {val_err:#}"
+        );
+
+        Ok(())
+    }
+}

@@ -399,7 +399,7 @@ fn rumble(
         }
     }
 }
-fn png(path: &Path, image: &player::Image8) -> Res<()> {
+fn png(path: &Path, image: &render::Image8) -> Res<()> {
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
     encoder.set_color(png::ColorType::Rgba);
@@ -480,7 +480,7 @@ impl Host {
                         // An extended frame clips at white in the PNG. Its
                         // highlights go beside it.
                         if !image.extended.is_empty() {
-                            let mut report = player::highlights(&image.extended);
+                            let mut report = render::highlights(&image.extended);
                             report["output"] = view.output_report();
                             let side = path.with_extension("hdr.json");
                             std::fs::write(&side, report.to_string()).map_err(|e| format!("{}: {e}", side.display()))?;
@@ -858,9 +858,17 @@ fn run() -> Res<()> {
     drop(host);
     failure.map_or(Ok(()), Err)
 }
+/// Register all statically compiled first-party plugins (`SimPlugin` and `RenderPlugin`)
+/// for the native desktop player target.
+fn register_plugins() {
+    // Compiled first-party plugins register their SimPlugin + RenderPlugin pairs here
+    // (e.g. `pe_ocean::register()` starting in Phase 2).
+}
+
 fn main() -> ExitCode {
     // Launch stages count from here.
-    player::timestamp();
+    render::timestamp();
+    register_plugins();
     console::open();
     match run() {
         Ok(()) => ExitCode::SUCCESS,

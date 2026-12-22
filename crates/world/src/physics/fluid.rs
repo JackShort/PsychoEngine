@@ -49,6 +49,7 @@ struct Vessel<'a, 'b> {
     body: &'a Rigid<'b>,
     water: &'a Field<'b>,
     provider: Option<crate::plugins::simulation::providers::Water<'b>>,
+    native: Option<&'b dyn crate::plugin::services::WaterField>,
     gravity: V,
     time: f32,
     forces: Forces,
@@ -59,7 +60,7 @@ impl<'a, 'b> Vessel<'a, 'b> {
         let t = self.water.terrain;
         let Some(s) = self
             .water
-            .resolve(p, self.time, Some(self.body.id), self.provider)?
+            .resolve(p, self.time, Some(self.body.id), self.provider, self.native)?
         else {
             return Ok(None);
         };
@@ -199,6 +200,7 @@ impl Rigid<'_> {
         gravity: V,
         field: &Field<'_>,
         provider: Option<crate::plugins::simulation::providers::Water<'_>>,
+        native: Option<&dyn crate::plugin::services::WaterField>,
         seconds: f32,
         dt: f64,
     ) -> Result<()> {
@@ -207,6 +209,7 @@ impl Rigid<'_> {
             body: self,
             water: field,
             provider,
+            native,
             gravity,
             time: seconds,
             forces: Forces::default(),
@@ -239,7 +242,7 @@ impl Rigid<'_> {
         let mut water = vessel.forces;
         if let Some(s) = field.fall(self.origin().as_vec3(), Some(self.id))
             && field
-                .resolve(self.origin().as_vec3(), seconds, Some(self.id), provider)?
+                .resolve(self.origin().as_vec3(), seconds, Some(self.id), provider, native)?
                 .is_some_and(|q| q.kind == crate::water::Kind::Waterfall)
         {
             // A falling curtain imparts momentum but displaces no standing water.

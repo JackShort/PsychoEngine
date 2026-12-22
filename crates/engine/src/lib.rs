@@ -16,6 +16,7 @@ pub mod author;
 pub mod audit;
 pub mod geometry;
 pub mod navigation;
+pub mod plugin;
 pub mod plugins;
 mod native_extensions;
 pub mod packages;

@@ -45,6 +45,8 @@ pub struct Game {
     #[cfg(feature="compiler")]
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub native_extensions:BTreeMap<String,serde_json::Value>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub terrain:Option<crate::Terrain>,
+    /// Enabled compiled Tier 1 plugin crates and their typed project-level configuration.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub plugin_configs:BTreeMap<String,serde_json::Value>,
     #[serde(default)] pub requirements:Vec<String>,
     #[serde(default)] pub description:String,
 }
@@ -482,6 +484,9 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     for (k, v) in &overlay.extensions {
         base.extensions.insert(k.clone(), v.clone());
     }
+    for (k, v) in &overlay.plugin_data {
+        base.plugin_data.insert(k.clone(), v.clone());
+    }
     if overlay.visual.is_some() { base.visual = overlay.visual.clone(); }
     if overlay.body.is_some() { base.body = overlay.body.clone(); }
     if overlay.driver.is_some() { base.driver = overlay.driver.clone(); }
@@ -751,6 +756,9 @@ pub struct Components {
     pub transform:Transform,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]
     pub extensions:crate::plugins::simulation::Attachments,
+    /// Native compiled Tier 1 plugin component data attached to this entity.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub plugin_data:BTreeMap<String,serde_json::Value>,
     #[serde(skip_serializing_if="Option::is_none")] pub visual:Option<crate::Visual>,
     #[serde(skip_serializing_if="Option::is_none")] pub body:Option<crate::Body>,
     #[serde(skip_serializing_if="Option::is_none")] pub driver:Option<crate::Driver>,
@@ -1036,7 +1044,14 @@ impl Project {
         let v=self.issues();
         if v.is_empty(){Ok(())}else{Err(serde_json::to_string(&v).unwrap())}
     }
+    pub fn validate_with_plugins(&self,registry:&crate::plugin::PluginRegistry)->Result<()>{
+        let v=self.issues_with_plugins(registry);
+        if v.is_empty(){Ok(())}else{Err(serde_json::to_string(&v).unwrap())}
+    }
     pub fn issues(&self)->Vec<Issue>{
+        self.issues_with_plugins(&crate::plugin::global_sim_registry())
+    }
+    pub fn issues_with_plugins(&self,registry:&crate::plugin::PluginRegistry)->Vec<Issue>{
         let mut issues=Vec::new();
         let mut check=|ok:bool,rule:&str,path:&str,message:&str|if !ok{issues.push(Issue{rule:rule.into(),path:path.into(),message:message.into()})};
         let resolved_budgets=match &self.game.budgets{
@@ -1046,6 +1061,28 @@ impl Project {
             },
             None=>crate::ResolvedBudgets::default(),
         };
+        if !self.game.plugin_configs.is_empty() {
+            for id in self.game.plugin_configs.keys() {
+                check(
+                    valid_id(id),
+                    "plugin.id",
+                    &format!("game.pluginConfigs.{id}"),
+                    "Invalid plugin ID in game.pluginConfigs",
+                );
+                if let Some(plugin) = registry.get(id) {
+                    for &dep in plugin.dependencies() {
+                        check(
+                            self.game.plugin_configs.contains_key(dep),
+                            "plugin.dependency",
+                            &format!("game.pluginConfigs.{id}"),
+                            &format!(
+                                "Plugin {id} requires dependency {dep} to be enabled in game.pluginConfigs"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         check(self.game.packages_match(),"package.lock","game.packageLock","Package graph, runtime or permissions disagree with the project lock");
         if let Some(passive)=&self.game.passive{
             check(self.game.play.is_none(),"plugin.conflict","game.passive","Choose exactly one extension host");
@@ -1182,6 +1219,14 @@ impl Project {
                 check(self.game.play.as_ref().is_some_and(|s|s.sdk.is_some())||(driver.pool.is_none()&&driver.bindings.is_empty()&&driver.components.is_empty()),"sdk.required",id,"Actor bindings and pools need a play.sdk contract");
             }
             if !c.extensions.is_empty() && self.game.host().is_none(){check(false,"plugin.invalid",id,"Extensions require an installed module")}
+            for pid in c.plugin_data.keys() {
+                check(
+                    valid_id(pid),
+                    "plugin.data_id",
+                    &format!("{id}.PluginData.{pid}"),
+                    "Invalid plugin ID in entity pluginData",
+                );
+            }
             if let Some(v)=&c.body{if let Err(message)=v.validate(){check(false,"physics.invalid",id,&message)}}
             if let Some(d)=&c.decal{
                 check(d.valid(),"decal.bounds",id,"Invalid decal settings");
@@ -1307,6 +1352,12 @@ impl Project {
             .map(|e|(&e.id,&e.parent,self.position(e),&e.components.transform,&e.components.bend_volume))
             .collect();
         let base=if !bends.is_empty(){fingerprint(&(base,"bend-volumes.v1",bends))}else{base};
+        let base=if !self.game.plugin_configs.is_empty(){fingerprint(&(base,"plugin-configs.v1",&self.game.plugin_configs))}else{base};
+        let plugin_data:Vec<_>=self.scene.entities.iter()
+            .filter(|e|!e.components.plugin_data.is_empty())
+            .map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.plugin_data))
+            .collect();
+        let base=if !plugin_data.is_empty(){fingerprint(&(base,"plugin-data.v1",plugin_data))}else{base};
         if let Some(layout)=crate::levels::layout_signature(self){fingerprint(&(base,layout))}else{base}
     }
 }

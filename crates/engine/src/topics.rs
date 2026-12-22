@@ -185,5 +185,10 @@ pub fn describe(name:&str)->Result<Value>{
     if let Some(item)=INDEX.iter().find(|d|d["name"]==name){
         let mut item=item.clone();item["schemaDigest"]=json!(&*registry::DIGEST);return Ok(item)
     }
-    registry::get(name).map(registry::Command::describe)
+    if let Some(comp)=name.strip_prefix("component."){
+        if let Some(def)=crate::plugin::global_author_registry().schema(comp){
+            let mut item=def.topic_entry();item["schemaDigest"]=json!(&*registry::DIGEST);return Ok(item)
+        }
+    }
+    registry::get(name).map(|c|c.describe())
 }

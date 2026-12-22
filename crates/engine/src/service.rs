@@ -119,6 +119,17 @@ impl Service{
             }
         }
         cmd.validate(&a)?;
+        if let Some(def)=crate::plugin::global_author_registry().command(op).cloned(){
+            let needs_session=cmd.session()||!matches!(cmd.effect,"read"|"catalog"|"create"|"open");
+            if needs_session{
+                let (db,s)=self.connect(a.text("session")?)?;
+                if !cmd.grant.is_empty(){s.require(cmd.grant)?;}
+                let ctx=crate::plugin::AuthorCtx::new(self,Some((&db,&s)));
+                return (def.handler)(&ctx,&a)
+            }
+            let ctx=crate::plugin::AuthorCtx::new(self,None);
+            return (def.handler)(&ctx,&a)
+        }
         if crate::packages::operation(op){return crate::packages::dispatch(self,op,&a)}
         match op{
             "guide"=>return registry::guide(a.opt("topic").unwrap_or("start")),
@@ -141,12 +152,26 @@ impl Service{
             }
             "gpu.validate"=>return serde_json::from_value::<world::graphics::Graph>(a["graph"].clone())?.report().map_err(anyhow::Error::msg),
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
-                "protocol":world::ENGINE_API,"commands":registry::COMMANDS.len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
+                "protocol":world::ENGINE_API,"commands":registry::all_commands().len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
                 "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"groups":world::MAX_GROUPS,"members":world::MAX_SOLDIERS,"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":crate::network::MAX_SEATS},
                 "externalAcquisition":self.allowed.iter().any(|c|c=="acquire"),"publishing":false})),
             "sdk.types"=>return Ok(json!({"schema":&*registry::DIGEST,"declarations":registry::types()})),
-            "schema.describe"=>return reference::component(a.text("name")?),
-            "schema.list"=>return Ok(json!({"components":reference::COMPONENTS,"ops":registry::OPS,"schema":world::ENGINE_API})),
+            "schema.describe"=>{
+                let name=a.text("name")?;
+                return match reference::component(name){
+                    Ok(v)=>Ok(v),
+                    Err(err)=>{
+                        if let Some(def)=crate::plugin::global_author_registry().schema(name){Ok(def.describe())}
+                        else{Err(err)}
+                    }
+                }
+            },
+            "schema.list"=>{
+                let mut components:Vec<&str>=reference::COMPONENTS.to_vec();
+                let reg=crate::plugin::global_author_registry();
+                components.extend(reg.schemas().names());
+                return Ok(json!({"components":components,"ops":registry::OPS,"schema":world::ENGINE_API}))
+            },
             "rule.explain"=>return Ok(reference::rule(a.text("rule")?)),
             "project.create"=>return self.create(&a),
             "session.open"=>return self.open(&a),
@@ -300,11 +325,14 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             "recipes":p.scene.recipes.keys().collect::<Vec<_>>(),"assets":p.assets.keys().collect::<Vec<_>>(),
             "kits":p.kits.keys().collect::<Vec<_>>(),"prefabs":p.scene.prefabs.keys().collect::<Vec<_>>() })),
         "project.validate"=>{
-            let mut issues=json!(p.issues());
-            if issues==json!([]){
-                if let Err(e)=project::validate(p).and_then(|_|crate::plugins::deformation::validate(&db.root,p,None)){issues=json!([{"rule":"project.compile","message":format!("{e:#}")}])}
+            let mut issues:Vec<Value>=p.issues().into_iter()
+                .map(|i|serde_json::to_value(i).unwrap_or_else(|_|json!({"message":"validation issue"})))
+                .collect();
+            crate::plugin::global_author_registry().validate_project(p,&mut issues);
+            if issues.is_empty(){
+                if let Err(e)=project::validate(p).and_then(|_|crate::plugins::deformation::validate(&db.root,p,None)){issues.push(json!({"rule":"project.compile","message":format!("{e:#}")}))}
             }
-            Ok(json!({"verdict":if issues==json!([]){"pass"}else{"fail"},"issues":issues,"revision":rev,"counts":p.counts()}))
+            Ok(json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,"revision":rev,"counts":p.counts()}))
         }
         "revision.diff"=>{
             let base=a.text("base")?;let before=store::read(&db.sql,base)?;

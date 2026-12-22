@@ -111,7 +111,20 @@ impl Arcade {
         if let Some(grid)=rebase {
             self.physics.transfer_solids(&old.physics,grid,&previous.id,&level.id,request)?;
         }
+        Arcade::check_carry_plugins(&old.extensions, &old.native_states, carry)?;
+        Arcade::check_carry_plugins(&self.extensions, &self.native_states, carry)?;
         self.extensions.inherit_extensions(&old.extensions, stage, carry)?;
+        for plugin in stage.native_plugins.iter() {
+            let id = plugin.id();
+            if let (Some(prev), Some(next)) = (
+                old.native_states.get_raw(id),
+                self.native_states.get_raw_mut(id),
+            ) {
+                plugin
+                    .carry(prev, next, carry)
+                    .map_err(|e| format!("plugin {id}.carry: {e}"))?;
+            }
+        }
         self.previous.clone_from(&self.poses);
         if let (Some(next), Some(before)) = (&mut self.sdk, &old.sdk) {
             next.inherit(before, carry, frames.is_some().then_some(tick))?;

@@ -5,13 +5,14 @@ use anyhow::{Context,Result,bail,ensure};
 use serde_json::{Value,json,Map};
 use std::{fs,io::{self,Read},path::PathBuf,sync::LazyLock};
 
+#[derive(Clone,Copy,Debug)]
 pub struct Command{
-    pub name:&'static str, pub grant:&'static str, pub effect:&'static str,
+    pub name:&'static str, pub domain:&'static str, pub grant:&'static str, pub effect:&'static str,
     pub signature:&'static str, pub result:&'static str, pub summary:&'static str,
 }
 macro_rules! commands {
     ($($name:literal $grant:literal $effect:literal $args:literal => $result:literal $summary:literal;)*)=>{
-        pub const COMMANDS:&[Command]=&[$(Command{name:$name,grant:$grant,effect:$effect,signature:$args,result:$result,summary:$summary}),*];
+        pub const COMMANDS:&[Command]=&[$(Command{name:$name,domain:"",grant:$grant,effect:$effect,signature:$args,result:$result,summary:$summary}),*];
     }
 }
 commands!{
@@ -355,8 +356,18 @@ commands!{
  "artifact.read" "read" "read" "id offset?:integer bytes?:integer" => "id kind data:any" "Read private evidence by ID as JSON or a bounded base64 slice.";
  "evidence.pin" "execute" "pin" "id pinned:boolean requestKey" => "id pinned:boolean" "Pin or release a review artifact in this local project.";
 }
-pub fn get(name:&str)->Result<&'static Command>{
-    if let Some(cmd)=COMMANDS.iter().find(|c|c.name==name){Ok(cmd)}else{fault("unknown_operation","Use search to find an available operation",json!({"name":name}))}
+pub fn all_commands()->Vec<Command>{
+    let mut out=COMMANDS.to_vec();
+    let reg=crate::plugin::global_author_registry();
+    for def in reg.commands().iter(){
+        out.push(def.as_command());
+    }
+    out
+}
+pub fn get(name:&str)->Result<Command>{
+    if let Some(cmd)=COMMANDS.iter().find(|c|c.name==name){return Ok(*cmd)}
+    if let Some(def)=crate::plugin::global_author_registry().command(name){return Ok(def.as_command())}
+    fault("unknown_operation","Use search to find an available operation",json!({"name":name}))
 }
 fn schema(fields:&str,extra:bool)->Value{
     let mut props=Map::new();let mut required=vec![];
@@ -393,6 +404,9 @@ fn schema(fields:&str,extra:bool)->Value{
 }
 pub const OPS:&[&str]=&["create","remove","duplicate","rename","tags","reparent","set","component.set","component.remove","game.set","ui.set","terrain.configure","terrain.brush","terrain.path","army.set","script.set","script.remove","route.set","route.remove","prefab.define","prefab.instantiate","prefab.pool","prefab.remove","prefab.detach","asset.remove","scatter","geometry.generate","geometry.instance","geometry.pcg","geometry.interior","geometry.remove","geometry.layer","plugin.install","plugin.remove","plugin.budget","plugin.bind","level.configure","level.set","level.remove","level.clear","water.configure","water.clear","audio.set","audio.remove","animation.set","animation.remove","npc.policy.set","npc.policy.remove","navigation.configure","navigation.clear"];
 impl Command{
+    pub fn domain(&self)->&'static str{
+        if !self.domain.is_empty(){self.domain}else{self.name.split('.').next().unwrap_or(self.name)}
+    }
     pub fn session(&self)->bool{!self.grant.is_empty()}
     pub fn input(&self)->Value{
         let mut sig=self.signature.to_string();
@@ -494,7 +508,15 @@ impl Command{
             "targets":if script_allowed(self.name){json!(["cli","mcp","psychoscript"])}else{json!(["cli","mcp"])},"examples":[example],"errors":["invalid_request","capability_denied","request_key_mismatch","validation_failed","revision_conflict"]})
     }
 }
-pub static DIGEST:LazyLock<String>=LazyLock::new(||world::fingerprint(&(COMMANDS.iter().map(Command::describe).collect::<Vec<_>>(),&*crate::topics::INDEX,crate::topics::types())));
+pub fn digest()->String{
+    let reg=crate::plugin::global_author_registry();
+    let dynamic_schemas:Vec<Value>=reg.schemas().iter().map(|s|s.topic_entry()).collect();
+    if dynamic_schemas.is_empty()&&reg.commands().is_empty(){
+        return world::fingerprint(&(COMMANDS.iter().map(Command::describe).collect::<Vec<_>>(),&*crate::topics::INDEX,crate::topics::types()));
+    }
+    world::fingerprint(&(all_commands().iter().map(Command::describe).collect::<Vec<_>>(),&*crate::topics::INDEX,dynamic_schemas,crate::topics::types()))
+}
+pub static DIGEST:LazyLock<String>=LazyLock::new(digest);
 fn guide_summary(text:&str)->String{
     let mut body=text.trim();
     if let Some(rest)=body.strip_prefix("---"){
@@ -588,13 +610,13 @@ pub fn search(a:&Value)->Result<Value>{
     {add(&["profile","profile.measure","runtime.preflight","runtime.apply","build","models.swap"])}
     if has(&["hitbox","hitboxes","hitregion","hitregions","headshot","headshots","hurtbox","hurtboxes","weakspot","weakspots","limb","limbs"]){add(&["scene","physics","hitregions","bone","animation"])}
     if has(&["bone","bones","socket","sockets"]){add(&["scene","animation","models","pose","bone"])}
-    let mut ranks=vec![];
+    let mut ranks:Vec<(i32,String,Value)>=vec![];
     let kind=a.opt("kind");
-    for cmd in COMMANDS.iter().filter(|_|kind.is_none_or(|k|k=="operation")){
+    for cmd in all_commands().into_iter().filter(|_|kind.is_none_or(|k|k=="operation")){
         let text=cmd.summary.to_lowercase();let mut n=if cmd.name==phrase{100}else if cmd.name.starts_with(&phrase){30}else{0};
         for q in &orig{if cmd.name.contains(q){n+=10}else if text.contains(q){n+=5}else if cmd.signature.contains(q){n+=1}}
         for q in &syns{if cmd.name.contains(q){n+=8}else if text.contains(q){n+=4}else if cmd.signature.contains(q){n+=1}}
-        if n>0||phrase=="*"{ranks.push((n,cmd.name,json!({"name":cmd.name,"kind":"operation","summary":cmd.summary,"grant":cmd.grant})))}
+        if n>0||phrase=="*"{ranks.push((n,cmd.name.to_string(),json!({"name":cmd.name,"kind":"operation","summary":cmd.summary,"grant":cmd.grant})))}
     }
     for item in crate::topics::INDEX.iter().filter(|d|kind.is_none_or(|k|d["kind"]==k)){
         let id=item["name"].as_str().unwrap();let lower=id.to_lowercase();
@@ -603,7 +625,20 @@ pub fn search(a:&Value)->Result<Value>{
             else if lower.starts_with(&phrase){30}else{0};
         for q in &orig{if lower.contains(q){score+=12}else if text.contains(q){score+=4}}
         for q in &syns{if lower.contains(q){score+=9}else if text.contains(q){score+=3}}
-        if score>0||phrase=="*"{ranks.push((score,id,json!({"name":id,"summary":item["summary"],"kind":item["kind"],"readWith":"describe"})))}
+        if score>0||phrase=="*"{ranks.push((score,id.to_string(),json!({"name":id,"summary":item["summary"],"kind":item["kind"],"readWith":"describe"})))}
+    }
+    if kind.is_none_or(|k|k=="component"){
+        let reg=crate::plugin::global_author_registry();
+        for def in reg.schemas().iter(){
+            let item=def.topic_entry();
+            let id=item["name"].as_str().unwrap();let lower=id.to_lowercase();
+            let text=item["summary"].as_str().unwrap().to_lowercase();
+            let mut score=if lower==phrase{100}else if lower.split_once('.').is_some_and(|(_,tail)|tail==phrase){55}
+                else if lower.starts_with(&phrase){30}else{0};
+            for q in &orig{if lower.contains(q){score+=12}else if text.contains(q){score+=4}}
+            for q in &syns{if lower.contains(q){score+=9}else if text.contains(q){score+=3}}
+            if score>0||phrase=="*"{ranks.push((score,id.to_string(),json!({"name":id,"summary":item["summary"],"kind":"component","readWith":"describe"})))}
+        }
     }
     if kind.is_none_or(|k|k=="guide"){
         for &topic in GUIDE_SECTIONS{
@@ -614,10 +649,10 @@ pub fn search(a:&Value)->Result<Value>{
             let mut score=if topic==phrase{90}else if topic.starts_with(&phrase){30}else{0};
             for q in &orig{if topic.contains(q){score+=12}else if sum_lower.contains(q){score+=4}else if body_lower.contains(q){score+=2}}
             for q in &syns{if topic.contains(q){score+=9}else if sum_lower.contains(q){score+=3}else if body_lower.contains(q){score+=1}}
-            if score>0||phrase=="*"{ranks.push((score,topic,json!({"name":topic,"kind":"guide","summary":summary,"readWith":"guide"})))}
+            if score>0||phrase=="*"{ranks.push((score,topic.to_string(),json!({"name":topic,"kind":"guide","summary":summary,"readWith":"guide"})))}
         }
     }
-    ranks.sort_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    ranks.sort_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let names=ranks.iter().take(a.int("limit",8)?.clamp(1,100)as usize).map(|(_,_,v)|v).collect::<Vec<_>>();
     Ok(json!({"matches":names,"total":ranks.len(),"schema":&*DIGEST}))
 }
@@ -650,7 +685,7 @@ pub fn selected_types(selected:impl Fn(&Command)->bool)->String{
         out.push('}');out
     }
     let mut text=include_str!("preview.d.ts").to_string();
-    for cmd in COMMANDS.iter().filter(|c|script_allowed(c.name)&&selected(c)){
+    for cmd in all_commands().into_iter().filter(|c|script_allowed(c.name)&&selected(c)){
         text.push_str(&format!("declare function call(name: {:?}, args: {}): Promise<{}>\n",cmd.name,signature(&cmd.input(),true),signature(&cmd.output(),false)));
     }
     text
@@ -703,7 +738,7 @@ pub fn guide(topic:&str)->Result<Value>{
         ensure!(!topic.is_empty(),"missing topic");
         return crate::topics::describe(topic);
     };
-    Ok(json!({"topic":topic,"guide":text,"sections":GUIDE_SECTIONS,"schema":&*DIGEST,"operations":COMMANDS.len()}))
+    Ok(json!({"topic":topic,"guide":text,"sections":GUIDE_SECTIONS,"schema":&*DIGEST,"operations":all_commands().len()}))
 }
 pub struct CliRun {
     pub data: Value,

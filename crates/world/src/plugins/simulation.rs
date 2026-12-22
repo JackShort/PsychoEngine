@@ -162,6 +162,9 @@ impl Storage {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
 
     /// Component bindings belong to the stage. Only the target guest's
     /// private checkpoint and published channels depend on its cooked plan.

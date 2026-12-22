@@ -4,7 +4,7 @@
 //! Nothing here feeds the simulation.
 use super::dsp::{Biquad, Convolver, Limiter, Param, normalization, pan};
 use super::streamed::Playhead;
-use player::SoundBank;
+use render::SoundBank;
 use std::{collections::VecDeque, f32::consts::TAU, sync::Arc};
 
 pub const BUSES: [&str; 5] = ["music", "ambient", "effects", "dialogue", "ui"];

@@ -885,6 +885,7 @@ pub(super) fn step(
     moves: &BTreeMap<String, Movement>,
     wheels: &wheel::WheelPlan,
     provider: Option<crate::plugins::simulation::providers::Water<'_>>,
+    native_water: Option<&dyn crate::plugin::services::WaterField>,
 ) -> Result<()> {
     let config = &world.config;
     if config.plane.is_none() {
@@ -984,7 +985,8 @@ pub(super) fn step(
             .collect(),
         patches: vec![],
     };
-    let mut water = if config.plane.is_none() && (terrain.hydrology.is_some() || provider.is_some())
+    let mut water = if config.plane.is_none()
+        && (terrain.hydrology.is_some() || provider.is_some() || native_water.is_some())
     {
         if let Some(config) = &terrain.hydrology {
             config.validate()?;
@@ -1009,7 +1011,7 @@ pub(super) fn step(
                     let (fp, fq, fv, fw) = kin[fi];
                     r.kick_in_frame(gravity, fp, fq, fv, fw, dt)?;
                 } else if r.enabled && r.dynamic() && r.body.buoyancy > 0. {
-                    r.water_kick(gravity, field, provider, seconds, dt)?;
+                    r.water_kick(gravity, field, provider, native_water, seconds, dt)?;
                 } else {
                     r.kick(gravity, terrain, f64::from(water_y), dt)?;
                 }

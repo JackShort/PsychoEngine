@@ -60,6 +60,8 @@ function runFrame(frame) {
   delete frame.soundParameters
   const joints=frame.joints||{}
   delete frame.joints
+  const nativePlugins=frame.nativePlugins||{}
+  delete frame.nativePlugins
   function instruments(owner){
     return {
       soundClock:()=>({tick:frame.tick,sample:frame.tick*800,samplesPerTick:800,rate:48000}),
@@ -162,13 +164,27 @@ function runFrame(frame) {
       const src=opts.target??opts.from??ref
       command(op,{target:handle(src),key,data,maxDepth:opts.maxDepth??null,tags:opts.tags??null})
     }
+    function plugin(id){
+      if(typeof id!=="string"||!Object.hasOwn(nativePlugins,id))throw new Error("unknown plugin "+id)
+      const spec=nativePlugins[id]
+      const query=(method,args={})=>__engineScene({type:"nativePlugin",plugin:id,method,args})
+      const request=(key,method,args={})=>command("request",{key,value:{type:"nativePlugin",plugin:id,method,args}})
+      const methods={}
+      const api={query,command:request,request,methods}
+      for(const name of Object.keys(spec)){
+        const fn=spec[name]==="query"?(args={})=>query(name,args):(key,args={})=>request(key,name,args)
+        methods[name]=fn
+        if(!Object.hasOwn(api,name))api[name]=fn
+      }
+      return api
+    }
     const ctx={
       ...row,...instruments(row.owner),tick:frame.tick,seat:frame.seat,dt:frame.dt,seed:frame.seed,
       input:rows.length>1?{...frame.input}:frame.input,
       pressed:rows.length>1?{...frame.pressed}:frame.pressed,
       released:rows.length>1?{...frame.released}:frame.released,
       weather:rows.length>1?structuredClone(frame.weather):frame.weather,
-      draw,valid,ref:handle,read,query,scene,readMany:(ids,key)=>ids.map(id=>read(id,key)),
+      draw,valid,ref:handle,read,query,scene,plugin,readMany:(ids,key)=>ids.map(id=>read(id,key)),
       parent,children,ancestors,descendants,findChild,
       sendUp:(key,data=null,options={})=>hierarchySend("sendUp",key,data,options),
       sendDown:(key,data=null,options={})=>hierarchySend("sendDown",key,data,options),

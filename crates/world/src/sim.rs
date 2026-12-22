@@ -153,7 +153,7 @@ impl State{
  pub fn start(p:&Project,nav:&Navigation,seed:u32,player:u8)->Result<Self>{
     let mut groups=vec![];let mut units=vec![];
     let sides=p.game.armies.len();let battle=p.battle_settings()?;
-    let play=p.game.play.as_ref().map(|c|Arcade::start(p,nav.stage.as_deref().ok_or("missing game stage")?,c)).transpose()?;
+    let play=p.game.play.as_ref().map(|c|Arcade::start_with_seed(p,nav.stage.as_deref().ok_or("missing game stage")?,c,seed)).transpose()?;
     let walker=if sides==0&&play.is_none(){
         if player!=PLAYER_NONE&&player!=0{return Err("the journey has one seat".into())}
         Some(nav.level.as_ref().ok_or("Add Player, Walkable and Goal or deploy two to four armies.")?.start(nav)?)
@@ -185,7 +185,7 @@ impl State{
     let mut initial=Self{walker,play,passive:None,battle,tick:0,limit:p.game.tick_limit,seed,player,sides,controlled_seats:vec![],groups,units,result:None,encounters:0,sensors:BTreeSet::new(),eliminated:0,orders:0};
     if let Some(config)=&p.game.passive{
         let stage=nav.stage.as_deref().ok_or("missing passive extension stage")?;
-        let mut host=Arcade::start(p,stage,config)?;
+        let mut host=Arcade::start_with_seed(p,stage,config,seed)?;
         host.capture_subjects(stage,&initial)?;
         host.previous.clone_from(&host.poses);
         initial.passive=Some(host);

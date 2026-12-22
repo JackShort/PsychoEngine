@@ -28,6 +28,7 @@ pub struct Run{
  loading:Option<crate::levels::loader::Loader>,
  edits:Vec<Intervention>,
  transitions:Vec<reload::Transition>,applied:usize,
+ native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  pub state:State,pub trail:Trail,pub nav:Navigation,pub simulation:String,
  template:std::sync::Arc<Project>,pub initial:State,pub inputs:BTreeMap<u32,Vec<Command>>,
  pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,
@@ -38,19 +39,47 @@ impl Run{
  pub fn new(project:&Project,code:&[u8],seed:u32,seat:u8)->Result<Self>{
      Self::new_with_navigation(project,code,seed,seat,&[])
  }
+ /// Construct a `Run` with an explicit compiled `PluginRegistry` (e.g. isolated test registries).
+ pub fn new_with_plugins(
+     project:&Project,
+     code:&[u8],
+     seed:u32,
+     seat:u8,
+     registry:std::sync::Arc<crate::plugin::PluginRegistry>,
+ )->Result<Self>{
+     Self::new_with_navigation_and_plugins(project,code,seed,seat,&[],registry)
+ }
  /// Optional immutable tile cache. The simulation also works without it.
  pub fn new_with_navigation(project:&Project,code:&[u8],seed:u32,seat:u8,tiles:&[u8])->Result<Self>{
+     Self::new_with_navigation_and_plugins(
+         project,
+         code,
+         seed,
+         seat,
+         tiles,
+         std::sync::Arc::new(crate::plugin::global_sim_registry()),
+     )
+ }
+ fn new_with_navigation_and_plugins(
+     project:&Project,
+     code:&[u8],
+     seed:u32,
+     seat:u8,
+     tiles:&[u8],
+     native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
+ )->Result<Self>{
      project.validate()?;
+     native_plugins.validate_enabled(project.game.plugin_configs.keys())?;
      let template=std::sync::Arc::new(project.clone());
      let source=if !tiles.is_empty() && crate::levels::stream::enabled(project){
          let mut w=crate::levels::stream::World::new(template.clone())?;
          w.install_navigation(tiles);
          Some(std::sync::Arc::new(w))
      }else{None};
-     let (state,nav)=crate::levels::start(&template,seed,seat,source)?;
+     let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
      let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,template,state:state.clone(),trail:Trail::default(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,native_plugins,template,state:state.clone(),trail:Trail::default(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -61,7 +90,7 @@ impl Run{
     self.rewind_rules(None)?;
     self.loading=None;
     if crate::levels::config(&self.template).is_some(){
-        (self.initial,self.nav)=crate::levels::start(&self.template,seed,seat,self.stream_world())?;
+        (self.initial,self.nav)=crate::levels::start_with_plugins(&self.template,seed,seat,self.stream_world(),self.native_plugins.clone())?;
     }else{self.initial=State::start(&self.template,&self.nav,seed,seat)?;}
     self.state=self.initial.clone();self.trail=Trail::default();
     self.horizon=0;self.inputs.clear();self.keys.clear();self.cache.clear();self.events.clear();self.receipts.clear();self.opening();
@@ -141,6 +170,28 @@ impl Run{
  pub fn gpu_params(&self,preview:Option<&BTreeMap<String,crate::params::ParamValue>>)->[[f32;4];crate::params::GPU_PARAM_SLOTS*2]{
     let empty=crate::params::RuntimeParams::default();
     self.state.play.as_ref().map_or(&empty,|p|&p.params).pack_gpu(self.state.tick,preview)
+ }
+ /// Direct typed read access to an active compiled plugin's simulation state.
+ pub fn plugin_state(&self, id: &str) -> Option<&dyn crate::plugin::PluginState> {
+    self.state.host()?.native_states.get_raw(id)
+ }
+ /// Collect point lights emitted by all active compiled `SimPlugin`s in topological order.
+ pub fn collect_plugin_lights(&self, out: &mut Vec<crate::plugin::services::PluginLight>) {
+    let (Some(stage), Some(host)) = (self.nav.stage.as_deref(), self.state.host()) else {
+        return;
+    };
+    for plugin in stage.native_plugins.iter() {
+        if let Some(state) = host.native_states.get_raw(plugin.id())
+            && let Some(feed) = plugin.light_feed(state)
+        {
+            feed.collect_lights(out);
+        }
+    }
+ }
+ /// Direct read access to the active compiled `WaterField` provider, if any.
+ pub fn native_water_field(&self) -> Option<&dyn crate::plugin::services::WaterField> {
+    let stage = self.nav.stage.as_deref()?;
+    self.state.host()?.native_water_field(stage)
  }
  // One changing control sample per tick plus the historical burst allowance.
  // Use the initial contract for both live input and recording restoration.
@@ -280,7 +331,7 @@ impl Run{
     *self=fresh; Ok(())
  }
  fn fork_empty(&self)->Result<Self>{
-    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,template:self.template.clone(),state:self.initial.clone(),trail:Trail::default(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
+    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),trail:Trail::default(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
         rules:Rules::new(&self.code)?,inputs:BTreeMap::new(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{

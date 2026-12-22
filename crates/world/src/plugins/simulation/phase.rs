@@ -300,24 +300,22 @@ impl crate::Arcade {
 // A transition reuses the project's pinned plugin set. Carry only requested
 // shared entities. Private buffers cross levels only by explicit plugin ID.
 impl Storage {
-    pub(crate) fn check_carry(&self, carry: &crate::levels::Carry) -> Result<()> {
-        for id in &carry.extensions {
-            self.instance(id)?;
-        }
-        Ok(())
-    }
     pub(crate) fn inherit_extensions(
         &mut self,
         before: &Self,
         stage: &crate::Stage,
         carry: &crate::levels::Carry,
     ) -> Result<()> {
-        if before.is_empty() && carry.extensions.is_empty() {
+        if before.is_empty() && self.is_empty() {
             return Ok(());
         }
         let plan = &stage.plugins.as_ref().map_err(Clone::clone)?.1;
-        before.check_carry(carry)?;
-        self.check_carry(carry)?;
+        for id in &carry.extensions {
+            if before.contains(id) || self.contains(id) {
+                before.instance(id)?;
+                self.instance(id)?;
+            }
+        }
         for (id, source) in &before.0 {
             let target = self.get_mut(id)?;
             let program = plan.get(id)?;
