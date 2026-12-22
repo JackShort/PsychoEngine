@@ -41,6 +41,7 @@ Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPU
 | Icon and version details | Read back through the resource tree: nine sizes from 16 to 256 pixels, the game's name and the engine's version |
 | Content | Byte-identical to the Mac export of the same build. Every file matches its manifest. |
 | Two exports of one build | The same bytes |
+| Two player builds, the second after deleting its compiled files | The same bytes, in the same folder on the same Mac |
 
 These checks do not prove that Windows accepts the program, that Explorer draws the icon, or that a frame appears.
 
@@ -88,7 +89,7 @@ Copy `examples/lantern-road/dist/windows` to the PC, to a folder such as `C:\Gam
 3. Play with the keyboard. Check the picture and the sound, then close the window. Start it again: it opens in about a second.
 4. In Task Manager the process is called Lantern Road.
 5. In Command Prompt, in that folder: `start /wait lantern-road.exe --version` prints the engine version in the same window. `lantern-road.exe --version > out.txt` writes it to the file.
-6. Rename `content` to `content2` and double-click the program. A message box says the game's files are missing. Rename it back.
+6. Rename `content` to `content2` and double-click the program. A message box says "No game content found" and lists the folders it looked in. Rename it back.
 7. In PowerShell, start it on Direct3D 12: `$env:WGPU_BACKEND="dx12"; .\lantern-road.exe`. Without `dxcompiler.dll` it is expected to fail or hang while loading. With the DLL beside it (see [Direct3D 12](native-player.md#direct3d-12)) it should play.
 8. Copy a route from `examples/lantern-road/routes` beside the program and run `start /wait lantern-road.exe --route walk.json --report report.json`, with that file's name. In `report.json`, `verdict` is `pass` and `digest` equals `status.digest` from `./pe dev.route examples/lantern-road --route walk` on the Mac. This shows that the cross-built simulation is exact.
 9. Export a game with its own icon (`--icon assets/icon.png`) and check the icon in Explorer and the taskbar.
