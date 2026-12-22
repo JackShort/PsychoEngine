@@ -261,4 +261,30 @@ pub mod compiler {
             .unwrap();
         assert_eq!(out["tree"][0]["children"][0]["text"], "Buy 24");
     }
+    #[test]
+    fn forbidden_words_are_free_in_interface_text() {
+        let view = |body: &str| {
+            compile(&json!({"css":"","jsx":format!("function view(u){{return <screen>{body}</screen>}}")}))
+        };
+        let (_, _, code) = view(
+            "<button id={'console-'+'tab'} onPress=\"done\" title='import'>Don't await a random Date {/* eval */}</button>",
+        )
+        .unwrap();
+        use world::OrderPolicy;
+        let out = world::Rules::new(&code)
+            .unwrap()
+            .frame(&json!({"state":{},"local":{},"events":[]}))
+            .unwrap();
+        let button = &out["tree"][0]["children"][0];
+        assert_eq!(button["props"]["id"], "console-tab");
+        assert_eq!(button["text"], "Don't await a random Date ");
+        for (body, name) in [
+            ("<text>console {Date.now()}</text>", "Date"),
+            ("<text id={`a${console}`}/>", "console"),
+            ("<text {...u['constructor']}/>", "constructor"),
+        ] {
+            let error = view(body).err().unwrap();
+            assert!(error.contains(&format!("unsupported gameplay identifier {name}")), "{error}");
+        }
+    }
 }

@@ -52,6 +52,12 @@ pub(crate) fn deep_freeze<'a>(cx: &mut HostCtx<'a>, root: Val<'a>) {
                     stack.push(prop);
                 }
             }
+            // Not enumerable, but it would keep state between calls.
+            if cx.type_of(v) == "function"
+                && let Ok(prototype) = cx.get(v, "prototype")
+            {
+                stack.push(prototype);
+            }
         }
         cx.freeze(v);
     }
@@ -1330,6 +1336,8 @@ mod tests {
                 if (b.extra !== undefined) throw new Error("top-level property leaked")
                 if (!Object.isFrozen(a.TABLE) || !Object.isFrozen(a.TABLE.hero))
                     throw new Error("expected frozen nested tables")
+                if (!Object.isFrozen(a.hpOf[["proto", "type"].join("")]))
+                    throw new Error("expected a frozen function prototype")
                 let threw = false
                 try { a.TABLE.hero.hp = 999 } catch (e) { threw = true }
                 if (!threw || a.TABLE.hero.hp !== 34) throw new Error("expected freeze on const table")

@@ -166,3 +166,102 @@ fn gameplay_refuses_ambient_time_random_and_async_interfaces() {
     // Large gameplay scripts beyond the legacy 288 KiB ceiling cook cleanly.
     assert!(cook_rules(&format!("{source}{}", " ".repeat(crate::MAX_COOKED_GAMEPLAY_BYTES))).is_ok());
 }
+
+#[test]
+fn gameplay_accepts_forbidden_words_as_plain_text() {
+    for expression in [
+        r#"'console-'+'tab'"#,
+        r#"["console","import","Promise","random",'async'].join()"#,
+        r#""the constructor's prototype""#,
+        r#""\"Date\" \\""#,
+        r#"`console ${1+1} Date ${`await ${2}`} eval`"#,
+        "1 // console.log, it's a `Date\n",
+        "1 /* import ` ' ${ constructor */",
+        r#""é console 日本 🚀""#,
+        r#"{label:"random",é:"console"}"#,
+        r#"/['"`]/.test("x") ? "console" : 'Date'"#,
+        r#"f.key==="eval""#,
+    ] {
+        let source = format!("return {{step(f){{return {{v:{expression}}}}}}}");
+        let code = cook_rules(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        Rules::new(&code).unwrap().frame(&json!({})).unwrap();
+    }
+}
+
+#[test]
+fn gameplay_refuses_forbidden_names_reached_through_text() {
+    for (expression, identifier) in [
+        ("`${Date.now()}`", "Date"),
+        ("`a${`b${console}`}`", "console"),
+        ("`${(x)=>x}// `+Date.now()", "Date"),
+        ("`${(a)}//`+Date.now()+`${(a)}`", "Date"),
+        ("/[`'\"/*]/.test(Date)", "Date"),
+        ("f['constructor']", "constructor"),
+        ("f?.[\"constructor\"]", "constructor"),
+        ("f[`constructor`]", "constructor"),
+        ("f['__proto__']", "__proto__"),
+        ("f['\\x63onstructor']", "constructor"),
+        ("f['\\u{63}onstructor']", "constructor"),
+        ("f['con\\\nstructor']", "constructor"),
+        ("f['construc'+'tor']", "constructor"),
+        ("f['con'+('struc'+`t${'o'}r`)]", "constructor"),
+        ("Math['ran'+'dom']()", "random"),
+        ("f['Date']", "Date"),
+        ("{'__proto__':f}", "__proto__"),
+        ("{['proto'+'type']:f}", "prototype"),
+        ("(({'constructor':c})=>c)(f)", "constructor"),
+        ("(({['construc'+'tor']:c})=>c)(f)", "constructor"),
+        ("(k=>f[k])('constructor')", "constructor"),
+        ("'constructor' in f", "constructor"),
+        ("class{'constructor'(){}}", "constructor"),
+        ("class{#prototype=1}", "prototype"),
+        ("f.c\\u006fnstructor", "escapes"),
+        ("D\\u{61}te.now()", "escapes"),
+        ("__engineLibr\\u0061ry", "escapes"),
+        ("import('x')", "import"),
+        ("(async()=>1)()", "async"),
+        ("éDate", "Date"),
+    ] {
+        let source = format!("return {{step(f){{return {{v:{expression}}}}}}}");
+        let error = cook_rules(&source).expect_err(&source);
+        assert!(
+            error.contains("unsupported gameplay identifier") && error.contains(identifier),
+            "{source}: {error}"
+        );
+    }
+}
+
+/// No reading of the source can see these keys, so they must lead nowhere.
+#[test]
+fn a_key_assembled_at_run_time_cannot_reach_shared_state() {
+    const KEYS: &str = "const C=['construc','tor'].join(''),P=['proto','type'].join('');";
+    for (body, reason) in [
+        ("Math[['ran','dom'].join('')]()", "Gameplay randomness"),
+        ("f.step[C]('return 1')()", "Function constructor"),
+        ("f[C][P].n=1", "not extensible"),
+        ("f[C].n=1", "not extensible"),
+        ("[][C][P].push=1", "read only"),
+        ("''[C][P].n=1", "not extensible"),
+        ("(()=>1)[C][P].n=1", "not extensible"),
+        ("/./[C][P].n=1", "not extensible"),
+        ("(function*(){})()[C][P].n=1", "not extensible"),
+        ("[].values()[C][P].n=1", "not extensible"),
+        ("new Map()[C][P].n=1", "not extensible"),
+        ("new Uint8Array(1).buffer[C][P].n=1", "not extensible"),
+        ("Error()[C][P].n=1", "not extensible"),
+        ("f[['__pro','to__'].join('')].n=1", "undefined"),
+    ] {
+        let source = format!(
+            "return {{step(f){{if(!f.go)return{{}};f.step=()=>1;{KEYS}return {{v:{body}}}}}}}"
+        );
+        let code = cook_rules(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let error = Rules::new(&code).unwrap().frame(&json!({"go":true})).unwrap_err();
+        assert!(error.contains(reason), "{body}: {error}");
+    }
+    // Overriding what an object inherits still works.
+    let source = "return {step(){const e=Error('m');e.name='Mine';const o={};o.toString=()=>'own';\
+        class A{get n(){return 2}} class B extends A{} return {v:[String(e),String(o),new B().n]}}}";
+    let code = cook_rules(source).unwrap();
+    let out = Rules::new(&code).unwrap().frame(&json!({})).unwrap();
+    assert_eq!(out["v"], json!(["Mine: m", "own", 2]));
+}

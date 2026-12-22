@@ -74,6 +74,18 @@ Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the settin
 - Override individual material slots on any actor at 60 Hz by returning `actors.<id>.materials` (or writing `materials` through the `Visual` component in SDK behaviors). Target slots by authored material name (e.g. `"hands"`, `"screen"`), piece index (`"0"`..`"31"`), or wildcard (`"*"`), patching `tint`, `emission`, `emissionColor`, `opacity`, `roughness`, `metallic`, `wetness`, `uvOffset`, and `uvScale`. Pass `null` for a slot to remove its override or `null` for an individual field to reset it. See [Dynamic per-instance material overrides](materials.md#dynamic-per-instance-material-overrides).
 - A reload may supply `migrate(state, fromVersion, version)` and `onReload(c)`. Migrations must be pure. A failed migration leaves the active simulation and input ledger in place. Keep both module revisions when replaying an epoch change.
 
+### Names a script cannot use
+
+Gameplay scripts and `ui/game.jsx` must give the same result on every machine and in every replay, so the compiler refuses these names: `Date`, `random`, `crypto`, `console`, `eval`, `Function`, `RegExp`, `Promise`, `async`, `await`, `import`, `export`, `globalThis`, `setTimeout`, `Atomics`, `WebAssembly`, `SharedArrayBuffer`, `constructor`, `prototype` and `__proto__`. The error is `unsupported gameplay identifier <name>`. Use `f.tick` for time and `c.draw(stream)` or `f.draw(stream)` for randomness.
+
+The words are free in strings, template text, JSX text, attribute values and comments: `<button id="console-tab">Random date</button>` is accepted. Three uses are still refused:
+
+- Code inside `${}` or a JSX `{}`, which is checked like any other code.
+- A quoted property key, such as `x["Date"]`, `{"random": 1}` or `x["ran" + "dom"]`.
+- A string that is exactly `constructor`, `prototype` or `__proto__`, since it could be used as a key. Longer text that contains the word is accepted.
+
+Write names without `\u` escapes. Built-in prototypes and constructors, such as `Object` and `Array`, are read-only, so a script cannot add to or replace their members. An object can still override what it inherits.
+
 ### Composable Scene Graph (`sdk.sceneGraph`)
 
 Set `game.play.sdk.sceneGraph: true` (or `game.play.sdk.version >= 2`) to opt in to uniform subtree simulation while keeping existing v1 games and recordings bit-identical. When enabled:
