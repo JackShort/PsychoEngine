@@ -1096,6 +1096,10 @@ mod tests {
         assert_eq!(stale["playerStale"], false);
         assert_eq!(stale["newestSource"], "crates/engine/src/lib.rs");
         assert!(stale["action"].as_str().unwrap().contains("scripts/build.sh"));
+        // The renderer is part of the player.
+        fs::create_dir_all(dir.join("crates/render/src")).unwrap();
+        fs::write(dir.join("crates/render/src/render.rs"), "// r").unwrap();
+        assert_eq!(checkout_freshness(&dir, &bin, &wasm)["playerStale"], true);
         let _ = fs::remove_dir_all(&dir);
     }
 
