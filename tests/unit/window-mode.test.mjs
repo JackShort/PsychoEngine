@@ -202,3 +202,23 @@ test('denied requests release pending state without changing reported mode',asyn
   assert(p.read().windowError)
   assert(!p.read().windowPending)
 })
+
+test('sound turned on by a game waits for a gesture and a visible page',()=>{
+  const calls=[],ctx={prefs:{sound:true},document:{hidden:false},
+    audio:{settings:()=>calls.push('settings'),unlock:()=>calls.push('unlock')}}
+  const {audio,gesture}=vm.runInNewContext([block('let quietOutput,','let composing='),
+    block('function command(','function pollDevices('),
+    ";({gesture:()=>sound(),audio:data=>command({kind:'platform',name:'audio',data})})"].join('\n'),ctx)
+  const set=data=>{calls.length=0;audio(data);return calls.join()}
+  assert.equal(set({sound:true}),'settings')
+  assert.equal(set({sound:false}),'settings')
+  calls.length=0
+  gesture()
+  assert.deepEqual(calls,[],'a gesture opened audio for a muted game')
+  ctx.document.hidden=true
+  assert.equal(set({sound:true}),'settings')
+  ctx.document.hidden=false
+  assert.equal(set({sound:true}),'settings,unlock')
+  ctx.audio.ctx={state:'running'}
+  assert.equal(set({volume:.5}),'settings')
+})

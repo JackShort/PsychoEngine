@@ -246,7 +246,7 @@ function change(next){
 // Audio initialization can take hundreds of milliseconds on the first click.
 // Where supported, prepare a silent context during renderer creation. No
 // output sink or mixer is attached until a keyboard, pointer or UI gesture.
-let quietOutput,quieting,activatingOutput
+let quietOutput,quieting,activatingOutput,gestured=false
 function closeQuietOutput(){
   const ctx=quietOutput;quietOutput=undefined;quieting=undefined
   if(ctx&&ctx.state!=='closed')ctx.close().catch(()=>{})
@@ -260,8 +260,12 @@ function prepareOutput(){
     if(ctx.state==='running')quieting=ctx.suspend().catch(()=>{if(quietOutput===ctx)closeQuietOutput()})
   }catch{closeQuietOutput()} // Some devices require activation before creation.
 }
-function sound(){
-  if(!audio||!prefs.sound||document.hidden||activatingOutput||audio.ctx?.state==='running')return
+// The browser may start audio at any time after the page's first gesture. A
+// menu's own sound switch relies on that, as its command arrives from the
+// worker once the click is over.
+function sound(gesture=true){
+  gestured||=gesture
+  if(!gestured||!audio||!prefs.sound||document.hidden||activatingOutput||audio.ctx?.state==='running')return
   if(quietOutput&&!audio.ctx){
     const ctx=quietOutput
     try{
@@ -432,7 +436,7 @@ function command(c,list){
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
     case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});break
     case 'speed':speed=Math.min(2,Math.max(.1,+d.rate||1));break
-    case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();break
+    case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
     case 'windowMode':setWindowMode(d.mode,list);break
     case 'outputResolution':case 'antiAliasing':setGraphics(c.name,d.mode);break
     case 'frameLimit':

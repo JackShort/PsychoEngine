@@ -33,17 +33,25 @@ function step(f){
 }
 return {step}`
 const ui={
+  presentation:{audio:{ambient:'wind'}},
   css:'screen{padding:16px;gap:12px}button{width:170px;height:46px;background:#283644;color:white}',
   jsx:`
 function view(u){
-  if(u.game.phase==='menu')return <screen><button id="start" onPress="start">Start</button></screen>
+  if(u.game.phase==='menu')return <screen>
+    <button id="start" onPress="start">Start</button>
+    <button id="quiet" onPress="quiet">Start muted</button>
+  </screen>
   if(u.game.phase==='paused')return <screen>
     <button id="settings" onPress="settings">{u.state.saved?'Saved':'Settings'}</button>
     <button id="resume" onPress="resume">Resume</button>
     <button id="restart" onPress="restart">Restart</button>
     <button id="exit" onPress="exit">Exit</button>
+    <button id="sound" onPress="sound">Sound</button>
   </screen>
-  return <screen><button id="pause" onPress="pause">Pause</button></screen>
+  return <screen>
+    <button id="pause" onPress="pause">Pause</button>
+    <button id="sound" onPress="sound">Sound</button>
+  </screen>
 }
 function handle(e,s){
   if(e.action==='start'||e.action==='restart'){
@@ -59,7 +67,11 @@ function handle(e,s){
   }else if(e.action==='resume'){
     send({kind:'apply'})
     command('resume')
-  }else if(e.action==='exit')command('menu')
+  }else if(e.action==='quiet'){
+    command('audio',{sound:false})
+    command('start')
+  }else if(e.action==='sound')command('audio',{sound:true})
+  else if(e.action==='exit')command('menu')
 }`
 }
 
@@ -121,6 +133,20 @@ try{
   await click('exit')
   await click('start')
   await check([['start',1]])
+  // The first click opens the audio output, and a mute can arrive before it
+  // is ready. Turning sound on later must not wait for another key or click.
+  for(const paused of [false,true]){
+    await page.reload()
+    await page.evaluate(async()=>{window.report=(await import(document.querySelector('script[type=module]').src)).inspect})
+    await click('quiet')
+    await wait(()=>report().phase==='playing'&&report().tick>=30)
+    assert.equal((await page.evaluate(()=>report().audio)).running,false)
+    if(paused)await click('pause')
+    await click('sound')
+    await wait(()=>report().audio.state==='running')
+    if(paused)await click('resume')
+    await wait(()=>report().audio.running&&report().audio.peak>0)
+  }
   assert.deepEqual(errors,[])
   console.log('Portable UI start, paused settings, resume, restart and return to menu passed')
 }finally{
