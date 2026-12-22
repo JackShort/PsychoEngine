@@ -80,6 +80,14 @@ With several views (split screen or a headset), each view draws the far field fr
 
 With `play.navigation`, each cell bakes its own packed walk tile (~35 kB for a 32 × 32 1 m cell) and joins incrementally across all live cells and strata, including authored navigation links (`door`, `passage`, `ladder`, `platform`, etc.) and live `blockers`. Coarse long-range routing searches live and unloaded cells in three dimensions across strata. See [streamed navigation](navigation.md#streamed-worlds).
 
+### Precomputing named cells
+
+Set `game.play.levels.cells.stream.budget.navigationCacheKib` to a positive integer to move the immutable part of navigation baking to package export. The default of zero adds no file. For example, `32768` allows up to 32 MiB of compressed data in `navigation.tiles`. This file is part of the initial download. Its bytes stay resident, but the player expands tiles only when needed. The usual cell trim frees expanded copies. Budget for the download, the largest individual uncompressed tile and the live navigation region.
+
+Export visits named cells in increasing distance from the initial cell, breaking ties by grid address. It skips tiles that individually need more scratch bytes than the budget and stops before exceeding the package allowance. Implicit cells outside that selection still derive navigation on demand. Scenes with only a few named cells may have a small speedup.
+
+The standard desktop and web players use the archive automatically. Its version, source project, payload and tile indices are checked. Missing, obsolete or invalid cached tiles are rebuilt from the catalogue. As with all packaged assets, file delivery and integrity checks still apply. Standalone `Game::new`, replay and CLI simulation do not require a cache. The setting is excluded from the simulation ID, so an identical recording works at any budget.
+
 ## Restrictions
 
 These are not supported in a streamed world yet and are rejected by validation: `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. Streamed cell terrain and visuals use analytic heightfield horizon self-shadowing and per-visual PBR shading rather than the main forward sun shadow cascades or virtual-texture material splats.

@@ -34,9 +34,18 @@ pub struct Run{
 }
 impl Run{
  pub fn new(project:&Project,code:&[u8],seed:u32,seat:u8)->Result<Self>{
+     Self::new_with_navigation(project,code,seed,seat,&[])
+ }
+ /// Optional immutable tile cache. The simulation also works without it.
+ pub fn new_with_navigation(project:&Project,code:&[u8],seed:u32,seat:u8,tiles:&[u8])->Result<Self>{
      project.validate()?;
      let template=std::sync::Arc::new(project.clone());
-     let (state,nav)=crate::levels::start(&template,seed,seat,None)?;
+     let source=if !tiles.is_empty() && crate::levels::stream::enabled(project){
+         let mut w=crate::levels::stream::World::new(template.clone())?;
+         w.install_navigation(tiles);
+         Some(std::sync::Arc::new(w))
+     }else{None};
+     let (state,nav)=crate::levels::start(&template,seed,seat,source)?;
      let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
      let rules=Rules::new(code)?;
      let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,template,state:state.clone(),trail:Trail::default(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};

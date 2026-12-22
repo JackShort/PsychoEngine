@@ -10,14 +10,14 @@ use std::sync::atomic::Ordering;
 #[allow(dead_code)]
 pub(super) struct Queue {
     wanted: Vec<Cell>,
-    running: bool,
+    pub(super) running: bool,
     pub(super) derived: u64,
 }
 impl World {
     /// Replace the warm list with `cells`, nearest first.
     pub fn warm(self: &Arc<Self>, cells: Vec<Cell>) {
         let mut q = self.queue.lock().unwrap();
-        q.wanted = cells.into_iter().filter(|&c| !self.cached(c)).rev().collect();
+        q.wanted = cells.into_iter().filter(|&c| self.needs_warm(c)).rev().collect();
         #[cfg(not(target_arch = "wasm32"))]
         if !q.running && !q.wanted.is_empty() {
             q.running = true;
@@ -37,10 +37,9 @@ impl World {
                     if pause > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(u64::from(pause)));
                     }
-                    if !w.cached(c) && w.content(c).is_ok() {
+                    if w.needs_warm(c) && w.content(c).is_ok() && w.tile(c).is_ok() {
                         w.queue.lock().unwrap().derived += 1;
                     }
-                    let _ = w.tile(c);
                 }
             });
             if spawned.is_err() {
@@ -53,10 +52,13 @@ impl World {
         let mut done = 0;
         while done < budget {
             let Some(c) = self.queue.lock().unwrap().wanted.pop() else { break };
-            if !self.cached(c) && self.content(c).is_ok() {
+            if self.needs_warm(c) {
+                // Count attempts even when static content was already present.
                 done += 1;
+                if self.content(c).is_ok() {
+                    let _ = self.tile(c);
+                }
             }
-            let _ = self.tile(c);
         }
         done
     }

@@ -529,7 +529,7 @@ async function start(data) {
   const overlap = wasmDirect && coarse?.transfer >= 262144
   let nearingEnd
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
-  const [module, world, code, meta, foundation, materials, people, mounts, skyData, uiData, levelIndex] = await Promise.all([
+  const [module, world, code, meta, foundation, materials, people, mounts, skyData, uiData, levelIndex, walkTiles] = await Promise.all([
     asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.psbc'),
     planar?null:asset('scenery.json'),planar?null:asset('scenery/foundation.mesh'),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
@@ -537,7 +537,8 @@ async function start(data) {
     !planar&&manifest.files['actors/horse.act']?asset('actors/horse.act'):new Uint8Array(),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,
     manifest.files['interface.pui']?asset('interface.pui'):null,
-    manifest.files['levels.json']?asset('levels.json'):null
+    manifest.files['levels.json']?asset('levels.json'):null,
+    manifest.files['navigation.tiles']?asset('navigation.tiles'):null
   ])
   const loaded = now()
   source = JSON.parse(text(world))
@@ -550,7 +551,7 @@ async function start(data) {
   coarseMaterials=materials
   program=module
   wasm = initSync({module})
-  g = new Game(text(world),code)
+  g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(source.game.play?.levels){
     if(!levelIndex)throw Error('Missing level index')
     levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{asset,send,publish:publishLevel,now})

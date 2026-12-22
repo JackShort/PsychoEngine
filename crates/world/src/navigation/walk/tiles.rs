@@ -27,14 +27,14 @@ const DIRS: [(i32, i32); 8] = [
     (-1, -1),
 ];
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) enum PackedTarget {
     Local(u16),
     /// Tile-local column (may lie outside `[0, side)`) and tile-local floor Y.
     Remote([i16; 2], f32),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct ExtraEdge {
     pub from: u16,
     pub to: u16,
@@ -42,7 +42,7 @@ pub(crate) struct ExtraEdge {
     pub sides: Option<[u16; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct OrthoSeam {
     pub from: u16,
     pub col: [i16; 2],
@@ -50,12 +50,18 @@ pub(crate) struct OrthoSeam {
     pub cost: u32,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct DiagSeam {
     pub from: u16,
     pub to: PackedTarget,
     pub cost: u32,
     pub sides: [PackedTarget; 2],
+}
+
+mod cache;
+
+fn deserialize_supports<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Arc<str>>, D::Error> {
+    Ok(Vec::<String>::deserialize(d)?.into_iter().map(Arc::from).collect())
 }
 
 fn serialize_supports<S: serde::Serializer>(
@@ -73,9 +79,9 @@ fn serialize_supports<S: serde::Serializer>(
 /// Packed walk-surface storage for one profile inside a cell tile.
 /// Common single-floor terrain encodes all 8 local neighbour edges in a
 /// single `u8` bitmask per span, shrinking tile RAM by ~15–20x.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PackedLayer {
-    #[serde(serialize_with = "serialize_supports")]
+    #[serde(serialize_with = "serialize_supports", deserialize_with = "deserialize_supports")]
     pub supports: Vec<Arc<str>>,
     pub columns: Vec<u16>,
     pub support_idx: Vec<u16>,
@@ -134,7 +140,7 @@ impl PackedLayer {
 }
 
 /// One cell's walk surface for every profile, in cell-local metres.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Tile {
     pub side: u32,
     pub margin: u32,

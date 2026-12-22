@@ -1739,9 +1739,12 @@ impl Runtime {
         } else {
             None
         };
+        let cache_file = world::levels::stream::cooked::FILE;
+        let tiles = if bundle.has(cache_file) { bundle.read(cache_file)? } else { Vec::new() };
         launch.end("files", player::timestamp());
         let source = parse(&world);
-        let game = Game::new(&world, &code)?;
+        let game = Game::with_navigation(&world, &code, &tiles)?;
+        drop(tiles);
         let (tx, rx) = channel();
         let mut this = Self {
             window,
