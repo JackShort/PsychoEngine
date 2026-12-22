@@ -52,12 +52,58 @@ struct Joint {
     current: Mat4,
     previous: Mat4,
 }
-const NO_LAYER: u32 = material::MAX_LAYERS as u32;
+const NO_LAYER: u32 = material::DIRECT_LAYERS as u32;
 /// Base low-byte value in `Object.meta[3]` (`instance.refs.w`) selecting an RTT
 /// layer (`RTT_SLOT_BASE + slot` for `slot in 0..world::MAX_RENDER_TARGETS`).
 pub(crate) const RTT_SLOT_BASE: u32 = NO_LAYER + 1;
 const _: () = assert!(RTT_SLOT_BASE as usize + world::MAX_RENDER_TARGETS <= 256);
-const _: () = assert!(material::MAX_LAYERS.is_multiple_of(4));
+const _: () = assert!(material::MAX_LAYERS.is_multiple_of(4) && material::DIRECT_LAYERS.is_multiple_of(4));
+/// How an instance names its materials. A slot takes a byte while the array
+/// holds every layer. Paged slots take twelve bits: the upper four of the
+/// texture sit above a 20-bit entity tag, those of the emissive map above a
+/// 19-bit descriptor row. Match `model_tag` and its neighbours in main.wgsl.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Ids {
+    pub paged: bool,
+}
+impl Ids {
+    const HIGH_ROWS: u32 = 0x7800_0000;
+    /// The ID of no layer. The camera targets follow it.
+    pub fn none(self) -> u32 {
+        if self.paged { material::MAX_LAYERS as u32 } else { NO_LAYER }
+    }
+    fn camera(self, target: u32) -> u32 {
+        self.none() + 1 + target
+    }
+    /// What the wide fields leave for tags and descriptor rows.
+    pub fn check(self, entities: usize, rows: usize) -> Result<(), String> {
+        if self.paged && (entities + 2000 > 1 << 20 || rows >= 1 << 19) {
+            return Err(format!("a level with paged materials holds at most 1,046,576 entities and 524,287 morph rows, not {entities} and {rows}"));
+        }
+        Ok(())
+    }
+    /// Move the upper bits of both IDs into the words with room for them.
+    fn pack(self, mut meta: [u32; 4], texture: u32, glow: u32) -> [u32; 4] {
+        meta[2] |= texture & 255;
+        meta[3] |= glow & 255;
+        if self.paged {
+            debug_assert!(meta[0] & 0x00f0_0000 == 0 && meta[3] & Self::HIGH_ROWS == 0);
+            meta[0] |= (texture >> 8) << 20;
+            meta[3] |= (glow >> 8) << 27;
+        }
+        meta
+    }
+    pub fn tag(self, meta: &[u32; 4]) -> u32 {
+        meta[0] & if self.paged { 0x000f_ffff } else { TAG_MASK }
+    }
+    pub fn texture(self, meta: &[u32; 4]) -> Option<u32> {
+        let id = meta[2] & 255 | if self.paged { meta[0] >> 12 & 0xf00 } else { 0 };
+        (id < self.none()).then_some(id)
+    }
+    pub fn rows(self, meta: &[u32; 4]) -> u32 {
+        meta[3] & if self.paged { !Self::HIGH_ROWS } else { u32::MAX }
+    }
+}
 /// Lower 24 bits of `Object.meta[0]` carry `root.tag`; the upper 8 bits store
 /// inverted wetness response `round((1 - wetness) * 255)` so default `wetness = 1`
 /// leaves `meta[0] == root.tag`.
@@ -786,6 +832,7 @@ enum ViewmodelSight {
 }
 struct Planner {
     demand: demand::Demand,
+    ids: Ids,
     jobs:Jobs,
     coverage: [f32; material::MAX_LAYERS],
     roots: Vec<Root>,
@@ -1063,6 +1110,7 @@ impl Planner {
             shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
             requests: BTreeSet::new(),
             demand: demand::Demand::default(),
+            ids: Ids::default(),
             wind: 0.,
             wind_clock: 0.,
             has_wind: false,
@@ -1875,8 +1923,8 @@ impl Planner {
                     #[cfg(not(fault = "foliage_wind_skip_pack"))]
                     let wind_bits = wind_cfg.map_or(0, |w| w.pack());
                     let glow_map = eff_rtt_slot.map_or_else(
-                        || response.emissive_map.unwrap_or(NO_LAYER),
-                        |r| RTT_SLOT_BASE + r,
+                        || response.emissive_map.unwrap_or(self.ids.none()),
+                        |r| self.ids.camera(r),
                     );
                     let moving = matrix != old
                         || piece.skin.is_some()
@@ -1899,12 +1947,16 @@ impl Planner {
                             // blend flag readable on either side of one half.
                             if response.blend { 1. } else { 0. } + thickness,
                         ),
-                        meta: [
-                            pack_tag_wetness(root.tag, response.wetness),
-                            pack_joints_material(joints, mat_flags),
-                            response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
-                            glow_map | meta,
-                        ],
+                        meta: self.ids.pack(
+                            [
+                                pack_tag_wetness(root.tag, response.wetness),
+                                pack_joints_material(joints, mat_flags),
+                                shading_bits | wind_bits,
+                                meta,
+                            ],
+                            response.texture.unwrap_or(self.ids.none()),
+                            glow_map,
+                        ),
                         uv_xform,
                     };
                     let (start, count) = if part.high {
@@ -2903,6 +2955,10 @@ impl Visuals {
             self.planner.sun_dynamic_hash,
             self.planner.sun_dynamic_count,
         )
+    }
+    /// Name materials the way the surface programs now read them.
+    pub(crate) fn page_materials(&mut self, paged: bool) {
+        self.planner.ids = Ids { paged };
     }
     pub(crate) fn material_demand(&self) -> &[f32] {
         &self.planner.demand.scores

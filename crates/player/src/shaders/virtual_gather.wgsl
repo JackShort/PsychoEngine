@@ -17,12 +17,12 @@ fn gather(@builtin(global_invocation_id) id:vec3u){
     if p.x>=size.x||p.y>=size.y{ return; }
     let code=textureLoad(feedback,p,0).x;
     if code==0u{ return; }
-    let slot=(code>>24u)-1u;
+    let slot=(code>>20u)-1u;
     if slot>=MATERIAL_COUNT{ return; }
     let info=vt_table.layer[slot];
-    let level=(code>>20u)&15u;
-    let x=code&1023u;
-    let y=(code>>10u)&1023u;
+    let level=(code>>16u)&15u;
+    let x=code&255u;
+    let y=(code>>8u)&255u;
     let t0=info.y/128u;
     let count=t0>>level;
     if info.y==0u||level>=info.w||x>=count||y>=count{ return; }

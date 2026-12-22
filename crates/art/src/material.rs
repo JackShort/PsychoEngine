@@ -1,8 +1,14 @@
 //! Portable material stream. Base color/coverage and tangent XY/roughness/metallic.
 use serde::{Serialize,Deserialize};
-/// Model slots occupy a byte. Leave space for no layer and four camera
-/// targets. Virtual heights are packed in groups of four.
-pub const MAX_LAYERS:usize=248;
+/// The distinct layers one level can hold. A layer's slot is its ID in the
+/// level, wherever the player keeps its pixels. Instances carry it in twelve
+/// bits, and the table of all of them fits one portable uniform buffer.
+pub const MAX_LAYERS:usize=2048;
+/// The most layers the player draws straight from its array, each at the
+/// array layer its slot names. Their slots occupy a byte, with room for no
+/// layer and four camera targets. Virtual heights are packed in groups of
+/// four. A level with more shares the array between the layers in use.
+pub const DIRECT_LAYERS:usize=248;
 pub const EDGES:[u32;3]=[64,256,512];
 pub const ALPHA:u32=1;
 pub const LEAVES:u32=2;

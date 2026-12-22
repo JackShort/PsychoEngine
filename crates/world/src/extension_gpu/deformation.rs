@@ -201,7 +201,7 @@ pub fn link(src:String)->String {
             if (refs&0x80000000u)!=0u {row=model_deltas[oe_stream_head(refs)+3u]>>8u;}"#)
         .replace("/*OE_STREAM_VISUAL*/",r#"
             if (instance.refs.w&0x80000000u)!=0u {
-                let h=oe_stream_head(instance.refs.w);
+                let h=oe_stream_head(model_rows(instance.refs));
                 o.p=oe_stream_pos(h,index,o.p,false);
                 o.pos=f.clip*vec4f(o.p,1.);
                 o.old=f.previous*vec4f(oe_stream_pos(h,index,(old*vec4f(shape.previous,1.)).xyz,true),1.);
@@ -209,15 +209,15 @@ pub fn link(src:String)->String {
             }"#)
         .replace("/*OE_STREAM_DEPTH*/",r#"
             if (instance.refs.w&0x80000000u)!=0u {
-                p=oe_stream_pos(oe_stream_head(instance.refs.w),index,p,false);
+                p=oe_stream_pos(oe_stream_head(model_rows(instance.refs)),index,p,false);
             }"#)
         .replace("/*OE_STREAM_NORMAL*/",r#"
             if (instance.refs.w&0x80000000u)!=0u {
-                normal=oe_stream_normal(oe_stream_head(instance.refs.w),index,normal);
+                normal=oe_stream_normal(oe_stream_head(model_rows(instance.refs)),index,normal);
             }"#)
         .replace("/*OE_STREAM_CASTER*/",r#"
             if (instance.refs.w&0x80000000u)!=0u {
-                let p=oe_stream_pos(oe_stream_head(instance.refs.w),index,(m*vec4f(shape.point,1.)).xyz,false);
+                let p=oe_stream_pos(oe_stream_head(model_rows(instance.refs)),index,(m*vec4f(shape.point,1.)).xyz,false);
                 projected=light*vec4f(p,1.);
             }"#)
 }

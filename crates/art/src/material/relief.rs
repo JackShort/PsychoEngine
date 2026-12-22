@@ -74,18 +74,26 @@ pub fn regions(color: &mut [u8; 4], response: &mut [u8; 4], r: [f32; 4]) {
 /// stretched and compressed, take those two bytes of its word, each a slot
 /// plus one, zero for none.
 pub fn link(layer: &Layer) -> u32 {
-    let Some(slot) = layer.relief else { return 0 };
+    links(layer)[0]
+}
+
+/// The link word and a second one with the upper half of each slot it names,
+/// in the same byte. Only a level of more layers than a byte counts has any.
+/// Match `linked` in main.wgsl.
+pub fn links(layer: &Layer) -> [u32; 2] {
+    let Some(slot) = layer.relief else { return [0; 2] };
+    let split = |s: Option<u32>, at: u32| s.map_or([0; 2], |s| [((s + 1) & 255) << at, ((s + 1) >> 8) << at]);
+    let join = |parts: [[u32; 2]; 3]| parts.into_iter().fold([0; 2], |a, b| [a[0] | b[0], a[1] | b[1]]);
     if layer.stretched.is_some() || layer.compressed.is_some() {
-        let one = |s: Option<u32>| s.map_or(0, |s| (s + 1).min(255));
-        return (slot + 1).min(255) | one(layer.stretched) << 8 | one(layer.compressed) << 16;
+        return join([split(Some(slot), 0), split(layer.stretched, 8), split(layer.compressed, 16)]);
     }
     let steps = layer.height.map_or(0, |h| (h / HEIGHT_STEP_M).round().clamp(0., 255.) as u32);
     let nibble = |v: f32| (v.clamp(0., 1.) * EDGE_STEPS).round() as u32;
-    let second = layer.layer.map_or(0, |l| {
+    let edge = layer.layer.map_or(0, |_| {
         let [height, sharpness] = layer.layer_edge.unwrap_or([0., 0.5]);
-        (l + 1).min(255) << 16 | nibble(height) << 24 | nibble(sharpness) << 28
+        nibble(height) << 24 | nibble(sharpness) << 28
     });
-    (slot + 1).min(255) | steps << 8 | second
+    join([split(Some(slot), 0), split(layer.layer, 16), [steps << 8 | edge, 0]])
 }
 
 /// Decodes the relief map slot from a packed link word (inverse of [`link`]).
@@ -150,6 +158,9 @@ mod tests {
         assert_eq!(link(&Layer { relief: None, ..second.clone() }), 0);
         // Without its edge the layer follows the mask alone, half sharp.
         assert_eq!(link(&Layer { layer_edge: None, ..second }) >> 24, 8 << 4);
+        // Slots past a byte split between the two words.
+        let far = Layer { relief: Some(255), layer: Some(1999), layer_edge: Some([0.6, 1.]), ..base };
+        assert_eq!(links(&far), [48 << 8 | (2000 & 255) << 16 | 9 << 24 | 15 << 28, 1 | 7 << 16]);
     }
     #[test]
     fn skin_holds_wrinkle_maps_in_its_word_and_regions_in_free_channels() {

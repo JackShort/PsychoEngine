@@ -10,7 +10,11 @@ struct Skin{
 
 @group(0) @binding(10) var materials_rgb:texture_2d_array<f32>;
 @group(0) @binding(11) var materials_orm:texture_2d_array<f32>;
-// Match material::MAX_LAYERS, visual::RTT_SLOT_BASE and MAX_RENDER_TARGETS.
+// Material IDs this shader knows. Match material::DIRECT_LAYERS, visual::Ids
+// and MAX_RENDER_TARGETS. Without paging an ID is also its array layer. The
+// link step (materials/link.rs) turns paging on and widens the count to
+// material::MAX_LAYERS for an export whose layers do not all fit the array.
+const PAGED=false;
 const MATERIAL_COUNT=248u;
 const MODEL_LAYER_END=64u+MATERIAL_COUNT;
 const RTT_FIRST=MATERIAL_COUNT+1u;
@@ -20,10 +24,33 @@ struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
 /*OE_MATERIAL_DETAIL*/
 /*OE_MATERIAL_VIRTUAL*/
 /*OE_RTT_DECL*/
+// Where a paged material reads the shared array: coordinates, array layer
+// and level. Its table entry names the layer it was given. One that has none
+// now reads its small tile, which is always resident: 32 texels in a cell of
+// 64, so the wrapped border keeps every filter tap inside. The cell's fifth
+// level holds the tile's mean. See materials/pool.rs.
+fn paged_at(slot:u32,p:vec2f,lod:f32)->vec4f{
+    let config=surfaces.layer[slot];
+    let word=u32(config.z);
+    let layer=f32(word>>16u);
+    if config.x!=32.{return vec4f(p,layer,lod);}
+    let cell=vec2f(f32((word>>8u)&7u),f32((word>>11u)&7u));
+    return vec4f((cell*64.+16.+fract(p)*32.)/config.w,layer,clamp(lod-config.y,0.,4.));
+}
+fn array_rgb(slot:u32,p:vec2f,lod:f32)->vec4f{
+    if !PAGED{return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);}
+    let at=paged_at(slot,p,lod);
+    return textureSampleLevel(materials_rgb,tile_sampler,at.xy,i32(at.z),at.w);
+}
+fn array_orm(slot:u32,p:vec2f,lod:f32)->vec4f{
+    if !PAGED{return textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),lod);}
+    let at=paged_at(slot,p,lod);
+    return textureSampleLevel(materials_orm,tile_sampler,at.xy,i32(at.z),at.w);
+}
 fn surface_color(slot:u32,p:vec2f,lod:f32)->vec4f{
     /*OE_VIRTUAL_COLOR*/
     /*OE_DETAIL_COLOR*/
-    return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
+    return array_rgb(slot,p,lod);
 }
 struct SurfaceSample{
     base:vec3f, alpha:f32, detail:vec2f, roughness:f32, metal:f32
@@ -36,8 +63,8 @@ fn baked(slot:u32,p:vec2f,span:f32)->SurfaceSample{
     var tex:vec4f;
     var nrm:vec4f;
     /*OE_DETAIL_PAIR*/{
-        tex=textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),lod);
-        nrm=textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),lod);
+        tex=array_rgb(slot,p,lod);
+        nrm=array_orm(slot,p,lod);
     }
     // 8-bit neutral tangent components are exactly 128. Treat them as zero
     // so UV seams on smooth unperturbed surfaces cannot catch the light.
@@ -290,7 +317,7 @@ struct ModelInstance {
     tint:vec4f,
     glow:vec4f,
     response:vec4f,
-    refs:vec4u,
+    refs:vec4u, // see visual::Ids
     uv_xform:vec4f,
 }
 struct ModelJoint{current:mat4x4f,old:mat4x4f}
@@ -303,6 +330,12 @@ struct ModelJoint{current:mat4x4f,old:mat4x4f}
 // last word of the morph row's header; zero with no row.
 struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32}
 /*OE_STREAM_FUNCTIONS*/
+// The fields of `refs`. An ID above a byte keeps its upper four bits above
+// the entity tag, or above the descriptor row for the emissive map.
+fn model_tag(refs:vec4u)->u32{return refs.x&select(0x00ffffffu,0x000fffffu,PAGED);}
+fn model_rows(refs:vec4u)->u32{return refs.w&select(0xffffffffu,0x87ffffffu,PAGED);}
+fn model_texture(refs:vec4u)->u32{return (refs.z&255u)|select(0u,(refs.x>>12u)&0xf00u,PAGED);}
+fn model_glow_high(refs:vec4u)->u32{return select(0u,(refs.w>>27u)&15u,PAGED);}
 fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
     var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
     var row=refs>>8u;
@@ -541,8 +574,8 @@ fn metal_and_glow(y:f32)->u32{
     var o:Varying;
     let m=deform(v,instance,false);
     let old=deform(v,instance,true);
-    let shape=morph_vertex(v,instance.refs.w,index);
-    let slab=slab_for(instance.refs.w);
+    let shape=morph_vertex(v,model_rows(instance.refs),index);
+    let slab=slab_for(model_rows(instance.refs));
     let disp_n=transform_normal(m,v.norm.xyz);
     let old_disp_n=transform_normal(old,v.norm.xyz);
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
@@ -575,9 +608,9 @@ fn metal_and_glow(y:f32)->u32{
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
     o.dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(model_glow_high(instance.refs)<<16u),64u+model_texture(instance.refs),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
-    o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+    o.data=vec4f(f32(model_tag(instance.refs)),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
     // A negative test level marks a strand and holds how far it has faded in.
     if instance.glow.w<0.{
@@ -589,7 +622,7 @@ fn metal_and_glow(y:f32)->u32{
         o.albedo.a=instance.tint.a;
         o.data.w=v.color.a;
     }
-    let rtt_tag=instance.refs.x&0x00ffffffu;
+    let rtt_tag=model_tag(instance.refs);
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
     return o;
 }
@@ -602,13 +635,13 @@ struct DepthPoint{
 @vertex fn visual_depth(v:ModelVertex,@builtin(vertex_index) index:u32,@builtin(instance_index) inst:u32)->DepthPoint{
     let instance=model_instances[inst];
     let m=deform(v,instance,false);
-    let point=morph_point(v,instance.refs.w,index);
-    let slab=slab_for(instance.refs.w);
+    let point=morph_point(v,model_rows(instance.refs),index);
+    let slab=slab_for(model_rows(instance.refs));
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_STREAM_DEPTH*/
-    let rtt_tag=instance.refs.x&0x00ffffffu;
+    let rtt_tag=model_tag(instance.refs);
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
     return DepthPoint(f.clip*vec4f(p,1.));
 }
@@ -621,7 +654,7 @@ struct ModelShadow {
 fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->ModelShadow{
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    let shape=morph_vertex(v,instance.refs.w,index);
+    let shape=morph_vertex(v,model_rows(instance.refs),index);
     let layer=coating(instance.refs.z);
     var tint_alpha=instance.tint.a;
     if layer.family==2u{
@@ -630,13 +663,13 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
         let cosine=abs(dot(normal,f.sun.xyz));
         tint_alpha*=pane_alpha(layer,cosine);
     }
-    let slab=slab_for(instance.refs.w);
+    let slab=slab_for(model_rows(instance.refs));
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
     let swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
-    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+(instance.refs.z&255u),
+    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+model_texture(instance.refs),
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)));
 }
 @vertex fn visual_near(v:ModelVertex,@builtin(vertex_index) i:u32,@builtin(instance_index) inst:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_near,i);}
@@ -1203,6 +1236,13 @@ const PARALLAX_PIXELS=.5;
 // decals.rs and art::material::relief::link.
 const HEIGHT_STEP_M=.00025;
 fn relief_link(slot:u32)->u32{return clusters[f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+slot];}
+// The ID plus one in byte `at` of a slot's link word, zero for none. Paged
+// IDs keep their upper halves in the same bytes of a second table of words.
+fn linked(slot:u32,at:u32)->u32{
+    let low=(relief_link(slot)>>(8u*at))&255u;
+    if !PAGED{return low;}
+    return low|(((relief_link(slot+MATERIAL_COUNT)>>(8u*at))&255u)<<8u);
+}
 // What a detailed surface changes before it is shaded.
 struct Detail{
     uv:vec2f,       // where the surface's maps are read
@@ -1357,8 +1397,9 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         out.limbus=smoothstep(radius*.72,radius,r0)*(1.-smoothstep(radius,radius*1.16,r0));
     }
     let link=relief_link(slot);
-    if (link&255u)==0u{return out;}
-    let relief=(link&255u)-1u;
+    let first=linked(slot,0u);
+    if first==0u{return out;}
+    let relief=first-1u;
     let config=surfaces.layer[relief];
     if config.x<=0.{return out;}
     let lod=max(config.y,log2(max(.001,span*config.w))-.36);
@@ -1412,7 +1453,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         if vertex_frame.w!=0.{t=frame_axes(gn)*held.detail.xy;}
         out.axis=vec4f(normalize(t-gn*dot(t,gn)+vec3f(1e-12,0.,0.)),held.roughness);
     }
-    let second=(link>>16u)&255u;
+    let second=linked(slot,2u);
     if second>0u&&(features&SHADE_LAYER_BLEND)!=0u&&surfaces.layer[second-1u].x>0.{
         if (slab_z&SLAB_FLAG)!=0u{
             out.blend=eval_blend_mask(slab_z,held.base.g,held.alpha,gn.y,vertex_r,world_p,blend_byte,blend_weight_mode);
@@ -1439,14 +1480,14 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
 // asks: stretched above zero, compressed below. See relief::regions.
 fn wrinkled(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f,bump:vec2f,packed:vec2f)->vec2f{
     let weights=unpack4x8snorm(u32(round(packed.x))|(u32(round(packed.y))<<16u));
-    let link=relief_link(slot);
-    if (link&255u)==0u||all(weights==vec4f(0.)){return bump;}
-    let held=baked((link&255u)-1u,uv,max(length(ds),length(dt)));
+    let relief=linked(slot,0u);
+    if relief==0u||all(weights==vec4f(0.)){return bump;}
+    let held=baked(relief-1u,uv,max(length(ds),length(dt)));
     let regions=vec4f(held.base.rg,held.alpha,held.roughness);
     let stretch=sat(dot(regions,max(weights,vec4f(0.))));
     let squeeze=sat(dot(regions,max(-weights,vec4f(0.))));
-    let stretched=(link>>8u)&255u;
-    let compressed=(link>>16u)&255u;
+    let stretched=linked(slot,1u);
+    let compressed=linked(slot,2u);
     var out=bump;
     if stretch>0.&&stretched>0u&&surfaces.layer[stretched-1u].x>0.{out=mix(out,baked_grad(stretched-1u,uv,ds,dt).detail,stretch);}
     if squeeze>0.&&compressed>0u&&surfaces.layer[compressed-1u].x>0.{out=mix(out,baked_grad(compressed-1u,uv,ds,dt).detail,squeeze);}
@@ -1894,7 +1935,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
    // dynamic GI probes compose without double-lighting.
-   let glow_slot=v.props.w&255u;
+   let glow_slot=(v.props.w&255u)|((v.props.y>>16u)<<8u);
    let lightmapped=model_slot&&glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
    var baked_indirect=vec3f(0.);
@@ -2388,10 +2429,10 @@ struct VisPixel{
    v.albedo=instance.tint*vec4f(rgb(vcol.rgb),vcol.a);
    v.uv=uv;
    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(model_glow_high(instance.refs)<<16u),64u+model_texture(instance.refs),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
    v.dye=instance.glow;
    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
-   v.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
+   v.data=vec4f(f32(model_tag(instance.refs)),instance.response.w,wetness_scale,0.);
    v.old=vec4f(0.,0.,0.,1.);
    v.vertex_mask=1.;
    v.flow=vec3f(0.);

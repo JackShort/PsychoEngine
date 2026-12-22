@@ -47,10 +47,10 @@ struct Entry {
 
 /// Tile key: slot, level, row, column. Feedback adds one to the slot.
 pub fn key(slot: u32, level: u32, x: u32, y: u32) -> u32 {
-    slot << 24 | level << 20 | y << 10 | x
+    slot << 20 | level << 16 | y << 8 | x
 }
 fn unkey(k: u32) -> (u32, u32, u32, u32) {
-    (k >> 24, (k >> 20) & 15, k & 1023, (k >> 10) & 1023)
+    (k >> 20, (k >> 16) & 15, k & 255, (k >> 8) & 255)
 }
 
 #[derive(Default)]
@@ -224,7 +224,7 @@ impl Residency {
             }
         }
         // Coarse first: a coarse tile also stands in for every finer one.
-        missing.sort_unstable_by_key(|&k| (std::cmp::Reverse((k >> 20) & 15), k));
+        missing.sort_unstable_by_key(|&k| (std::cmp::Reverse((k >> 16) & 15), k));
         self.stats.requested = needed.len() as u32;
         self.stats.missing = missing.len() as u32;
         self.stats.misses += missing.len() as u64;
@@ -284,7 +284,7 @@ impl Residency {
         let (_, s) = best?;
         let old = self.owner[s as usize];
         self.resident.remove(&old);
-        self.dirty[(old >> 24) as usize] = true;
+        self.dirty[(old >> 20) as usize] = true;
         self.stats.evictions += 1;
         Some(s)
     }
@@ -302,7 +302,7 @@ impl Residency {
         self.owner[s as usize] = k;
         self.used[s as usize] = self.frame;
         self.resident.insert(k, s);
-        self.dirty[(k >> 24) as usize] = true;
+        self.dirty[(k >> 20) as usize] = true;
         self.wanted.retain(|w| *w != k);
         Some(s)
     }
@@ -611,7 +611,7 @@ impl Tiles {
             count += 1;
         }
         // Coarse first, as requested.
-        self.staged.sort_by_key(|t| std::cmp::Reverse((t.0 >> 20) & 15));
+        self.staged.sort_by_key(|t| std::cmp::Reverse((t.0 >> 16) & 15));
         Ok(count)
     }
 
@@ -664,7 +664,7 @@ impl Tiles {
         let st = &self.state;
         let layers: Vec<_> = st.entries.iter().enumerate().filter_map(|(slot, e)| {
             let e = (*e)?;
-            let resident = st.resident.keys().filter(|k| (*k >> 24) as usize == slot).count();
+            let resident = st.resident.keys().filter(|k| (*k >> 20) as usize == slot).count();
             Some(serde_json::json!({"slot":slot,"edge":e.edge,"levels":e.levels,"tiles":tiled::total_tiles(e.edge),"resident":resident,"residentLevels":st.resident_levels(slot as u32)}))
         }).collect();
         serde_json::json!({
@@ -684,7 +684,7 @@ impl Tiles {
 impl Residency {
     /// Which levels of `slot` hold a resident tile, finest first.
     pub fn resident_levels(&self, slot: u32) -> Vec<u32> {
-        let mut levels: Vec<u32> = self.resident.keys().filter(|k| *k >> 24 == slot).map(|k| (k >> 20) & 15).collect();
+        let mut levels: Vec<u32> = self.resident.keys().filter(|k| *k >> 20 == slot).map(|k| (k >> 16) & 15).collect();
         levels.sort_unstable();
         levels.dedup();
         levels

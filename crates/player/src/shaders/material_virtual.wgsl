@@ -30,8 +30,8 @@ fn virtual_lod(edge:f32,ds:vec2f,dt:vec2f)->f32{
 }
 fn virtual_array(slot:u32,p:vec2f,lod:f32)->VirtualPair{
     let l=max(surfaces.layer[slot].y,lod);
-    return VirtualPair(textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),l),
-        textureSampleLevel(materials_orm,tile_sampler,p,i32(slot),l));
+    return VirtualPair(array_rgb(slot,p,l),
+        array_orm(slot,p,l));
 }
 // Where one virtual level reads: the cache coordinates of its finest
 // resident tile with screen gradients held inside the border. `held` is
@@ -87,7 +87,7 @@ fn virtual_baked(slot:u32,p:vec2f,ds:vec2f,dt:vec2f)->SurfaceSample{
 // so a cutout's edge does not jump where levels change.
 fn virtual_color(slot:u32,p:vec2f,lod:f32)->vec4f{
     let config=surfaces.layer[slot];
-    if lod>=0.{ return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),max(config.y,lod)); }
+    if lod>=0.{ return array_rgb(slot,p,max(config.y,lod)); }
     let info=vt_table.layer[slot];
     let fine=max(f32(info.w)+lod,0.);
     let first=floor(fine);
@@ -99,9 +99,9 @@ fn virtual_color(slot:u32,p:vec2f,lod:f32)->vec4f{
 fn virtual_color_level(slot:u32,p:vec2f,level:u32,span:f32)->vec4f{
     let info=vt_table.layer[slot];
     let top=surfaces.layer[slot].y;
-    if level>=info.w{ return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),max(top,f32(level-info.w))); }
+    if level>=info.w{ return array_rgb(slot,p,max(top,f32(level-info.w))); }
     let v=virtual_at(slot,p,level,vec2f(span,0.),vec2f(0.,span));
-    if !v.held{ return textureSampleLevel(materials_rgb,tile_sampler,p,i32(slot),top); }
+    if !v.held{ return array_rgb(slot,p,top); }
     return textureSampleGrad(vt_cache,vt_filter,v.at,0,v.gx,v.gy);
 }
 // Where parallax moves the maps' reads when the view reaches the bottom of
@@ -152,7 +152,7 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
         let at=u32(max(lod,0.));
         let count=(info.y/128u)>>at;
         let tile=min(vec2u(sat2(q.xz*.5+.5)*f32(count)),vec2u(count-1u));
-        code=((slot+1u)<<24u)|(at<<20u)|(tile.y<<10u)|tile.x;
+        code=((slot+1u)<<20u)|(at<<16u)|(tile.y<<8u)|tile.x;
     }
     return code;
 }
@@ -168,7 +168,7 @@ fn virtual_tile(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f)->u32{
     let level=u32(max(lod,0.));
     let count=(info.y/128u)>>level;
     let tile=min(vec2u(fract(uv)*f32(count)),vec2u(count-1u));
-    return ((slot+1u)<<24u)|(level<<20u)|(tile.y<<10u)|tile.x;
+    return ((slot+1u)<<20u)|(level<<16u)|(tile.y<<8u)|tile.x;
 }
 // An isotropic footprint, as `baked` reads with one.
 fn virtual_round(slot:u32,uv:vec2f,span:f32)->u32{ return virtual_tile(slot,uv,vec2f(span,0.),vec2f(0.,span)); }
@@ -219,14 +219,14 @@ fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
     let far=role==1u||role==2u;
     let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);
     if role==3u{
-        let glow=virtual_round(v.props.w&255u,v.uv,span);
+        let glow=virtual_round((v.props.w&255u)|((v.props.y>>16u)<<8u),v.uv,span);
         if glow!=0u{ return glow; }
     }
     // Virtual-tiled secondary layers: when the slot has a layered second
-    // material (`relief_link(slot) >> 16`) with 4K virtual tiles, emit tile
+    // material (`linked(slot, 2)`) with 4K virtual tiles, emit tile
     // feedback on alternating pixels (`role == 2` parallax-shifted, `role == 3`
     // unshifted) so secondary layers stream seamlessly alongside the primary.
-    let second=(relief_link(slot)>>16u)&255u;
+    let second=linked(slot,2u);
     if second>0u&&(role==2u||role==3u){
         let sec_tile=virtual_tile(second-1u,uv,ds,dt);
         if sec_tile!=0u{ return sec_tile; }

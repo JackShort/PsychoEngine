@@ -101,7 +101,7 @@ impl Planner {
             let mut placements = Vec::new();
             for instance in selected
                 .iter()
-                .filter(|v| (low..=high).contains(&(v.meta[0] & TAG_MASK)))
+                .filter(|v| (low..=high).contains(&self.ids.tag(&v.meta)))
             {
                 let [a, b, c] = instance.current;
                 let joints = match instance.meta[1] & JOINT_MASK {
@@ -113,15 +113,14 @@ impl Planner {
                         .ok_or("missing observation palette")?,
                 };
                 let (shapes, stream) =
-                    descriptors(&self.morphs.rows, instance.meta[3], self.streams.active > 0)?;
-                let layer = instance.meta[2] & 255;
+                    descriptors(&self.morphs.rows, self.ids.rows(&instance.meta), self.streams.active > 0)?;
                 placements.push(Placement {
-                    tag: instance.meta[0] & TAG_MASK,
+                    tag: self.ids.tag(&instance.meta),
                     shapes,
                     stream,
                     joints,
                     matrix: Mat4::from_cols(a, b, c, Vec4::W).transpose(),
-                    layer: (layer < NO_LAYER).then_some(layer),
+                    layer: self.ids.texture(&instance.meta),
                 });
             }
             if !placements.is_empty() {
