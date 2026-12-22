@@ -820,7 +820,8 @@ function stream(earlyOnly=false) {
   while(materialRequests.length&&activeLoads<reads&&complete.length<reads){
     const detail=reading.filter(r=>r.edge>512)
     const layer=blocks
-      ?nextMaterial(detail.length<2&&detail.every(r=>r.edge<2048),detail.length>0,
+      // Two at a time, one per decoder. The third read stays free for base maps.
+      ?nextMaterial(detail.length<2,detail.length>0,
         [...reading.filter(r=>r.edge<=512).map(r=>r.slot),...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)])
       :nextMaterial(activeLoads===0&&complete.length===0,detail.length>0)
     if(layer)loadMaterial(layer)

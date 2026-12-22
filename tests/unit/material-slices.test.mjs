@@ -117,6 +117,23 @@ test('ordinary maps, MAT1 fallback and older players keep the complete upload pa
   }
 })
 
+test('two large maps that arrive as blocks load at a time, beside a base map',async()=>{
+  const blocks=()=>Uint8Array.of(77,76,66,49,0)
+  const t=stream([layer(1),layer(2),layer(3)],{prepare:blocks})
+  const {ctx,events}=t
+  ctx.renderer.virtualFormat=()=>1
+  const got=()=>events.filter(e=>e[0]==='get').map(e=>e[1])
+  t.tick()
+  assert.equal(got().length,2)
+  ctx.materialRequests.push(layer(4,512))
+  t.tick()
+  assert.deepEqual(got().slice(2),['materials/4-512.mat'])
+  for(let i=0;i<12;i++){await settle();t.tick()}
+  assert.equal(new Set(got()).size,4)
+  assert.equal(ctx.complete.length+ctx.activeLoads+ctx.materialRequests.length,0)
+  assert.deepEqual(t.warnings,[])
+})
+
 test('maps that arrive as blocks upload several a frame, and detail waits only for its own base map',async()=>{
   const blocks=()=>Uint8Array.of(77,76,66,49,0)
   const t=stream([layer(1,512),layer(2,512),layer(3,512),layer(4,512),layer(4),layer(2,1024),layer(5,1024)],{prepare:blocks,pages:2})

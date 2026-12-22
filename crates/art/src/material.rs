@@ -156,10 +156,18 @@ fn jpeg(bytes:&[u8],n:u32)->Result<Vec<u8>,String>{
     Ok(data)
 }
 impl Encoded<'_>{
-    pub fn decode(&self)->Result<Tile,String>{
+    pub fn decode(&self)->Result<Tile,String>{self.decode_on(1)}
+    fn decode_on(&self,threads:usize)->Result<Tile,String>{
         let n=(self.edge*self.edge)as usize;
-        let rgb=jpeg(self.base,self.edge)?;
-        let nrm=jpeg(self.response,self.edge)?;
+        let map=|bytes|jpeg(bytes,self.edge);
+        let (rgb,nrm)=if threads>1{
+            std::thread::scope(|s|{
+                let rgb=s.spawn(||map(self.base));
+                let nrm=map(self.response);
+                (rgb.join().unwrap_or_else(|_|Err("could not decode the material".into())),nrm)
+            })
+        }else{(map(self.base),map(self.response))};
+        let (rgb,nrm)=(rgb?,nrm?);
         let extra=miniz_oxide::inflate::decompress_to_vec_with_limit(self.extra,2*n).map_err(|_|"invalid material opacity stream")?;
         if extra.len()!=n*2{return Err("invalid material parameters".into())}
         let mut color=Vec::with_capacity(4*n);let mut response=Vec::with_capacity(4*n);
@@ -192,10 +200,13 @@ pub const ALBEDO_EDGE:u32=32;
 /// texels `MLV1`.
 /// With `limit` it leaves out the levels finer than that edge, for a texture
 /// pool that has no room for the whole of it.
-pub fn prepare(raw:&[u8],format:block::Format,limit:Option<u32>)->Result<Vec<u8>,String>{
+pub fn prepare(raw:&[u8],format:block::Format,limit:Option<u32>)->Result<Vec<u8>,String>{prepare_on(raw,format,limit,1)}
+/// `prepare` on several threads, with the same bytes for any number of them.
+/// Encoding the blocks takes most of the time.
+pub fn prepare_on(raw:&[u8],format:block::Format,limit:Option<u32>,threads:usize)->Result<Vec<u8>,String>{
     let layers=parse(raw)?;
     if layers.len()!=1{return Err("expected one streamed tile".into())}
-    let tile=layers[0].decode()?;
+    let tile=layers[0].decode_on(threads)?;
     let edge=limit.map_or(tile.edge,|n|n.min(tile.edge));
     if edge<tile.edge&&!detail::DETAIL_EDGES.contains(&edge){return Err("expected 1024 or 2048 material detail".into())}
     let total=pyramid_bytes(format,edge);
@@ -209,13 +220,8 @@ pub fn prepare(raw:&[u8],format:block::Format,limit:Option<u32>)->Result<Vec<u8>
     tile.levels(|n,color,response|{
         if n>edge{return}
         let end=offset+format.bytes(n,n);
-        for (map,at) in [(color,offset),(response,offset+total)]{
-            let to=&mut out[at..at+end-offset];
-            match format.encode(map,n,n){
-                Some(blocks)=>to.copy_from_slice(&blocks),
-                None=>to.copy_from_slice(map),
-            }
-        }
+        let (first,second)=out.split_at_mut(offset+total);
+        encode_level(format,n,[(color,&mut first[offset..end]),(response,&mut second[..end-offset])],threads);
         if albedo>0&&n==edge.min(ALBEDO_EDGE){
             let at=out.len()-albedo;
             out[at..].copy_from_slice(color);
@@ -223,6 +229,22 @@ pub fn prepare(raw:&[u8],format:block::Format,limit:Option<u32>)->Result<Vec<u8>
         offset=end;
     });
     Ok(out)
+}
+/// Encode one level of both maps, in strips of whole blocks.
+fn encode_level(format:block::Format,n:u32,maps:[(&[u8],&mut [u8]);2],threads:usize){
+    const ROWS:u32=64;
+    let strips=maps.into_iter().flat_map(|(from,to)|from.chunks((4*n*ROWS)as usize).zip(to.chunks_mut(format.bytes(n,ROWS))));
+    let encode=|(from,to):(&[u8],&mut [u8])|match format.encode(from,n,from.len()as u32/(4*n)){
+        Some(blocks)=>to.copy_from_slice(&blocks),
+        None=>to.copy_from_slice(from),
+    };
+    if threads<2||n<=ROWS||!format.compressed(){return strips.for_each(encode)}
+    let strips=std::sync::Mutex::new(strips);
+    let work=||while let Some(strip)={let next=strips.lock().unwrap().next();next}{encode(strip)};
+    std::thread::scope(|s|{
+        for _ in 1..threads{s.spawn(work);}
+        work();
+    });
 }
 /// Bytes of one map with all its mips.
 fn pyramid_bytes(format:block::Format,edge:u32)->usize{

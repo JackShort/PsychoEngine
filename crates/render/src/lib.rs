@@ -16,7 +16,13 @@ mod clouds;
 #[wasm_bindgen]
 pub fn prepare_tile(data:&[u8],format:u32,edge:Option<u32>)->JsResult<Vec<u8>>{
     let format=art::material::tiled::format_from(format).map_err(err)?;
-    art::material::prepare(data,format,edge).map_err(err)
+    // A quarter of the processor per map leaves the rest to the game while two
+    // large maps load. A browser worker has one thread.
+    #[cfg(not(target_arch="wasm32"))]
+    let threads=std::thread::available_parallelism().map_or(1,|n|(n.get()/4).clamp(1,8));
+    #[cfg(target_arch="wasm32")]
+    let threads=1;
+    art::material::prepare_on(data,format,edge,threads).map_err(err)
 }
 /// Decode the tiles of a virtual page named in `mask` and encode them in
 /// the renderer's block format (`Renderer.virtualFormat`). Worker side.

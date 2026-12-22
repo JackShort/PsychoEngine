@@ -2714,8 +2714,8 @@ impl Runtime {
         let reads = if blocks { PLAY_READS } else { 2 };
         while !self.requests.is_empty() && self.active < reads && self.complete.len() < reads {
             let allow_extra = if blocks {
-                let mut detail = self.reading.iter().filter(|r| r.1 > 512);
-                detail.next().is_none_or(|r| r.1 < 2048) && detail.next().is_none()
+                // Two at a time, and the third read stays free for base maps.
+                self.reading.iter().filter(|r| r.1 > 512).count() < 2
             } else {
                 self.active == 0 && self.complete.is_empty()
             };

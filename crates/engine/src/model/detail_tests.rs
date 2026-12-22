@@ -88,6 +88,10 @@ fn masked_pair_preserves_legacy_packets_and_prepares_one_complete_stream() {
         });
         assert_eq!(at, 22);
         assert!(material::prepared(&raw[..raw.len() - 4]).is_err());
+        // More threads change the time, never the bytes.
+        for threads in [2, 3, 8] {
+            assert!(material::prepare_on(tiles[3].bytes, format, None, threads).unwrap() == raw, "{format:?} {threads}");
+        }
     }
     assert!(material::detail::stack(&tiles[..2]).is_err());
     tiles.swap(0, 1);
