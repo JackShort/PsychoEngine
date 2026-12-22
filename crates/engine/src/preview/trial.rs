@@ -88,6 +88,18 @@ pub(super) fn prepare_with_materials(
             || !c.material_params.is_empty(),
         "specify a candidate change or omit candidate"
     );
+    // Only the total has a limit, the one of a request, because a script may
+    // call this without one. The compiler judges each source, as for a build.
+    let total: usize = c.scripts.values().map(String::len).sum();
+    if total > crate::registry::MAX_INPUT {
+        let (id, code) = c.scripts.iter().max_by_key(|(_, v)| v.len()).unwrap();
+        bail!(
+            "the candidate scripts are {total} bytes and may take {} (2 MiB) together. The largest is {id} with {}. {}",
+            crate::registry::MAX_INPUT,
+            code.len(),
+            crate::registry::COMMIT_SCRIPTS
+        );
+    }
     let mut author = store::read(&db.sql, revision)?;
     let (mut sealed, parent) = if stage::is_stage_id(parent_id) {
         let manifest_bytes = fs::read(project::local(stage_dir, "manifest.json")?)?;
@@ -120,7 +132,6 @@ pub(super) fn prepare_with_materials(
         records.push(crate::packages::cook::bind(db, &mut author, &binding)?);
     }
     for (id, code) in &c.scripts {
-        ensure!(code.len() <= 65536, "script {id} exceeds 64 KiB");
         *author
             .scripts
             .get_mut(id)
