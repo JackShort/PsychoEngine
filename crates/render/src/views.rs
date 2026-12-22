@@ -29,6 +29,10 @@ impl Sub{
     pub(super) fn ensure_visbuffer(&mut self,d:&Device,p:&Programs,r:&Persistent){
         self.targets.ensure_visbuffer(d,p,r);
     }
+    #[cfg(not(target_arch="wasm32"))]
+    pub(super) fn rebind_models(&mut self,d:&Device,p:&Programs,r:&Persistent){
+        self.targets.rebind_models(d,p,r);
+    }
     pub(super) fn ensure_viewmodel(&mut self,d:&Device){
         self.targets.ensure_viewmodel(d);
     }

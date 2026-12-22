@@ -227,6 +227,28 @@ struct Bindings{
     reject:BindGroup,
     skinned:Option<(BindGroup,BindGroup)>,
 }
+/// Frames before a scale that crowded the pool is tried again. A step of the
+/// scale can bring in one large page, and without this wait the picture would
+/// step back and forth.
+const REFUSED:u64=600;
+/// What the last cut asked for, as shares of what there is.
+struct Need{
+    output:f32,
+    pool:f32,
+    /// Page marks from before the last change have run out.
+    settled:bool,
+    refused:f32,
+}
+impl Need{
+    fn scale(&self,now:f32)->f32{
+        let (wider,narrower)=((now*1.25).min(16.),(now/1.1).max(1.));
+        if self.output>1.{return wider}
+        // A page counts as needed for some frames after the cut let it go.
+        if self.pool>1.{return if self.settled{wider}else{now}}
+        if self.output>=0.6||self.pool>=0.75||narrower<=self.refused||self.pool>0.4&&!self.settled{return now}
+        narrower
+    }
+}
 #[derive(Default)]
 struct Readback{
     busy:[bool;PIPELINE_DEPTH],
@@ -277,6 +299,11 @@ pub(crate) struct Cuts{
     /// shared output holds. Read back, so it lags the frame by a few.
     pub scale:f32,
     adjusted:u64,
+    /// What the views need of the page pool, as a share of its budget.
+    pub crowd:f32,
+    /// The last scale that crowded the pool, and until which frame it is
+    /// not tried again.
+    refused:(f32,u64),
     /// CPU milliseconds of the last `prepare`: placements, the error scale
     /// and skinned poses.
     pub cpu_ms:f32,
@@ -433,7 +460,7 @@ impl Cuts{
         let skinned_gpu=SkinnedGpu::new(device,&records,&elements,&bones);
         let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&sw_queue,&feedback,&floors,&grants].into_iter().chain(&ring).map(|v|v.size()as usize).sum::<usize>()+skinned_gpu.as_ref().map_or(0,|s|s.bytes);
         Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,sw_queue,
-            sizing,bones,skinned_gpu,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,cpu_ms:0.,status,commands,compacted,feedback,
+            sizing,bones,skinned_gpu,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,crowd:0.,refused:(0.,0),cpu_ms:0.,status,commands,compacted,feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
     /// Publish a page after its vertex and index writes are queued.
@@ -464,16 +491,26 @@ impl Cuts{
         let s=self.readback.lock().unwrap();
         crate::residency::Demand{seen:s.frame,needed:s.needed.clone()}
     }
-    /// Widen the pixel limit while the cut wants more than the output
-    /// holds, and narrow it back while it uses well under it. Only a reading
-    /// taken after the last change counts, so the lag cannot compound.
+    /// The page pool grew: a scale it had no room for may fit now.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn forgive(&mut self){self.refused=(0.,0);}
+    /// The pool's buffers were replaced, so the cached bindings are stale.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn unbind(&mut self){self.bindings.borrow_mut().clear();}
+    /// Widen the pixel limit while the cut wants more than the output or the
+    /// page pool holds, and narrow it back while it uses well under both.
+    /// Only a reading taken after the last change counts, so the lag cannot
+    /// compound.
     fn adapt(&mut self,pixels:f32){
         let s=self.readback.lock().unwrap();
         if pixels>=0.||s.frame<self.adjusted||s.latest.len()<FIELDS{return}
         let demand=s.latest[18] as f32;
         let output=self.cap as f32;
-        let next=if demand>output{(self.scale*1.25).min(16.)}else if demand<0.6*output{(self.scale/1.1).max(1.)}else{self.scale};
+        let need=Need{output:demand/output.max(1.),pool:self.crowd,settled:s.frame>=self.adjusted+crate::residency::HOLD,
+            refused:if self.frame<self.refused.1{self.refused.0}else{0.}};
+        let next=need.scale(self.scale);
         drop(s);
+        if next>self.scale&&self.crowd>1.{self.refused=(self.scale,self.frame+REFUSED);}
         if next!=self.scale{self.scale=next;self.adjusted=self.frame;}
     }
     pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32,vis_enabled:bool){
@@ -879,6 +916,24 @@ mod tests{
         assert_eq!(std::mem::size_of::<Floor>(),96);
         assert_eq!(words(&[1,2,3,4]),[0x04030201]);
     }
+    #[test]
+    fn the_error_scale_widens_for_a_full_pool_and_does_not_swing(){
+        let need=|output,pool,settled,refused|Need{output,pool,settled,refused};
+        // A full output acts on every reading, a full pool once old marks end.
+        assert_eq!(need(1.2,0.,false,0.).scale(1.),1.25);
+        assert_eq!(need(0.1,1.2,false,0.).scale(1.),1.);
+        assert_eq!(need(0.1,1.2,true,0.).scale(1.),1.25);
+        assert_eq!(need(0.1,3.,true,0.).scale(15.),16.);
+        // Back to the full picture, with room in both.
+        assert_eq!(need(0.1,0.1,false,0.).scale(1.05),1.);
+        assert_eq!(need(0.7,0.1,true,0.).scale(1.5),1.5);
+        assert_eq!(need(0.1,0.8,true,0.).scale(1.5),1.5);
+        assert_eq!(need(0.1,0.5,false,0.).scale(1.5),1.5);
+        assert!(need(0.1,0.5,true,0.).scale(1.5)<1.5);
+        // Not back to a scale that crowded the pool.
+        assert_eq!(need(0.1,0.5,true,1.2).scale(1.25),1.25);
+        assert!(need(0.1,0.5,true,1.).scale(1.25)<1.25);
+    }
 }
 
 impl crate::stream::Resources{
@@ -894,6 +949,11 @@ impl crate::stream::Resources{
         self.instances.prepare_cut(q,pixels);
         if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels,vis_enabled);}
         self.release();
+    }
+    /// Let the page pool follow its budget. True when its buffers changed.
+    #[cfg(not(target_arch="wasm32"))]
+    pub(crate) fn fit_pool(&mut self,q:&Queue)->bool{
+        self.visuals.as_mut().is_some_and(|v|v.fit_pool(q))
     }
     pub(crate) fn pending_pages(&self)->Vec<u32>{
         let mut requested=self.cuts().flat_map(|(c,_)|c.demand()).collect::<Vec<_>>();

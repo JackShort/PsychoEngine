@@ -7,7 +7,7 @@ Textures, detailed geometry and shadows are the largest users of graphics memory
 | Pool | Holds | When it is full |
 | --- | --- | --- |
 | Textures | [Virtual tiles](virtual-texturing.md) and the 1K and 2K [material detail](material-detail.md) arrays | [Blurrier textures](#when-textures-do-not-fit), starting with what covers least of the screen |
-| Detailed geometry | [Model hierarchy pages](clustered-geometry.md#bounded-residency) | Pages that no recent cut needed leave, and their parents draw |
+| Detailed geometry | [Model hierarchy pages](clustered-geometry.md#bounded-residency) | Pages that no recent cut needed leave, and their parents draw. When what is on screen needs more than the pool, [everything gets a little coarser](#when-geometry-does-not-fit) |
 | Shadows | Sun and local light depth, and saved copies of it for casters that stand still | Saved copies leave, the least useful first. Live maps stay, and the cascade is redrawn each frame |
 
 Everything else is counted and not limited. That covers the frame's own buffers, which follow the output resolution, and the base 512 material arrays, the sky, probes, ray tracing structures, particles, plugins, and live cloth and hair. These are fixed by the scene or the resolution, so an eviction could not make them smaller. Only [automatic resolution](profiling.md) can, and it looks at this part alone. Full pools never lower the resolution.
@@ -25,6 +25,10 @@ Every material always holds its base maps at 512, outside the pool. The pool hol
 The bias is separate for each layer, so a close-up stays sharp while its surroundings blur.
 
 A film keeps every texture at full detail whatever the pool, because it waits for them and has no frame rate to hold. So do `render.capture`, `render.sweep`, `view.capture` and `view.diagnose`. Their pictures do not show what a full pool looks like in the player. Use a live capture (`source: "live"`) for that. Only the tile cache keeps a limit there, the tier's own or the project's `virtualCacheMiB`, and `virtualTiles.blurredLayers` counts what did not fit. Measurements such as `gi.measure`, `profile.forward` and `fork.compare` keep the player's pool.
+
+## When geometry does not fit
+
+The root of every model stays loaded, outside the pool, so a full pool never leaves a hole. While the pages that the views use and ask for exceed the pool, the renderer raises the pixel error that models may show, by a quarter at a time and up to 16 times. Fewer pages are then needed everywhere, instead of detail going to whatever loaded first. The error comes down again in steps of a tenth while the views need less than 75% of the pool. A step that overfilled the pool is not tried again for 600 frames, unless the pool grows, so a still view does not swing between two levels. `geometry.errorScale` is the current factor.
 
 ## Sizes
 
@@ -48,7 +52,15 @@ The desktop player reads the memory from the driver:
 | Direct3D 12 | [`QueryVideoMemoryInfo`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info) of the adapter |
 | Metal | [`recommendedMaxWorkingSetSize`](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize) and `currentAllocatedSize` |
 
-The operating system lowers a program's budget when another one needs memory. The player reads it once a second. The pools shrink at once when their share falls by more than 3%, because Windows moves a program over its budget out of graphics memory and it then stutters. They grow back after ten calm readings. The tier stays the same. Textures and tiles that still fit move to the smaller arrays on the GPU. The geometry pool drops pages down to its new limit, but its buffer keeps its size until the next level.
+The operating system lowers a program's budget when another one needs memory. The player reads it once a second. The pools shrink at once when their share falls by more than 3%, because Windows moves a program over its budget out of graphics memory and it then stutters. They grow back after ten calm readings. The tier stays the same. Textures and tiles that still fit move to the smaller arrays on the GPU.
+
+The geometry pool changes size while the game plays:
+
+1. Pages that no recent cut needed leave until the rest fits. If the views need more than that, their [error rises](#when-geometry-does-not-fit) until it does.
+2. The remaining pages slide to the front of the buffers, at most 8 pages or 8 MiB per frame. A pool that grows skips this.
+3. New buffers of the right size take a copy on the GPU, and the old ones go when the last frame that reads them is done. For that moment the card holds both. If it has no room, the old buffers stay until the budget changes again.
+
+No page loads again, so a view that fits the smaller pool does not change. Emptying the pool and loading it again would be simpler, but every model would show its coarse root until its pages came back.
 
 A browser does not say how much memory a card has. There the pools keep the tier's sizes. A page on a device without block compression needs four times the memory for the same textures, so its pool fills sooner.
 
@@ -119,6 +131,9 @@ At load time, the clustered geometry pool fits independently within the active G
 | `textures.belowWanted` | Materials on screen that draw coarser maps than they ask for |
 | `textures.tiles`, `textures.arrays`, `textures.base` | The tile cache, the detail arrays, and the base arrays outside the pool |
 | `geometry.pagesRefused` | Pages deferred because the pool had no room |
+| `geometry.allocated` | Size of the pool's buffers |
+| `geometry.resizes`, `geometry.resizing`, `geometry.resizedFrame` | Times the buffers changed size, whether a change is under way, and the first frame with the present size |
+| `geometry.errorScale` | How much coarser than usual models may be, 1 when everything fits |
 | `shadows.live`, `shadows.copies` | Depth in use, and saved copies |
 | `other` | What is outside the pools, with the `limit` at which automatic resolution reacts |
 | `total`, `asked` | Everything together, and the pool sizes before the card's share |

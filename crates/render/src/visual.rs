@@ -29,6 +29,9 @@ mod deformation;
 mod traced;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "visual_pool.rs"]
+mod pool;
 use morph::{MorphRows, Shapes};
 #[path = "diagnostics/visual.rs"]
 mod diagnostics;
@@ -2702,9 +2705,14 @@ impl Planner {
 struct Relocation {
     vertices: Buffer,
     indices: Buffer,
+    /// What to add to each page's indices, one aligned slot per page.
+    jobs: Buffer,
     pipeline: wgpu::ComputePipeline,
 }
 impl Relocation {
+    /// Pages whose jobs fit one submission.
+    const JOBS: usize = 32;
+
     fn new(d: &Device, (v, i): (u32, u32)) -> Self {
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cluster page relocation"),
@@ -2713,14 +2721,14 @@ impl Relocation {
         Self {
             vertices: empty(d, "relocated cluster vertices", B::COPY_SRC | B::COPY_DST, (v as usize * std::mem::size_of::<ModelVertex>()).max(4)),
             indices: empty(d, "relocated cluster indices", B::COPY_SRC | B::COPY_DST | B::STORAGE, (i as usize * 4).max(4)),
+            jobs: empty(d, "relocation jobs", B::UNIFORM | B::COPY_DST, Self::JOBS * d.limits().min_uniform_buffer_offset_alignment as usize),
             pipeline: crate::gpu::cs(d, &module, "rebase"),
         }
     }
-    /// Submit the moves before any later write to the pools, then publish
-    /// the new addresses. Earlier frames finished with the old ranges, and
-    /// the next frame's cut reads only the new ones.
-    #[allow(clippy::too_many_arguments)]
-    fn apply(&self, d: &Device, q: &Queue, vertices: &Buffer, indices: &Buffer, (fv, fi): (usize, usize), cuts: &mut Cuts, moves: &[crate::residency::Move]) {
+    /// Submit the moves before any later write to the pools. The caller then
+    /// publishes the new addresses with `publish`. Earlier frames finished
+    /// with the old ranges, and the next frame's cut reads only the new ones.
+    fn apply(&self, d: &Device, q: &Queue, vertices: &Buffer, indices: &Buffer, (fv, fi): (usize, usize), moves: &[crate::residency::Move]) {
         let stride = std::mem::size_of::<ModelVertex>() as u64;
         let mut e = d.create_command_encoder(&Default::default());
         let mut order = moves.to_vec();
@@ -2730,20 +2738,29 @@ impl Relocation {
             e.copy_buffer_to_buffer(vertices, (fv as u64 + u64::from(m.vertex[0])) * stride, &self.vertices, 0, bytes);
             e.copy_buffer_to_buffer(&self.vertices, 0, vertices, (fv as u64 + u64::from(m.vertex[1])) * stride, bytes);
         }
+        order.retain(|m| m.indices > 0);
         order.sort_unstable_by_key(|m| m.index[1]);
         let align = u64::from(d.limits().min_storage_buffer_offset_alignment);
-        for m in order.iter().filter(|m| m.indices > 0) {
+        let slot = self.jobs.size() / Self::JOBS as u64;
+        for (n, m) in order.iter().enumerate() {
+            // A write lands before the next submission, so each batch of jobs
+            // gets one of its own.
+            let job = n % Self::JOBS;
+            if n > 0 && job == 0 {
+                q.submit([std::mem::replace(&mut e, d.create_command_encoder(&Default::default())).finish()]);
+            }
             let bytes = u64::from(m.indices) * 4;
             e.copy_buffer_to_buffer(indices, (fi as u64 + u64::from(m.index[0])) * 4, &self.indices, 0, bytes);
             let at = (fi as u64 + u64::from(m.index[1])) * 4;
             let start = at / align * align;
             let shift = m.vertex[1].wrapping_sub(m.vertex[0]);
-            let job = crate::gpu::upload(d, "relocation job", B::UNIFORM, &[m.indices, shift, ((at - start) / 4) as u32, 0]);
+            q.write_buffer(&self.jobs, job as u64 * slot, bytemuck::bytes_of(&[m.indices, shift, ((at - start) / 4) as u32, 0]));
+            let part = wgpu::BufferBinding { buffer: &self.jobs, offset: job as u64 * slot, size: std::num::NonZeroU64::new(16) };
             let window = wgpu::BufferBinding { buffer: indices, offset: start, size: std::num::NonZeroU64::new(at - start + bytes) };
             let group = crate::gpu::group(d, &self.pipeline, &[
                 crate::gpu::buf(0, &self.indices),
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(window) },
-                crate::gpu::buf(2, &job),
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(part) },
             ]);
             let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("rebase relocated cluster page"), timestamp_writes: None });
             pass.set_pipeline(&self.pipeline);
@@ -2751,8 +2768,10 @@ impl Relocation {
             pass.dispatch_workgroups(m.indices.div_ceil(64), 1, 1);
         }
         q.submit([e.finish()]);
+    }
+    fn publish(q: &Queue, cuts: &mut Cuts, fixed_indices: usize, moves: &[crate::residency::Move]) {
         for m in moves {
-            cuts.install(q, m.page, (fi + m.index[1] as usize) as u32, m.indices);
+            cuts.install(q, m.page, (fixed_indices + m.index[1] as usize) as u32, m.indices);
         }
     }
 }
@@ -2772,6 +2791,12 @@ pub struct Visuals {
     fixed_indices: usize,
     /// Created on the first compaction of the pool.
     relocation: Option<Relocation>,
+    /// `relocation` in the making, off the main thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    warming: Option<std::thread::JoinHandle<Relocation>>,
+    /// The pool's next buffers in the making.
+    #[cfg(not(target_arch = "wasm32"))]
+    making: Option<pool::Making>,
     largest_page: (u32, u32),
     /// Advice on each model's clusters, for the report.
     advice: Value,
@@ -2941,7 +2966,7 @@ impl Visuals {
         let fixed_indices = max_i - clustered.iter().map(|p| p.1 as usize).sum::<usize>();
         let max_buf = d.limits().max_buffer_size as usize;
         let max_storage = d.limits().max_storage_buffer_binding_size as usize;
-        let residency = cuts.as_ref().map(|_| {
+        let residency = cuts.as_ref().map(|c| {
             let pool_budget = fit_residency_budget(
                 budgets.geometry_budget,
                 stride,
@@ -2951,7 +2976,10 @@ impl Visuals {
                 max_buf,
                 max_storage,
             );
-            crate::residency::Residency::new(pool_budget, stride, &clustered)
+            let mut r = crate::residency::Residency::new(pool_budget, stride, &clustered);
+            r.sizes = manifest.pages.iter().filter(|p| c.pages.contains(&p.id))
+                .map(|p| (p.id, p.visual_vertices as usize * stride + p.visual_indices as usize * 4)).collect();
+            r
         });
         let largest_page = clustered.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
@@ -3045,6 +3073,10 @@ impl Visuals {
             fixed_vertices,
             fixed_indices,
             relocation: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            warming: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            making: None,
             largest_page,
             device: d.clone(),
             planner,
@@ -3092,7 +3124,8 @@ impl Visuals {
             self.released.extend_from_slice(&room.evicted);
             if !room.moves.is_empty(){
                 let relocation=self.relocation.get_or_insert_with(||Relocation::new(&self.device,self.largest_page));
-                relocation.apply(&self.device,q,&self.vertices,&self.indices,(self.fixed_vertices,self.fixed_indices),cuts,&room.moves);
+                relocation.apply(&self.device,q,&self.vertices,&self.indices,(self.fixed_vertices,self.fixed_indices),&room.moves);
+                Relocation::publish(q,cuts,self.fixed_indices,&room.moves);
             }
             let vertex=(self.fixed_vertices+room.vertex as usize) as u32;
             let first=(self.fixed_indices+room.index as usize) as u32;
@@ -3515,7 +3548,9 @@ impl Visuals {
         if let Some(c)=&mut self.cuts{
             // A lowered ceiling takes effect before the page table snapshot.
             if let Some(r)=&mut self.residency{
-                for page in r.trim(&c.need()){c.evict(q,page);self.released.push(page);}
+                let need=c.need();
+                for page in r.trim(&need){c.evict(q,page);self.released.push(page);}
+                c.crowd=r.crowd(&need,c.demand().into_iter().map(|(_,page)|page));
             }
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported)
         }

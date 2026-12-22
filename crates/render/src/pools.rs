@@ -201,6 +201,8 @@ pub struct Pools {
     pub probe: crate::card::Probe,
     #[cfg(not(target_arch = "wasm32"))]
     pub polled: f64,
+    /// The frame that last drew from a geometry pool of a new size.
+    pub resized: Option<u32>,
 }
 
 #[cfg(test)]

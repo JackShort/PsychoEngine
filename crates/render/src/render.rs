@@ -582,6 +582,10 @@ impl Targets{
     self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
     self.dust=Self::dust_group(d,p,r,&self.depth,&self.water);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
+    self.rebind_models(d,p,r);
+ }
+ /// The software rasterizer's bindings read the model buffers directly.
+ pub(super) fn rebind_models(&mut self,d:&Device,p:&Programs,r:&Persistent){
     if let Some(vis)=&mut self.vis{
         if let Some((models,cuts))=r.world.visuals.as_ref().filter(|m|m.vis_supported).and_then(|m|m.cuts.as_ref().map(|c|(m,c)))
             && let Some(resolve_bg)=Self::vis_resolve_groups(d,p,r,&vis.gbuf0,&vis.gbuf1)
@@ -925,6 +929,32 @@ fn web_model_limits_follow_scene_and_adapter() {
     assert_eq!(capped.max_buffer_size, large.max_buffer_size);
     assert_eq!(capped.max_storage_buffer_binding_size, large.max_storage_buffer_binding_size);
 }
+/// A browser keeps the device of its first level, and a later level can have
+/// far more pages.
+#[test]
+fn a_later_level_keeps_its_page_pool_inside_the_first_levels_limits() {
+    use crate::tier::Tier;
+    let stride = size_of::<art::visual::ModelVertex>();
+    let adapter = w::Limits { max_buffer_size: 4 << 30, max_storage_buffer_binding_size: 2 << 30, ..Default::default() };
+    let small = [(70_000, 210_000); 20];
+    // Rich in vertices, rich in indices, and even.
+    let scenes = [[(200_000, 30_000); 300], [(10_000, 1_500_000); 300], [(90_000, 270_000); 300]];
+    for first in [&small[..], &scenes[0], &scenes[1], &scenes[2]] {
+        let limits = web_model_limits(&adapter, first.iter().copied());
+        for tier in [Tier::Mobile, Tier::Compact, Tier::Standard, Tier::High, Tier::Ultra] {
+            let budget = tier.geometry_budget().min(limits.max_storage_buffer_binding_size as usize);
+            for later in &scenes {
+                let largest = later[0].0 as usize * stride + later[0].1 as usize * 4;
+                let pool = crate::residency::Residency::new(budget, stride, later);
+                let (vertices, indices) = pool.pool();
+                assert!(vertices as u64 * stride as u64 <= limits.max_buffer_size, "{tier:?} {vertices}");
+                assert!(indices as u64 * 4 <= limits.max_storage_buffer_binding_size, "{tier:?} {indices}");
+                // A device that allows more does not make the pool larger.
+                assert!(pool.pool_bytes() <= tier.geometry_budget() + 2 * largest, "{tier:?}");
+            }
+        }
+    }
+}
 async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptions,#[cfg(target_arch="wasm32")]pages:&[art::scene::Page],#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Context>{
       #[cfg(target_arch="wasm32")]
       let instance=w::Instance::default();
@@ -1226,7 +1256,7 @@ impl Plan{
    async fn finish(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Programs,contents:Contents,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
       let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
       let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
-         #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.};
+         #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
       let compact=tier.compact();
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier);
@@ -1530,6 +1560,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
       #[cfg(not(target_arch="wasm32"))]
       self.follow_memory();
+      #[cfg(not(target_arch="wasm32"))]
+      if self.steady.world.fit_pool(&self.queue){
+          self.pools.resized=Some(self.frames+1);
+          self.targets.rebind_models(&self.device,&self.program,&self.steady);
+          for sub in &mut self.subs{sub.rebind_models(&self.device,&self.program,&self.steady);}
+          self.invalidate_live_inspector();
+      }
       let mut camera:Camera=world::parse_json(options).map_err(err)?;
       // A headset frame has no depth of field or motion blur, and its 2D
       // interface runs without being drawn.
@@ -2058,7 +2095,9 @@ impl Renderer{
       json!({
           "textures":textures,
           "geometry":{"limit":b.geometry_budget,"used":geometry["residentBytes"].as_u64().unwrap_or(0),"allocated":models,
-              "evictions":geometry["evictions"].as_u64().unwrap_or(0),"pagesRefused":geometry["deferred"].as_u64().unwrap_or(0)},
+              "evictions":geometry["evictions"].as_u64().unwrap_or(0),"pagesRefused":geometry["deferred"].as_u64().unwrap_or(0),
+              "resizes":geometry["resizes"].as_u64().unwrap_or(0),"resizedFrame":p.resized,"resizing":geometry["resizing"].as_bool().unwrap_or(false),
+              "errorScale":r.world.visuals.as_ref().and_then(|v|v.cuts.as_ref()).map_or(1.,|c|c.scale)},
           "shadows":{"limit":b.shadow_pool,"used":shadows,"live":live,"copies":copies,
               "evictions":copying["evictions"].as_u64().unwrap_or(0)},
           "other":{"limit":crate::pools::rest(b,p.card.as_ref(),kept),"used":other},
@@ -2082,9 +2121,7 @@ impl Renderer{
   #[cfg(not(target_arch="wasm32"))]
   fn resize_pools(&mut self,next:crate::tier::RenderBudgets){
       self.render_budgets=next;
-      if let Some(r)=self.steady.world.visuals.as_mut().and_then(|v|v.residency.as_mut()){
-          r.set_limit(Some(next.geometry_budget.min(r.budget)));
-      }
+      if let Some(v)=self.steady.world.visuals.as_mut(){v.retarget_pool(next.geometry_budget)}
       let r=&mut self.steady;
       let [tiles,arrays]=r.materials.resize(&self.device,&self.queue,&r.world.manifest.materials,&next);
       if arrays{self.material_ready(true)}else if tiles{self.tiles_ready()}

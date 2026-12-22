@@ -60,6 +60,38 @@ impl Pool{
         debug_assert!(self.free.range(first..first+len).next().is_none(),"overlapping free");
         self.free.insert(first,len);
     }
+    /// A pool of `capacity` elements that holds exactly these runs, given in
+    /// ascending order.
+    fn holding(capacity:u32,runs:impl Iterator<Item=[u32;2]>)->Self{
+        let mut free=BTreeMap::new();
+        let mut next=0;
+        for [start,n] in runs.filter(|r|r[1]>0){
+            debug_assert!(start>=next&&start+n<=capacity,"overlapping or outside runs");
+            if start>next{free.insert(next,start-next);}
+            next=start+n;
+        }
+        if next<capacity{free.insert(next,capacity-next);}
+        Self{free,capacity}
+    }
+}
+
+/// Most pages and bytes that one frame may slide while the pool shrinks.
+pub const SLIDE_PAGES:usize=8;
+pub const SLIDE_BYTES:usize=8<<20;
+
+/// What the pool needs next to follow a changed budget.
+#[derive(Debug,PartialEq,Eq)]
+pub enum Fit{
+    /// Nothing to do.
+    Settled,
+    /// Pages the view still needs hold more than the budget. The cut must
+    /// ask for less before the pool can shrink.
+    Crowded,
+    /// Slide these pages toward the front, in this order.
+    Slide(Vec<Move>),
+    /// Every page lies inside this many vertices and indices. Allocate
+    /// buffers of that size, copy, and call `swapped`.
+    Swap([u32;2]),
 }
 
 #[derive(Debug,Clone,Copy)]
@@ -122,6 +154,14 @@ pub struct Residency{
     last_evicted:Vec<u32>,
     compactions:u64,
     moved_bytes:u64,
+    /// Vertices and indices of all hierarchy pages, and of the largest.
+    total:[u64;2],
+    largest:[u64;2],
+    /// Bytes of each hierarchy page, for the ones that are not resident.
+    pub sizes:BTreeMap<u32,usize>,
+    /// The budget changed and the pool has not followed yet.
+    resizing:bool,
+    resizes:u64,
 }
 
 impl Residency{
@@ -130,18 +170,122 @@ impl Residency{
     /// evicted. Otherwise each pool scales to the budget plus one largest
     /// page, the headroom fragmentation needs.
     pub fn new(budget:usize,stride:usize,pages:&[(u32,u32)])->Self{
-        let total_v:u64=pages.iter().map(|p|u64::from(p.0)).sum();
-        let total_i:u64=pages.iter().map(|p|u64::from(p.1)).sum();
-        let total=total_v as usize*stride+total_i as usize*4;
-        let (pool_v,pool_i)=if total<=budget{(total_v,total_i)}else{
-            let big_v=pages.iter().map(|p|u64::from(p.0)).max().unwrap_or(0);
-            let big_i=pages.iter().map(|p|u64::from(p.1)).max().unwrap_or(0);
-            let scale=|n:u64|((n as u128*budget as u128).div_ceil(total as u128)) as u64;
-            ((scale(total_v)+big_v).min(total_v),(scale(total_i)+big_i).min(total_i))
-        };
-        Self{vertices:Pool::new(pool_v as u32),indices:Pool::new(pool_i as u32),stride,budget,limit:budget,
+        let total=[pages.iter().map(|p|u64::from(p.0)).sum(),pages.iter().map(|p|u64::from(p.1)).sum()];
+        let largest=[pages.iter().map(|p|u64::from(p.0)).max().unwrap_or(0),pages.iter().map(|p|u64::from(p.1)).max().unwrap_or(0)];
+        let mut out=Self{vertices:Pool::new(0),indices:Pool::new(0),stride,budget,limit:budget,
             entries:BTreeMap::new(),used:0,peak:0,evictions:0,returns:0,deferred:0,evicted:BTreeSet::new(),last_evicted:vec![],
-            compactions:0,moved_bytes:0}
+            compactions:0,moved_bytes:0,total,largest,sizes:BTreeMap::new(),resizing:false,resizes:0};
+        let [v,i]=out.capacity(budget);
+        (out.vertices,out.indices)=(Pool::new(v),Pool::new(i));
+        out
+    }
+    /// Vertices and indices of a pool for this budget.
+    fn capacity(&self,budget:usize)->[u32;2]{
+        let all=self.total[0] as usize*self.stride+self.total[1] as usize*4;
+        std::array::from_fn(|k|{
+            let n=self.total[k];
+            if all<=budget{return n as u32}
+            let scaled=(n as u128*budget as u128).div_ceil(all as u128) as u64;
+            (scaled+self.largest[k]).min(n) as u32
+        })
+    }
+    /// Follow a new budget. The ceiling changes at once, and `fit` then
+    /// leads the pool to its new size. A lower ceiling that a diagnostic
+    /// set stays.
+    #[cfg(any(test,not(target_arch="wasm32")))]
+    pub fn retarget(&mut self,budget:usize){
+        self.limit=if self.limit==self.budget{budget}else{self.limit.min(budget)};
+        self.budget=budget;
+        self.resizing=self.capacity(budget)!=[self.vertices.capacity(),self.indices.capacity()];
+    }
+    /// The next step toward the pool's new size. `most` is what the buffers
+    /// may hold on this device. The pages come from the graphics card's own
+    /// copy, so a resize never loads anything again.
+    #[cfg(any(test,not(target_arch="wasm32")))]
+    pub fn fit(&mut self,most:[u32;2])->Fit{
+        if !self.resizing{return Fit::Settled}
+        if self.used>self.budget{return Fit::Crowded}
+        let size=self.capacity(self.budget);
+        // Pages can hold more of one kind than the average page does.
+        let want=[size[0].min(most[0]).max(self.vertices.used_total()),size[1].min(most[1]).max(self.indices.used_total())];
+        if want==[self.vertices.capacity(),self.indices.capacity()]{self.resizing=false;return Fit::Settled}
+        if self.vertices.end()>want[0]{return Fit::Slide(self.slide(0))}
+        if self.indices.end()>want[1]{return Fit::Slide(self.slide(1))}
+        Fit::Swap(want)
+    }
+    /// Close the lowest gaps between pages in the vertex pool (0) or index
+    /// pool (1), as far as one frame may go. Moving the two apart keeps every
+    /// step valid: a page lands where the pages before it have already left.
+    #[cfg(any(test,not(target_arch="wasm32")))]
+    fn slide(&mut self,kind:usize)->Vec<Move>{
+        let mut order=self.entries.iter().map(|(&p,e)|(if kind==0{e.vertex}else{e.index},p)).collect::<Vec<_>>();
+        order.sort_unstable();
+        let (mut next,mut bytes,mut moves)=(0,0,vec![]);
+        for ([start,n],page) in order{
+            if start!=next&&n>0{
+                let e=self.entries.get_mut(&page).unwrap();
+                if !moves.is_empty()&&(moves.len()==SLIDE_PAGES||bytes+e.bytes>SLIDE_BYTES){break}
+                let mut m=Move{page,vertex:[e.vertex[0];2],index:[e.index[0];2],vertices:e.vertex[1],indices:e.index[1]};
+                if kind==0{m.vertex[1]=next;e.vertex[0]=next;}else{m.index[1]=next;e.index[0]=next;}
+                bytes+=e.bytes;
+                moves.push(m);
+            }
+            next+=n;
+        }
+        self.moved_bytes+=bytes as u64;
+        let mut runs=self.entries.values().map(|e|if kind==0{e.vertex}else{e.index}).collect::<Vec<_>>();
+        runs.sort_unstable();
+        let pool=if kind==0{&mut self.vertices}else{&mut self.indices};
+        *pool=Pool::holding(pool.capacity(),runs.into_iter());
+        moves
+    }
+    /// The pool is on its way to a smaller size.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn shrinking(&self)->bool{
+        let [v,i]=self.capacity(self.budget);
+        self.resizing&&(v<self.vertices.capacity()||i<self.indices.capacity())
+    }
+    /// The buffers now have the size that `fit` asked for.
+    #[cfg(any(test,not(target_arch="wasm32")))]
+    pub fn swapped(&mut self,[v,i]:[u32;2]){
+        for (pool,n,kind) in [(&mut self.vertices,v,0),(&mut self.indices,i,1)]{
+            let mut runs=self.entries.values().map(|e|if kind==0{e.vertex}else{e.index}).collect::<Vec<_>>();
+            runs.sort_unstable();
+            *pool=Pool::holding(n,runs.into_iter());
+        }
+        self.resizing=false;
+        self.resizes+=1;
+        self.hold_budget();
+    }
+    /// The card had no room for the new buffers. Keep the old ones until the
+    /// budget changes again.
+    #[cfg(any(test,not(target_arch="wasm32")))]
+    pub fn stay(&mut self){
+        self.resizing=false;
+        self.hold_budget();
+    }
+    /// A pool below its budget's size counts as that much smaller a budget.
+    /// Otherwise pages would load for room that is not there.
+    #[cfg(any(test,not(target_arch="wasm32")))]
+    fn hold_budget(&mut self){
+        let [v,i]=self.capacity(self.budget);
+        if v>self.vertices.capacity()||i>self.indices.capacity(){
+            let bytes=self.pool_bytes().min(self.budget);
+            self.budget=bytes;
+            self.limit=self.limit.min(bytes);
+        }
+    }
+    /// One past the last used vertex and index.
+    #[cfg(any(test,not(target_arch="wasm32")))]
+    pub fn ends(&self)->[u32;2]{[self.vertices.end(),self.indices.end()]}
+    /// What the views need as a share of the budget: the pages they use now
+    /// and the `missing` ones they ask for next. Zero under a diagnostic's
+    /// ceiling, which tests how a too small pool behaves.
+    pub fn crowd(&self,demand:&Demand,missing:impl Iterator<Item=u32>)->f32{
+        if self.limit!=self.budget{return 0.}
+        let held=self.entries.iter().filter(|(p,_)|demand.last(**p)+HOLD>demand.seen).map(|(_,e)|e.bytes).sum::<usize>();
+        let asked=missing.filter(|p|!self.entries.contains_key(p)).filter_map(|p|self.sizes.get(&p)).sum::<usize>();
+        (held+asked) as f32/self.budget.max(1) as f32
     }
     /// One past the last pooled index any resident page owns.
     pub fn index_end(&self)->u32{self.indices.end()}
@@ -292,7 +436,7 @@ impl Residency{
             "evictedPages":self.evicted.iter().filter(|p|!self.entries.contains_key(p)).collect::<Vec<_>>(),
             "lastEvicted":self.last_evicted,
             "largestFreeVertices":self.vertices.largest(),"largestFreeIndices":self.indices.largest(),
-            "compactions":self.compactions,"movedBytes":self.moved_bytes,
+            "compactions":self.compactions,"movedBytes":self.moved_bytes,"resizing":self.resizing,"resizes":self.resizes,
             "hold":HOLD,"observedFrame":demand.seen})
     }
 }
@@ -425,6 +569,61 @@ mod tests{
                 assert!(m.index[1]+m.indices<=later.index[0]);
             }
         }
+    }
+
+    #[test]
+    fn a_new_budget_leads_the_pool_to_its_size(){
+        let pages=[(10,30);8];
+        let size=10*40+30*4;
+        let quiet=demand(100,&[]);
+        let mut r=Residency::new(8*size,40,&pages);
+        for p in 32..40{r.admit(p,10,30,1,&quiet).unwrap();}
+        assert_eq!(r.fit([u32::MAX;2]),Fit::Settled);
+        // A budget that still holds the whole scene changes nothing.
+        r.retarget(20*size);
+        assert_eq!(r.fit([u32::MAX;2]),Fit::Settled);
+        assert_eq!(r.pool(),(80,240));
+        // Four pages must stay. The pool may not pass over the others.
+        let busy=demand(100,&[(33,99),(35,99),(37,99),(39,99)]);
+        r.retarget(4*size);
+        assert_eq!(r.fit([u32::MAX;2]),Fit::Crowded);
+        assert_eq!(r.trim(&busy),[32,34,36,38]);
+        // The new pool holds the budget and one spare page.
+        let slid=|m:&Fit|match m{Fit::Slide(m)=>m.iter().map(|m|(m.page,m.vertex,m.index)).collect::<Vec<_>>(),_=>vec![]};
+        assert_eq!(slid(&r.fit([u32::MAX;2])),[(33,[10,0],[30,30]),(35,[30,10],[90,90]),(37,[50,20],[150,150]),(39,[70,30],[210,210])]);
+        assert_eq!(slid(&r.fit([u32::MAX;2])),[(33,[0,0],[30,0]),(35,[10,10],[90,30]),(37,[20,20],[150,60]),(39,[30,30],[210,90])]);
+        assert_eq!(r.fit([u32::MAX;2]),Fit::Swap([50,150]));
+        r.swapped([50,150]);
+        assert_eq!((r.pool(),r.fit([u32::MAX;2])),((50,150),Fit::Settled));
+        assert_eq!(r.admit(32,10,30,100,&busy).map(|a|a.evicted.len()),None);
+        // Growing needs no move. A device limit holds the size down.
+        r.retarget(8*size);
+        assert_eq!(r.fit([70,u32::MAX]),Fit::Swap([70,240]));
+        r.swapped([70,240]);
+        assert_eq!(r.admit(32,10,30,100,&busy).unwrap().vertex,40);
+        assert_eq!((r.budget,r.limit),(70*40+240*4,70*40+240*4));
+        // Nor does it grow when the card has no room.
+        r.retarget(8*size);
+        assert_eq!(r.fit([u32::MAX;2]),Fit::Swap([80,240]));
+        r.stay();
+        assert_eq!((r.pool(),r.budget,r.fit([u32::MAX;2])),((70,240),70*40+240*4,Fit::Settled));
+        // A ceiling set by a diagnostic survives a budget above it.
+        r.set_limit(Some(2*size));
+        r.retarget(6*size);
+        assert_eq!((r.limit,r.budget),(2*size,6*size));
+        assert_eq!(r.crowd(&busy,std::iter::empty()),0.);
+    }
+
+    #[test]
+    fn crowding_counts_pages_in_use_and_pages_asked_for(){
+        let mut r=Residency::new(400,40,&[(1,40);4]);
+        r.sizes=(32..36).map(|p|(p,200)).collect();
+        let quiet=demand(100,&[]);
+        r.admit(32,1,40,1,&quiet).unwrap();
+        r.admit(33,1,40,1,&quiet).unwrap();
+        let busy=demand(100,&[(32,99),(33,50)]);
+        assert_eq!(r.crowd(&busy,std::iter::empty()),0.5);
+        assert_eq!(r.crowd(&busy,[34,35,32].into_iter()),1.5);
     }
 
     #[test]
