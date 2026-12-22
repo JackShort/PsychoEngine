@@ -298,7 +298,9 @@ def windowed(p, folder, binary):
         {"pad": {"buttons": [0], "axes": [-1, 0, 0, 0]}}, {"wait": {"frames": 12}},
         {"pad": {"buttons": [0], "axes": [0, 0, 0, 0]}}, {"wait": {"frames": 6}},
         {"click": [480, 300]},
-        {"wait": {"tick": 120}},
+        # A covered or slow window can already be past tick 120. Give
+        # the click and its release time to reach the recording before pause.
+        {"wait": {"tick": 120, "frames": 6}},
         {"record": "played.json", "inspect": "play.json"},
         {"capture": "play.png"},
         {"tap": "Escape"},
