@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-105. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-106. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -239,6 +239,15 @@ What a solution needs, read from the code and not tried:
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
 
 ## Sound
+
+### ER-105 · Offline mix budget across a long battle
+
+*Optional, unassigned. Reproduced in Meridian on `3739de85`.* A 1,687-tick battle fits the documented 30-second limit, yet one `audio.render` rejects it with `mix exceeds 120 million voice units`. Five shorter checks on the same run passed without clipping or dropping voices. This finding concerns offline review.
+
+- **Reproduce.** Use a spatial sample graph playing a 98,880-frame clip at 48 kHz. In a 1,104,000-frame mix, schedule 60 events at `sample: i * 16000` for i from 0 to 59, each at [2, 1, −20] with pitch 1.01 and gain 0.075. The request fails. Schedule the first 30 in the same mix and it succeeds with seven concurrent voices at peak.
+- **Cause.** `crates/world/src/audio/mix/schedule.rs` sums work over the entire request. Each of these frames costs 23 units for positioning, interpolation and spatial processing. The limit is independent of concurrency.
+- **Today.** Meridian uses six-second windows with three seconds of pre-roll in `rts/audio-check.mjs`. This checks levels but cannot guarantee identical samples for a split voice or a long reverb tail. No engine change.
+- **Check.** Consider a bounded block renderer retaining the listener clock, voice cursors and filter state between blocks. Compare PCM and drop decisions against a short accepted take, then render the 60 events twice, checking for identical samples and no boundary discontinuity. Epic's [deterministic audio mode](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/AudioMixer/EAudioDeviceRenderMode) renders a fixed amount per game tick, a useful comparison for replay.
 
 - **ER-69, room reverb in streamed interiors.** `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
