@@ -4,7 +4,6 @@
 //! PsychoEngine's deterministic 60 Hz gameplay simulation (`world::Run`). Both CPU reference
 //! solvers (`XpbdClothSim`, `HairStrandGroomSim`) and the WebGPU compute runner (`GpuXpbdRunner`
 //! executing `shaders/sim_xpbd.wgsl`) share identical constraints, colliders, and bounds.
-#![allow(dead_code)]
 use crate::gpu;
 use art::cloth::{
     ClothCollider, ClothParams, ClothTopology, ConstraintBatch, DihedralBendConstraint,
@@ -12,9 +11,28 @@ use art::cloth::{
 };
 use art::*;
 use bytemuck::{Pod, Zeroable};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 
 pub const XPBD_WGSL: &str = include_str!("shaders/sim_xpbd.wgsl");
+
+/// Maximum per-frame simulation timestep (seconds) to keep XPBD unconditionally stable.
+pub const MAX_SIM_DT: f32 = 1.0 / 30.0;
+/// Maximum guide strands extracted automatically per hair-strand groom piece.
+const MAX_LIVE_GUIDES: usize = 64;
+/// Maximum colliders bound per live cloth or groom instance.
+const MAX_LIVE_COLLIDERS: usize = 8;
+/// Maximum vertex span (relative to piece `base_vertex`) admitted into a live delta bank.
+const MAX_PIECE_VERTEX_SPAN: u32 = 65_536;
+/// Maximum total delta-bank bytes reserved for presentation simulation in `Visuals::deltas`.
+const MAX_SIM_DELTA_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes per vertex in `deformation.wgsl` `Sample::Frame` stream banks (`[pos: vec4f, norm: vec4f]`).
+const STREAM_VERTEX_BYTES: u32 = 32;
+/// Horizontal wind direction matching `model_wind` in `main.wgsl`.
+const SCENE_WIND_DIR: Vec3 = vec3(0.9325048, 0.0, 0.3611576);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
@@ -77,12 +95,50 @@ pub struct BendConstraintGpu {
     pub flags: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+struct PoseSyncParamsGpu {
+    root_x: [f32; 4],
+    root_y: [f32; 4],
+    root_z: [f32; 4],
+    carry_x: [f32; 4],
+    carry_y: [f32; 4],
+    carry_z: [f32; 4],
+    cfg: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+struct EmitParamsGpu {
+    counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+struct ClothEmitMetaGpu {
+    neighbors: [u32; 4],
+    target: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+struct HairBindGpu {
+    guides: [u32; 4],
+    t: [f32; 4],
+    weights: [f32; 4],
+    meta: [u32; 4],
+}
+
 /// Recorded strain-based cloth tear event.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TearEvent {
+    #[cfg(test)]
     pub constraint_index: usize,
+    #[cfg(test)]
     pub edge: (u32, u32),
+    #[cfg(test)]
     pub strain_ratio: f32,
+    #[cfg(test)]
     pub position: Vec3,
 }
 
@@ -148,6 +204,7 @@ impl XpbdClothSim {
     }
 
     /// Explicitly pin or move a single attachment vertex.
+    #[cfg(test)]
     pub fn set_pin_target(&mut self, vertex: usize, world_pos: Vec3) {
         if vertex < self.positions.len() {
             self.inv_masses[vertex] = 0.0;
@@ -392,11 +449,16 @@ impl XpbdClothSim {
                 c.torn = true;
                 newly_torn.push((c.a, c.b));
                 self.tears.push(TearEvent {
+                    #[cfg(test)]
                     constraint_index: ci,
+                    #[cfg(test)]
                     edge: (c.a, c.b),
+                    #[cfg(test)]
                     strain_ratio: ratio,
+                    #[cfg(test)]
                     position: 0.5 * (self.positions[a] + self.positions[b]),
                 });
+                let _ = (ci, ratio);
             }
         }
         if newly_torn.is_empty() {
@@ -439,6 +501,7 @@ impl XpbdClothSim {
         }
     }
 
+    #[cfg(test)]
     pub fn max_edge_strain(&self) -> f32 {
         self.distance_constraints
             .iter()
@@ -630,6 +693,7 @@ impl HairStrandGroomSim {
         self.strands.len()
     }
 
+    #[cfg(test)]
     pub fn strand_positions(&self, strand_idx: usize) -> &[Vec3] {
         let r = &self.strands[strand_idx];
         &self.positions[r.first..r.first + r.count]
@@ -870,6 +934,7 @@ impl HairStrandGroomSim {
         }
     }
 
+    #[cfg(test)]
     pub fn max_segment_error(&self) -> f32 {
         let mut worst = 0.0f32;
         for s in &self.strands {
@@ -889,11 +954,16 @@ impl HairStrandGroomSim {
 /// XPBD cloth meshes and hair-strand guide chains.
 pub struct GpuXpbdRunner {
     layout: w::BindGroupLayout,
+    live_layout: w::BindGroupLayout,
+    uniform_align: u32,
     predict: w::ComputePipeline,
     solve_distance: w::ComputePipeline,
     solve_bend: w::ComputePipeline,
     solve_hair: w::ComputePipeline,
     finalize: w::ComputePipeline,
+    sync_pose: w::ComputePipeline,
+    emit_cloth: w::ComputePipeline,
+    emit_hair: w::ComputePipeline,
 }
 
 pub struct GpuXpbdBuffers {
@@ -906,9 +976,105 @@ pub struct GpuXpbdBuffers {
     pub bind_group: w::BindGroup,
     pub node_count: u32,
     pub collider_count: u32,
+    pub collider_capacity: u32,
     pub strand_count: u32,
     pub dist_batches: Vec<ConstraintBatch>,
     pub bend_batches: Vec<ConstraintBatch>,
+}
+
+impl GpuXpbdBuffers {
+    pub fn gpu_bytes(&self) -> usize {
+        [
+            &self.params,
+            &self.nodes,
+            &self.dist_constraints,
+            &self.colliders,
+            &self.strands,
+            &self.bend_constraints,
+        ]
+        .into_iter()
+        .map(|b| b.size() as usize)
+        .sum()
+    }
+}
+
+struct GpuLiveAttachment {
+    bufs: GpuXpbdBuffers,
+    pose_sync: Buffer,
+    #[cfg(not(target_arch = "wasm32"))]
+    rest_local: Buffer,
+    emit_params: Buffer,
+    #[cfg(not(target_arch = "wasm32"))]
+    emit_aux: Buffer,
+    live_bind_group: w::BindGroup,
+    render_vertex_count: u32,
+    max_param_slots: u32,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedGpuDispatch {
+    substeps: u32,
+    iterations: u32,
+    is_hair: bool,
+}
+
+fn affine_rows(m: Mat4) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    (
+        m.row(0).to_array(),
+        m.row(1).to_array(),
+        m.row(2).to_array(),
+    )
+}
+
+fn upload_or_zero<T: Pod>(d: &Device, label: &str, usage: Usage, slice: &[T]) -> Buffer {
+    if slice.is_empty() {
+        let z = [T::zeroed()];
+        gpu::upload(d, label, usage, &z)
+    } else {
+        gpu::upload(d, label, usage, slice)
+    }
+}
+
+fn dispatch_dyn(
+    enc: &mut w::CommandEncoder,
+    label: &str,
+    pipe: &w::ComputePipeline,
+    bg: &w::BindGroup,
+    dynamic_offset: u32,
+    groups_x: u32,
+) {
+    if groups_x == 0 {
+        return;
+    }
+    let mut pass = enc.begin_compute_pass(&w::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, bg, &[dynamic_offset]);
+    pass.dispatch_workgroups(groups_x, 1, 1);
+}
+
+fn dispatch_live(
+    enc: &mut w::CommandEncoder,
+    label: &str,
+    pipe: &w::ComputePipeline,
+    bg0: &w::BindGroup,
+    bg1: &w::BindGroup,
+    groups_x: u32,
+) {
+    if groups_x == 0 {
+        return;
+    }
+    let mut pass = enc.begin_compute_pass(&w::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, bg0, &[0]);
+    pass.set_bind_group(1, bg1, &[]);
+    pass.dispatch_workgroups(groups_x, 1, 1);
 }
 
 impl GpuXpbdRunner {
@@ -927,19 +1093,22 @@ impl GpuXpbdRunner {
             },
             count: None,
         };
+        let uniform = |binding: u32, has_dynamic_offset: bool, min_size: Option<usize>| {
+            w::BindGroupLayoutEntry {
+                binding,
+                visibility: w::ShaderStages::COMPUTE,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Uniform,
+                    has_dynamic_offset,
+                    min_binding_size: min_size.and_then(|s| NonZeroU64::new(s as u64)),
+                },
+                count: None,
+            }
+        };
         let layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("sim_xpbd layout"),
             entries: &[
-                w::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: w::ShaderStages::COMPUTE,
-                    ty: w::BindingType::Buffer {
-                        ty: w::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                uniform(0, true, Some(std::mem::size_of::<XpbdParamsGpu>())),
                 storage(1, false),
                 storage(2, false),
                 storage(3, true),
@@ -947,31 +1116,53 @@ impl GpuXpbdRunner {
                 storage(5, false),
             ],
         });
+        let live_layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+            label: Some("sim_xpbd live wiring layout"),
+            entries: &[
+                uniform(0, false, None),
+                storage(1, true),
+                uniform(2, false, None),
+                storage(3, false),
+                storage(4, true),
+            ],
+        });
         let pl = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("sim_xpbd pipeline layout"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str| {
+        let live_pl = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("sim_xpbd live pipeline layout"),
+            bind_group_layouts: &[Some(&layout), Some(&live_layout)],
+            immediate_size: 0,
+        });
+        let make = |entry: &str, pipeline_layout: &w::PipelineLayout| {
             d.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&pl),
+                layout: Some(pipeline_layout),
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        let uniform_align = d.limits().min_uniform_buffer_offset_alignment.max(256);
         Self {
             layout,
-            predict: make("xpbd_predict"),
-            solve_distance: make("xpbd_solve_distance"),
-            solve_bend: make("xpbd_solve_bend"),
-            solve_hair: make("xpbd_solve_hair_chains"),
-            finalize: make("xpbd_collide_and_finalize"),
+            live_layout,
+            uniform_align,
+            predict: make("xpbd_predict", &pl),
+            solve_distance: make("xpbd_solve_distance", &pl),
+            solve_bend: make("xpbd_solve_bend", &pl),
+            solve_hair: make("xpbd_solve_hair_chains", &pl),
+            finalize: make("xpbd_collide_and_finalize", &pl),
+            sync_pose: make("xpbd_sync_pose", &live_pl),
+            emit_cloth: make("xpbd_emit_cloth_deltas", &live_pl),
+            emit_hair: make("xpbd_emit_hair_deltas", &live_pl),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_buffers(
         &self,
         d: &Device,
@@ -982,21 +1173,16 @@ impl GpuXpbdRunner {
         strands: &[StrandDescGpu],
         dist_batches: Vec<ConstraintBatch>,
         bend_batches: Vec<ConstraintBatch>,
+        param_slots: u32,
+        min_colliders: usize,
     ) -> GpuXpbdBuffers {
-        let params_buf = gpu::empty(
-            d,
-            "xpbd params",
-            Usage::UNIFORM | Usage::COPY_DST,
-            std::mem::size_of::<XpbdParamsGpu>(),
-        );
-        fn upload_or_zero<T: Pod>(d: &Device, label: &str, usage: Usage, slice: &[T]) -> Buffer {
-            if slice.is_empty() {
-                let z = [T::zeroed()];
-                gpu::upload(d, label, usage, &z)
-            } else {
-                gpu::upload(d, label, usage, slice)
-            }
-        }
+        let param_size = std::mem::size_of::<XpbdParamsGpu>();
+        let params_bytes = if param_slots <= 1 {
+            param_size
+        } else {
+            (param_slots as usize) * (self.uniform_align as usize)
+        };
+        let params_buf = gpu::empty(d, "xpbd params", Usage::UNIFORM | Usage::COPY_DST, params_bytes);
         let nodes_buf = upload_or_zero(
             d,
             "xpbd nodes",
@@ -1009,7 +1195,15 @@ impl GpuXpbdRunner {
             Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
             dists,
         );
-        let col_buf = upload_or_zero(d, "xpbd colliders", Usage::STORAGE | Usage::COPY_DST, colliders);
+        let collider_cap = colliders.len().max(min_colliders).max(1);
+        let mut col_init = vec![ColliderGpu::zeroed(); collider_cap];
+        col_init[..colliders.len()].copy_from_slice(colliders);
+        let col_buf = gpu::upload(
+            d,
+            "xpbd colliders",
+            Usage::STORAGE | Usage::COPY_DST,
+            &col_init,
+        );
         let strand_buf = upload_or_zero(d, "xpbd strands", Usage::STORAGE | Usage::COPY_DST, strands);
         let bend_buf = upload_or_zero(
             d,
@@ -1021,7 +1215,14 @@ impl GpuXpbdRunner {
             label: Some("xpbd bind group"),
             layout: &self.layout,
             entries: &[
-                gpu::buf(0, &params_buf),
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: w::BindingResource::Buffer(w::BufferBinding {
+                        buffer: &params_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(param_size as u64),
+                    }),
+                },
                 gpu::buf(1, &nodes_buf),
                 gpu::buf(2, &dist_buf),
                 gpu::buf(3, &col_buf),
@@ -1039,13 +1240,20 @@ impl GpuXpbdRunner {
             bind_group,
             node_count: nodes.len() as u32,
             collider_count: colliders.len() as u32,
+            collider_capacity: collider_cap as u32,
             strand_count: strands.len() as u32,
             dist_batches,
             bend_batches,
         }
     }
 
-    pub fn upload_cloth(&self, d: &Device, sim: &XpbdClothSim) -> GpuXpbdBuffers {
+    fn upload_cloth_sized(
+        &self,
+        d: &Device,
+        sim: &XpbdClothSim,
+        param_slots: u32,
+        min_colliders: usize,
+    ) -> GpuXpbdBuffers {
         let nodes: Vec<SimNodeGpu> = (0..sim.positions.len())
             .map(|i| SimNodeGpu {
                 pos_inv_mass: [
@@ -1122,10 +1330,18 @@ impl GpuXpbdRunner {
             &[],
             sim.distance_batches.clone(),
             sim.bend_batches.clone(),
+            param_slots,
+            min_colliders,
         )
     }
 
-    pub fn upload_hair(&self, d: &Device, sim: &HairStrandGroomSim) -> GpuXpbdBuffers {
+    fn upload_hair_sized(
+        &self,
+        d: &Device,
+        sim: &HairStrandGroomSim,
+        param_slots: u32,
+        min_colliders: usize,
+    ) -> GpuXpbdBuffers {
         let mut nodes = Vec::with_capacity(sim.positions.len());
         let mut strands = Vec::with_capacity(sim.strands.len());
         for s in &sim.strands {
@@ -1177,10 +1393,550 @@ impl GpuXpbdRunner {
                 }
             })
             .collect();
-        self.create_buffers(d, &nodes, &[], &[], &cols, &strands, vec![], vec![])
+        self.create_buffers(
+            d,
+            &nodes,
+            &[],
+            &[],
+            &cols,
+            &strands,
+            vec![],
+            vec![],
+            param_slots,
+            min_colliders,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn upload_cloth(&self, d: &Device, sim: &XpbdClothSim) -> GpuXpbdBuffers {
+        self.upload_cloth_sized(d, sim, 1, 1)
+    }
+
+    #[cfg(test)]
+    pub fn upload_hair(&self, d: &Device, sim: &HairStrandGroomSim) -> GpuXpbdBuffers {
+        self.upload_hair_sized(d, sim, 1, 1)
+    }
+
+    fn build_live_bind_group(
+        &self,
+        d: &Device,
+        pose_sync: &Buffer,
+        rest_local: &Buffer,
+        emit_params: &Buffer,
+        deltas: &Buffer,
+        emit_aux: &Buffer,
+    ) -> w::BindGroup {
+        d.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("sim_xpbd live bind group"),
+            layout: &self.live_layout,
+            entries: &[
+                gpu::buf(0, pose_sync),
+                gpu::buf(1, rest_local),
+                gpu::buf(2, emit_params),
+                gpu::buf(3, deltas),
+                gpu::buf(4, emit_aux),
+            ],
+        })
+    }
+
+    fn attach_cloth(
+        &self,
+        d: &Device,
+        sim: &XpbdClothSim,
+        cloth_meta: &[ClothEmitMetaGpu],
+        deltas: &Buffer,
+    ) -> GpuLiveAttachment {
+        let substeps = sim.params.substeps.clamp(1, 16);
+        let iters = sim.params.iterations.clamp(1, 16);
+        let batches_per_iter = (sim.distance_batches.len() + sim.bend_batches.len()) as u32;
+        let max_param_slots = (substeps * (2 + iters * batches_per_iter)).max(1);
+        let bufs = self.upload_cloth_sized(d, sim, max_param_slots, MAX_LIVE_COLLIDERS);
+        let rest_vec: Vec<[f32; 4]> = sim
+            .rest_positions
+            .iter()
+            .map(|p| [p.x, p.y, p.z, 1.0])
+            .collect();
+        let pose_sync = gpu::empty(
+            d,
+            "xpbd cloth pose sync",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<PoseSyncParamsGpu>(),
+        );
+        let rest_local = upload_or_zero(d, "xpbd cloth rest", Usage::STORAGE, &rest_vec);
+        let emit_params = gpu::empty(
+            d,
+            "xpbd cloth emit params",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<EmitParamsGpu>(),
+        );
+        let emit_aux = upload_or_zero(d, "xpbd cloth emit meta", Usage::STORAGE, cloth_meta);
+        let live_bind_group = self.build_live_bind_group(
+            d,
+            &pose_sync,
+            &rest_local,
+            &emit_params,
+            deltas,
+            &emit_aux,
+        );
+        let bytes = bufs.gpu_bytes()
+            + [&pose_sync, &rest_local, &emit_params, &emit_aux]
+                .into_iter()
+                .map(|b| b.size() as usize)
+                .sum::<usize>();
+        GpuLiveAttachment {
+            bufs,
+            pose_sync,
+            #[cfg(not(target_arch = "wasm32"))]
+            rest_local,
+            emit_params,
+            #[cfg(not(target_arch = "wasm32"))]
+            emit_aux,
+            live_bind_group,
+            render_vertex_count: cloth_meta.len() as u32,
+            max_param_slots,
+            bytes,
+        }
+    }
+
+    fn attach_hair(
+        &self,
+        d: &Device,
+        sim: &HairStrandGroomSim,
+        hair_binds: &[HairBindGpu],
+        deltas: &Buffer,
+    ) -> GpuLiveAttachment {
+        let substeps = sim.params.substeps.clamp(1, 12);
+        let max_param_slots = substeps.max(1);
+        let bufs = self.upload_hair_sized(d, sim, max_param_slots, MAX_LIVE_COLLIDERS);
+        let rest_vec: Vec<[f32; 4]> = sim
+            .rest_local
+            .iter()
+            .map(|p| [p.x, p.y, p.z, 1.0])
+            .collect();
+        let pose_sync = gpu::empty(
+            d,
+            "xpbd hair pose sync",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<PoseSyncParamsGpu>(),
+        );
+        let rest_local = upload_or_zero(d, "xpbd hair rest", Usage::STORAGE, &rest_vec);
+        let emit_params = gpu::empty(
+            d,
+            "xpbd hair emit params",
+            Usage::UNIFORM | Usage::COPY_DST,
+            std::mem::size_of::<EmitParamsGpu>(),
+        );
+        let emit_aux = upload_or_zero(d, "xpbd hair binds", Usage::STORAGE, hair_binds);
+        let live_bind_group = self.build_live_bind_group(
+            d,
+            &pose_sync,
+            &rest_local,
+            &emit_params,
+            deltas,
+            &emit_aux,
+        );
+        let bytes = bufs.gpu_bytes()
+            + [&pose_sync, &rest_local, &emit_params, &emit_aux]
+                .into_iter()
+                .map(|b| b.size() as usize)
+                .sum::<usize>();
+        GpuLiveAttachment {
+            bufs,
+            pose_sync,
+            #[cfg(not(target_arch = "wasm32"))]
+            rest_local,
+            emit_params,
+            #[cfg(not(target_arch = "wasm32"))]
+            emit_aux,
+            live_bind_group,
+            render_vertex_count: hair_binds.len() as u32,
+            max_param_slots,
+            bytes,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_live_cloth(
+        &self,
+        q: &Queue,
+        att: &mut GpuLiveAttachment,
+        root_world: Mat4,
+        world_colliders: &[ClothCollider],
+        params: &ClothParams,
+        dt: f32,
+        time: f32,
+        reset: bool,
+        out_word_offset: u32,
+    ) -> PreparedGpuDispatch {
+        let (rx, ry, rz) = affine_rows(root_world);
+        let (cx, cy, cz) = affine_rows(Mat4::IDENTITY);
+        let pose = PoseSyncParamsGpu {
+            root_x: rx,
+            root_y: ry,
+            root_z: rz,
+            carry_x: cx,
+            carry_y: cy,
+            carry_z: cz,
+            cfg: [att.bufs.node_count, u32::from(reset), 0.0f32.to_bits(), 0],
+        };
+        q.write_buffer(&att.pose_sync, 0, bytemuck::bytes_of(&pose));
+
+        let col_count = world_colliders.len().min(att.bufs.collider_capacity as usize);
+        if col_count > 0 {
+            let mut cols = [ColliderGpu::zeroed(); MAX_LIVE_COLLIDERS];
+            for (dst, src) in cols.iter_mut().zip(world_colliders.iter().take(col_count)) {
+                let (a, b, r) = src.endpoints_radius();
+                *dst = ColliderGpu {
+                    a_radius: [a.x, a.y, a.z, r],
+                    b_margin: [b.x, b.y, b.z, 0.0],
+                };
+            }
+            q.write_buffer(
+                &att.bufs.colliders,
+                0,
+                bytemuck::cast_slice(&cols[..col_count]),
+            );
+        }
+        att.bufs.collider_count = col_count as u32;
+
+        let emit = EmitParamsGpu {
+            counts: [att.render_vertex_count, out_word_offset, 0, 0],
+        };
+        q.write_buffer(&att.emit_params, 0, bytemuck::bytes_of(&emit));
+
+        let dt = if reset { 0.0 } else { dt.clamp(0.0, MAX_SIM_DT) };
+        if dt <= 0.0 || att.bufs.node_count == 0 {
+            return PreparedGpuDispatch {
+                substeps: 0,
+                iterations: 0,
+                is_hair: false,
+            };
+        }
+        let substeps = params.substeps.clamp(1, 16);
+        let iterations = params.iterations.clamp(1, 16);
+        let sub_dt = dt / substeps as f32;
+        let tear = params.max_stretch_ratio.unwrap_or(0.0);
+        let align = self.uniform_align as usize;
+        let needed_slots =
+            substeps * (2 + iterations * (att.bufs.dist_batches.len() + att.bufs.bend_batches.len()) as u32);
+        let active_substeps = if needed_slots <= att.max_param_slots {
+            substeps
+        } else {
+            1
+        };
+        let active_iters = if needed_slots <= att.max_param_slots {
+            iterations
+        } else {
+            1
+        };
+        let actual_slots =
+            active_substeps * (2 + active_iters * (att.bufs.dist_batches.len() + att.bufs.bend_batches.len()) as u32);
+        let mut ring = vec![0u8; (actual_slots as usize).min(att.max_param_slots as usize) * align];
+        let mut slot = 0usize;
+        let mut push_param = |p: XpbdParamsGpu| {
+            let off = slot * align;
+            if off + std::mem::size_of::<XpbdParamsGpu>() <= ring.len() {
+                ring[off..off + std::mem::size_of::<XpbdParamsGpu>()]
+                    .copy_from_slice(bytemuck::bytes_of(&p));
+                slot += 1;
+            }
+        };
+        let make_p = |start: u32, end: u32, t_now: f32, reset_lambda: bool| XpbdParamsGpu {
+            gravity_dt: [params.gravity.x, params.gravity.y, params.gravity.z, sub_dt],
+            wind_drag: [
+                params.wind.x,
+                params.wind.y,
+                params.wind.z,
+                params.drag_coeff,
+            ],
+            damping_fric: [params.damping, params.friction, tear, t_now],
+            counts: [att.bufs.node_count, start, end, att.bufs.collider_count],
+            strand_cfg: [
+                0,
+                params.thickness.to_bits(),
+                0.0f32.to_bits(),
+                u32::from(reset_lambda),
+            ],
+        };
+        for s in 0..active_substeps {
+            let t_now = time + sub_dt * (s + 1) as f32;
+            push_param(make_p(0, 0, t_now, false));
+            for iter in 0..active_iters {
+                let first_iter = iter == 0;
+                for b in &att.bufs.dist_batches {
+                    push_param(make_p(
+                        b.start as u32,
+                        (b.start + b.count) as u32,
+                        t_now,
+                        first_iter,
+                    ));
+                }
+                for b in &att.bufs.bend_batches {
+                    push_param(make_p(
+                        b.start as u32,
+                        (b.start + b.count) as u32,
+                        t_now,
+                        first_iter,
+                    ));
+                }
+            }
+            push_param(make_p(0, 0, t_now, false));
+        }
+        if !ring.is_empty() {
+            q.write_buffer(&att.bufs.params, 0, &ring);
+        }
+        PreparedGpuDispatch {
+            substeps: active_substeps,
+            iterations: active_iters,
+            is_hair: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_live_hair(
+        &self,
+        q: &Queue,
+        att: &mut GpuLiveAttachment,
+        head_world: Mat4,
+        prev_head_world: Mat4,
+        local_colliders: &[ClothCollider],
+        params: &HairSimParams,
+        dt: f32,
+        time: f32,
+        reset: bool,
+        out_word_offset: u32,
+    ) -> PreparedGpuDispatch {
+        let head_jump = prev_head_world
+            .w_axis
+            .truncate()
+            .distance(head_world.w_axis.truncate());
+        let reset = reset || head_jump > params.max_head_step;
+        let carry = if reset {
+            0.0
+        } else {
+            (1.0 - params.inertia.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        };
+        let carry_mat = if carry > 1e-5 && prev_head_world.determinant().abs() > 1e-8 {
+            head_world * prev_head_world.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
+        let (rx, ry, rz) = affine_rows(head_world);
+        let (cx, cy, cz) = affine_rows(carry_mat);
+        let pose = PoseSyncParamsGpu {
+            root_x: rx,
+            root_y: ry,
+            root_z: rz,
+            carry_x: cx,
+            carry_y: cy,
+            carry_z: cz,
+            cfg: [
+                att.bufs.node_count,
+                u32::from(reset),
+                carry.to_bits(),
+                0,
+            ],
+        };
+        q.write_buffer(&att.pose_sync, 0, bytemuck::bytes_of(&pose));
+
+        let col_count = local_colliders.len().min(att.bufs.collider_capacity as usize);
+        if col_count > 0 {
+            let mut cols = [ColliderGpu::zeroed(); MAX_LIVE_COLLIDERS];
+            for (dst, src) in cols.iter_mut().zip(local_colliders.iter().take(col_count)) {
+                let (a, b, r) = src.transform(head_world).endpoints_radius();
+                *dst = ColliderGpu {
+                    a_radius: [a.x, a.y, a.z, r],
+                    b_margin: [b.x, b.y, b.z, 0.0],
+                };
+            }
+            q.write_buffer(
+                &att.bufs.colliders,
+                0,
+                bytemuck::cast_slice(&cols[..col_count]),
+            );
+        }
+        att.bufs.collider_count = col_count as u32;
+
+        let emit = EmitParamsGpu {
+            counts: [att.render_vertex_count, out_word_offset, 1, att.bufs.strand_count],
+        };
+        q.write_buffer(&att.emit_params, 0, bytemuck::bytes_of(&emit));
+
+        let dt = if reset { 0.0 } else { dt.clamp(0.0, MAX_SIM_DT) };
+        if dt <= 0.0 || att.bufs.strand_count == 0 {
+            return PreparedGpuDispatch {
+                substeps: 0,
+                iterations: 0,
+                is_hair: true,
+            };
+        }
+        let substeps = params.substeps.clamp(1, att.max_param_slots.min(12));
+        let sub_dt = dt / substeps as f32;
+        let align = self.uniform_align as usize;
+        let mut ring = vec![0u8; substeps as usize * align];
+        for s in 0..substeps {
+            let t_now = time + sub_dt * (s + 1) as f32;
+            let p = XpbdParamsGpu {
+                gravity_dt: [params.gravity.x, params.gravity.y, params.gravity.z, sub_dt],
+                wind_drag: [
+                    params.wind.x,
+                    params.wind.y,
+                    params.wind.z,
+                    params.drag_coeff,
+                ],
+                damping_fric: [params.damping, params.friction, 0.0, t_now],
+                counts: [att.bufs.node_count, 0, 0, att.bufs.collider_count],
+                strand_cfg: [
+                    att.bufs.strand_count,
+                    params.thickness.to_bits(),
+                    params.ftl_damping.to_bits(),
+                    1,
+                ],
+            };
+            let off = s as usize * align;
+            ring[off..off + std::mem::size_of::<XpbdParamsGpu>()]
+                .copy_from_slice(bytemuck::bytes_of(&p));
+        }
+        q.write_buffer(&att.bufs.params, 0, &ring);
+        PreparedGpuDispatch {
+            substeps,
+            iterations: 0,
+            is_hair: true,
+        }
+    }
+
+    fn encode_live(
+        &self,
+        enc: &mut w::CommandEncoder,
+        att: &GpuLiveAttachment,
+        prep: PreparedGpuDispatch,
+    ) -> u64 {
+        let mut dispatches = 0u64;
+        // 1. Always sync posed rest targets (and snap on reset / apply inertia carry).
+        let node_groups = att.bufs.node_count.div_ceil(64);
+        dispatch_live(
+            enc,
+            "xpbd sync pose",
+            &self.sync_pose,
+            &att.bufs.bind_group,
+            &att.live_bind_group,
+            node_groups,
+        );
+        dispatches += u64::from(node_groups > 0);
+
+        // 2. Advance XPBD / FTL physics substeps inside the single frame encoder.
+        let align = self.uniform_align;
+        let mut slot = 0u32;
+        if prep.is_hair {
+            let strand_groups = att.bufs.strand_count.div_ceil(64);
+            for _ in 0..prep.substeps {
+                let off = slot * align;
+                slot += 1;
+                dispatch_dyn(
+                    enc,
+                    "hair xpbd predict",
+                    &self.predict,
+                    &att.bufs.bind_group,
+                    off,
+                    node_groups,
+                );
+                dispatch_dyn(
+                    enc,
+                    "hair xpbd chains",
+                    &self.solve_hair,
+                    &att.bufs.bind_group,
+                    off,
+                    strand_groups,
+                );
+                dispatch_dyn(
+                    enc,
+                    "hair xpbd finalize",
+                    &self.finalize,
+                    &att.bufs.bind_group,
+                    off,
+                    node_groups,
+                );
+                dispatches += 3;
+            }
+            let vert_groups = att.render_vertex_count.div_ceil(64);
+            dispatch_live(
+                enc,
+                "hair emit deltas",
+                &self.emit_hair,
+                &att.bufs.bind_group,
+                &att.live_bind_group,
+                vert_groups,
+            );
+            dispatches += u64::from(vert_groups > 0);
+        } else {
+            for _ in 0..prep.substeps {
+                let predict_off = slot * align;
+                slot += 1;
+                dispatch_dyn(
+                    enc,
+                    "xpbd predict",
+                    &self.predict,
+                    &att.bufs.bind_group,
+                    predict_off,
+                    node_groups,
+                );
+                dispatches += 1;
+                for _ in 0..prep.iterations {
+                    for b in &att.bufs.dist_batches {
+                        let off = slot * align;
+                        slot += 1;
+                        dispatch_dyn(
+                            enc,
+                            "xpbd solve distance",
+                            &self.solve_distance,
+                            &att.bufs.bind_group,
+                            off,
+                            (b.count as u32).div_ceil(64),
+                        );
+                        dispatches += 1;
+                    }
+                    for b in &att.bufs.bend_batches {
+                        let off = slot * align;
+                        slot += 1;
+                        dispatch_dyn(
+                            enc,
+                            "xpbd solve bend",
+                            &self.solve_bend,
+                            &att.bufs.bind_group,
+                            off,
+                            (b.count as u32).div_ceil(64),
+                        );
+                        dispatches += 1;
+                    }
+                }
+                let final_off = slot * align;
+                slot += 1;
+                dispatch_dyn(
+                    enc,
+                    "xpbd collide finalize",
+                    &self.finalize,
+                    &att.bufs.bind_group,
+                    final_off,
+                    node_groups,
+                );
+                dispatches += 1;
+            }
+            let vert_groups = att.render_vertex_count.div_ceil(64);
+            dispatch_live(
+                enc,
+                "cloth emit deltas",
+                &self.emit_cloth,
+                &att.bufs.bind_group,
+                &att.live_bind_group,
+                vert_groups,
+            );
+            dispatches += u64::from(vert_groups > 0);
+        }
+        dispatches
     }
 
     /// Execute one cloth frame (`substeps` × graph-colored distance + bend + collider passes) on GPU.
+    #[cfg(test)]
     pub fn step_cloth(
         &self,
         d: &Device,
@@ -1221,14 +1977,13 @@ impl GpuXpbdRunner {
             let p = base_params(0, 0, t_now, false);
             q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&p));
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-            gpu::dispatch(
+            dispatch_dyn(
                 &mut enc,
                 "xpbd predict",
                 &self.predict,
                 &bufs.bind_group,
+                0,
                 bufs.node_count.div_ceil(64),
-                1,
-                None,
             );
             q.submit([enc.finish()]);
 
@@ -1243,14 +1998,13 @@ impl GpuXpbdRunner {
                     );
                     q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&bp));
                     let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-                    gpu::dispatch(
+                    dispatch_dyn(
                         &mut enc,
                         "xpbd solve distance",
                         &self.solve_distance,
                         &bufs.bind_group,
+                        0,
                         (b.count as u32).div_ceil(64),
-                        1,
-                        None,
                     );
                     q.submit([enc.finish()]);
                 }
@@ -1263,14 +2017,13 @@ impl GpuXpbdRunner {
                     );
                     q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&bp));
                     let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-                    gpu::dispatch(
+                    dispatch_dyn(
                         &mut enc,
                         "xpbd solve bend",
                         &self.solve_bend,
                         &bufs.bind_group,
+                        0,
                         (b.count as u32).div_ceil(64),
-                        1,
-                        None,
                     );
                     q.submit([enc.finish()]);
                 }
@@ -1279,20 +2032,20 @@ impl GpuXpbdRunner {
             let fp = base_params(0, 0, t_now, false);
             q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&fp));
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-            gpu::dispatch(
+            dispatch_dyn(
                 &mut enc,
                 "xpbd collide finalize",
                 &self.finalize,
                 &bufs.bind_group,
+                0,
                 bufs.node_count.div_ceil(64),
-                1,
-                None,
             );
             q.submit([enc.finish()]);
         }
     }
 
     /// Execute one hair-strand guide frame (`substeps` × predict + FTL chain + collider finalize) on GPU.
+    #[cfg(test)]
     pub fn step_hair(
         &self,
         d: &Device,
@@ -1329,34 +2082,1689 @@ impl GpuXpbdRunner {
             };
             q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&p));
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-            gpu::dispatch(
+            dispatch_dyn(
                 &mut enc,
                 "hair xpbd predict",
                 &self.predict,
                 &bufs.bind_group,
+                0,
                 bufs.node_count.div_ceil(64),
-                1,
-                None,
             );
-            gpu::dispatch(
+            dispatch_dyn(
                 &mut enc,
                 "hair xpbd chains",
                 &self.solve_hair,
                 &bufs.bind_group,
+                0,
                 bufs.strand_count.div_ceil(64),
-                1,
-                None,
             );
-            gpu::dispatch(
+            dispatch_dyn(
                 &mut enc,
                 "hair xpbd finalize",
                 &self.finalize,
                 &bufs.bind_group,
+                0,
                 bufs.node_count.div_ceil(64),
-                1,
-                None,
             );
             q.submit([enc.finish()]);
+        }
+    }
+}
+
+/// Stable identifier of a placed piece participating in live presentation simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SimPieceKey {
+    pub root_index: usize,
+    pub part_index: usize,
+    pub piece_index: usize,
+    pub high_lod: bool,
+}
+
+/// Checked stream descriptor parameters written into `Visuals::deltas` (`@binding(26)`).
+#[derive(Debug, Clone, Copy)]
+pub struct PieceStreamDesc {
+    pub base_vertex: u32,
+    pub now_word: u32,
+    pub old_word: u32,
+    pub travel: f32,
+}
+
+/// Placed model-part summary inspected by `PresentationSim::discover`.
+pub struct PartDiscovery {
+    pub root_index: usize,
+    pub part_index: usize,
+    pub model_slot: usize,
+    pub viewmodel: bool,
+    pub has_plugin_deformation: bool,
+    pub part_shading: Option<world::shading::Shading>,
+}
+
+#[derive(Clone, Copy)]
+enum EntryRef {
+    Cloth(usize),
+    Groom(usize),
+}
+
+struct ClothEntry {
+    sim: XpbdClothSim,
+    base_wind: Vec3,
+    local_colliders: Vec<ClothCollider>,
+    /// Mapping `(target_slot, physics_node_index)` for every unique render vertex in the piece.
+    vertex_map: Vec<(u32, u32)>,
+    emit_meta: Vec<ClothEmitMetaGpu>,
+    base_vertex: u32,
+    vertex_span: u32,
+    bank_offset_bytes: u32,
+    bank_bytes: u32,
+    travel: f32,
+    dominant_bone: Option<(usize, usize)>,
+    initialized: bool,
+    submitted: bool,
+    last_active_epoch: u32,
+    pending_root: Mat4,
+    pending_reset: bool,
+    now_offset_bytes: u32,
+    gpu: Option<GpuLiveAttachment>,
+    gpu_prepared: Option<PreparedGpuDispatch>,
+}
+
+struct GroomEntry {
+    sim: HairStrandGroomSim,
+    base_wind: Vec3,
+    bindings: Vec<HairRenderBinding>,
+    /// Target slot (`vertex_index - base_vertex`) aligned 1:1 with `bindings`.
+    target_slots: Vec<u32>,
+    hair_binds_gpu: Vec<HairBindGpu>,
+    base_vertex: u32,
+    vertex_span: u32,
+    bank_offset_bytes: u32,
+    bank_bytes: u32,
+    travel: f32,
+    dominant_bone: Option<(usize, usize)>,
+    initialized: bool,
+    submitted: bool,
+    last_active_epoch: u32,
+    pending_head: Mat4,
+    prev_head: Mat4,
+    pending_reset: bool,
+    now_offset_bytes: u32,
+    gpu: Option<GpuLiveAttachment>,
+    gpu_prepared: Option<PreparedGpuDispatch>,
+}
+
+/// Pre-reserved delta-bank slot for a cooked `Tress::Strands` detail piece whose
+/// fine vertices stream in later via `Visuals::install`.
+struct PendingDetailGroom {
+    key: SimPieceKey,
+    model_slot: usize,
+    params: HairSimParams,
+    local_colliders: Vec<ClothCollider>,
+    reserved_vertex_span: u32,
+    bank_offset_bytes: u32,
+    bank_bytes: u32,
+}
+
+fn is_cloth_material_tag(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("cloth_sim") || lower.contains("live_cloth") || lower.contains("xpbd_cloth") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "cape"
+                    | "cloak"
+                    | "mantle"
+                    | "drape"
+                    | "banner"
+                    | "flag"
+                    | "curtain"
+                    | "clothsim"
+                    | "livecloth"
+            )
+        })
+}
+
+fn asset_cloth_setting<'a>(project: &'a world::Project, source: &str) -> Option<&'a Value> {
+    let settings = &project.assets.get(source)?.settings;
+    let val = settings.get("liveCloth").or_else(|| settings.get("cloth"))?;
+    match val {
+        Value::Bool(true) | Value::Object(_) => Some(val),
+        _ => None,
+    }
+}
+
+fn asset_cloth_disabled(project: &world::Project, source: &str) -> bool {
+    project.assets.get(source).is_some_and(|a| {
+        a.settings.get("liveCloth") == Some(&Value::Bool(false))
+            || a.settings.get("cloth") == Some(&Value::Bool(false))
+    })
+}
+
+fn asset_groom_setting<'a>(project: &'a world::Project, source: &str) -> Option<&'a Value> {
+    let settings = &project.assets.get(source)?.settings;
+    let val = settings
+        .get("liveGroom")
+        .or_else(|| settings.get("groomSim"))?;
+    match val {
+        Value::Bool(true) | Value::Object(_) => Some(val),
+        _ => None,
+    }
+}
+
+fn json_vec3(v: &Value) -> Option<Vec3> {
+    let arr = v.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()? as f32;
+    let y = arr[1].as_f64()? as f32;
+    let z = arr[2].as_f64()? as f32;
+    let out = vec3(x, y, z);
+    out.is_finite().then_some(out)
+}
+
+fn parse_colliders(v: &Value) -> Vec<ClothCollider> {
+    let Some(list) = v.get("colliders").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in list.iter().take(MAX_LIVE_COLLIDERS) {
+        let Some(r) = item
+            .get("radius")
+            .and_then(Value::as_f64)
+            .map(|x| x as f32)
+            .filter(|r| r.is_finite() && *r > 1e-4)
+        else {
+            continue;
+        };
+        if let (Some(a), Some(b)) = (
+            item.get("a").and_then(json_vec3),
+            item.get("b").and_then(json_vec3),
+        ) {
+            out.push(ClothCollider::Capsule { a, b, radius: r });
+        } else if let Some(center) = item.get("center").and_then(json_vec3) {
+            out.push(ClothCollider::Sphere { center, radius: r });
+        }
+    }
+    out
+}
+
+fn parse_cloth_config(val: &Value) -> (ClothParams, Vec<ClothCollider>) {
+    let mut params = ClothParams::default();
+    if let Some(obj) = val.as_object() {
+        let f = |k: &str| obj.get(k).and_then(Value::as_f64).map(|x| x as f32);
+        if let Some(v) = obj.get("gravity").and_then(json_vec3) {
+            params.gravity = v;
+        }
+        if let Some(v) = obj.get("wind").and_then(json_vec3) {
+            params.wind = v;
+        }
+        if let Some(v) = f("drag").or_else(|| f("dragCoeff")) {
+            params.drag_coeff = v.clamp(0.0, 8.0);
+        }
+        if let Some(v) = f("lift").or_else(|| f("liftCoeff")) {
+            params.lift_coeff = v.clamp(0.0, 4.0);
+        }
+        if let Some(v) = f("damping") {
+            params.damping = v.clamp(0.0, 20.0);
+        }
+        if let Some(v) = f("stretchCompliance") {
+            params.stretch_compliance = v.max(0.0);
+        }
+        if let Some(v) = f("shearCompliance") {
+            params.shear_compliance = v.max(0.0);
+        }
+        if let Some(v) = f("bendCompliance") {
+            params.bend_compliance = v.max(0.0);
+        }
+        if let Some(v) = f("friction") {
+            params.friction = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = f("thickness") {
+            params.thickness = v.clamp(0.0, 0.25);
+        }
+        if let Some(v) = obj.get("substeps").and_then(Value::as_u64) {
+            params.substeps = (v as u32).clamp(1, 16);
+        }
+        if let Some(v) = obj.get("iterations").and_then(Value::as_u64) {
+            params.iterations = (v as u32).clamp(1, 16);
+        }
+        if let Some(v) = f("maxStretchRatio").filter(|&r| r > 1.0 && r < 10.0) {
+            params.max_stretch_ratio = Some(v);
+        }
+    }
+    (params, parse_colliders(val))
+}
+
+fn parse_groom_config(val: &Value) -> (HairSimParams, Vec<ClothCollider>) {
+    let mut params = HairSimParams::default();
+    if let Some(obj) = val.as_object() {
+        let f = |k: &str| obj.get(k).and_then(Value::as_f64).map(|x| x as f32);
+        if let Some(v) = obj.get("gravity").and_then(json_vec3) {
+            params.gravity = v;
+        }
+        if let Some(v) = obj.get("wind").and_then(json_vec3) {
+            params.wind = v;
+        }
+        if let Some(v) = f("drag").or_else(|| f("dragCoeff")) {
+            params.drag_coeff = v.clamp(0.0, 8.0);
+        }
+        if let Some(v) = f("damping") {
+            params.damping = v.clamp(0.0, 20.0);
+        }
+        if let Some(v) = f("friction") {
+            params.friction = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = f("thickness") {
+            params.thickness = v.clamp(0.0, 0.25);
+        }
+        if let Some(v) = f("ftlDamping") {
+            params.ftl_damping = v.clamp(0.0, 0.95);
+        }
+        if let Some(v) = f("inertia") {
+            params.inertia = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = f("maxHeadStep") {
+            params.max_head_step = v.clamp(0.05, 20.0);
+        }
+        if let Some(v) = obj.get("substeps").and_then(Value::as_u64) {
+            params.substeps = (v as u32).clamp(1, 12);
+        }
+    }
+    (params, parse_colliders(val))
+}
+
+fn is_auto_cloth_piece(
+    project: &world::Project,
+    model: &art::visual::Model,
+    part_shading: Option<world::shading::Shading>,
+    piece: &art::visual::Piece,
+    clustered: bool,
+    has_plugin_deform: bool,
+    viewmodel: bool,
+) -> Option<(ClothParams, Vec<ClothCollider>)> {
+    if viewmodel || has_plugin_deform || clustered || piece.morph.is_some() || piece.count < 24 {
+        return None;
+    }
+    if asset_cloth_disabled(project, &model.source) {
+        return None;
+    }
+    if let Some(cfg) = asset_cloth_setting(project, &model.source) {
+        return Some(parse_cloth_config(cfg));
+    }
+    let is_fabric = part_shading
+        .or(piece.material.shading)
+        .is_some_and(|s| s.family == world::shading::Family::Fabric);
+    if is_fabric
+        && piece
+            .material_name
+            .as_deref()
+            .is_some_and(is_cloth_material_tag)
+    {
+        return Some((ClothParams::default(), Vec::new()));
+    }
+    None
+}
+
+fn is_auto_groom_piece(
+    piece: &art::visual::Piece,
+    clustered: bool,
+    has_plugin_deform: bool,
+    viewmodel: bool,
+) -> bool {
+    !viewmodel && !has_plugin_deform && !clustered && piece.tress == Some(art::visual::Tress::Strands)
+}
+
+fn detect_dominant_bone(
+    vertices: &[art::visual::ModelVertex],
+    unique_verts: &[u32],
+    skin: Option<usize>,
+) -> Option<(usize, usize)> {
+    let skin_idx = skin?;
+    let mut totals: BTreeMap<u16, u64> = BTreeMap::new();
+    for &vi in unique_verts {
+        let v = &vertices[vi as usize];
+        for (&j, &w) in v.joints.iter().zip(&v.weights) {
+            if w > 0 {
+                *totals.entry(j).or_insert(0) += u64::from(w);
+            }
+        }
+    }
+    totals
+        .into_iter()
+        .max_by_key(|&(_, weight)| weight)
+        .map(|(bone, _)| (skin_idx, bone as usize))
+}
+
+struct ExtractedCloth {
+    sim: XpbdClothSim,
+    vertex_map: Vec<(u32, u32)>,
+    emit_meta: Vec<ClothEmitMetaGpu>,
+    base_vertex: u32,
+    vertex_span: u32,
+    travel: f32,
+}
+
+fn build_cloth_from_piece(
+    vertices: &[art::visual::ModelVertex],
+    indices: &[u32],
+    params: ClothParams,
+    local_colliders: &[ClothCollider],
+    pinned_override: Option<&[bool]>,
+) -> Option<ExtractedCloth> {
+    if indices.len() < 6 || indices.len() % 3 != 0 {
+        return None;
+    }
+    let mut unique_set = BTreeSet::new();
+    for &i in indices {
+        if (i as usize) >= vertices.len() {
+            return None;
+        }
+        unique_set.insert(i);
+    }
+    if unique_set.len() < 4 {
+        return None;
+    }
+    let unique: Vec<u32> = unique_set.into_iter().collect();
+    let base_vertex = *unique.first()?;
+    let max_vertex = *unique.last()?;
+    let vertex_span = max_vertex - base_vertex + 1;
+    if vertex_span > MAX_PIECE_VERTEX_SPAN {
+        return None;
+    }
+
+    // Weld coincident UV-seam vertices (0.1 mm quantization) so cloth panels stay manifold.
+    let mut weld_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
+    let mut node_positions: Vec<Vec3> = Vec::new();
+    let mut node_uvs: Vec<[f32; 2]> = Vec::new();
+    let mut vert_to_node: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(-f32::MAX);
+    for &vi in &unique {
+        let v = &vertices[vi as usize];
+        let p = Vec3::from_array(v.pos);
+        lo = lo.min(p);
+        hi = hi.max(p);
+        let qk = (
+            (p.x * 1e4).round() as i64,
+            (p.y * 1e4).round() as i64,
+            (p.z * 1e4).round() as i64,
+        );
+        let node = *weld_map.entry(qk).or_insert_with(|| {
+            let id = node_positions.len() as u32;
+            node_positions.push(p);
+            node_uvs.push(v.uv);
+            id
+        });
+        vert_to_node.insert(vi, node);
+    }
+    let n_nodes = node_positions.len();
+    if n_nodes < 4 {
+        return None;
+    }
+
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(indices.len() / 3);
+    for tri in indices.chunks_exact(3) {
+        let a = vert_to_node[&tri[0]];
+        let b = vert_to_node[&tri[1]];
+        let c = vert_to_node[&tri[2]];
+        if a != b && b != c && c != a {
+            triangles.push([a, b, c]);
+        }
+    }
+    if triangles.is_empty() {
+        return None;
+    }
+
+    let pinned: Vec<bool> = if let Some(mask) = pinned_override {
+        if mask.len() == n_nodes {
+            mask.to_vec()
+        } else {
+            let mut out = vec![false; n_nodes];
+            for (&vi, &node) in &vert_to_node {
+                let slot = (vi - base_vertex) as usize;
+                if mask.get(slot).copied().unwrap_or(false) {
+                    out[node as usize] = true;
+                }
+            }
+            out
+        }
+    } else {
+        auto_pin_cloth(&node_positions, &node_uvs, lo, hi)
+    };
+
+    let mut topo = ClothTopology::from_mesh(node_positions, triangles.clone(), &pinned, &params);
+    topo.uvs = node_uvs;
+    let mut sim = XpbdClothSim::new(topo, params);
+    sim.colliders = local_colliders.to_vec();
+
+    // Collect up to 2 incident triangles per physics node for atomic-free GPU normal recomputation.
+    let mut incident: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_nodes];
+    for &[a, b, c] in &triangles {
+        incident[a as usize].push((b, c));
+        incident[b as usize].push((c, a));
+        incident[c as usize].push((a, b));
+    }
+
+    let mut vertex_map = Vec::with_capacity(unique.len());
+    let mut emit_meta = Vec::with_capacity(unique.len());
+    for &vi in &unique {
+        let slot = vi - base_vertex;
+        let node = vert_to_node[&vi];
+        vertex_map.push((slot, node));
+        let v = &vertices[vi as usize];
+        let rest_n = vec3(v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32)
+            .normalize_or(Vec3::Z);
+        let p0 = sim.rest_positions[node as usize];
+        let mut valid_pairs = Vec::new();
+        for &(n1, n2) in &incident[node as usize] {
+            let e1 = sim.rest_positions[n1 as usize] - p0;
+            let e2 = sim.rest_positions[n2 as usize] - p0;
+            let cr = e1.cross(e2);
+            if cr.length_squared() > 1e-12 {
+                if cr.dot(rest_n) >= 0.0 {
+                    valid_pairs.push((n1, n2));
+                } else {
+                    valid_pairs.push((n2, n1));
+                }
+                if valid_pairs.len() == 2 {
+                    break;
+                }
+            }
+        }
+        let (neighbors, has_normal) = match valid_pairs.as_slice() {
+            [(a1, b1), (a2, b2)] => ([*a1, *b1, *a2, *b2], 1u32),
+            [(a1, b1)] => ([*a1, *b1, *a1, *b1], 1u32),
+            _ => ([node, node, node, node], 0u32),
+        };
+        emit_meta.push(ClothEmitMetaGpu {
+            neighbors,
+            target: [slot, node, has_normal, 0],
+        });
+    }
+
+    let radius = (hi - lo).length() * 0.5;
+    let travel = (radius * 4.0).clamp(2.0, 24.0);
+    Some(ExtractedCloth {
+        sim,
+        vertex_map,
+        emit_meta,
+        base_vertex,
+        vertex_span,
+        travel,
+    })
+}
+
+fn auto_pin_cloth(positions: &[Vec3], uvs: &[[f32; 2]], lo: Vec3, hi: Vec3) -> Vec<bool> {
+    let n = positions.len();
+    let mut pinned = vec![false; n];
+    let (mut v_min, mut v_max) = (f32::MAX, f32::MIN);
+    for uv in uvs {
+        v_min = v_min.min(uv[1]);
+        v_max = v_max.max(uv[1]);
+    }
+    let v_span = v_max - v_min;
+    if v_span > 1e-3 {
+        let eps = v_span * 0.02;
+        let (mut lo_y, mut lo_n) = (0.0f32, 0u32);
+        let (mut hi_y, mut hi_n) = (0.0f32, 0u32);
+        for (p, uv) in positions.iter().zip(uvs) {
+            if uv[1] <= v_min + eps {
+                lo_y += p.y;
+                lo_n += 1;
+            }
+            if uv[1] >= v_max - eps {
+                hi_y += p.y;
+                hi_n += 1;
+            }
+        }
+        let pin_lo = if lo_n > 0 && hi_n > 0 {
+            (lo_y / lo_n as f32) >= (hi_y / hi_n as f32)
+        } else {
+            true
+        };
+        for (i, uv) in uvs.iter().enumerate() {
+            if pin_lo {
+                pinned[i] = uv[1] <= v_min + eps;
+            } else {
+                pinned[i] = uv[1] >= v_max - eps;
+            }
+        }
+    }
+    let count = pinned.iter().filter(|&&b| b).count();
+    if count == 0 || count == n {
+        pinned.fill(false);
+        let y_span = hi.y - lo.y;
+        if y_span > 1e-3 {
+            let cutoff = hi.y - y_span * 0.02;
+            for (i, p) in positions.iter().enumerate() {
+                pinned[i] = p.y >= cutoff;
+            }
+        } else {
+            let x_span = (hi.x - lo.x).max(1e-3);
+            let cutoff = lo.x + x_span * 0.02;
+            for (i, p) in positions.iter().enumerate() {
+                pinned[i] = p.x <= cutoff;
+            }
+        }
+    }
+    let count = pinned.iter().filter(|&&b| b).count();
+    if count == 0 {
+        pinned[0] = true;
+    } else if count == n {
+        pinned[n - 1] = false;
+    }
+    pinned
+}
+
+fn extract_guides_from_strand_mesh(
+    vertices: &[art::visual::ModelVertex],
+    indices: &[u32],
+    unique: &[u32],
+    max_guides: usize,
+) -> Vec<GuideStrandInput> {
+    let n = unique.len();
+    if n < 4 {
+        return Vec::new();
+    }
+    let mut global_to_local: BTreeMap<u32, usize> = BTreeMap::new();
+    for (li, &gi) in unique.iter().enumerate() {
+        global_to_local.insert(gi, li);
+    }
+
+    // Disjoint-set union over triangles isolates individual strand ribbons / cards.
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn unite(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+    for tri in indices.chunks_exact(3) {
+        let a = global_to_local[&tri[0]];
+        let b = global_to_local[&tri[1]];
+        let c = global_to_local[&tri[2]];
+        unite(&mut parent, a, b);
+        unite(&mut parent, b, c);
+    }
+    let mut comps: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (li, &gi) in unique.iter().enumerate() {
+        let r = find(&mut parent, li);
+        comps.entry(r).or_default().push(gi);
+    }
+    let mut valid_comps: Vec<Vec<u32>> = comps.into_values().filter(|c| c.len() >= 4).collect();
+    if valid_comps.is_empty() {
+        let meta = art::visual::groom::inspect_cards(vertices, indices, &art::visual::groom::Spec::default());
+        return GuideStrandInput::from_card_metadata(&meta, 5, 0.16);
+    }
+
+    let mut guides = Vec::new();
+    let stride = (valid_comps.len() / max_guides.max(1)).max(1);
+    for (ci, comp) in valid_comps.drain(..).enumerate() {
+        if ci % stride != 0 || guides.len() >= max_guides {
+            continue;
+        }
+        let (mut v_min, mut v_max) = (f32::MAX, f32::MIN);
+        for &gi in &comp {
+            let v = vertices[gi as usize].uv[1];
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+        }
+        let use_uv = (v_max - v_min) > 1e-3;
+        let mut samples: Vec<(f32, Vec3)> = comp
+            .iter()
+            .map(|&gi| {
+                let vert = &vertices[gi as usize];
+                let p = Vec3::from_array(vert.pos);
+                let key = if use_uv {
+                    (vert.uv[1] - v_min) / (v_max - v_min)
+                } else {
+                    -p.y
+                };
+                (key, p)
+            })
+            .collect();
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !use_uv {
+            let lo_k = samples.first().map_or(0.0, |s| s.0);
+            let hi_k = samples.last().map_or(1.0, |s| s.0);
+            let span = (hi_k - lo_k).max(1e-4);
+            for s in &mut samples {
+                s.0 = (s.0 - lo_k) / span;
+            }
+        }
+        let segs = (comp.len() / 2).clamp(2, 8);
+        let mut sums = vec![Vec3::ZERO; segs + 1];
+        let mut counts = vec![0u32; segs + 1];
+        for &(t, p) in &samples {
+            let bin = ((t.clamp(0.0, 1.0) * segs as f32).round() as usize).min(segs);
+            sums[bin] += p;
+            counts[bin] += 1;
+        }
+        let mut pts = Vec::with_capacity(segs + 1);
+        for (sum, count) in sums.into_iter().zip(counts) {
+            if count > 0 {
+                let p = sum / count as f32;
+                if pts
+                    .last()
+                    .is_none_or(|prev: &Vec3| prev.distance_squared(p) > 1e-8)
+                {
+                    pts.push(p);
+                }
+            }
+        }
+        if pts.len() < 2 {
+            let a = samples[0].1;
+            let b = samples[samples.len() - 1].1;
+            if a.distance(b) > 1e-4 {
+                pts = (0..=4).map(|k| a.lerp(b, k as f32 * 0.25)).collect();
+            } else {
+                continue;
+            }
+        }
+        guides.push(GuideStrandInput {
+            rest_local_points: pts,
+            stiffness: 0.16,
+            seed: (ci as u32).wrapping_mul(747_796_405).wrapping_add(1),
+        });
+    }
+    if guides.is_empty() {
+        let meta = art::visual::groom::inspect_cards(vertices, indices, &art::visual::groom::Spec::default());
+        return GuideStrandInput::from_card_metadata(&meta, 5, 0.16);
+    }
+    guides
+}
+
+fn infer_safe_skull_collider(guides: &[GuideStrandInput]) -> Option<ClothCollider> {
+    if guides.len() < 4 {
+        return None;
+    }
+    let mut sum = Vec3::ZERO;
+    for g in guides {
+        sum += g.rest_local_points[0];
+    }
+    let center = (sum / guides.len() as f32) - vec3(0.0, 0.06, 0.0);
+    let mut min_d = f32::MAX;
+    let mut max_d = 0.0f32;
+    for g in guides {
+        let d = g.rest_local_points[0].distance(center);
+        min_d = min_d.min(d);
+        max_d = max_d.max(d);
+    }
+    if min_d >= 0.05 && max_d <= 0.35 && (max_d / min_d) <= 2.5 {
+        Some(ClothCollider::Sphere {
+            center,
+            radius: min_d * 0.82,
+        })
+    } else {
+        None
+    }
+}
+
+struct ExtractedGroom {
+    sim: HairStrandGroomSim,
+    bindings: Vec<HairRenderBinding>,
+    target_slots: Vec<u32>,
+    hair_binds_gpu: Vec<HairBindGpu>,
+    base_vertex: u32,
+    vertex_span: u32,
+    travel: f32,
+}
+
+fn build_groom_from_piece(
+    vertices: &[art::visual::ModelVertex],
+    indices: &[u32],
+    guides_override: Option<Vec<GuideStrandInput>>,
+    params: HairSimParams,
+    mut local_colliders: Vec<ClothCollider>,
+) -> Option<ExtractedGroom> {
+    if indices.len() < 6 || indices.len() % 3 != 0 {
+        return None;
+    }
+    let mut unique_set = BTreeSet::new();
+    for &i in indices {
+        if (i as usize) >= vertices.len() {
+            return None;
+        }
+        unique_set.insert(i);
+    }
+    if unique_set.len() < 4 {
+        return None;
+    }
+    let unique: Vec<u32> = unique_set.into_iter().collect();
+    let base_vertex = *unique.first()?;
+    let max_vertex = *unique.last()?;
+    let vertex_span = max_vertex - base_vertex + 1;
+    if vertex_span > MAX_PIECE_VERTEX_SPAN {
+        return None;
+    }
+
+    let guides = match guides_override {
+        Some(g) if !g.is_empty() => g,
+        _ => extract_guides_from_strand_mesh(vertices, indices, &unique, MAX_LIVE_GUIDES),
+    };
+    if guides.is_empty() {
+        return None;
+    }
+    if local_colliders.is_empty() {
+        if let Some(skull) = infer_safe_skull_collider(&guides) {
+            local_colliders.push(skull);
+        }
+    }
+
+    let mut local_positions = Vec::with_capacity(unique.len());
+    let mut target_slots = Vec::with_capacity(unique.len());
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(-f32::MAX);
+    for &vi in &unique {
+        let p = Vec3::from_array(vertices[vi as usize].pos);
+        lo = lo.min(p);
+        hi = hi.max(p);
+        local_positions.push(p);
+        target_slots.push(vi - base_vertex);
+    }
+
+    let sim = HairStrandGroomSim::new(&guides, local_colliders, Mat4::IDENTITY, params);
+    if sim.strand_count() == 0 {
+        return None;
+    }
+    let bindings = sim.bind_render_vertices(&local_positions, 4);
+    let hair_binds_gpu: Vec<HairBindGpu> = bindings
+        .iter()
+        .zip(&target_slots)
+        .map(|(b, &slot)| HairBindGpu {
+            guides: b.guides,
+            t: b.t,
+            weights: b.weights,
+            meta: [slot, 0, 0, 0],
+        })
+        .collect();
+    let radius = (hi - lo).length() * 0.5;
+    let travel = (radius * 3.5).clamp(1.5, 16.0);
+    Some(ExtractedGroom {
+        sim,
+        bindings,
+        target_slots,
+        hair_binds_gpu,
+        base_vertex,
+        vertex_span,
+        travel,
+    })
+}
+
+/// Live presentation-only XPBD cloth & hair-strand groom simulation manager wired
+/// into `Visuals` and `Renderer::draw`.
+///
+/// Completely decoupled from deterministic 60 Hz gameplay simulation (`world::Run`).
+/// Zero allocations, zero shader linking, and zero GPU dispatches on scenes with
+/// no eligible cloth or hair-strand groom pieces.
+#[derive(Default)]
+pub struct PresentationSim {
+    cloth: Vec<ClothEntry>,
+    grooms: Vec<GroomEntry>,
+    pending_detail_grooms: Vec<PendingDetailGroom>,
+    lookup: BTreeMap<SimPieceKey, EntryRef>,
+    runner: Option<GpuXpbdRunner>,
+    epoch: u32,
+    active_draws: usize,
+    delta_bank_bytes: usize,
+    gpu_buffer_bytes: usize,
+    gpu_dispatches: AtomicU64,
+    cpu_scratch: Vec<[f32; 4]>,
+    hair_world_scratch: Vec<Vec3>,
+}
+
+impl PresentationSim {
+    /// Static eligibility check used during `Renderer::assemble` so forward shaders
+    /// link `deformation.wgsl` only when a scene has live cloth or hair-strand grooms.
+    pub fn has_eligible_models(catalog: &art::visual::Catalog, project: &world::Project) -> bool {
+        if catalog.models.is_empty() {
+            return false;
+        }
+        let clustered: BTreeSet<(usize, usize)> = catalog
+            .hierarchy
+            .iter()
+            .map(|g| (g.slot as usize, g.piece as usize))
+            .collect();
+        let mut slots = catalog.slots.iter();
+        fn check_node(
+            v: &world::Visual,
+            project: &world::Project,
+            catalog: &art::visual::Catalog,
+            clustered: &BTreeSet<(usize, usize)>,
+            slots: &mut std::slice::Iter<'_, u32>,
+            viewmodel: bool,
+        ) -> bool {
+            let vm = viewmodel || v.viewmodel;
+            if v.kind != "group" {
+                let Some(&slot) = slots.next() else {
+                    return false;
+                };
+                if let Some(model) = catalog.models.get(slot as usize) {
+                    let has_deform = v.deformation.is_some();
+                    for (pi, piece) in model.pieces.iter().enumerate() {
+                        let is_c = clustered.contains(&(slot as usize, pi));
+                        if is_auto_groom_piece(piece, is_c, has_deform, vm)
+                            || is_auto_cloth_piece(project, model, v.shading, piece, is_c, has_deform, vm)
+                                .is_some()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            v.parts
+                .iter()
+                .any(|child| check_node(child, project, catalog, clustered, slots, vm))
+        }
+        for e in &project.scene.entities {
+            if let Some(v) = &e.components.visual
+                && check_node(v, project, catalog, &clustered, &mut slots, false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Discover eligible live cloth and hair-strand groom pieces from the loaded catalog & base stream.
+    pub fn discover(
+        project: &world::Project,
+        catalog: &art::visual::Catalog,
+        manifest_pages: &[art::scene::Page],
+        parts: &[PartDiscovery],
+        stream: &art::visual::Stream,
+    ) -> Self {
+        let mut sim = Self::default();
+        if parts.is_empty() || catalog.models.is_empty() {
+            return sim;
+        }
+        let clustered: BTreeSet<(usize, usize)> = catalog
+            .hierarchy
+            .iter()
+            .map(|g| (g.slot as usize, g.piece as usize))
+            .collect();
+
+        for part in parts {
+            let Some(model) = catalog.models.get(part.model_slot) else {
+                continue;
+            };
+            for (piece_idx, piece) in model.pieces.iter().enumerate() {
+                let is_c = clustered.contains(&(part.model_slot, piece_idx));
+                let first = piece.first as usize;
+                let end = first.saturating_add(piece.count as usize).min(stream.indices.len());
+                let piece_indices = &stream.indices[first..end];
+
+                // 1. Hair-strand groom discovery (`Tress::Strands`).
+                if is_auto_groom_piece(piece, is_c, part.has_plugin_deformation, part.viewmodel) {
+                    let (hair_params, hair_cols) = asset_groom_setting(project, &model.source)
+                        .map(parse_groom_config)
+                        .unwrap_or_default();
+                    let base_key = SimPieceKey {
+                        root_index: part.root_index,
+                        part_index: part.part_index,
+                        piece_index: piece_idx,
+                        high_lod: false,
+                    };
+                    if let Some(ext) = build_groom_from_piece(
+                        &stream.vertices,
+                        piece_indices,
+                        None,
+                        hair_params,
+                        hair_cols.clone(),
+                    ) {
+                        let unique: Vec<u32> = ext
+                            .target_slots
+                            .iter()
+                            .map(|&s| ext.base_vertex + s)
+                            .collect();
+                        let dominant_bone = detect_dominant_bone(&stream.vertices, &unique, piece.skin);
+                        sim.push_groom_entry(base_key, ext, hair_params.wind, dominant_bone);
+                    }
+                    // Reserve a detail-LOD groom slot when strands arrive via a detail page.
+                    if let Some(detail) = &model.detail {
+                        let detail_v = if model.detail_vertex_count > 0 {
+                            model.detail_vertex_count
+                        } else {
+                            manifest_pages
+                                .iter()
+                                .find(|p| p.id == detail.page)
+                                .map_or(0, |p| p.visual_vertices)
+                        };
+                        if (4..=MAX_PIECE_VERTEX_SPAN).contains(&detail_v) {
+                            sim.pending_detail_grooms.push(PendingDetailGroom {
+                                key: SimPieceKey {
+                                    root_index: part.root_index,
+                                    part_index: part.part_index,
+                                    piece_index: piece_idx,
+                                    high_lod: true,
+                                },
+                                model_slot: part.model_slot,
+                                params: hair_params,
+                                local_colliders: hair_cols,
+                                reserved_vertex_span: detail_v,
+                                bank_offset_bytes: 0,
+                                bank_bytes: detail_v * STREAM_VERTEX_BYTES,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. Cloth-tagged `Family::Fabric` / asset-opted cloth discovery.
+                if let Some((cloth_params, cloth_cols)) = is_auto_cloth_piece(
+                    project,
+                    model,
+                    part.part_shading,
+                    piece,
+                    is_c,
+                    part.has_plugin_deformation,
+                    part.viewmodel,
+                ) && let Some(ext) = build_cloth_from_piece(
+                    &stream.vertices,
+                    piece_indices,
+                    cloth_params,
+                    &cloth_cols,
+                    None,
+                ) {
+                    let unique: Vec<u32> = ext
+                        .vertex_map
+                        .iter()
+                        .map(|&(slot, _)| ext.base_vertex + slot)
+                        .collect();
+                    let dominant_bone = detect_dominant_bone(&stream.vertices, &unique, piece.skin);
+                    let key = SimPieceKey {
+                        root_index: part.root_index,
+                        part_index: part.part_index,
+                        piece_index: piece_idx,
+                        high_lod: false,
+                    };
+                    sim.push_cloth_entry(key, ext, cloth_params.wind, cloth_cols, dominant_bone);
+                }
+            }
+        }
+        sim
+    }
+
+    fn push_cloth_entry(
+        &mut self,
+        key: SimPieceKey,
+        ext: ExtractedCloth,
+        base_wind: Vec3,
+        local_colliders: Vec<ClothCollider>,
+        dominant_bone: Option<(usize, usize)>,
+    ) -> usize {
+        let idx = self.cloth.len();
+        let bank_bytes = ext.vertex_span * STREAM_VERTEX_BYTES;
+        self.cloth.push(ClothEntry {
+            sim: ext.sim,
+            base_wind,
+            local_colliders,
+            vertex_map: ext.vertex_map,
+            emit_meta: ext.emit_meta,
+            base_vertex: ext.base_vertex,
+            vertex_span: ext.vertex_span,
+            bank_offset_bytes: 0,
+            bank_bytes,
+            travel: ext.travel,
+            dominant_bone,
+            initialized: false,
+            submitted: false,
+            last_active_epoch: 0,
+            pending_root: Mat4::IDENTITY,
+            pending_reset: true,
+            now_offset_bytes: 0,
+            gpu: None,
+            gpu_prepared: None,
+        });
+        self.lookup.insert(key, EntryRef::Cloth(idx));
+        idx
+    }
+
+    fn push_groom_entry(
+        &mut self,
+        key: SimPieceKey,
+        ext: ExtractedGroom,
+        base_wind: Vec3,
+        dominant_bone: Option<(usize, usize)>,
+    ) -> usize {
+        let idx = self.grooms.len();
+        let bank_bytes = ext.vertex_span * STREAM_VERTEX_BYTES;
+        self.grooms.push(GroomEntry {
+            sim: ext.sim,
+            base_wind,
+            bindings: ext.bindings,
+            target_slots: ext.target_slots,
+            hair_binds_gpu: ext.hair_binds_gpu,
+            base_vertex: ext.base_vertex,
+            vertex_span: ext.vertex_span,
+            bank_offset_bytes: 0,
+            bank_bytes,
+            travel: ext.travel,
+            dominant_bone,
+            initialized: false,
+            submitted: false,
+            last_active_epoch: 0,
+            pending_head: Mat4::IDENTITY,
+            prev_head: Mat4::IDENTITY,
+            pending_reset: true,
+            now_offset_bytes: 0,
+            gpu: None,
+            gpu_prepared: None,
+        });
+        self.lookup.insert(key, EntryRef::Groom(idx));
+        idx
+    }
+
+    /// Explicitly register a live XPBD cloth simulation on a placed non-clustered piece.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_cloth(
+        &mut self,
+        key: SimPieceKey,
+        vertices: &[art::visual::ModelVertex],
+        indices: &[u32],
+        params: ClothParams,
+        local_colliders: Vec<ClothCollider>,
+        pinned: Option<&[bool]>,
+        dominant_bone: Option<(usize, usize)>,
+    ) -> Result<usize, String> {
+        if self.lookup.contains_key(&key) {
+            return Err("presentation sim already registered for piece".into());
+        }
+        let ext = build_cloth_from_piece(vertices, indices, params, &local_colliders, pinned)
+            .ok_or("piece geometry is ineligible for XPBD cloth simulation")?;
+        Ok(self.push_cloth_entry(key, ext, params.wind, local_colliders, dominant_bone))
+    }
+
+    /// Explicitly register a live Verlet/FTL hair-strand groom simulation on a placed piece.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_groom(
+        &mut self,
+        key: SimPieceKey,
+        vertices: &[art::visual::ModelVertex],
+        indices: &[u32],
+        guides: Option<Vec<GuideStrandInput>>,
+        params: HairSimParams,
+        local_colliders: Vec<ClothCollider>,
+        dominant_bone: Option<(usize, usize)>,
+    ) -> Result<usize, String> {
+        if self.lookup.contains_key(&key) {
+            return Err("presentation sim already registered for piece".into());
+        }
+        let ext = build_groom_from_piece(vertices, indices, guides, params, local_colliders)
+            .ok_or("piece geometry is ineligible for hair-strand groom simulation")?;
+        Ok(self.push_groom_entry(key, ext, params.wind, dominant_bone))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cloth.is_empty() && self.grooms.is_empty() && self.pending_detail_grooms.is_empty()
+    }
+
+    pub fn header_rows(&self) -> usize {
+        2 * (self.cloth.len() + self.grooms.len() + self.pending_detail_grooms.len())
+    }
+
+    /// Reserve ping-pong delta banks inside `Visuals::deltas` after all descriptor rows
+    /// and plugin deformation buffers. Allocates 0 bytes when no live sims exist.
+    pub fn reserve_banks(&mut self, rows_capacity: &mut usize) -> Result<(), String> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if *rows_capacity > 0x007f_ffff {
+            return Err("too many morph or presentation-sim descriptors".into());
+        }
+        let start_bytes = (*rows_capacity as u32)
+            .checked_mul(16)
+            .ok_or("presentation-sim descriptor offset overflow")?;
+        let mut at = start_bytes;
+        let mut total_bank_bytes = 0usize;
+        let mut alloc = |bank_bytes: u32| -> Result<u32, String> {
+            let pair = bank_bytes
+                .checked_mul(2)
+                .ok_or("presentation-sim bank overflow")?;
+            total_bank_bytes = total_bank_bytes
+                .checked_add(pair as usize)
+                .ok_or("presentation-sim bank size overflow")?;
+            if total_bank_bytes > MAX_SIM_DELTA_BYTES {
+                return Err("presentation-sim delta banks exceed 32 MiB budget".into());
+            }
+            let off = at;
+            at = at.checked_add(pair).ok_or("presentation-sim offset overflow")?;
+            Ok(off)
+        };
+        for entry in &mut self.cloth {
+            entry.bank_offset_bytes = alloc(entry.bank_bytes)?;
+        }
+        for entry in &mut self.grooms {
+            entry.bank_offset_bytes = alloc(entry.bank_bytes)?;
+        }
+        for pending in &mut self.pending_detail_grooms {
+            pending.bank_offset_bytes = alloc(pending.bank_bytes)?;
+        }
+        self.delta_bank_bytes = total_bank_bytes;
+        *rows_capacity = (at as usize).div_ceil(16);
+        Ok(())
+    }
+
+    /// Re-pack all presentation-sim ping-pong banks starting at `descriptor_rows * 16`
+    /// (used when dynamically registering a cloth/groom after `Visuals::new`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn repack_banks(
+        &mut self,
+        descriptor_rows: usize,
+        rows_capacity: &mut usize,
+    ) -> Result<(), String> {
+        *rows_capacity = descriptor_rows;
+        for entry in &mut self.cloth {
+            entry.initialized = false;
+        }
+        for entry in &mut self.grooms {
+            entry.initialized = false;
+        }
+        self.reserve_banks(rows_capacity)
+    }
+
+    /// Lazily compile `GpuXpbdRunner` and upload GPU buffers for all active entries.
+    /// Does nothing (0 bytes, 0 pipelines) when no entries exist.
+    pub fn attach_gpu(&mut self, d: &Device, deltas: &Buffer) {
+        if self.cloth.is_empty() && self.grooms.is_empty() {
+            return;
+        }
+        let runner = self.runner.get_or_insert_with(|| GpuXpbdRunner::new(d));
+        for entry in &mut self.cloth {
+            if entry.gpu.is_none() {
+                let att = runner.attach_cloth(d, &entry.sim, &entry.emit_meta, deltas);
+                self.gpu_buffer_bytes += att.bytes;
+                entry.gpu = Some(att);
+            }
+        }
+        for entry in &mut self.grooms {
+            if entry.gpu.is_none() {
+                let att = runner.attach_hair(d, &entry.sim, &entry.hair_binds_gpu, deltas);
+                self.gpu_buffer_bytes += att.bytes;
+                entry.gpu = Some(att);
+            }
+        }
+    }
+
+    /// Rebind `@group(1)` `out_deltas` after a dynamic `Visuals::deltas` reallocation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn rebind_deltas(&mut self, d: &Device, deltas: &Buffer) {
+        let Some(runner) = &self.runner else {
+            return;
+        };
+        for entry in &mut self.cloth {
+            if let Some(att) = &mut entry.gpu {
+                att.live_bind_group = runner.build_live_bind_group(
+                    d,
+                    &att.pose_sync,
+                    &att.rest_local,
+                    &att.emit_params,
+                    deltas,
+                    &att.emit_aux,
+                );
+            }
+        }
+        for entry in &mut self.grooms {
+            if let Some(att) = &mut entry.gpu {
+                att.live_bind_group = runner.build_live_bind_group(
+                    d,
+                    &att.pose_sync,
+                    &att.rest_local,
+                    &att.emit_params,
+                    deltas,
+                    &att.emit_aux,
+                );
+            }
+        }
+    }
+
+    /// Activate pre-reserved detail-LOD `Tress::Strands` grooms once a model's detail
+    /// page arrives in `Visuals::install`. Returns added GPU buffer bytes.
+    pub fn on_detail_installed(
+        &mut self,
+        model_slot: usize,
+        catalog: &art::visual::Catalog,
+        detail_stream: &art::visual::Stream,
+        detail_base: u32,
+        device: &Device,
+        deltas: &Buffer,
+    ) -> usize {
+        if self.pending_detail_grooms.is_empty() {
+            return 0;
+        }
+        let Some(model) = catalog.models.get(model_slot) else {
+            return 0;
+        };
+        let Some(detail) = &model.detail else {
+            return 0;
+        };
+        let bytes_before = self.gpu_buffer_bytes;
+        let mut remaining = Vec::new();
+        let pending = std::mem::take(&mut self.pending_detail_grooms);
+        for item in pending {
+            if item.model_slot != model_slot {
+                remaining.push(item);
+                continue;
+            }
+            let Some(&[first, count]) = detail.ranges.get(item.key.piece_index) else {
+                continue;
+            };
+            let end = (first as usize)
+                .saturating_add(count as usize)
+                .min(detail_stream.indices.len());
+            let piece_indices = &detail_stream.indices[first as usize..end];
+            let Some(mut ext) = build_groom_from_piece(
+                &detail_stream.vertices,
+                piece_indices,
+                None,
+                item.params,
+                item.local_colliders,
+            ) else {
+                continue;
+            };
+            if ext.vertex_span > item.reserved_vertex_span {
+                continue;
+            }
+            let local_unique: Vec<u32> = ext
+                .target_slots
+                .iter()
+                .map(|&s| ext.base_vertex + s)
+                .collect();
+            let piece_skin = model
+                .pieces
+                .get(item.key.piece_index)
+                .and_then(|p| p.skin);
+            let dominant_bone =
+                detect_dominant_bone(&detail_stream.vertices, &local_unique, piece_skin);
+            // Rebase `base_vertex` into global `Visuals::vertices` coordinates.
+            ext.base_vertex += detail_base;
+            let idx = self.push_groom_entry(item.key, ext, item.params.wind, dominant_bone);
+            // Reuse the pre-reserved bank slot in place (tight bank_bytes <= item.bank_bytes).
+            self.grooms[idx].bank_offset_bytes = item.bank_offset_bytes;
+        }
+        self.pending_detail_grooms = remaining;
+        self.attach_gpu(device, deltas);
+        self.gpu_buffer_bytes.saturating_sub(bytes_before)
+    }
+
+    pub fn has_piece(&self, key: SimPieceKey) -> bool {
+        self.lookup.contains_key(&key)
+    }
+
+    pub fn piece_dominant_bone(&self, key: SimPieceKey) -> Option<(usize, usize)> {
+        match *self.lookup.get(&key)? {
+            EntryRef::Cloth(i) => self.cloth[i].dominant_bone,
+            EntryRef::Groom(i) => self.grooms[i].dominant_bone,
+        }
+    }
+
+    pub fn piece_travel(&self, key: SimPieceKey) -> f32 {
+        match self.lookup.get(&key).copied() {
+            Some(EntryRef::Cloth(i)) => self.cloth[i].travel,
+            Some(EntryRef::Groom(i)) => self.grooms[i].travel,
+            None => 0.0,
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.active_draws = 0;
+        for entry in &mut self.cloth {
+            entry.submitted = false;
+            entry.gpu_prepared = None;
+        }
+        for entry in &mut self.grooms {
+            entry.submitted = false;
+            entry.gpu_prepared = None;
+        }
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn active_draws(&self) -> usize {
+        self.active_draws
+    }
+
+    fn parity(&self) -> u32 {
+        self.epoch & 1
+    }
+
+    /// Register a visible/shadow-casting piece for this frame and return its checked
+    /// stream descriptor offsets for `Visuals::deltas`.
+    pub fn submit_piece(
+        &mut self,
+        key: SimPieceKey,
+        sim_root: Mat4,
+        reset: bool,
+        allow_strands: bool,
+    ) -> Option<PieceStreamDesc> {
+        let eref = *self.lookup.get(&key)?;
+        let parity = self.parity();
+        let epoch = self.epoch;
+        match eref {
+            EntryRef::Cloth(i) => {
+                let e = &mut self.cloth[i];
+                let effective_reset =
+                    reset || !e.initialized || e.last_active_epoch.wrapping_add(1) != epoch;
+                let now_bytes = e.bank_offset_bytes + parity * e.bank_bytes;
+                let old_bytes = if effective_reset {
+                    now_bytes
+                } else {
+                    e.bank_offset_bytes + (1 - parity) * e.bank_bytes
+                };
+                e.pending_root = sim_root;
+                e.pending_reset = effective_reset;
+                e.submitted = true;
+                e.last_active_epoch = epoch;
+                e.now_offset_bytes = now_bytes;
+                self.active_draws += 1;
+                Some(PieceStreamDesc {
+                    base_vertex: e.base_vertex,
+                    now_word: now_bytes / 4,
+                    old_word: old_bytes / 4,
+                    travel: e.travel,
+                })
+            }
+            EntryRef::Groom(i) => {
+                if !allow_strands {
+                    return None;
+                }
+                let e = &mut self.grooms[i];
+                let effective_reset =
+                    reset || !e.initialized || e.last_active_epoch.wrapping_add(1) != epoch;
+                let now_bytes = e.bank_offset_bytes + parity * e.bank_bytes;
+                let old_bytes = if effective_reset {
+                    now_bytes
+                } else {
+                    e.bank_offset_bytes + (1 - parity) * e.bank_bytes
+                };
+                e.pending_head = sim_root;
+                e.pending_reset = effective_reset;
+                e.submitted = true;
+                e.last_active_epoch = epoch;
+                e.now_offset_bytes = now_bytes;
+                self.active_draws += 1;
+                Some(PieceStreamDesc {
+                    base_vertex: e.base_vertex,
+                    now_word: now_bytes / 4,
+                    old_word: old_bytes / 4,
+                    travel: e.travel,
+                })
+            }
+        }
+    }
+
+    /// Step CPU-path entries (offline deterministic film, tearing-enabled cloth, or headless)
+    /// and upload uniform/pose data for GPU-path entries before `encode()`.
+    pub fn prepare_and_upload(
+        &mut self,
+        q: &Queue,
+        deltas: &Buffer,
+        weather_wind: f32,
+        dt: f32,
+        offline: bool,
+    ) {
+        if self.active_draws == 0 {
+            return;
+        }
+        let dt = dt.clamp(0.0, MAX_SIM_DT);
+        let scene_wind = SCENE_WIND_DIR * (weather_wind * 4.0);
+        let runner = self.runner.as_ref();
+
+        for entry in &mut self.cloth {
+            if !entry.submitted {
+                continue;
+            }
+            let eff_wind = entry.base_wind + scene_wind;
+            entry.sim.params.wind = eff_wind;
+            let use_gpu = !offline
+                && entry.sim.params.max_stretch_ratio.is_none()
+                && runner.is_some()
+                && entry.gpu.is_some();
+            if use_gpu {
+                let r = runner.unwrap();
+                let att = entry.gpu.as_mut().unwrap();
+                let world_cols: Vec<ClothCollider> = entry
+                    .local_colliders
+                    .iter()
+                    .map(|c| c.transform(entry.pending_root))
+                    .collect();
+                let prep = r.prepare_live_cloth(
+                    q,
+                    att,
+                    entry.pending_root,
+                    &world_cols,
+                    &entry.sim.params,
+                    dt,
+                    entry.sim.time,
+                    entry.pending_reset,
+                    entry.now_offset_bytes / 4,
+                );
+                if !entry.pending_reset {
+                    entry.sim.time += dt;
+                } else {
+                    entry.sim.time = 0.0;
+                }
+                entry.gpu_prepared = Some(prep);
+            } else {
+                entry.sim.colliders = entry
+                    .local_colliders
+                    .iter()
+                    .map(|c| c.transform(entry.pending_root))
+                    .collect();
+                if entry.pending_reset {
+                    entry.sim.reset(entry.pending_root);
+                } else {
+                    entry.sim.set_root_transform(entry.pending_root);
+                    entry.sim.step(dt);
+                }
+                let vec4_count = entry.vertex_span as usize * 2;
+                self.cpu_scratch.clear();
+                self.cpu_scratch.resize(vec4_count, [0.0; 4]);
+                for &(slot, node_u32) in &entry.vertex_map {
+                    let ni = node_u32 as usize;
+                    let rest_w = entry.pending_root.transform_point3(entry.sim.rest_positions[ni]);
+                    let disp = entry.sim.positions[ni] - rest_w;
+                    let n = entry.sim.normals[ni];
+                    let base = slot as usize * 2;
+                    self.cpu_scratch[base] = [disp.x, disp.y, disp.z, 1.0];
+                    self.cpu_scratch[base + 1] = [n.x, n.y, n.z, 1.0];
+                }
+                q.write_buffer(
+                    deltas,
+                    u64::from(entry.now_offset_bytes),
+                    bytemuck::cast_slice(&self.cpu_scratch),
+                );
+                entry.gpu_prepared = None;
+            }
+            entry.initialized = true;
+        }
+
+        for entry in &mut self.grooms {
+            if !entry.submitted {
+                continue;
+            }
+            let eff_wind = entry.base_wind + scene_wind;
+            entry.sim.params.wind = eff_wind;
+            let use_gpu = !offline && runner.is_some() && entry.gpu.is_some();
+            if use_gpu {
+                let r = runner.unwrap();
+                let att = entry.gpu.as_mut().unwrap();
+                let prev_head = if entry.pending_reset || !entry.initialized {
+                    entry.pending_head
+                } else {
+                    entry.prev_head
+                };
+                let prep = r.prepare_live_hair(
+                    q,
+                    att,
+                    entry.pending_head,
+                    prev_head,
+                    &entry.sim.local_colliders,
+                    &entry.sim.params,
+                    dt,
+                    entry.sim.time,
+                    entry.pending_reset,
+                    entry.now_offset_bytes / 4,
+                );
+                if !entry.pending_reset {
+                    entry.sim.time += dt;
+                } else {
+                    entry.sim.time = 0.0;
+                }
+                entry.gpu_prepared = Some(prep);
+            } else {
+                if entry.pending_reset {
+                    entry.sim.reset_to_pose(entry.pending_head);
+                } else {
+                    entry.sim.step(entry.pending_head, dt);
+                }
+                self.hair_world_scratch.resize(entry.bindings.len(), Vec3::ZERO);
+                entry
+                    .sim
+                    .skin_render_vertices(&entry.bindings, &mut self.hair_world_scratch);
+                let vec4_count = entry.vertex_span as usize * 2;
+                self.cpu_scratch.clear();
+                self.cpu_scratch.resize(vec4_count, [0.0; 4]);
+                for ((&slot, b), &live_w) in entry
+                    .target_slots
+                    .iter()
+                    .zip(&entry.bindings)
+                    .zip(&self.hair_world_scratch)
+                {
+                    let rest_w = entry.pending_head.transform_point3(b.rest_local_offset);
+                    let disp = live_w - rest_w;
+                    let base = slot as usize * 2;
+                    self.cpu_scratch[base] = [disp.x, disp.y, disp.z, 1.0];
+                    self.cpu_scratch[base + 1] = [0.0; 4];
+                }
+                q.write_buffer(
+                    deltas,
+                    u64::from(entry.now_offset_bytes),
+                    bytemuck::cast_slice(&self.cpu_scratch),
+                );
+                entry.gpu_prepared = None;
+            }
+            entry.prev_head = entry.pending_head;
+            entry.initialized = true;
+        }
+    }
+
+    pub fn has_pending_gpu(&self) -> bool {
+        self.runner.is_some()
+            && (self.cloth.iter().any(|e| e.gpu_prepared.is_some())
+                || self.grooms.iter().any(|e| e.gpu_prepared.is_some()))
+    }
+
+    /// Encode all pending GPU XPBD cloth & hair-strand compute passes into the frame's
+    /// `CommandEncoder` (before shadow cascades, depth prepass, and forward shading).
+    pub fn encode(&self, enc: &mut w::CommandEncoder) {
+        let Some(runner) = &self.runner else {
+            return;
+        };
+        let mut total_dispatches = 0u64;
+        for entry in &self.cloth {
+            if let (Some(att), Some(prep)) = (&entry.gpu, entry.gpu_prepared) {
+                total_dispatches += runner.encode_live(enc, att, prep);
+            }
+        }
+        for entry in &self.grooms {
+            if let (Some(att), Some(prep)) = (&entry.gpu, entry.gpu_prepared) {
+                total_dispatches += runner.encode_live(enc, att, prep);
+            }
+        }
+        if total_dispatches > 0 {
+            self.gpu_dispatches
+                .fetch_add(total_dispatches, Ordering::Relaxed);
+        }
+    }
+
+    pub fn gpu_bytes(&self) -> usize {
+        self.gpu_buffer_bytes
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.gpu_buffer_bytes + self.delta_bank_bytes
+    }
+
+    pub fn empty_report() -> Value {
+        json!({
+            "activeCloth": 0,
+            "activeGrooms": 0,
+            "vertices": 0,
+            "tears": 0,
+            "bytes": 0,
+            "gpuDispatches": 0,
+        })
+    }
+
+    pub fn report(&self) -> Value {
+        let active_cloth = self.cloth.iter().filter(|e| e.submitted).count();
+        let active_grooms = self.grooms.iter().filter(|e| e.submitted).count();
+        let cloth_verts: usize = self
+            .cloth
+            .iter()
+            .filter(|e| e.submitted)
+            .map(|e| e.vertex_map.len())
+            .sum();
+        let groom_verts: usize = self
+            .grooms
+            .iter()
+            .filter(|e| e.submitted)
+            .map(|e| e.bindings.len())
+            .sum();
+        let tears: usize = self
+            .cloth
+            .iter()
+            .map(|e| e.sim.torn_edge_count())
+            .sum();
+        json!({
+            "activeCloth": active_cloth,
+            "activeGrooms": active_grooms,
+            "vertices": cloth_verts + groom_verts,
+            "tears": tears,
+            "bytes": self.total_bytes(),
+            "gpuDispatches": self.gpu_dispatches.load(Ordering::Relaxed),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn cloth_count(&self) -> usize {
+        self.cloth.len()
+    }
+
+    #[cfg(test)]
+    pub fn groom_count(&self) -> usize {
+        self.grooms.len()
+    }
+
+    #[cfg(test)]
+    pub fn entry_now_bank_range(&self, key: SimPieceKey) -> Option<(u32, u32)> {
+        match *self.lookup.get(&key)? {
+            EntryRef::Cloth(i) => {
+                let e = &self.cloth[i];
+                Some((e.now_offset_bytes, e.bank_bytes))
+            }
+            EntryRef::Groom(i) => {
+                let e = &self.grooms[i];
+                Some((e.now_offset_bytes, e.bank_bytes))
+            }
         }
     }
 }
@@ -1810,6 +4218,702 @@ mod tests {
                 .iter()
                 .all(|n| n.pos_inv_mass[..3].iter().all(|v| v.is_finite() && v.abs() < 20.0)),
             "GPU cloth tearing must remain finite and bounded"
+        );
+    }
+
+    fn build_cloth_panel_mesh(
+        stream: &mut art::visual::Stream,
+        cols: usize,
+        rows: usize,
+        width: f32,
+        length: f32,
+    ) -> art::visual::Piece {
+        let first_idx = stream.indices.len();
+        let v_base = stream.vertices.len() as u32;
+        let pat = Pattern {
+            width,
+            hem: width * 1.15,
+            length,
+            wrap: 0.01,
+            trail: 0.02,
+            pleats: 1.5,
+            depth: 0.01,
+        };
+        let w = cols + 1;
+        for y in 0..=rows {
+            for x in 0..=cols {
+                let u = x as f32 / cols as f32;
+                let v = y as f32 / rows as f32;
+                let p = pat.point(u, v);
+                stream
+                    .vertices
+                    .push(art::visual::ModelVertex::new(p, Vec3::NEG_Z, vec2(u, v)));
+                if x > 0 && y > 0 {
+                    let i = v_base + (y * w + x) as u32;
+                    let s = w as u32;
+                    stream.indices.extend([i - s - 1, i - s, i, i - s - 1, i, i - 1]);
+                }
+            }
+        }
+        art::visual::Piece::measure(stream, first_idx).unwrap()
+    }
+
+    fn build_strand_ribbon_mesh(
+        stream: &mut art::visual::Stream,
+        strand_count: usize,
+        segs: usize,
+    ) -> (u32, u32) {
+        let first_idx = stream.indices.len() as u32;
+        let half_w = 0.008f32;
+        for s in 0..strand_count {
+            let angle = (s as f32 / strand_count as f32) * TAU;
+            let root = vec3(angle.cos() * 0.11, 0.14, angle.sin() * 0.11);
+            let dir = vec3(angle.cos() * 0.12, -1.0, angle.sin() * 0.12).normalize();
+            let side = vec3(-angle.sin(), 0.0, angle.cos());
+            let base = stream.vertices.len() as u32;
+            for k in 0..=segs {
+                let t = k as f32 / segs as f32;
+                let center = root + dir * (0.28 * t);
+                for sign in [-1.0f32, 1.0] {
+                    let mut v = art::visual::ModelVertex::new(
+                        center + side * (sign * half_w),
+                        vec3(angle.cos(), 0.2, angle.sin()).normalize(),
+                        vec2(sign * half_w, t),
+                    );
+                    v.color[3] = (s as u8).saturating_add(1);
+                    stream.vertices.push(v);
+                }
+            }
+            for k in 0..segs as u32 {
+                let a = base + 2 * k;
+                stream.indices.extend([a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+            }
+        }
+        let count = stream.indices.len() as u32 - first_idx;
+        (first_idx, count)
+    }
+
+    fn test_sight() -> crate::rig::View {
+        let eye = vec3(0.0, -0.2, 1.8);
+        let view = Mat4::look_at_rh(eye, vec3(0.0, -0.2, 0.0), Vec3::Y);
+        let proj = crate::lens::perspective_reverse_z(std::f32::consts::FRAC_PI_3, 1.0, 0.05, 50.0);
+        crate::rig::View {
+            eye,
+            clip: proj * view,
+            px: 900.0,
+            compact: false,
+        }
+    }
+
+    #[test]
+    fn live_visuals_cloth_and_groom_auto_discover_step_with_slab_reset_and_telemetry() {
+        let Some((d, q)) = gpu() else {
+            eprintln!("[gpu_sim::tests] skipping live Visuals GPU test: no adapter available");
+            return;
+        };
+
+        // 1. Build a hero model with:
+        //    - Piece 0: Family::Fabric cape WITH a Wave 3A Substrate Coat+Sheen slab
+        //    - Piece 1: Tress::Strands hair groom whose fine ribbons arrive on detail page 32.
+        let mut base_stream = art::visual::Stream::default();
+        let mut cape = build_cloth_panel_mesh(&mut base_stream, 5, 4, 0.55, 0.70);
+        let cape_slab = world::shading::Shading {
+            family: world::shading::Family::Fabric,
+            weight: 0.7,
+            roughness: 0.55,
+            coat: Some(world::shading::CoatSlab {
+                weight: 0.85,
+                roughness: 0.1,
+                ior: 1.6,
+                tint: None,
+                normal_scale: Some(0.15),
+            }),
+            sheen: Some(world::shading::SheenSlab {
+                weight: 0.6,
+                roughness: 0.4,
+                color: [0.95, 0.85, 0.65],
+            }),
+            ..Default::default()
+        };
+        cape.material.shading = Some(cape_slab);
+        cape.material_name = Some("royal_cape".into());
+
+        // Coarse stub for Tress::Strands (matches cooked hair pipeline).
+        let stub_v = base_stream.vertices.len() as u32;
+        base_stream
+            .vertices
+            .push(art::visual::ModelVertex::new(vec3(0.0, 0.14, 0.0), Vec3::Y, Vec2::ZERO));
+        let stub_first = base_stream.indices.len() as u32;
+        base_stream.indices.extend([stub_v, stub_v, stub_v]);
+        let mut hair_piece = art::visual::Piece {
+            first: stub_first,
+            count: 3,
+            min: [-0.2, -0.2, -0.2],
+            max: [0.2, 0.2, 0.2],
+            tress: Some(art::visual::Tress::Strands),
+            ..Default::default()
+        };
+        hair_piece.material.shading = Some(world::shading::Shading {
+            family: world::shading::Family::Hair,
+            ..Default::default()
+        });
+
+        // Build detail stream for page 32 (cape + real multi-strand hair ribbons).
+        let mut detail_stream = art::visual::Stream::default();
+        let det_cape = build_cloth_panel_mesh(&mut detail_stream, 5, 4, 0.55, 0.70);
+        let (det_hair_first, det_hair_count) = build_strand_ribbon_mesh(&mut detail_stream, 6, 5);
+        let det_verts = detail_stream.vertices.len() as u32;
+        let det_indices = detail_stream.indices.len() as u32;
+
+        let mut manifest = art::scene::Manifest::default();
+        manifest.pages.push(art::scene::Page {
+            id: 0,
+            visual_vertices: base_stream.vertices.len() as u32,
+            visual_indices: base_stream.indices.len() as u32,
+            ..Default::default()
+        });
+        manifest.pages.push(art::scene::Page {
+            id: 32,
+            visual_vertices: det_verts,
+            visual_indices: det_indices,
+            ..Default::default()
+        });
+        manifest.visuals.models.push(art::visual::Model {
+            source: "hero".into(),
+            strand_pixels: 8.0,
+            detail: Some(art::visual::Detail {
+                page: 32,
+                threshold: 4.0,
+                ranges: vec![[det_cape.first, det_cape.count], [det_hair_first, det_hair_count]],
+            }),
+            pieces: vec![cape, hair_piece],
+            ..Default::default()
+        });
+        manifest.visuals.slots.push(0);
+
+        let mut project = world::fixtures::example();
+        project.game.armies.clear();
+        project.game.play = Some(world::Play::default());
+        project.game.terrain = Some(world::Terrain::default());
+        project.kits.clear();
+        project.game.requirements.clear();
+        project.assets.insert(
+            "hero".into(),
+            world::Asset {
+                digest: "test".into(),
+                format: "glb".into(),
+                source: "hero.glb".into(),
+                license: "CC0-1.0".into(),
+                author: String::new(),
+                distribute: true,
+                bytes: 0,
+                settings: Value::Null,
+            },
+        );
+        project.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": project.game.scene,
+            "entities": [
+                {"id": "camera", "name": "Cam", "components": {"Transform": {"translation": [0, 0, 2]}, "Camera": {"target": [0, 0, 0], "fov": 60}}},
+                {
+                    "id": "hero",
+                    "name": "Hero",
+                    "components": {
+                        "Transform": {"translation": [0, 0, 0]},
+                        "Driver": {},
+                        "Visual": {"kind": "model", "asset": "hero"}
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let script = "return {step(){return {}}}";
+        project.scripts.insert(project.game.rules.clone(), script.into());
+        let mut run = world::Run::new(&project, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
+
+        assert!(
+            PresentationSim::has_eligible_models(&manifest.visuals, &project),
+            "hero with cloth-tagged cape and Tress::Strands must report eligible for presentation sim"
+        );
+
+        let mut visuals = crate::visual::Visuals::new(
+            &d,
+            &q,
+            &project,
+            &manifest,
+            base_stream,
+            0,
+            crate::tier::Tier::Standard,
+        )
+        .unwrap()
+        .expect("visuals created");
+        assert!(visuals.uses_presentation_sim());
+
+        // Install fine detail page 32 so Tress::Strands ribbon geometry activates in-place.
+        let deltas_size_before_install = visuals.deltas.size();
+        assert!(
+            visuals
+                .install(&q, 32, &manifest.visuals, detail_stream)
+                .unwrap()
+        );
+        assert_eq!(
+            visuals.deltas.size(),
+            deltas_size_before_install,
+            "pre-reserved detail groom bank must install without reallocating Visuals::deltas"
+        );
+
+        // Also register live cloth on fine LOD (high_lod = true) so both cape AND hair strands
+        // stay live simultaneously once fine LOD is active!
+        let mut fine_cape_stream = art::visual::Stream::default();
+        let fine_cape_piece = build_cloth_panel_mesh(&mut fine_cape_stream, 5, 4, 0.55, 0.70);
+        // Offset indices to match detail_base (= base_vertices_count = 31).
+        let detail_base = manifest.pages[0].visual_vertices;
+        let mut fine_verts = vec![
+            art::visual::ModelVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO);
+            detail_base as usize
+        ];
+        fine_verts.extend_from_slice(&fine_cape_stream.vertices);
+        let fine_indices: Vec<u32> = fine_cape_stream
+            .indices
+            .iter()
+            .map(|&i| i + detail_base)
+            .collect();
+        let _ = fine_cape_piece;
+        let fine_cape_key = SimPieceKey {
+            root_index: 0,
+            part_index: 0,
+            piece_index: 0,
+            high_lod: true,
+        };
+        assert!(
+            visuals
+                .register_cloth(
+                    &q,
+                    fine_cape_key,
+                    &fine_verts,
+                    &fine_indices,
+                    ClothParams {
+                        wind: vec3(0.0, 0.0, -8.5),
+                        drag_coeff: 0.65,
+                        substeps: 4,
+                        iterations: 4,
+                        ..Default::default()
+                    },
+                    vec![ClothCollider::Capsule {
+                        a: vec3(0.0, -0.25, 0.14),
+                        b: vec3(0.0, -0.55, 0.14),
+                        radius: 0.14,
+                    }],
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+
+        let hair_key = SimPieceKey {
+            root_index: 0,
+            part_index: 0,
+            piece_index: 1,
+            high_lod: true,
+        };
+
+        // Drive live frames with wind + smooth actor translation.
+        let state = &mut run.state;
+        let view = test_sight();
+        let sight = crate::rig::Sight::new(std::slice::from_ref(&view));
+
+        // Frame 0: reset = true -> snaps cleanly to rest pose; descriptor chains to Wave 3A SLAB_FLAG.
+        visuals.allow_strands(true);
+        visuals.set_wind(2.0, 0.0);
+        visuals.set_presentation_sim(0.0, false);
+        visuals.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
+        assert!(visuals.has_gpu_presentation_sim());
+        {
+            let mut enc = d.create_command_encoder(&Default::default());
+            visuals.encode_presentation_sim(&mut enc);
+            q.submit([enc.finish()]);
+        }
+
+        // Verify Wave 3A SLAB_FLAG descriptor coexistence in Visuals::deltas!
+        let desc_rows: Vec<[u32; 4]> = read_buf(&d, &q, &visuals.deltas, 16);
+        let expected_slab = cape_slab.pack_slab();
+        // Find the cloth stream descriptor whose inner morph (word 3) chains to SLAB_FLAG!
+        let mut found_slab_chain = false;
+        for row_idx in 0..desc_rows.len().saturating_sub(1) {
+            let r = desc_rows[row_idx];
+            if r[3] != 0 && r[0] == detail_base {
+                let inner_head = ((r[3] >> 8) as usize).saturating_sub(1);
+                if let Some(inner) = desc_rows.get(inner_head) {
+                    if (inner[2] & 0x8000_0000) != 0 {
+                        let slab_idx = ((inner[2] & 0x7fff_ffff) as usize).saturating_sub(1);
+                        if desc_rows.get(slab_idx) == Some(&expected_slab) {
+                            // On reset, now_word == old_word!
+                            assert_eq!(r[1], r[2], "reset frame must bind old_word == now_word");
+                            found_slab_chain = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            found_slab_chain,
+            "cloth stream descriptor must chain cleanly to Wave 3A SLAB_FLAG row without collision: {desc_rows:?}"
+        );
+
+        // Frames 1..=20: step live with wind + smooth actor motion.
+        let mut prev_cape_now = Vec::new();
+        for frame in 1..=20 {
+            state.tick = frame;
+            let t = frame as f32 / 60.0;
+            if let Some(play) = state.play.as_mut() {
+                if let Some(pose) = play.poses.get_mut("hero") {
+                    let prev_pose = pose.clone();
+                    pose.translation = [0.35 * (t * 3.0).sin(), 0.0, 0.0];
+                    play.previous.insert("hero".into(), prev_pose);
+                }
+            }
+            visuals.set_wind(2.5, t);
+            visuals.set_presentation_sim(1.0 / 60.0, false);
+            visuals.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64);
+            let mut enc = d.create_command_encoder(&Default::default());
+            visuals.encode_presentation_sim(&mut enc);
+            q.submit([enc.finish()]);
+            if frame == 19 {
+                let (off, bytes) = visuals.presentation_sim_bank_range(fine_cape_key).unwrap();
+                let all_words: Vec<f32> = read_buf(
+                    &d,
+                    &q,
+                    &visuals.deltas,
+                    (visuals.deltas.size() / 4) as usize,
+                );
+                let start = (off / 4) as usize;
+                let count = (bytes / 4) as usize;
+                prev_cape_now = all_words[start..start + count].to_vec();
+            }
+        }
+
+        // Read back full deltas buffer after frame 20 and verify live cloth + hair motion & history.
+        let deltas_f32: Vec<f32> = read_buf(
+            &d,
+            &q,
+            &visuals.deltas,
+            (visuals.deltas.size() / 4) as usize,
+        );
+        let deltas_u32: Vec<u32> = bytemuck::cast_slice(&deltas_f32).to_vec();
+
+        // 1. Cloth bank has non-zero finite hem displacement, pinned top row stays locked,
+        //    unit world normals written, and current bank differs from previous frame's bank!
+        let (cape_off, cape_bytes) = visuals.presentation_sim_bank_range(fine_cape_key).unwrap();
+        let cape_slice = &deltas_f32[(cape_off / 4) as usize..((cape_off + cape_bytes) / 4) as usize];
+        let cape_verts = cape_slice.len() / 8;
+        assert_eq!(cape_verts, 30);
+        let mut pin_max_disp = 0.0f32;
+        let mut hem_max_disp = 0.0f32;
+        let mut valid_normals = 0usize;
+        for i in 0..cape_verts {
+            let base = i * 8;
+            let disp = vec3(cape_slice[base], cape_slice[base + 1], cape_slice[base + 2]);
+            let w = cape_slice[base + 3];
+            assert!(disp.is_finite() && (w - 1.0).abs() < 1e-5, "cloth v{i} invalid: {disp:?} w={w}");
+            if i < 6 {
+                pin_max_disp = pin_max_disp.max(disp.length());
+            } else if i >= cape_verts - 6 {
+                hem_max_disp = hem_max_disp.max(disp.length());
+            }
+            let n = vec3(cape_slice[base + 4], cape_slice[base + 5], cape_slice[base + 6]);
+            let nw = cape_slice[base + 7];
+            if nw > 0.5 {
+                assert!((n.length() - 1.0).abs() < 1e-3, "cloth normal not unit: {n:?}");
+                valid_normals += 1;
+            }
+        }
+        assert!(pin_max_disp < 1e-4, "pinned top cloth row drifted: {pin_max_disp}");
+        assert!(hem_max_disp > 0.02, "expected wind to displace cloth hem > 2 cm, got {hem_max_disp}");
+        assert!(valid_normals >= cape_verts / 2, "expected recomputed cloth normals");
+        let motion_diff = cape_slice
+            .iter()
+            .zip(&prev_cape_now)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            motion_diff > 1e-4,
+            "current and previous frame cloth banks must differ for motion vectors: diff={motion_diff}"
+        );
+
+        // Verify descriptor now_word != old_word on non-reset frame 20!
+        let mut found_distinct_history = false;
+        for row in deltas_u32[..64].chunks_exact(4) {
+            if row[0] == detail_base && row[1] != row[2] && row[1] == cape_off / 4 {
+                found_distinct_history = true;
+            }
+        }
+        assert!(
+            found_distinct_history,
+            "non-reset frame must point now_word and old_word to distinct ping-pong banks"
+        );
+
+        // 2. Hair-strand groom bank has non-zero tip displacement, locked roots, and norm.w == 0!
+        let (hair_off, hair_bytes) = visuals.presentation_sim_bank_range(hair_key).unwrap();
+        let hair_slice = &deltas_f32[(hair_off / 4) as usize..((hair_off + hair_bytes) / 4) as usize];
+        let hair_verts = hair_slice.len() / 8;
+        assert_eq!(hair_verts, 6 * 6 * 2);
+        let mut hair_max_disp = 0.0f32;
+        for i in 0..hair_verts {
+            let base = i * 8;
+            let disp = vec3(hair_slice[base], hair_slice[base + 1], hair_slice[base + 2]);
+            assert!(disp.is_finite(), "hair v{i} non-finite");
+            assert_eq!(hair_slice[base + 7], 0.0, "hair must preserve authored ribbon normal");
+            hair_max_disp = hair_max_disp.max(disp.length());
+        }
+        assert!(
+            hair_max_disp > 0.005,
+            "expected wind to move hair-strand groom tips > 5 mm, got {hair_max_disp}"
+        );
+
+        // 3. Telemetry report is accurate.
+        let rep = visuals.presentation_sim_report();
+        assert_eq!(rep["activeCloth"], 1);
+        assert_eq!(rep["activeGrooms"], 1);
+        assert_eq!(rep["vertices"], (cape_verts + hair_verts) as u64);
+        assert_eq!(rep["tears"], 0);
+        assert!(rep["bytes"].as_u64().unwrap() > 0);
+        assert!(rep["gpuDispatches"].as_u64().unwrap() > 20);
+
+        // 4. Camera cut (`reset = true`) snaps both cloth & hair cleanly back to rest (disp == 0)!
+        visuals.set_presentation_sim(0.0, false);
+        visuals.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
+        {
+            let mut enc = d.create_command_encoder(&Default::default());
+            visuals.encode_presentation_sim(&mut enc);
+            q.submit([enc.finish()]);
+        }
+        let reset_f32: Vec<f32> = read_buf(
+            &d,
+            &q,
+            &visuals.deltas,
+            (visuals.deltas.size() / 4) as usize,
+        );
+        let (cape_reset_off, _) = visuals.presentation_sim_bank_range(fine_cape_key).unwrap();
+        let cape_reset = &reset_f32[(cape_reset_off / 4) as usize..((cape_reset_off + cape_bytes) / 4) as usize];
+        let max_reset_disp = (0..cape_verts)
+            .map(|i| {
+                let b = i * 8;
+                vec3(cape_reset[b], cape_reset[b + 1], cape_reset[b + 2]).length()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_reset_disp < 1e-4,
+            "cut/reset must snap cloth displacement cleanly back to rest: got {max_reset_disp}"
+        );
+
+        // 5. Offline deterministic film mode produces bit-identical displacements across repeated runs.
+        let run_offline = |v: &mut crate::visual::Visuals| -> Vec<f32> {
+            v.set_wind(2.0, 0.0);
+            v.set_presentation_sim(0.0, true);
+            v.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
+            for k in 1..=5 {
+                v.set_wind(2.0, k as f32 / 60.0);
+                v.set_presentation_sim(1.0 / 60.0, true);
+                v.update(&q, &manifest.visuals, state, sight, 1.0, false, false, 64);
+            }
+            let (off, bytes) = v.presentation_sim_bank_range(fine_cape_key).unwrap();
+            let buf: Vec<f32> = read_buf(&d, &q, &v.deltas, (v.deltas.size() / 4) as usize);
+            buf[(off / 4) as usize..((off + bytes) / 4) as usize].to_vec()
+        };
+        let run_a = run_offline(&mut visuals);
+        let run_b = run_offline(&mut visuals);
+        assert_eq!(run_a, run_b, "offline film stepping must be bit-deterministic");
+        assert!(
+            run_a.iter().step_by(8).map(|x| x.abs()).fold(0.0f32, f32::max) > 1e-4,
+            "offline deterministic run must produce non-zero cloth displacement"
+        );
+    }
+
+    #[test]
+    fn ordinary_scene_without_cloth_or_grooms_allocates_zero_live_sim_bytes() {
+        let Some((d, q)) = gpu() else {
+            eprintln!("[gpu_sim::tests] skipping zero-overhead GPU test: no adapter available");
+            return;
+        };
+
+        // Include BOTH a Standard triangle AND a static 4-vertex Family::Fabric quad ("body"),
+        // matching substrate_tests.rs, to prove static fabric allocates 0 live-sim bytes.
+        let mut stream = art::visual::Stream::default();
+        for pos in [
+            vec3(-1.0, -1.0, 0.0),
+            vec3(1.0, -1.0, 0.0),
+            vec3(1.0, 1.0, 0.0),
+            vec3(-1.0, 1.0, 0.0),
+        ] {
+            stream
+                .vertices
+                .push(art::visual::ModelVertex::new(pos, Vec3::Z, Vec2::ZERO));
+        }
+        stream.indices.extend([0, 1, 2, 0, 2, 3]);
+        let mut fabric_quad = art::visual::Piece::measure(&stream, 0).unwrap();
+        fabric_quad.material.shading = Some(world::shading::Shading {
+            family: world::shading::Family::Fabric,
+            ..Default::default()
+        });
+        fabric_quad.material_name = Some("body".into());
+
+        let mut manifest = art::scene::Manifest::default();
+        manifest.pages.push(art::scene::Page {
+            id: 0,
+            visual_vertices: stream.vertices.len() as u32,
+            visual_indices: stream.indices.len() as u32,
+            ..Default::default()
+        });
+        manifest.visuals.models.push(art::visual::Model {
+            source: "panel".into(),
+            pieces: vec![fabric_quad],
+            ..Default::default()
+        });
+        manifest.visuals.slots.push(0);
+
+        let mut project = world::fixtures::example();
+        project.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": project.game.scene,
+            "entities": [{
+                "id": "panel",
+                "name": "Panel",
+                "components": {
+                    "Transform": {"translation": [0, 0, 0]},
+                    "Visual": {"kind": "model", "asset": "panel"}
+                }
+            }]
+        }))
+        .unwrap();
+
+        assert!(!PresentationSim::has_eligible_models(&manifest.visuals, &project));
+        let mut visuals = crate::visual::Visuals::new(
+            &d,
+            &q,
+            &project,
+            &manifest,
+            stream,
+            0,
+            crate::tier::Tier::Standard,
+        )
+        .unwrap()
+        .expect("visuals created");
+        assert!(!visuals.uses_presentation_sim());
+        assert!(!visuals.has_gpu_presentation_sim());
+
+        let nav = world::Navigation::cook(&project);
+        let state = world::State::start(&project, &nav, 1, 0).unwrap();
+        let view = test_sight();
+        let sight = crate::rig::Sight::new(std::slice::from_ref(&view));
+        visuals.set_wind(3.0, 0.5);
+        visuals.set_presentation_sim(1.0 / 60.0, false);
+        visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64);
+
+        assert!(!visuals.has_gpu_presentation_sim());
+        assert_eq!(visuals.presentation_sim_report(), PresentationSim::empty_report());
+        // `deltas` holds ONLY the 2 static slab reservation rows (32 B), 0 presentation-sim banks!
+        assert_eq!(visuals.deltas.size(), 32);
+    }
+
+    #[test]
+    fn explicit_register_cloth_tearing_updates_telemetry_without_nans() {
+        let Some((d, q)) = gpu() else {
+            eprintln!("[gpu_sim::tests] skipping explicit registration test: no adapter available");
+            return;
+        };
+
+        let mut stream = art::visual::Stream::default();
+        let piece = build_cloth_panel_mesh(&mut stream, 4, 4, 0.4, 0.4);
+        let verts_copy = stream.vertices.clone();
+        let indices_copy = stream.indices.clone();
+
+        let mut manifest = art::scene::Manifest::default();
+        manifest.pages.push(art::scene::Page {
+            id: 0,
+            visual_vertices: stream.vertices.len() as u32,
+            visual_indices: stream.indices.len() as u32,
+            ..Default::default()
+        });
+        manifest.visuals.models.push(art::visual::Model {
+            source: "plain_grid".into(),
+            pieces: vec![piece],
+            ..Default::default()
+        });
+        manifest.visuals.slots.push(0);
+
+        let mut project = world::fixtures::example();
+        project.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": project.game.scene,
+            "entities": [{
+                "id": "grid",
+                "name": "Grid",
+                "components": {
+                    "Transform": {"translation": [0, 0, 0]},
+                    "Visual": {"kind": "model", "asset": "plain_grid"}
+                }
+            }]
+        }))
+        .unwrap();
+
+        let mut visuals = crate::visual::Visuals::new(
+            &d,
+            &q,
+            &project,
+            &manifest,
+            stream,
+            0,
+            crate::tier::Tier::Standard,
+        )
+        .unwrap()
+        .expect("visuals created");
+        assert!(!visuals.uses_presentation_sim());
+
+        // Dynamically register tearing-enabled cloth with strong gravity to verify tear telemetry.
+        let key = SimPieceKey {
+            root_index: 0,
+            part_index: 0,
+            piece_index: 0,
+            high_lod: false,
+        };
+        assert!(
+            visuals
+                .register_cloth(
+                    &q,
+                    key,
+                    &verts_copy,
+                    &indices_copy,
+                    ClothParams {
+                        gravity: vec3(0.0, -450.0, 0.0),
+                        stretch_compliance: 0.02,
+                        substeps: 2,
+                        iterations: 1,
+                        max_stretch_ratio: Some(1.15),
+                        ..Default::default()
+                    },
+                    vec![],
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(visuals.uses_presentation_sim());
+
+        let nav = world::Navigation::cook(&project);
+        let state = world::State::start(&project, &nav, 1, 0).unwrap();
+        let view = test_sight();
+        let sight = crate::rig::Sight::new(std::slice::from_ref(&view));
+        visuals.set_presentation_sim(0.0, false);
+        visuals.update(&q, &manifest.visuals, &state, sight, 1.0, true, false, 64);
+        for _ in 0..15 {
+            visuals.set_presentation_sim(1.0 / 60.0, false);
+            visuals.update(&q, &manifest.visuals, &state, sight, 1.0, false, false, 64);
+        }
+        let rep = visuals.presentation_sim_report();
+        assert_eq!(rep["activeCloth"], 1);
+        assert!(
+            rep["tears"].as_u64().unwrap() > 0,
+            "expected tearing cloth to record tear count in telemetry: {rep}"
         );
     }
 }

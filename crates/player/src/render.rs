@@ -860,8 +860,9 @@ impl Renderer{
       let rtt=rtt::has_render_targets(&game.project);
       // Unknown clients, changing worlds and input timelines keep all bindings.
       let fixed=fixed_products.unwrap_or(false)&&!switching&&game.run.epochs().is_empty();
+      let has_pres_sim=crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,&game.project);
       // The compact profile never spreads light on screen, so it holds no target for it.
-      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
+      let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_presentation_sim(has_pres_sim).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
@@ -962,6 +963,20 @@ impl Renderer{
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
       self.extensions.targets_changed();
+      true
+   }
+   /// A level or scene replacement that first introduces live presentation cloth
+   /// or hair-strand grooms links `deformation.wgsl` into forward shaders with
+   /// zero extra bindings or MRT target reallocation.
+   pub(crate) fn admit_presentation_sim(&mut self)->bool{
+      let p=&mut self.program;
+      if p.signals.deformation||p.signals.presentation_sim||!self.steady.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim()){return false}
+      p.signals.presentation_sim=true;
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt);
+      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
+      self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+      self.rebind_subs();
+      self.invalidate_live_inspector();
       true
    }
    /// A level or scene replacement that first introduces `RenderTarget` cameras
@@ -1066,8 +1081,9 @@ impl Renderer{
        // The path can change after connect: the probe pipeline and structures may fail.
        #[cfg(not(target_arch="wasm32"))]
        ray_query_report(&self.device,&mut report["device"]);
-       // A separate member keeps the literal above inside the macro's depth.
-       report["shading"]=self.shading_report();
+        // A separate member keeps the literal above inside the macro's depth.
+        report["geometry"]["presentationSim"]=r.world.visuals.as_ref().map_or_else(crate::gpu_sim::PresentationSim::empty_report,|v|v.presentation_sim_report());
+        report["shading"]=self.shading_report();
        report["viewmodel"]=json!({
            "active":self.viewmodel_active,
            "depthBytes":self.targets.viewmodel_depth.as_ref().map_or(0,|d|d.bytes),
@@ -1320,6 +1336,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let rtt_views:Vec<View>=due_rtt.iter().map(|p|p.view).collect();
       let view=View{eye,clip,px,compact:self.compact};
       let (sights,seen)=self.sights(view,&lenses,&rtt_views);
+      self.admit_presentation_sim();
+      let sim_dt=if reset{0.}else{
+          let raw=camera.seconds-last.eye.w;
+          if raw.is_finite()&&raw>0.{raw.clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
+          else if offline&&ticks>self.last_tick{((ticks-self.last_tick)as f32/world::HZ as f32).clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
+          else{0.}
+      };
       let r=&mut self.steady;
       let prep=super::timestamp();
       if let Some(film)=&self.film{film.pose(&mut r.cast,ticks,camera.alpha)?;}
@@ -1336,7 +1359,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let skip_maps=offline&&matches!(f.settings[2],4|12);
       let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_viewmodel_views(&vm_sights[..vm_seen]);}
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline);v.set_viewmodel_views(&vm_sights[..vm_seen]);}
       r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),alpha,reset,camera.audit,camera.boxes.len());
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
@@ -1785,6 +1808,10 @@ impl Renderer{
     let render=|idx|timer.map(|clock|clock.render(idx));
     let compute=|idx|timer.map(|clock|clock.compute(idx));
     if p.signals.deformation{self.extensions.before_geometry(e,v,geo.visuals.as_ref(),journal);}
+    if let Some(models)=geo.visuals.as_ref().filter(|m|m.has_gpu_presentation_sim()){
+        if !p.signals.deformation||!models.uses_deformation(){journal.add(Pass::Deformation);}
+        models.encode_presentation_sim(e);
+    }
     // ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
     if self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}

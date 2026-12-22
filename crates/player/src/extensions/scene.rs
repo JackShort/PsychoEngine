@@ -4,12 +4,15 @@
 //! IDs share the coverage test. No signal needs a second geometry pass.
 use super::*;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Eq)]
 pub(super) struct Demand {
     pub normals: bool,
     pub ids: bool,
     pub material_ids: bool,
     pub deformation:bool,
+    /// Presentation-only live cloth & hair-strand simulation reusing `@binding(26)`
+    /// `model_deltas` via `deformation.wgsl` without plugin hosts or extra MRTs.
+    pub presentation_sim: bool,
     pub fixed_products: bool,
     /// Diffuse light on skin, kept apart for the subsurface filter. Present
     /// when the world holds skin and the attachments fit.
@@ -22,6 +25,18 @@ pub(super) struct Demand {
     /// (`Rgba16Uint`, 8 B/sample) for clean SSR replacement & near-field SSGI
     /// in tile memory without disabling TBDR Early-Z/HSR.
     pub indirect: bool,
+}
+impl PartialEq for Demand {
+    fn eq(&self, other: &Self) -> bool {
+        self.normals == other.normals
+            && self.ids == other.ids
+            && self.material_ids == other.material_ids
+            && self.deformation == other.deformation
+            && self.fixed_products == other.fixed_products
+            && self.scatter == other.scatter
+            && self.feedback == other.feedback
+            && self.indirect == other.indirect
+    }
 }
 
 /// Attachment formats for every combination of the optional signals, in the
@@ -84,6 +99,12 @@ impl Demand {
         }
         Ok(result)
     }
+    /// Enable `deformation.wgsl` shader linking for live presentation cloth/groom
+    /// simulation without allocating plugin hosts or changing MRT attachment layouts.
+    pub fn with_presentation_sim(mut self, enabled: bool) -> Self {
+        self.presentation_sim = enabled;
+        self
+    }
     /// Adds the attachment for light on skin to a world that holds any.
     /// Every plugin signal at once leaves no room for it. Skin then scatters
     /// on the surface alone, as it does at a distance.
@@ -123,7 +144,11 @@ impl Demand {
     }
 
     pub fn link(&self, source: String) -> String {
-        let source=if self.deformation{world::extension_gpu::deformation::link(source)}else{source};
+        let source = if self.deformation || self.presentation_sim {
+            world::extension_gpu::deformation::link(source)
+        } else {
+            source
+        };
         if !self.normals && !self.ids && !self.material_ids && !self.scatter && !self.feedback && !self.indirect {
             return source;
         }
@@ -514,6 +539,7 @@ mod tests {
             Demand { ids: true, material_ids: true, deformation: true, ..Demand::default() }.with_indirect(true),
             Demand { feedback: true, scatter: true, deformation: true, ..Demand::default() },
             Demand { normals: true, ids: true, material_ids: true, feedback: true, deformation: true, ..Demand::default() },
+            Demand::default().with_presentation_sim(true).with_indirect(true),
         ];
         for demand in cases {
             for rtt in [false, true] {

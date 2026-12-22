@@ -341,3 +341,163 @@ fn xpbd_collide_and_finalize(@builtin(global_invocation_id) gid: vec3u) {
     n.vel_contact = vec4f(vel, contact_depth);
     nodes[i] = n;
 }
+
+// Live presentation wiring (@group(1)): pose sync and direct vertex-delta emission
+// into `Visuals::deltas` (`@binding(26)`), reusing `deformation.wgsl` with zero new
+// forward pass bindings.
+
+struct PoseSyncParams {
+    root_x: vec4f,
+    root_y: vec4f,
+    root_z: vec4f,
+    carry_x: vec4f,
+    carry_y: vec4f,
+    carry_z: vec4f,
+    // x = node_count, y = flags (bit 0 = reset_to_rest), z = bitcast<u32>(carry), w = pad
+    cfg: vec4u,
+}
+
+struct EmitParams {
+    // x = render_vertex_count, y = out_word_offset (u32 words in model_deltas), z = flags, w = strand_count
+    counts: vec4u,
+}
+
+// Packed auxiliary per-vertex emit descriptors at @group(1) @binding(4):
+// - Cloth: 2 vec4u per vertex -> [0] neighbors (4 physics node ids), [1] (dst_slot, node_id, has_normal, 0)
+// - Hair:  4 vec4u per vertex -> [0] guides, [1] bitcast<vec4f>(t), [2] bitcast<vec4f>(weights), [3] (dst_slot, 0, 0, 0)
+// Sharing one read-only storage binding keeps total compute storage buffers at 5 + 3 = 8 (WebGPU minimum limit).
+
+@group(1) @binding(0) var<uniform> pose_sync: PoseSyncParams;
+@group(1) @binding(1) var<storage, read> rest_local: array<vec4f>;
+@group(1) @binding(2) var<uniform> emit_params: EmitParams;
+@group(1) @binding(3) var<storage, read_write> out_deltas: array<u32>;
+@group(1) @binding(4) var<storage, read> emit_aux: array<vec4u>;
+
+fn affine_mul_pt(rx: vec4f, ry: vec4f, rz: vec4f, p: vec3f) -> vec3f {
+    let v = vec4f(p, 1.0);
+    return vec3f(dot(rx, v), dot(ry, v), dot(rz, v));
+}
+
+fn write_delta_vec4(base: u32, v: vec4f) {
+    out_deltas[base] = bitcast<u32>(v.x);
+    out_deltas[base + 1u] = bitcast<u32>(v.y);
+    out_deltas[base + 2u] = bitcast<u32>(v.z);
+    out_deltas[base + 3u] = bitcast<u32>(v.w);
+}
+
+@compute @workgroup_size(64)
+fn xpbd_sync_pose(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i >= pose_sync.cfg.x) {
+        return;
+    }
+    var n = nodes[i];
+    let rest_w = affine_mul_pt(
+        pose_sync.root_x,
+        pose_sync.root_y,
+        pose_sync.root_z,
+        rest_local[i].xyz,
+    );
+    n.pin_rest = vec4f(rest_w, n.pin_rest.w);
+    if ((pose_sync.cfg.y & 1u) != 0u) {
+        n.pos_inv_mass = vec4f(rest_w, n.pos_inv_mass.w);
+        n.prev_pos_t = vec4f(rest_w, n.prev_pos_t.w);
+        n.vel_contact = vec4f(0.0);
+    } else {
+        let carry = clamp(bitcast<f32>(pose_sync.cfg.z), 0.0, 1.0);
+        if (carry > 1e-5 && n.pos_inv_mass.w > 0.0) {
+            let carried_p = affine_mul_pt(
+                pose_sync.carry_x,
+                pose_sync.carry_y,
+                pose_sync.carry_z,
+                n.pos_inv_mass.xyz,
+            );
+            let carried_prev = affine_mul_pt(
+                pose_sync.carry_x,
+                pose_sync.carry_y,
+                pose_sync.carry_z,
+                n.prev_pos_t.xyz,
+            );
+            n.pos_inv_mass = vec4f(mix(n.pos_inv_mass.xyz, carried_p, carry), n.pos_inv_mass.w);
+            n.prev_pos_t = vec4f(mix(n.prev_pos_t.xyz, carried_prev, carry), n.prev_pos_t.w);
+        }
+    }
+    nodes[i] = n;
+}
+
+@compute @workgroup_size(64)
+fn xpbd_emit_cloth_deltas(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i >= emit_params.counts.x) {
+        return;
+    }
+    let aux_base = i * 2u;
+    let neighbors = emit_aux[aux_base];
+    let dst_info = emit_aux[aux_base + 1u];
+    let n = nodes[dst_info.y];
+    let pos = n.pos_inv_mass.xyz;
+    let disp = pos - n.pin_rest.xyz;
+    var norm_out = vec4f(0.0);
+    if (dst_info.z != 0u) {
+        let p1 = nodes[neighbors.x].pos_inv_mass.xyz;
+        let p2 = nodes[neighbors.y].pos_inv_mass.xyz;
+        let p3 = nodes[neighbors.z].pos_inv_mass.xyz;
+        let p4 = nodes[neighbors.w].pos_inv_mass.xyz;
+        let na = cross(p1 - pos, p2 - pos);
+        let nb = cross(p3 - pos, p4 - pos);
+        let nsum = na + nb;
+        let nlen2 = dot(nsum, nsum);
+        if (nlen2 > 1e-12) {
+            norm_out = vec4f(nsum * inverseSqrt(nlen2), 1.0);
+        }
+    }
+    let dst = emit_params.counts.y + (dst_info.x * 8u);
+    write_delta_vec4(dst, vec4f(disp, 1.0));
+    write_delta_vec4(dst + 4u, norm_out);
+}
+
+fn sample_guide_disp(strand_idx: u32, t_param: f32) -> vec3f {
+    let s = strands[strand_idx];
+    if (s.node_count < 2u) {
+        return vec3f(0.0);
+    }
+    let segs = f32(s.node_count - 1u);
+    let scaled = clamp(t_param, 0.0, 1.0) * segs;
+    let lo = min(u32(floor(scaled)), s.node_count - 2u);
+    let frac = scaled - f32(lo);
+    let n0 = nodes[s.first_node + lo];
+    let n1 = nodes[s.first_node + lo + 1u];
+    let live_p = mix(n0.pos_inv_mass.xyz, n1.pos_inv_mass.xyz, frac);
+    let rest_p = mix(n0.pin_rest.xyz, n1.pin_rest.xyz, frac);
+    return live_p - rest_p;
+}
+
+@compute @workgroup_size(64)
+fn xpbd_emit_hair_deltas(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i >= emit_params.counts.x) {
+        return;
+    }
+    let aux_base = i * 4u;
+    let guides = emit_aux[aux_base];
+    let t_param = bitcast<vec4f>(emit_aux[aux_base + 1u]);
+    let weights = bitcast<vec4f>(emit_aux[aux_base + 2u]);
+    let slot_info = emit_aux[aux_base + 3u];
+    let strand_count = emit_params.counts.w;
+    var disp = vec3f(0.0);
+    if (weights.x > 0.0 && guides.x < strand_count) {
+        disp = disp + (sample_guide_disp(guides.x, t_param.x) * weights.x);
+    }
+    if (weights.y > 0.0 && guides.y < strand_count) {
+        disp = disp + (sample_guide_disp(guides.y, t_param.y) * weights.y);
+    }
+    if (weights.z > 0.0 && guides.z < strand_count) {
+        disp = disp + (sample_guide_disp(guides.z, t_param.z) * weights.z);
+    }
+    if (weights.w > 0.0 && guides.w < strand_count) {
+        disp = disp + (sample_guide_disp(guides.w, t_param.w) * weights.w);
+    }
+    let dst = emit_params.counts.y + (slot_info.x * 8u);
+    write_delta_vec4(dst, vec4f(disp, 1.0));
+    write_delta_vec4(dst + 4u, vec4f(0.0));
+}

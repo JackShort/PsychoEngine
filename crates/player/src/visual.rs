@@ -783,6 +783,10 @@ struct Planner {
     stamps: samples::Stamps,
     morphs: MorphRows,
     streams:deformation::Streams,
+    pres_sim: crate::gpu_sim::PresentationSim,
+    descriptor_limit: usize,
+    sim_dt: f32,
+    sim_offline: bool,
     stats: Stats,
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
@@ -945,7 +949,34 @@ impl Planner {
             static_slab_pieces * 2
         };
         morphs.capacity += slab_capacity;
+        let discoveries: Vec<crate::gpu_sim::PartDiscovery> = roots
+            .iter()
+            .enumerate()
+            .flat_map(|(root_index, root)| {
+                root.parts
+                    .iter()
+                    .enumerate()
+                    .map(move |(part_index, part)| crate::gpu_sim::PartDiscovery {
+                        root_index,
+                        part_index,
+                        model_slot: part.slot,
+                        viewmodel: part.viewmodel,
+                        has_plugin_deformation: part.deformation.is_some(),
+                        part_shading: part.finish.shading,
+                    })
+            })
+            .collect();
+        let mut pres_sim = crate::gpu_sim::PresentationSim::discover(
+            p,
+            catalog,
+            &manifest.pages,
+            &discoveries,
+            stream,
+        );
+        morphs.capacity += pres_sim.header_rows();
+        let descriptor_limit = morphs.capacity;
         streams.reserve(&mut morphs)?;
+        pres_sim.reserve_banks(&mut morphs.capacity)?;
         Ok(Self {
             jobs,
             coverage,
@@ -979,6 +1010,10 @@ impl Planner {
             stamps: Default::default(),
             morphs,
             streams,
+            pres_sim,
+            descriptor_limit,
+            sim_dt: 0.,
+            sim_offline: false,
             stats: Stats::default(),
             marks: vec![],
             proxies: vec![],
@@ -1015,6 +1050,7 @@ impl Planner {
         self.stamps.clear();
         for model in &mut self.models{model.samples.reset();}
         self.morphs.rows.clear();
+        self.pres_sim.begin_frame();
         self.proxies.clear();
         self.traced_updates.clear();
         self.planes.0.clear();
@@ -1048,7 +1084,8 @@ impl Planner {
         }
         let sun_frustums = self.sun_frustums;
         let mut current = vec![];
-        for root in &mut self.roots {
+        let has_any_pres_sim = !self.pres_sim.is_empty();
+        for (root_index, root) in self.roots.iter_mut().enumerate() {
             let mut driven = false;
             let pose = root.controller.as_deref().and_then(&mut lookup);
             let parent = if let Some(v) = &pose {
@@ -1094,7 +1131,7 @@ impl Planner {
             let mut targets = vec![];
             let mut contacts = vec![];
             let mut pelvis_drop = 0f32;
-            for part in &mut root.parts {
+            for (part_index, part) in root.parts.iter_mut().enumerate() {
                 if part.finish.color[3] <= 0. {
                     continue;
                 }
@@ -1203,6 +1240,26 @@ impl Planner {
                     if let Some(disp) = piece_shading.displacement_scale.filter(|&d| d > 0.) {
                         aabb.lo -= Vec3::splat(disp);
                         aabb.hi += Vec3::splat(disp);
+                    }
+                    if has_any_pres_sim && part.deformation.is_none() {
+                        let sim_travel = self
+                            .pres_sim
+                            .piece_travel(crate::gpu_sim::SimPieceKey {
+                                root_index,
+                                part_index,
+                                piece_index: i,
+                                high_lod: false,
+                            })
+                            .max(self.pres_sim.piece_travel(crate::gpu_sim::SimPieceKey {
+                                root_index,
+                                part_index,
+                                piece_index: i,
+                                high_lod: true,
+                            }));
+                        if sim_travel > 0. {
+                            aabb.lo -= Vec3::splat(sim_travel);
+                            aabb.hi += Vec3::splat(sim_travel);
+                        }
                     }
                     current.push((matrix, aabb, offset));
                     bounds.union(aabb);
@@ -1540,8 +1597,17 @@ impl Planner {
                         let split = proxies > 1
                             && volume.rest.transform(matrix).radius() > 0.4
                             && self.proxies.len() + proxies <= proxy_limit;
+                        let sim_key = crate::gpu_sim::SimPieceKey {
+                            root_index,
+                            part_index,
+                            piece_index: i,
+                            high_lod: part.high,
+                        };
+                        let piece_has_sim = has_any_pres_sim
+                            && binding.is_none()
+                            && self.pres_sim.has_piece(sim_key);
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
-                            && offset.is_none() && binding.is_none() && piece.material.wind.is_none();
+                            && offset.is_none() && binding.is_none() && piece.material.wind.is_none() && !piece_has_sim;
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
                         let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
                         let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
@@ -1645,16 +1711,21 @@ impl Planner {
                     self.stats.morph_parts += usize::from(has_morph);
                     let slab_words = shading.pack_slab();
                     let has_slab = shading.has_slab();
+                    let desc_cap = if has_any_pres_sim {
+                        self.descriptor_limit
+                    } else {
+                        self.morphs.capacity
+                    };
                     if has_slab {
                         if has_morph {
-                            if self.morphs.rows.len() < self.morphs.capacity {
+                            if self.morphs.rows.len() < desc_cap {
                                 let head = ((morph >> 8) - 1) as usize;
                                 let slab_row = self.morphs.rows.len();
                                 self.morphs.rows.push(slab_words);
                                 self.morphs.rows[head][2] = 0x8000_0000 | (slab_row as u32 + 1);
                                 self.stats.slab_rows += 1;
                             }
-                        } else if self.morphs.rows.len() + 2 <= self.morphs.capacity {
+                        } else if self.morphs.rows.len() + 2 <= desc_cap {
                             let head = self.morphs.rows.len();
                             let slab_row = head + 1;
                             self.morphs.rows.push([0, 0, 0x8000_0000 | (slab_row as u32 + 1), 0]);
@@ -1663,9 +1734,63 @@ impl Planner {
                             self.stats.slab_rows += 2;
                         }
                     }
-                    let meta=self.streams.write(&mut self.morphs,binding,
-                        if part.high{gpu.detail_base}else{model.vertex_base},
-                        part.high,morph,reset||last_high!=part.high);
+                    let mut has_pres_sim = false;
+                    let mut meta = self.streams.write(
+                        &mut self.morphs,
+                        binding,
+                        if part.high { gpu.detail_base } else { model.vertex_base },
+                        part.high,
+                        morph,
+                        reset || last_high != part.high,
+                    );
+                    if has_any_pres_sim && binding.is_none() {
+                        let sim_key = crate::gpu_sim::SimPieceKey {
+                            root_index,
+                            part_index,
+                            piece_index: i,
+                            high_lod: part.high,
+                        };
+                        if self.pres_sim.has_piece(sim_key)
+                            && self.morphs.rows.len() + 2 <= self.descriptor_limit
+                        {
+                            let sim_root = match self.pres_sim.piece_dominant_bone(sim_key) {
+                                Some((skin_idx, bone_idx))
+                                    if part
+                                        .pose
+                                        .starts
+                                        .get(skin_idx)
+                                        .and_then(|&start| part.pose.joints.get(start + bone_idx))
+                                        .is_some() =>
+                                {
+                                    let start = part.pose.starts[skin_idx];
+                                    matrix * part.pose.joints[start + bone_idx]
+                                }
+                                _ => matrix,
+                            };
+                            if let Some(desc) = self.pres_sim.submit_piece(
+                                sim_key,
+                                sim_root,
+                                reset || last_high != part.high,
+                                self.strands,
+                            ) {
+                                let at = self.morphs.rows.len();
+                                self.morphs.rows.push([
+                                    desc.base_vertex,
+                                    desc.now_word,
+                                    desc.old_word,
+                                    morph,
+                                ]);
+                                self.morphs.rows.push([
+                                    1u32,
+                                    1.0f32.to_bits(),
+                                    1.0f32.to_bits(),
+                                    desc.travel.to_bits(),
+                                ]);
+                                meta = 0x8000_0000 | (((at + 1) as u32) << 8);
+                                has_pres_sim = true;
+                            }
+                        }
+                    }
                     let thickness = if transmission > 0. {
                         let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
                         let world = size * vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
@@ -1765,7 +1890,7 @@ impl Planner {
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && wind_cfg.is_none() && !has_slab;
+                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && !has_pres_sim && wind_cfg.is_none() && !has_slab;
                             let foliage = cutoff != 0. || shading.family == world::shading::Family::Foliage;
                             // A skinned cluster poses its node bounds on the GPU from
                             // the same `model_joints` slice the vertex shader reads.
@@ -1810,6 +1935,9 @@ impl Planner {
                         if binding.is_some() {
                             hash.write_u32(self.streams.epoch);
                         }
+                        if has_pres_sim {
+                            hash.write_u32(self.pres_sim.epoch());
+                        }
                         if let Some(skin) = piece.skin {
                             let a = part.pose.starts[skin];
                             let n = model.rig.skins[skin].joints.len();
@@ -1853,7 +1981,7 @@ impl Planner {
                         }
                     }
                     if sun_frustums.is_some() && piece_any_sun {
-                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving;
+                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving || has_pres_sim;
                         let mut sun_stamp = 0u64;
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -2099,6 +2227,8 @@ pub struct Visuals {
     pub joints: Buffer,
     pub deltas: Buffer,
     delta_count: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    detail_delta_budget: usize,
     vertex_count: usize,
     index_count: usize,
     pub bytes: usize,
@@ -2126,6 +2256,25 @@ impl Visuals {
         }
         let mut planner = Planner::new(p, manifest, &mut stream)?;
         let traced = planner.trace(&manifest.visuals, &manifest.traced, &stream, trace_rows);
+        if !planner.pres_sim.is_empty() {
+            for (root_index, root) in planner.roots.iter_mut().enumerate() {
+                for (part_index, part) in root.parts.iter_mut().enumerate() {
+                    for (piece_index, flag) in part.traced.iter_mut().enumerate() {
+                        if planner.pres_sim.has_piece(crate::gpu_sim::SimPieceKey {
+                            root_index,
+                            part_index,
+                            piece_index,
+                            high_lod: false,
+                        }) {
+                            *flag = false;
+                        }
+                    }
+                    if part.traced.iter().all(|&f| !f) {
+                        part.traced_slot = None;
+                    }
+                }
+            }
+        }
         let render_budgets = tier.resolve(p, d.limits().max_texture_dimension_2d);
         let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,render_budgets.cut_indices)?;
         let vertex_count = stream.vertices.len();
@@ -2219,9 +2368,10 @@ impl Visuals {
             bones.max(1) * std::mem::size_of::<Joint>(),
         );
         let delta_count = stream.deltas.len();
+        let detail_delta_budget = manifest.visuals.detail_deltas();
         let delta_bytes = planner
             .morphs
-            .size(delta_count + manifest.visuals.detail_deltas())
+            .size(delta_count + detail_delta_budget)
             .max(16);
         if delta_bytes > d.limits().max_storage_buffer_binding_size as usize {
             return Err("model blend shapes exceed adapter buffer limit".into());
@@ -2239,10 +2389,13 @@ impl Visuals {
                 bytemuck::cast_slice(&stream.deltas),
             );
         }
+        planner.pres_sim.attach_gpu(d, &deltas);
         let bytes = [&vertices, &indices, &instances, &instance_ids, &joints, &deltas]
             .into_iter()
             .map(|b| b.size() as usize)
-            .sum::<usize>()+cuts.as_ref().map_or(0,|c|c.bytes);
+            .sum::<usize>()
+            + cuts.as_ref().map_or(0, |c| c.bytes)
+            + planner.pres_sim.gpu_bytes();
         q.write_buffer(&vertices, 0, bytemuck::cast_slice(&stream.vertices));
         q.write_buffer(&indices, 0, bytemuck::cast_slice(&stream.indices));
         Ok(Some(Self {
@@ -2265,6 +2418,8 @@ impl Visuals {
             joints,
             deltas,
             delta_count,
+            #[cfg(not(target_arch = "wasm32"))]
+            detail_delta_budget,
             vertex_count,
             index_count,
             bytes,
@@ -2357,6 +2512,15 @@ impl Visuals {
             );
             self.delta_count += stream.deltas.len();
         }
+        let added_sim_bytes = self.planner.pres_sim.on_detail_installed(
+            slot,
+            catalog,
+            &stream,
+            self.vertex_count as u32,
+            &self.device,
+            &self.deltas,
+        );
+        self.bytes += added_sim_bytes;
         for i in &mut stream.indices {
             *i += self.vertex_count as u32;
         }
@@ -2406,6 +2570,16 @@ impl Visuals {
         if !frame.morphs.rows.is_empty() {
             q.write_buffer(&self.deltas, 0, bytemuck::cast_slice(&frame.morphs.rows));
         }
+        if frame.pres_sim.active_draws() > 0 {
+            let dt = if reset { 0.0 } else { frame.sim_dt };
+            frame.pres_sim.prepare_and_upload(
+                q,
+                &self.deltas,
+                frame.wind,
+                dt,
+                frame.sim_offline,
+            );
+        }
     }
     fn build_instance_ids(d: &Device, count: usize) -> Buffer {
         let ids: Vec<u32> = (0..count.max(1) as u32).collect();
@@ -2441,6 +2615,129 @@ impl Visuals {
     pub fn set_wind(&mut self, wind: f32, seconds: f32) {
         self.planner.wind = wind;
         self.planner.wind_clock = seconds;
+    }
+    /// Configure presentation-only live cloth & hair-strand simulation step for the next `update`.
+    pub fn set_presentation_sim(&mut self, dt: f32, offline: bool) {
+        self.planner.sim_dt = dt.clamp(0.0, crate::gpu_sim::MAX_SIM_DT);
+        self.planner.sim_offline = offline;
+    }
+    pub fn uses_presentation_sim(&self) -> bool {
+        !self.planner.pres_sim.is_empty()
+    }
+    pub fn has_gpu_presentation_sim(&self) -> bool {
+        self.planner.pres_sim.has_pending_gpu()
+    }
+    pub fn encode_presentation_sim(&self, enc: &mut wgpu::CommandEncoder) {
+        self.planner.pres_sim.encode(enc);
+    }
+    pub fn presentation_sim_report(&self) -> Value {
+        self.planner.pres_sim.report()
+    }
+    #[cfg(test)]
+    pub(crate) fn presentation_sim_bank_range(
+        &self,
+        key: crate::gpu_sim::SimPieceKey,
+    ) -> Option<(u32, u32)> {
+        self.planner.pres_sim.entry_now_bank_range(key)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn repack_deltas_for_dynamic_sim(&mut self, q: &Queue) -> Result<bool, String> {
+        if self.uses_deformation() {
+            return Err(
+                "dynamic presentation-sim registration cannot coexist with plugin deformation buffers"
+                    .into(),
+            );
+        }
+        let old_cap = self.planner.morphs.capacity;
+        let old_sim_gpu = self.planner.pres_sim.gpu_bytes();
+        self.planner.descriptor_limit += 2;
+        let mut new_cap = self.planner.descriptor_limit;
+        self.planner
+            .pres_sim
+            .repack_banks(self.planner.descriptor_limit, &mut new_cap)?;
+        let new_bytes = (new_cap * 16
+            + (self.delta_count + self.detail_delta_budget) * std::mem::size_of::<MorphDelta>())
+            .max(16);
+        if new_bytes > self.device.limits().max_storage_buffer_binding_size as usize {
+            return Err("presentation-sim delta buffer exceeds adapter limit".into());
+        }
+        let new_deltas = empty(
+            &self.device,
+            "blend shapes",
+            B::STORAGE | B::COPY_DST | B::COPY_SRC,
+            new_bytes,
+        );
+        if self.delta_count > 0 {
+            let copy_bytes = (self.delta_count * std::mem::size_of::<MorphDelta>()) as u64;
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(
+                &self.deltas,
+                (old_cap * 16) as u64,
+                &new_deltas,
+                (new_cap * 16) as u64,
+                copy_bytes,
+            );
+            q.submit([enc.finish()]);
+        }
+        self.bytes = self.bytes - self.deltas.size() as usize + new_deltas.size() as usize;
+        self.deltas = new_deltas;
+        self.planner.morphs.capacity = new_cap;
+        self.planner.pres_sim.rebind_deltas(&self.device, &self.deltas);
+        self.planner.pres_sim.attach_gpu(&self.device, &self.deltas);
+        self.bytes += self.planner.pres_sim.gpu_bytes().saturating_sub(old_sim_gpu);
+        Ok(true)
+    }
+    /// Explicitly register a live XPBD cloth simulation on a placed piece.
+    /// Returns `Ok(true)` when `Visuals::deltas` was reallocated and bind groups should refresh.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_cloth(
+        &mut self,
+        q: &Queue,
+        key: crate::gpu_sim::SimPieceKey,
+        vertices: &[ModelVertex],
+        indices: &[u32],
+        params: art::cloth::ClothParams,
+        local_colliders: Vec<art::cloth::ClothCollider>,
+        pinned: Option<&[bool]>,
+        dominant_bone: Option<(usize, usize)>,
+    ) -> Result<bool, String> {
+        self.planner.pres_sim.register_cloth(
+            key,
+            vertices,
+            indices,
+            params,
+            local_colliders,
+            pinned,
+            dominant_bone,
+        )?;
+        self.repack_deltas_for_dynamic_sim(q)
+    }
+    /// Explicitly register a live Verlet/FTL hair-strand groom simulation on a placed piece.
+    /// Returns `Ok(true)` when `Visuals::deltas` was reallocated and bind groups should refresh.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_groom(
+        &mut self,
+        q: &Queue,
+        key: crate::gpu_sim::SimPieceKey,
+        vertices: &[ModelVertex],
+        indices: &[u32],
+        guides: Option<Vec<crate::gpu_sim::GuideStrandInput>>,
+        params: crate::gpu_sim::HairSimParams,
+        local_colliders: Vec<art::cloth::ClothCollider>,
+        dominant_bone: Option<(usize, usize)>,
+    ) -> Result<bool, String> {
+        self.planner.pres_sim.register_groom(
+            key,
+            vertices,
+            indices,
+            guides,
+            params,
+            local_colliders,
+            dominant_bone,
+        )?;
+        self.repack_deltas_for_dynamic_sim(q)
     }
     /// Configure the active first-person viewmodel frustums for the next `update`.
     /// Passing an empty slice hides viewmodels across all views.
@@ -2726,7 +3023,7 @@ impl Visuals {
             "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
             "skinnedParts":s.skinned,"joints":s.logical_joints,"missingClips":s.missing_clips,
             "morphControls":s.morph_controls,"morphParts":s.morph_parts,
-            "morphTargets":p.morphs.rows.len().saturating_sub(s.morph_parts+s.slab_rows+p.streams.active*2),
+            "morphTargets":p.morphs.rows.len().saturating_sub(s.morph_parts+s.slab_rows+(p.streams.active+p.pres_sim.active_draws())*2),
             "deformation":self.deformation_report(),
             "morphBytes":self.deltas.size(),"morphUpload":p.morphs.rows.len()*16,
             "fades":s.fades,"layers":s.layers,"lookTargets":s.look,"ikChains":s.ik,"unresolvedTargets":s.unresolved,
@@ -2737,6 +3034,7 @@ impl Visuals {
             "triangles":s.triangles+self.cuts.as_ref().map_or(0,Cuts::triangles),"directTriangles":s.triangles,
             "vertices":self.vertex_count,"indices":self.index_count,"proxies":p.proxies.len(),"orientedCandidates":p.planes.0.len(),"omittedProxies":s.omitted_proxies,
             "bytes":self.bytes,"audit":p.marks});
+        report["presentationSim"]=self.presentation_sim_report();
         report["opaqueTriangles"]=json!(opaque_triangles);
         report["transparentTriangles"]=json!(s.transparent_triangles);
         report["shadowTriangles"]=json!(s.shadow_triangles);

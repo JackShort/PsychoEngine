@@ -113,3 +113,21 @@ All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0,
 
 - **XPBD Cloth:** Graph-colored vertex-disjoint distance stretch constraints, singularity-free isometric dihedral bending constraints, aerodynamic wind drag (`dot(n, v_rel) * n`), sphere and capsule collider push-out with Coulomb friction, pinned socket anchors, and opt-in strain-based tearing (`max_stretch_ratio`) that cleanly splits overstretched edges without NaNs or exploding vertices.
 - **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains built from Ogawa `.abc` groom curves or fallback hair-card metadata, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.
+
+#### Live renderer wiring (`PresentationSim`)
+
+`PresentationSim` (`crates/player/src/gpu_sim.rs`) wires `XpbdClothSim`, `HairStrandGroomSim`, and `GpuXpbdRunner` live into `Visuals` and `Renderer::draw` with zero overhead on ordinary scenes:
+
+- **Automatic discovery & explicit opt-in:** Non-clustered, non-viewmodel pieces not already bound to an external `gpu.deformation` plugin activate automatically for `Tress::Strands` hair-strand grooms (both base and streamed detail LODs when `allow_strands` is enabled) and for `Family::Fabric` cloth pieces carrying `asset.settings.liveCloth` / `asset.settings.cloth` or a cloth material tag (`cape`, `cloak`, `mantle`, `drape`, `banner`, `flag`, `curtain`, `cloth_sim`, `live_cloth`, `xpbd_cloth`). Static `Family::Fabric` meshes without opt-in stay rigid at rest with zero live-sim allocations. Native callers can also attach simulations explicitly via `Visuals::register_cloth` and `Visuals::register_groom`.
+- **Zero extra forward bindings & `SLAB_FLAG` coexistence:** Live displacements and recomputed cloth normals are emitted directly by `sim_xpbd.wgsl` (`xpbd_sync_pose`, `xpbd_emit_cloth_deltas`, `xpbd_emit_hair_deltas`) into ping-pong `Sample::Frame` / `Space::Offset` banks inside the existing `@binding(26) model_deltas` buffer during `Pass::Deformation` (before shadow cascades, Reverse-Z depth prepass, and forward shading). Stream descriptors chain their inner morph/slab word (`refs.w` -> word 3), preserving full coexistence with morph targets and Wave 3A `SLAB_FLAG` Substrate descriptors as well as exact current/previous motion vectors.
+- **Determinism & cuts:** Timesteps clamp to `[0, 1/30]` s, camera cuts/resets snap all nodes cleanly back to rest with `old == now` (zero motion streaks), `replaceModels`/`replaceScene` reset simulation state cleanly via `Visuals::new`, and offline film captures (`film.is_some()`) step deterministically on the CPU reference solver.
+- **Telemetry (`report().geometry.presentationSim` and `report().geometry.visuals.presentationSim`):**
+
+| Key | Meaning |
+| --- | --- |
+| `activeCloth` | Number of active live XPBD cloth pieces submitted this frame. |
+| `activeGrooms` | Number of active live hair-strand groom pieces submitted this frame. |
+| `vertices` | Total simulated render vertices across active cloth and groom pieces. |
+| `tears` | Cumulative torn edge count across active cloth instances. |
+| `bytes` | Total GPU bytes allocated for XPBD compute buffers and ping-pong delta banks (`0` when unused). |
+| `gpuDispatches` | Cumulative GPU compute dispatches encoded by `PresentationSim`. |
