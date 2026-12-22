@@ -78,7 +78,9 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
     m.camera=listeners[i]
     m.active.clear()
     const n=m.scheduled
-    if(event.parameter!=null||event.stop!=null){
+    // Movement updates an existing stream voice, just like live playback.
+    // It has no cue and must not count as a new scheduled voice.
+    if(event.parameter!=null||event.stop!=null||event.move!=null){
       m.graphs?.play(null,event,when(event.sample))
       continue
     }
