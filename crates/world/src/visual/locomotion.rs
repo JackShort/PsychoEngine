@@ -173,6 +173,10 @@ pub struct LocomotionRequest {
     pub max_rate: f32,
     pub step_height: f32,
     pub max_pin: f32,
+    /// Limit on the horizontal part alone. On a slope the animated sole rises
+    /// or sinks from its anchor without sliding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_slide: Option<f32>,
     pub max_drop: f32,
     pub slope_limit: f32,
 }
@@ -196,6 +200,7 @@ impl Default for LocomotionRequest {
             max_rate: 1.45,
             step_height: 0.38,
             max_pin: 0.38,
+            max_slide: None,
             max_drop: 0.16,
             slope_limit: 0.88,
         }
@@ -225,6 +230,7 @@ impl LocomotionRequest {
             || !(self.min_rate..=5.).contains(&self.max_rate)
             || !(0.01..=4.).contains(&self.step_height)
             || !(0.01..=4.).contains(&self.max_pin)
+            || self.max_slide.is_some_and(|v| !(0.01..=4.).contains(&v))
             || !(0.0..=2.).contains(&self.max_drop)
             || !(0.0..=1.55).contains(&self.slope_limit)
         {

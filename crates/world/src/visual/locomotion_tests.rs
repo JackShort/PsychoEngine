@@ -4,7 +4,8 @@ use super::*;
 fn toe_plant_is_optional_bounded_and_keeps_legacy_requests_stable() {
     let mut q:LocomotionRequest=serde_json::from_str("{}").unwrap();
     assert_eq!(q.toe_plant,1.);
-    assert!(serde_json::to_value(&q).unwrap().get("toePlant").is_none());
+    let written = serde_json::to_value(&q).unwrap();
+    assert!(written.get("toePlant").is_none() && written.get("maxSlide").is_none());
     for value in [-0.1,1.01,f32::NAN] {
         q.toe_plant=value;
         assert!(q.validate().is_err());
@@ -235,6 +236,7 @@ fn strict_track_validation_and_opt_out() {
         json!({"interval":0}),
         json!({"plant":1.5}),
         json!({"maxPin":0}),
+        json!({"maxSlide":0}),
         json!({"minRate":2.0,"maxRate":0.2}),
         json!({"facing":[0,0]}),
         json!({"normal":[1,-1,0]}),
@@ -459,4 +461,20 @@ fn motion_matching_inertialize_cut_replaces_double_blend_and_replays() {
     run.restore(&saved).unwrap();
     run.advance(25).unwrap();
     assert_eq!(run.state.digest(), digest);
+
+    // A sole that rises off its anchor keeps it under maxSlide. One that slides does not.
+    for (limits, held) in [("maxPin:.022", [false, false]), ("maxPin:.22", [true, true]), ("maxPin:.22,maxSlide:.022", [true, false]), ("maxPin:.05,maxSlide:.22", [true, false])] {
+        let src = format!("return {{step(f){{const at=[f.tick>=20?.04:0,f.tick>=10?.04:0,0];
+            return {{actors:{{actor:{{translation:at,clip:'idle',seconds:.25,animation:{{rate:0,locomotion:{{mode:'manual',{limits}}}}}}}}}}}}}}}");
+        p.scripts.insert(p.game.rules.clone(), src.clone());
+        let mut run = crate::Run::new(&p, &crate::cook_rules(&src).unwrap(), 119, 0).unwrap();
+        let mut since = |ticks| {
+            run.advance(ticks).unwrap();
+            let feet = &run.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap().locomotion.as_ref().unwrap().feet;
+            assert!(feet.len() == 1 && feet[0].contact, "{limits}: {feet:?}");
+            feet[0].since
+        };
+        let planted = since(9);
+        assert_eq!([since(6) == planted, since(10) == planted], held, "{limits}");
+    }
 }

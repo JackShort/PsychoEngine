@@ -239,6 +239,7 @@ fn movement() -> Value {
         "toePlant":{"type":"number","minimum":0,"maximum":1,"default":1},
         "action":{"type":"string"},"grounded":{"type":"boolean"},"plant":{"type":"number","minimum":0,"maximum":1},
         "minRate":{"type":"number"},"maxRate":{"type":"number"},"stepHeight":{"type":"number"},"maxPin":{"type":"number"},
+        "maxSlide":{"type":"number"},
         "maxDrop":{"type":"number"},"slopeLimit":{"type":"number"}
     }})
 }

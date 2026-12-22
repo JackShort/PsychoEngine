@@ -342,9 +342,11 @@ impl MotionIndex {
             };
             if let Some(s) = surface {
                 let continuing = old.filter(|p| {
+                    let apart = sole - s.world(p.local.into());
                     p.contact
                         && p.support == s.id
-                        && s.world(p.local.into()).distance(sole) <= q.max_pin
+                        && apart.length() <= q.max_pin
+                        && q.max_slide.is_none_or(|v| apart.xz().length() <= v)
                 });
                 let anchor = continuing.map_or(s.point, |p| s.world(p.local.into()));
                 let raw = s.local(sole);
