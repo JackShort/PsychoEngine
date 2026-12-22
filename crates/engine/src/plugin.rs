@@ -380,6 +380,12 @@ pub trait AuthorPlugin: Send + Sync + 'static {
     fn cook(&self, _root: &Path, _project: &mut Project) -> Result<()> {
         Ok(())
     }
+
+    /// Handle a plugin-owned `scene.patch` operation (e.g., `"water.configure"`, `"water.clear"`).
+    /// Return `None` if this plugin does not own `op`.
+    fn patch_op(&self, _op: &str, _step: &Value, _project: &mut Project) -> Option<Result<()>> {
+        None
+    }
 }
 
 /// Returns `true` when `plugin_id` is enabled in `project.game.plugin_configs`.
@@ -494,6 +500,22 @@ impl AuthorPluginRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Dispatch a plugin-owned `scene.patch` operation to the first registered [`AuthorPlugin`]
+    /// that handles `op`. Returns `None` if no registered plugin owns `op`.
+    pub fn apply_patch_op(
+        &self,
+        op: &str,
+        step: &Value,
+        project: &mut Project,
+    ) -> Option<Result<()>> {
+        for plugin in self.plugins.values() {
+            if let Some(res) = plugin.patch_op(op, step, project) {
+                return Some(res);
+            }
+        }
+        None
     }
 }
 
@@ -661,6 +683,28 @@ mod tests {
                 map.insert("cooked".into(), json!(true));
             }
             Ok(())
+        }
+
+        fn patch_op(&self, op: &str, step: &Value, project: &mut Project) -> Option<Result<()>> {
+            match op {
+                "testauthor.setPower" => Some((|| {
+                    let power = step
+                        .get("power")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| anyhow::anyhow!("missing numeric power"))?;
+                    ensure!(power >= 0.0, "power must be non-negative");
+                    project
+                        .game
+                        .plugin_configs
+                        .insert(TEST_PLUGIN_ID.to_string(), json!({"power": power}));
+                    Ok(())
+                })()),
+                "testauthor.clear" => {
+                    project.game.plugin_configs.remove(TEST_PLUGIN_ID);
+                    Some(Ok(()))
+                }
+                _ => None,
+            }
         }
     }
 
@@ -1107,6 +1151,41 @@ mod tests {
             cooked_proj.game.plugin_configs[TEST_PLUGIN_ID]["cooked"],
             json!(true)
         );
+
+        // 7. AuthorPlugin::patch_op routes plugin-owned ops inside `scene.patch`.
+        let mut patched_proj = project::template("blank")?;
+        let patch_res = crate::author::patch(
+            &mut patched_proj,
+            "scene.patch",
+            &json!({
+                "ops": [
+                    {"op": "testauthor.setPower", "power": 77.5}
+                ]
+            }),
+        )?;
+        assert_eq!(patch_res["applied"], 1);
+        assert_eq!(
+            patched_proj.game.plugin_configs[TEST_PLUGIN_ID],
+            json!({"power": 77.5})
+        );
+        crate::author::patch(
+            &mut patched_proj,
+            "scene.patch",
+            &json!({"ops": [{"op": "testauthor.clear"}]}),
+        )?;
+        assert!(!patched_proj.game.plugin_configs.contains_key(TEST_PLUGIN_ID));
+        let bad_patch = crate::author::patch(
+            &mut patched_proj,
+            "scene.patch",
+            &json!({"ops": [{"op": "testauthor.setPower", "power": -1.0}]}),
+        );
+        assert!(bad_patch.is_err());
+        let unknown_patch = crate::author::patch(
+            &mut patched_proj,
+            "scene.patch",
+            &json!({"ops": [{"op": "nonexistent.op"}]}),
+        );
+        assert!(unknown_patch.is_err());
 
         Ok(())
     }

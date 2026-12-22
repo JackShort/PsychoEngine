@@ -1051,9 +1051,6 @@ impl Project {
         if let Some(s)=&self.game.terrain().surfaces && let Err(e)=s.check_assets(self){
             check(false,"terrain.surface","game.terrain.surfaces",&e)
         }
-        if let Some(water)=&self.game.terrain().hydrology && let Err(e)=water.validate_owners(self){
-            check(false,"water.owner","game.terrain.hydrology",&e);
-        }
         self.game.environment.check(self,&mut check);
         if let Some(graph)=&self.game.gpu{
             if let Err(message)=graph.check_project(self){check(false,"gpu.program","game.gpu",&message)}
@@ -1216,6 +1213,11 @@ impl Project {
             }
         }
         for r in &self.game.requirements{check(self.kits.contains_key(r),"kit.missing",r,"Required kit not installed")}
+        for plugin in registry.iter() {
+            if plugin.is_active(self) {
+                issues.extend(plugin.validate_project(self));
+            }
+        }
         issues
     }
     /// Root-relative position before adding the height of the root's ground.
@@ -1252,7 +1254,6 @@ impl Project {
             fingerprint(&(base,"sceneGraph.v1",graph))
         }else{base};
         let base=crate::plugins::simulation::bind(self,base);
-        let base=if let Some(h)=&self.game.terrain().hydrology{fingerprint(&(base,h))}else{base};
         let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()||e.components.spot.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy,&e.components.spot)).collect();
         let base=if !npc_entities.is_empty(){fingerprint(&(base,"npc-components.v1",npc_entities))}else{base};
         let base=if self.game.budgets.is_some(){fingerprint(&(base,"budgets.v1",self.budgets()))}else{base};

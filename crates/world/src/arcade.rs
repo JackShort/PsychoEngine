@@ -492,7 +492,7 @@ impl Stage{
             }
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
-        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
+        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -870,13 +870,13 @@ impl Arcade{
         if !config.physics.hit_regions.is_empty(){stage.animated_models.as_ref().map_err(Clone::clone)?;}
         let extensions=stage.plugins.as_ref().map_err(Clone::clone)?.initialize(p)?;
         let mut native_states=crate::plugin::PluginStates::new();
-        if !p.game.plugin_configs.is_empty(){
-            for plugin in stage.native_plugins.iter(){
-                if let Some(plugin_config)=p.game.plugin_configs.get(plugin.id()){
-                    let ctx=crate::plugin::InitCtx{project:p,config:plugin_config,seed};
-                    let state=plugin.init(&ctx).map_err(|e|format!("plugin {}.init: {e}",plugin.id()))?;
-                    native_states.insert(plugin.id().to_owned(),state);
-                }
+        let null_config=Value::Null;
+        for plugin in stage.native_plugins.iter(){
+            if plugin.is_active(p){
+                let plugin_config=p.game.plugin_configs.get(plugin.id()).unwrap_or(&null_config);
+                let ctx=crate::plugin::InitCtx{project:p,config:plugin_config,seed};
+                let state=plugin.init(&ctx).map_err(|e|format!("plugin {}.init: {e}",plugin.id()))?;
+                native_states.insert(plugin.id().to_owned(),state);
             }
         }
         let navigation=stage.walk.as_ref().map_err(Clone::clone)?.as_ref().map(|_|crate::navigation::walk::Agents::default());
@@ -1991,8 +1991,6 @@ impl State{
         if changes.joints.len()>256{return Err("tick budget is 256 joint changes".into())}
         let mut hits=serde_json::Map::new();
         let mut results=0;
-        let mut water=crate::water::Queries::default();
-        let providers=crate::plugins::simulation::providers::Budget::default();
         let cache=crate::physics::FrameQueries::default();
         cache.expect(changes.queries.len());
         let pose_cache=crate::physics::animated::PoseCache::default();
@@ -2013,7 +2011,7 @@ impl State{
                 results+=report["returned"].as_u64().unwrap_or(1) as usize;
                 report
             }else if query["type"]=="water"{
-                let sample=water.sample(stage,&game.physics,tick,&query,game.water_provider(stage,tick-1,self.seed,&providers),game.native_water_field(stage))?;
+                let sample=crate::plugin::services::query_water_request(stage,tick,&query,game.native_water_field(stage))?;
                 results+=usize::from(!sample.is_null());
                 sample
             }else if matches!(query["type"].as_str(),Some("bone"|"hitRegions")){
@@ -2092,7 +2090,7 @@ impl State{
             game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PrePhysics)?;
         }
         if !game.physics.is_empty()&&!locks.has("physics"){
-            game.step_bodies(stage,tick,self.seed,&locks,&providers)?;
+            game.step_bodies(stage,tick,&locks)?;
             for(id,body)in game.physics.poses(){
                 let Some(target)=game.poses.get_mut(id)else{
                     if game.physics.cell_owner(id).is_some(){continue}

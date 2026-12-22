@@ -47,7 +47,7 @@ pub fn image_formation() -> String {
     let screen = include_str!("shaders/screen.wgsl");
     #[cfg(fault = "lightning_solid_wash")]
     let screen_owned = screen.replace(
-        "if f.storm.y>0. && !solid && !water_hit && air_limit>0. {",
+        "if f.storm.y>0. && !solid {",
         "if f.storm.y>0. {",
     );
     #[cfg(fault = "lightning_solid_wash")]
@@ -55,8 +55,6 @@ pub fn image_formation() -> String {
     [
         NATIVE_LOCAL,
         include_str!("shaders/air.wgsl"),
-        world::water::WGSL,
-        include_str!("shaders/water.wgsl"),
         screen,
     ]
     .join("\n")
@@ -108,8 +106,7 @@ mod live_shader_tests {
         validate_wgsl("image_formation", &link(&image_formation(), false));
         validate_wgsl("particles.wgsl", &link(include_str!("shaders/particles.wgsl"), false));
         validate_wgsl("particles.wgsl with lamps", &scene_lit_particles());
-        let emission = [world::water::WGSL, include_str!("shaders/emission.wgsl")].join("\n");
-        validate_wgsl("emission.wgsl", &link(&emission, false));
+        validate_wgsl("emission.wgsl", &link(include_str!("shaders/emission.wgsl"), false));
         validate_wgsl("clouds.wgsl", &link(include_str!("shaders/clouds.wgsl"), false));
         validate_wgsl("visibility.wgsl", &link(include_str!("shaders/visibility.wgsl"), false));
         validate_wgsl("refinement.wgsl", &link(include_str!("shaders/refinement.wgsl"), false));

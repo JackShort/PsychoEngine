@@ -9,13 +9,13 @@ use crate::scene::{FIXED, GRASS_ONLY, Geometry};
 pub(crate) fn populate(
     t: &world::Terrain,
     env: &world::Environment,
+    water: &dyn world::plugin::services::WaterField,
     compact: bool,
     g: &mut Geometry,
     i: i32,
     j: i32,
     looks: &world::ground::Surfaces,
 ) {
-    let water = world::water::Field::new(t, env.water_y, None);
     for (species, c) in looks.cover.iter().enumerate() {
         let seed =
             world::mix(t.seed ^ world::mix(c.seed) ^ world::mix(((i + 8) * 16 + j + 8) as u32));

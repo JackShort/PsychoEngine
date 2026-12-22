@@ -65,7 +65,7 @@ impl Renderer {
         }
         materials.inherit(d,q,&self.steady.materials,&self.steady.world.manifest.materials,&manifest.materials);
         let world = Resources::new(d, q, project, manifest, base, &self.render_budgets)?;
-        let mut transport = Transport::new(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, world.trace(crate::lighting::TRACE_BASE));
+        let mut transport = Transport::new_with_water(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, Some(world::plugin::services::static_water_field(project, None)), world.trace(crate::lighting::TRACE_BASE));
         if !coarse.is_empty() {
             transport.ingest_material_albedo(q, coarse);
         }
@@ -89,26 +89,31 @@ impl Renderer {
             world,
             shadow: self.steady.shadow.clone(),
             uniform: self.steady.uniform.clone(),
-            hydrology: self.steady.hydrology.clone(),
             exposure: self.steady.exposure.clone(),
             noise: self.steady.noise.clone(),
         };
-        let bind = SteadyBindings::new(d, p, &steady);
-        let u = &steady.uniform;
-        let s = &steady.world;
-        let select = p.select.bind(d,u,s,&t.hiz.view);
-        let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
-        let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
-        let extensions=extensions::Runtime::new(d,q,project,t,p,&steady)?;
         let gpu_ctx = crate::plugin::GpuCtx {
             device: d,
             queue: q,
             hdr_format: HDR,
             depth_format: DEPTH,
             extent: [t.color.width, t.color.height],
+            frame_bind_group_layout: &p.plugin_frame_layout,
         };
         let native_plugins = crate::plugin::global_render_registry()
             .instantiate_active(&gpu_ctx, project)?;
+        let bind = SteadyBindings::new(
+            d,
+            p,
+            &steady,
+            Renderer::resolve_water_records(&native_plugins, &self.water_records_fallback),
+        );
+        let u = &steady.uniform;
+        let s = &steady.world;
+        let select = p.select.bind(d,u,s,&t.hiz.view);
+        let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
+        let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
+        let extensions=extensions::Runtime::new(d,q,project,t,p,&steady)?;
         Ok(PreparedLevel {
             extensions,
             native_plugins,
@@ -269,7 +274,7 @@ impl Renderer {
             {
                 level.bind
             } else {
-                SteadyBindings::new(&self.device, &self.program, &self.steady)
+                SteadyBindings::new(&self.device, &self.program, &self.steady, self.water_records_buffer())
             };
             self.targets.select = level.select;
             if !custom_changed

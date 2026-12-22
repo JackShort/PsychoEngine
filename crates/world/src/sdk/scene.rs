@@ -64,7 +64,6 @@ pub(super) struct Reservation {
     pub cache: FrameQueries,
     pub poses: crate::physics::animated::PoseCache,
     pub extensions: Budget,
-    pub providers: crate::plugins::simulation::providers::Budget,
 }
 #[derive(Default)]
 struct Invocation {
@@ -322,7 +321,6 @@ impl Scene {
         &mut self,
         request: &Value,
         stage: &'a Stage,
-        water: &mut crate::water::Queries<'a>,
     ) -> Result<Value> {
         let kind = request["type"]
             .as_str()
@@ -412,7 +410,7 @@ impl Scene {
                     Ok(stage.sample_atmosphere(point, to, self.tick, &self.weather, binding))
                 }
                 Extra::Terrain { point: [x, z] } => {
-                    crate::water::validate_point([x, 0., z])?;
+                    crate::plugin::services::validate_water_point([x, 0., z])?;
                     let normal = terrain.normal(x, z);
                     Ok(
                         json!({"height":terrain.height(x,z),"normal":normal.to_array(),"road":terrain.road(x,z),
@@ -460,18 +458,12 @@ impl Scene {
                 }
             },
             "water" => {
-                let b=&self.reservation.providers;
-                let before=b.usage();
-                let provider=self.extensions.as_ref().and_then(|s|s.water(stage,&self.physics,self.tick.saturating_sub(1),b));
-                let native=stage.native_plugins.iter().find_map(|p|{
-                    let state=self.native_states.get(p.id())?;
+                let native = stage.native_plugins.iter().find_map(|p| {
+                    let state = self.native_states.get(p.id())?;
                     p.water_field(state.as_ref())
                 });
-                let result=water.sample(stage, &self.physics, self.tick, request, provider, native);
-                self.access.meter.extension_fuel+=b.usage().fuel-before.fuel;
-                self.access.meter.extension_host_calls+=b.usage().host_calls-before.host_calls;
-                result
-            },
+                crate::plugin::services::query_water_request(stage, self.tick, request, native)
+            }
             "route" | "routeCheck" => {
                 self.access.meter.routes += 1;
                 let mesh = stage
@@ -480,10 +472,14 @@ impl Scene {
                     .map_err(Clone::clone)?
                     .as_ref()
                     .ok_or("route queries need play.navigation")?;
+                let native = stage.native_plugins.iter().find_map(|p| {
+                    let state = self.native_states.get(p.id())?;
+                    p.water_field(state.as_ref())
+                });
                 self.navigation
                     .as_mut()
                     .ok_or("navigation state unavailable")?
-                    .query(mesh, terrain, &self.physics, self.tick, request, &crate::navigation::walk::Frame::of(stage))
+                    .query_with_water(mesh, terrain, &self.physics, self.tick, request, &crate::navigation::walk::Frame::of(stage), native)
             }
             "spots" => {
                 let mesh = stage
@@ -544,10 +540,9 @@ impl Scene {
         self.reservation.cache.expect(requests.len());
         let mut replies = Vec::with_capacity(requests.len());
         let stage = self.stage.clone();
-        let mut water = crate::water::Queries::default();
         for (i, item) in requests.iter().enumerate() {
             let reply = self
-                .query(item, &stage, &mut water)
+                .query(item, &stage)
                 .map_err(|e| format!("scene[{i}]: {e}"))?;
             let size = crate::json_byte_len(&reply);
             self.charge(size)?;

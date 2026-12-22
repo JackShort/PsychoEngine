@@ -12,6 +12,95 @@ use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 use world::plugin::{PluginId, PluginState};
 
+/// Link a plugin WGSL shader source against PsychoEngine's core `@group(0)` header
+/// (`global.wgsl`, plus clustered local lights, sun cascades, and proxy tracing when
+/// `with_shadows` is `true`).
+pub fn link_shader(wgsl: &str, with_shadows: bool) -> String {
+    crate::gpu::shader_source::link(wgsl, with_shadows)
+}
+
+/// Build the core `@group(0)` [`wgpu::BindGroupLayout`] shared by native render plugins.
+///
+/// Covers every core frame, sky, cloud-shadow, sun-cascade, local-light-cluster,
+/// light-profile, proxy-BVH, and DDGI-probe binding declared by `link_shader(..., true)`.
+pub fn create_plugin_frame_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    use wgpu::{
+        BindGroupLayoutEntry, BindingType, BufferBindingType, SamplerBindingType, ShaderStages,
+        TextureSampleType, TextureViewDimension,
+    };
+    let vfc = ShaderStages::VERTEX | ShaderStages::FRAGMENT | ShaderStages::COMPUTE;
+    let fc = ShaderStages::FRAGMENT | ShaderStages::COMPUTE;
+    let uniform = |binding, visibility| BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let storage_ro = |binding, visibility| BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let tex2d = |binding, sample_type, view_dimension| BindGroupLayoutEntry {
+        binding,
+        visibility: fc,
+        ty: BindingType::Texture {
+            sample_type,
+            view_dimension,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let sampler = |binding, ty| BindGroupLayoutEntry {
+        binding,
+        visibility: fc,
+        ty: BindingType::Sampler(ty),
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("plugin frame group 0"),
+        entries: &[
+            uniform(0, vfc),
+            sampler(3, SamplerBindingType::Comparison),
+            storage_ro(6, fc),
+            storage_ro(13, fc),
+            tex2d(
+                22,
+                TextureSampleType::Float { filterable: true },
+                TextureViewDimension::D2,
+            ),
+            sampler(23, SamplerBindingType::Filtering),
+            storage_ro(28, fc),
+            storage_ro(29, fc),
+            tex2d(33, TextureSampleType::Depth, TextureViewDimension::D2Array),
+            sampler(34, SamplerBindingType::Comparison),
+            tex2d(37, TextureSampleType::Depth, TextureViewDimension::D2Array),
+            tex2d(39, TextureSampleType::Depth, TextureViewDimension::D2Array),
+            uniform(44, fc),
+            tex2d(
+                45,
+                TextureSampleType::Float { filterable: true },
+                TextureViewDimension::D2Array,
+            ),
+            uniform(46, fc),
+            tex2d(
+                47,
+                TextureSampleType::Float { filterable: true },
+                TextureViewDimension::D2,
+            ),
+        ],
+    })
+}
+
 /// Ordered hook points inside the core [`crate::Renderer`] frame graph where native
 /// render plugins may record compute or render passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -94,6 +183,7 @@ pub struct GpuCtx<'a> {
     pub hdr_format: wgpu::TextureFormat,
     pub depth_format: wgpu::TextureFormat,
     pub extent: [u32; 2],
+    pub frame_bind_group_layout: &'a wgpu::BindGroupLayout,
 }
 
 /// Read-only per-frame camera, lighting, weather, and timing snapshot passed to
@@ -157,6 +247,7 @@ pub struct RenderPassCtx<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
     pub frame_uniform: &'a wgpu::Buffer,
+    pub frame_bind_group: &'a wgpu::BindGroup,
     pub hdr_color_view: &'a wgpu::TextureView,
     pub hdr_color_texture: &'a wgpu::Texture,
     pub depth_view: &'a wgpu::TextureView,
@@ -200,6 +291,12 @@ pub trait RenderPluginInstance: wgpu::WasmNotSendSync {
     /// Called whenever the renderer's internal render targets are resized or recreated.
     fn resize(&mut self, _gpu: &GpuCtx<'_>, _extent: [u32; 2]) {}
 
+    /// Optional GPU storage buffer (`array<vec4f, 256>`, 4096 B) providing bounded-water records
+    /// for core GPU particle water-immersion checks.
+    fn water_records_buffer(&self) -> Option<&wgpu::Buffer> {
+        None
+    }
+
     /// Optional structured diagnostics payload included in FrameGraph and renderer reports.
     fn report(&self) -> Value {
         Value::Null
@@ -214,8 +311,14 @@ pub trait RenderPlugin: Send + Sync + 'static {
     /// Render stages this plugin participates in when active.
     fn stages(&self) -> &'static [RenderStage];
 
+    /// Whether this render plugin should be instantiated for `project`
+    /// (default: enabled in `project.game.plugin_configs`).
+    fn is_active(&self, project: &world::Project) -> bool {
+        project.game.plugin_configs.contains_key(self.id())
+    }
+
     /// Allocate pipelines and GPU resources for an active project.
-    /// Never called when `self.id()` is absent from `project.game.plugin_configs`.
+    /// Never called when [`Self::is_active`] returns `false`.
     fn create(
         &self,
         gpu: &GpuCtx<'_>,
@@ -269,15 +372,15 @@ impl RenderPluginRegistry {
         self.plugins.is_empty()
     }
 
-    /// Return only the registered plugins whose IDs are enabled in `project.game.plugin_configs`.
+    /// Return only the registered plugins for which [`RenderPlugin::is_active`] returns `true`.
     /// Dormant plugins are skipped so they allocate zero GPU resources.
     pub fn active_plugins<'a>(&'a self, project: &world::Project) -> Vec<&'a Arc<dyn RenderPlugin>> {
         self.iter()
-            .filter(|plugin| project.game.plugin_configs.contains_key(plugin.id()))
+            .filter(|plugin| plugin.is_active(project))
             .collect()
     }
 
-    /// Instantiate GPU plugin instances strictly for active plugins in `project.game.plugin_configs`.
+    /// Instantiate GPU plugin instances strictly for plugins where [`RenderPlugin::is_active`] is `true`.
     pub fn instantiate_active(
         &self,
         gpu: &GpuCtx<'_>,
@@ -538,5 +641,154 @@ mod tests {
         assert_send_sync::<Box<dyn RenderPluginInstance>>();
         assert_send_sync::<Arc<dyn RenderPlugin>>();
         assert_send_sync::<RenderPluginRegistry>();
+    }
+
+    #[test]
+    fn custom_is_active_controls_activation_for_legacy_water_projects() {
+        struct LegacyOceanRenderPlugin;
+        impl RenderPlugin for LegacyOceanRenderPlugin {
+            fn id(&self) -> PluginId {
+                "ocean"
+            }
+            fn stages(&self) -> &'static [RenderStage] {
+                &[RenderStage::PreCompute, RenderStage::Water]
+            }
+            fn is_active(&self, project: &world::Project) -> bool {
+                project.game.plugin_configs.contains_key(self.id())
+                    || project.game.terrain().water != world::Water::Dry
+            }
+            fn create(
+                &self,
+                _gpu: &GpuCtx<'_>,
+                _project: &world::Project,
+            ) -> Result<Box<dyn RenderPluginInstance>, String> {
+                Ok(Box::new(DummyInstance {
+                    id: self.id(),
+                    stages: self.stages(),
+                    report: Value::Null,
+                }))
+            }
+        }
+
+        let mut reg = RenderPluginRegistry::new();
+        reg.register(LegacyOceanRenderPlugin).unwrap();
+
+        let mut project = world::fixtures::example();
+        project.game.terrain = Some(world::Terrain {
+            water: world::Water::Dry,
+            ..world::Terrain::default()
+        });
+        assert!(reg.active_plugins(&project).is_empty());
+
+        project.game.terrain.as_mut().unwrap().water = world::Water::Sea;
+        let ids: Vec<_> = reg.active_plugins(&project).into_iter().map(|p| p.id()).collect();
+        assert_eq!(ids, vec!["ocean"]);
+    }
+
+    #[test]
+    fn link_shader_with_core_group0_lighting_validates_and_matches_layout() {
+        let sample_wgsl = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((vid << 1u) & 2u), f32(vid & 2u));
+    let _ray = normalize(camera_ray(uv));
+    return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let uv = pos.xy / max(f.screen.xy, vec2f(1.0));
+    let p = f.eye.xyz + normalize(camera_ray(uv)) * 10.0;
+    let n = vec3f(0.0, 1.0, 0.0);
+    let sun_vis = umbra(p, n, true, pos.xy) * cloud_shadow(p);
+    var lit = sky_light(n) * 0.25 + sunlight() * sun_vis + indirect(p, n) * 0.1;
+    if (f.counts.z > 0u) {
+        let list = lamp_list(p);
+        for (var i = 0u; i < list.count; i++) {
+            let inc = local_light(lamp_at(list, i), p, n, n);
+            lit += inc.radiance * inc.cosine;
+        }
+    }
+    let trans = aerial_transmittance(f.eye.xyz, p, 10.0);
+    let _clip_uv = uv_for(f.clip * vec4f(p, 1.0));
+    return vec4f(lit * trans, 10.0);
+}
+"#;
+        let linked = link_shader(sample_wgsl, true);
+        let module = naga::front::wgsl::parse_str(&linked)
+            .unwrap_or_else(|e| panic!("linked plugin WGSL parse error:\n{}", e.emit_to_string(&linked)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("linked plugin WGSL validation error:\n{}", e.emit_to_string(&linked)));
+
+        // Also validate pipeline creation against create_plugin_frame_bind_group_layout on real wgpu when available.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::task::{Context, Poll, Wake, Waker};
+            struct NoopWake;
+            impl Wake for NoopWake {
+                fn wake(self: Arc<Self>) {}
+            }
+            fn wait<F: std::future::Future>(f: F) -> F::Output {
+                let mut f = std::pin::pin!(f);
+                let waker = Waker::from(Arc::new(NoopWake));
+                let mut cx = Context::from_waker(&waker);
+                loop {
+                    if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                        return v;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            let instance = wgpu::Instance::default();
+            if let Ok(adapter) = wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                && let Ok((device, _queue)) = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let group0_layout = create_plugin_frame_bind_group_layout(&device);
+                let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("plugin group0 test pipeline layout"),
+                    bind_group_layouts: &[Some(&group0_layout)],
+                    immediate_size: 0,
+                });
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("plugin group0 test shader"),
+                    source: wgpu::ShaderSource::Wgsl(linked.into()),
+                });
+                let _pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("plugin group0 test pipeline"),
+                    layout: Some(&pipe_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                assert!(
+                    wait(scope.pop()).is_none(),
+                    "plugin pipeline with core group 0 layout failed wgpu validation"
+                );
+            }
+        }
     }
 }

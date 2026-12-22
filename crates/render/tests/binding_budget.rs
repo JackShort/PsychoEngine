@@ -32,8 +32,6 @@ fn image_formation() -> String {
         include_str!("../src/shaders/global.wgsl"),
         world::extension_gpu::illumination::NATIVE_LOCAL,
         include_str!("../src/shaders/air.wgsl"),
-        world::water::WGSL,
-        include_str!("../src/shaders/water.wgsl"),
         include_str!("../src/shaders/screen.wgsl"),
     ]
     .join("\n")
@@ -133,7 +131,7 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     out.extend(survey("clouds", &clouds()));
     out.extend(survey(
         "emission",
-        &linked_global(&[world::water::WGSL, include_str!("../src/shaders/emission.wgsl")].join("\n")),
+        &linked_global(include_str!("../src/shaders/emission.wgsl")),
     ));
     out.extend(survey("particles", &linked_global(include_str!("../src/shaders/particles.wgsl"))));
     // A scene with a `sceneLight` emitter (shader_source::scene_lit_particles).

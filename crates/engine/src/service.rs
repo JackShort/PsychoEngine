@@ -181,7 +181,7 @@ impl Service{
                 let mut components:Vec<&str>=reference::COMPONENTS.to_vec();
                 let reg=crate::plugin::global_author_registry();
                 components.extend(reg.schemas().names());
-                return Ok(json!({"components":components,"ops":registry::OPS,"schema":world::ENGINE_API}))
+                return Ok(json!({"components":components,"ops":registry::all_ops(),"schema":world::ENGINE_API}))
             },
             "rule.explain"=>return Ok(reference::rule(a.text("rule")?)),
             "project.create"=>return self.create(&a),
@@ -248,7 +248,7 @@ impl Service{
             "qa.playtest"=>runner::qa_playtest(&db,&s,&a),
             "profile.triage"=>runner::profile_triage(&db,&s,&a),
             _ if cmd.effect=="run"=>runner::mutate(&db,&s,op,&a),
-            _ if op.starts_with("run.")||matches!(op,"physics.query"|"navigation.query"|"water.query"|"play.inspect"|"play.actors"|"play.bindings"|"play.why")||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
+            _ if op.starts_with("run.")||matches!(op,"physics.query"|"navigation.query"|"play.inspect"|"play.actors"|"play.bindings"|"play.why")||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
             _ if matches!(cmd.effect,"edit"|"preview")=>{
                 db.edit(&s,op,&a,|p|match op{
                     "ui.set"=>crate::ui::set(p,&a),
@@ -360,7 +360,6 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         "navigation.path"=>runner::path(crate::levels::scope(p,a)?.as_ref(),a),
         _ if op.starts_with("navigation.")=>crate::navigation::authored(p,rev,op,a),
         "terrain.sample"=>runner::terrain(crate::levels::scope(p,a)?.as_ref(),a),
-        "water.sample"|"water.inspect"=>crate::water::authored(p,rev,op,a),
         "audio.inspect"=>crate::audio::inspect(&db.root,p,rev,a),
         "animation.inspect"=>crate::animation::inspect(p,rev,a),
         "npc.policy.inspect"=>crate::npc::policy_inspect(p,rev,a),

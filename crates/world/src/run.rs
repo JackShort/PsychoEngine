@@ -68,7 +68,7 @@ impl Run{
      tiles:&[u8],
      native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  )->Result<Self>{
-     project.validate()?;
+     project.validate_with_plugins(&native_plugins)?;
      native_plugins.validate_enabled(project.game.plugin_configs.keys())?;
      let template=std::sync::Arc::new(project.clone());
      let source=if !tiles.is_empty() && crate::levels::stream::enabled(project){

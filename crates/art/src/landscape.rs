@@ -9,8 +9,7 @@ fn tint(a:u32,b:u32,t:f32)->u32{
     let channel=|k:u32|((((a>>k)&255)as f32*(1.-t)+((b>>k)&255)as f32*t).round()as u32)<<k;
     channel(16)|channel(8)|channel(0)
 }
-fn tile(t:&world::Terrain,level:f32,g:&mut Geometry,x:f32,z:f32,w:f32,n:u32,kind:u32,dice:&mut Dice,id:u32){
-    let water=world::water::Field::new(t,level,None);
+fn tile(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,n:u32,kind:u32,dice:&mut Dice,id:u32){
     let mut m=Mesh::default();m.tag=id;
     let spacing=w/n as f32;
     let grass_color=to_rgb(&t.turf);
@@ -55,8 +54,7 @@ fn tile(t:&world::Terrain,level:f32,g:&mut Geometry,x:f32,z:f32,w:f32,n:u32,kind
     }
     g.add(&m,id,0,kind|FIXED|if kind==BACKDROP{0}else{CAST},0);
 }
-fn vegetation(t:&world::Terrain,level:f32,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32){
-    let water=world::water::Field::new(t,level,None);
+fn vegetation(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32){
     let mut m=Mesh::default();m.tag=id;
     let mut accents=Mesh::default();accents.tag=id;
     for _ in 0..(w*w*density) as usize{
@@ -288,22 +286,23 @@ pub fn valley_instanced(project:&world::Project,compact:bool,models:&mut [crate:
     let mut g=Geometry::default();let env=&project.game.environment;
     let t=project.game.terrain();
     if t.form==world::Landform::Void{return g}
-    if let Some(patch)=&t.cell_patch{return cells::ground(t,patch,env.water_y)}
+    let water=world::plugin::services::static_water_field(project,None);
+    if let Some(patch)=&t.cell_patch{return cells::ground(t,patch,&*water)}
     let mut d=Dice::new(if t.legacy(){env.terrain_seed}else{t.seed});
     for j in -4i32..4{for i in -4i32..4{
         let x=i as f32*16.;let z=j as f32*16.;
-        tile(t,env.water_y,&mut g,x,z,16.,if compact{24}else{32},0,&mut d,1000);
+        tile(t,&*water,&mut g,x,z,16.,if compact{24}else{32},0,&mut d,1000);
         if i>= -3&&i<3&&j>= -3&&j<3{
             if let Some(looks)=&t.surfaces{
-               crate::cover::populate(t,env,compact,&mut g,i,j,looks)
+               crate::cover::populate(t,env,&*water,compact,&mut g,i,j,looks)
             }else if project.assets.contains_key("grass-tuft"){
-               grasses(t,env.water_y,&mut g,x,z,16.,env.vegetation*if compact{1.74}else{3.26},&mut d,1002)
-            }else{vegetation(t,env.water_y,&mut g,x,z,16.,env.vegetation*if compact{1.9}else{3.2},&mut d,1002)}
+               grasses(t,&*water,&mut g,x,z,16.,env.vegetation*if compact{1.74}else{3.26},&mut d,1002)
+            }else{vegetation(t,&*water,&mut g,x,z,16.,env.vegetation*if compact{1.9}else{3.2},&mut d,1002)}
         }
     }}
     for z in -4i32..4{for x in -4i32..4{
        let inside=(-2..2).contains(&x)&&(-2..2).contains(&z);
-       if !inside{tile(t,env.water_y,&mut g,x as f32*32.,z as f32*32.,32.,21,BACKDROP,&mut d,1000)}
+       if !inside{tile(t,&*water,&mut g,x as f32*32.,z as f32*32.,32.,21,BACKDROP,&mut d,1000)}
        if t.legacy()&&!((-1..1).contains(&x)&&(-1..1).contains(&z)){forest(&mut g,x as f32*32.,z as f32*32.,32.,&mut d,1003,env.vegetation,models)}
     }}
     if t.legacy(){outcrops(models,&mut d);mountains(&mut g,&mut d);}g
@@ -380,8 +379,7 @@ pub(crate) fn spray(m:&mut Mesh,base:Vec3,tip:Vec3,side:Vec3,normal:Vec3,uv:[f32
     }
     m.face(i,i+1,i+2,i+3)
 }
-fn grasses(t:&world::Terrain,level:f32,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32){
-    let water=world::water::Field::new(t,level,None);
+fn grasses(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,density:f32,d:&mut Dice,id:u32){
     let mut m=Mesh::default();m.tag=id;
     let mut low=Mesh::default();low.tag=id;
     let shapes:[[f32;4];8]=[

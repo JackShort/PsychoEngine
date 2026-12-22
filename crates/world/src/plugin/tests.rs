@@ -89,6 +89,8 @@ impl services::WaterField for TestOceanState {
             edge: 1.0e6,
             density: 1.0,
             drag: 2.0,
+            is_waterfall: false,
+            kind: 1,
         })
     }
 }
@@ -1271,4 +1273,332 @@ fn schema_fingerprinting_validation_and_typescript_declarations() {
     assert!(dts.contains("query(method: \"sampleHeight\""), "{dts}");
     assert!(dts.contains("command(key: string, method: \"setStorm\""), "{dts}");
     assert!(dts.contains("type TestOceanHullData = { buoyancy: number; label?: string };"), "{dts}");
+}
+
+#[test]
+fn optional_dependencies_is_active_validate_project_and_water_fallback() {
+    use services::WaterField;
+    // 1. Optional dependency orders after dependency when registered, but does not fail when absent.
+    struct OptDepPlugin {
+        id: PluginId,
+        opt_deps: &'static [PluginId],
+    }
+    impl SimPlugin for OptDepPlugin {
+        fn id(&self) -> PluginId {
+            self.id
+        }
+        fn optional_dependencies(&self) -> &'static [PluginId] {
+            self.opt_deps
+        }
+        fn init(&self, _ctx: &InitCtx<'_>) -> Result<Box<dyn PluginState>> {
+            Ok(Box::new(DummyState))
+        }
+    }
+
+    let mut reg_alone = PluginRegistry::new();
+    reg_alone
+        .register(OptDepPlugin {
+            id: "test.opt_ocean",
+            opt_deps: &["test.atmosphere"],
+        })
+        .unwrap();
+    assert_eq!(reg_alone.ids(), &["test.opt_ocean"]);
+    assert!(reg_alone.validate_enabled(["test.opt_ocean"]).is_ok());
+
+    let mut reg_both = PluginRegistry::new();
+    // Register ocean BEFORE atmosphere: optional_dependencies still orders atmosphere first.
+    reg_both
+        .register(OptDepPlugin {
+            id: "test.opt_ocean",
+            opt_deps: &["test.atmosphere"],
+        })
+        .unwrap();
+    reg_both
+        .register(OptDepPlugin {
+            id: "test.atmosphere",
+            opt_deps: &[],
+        })
+        .unwrap();
+    assert_eq!(reg_both.ids(), &["test.atmosphere", "test.opt_ocean"]);
+    // Still validates when only ocean is enabled (atmosphere absent from pluginConfigs).
+    assert!(reg_both.validate_enabled(["test.opt_ocean"]).is_ok());
+
+    // Optional dependency cycle is still rejected and rolled back.
+    let mut reg_cyc = PluginRegistry::new();
+    reg_cyc
+        .register(OptDepPlugin {
+            id: "opt.a",
+            opt_deps: &["opt.b"],
+        })
+        .unwrap();
+    let err = reg_cyc
+        .register(OptDepPlugin {
+            id: "opt.b",
+            opt_deps: &["opt.a"],
+        })
+        .unwrap_err();
+    assert!(err.contains("cyclic"), "got: {err}");
+    assert!(reg_cyc.get("opt.b").is_none());
+
+    // 2. Custom `is_active`, `validate_project`, and `build_static_water_field`.
+    #[derive(Clone)]
+    struct StaticWaterField(f32);
+    impl services::WaterField for StaticWaterField {
+        fn sample(&self, _point: Vec3, _seconds: f32) -> Option<services::WaterSurfaceSample> {
+            Some(services::WaterSurfaceSample {
+                height: self.0,
+                normal: Vec3::Y,
+                density: 1.0,
+                drag: 2.5,
+                kind: 1,
+                ..Default::default()
+            })
+        }
+    }
+    struct LegacyWaterPlugin;
+    impl SimPlugin for LegacyWaterPlugin {
+        fn id(&self) -> PluginId {
+            "test.legacy_water"
+        }
+        fn is_active(&self, project: &Project) -> bool {
+            project.game.plugin_configs.contains_key(self.id())
+                || project.game.terrain().water != crate::Water::Dry
+        }
+        fn validate_project(&self, project: &Project) -> Vec<crate::Issue> {
+            if project.game.environment.water_y > 500.0 {
+                vec![crate::Issue {
+                    rule: "test.water_height".into(),
+                    path: "game.environment.waterY".into(),
+                    message: "waterY too high".into(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        fn build_static_water_field(
+            &self,
+            project: &Project,
+            _physics: Option<&crate::Physics>,
+        ) -> Option<Box<dyn services::WaterField>> {
+            Some(Box::new(StaticWaterField(project.game.environment.water_y + 1.5)))
+        }
+        fn init(&self, ctx: &InitCtx<'_>) -> Result<Box<dyn PluginState>> {
+            assert!(ctx.config.is_null());
+            Ok(Box::new(DummyState))
+        }
+    }
+
+    let mut reg_legacy = PluginRegistry::new();
+    reg_legacy.register(LegacyWaterPlugin).unwrap();
+    let script = "return { step() { return {} } }";
+    let code = cook_rules(script).unwrap();
+
+    // Dry terrain and no plugin_configs -> dormant!
+    let p_dry = base_scripted_project(script);
+    assert!(reg_legacy.build_static_water_field(&p_dry, None).is_none());
+    let run_dry = Run::new_with_plugins(&p_dry, &code, 1, 0, Arc::new(reg_legacy.clone())).unwrap();
+    assert!(run_dry.plugin_state("test.legacy_water").is_none());
+
+    // Sea terrain without plugin_configs -> active with Null config!
+    let mut p_sea = base_scripted_project(script);
+    p_sea.game.terrain.as_mut().unwrap().water = crate::Water::Sea;
+    p_sea.game.environment.water_y = 2.0;
+    let static_field = reg_legacy.build_static_water_field(&p_sea, None).unwrap();
+    assert_eq!(static_field.rest_height(0.0, 0.0), Some(3.5));
+    let run_sea = Run::new_with_plugins(&p_sea, &code, 1, 0, Arc::new(reg_legacy.clone())).unwrap();
+    assert!(run_sea.plugin_state("test.legacy_water").is_some());
+
+    // validate_project issues surfaced by Project::issues_with_plugins & Run::new_with_plugins.
+    let mut p_bad = p_sea.clone();
+    p_bad.game.environment.water_y = 999.0;
+    let issues = p_bad.issues_with_plugins(&reg_legacy);
+    assert!(issues.iter().any(|i| i.rule == "test.water_height"));
+    let err = Run::new_with_plugins(&p_bad, &code, 1, 0, Arc::new(reg_legacy)).err().unwrap();
+    assert!(err.contains("test.water_height"), "got: {err}");
+
+    // 3. TerrainWaterFallback & TerrainWaterRef match legacy Dry, Sea, and River behavior.
+    let dry_t = Terrain {
+        water: crate::Water::Dry,
+        ..Terrain::default()
+    };
+    let dry_fb = services::TerrainWaterFallback {
+        terrain: dry_t.clone(),
+        water_y: 1.0,
+    };
+    assert!(dry_fb.sample(Vec3::ZERO, 0.0).is_none());
+    assert!(dry_fb.rest_height(0.0, 0.0).is_none());
+    assert_eq!(dry_fb.bank(0.0, 0.0), 1000.0);
+    assert_eq!(dry_fb.sand_fraction(0.0, 0.0, 1.0, 0.5), 0.0);
+
+    let sea_t = Terrain {
+        form: crate::Landform::Island,
+        water: crate::Water::Sea,
+        ..Terrain::default()
+    };
+    let sea_fb = services::TerrainWaterFallback {
+        terrain: sea_t.clone(),
+        water_y: -0.5,
+    };
+    let sea_ref = services::TerrainWaterRef {
+        terrain: &sea_t,
+        water_y: -0.5,
+    };
+    let s = sea_fb.sample(Vec3::new(10.0, 0.0, 10.0), 0.0).unwrap();
+    assert_eq!(s.height, -0.5);
+    assert_eq!(s.kind, 1);
+    assert!(!s.is_waterfall);
+    assert_eq!(s.density, 1.0);
+    assert_eq!(s.drag, 2.5);
+    assert_eq!(sea_fb.rest_height(10.0, 10.0), Some(-0.5));
+    assert_eq!(sea_fb.rest_height(10.0, 10.0), sea_ref.rest_height(10.0, 10.0));
+    assert_eq!(sea_fb.bank(10.0, 10.0), sea_t.bank(10.0, 10.0, -0.5));
+    assert_eq!(sea_fb.bank(10.0, 10.0), sea_ref.bank(10.0, 10.0));
+    assert!(sea_fb.sand_fraction(10.0, 10.0, -0.3, 0.5) > 0.0);
+    assert_eq!(
+        sea_fb.sand_fraction(10.0, 10.0, -0.3, 0.5),
+        sea_ref.sand_fraction(10.0, 10.0, -0.3, 0.5)
+    );
+
+    let valley_t = Terrain::valley();
+    let river_fb = services::TerrainWaterFallback {
+        terrain: valley_t.clone(),
+        water_y: -1.1,
+    };
+    let river_ref = services::TerrainWaterRef {
+        terrain: &valley_t,
+        water_y: -1.1,
+    };
+    let rx = crate::terrain::stream(0.0);
+    let rs = river_fb.sample(Vec3::new(rx, 0.0, 0.0), 0.0).unwrap();
+    assert_eq!(rs.kind, 3);
+    assert_eq!(rs.height, -1.1);
+    assert!(river_fb.sample(Vec3::new(0.0, 0.0, 0.0), 0.0).is_none());
+    assert_eq!(river_fb.rest_height(rx, 0.0), Some(-1.1));
+    assert_eq!(river_fb.rest_height(0.0, 0.0), None);
+    assert_eq!(river_fb.bank(rx, 0.0), valley_t.bank(rx, 0.0, -1.1));
+    assert_eq!(river_fb.bank(rx, 0.0), river_ref.bank(rx, 0.0));
+    assert_eq!(river_fb.sand_fraction(rx, 0.0, -1.0, 0.5), 0.0);
+    assert_eq!(river_ref.sand_fraction(rx, 0.0, -1.0, 0.5), 0.0);
+
+    // static_water_field falls back cleanly to TerrainWaterFallback when no ocean plugin is registered globally.
+    let fallback_field = services::static_water_field(&p_sea, None);
+    assert_eq!(fallback_field.rest_height(0.0, 0.0), Some(2.0));
+}
+
+#[test]
+fn water_field_waterfall_applies_drag_without_buoyancy_and_script_query_shape() {
+    use services::{WaterField, WaterSurfaceSample};
+
+    struct WaterfallField;
+    impl WaterField for WaterfallField {
+        fn sample(&self, point: Vec3, _seconds: f32) -> Option<WaterSurfaceSample> {
+            (point.y <= 5.0 && point.y >= 0.0).then_some(WaterSurfaceSample {
+                height: 5.0,
+                normal: Vec3::Z,
+                velocity: Vec3::new(1.5, -4.0, 0.0),
+                foam: 0.75,
+                wake: 0.0,
+                edge: 1.0,
+                density: 1.0,
+                drag: 3.0,
+                is_waterfall: true,
+                kind: 4,
+            })
+        }
+        fn waterfall(
+            &self,
+            point: Vec3,
+            _owner: Option<&str>,
+            _deck_pose: Option<&dyn Fn(&str) -> Option<(Vec3, glam::Quat)>>,
+        ) -> Option<WaterSurfaceSample> {
+            self.sample(point, 0.0)
+        }
+    }
+
+    let terrain = Terrain {
+        form: crate::Landform::Void,
+        ..Terrain::default()
+    };
+    let mut phys = crate::Physics::new(Default::default()).unwrap();
+    phys.insert(
+        "drop",
+        &Body {
+            kind: BodyKind::Dynamic,
+            shape: Shape::Sphere { radius: 0.5 },
+            buoyancy: 3.0,
+            can_sleep: false,
+            ..Default::default()
+        },
+        [0.0, 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    for tick in 1..=10 {
+        phys.step_at_with_water(&terrain, -10.0, tick, Some(&WaterfallField))
+            .unwrap();
+    }
+    let pose = phys.pose("drop").unwrap();
+    assert!(
+        pose.velocity[1] < -1.0,
+        "waterfall must not apply upward buoyancy, got vy={}",
+        pose.velocity[1]
+    );
+    assert!(
+        pose.velocity[0] > 0.2,
+        "waterfall must impart horizontal flow drag, got vx={}",
+        pose.velocity[0]
+    );
+
+    // Script {type:"water", point} query returns exact JSON contract and validates coordinates.
+    let mut reg = PluginRegistry::new();
+    reg.register(TestOceanPlugin::new()).unwrap();
+    let script = r#"
+        return {
+            step(f) {
+                return {
+                    state: f.hits.bay ? { probe: f.hits.bay } : {},
+                    queries: { bay: { type: "water", point: [0, 3, 0] } }
+                }
+            }
+        }
+    "#;
+    let mut p = base_scripted_project(script);
+    p.game.plugin_configs.insert(
+        "test.ocean".into(),
+        json!({ "baseHeight": 5.0, "waveAmp": 0.0, "currentX": 1.25 }),
+    );
+    let code = cook_rules(script).unwrap();
+    let mut run = Run::new_with_plugins(&p, &code, 7, 0, Arc::new(reg)).unwrap();
+    run.advance(2).unwrap();
+    let probe = &run.state.play.as_ref().unwrap().state["probe"];
+    for key in [
+        "height",
+        "normal",
+        "velocity",
+        "depth",
+        "waterDepth",
+        "foam",
+        "wake",
+        "edge",
+        "kind",
+        "submerged",
+        "seconds",
+    ] {
+        assert!(probe.get(key).is_some(), "missing water query field {key}: {probe}");
+    }
+    assert_eq!(probe["submerged"], json!(true));
+    assert_eq!(probe["kind"], json!("ocean"));
+    assert!((probe["height"].as_f64().unwrap() - 5.0).abs() < 1e-4);
+    assert!((probe["depth"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+    assert!((probe["velocity"][0].as_f64().unwrap() - 1.25).abs() < 1e-4);
+
+    // Out-of-range point is rejected cleanly without mutating state.
+    let bad_script = r#"return { step() { return { queries: { bad: { type: "water", point: [0, 0, 10001] } } } } }"#;
+    let p_bad = base_scripted_project(bad_script);
+    let bad_code = cook_rules(bad_script).unwrap();
+    let mut bad_run = Run::new_with_plugins(&p_bad, &bad_code, 1, 0, Arc::new(PluginRegistry::new())).unwrap();
+    let before = bad_run.state.digest();
+    let err = bad_run.step().unwrap_err();
+    assert!(err.contains("water"), "expected water validation error, got: {err}");
+    assert_eq!(before, bad_run.state.digest());
 }

@@ -884,8 +884,7 @@ pub(super) fn step(
     end_tick: u32,
     moves: &BTreeMap<String, Movement>,
     wheels: &wheel::WheelPlan,
-    provider: Option<crate::plugins::simulation::providers::Water<'_>>,
-    native_water: Option<&dyn crate::plugin::services::WaterField>,
+    water: Option<&dyn crate::plugin::services::WaterField>,
 ) -> Result<()> {
     let config = &world.config;
     if config.plane.is_none() {
@@ -985,24 +984,30 @@ pub(super) fn step(
             .collect(),
         patches: vec![],
     };
-    let mut water = if config.plane.is_none()
-        && (terrain.hydrology.is_some() || provider.is_some() || native_water.is_some())
-    {
-        if let Some(config) = &terrain.hydrology {
-            config.validate()?;
-        }
-        Some(crate::water::Field::new(terrain, water_y, None))
-    } else {
-        None
-    };
-    let mut kick = |bodies: &mut [Rigid], index: u8| -> Result<()> {
+    let water = if config.plane.is_none() { water } else { None };
+    let kick = |bodies: &mut [Rigid], index: u8| -> Result<()> {
         let dt = 0.5 * scene.dt;
         let frame_kin: Option<Vec<(V, Q, V, V)>> = bodies
             .iter()
             .any(|r| r.frame.is_some())
             .then(|| bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect());
-        if let Some(field) = &mut water {
-            fluid::follow(field, &bodies[..world.bodies.len()]);
+        if let Some(field) = water {
+            let poses: Vec<(&str, glam::Vec3, glam::Quat)> = bodies[..world.bodies.len()]
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| {
+                    (
+                        r.id,
+                        glam::Vec3::from_array(arr(r.origin())),
+                        glam::Quat::from_array(r.q.to_array().map(|x| x as f32)),
+                    )
+                })
+                .collect();
+            let deck_pose = |id: &str| -> Option<(glam::Vec3, glam::Quat)> {
+                let idx = poses.binary_search_by_key(&id, |&(bid, _, _)| bid).ok()?;
+                let (_, pos, rot) = poses[idx];
+                Some((pos, rot))
+            };
             let seconds = ((f64::from(end_tick - 1)
                 + f64::from(index) / f64::from(config.substeps))
                 / f64::from(crate::HZ)) as f32;
@@ -1011,7 +1016,7 @@ pub(super) fn step(
                     let (fp, fq, fv, fw) = kin[fi];
                     r.kick_in_frame(gravity, fp, fq, fv, fw, dt)?;
                 } else if r.enabled && r.dynamic() && r.body.buoyancy > 0. {
-                    r.water_kick(gravity, field, provider, native_water, seconds, dt)?;
+                    r.water_kick(gravity, terrain, field, &deck_pose, seconds, dt)?;
                 } else {
                     r.kick(gravity, terrain, f64::from(water_y), dt)?;
                 }
@@ -1113,6 +1118,6 @@ pub(super) fn step(
     world.events = events;
     world.joint_impulses = joint_impulses;
     world.callbacks_consumed = false;
-    world.water_tick = terrain.hydrology.as_ref().map(|_| end_tick);
+    world.water_tick = water.map(|_| end_tick);
     Ok(())
 }

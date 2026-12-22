@@ -307,8 +307,7 @@ fn keep_output_from_workers(){
 /// Register all compiled-in Tier 1 plugins (`SimPlugin`, `AuthorPlugin`, etc.)
 /// once at CLI startup before command discovery or dispatch.
 fn register_plugins(){
-    // Compiled plugin crates (e.g., Phase 2 `pe-ocean`) register their
-    // `world::plugin::SimPlugin` and `engine::plugin::AuthorPlugin` here.
+    pe_ocean::register_all();
 }
 
 fn main(){

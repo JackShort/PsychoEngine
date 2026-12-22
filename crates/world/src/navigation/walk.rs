@@ -386,10 +386,22 @@ impl crate::Arcade {
             .map_err(Clone::clone)?
             .as_ref()
             .ok_or("route queries need play.navigation")?;
+        let native_water = stage.native_plugins.iter().find_map(|plugin| {
+            let state = self.native_states.get_raw(plugin.id())?;
+            plugin.water_field(state)
+        });
         self.navigation
             .as_mut()
             .ok_or("navigation state unavailable")?
-            .query(mesh, &stage.terrain, &self.physics, tick, query, &Frame::of(stage))
+            .query_with_water(
+                mesh,
+                &stage.terrain,
+                &self.physics,
+                tick,
+                query,
+                &Frame::of(stage),
+                native_water,
+            )
     }
     pub(crate) fn navigate(
         &mut self,
@@ -403,10 +415,22 @@ impl crate::Arcade {
             .map_err(Clone::clone)?
             .as_ref()
             .ok_or("navigate needs play.navigation")?;
+        let native_water = stage.native_plugins.iter().find_map(|plugin| {
+            let state = self.native_states.get_raw(plugin.id())?;
+            plugin.water_field(state)
+        });
         self.navigation
             .as_mut()
             .ok_or("navigation state unavailable")?
-            .travel(mesh, &stage.terrain, &self.physics, tick, goals, &Frame::of(stage))
+            .travel_with_water(
+                mesh,
+                &stage.terrain,
+                &self.physics,
+                tick,
+                goals,
+                &Frame::of(stage),
+                native_water,
+            )
     }
     /// The level's walk mesh with any runtime rebake applied.
     pub fn walk_mesh<'a>(&'a self, stage: &'a crate::Stage) -> Option<&'a Mesh> {

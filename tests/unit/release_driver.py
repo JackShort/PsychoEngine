@@ -430,7 +430,7 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
                 d.update_official_pin_text(catalog_src, bad_commit, bad_sha)
 
     def test_plugin_id_validation_and_release_detection(self):
-        self.assertTrue(d.validate_plugin_id("ocean").is_file())
+        self.assertTrue(d.validate_plugin_id("atmosphere").is_file())
         with self.assertRaisesRegex(ValueError, "Unknown plugin ID"):
             d.validate_plugin_id("definitely-missing-plugin")
 

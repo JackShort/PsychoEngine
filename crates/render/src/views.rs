@@ -162,8 +162,6 @@ impl Renderer{
     pub(super) fn follow(&mut self,game:&Game,camera:&Camera,lenses:&[Lens],shared:Shared,display:&w::TextureView,
                          mut commands:w::CommandEncoder)->JsResult<w::CommandEncoder>{
         let mut subs=std::mem::take(&mut self.subs);
-        let t=game.project.game.terrain();
-        let env=&game.project.game.environment;
         let alpha=camera.alpha.clamp(0.,1.);
         let mut outcome=Ok(());
         for (n,(sub,lens)) in subs.iter_mut().zip(&lenses[1..]).enumerate(){
@@ -220,10 +218,6 @@ impl Renderer{
             }else{
                 sub.viewmodel_clip=None;
                 sub.viewmodel_active=false;
-            }
-            if t.hydrology.is_some(){
-                let coefficients=world::water::pack(t,env.water_y,game.run.state.play.as_ref().map(|g|&g.physics),camera.seconds,lens.eye);
-                self.queue.write_buffer(&r.hydrology,0,bytemuck::cast_slice(&coefficients));
             }
             let mut journal=Journal::default();
             self.enter(sub,&mut f);

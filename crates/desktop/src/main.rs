@@ -719,6 +719,7 @@ impl ApplicationHandler for Host {
 }
 
 fn run() -> Res<()> {
+    register_plugins();
     let Some(cli) = arguments()? else {
         return Ok(());
     };
@@ -752,8 +753,7 @@ fn run() -> Res<()> {
 /// Register all statically compiled first-party plugins (`SimPlugin` and `RenderPlugin`)
 /// for the native desktop player target.
 fn register_plugins() {
-    // Compiled first-party plugins register their SimPlugin + RenderPlugin pairs here
-    // (e.g. `pe_ocean::register()` starting in Phase 2).
+    pe_ocean::register_all();
 }
 
 fn main() -> ExitCode {

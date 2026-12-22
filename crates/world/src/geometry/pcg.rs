@@ -251,9 +251,8 @@ impl PcgGraph {
         }
         let terrain = project.game.terrain();
         terrain.validate()?;
-        let water_y = project.game.environment.water_y;
         let physics = space.map(|s| &s.physics);
-        let water = crate::water::Field::new(terrain, water_y, physics);
+        let water = crate::plugin::services::static_water_field(project, physics);
 
         let mut streams: BTreeMap<String, Vec<PcgPoint>> = BTreeMap::new();
         let mut seen = BTreeSet::new();

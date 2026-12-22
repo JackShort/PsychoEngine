@@ -517,6 +517,7 @@ fn generate(p:&mut Project,op:&Value)->Result<Value>{
     let mut next=BTreeMap::new();let mut pending=BTreeSet::new();let mut suppressed=vec![];let mut updated=0;
     let mut tags:Vec<String>=spec.get("tags").map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
     tags.push(layer.into());
+    let water_field=spec.flag("clearRoads").then(||world::plugin::services::static_water_field(p,None));
     for i in 0..count{
         let stable=format!("{layer}--{i}");
         let key=world::mix(seed.wrapping_add(i.wrapping_mul(73856093)));
@@ -524,7 +525,7 @@ fn generate(p:&mut Project,op:&Value)->Result<Value>{
         let mut v=template.clone();
         let x=x0+u(1)*(x1-x0);let z=z0+u(2)*(z1-z0);
         let t=p.game.terrain();
-        if spec.flag("clearRoads")&&(t.road(x,z)<1.16||t.bank(x,z,p.game.environment.water_y)<0.1){continue}
+        if spec.flag("clearRoads")&&(t.road(x,z)<1.16||water_field.as_ref().is_some_and(|w|w.bank(x,z)<0.1)){continue}
         v.transform=Transform::at(x,0.,z).with_yaw(u(3)*std::f32::consts::TAU);
         v.transform.scale=[range[0]+u(4)*(range[1]-range[0]);3];
         if let Some(prop)=v.prop.as_mut(){prop.variant=key%100;}
@@ -693,23 +694,24 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
         _ if key.starts_with("audio.")=>return crate::audio::edit(p,key,op),
         _ if key.starts_with("animation.")=>return crate::animation::edit(p,key,op),
         _ if key.starts_with("npc.")=>return crate::npc::edit(p,key,op),
-        _ if key.starts_with("water.")=>{
-            let mut result=crate::water::edit(p,key,op)?;
-            if let Some(previous)=terrain_before{result["geometry"]=crate::geometry::terrain_after(p,key,op,previous)?}
-            return Ok(result)
-        }
         _ if key.starts_with("level.")=>return crate::levels::edit(p,key,op),
         _ if key.starts_with("plugin.")=>return crate::plugins::edit(p,key,op),
         _ if key.starts_with("geometry.")=>return crate::geometry::edit(p,key,op),
         "material.set"|"material.instance"|"material.function"|"material.remove"=>return crate::materials::edit(p,key,op),
         "asset.remove"=>ensure!(p.assets.remove(op.text("id")?).is_some(),"unknown asset"),
-        _=>bail!("unknown operation {key}")
+        _=>{
+            if let Some(res)=crate::plugin::global_author_registry().apply_patch_op(key,op,p){
+                res?;
+            }else{
+                bail!("unknown operation {key}")
+            }
+        }
     }
     if let Some(previous)=terrain_before{return crate::geometry::terrain_after(p,key,op,previous)}
     Ok(json!({"op":key}))
 }
 pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
-    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("water.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("npc.")||op.starts_with("geometry.")||op.starts_with("plugin.")||op.starts_with("level.")||matches!(op,"material.set"|"material.instance"|"material.function"|"material.remove")||op=="prefab.instantiate"||op=="prefab.define"||op=="prefab.pool"||op=="scene.generate"{
+    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("npc.")||op.starts_with("geometry.")||op.starts_with("plugin.")||op.starts_with("level.")||matches!(op,"material.set"|"material.instance"|"material.function"|"material.remove")||op=="prefab.instantiate"||op=="prefab.define"||op=="prefab.pool"||op=="scene.generate"||crate::plugin::global_author_registry().command(op).is_some(){
         let mut v=args.clone();v["op"]=if op=="scene.generate"{json!("scatter")}else{json!(op)};
         return apply(p,&v)
     }

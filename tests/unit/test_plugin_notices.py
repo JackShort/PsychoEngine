@@ -59,7 +59,7 @@ class Release(unittest.TestCase):
         inventory = json.loads(pn.read(args.licenses, "manifest.json"))
         crates = {(x["name"], x["version"]): x for x in inventory["packages"]}
         self.assertIs(self.report["staged"], True)
-        self.assertEqual(len(self.report["packages"]), 14)
+        self.assertEqual(len(self.report["packages"]), 13)
         wasm, wat, cooks = 0, 0, set()
         for row in self.report["packages"]:
             raw = pn.read(args.registry, row["archive"])
@@ -86,7 +86,7 @@ class Release(unittest.TestCase):
                     self.assertIn(pkg["checksum"].encode(), data)
                     for name in crates[key]["notices"]:
                         self.assertIn(pn.read(args.licenses, name), data)
-        self.assertEqual((wasm, wat, len(cooks)), (22, 2, 33))
+        self.assertEqual((wasm, wat, len(cooks)), (20, 2, 33))
 
     def test_rust_source_projection(self):
         raw = pn.read(args.licenses, pn.LIBRARY)

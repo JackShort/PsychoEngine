@@ -3,9 +3,12 @@
 use super::*;
 use world::levels::window::Patch;
 
-pub(super) fn ground(t: &world::Terrain, patch: &Patch, level: f32) -> Geometry {
+pub(super) fn ground(
+    t: &world::Terrain,
+    patch: &Patch,
+    water: &dyn world::plugin::services::WaterField,
+) -> Geometry {
     let mut geometry = Geometry::default();
-    let water = world::water::Field::new(t, level, None);
     let half = patch.segments as i32 * 3 / 2;
     let edge = patch.segments.min(16);
     for row in (-half..half).step_by(edge as usize) {

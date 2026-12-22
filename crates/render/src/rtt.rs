@@ -343,7 +343,6 @@ impl RttSlot {
                         buf(26, &r.transport.buffers[probe]),
                         tex(22, sky_refl),
                         sample(23, &p.tile),
-                        buf(27, &r.hydrology),
                         buf(28, &r.transport.lights),
                         buf(29, &r.transport.cluster_words),
                         buf(13, &r.transport.acceleration),
@@ -849,8 +848,6 @@ impl Renderer {
         journal: &mut Journal,
     ) -> u32 {
         let mut populated_mask = self.rtt_populated_mask();
-        let t = game.project.game.terrain();
-        let env = &game.project.game.environment;
         for plan in plans {
             let mut slot = self.rtt_slots[plan.slot]
                 .take()
@@ -959,17 +956,20 @@ impl Renderer {
                 }
                 r.world.rewind(&self.queue);
                 self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
-                if t.hydrology.is_some() && !self.extensions.replaces_water {
-                    let coefficients = world::water::pack(
-                        t,
-                        env.water_y,
-                        game.run.state.play.as_ref().map(|g| &g.physics),
-                        camera.seconds,
-                        plan.state.eye,
-                    );
-                    self.queue
-                        .write_buffer(&r.hydrology, 0, bytemuck::cast_slice(&coefficients));
-                }
+            }
+            if !self.native_plugins.is_empty() {
+                self.prepare_native_plugins_for_frame(
+                    game,
+                    &f,
+                    slot.dims,
+                    camera.seconds,
+                    0.0,
+                    game.run.state.tick,
+                    alpha,
+                    false,
+                    false,
+                    false,
+                );
             }
             let mut e = self
                 .device
@@ -992,7 +992,7 @@ impl Renderer {
     }
 
     fn record_rtt_slot(
-        &self,
+        &mut self,
         e: &mut w::CommandEncoder,
         slot: &RttSlot,
         f: &Frame,
@@ -1259,6 +1259,48 @@ impl Renderer {
                 pass.draw(0..6, 0..sprites);
             }
         }
+        encode_native_plugins(
+            &mut self.native_plugins,
+            crate::plugin::RenderStage::SkyAndAtmosphere,
+            e,
+            &self.device,
+            &self.queue,
+            p,
+            r,
+            &slot.depth,
+            &slot.motion,
+            &slot.water,
+            &b.plugin_frame[probe_idx],
+            None,
+        );
+        encode_native_plugins(
+            &mut self.native_plugins,
+            crate::plugin::RenderStage::Water,
+            e,
+            &self.device,
+            &self.queue,
+            p,
+            r,
+            &slot.depth,
+            &slot.motion,
+            &slot.water,
+            &b.plugin_frame[probe_idx],
+            None,
+        );
+        encode_native_plugins(
+            &mut self.native_plugins,
+            crate::plugin::RenderStage::Translucent,
+            e,
+            &self.device,
+            &self.queue,
+            p,
+            r,
+            &slot.depth,
+            &slot.motion,
+            &slot.water,
+            &b.plugin_frame[probe_idx],
+            None,
+        );
         if let (Some(history), Some(taa), Some(blit_taa)) =
             (&slot.history, &slot.taa, &slot.blit_taa)
         {

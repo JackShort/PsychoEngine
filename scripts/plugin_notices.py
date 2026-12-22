@@ -26,7 +26,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "THIRD-PARTY-NOTICES.txt"
-SHARED = set("atmosphere character-animation cloth crowds destruction fluids ocean vegetation vehicles".split())
+SHARED = set("atmosphere character-animation cloth crowds destruction fluids vegetation vehicles".split())
 RUST = SHARED | {"audio", "vfx"}
 PLUGINS = RUST | {"capacitor", "phase", "rhythm"}
 MIB = 1024 * 1024

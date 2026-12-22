@@ -21,7 +21,6 @@ pub mod plugins;
 mod native_extensions;
 pub mod packages;
 pub mod levels;
-pub mod water;
 pub mod animation;
 pub mod audio;
 pub mod npc;

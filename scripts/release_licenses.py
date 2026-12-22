@@ -18,7 +18,19 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 WEB = "wasm32-unknown-unknown"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-WORKSPACE = {"pe", "pe-macros", "engine", "player", "render", "interface", "world", "art", "desktop"}
+WORKSPACE_MANIFESTS = {
+    "engine": "crates/engine/Cargo.toml",
+    "pe": "crates/pe/Cargo.toml",
+    "player": "crates/player/Cargo.toml",
+    "interface": "crates/interface/Cargo.toml",
+    "world": "crates/world/Cargo.toml",
+    "art": "crates/art/Cargo.toml",
+    "render": "crates/render/Cargo.toml",
+    "desktop": "crates/desktop/Cargo.toml",
+    "pe-macros": "crates/pe-macros/Cargo.toml",
+    "pe-ocean": "plugins/ocean/Cargo.toml",
+}
+WORKSPACE = set(WORKSPACE_MANIFESTS)
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"
 PIN = REVIEW + "_SHA256"
 PLATFORMS = {
@@ -119,8 +131,9 @@ def graph(root, env, target, lock):
                 record = lock.get(key)
                 require(record and record.get("source") == pkg["source"], "Cargo.lock source mismatch")
                 if pkg["source"] is None:
-                    require(key[0] in WORKSPACE and pkg["id"] in meta["workspace_members"]
-                            and Path(pkg["manifest_path"]).resolve() == (root / "crates" / key[0] / "Cargo.toml").resolve(),
+                    require(key[0] in WORKSPACE_MANIFESTS and pkg["id"] in meta["workspace_members"]
+                            and Path(pkg["manifest_path"]).resolve() == (root / WORKSPACE_MANIFESTS[key[0]]).resolve()
+                            and pkg.get("license") == "MIT",
                             "unreviewed local dependency")
                     continue
                 require(pkg["source"] == REGISTRY and re.fullmatch(r"[0-9a-f]{64}", record.get("checksum", "")),

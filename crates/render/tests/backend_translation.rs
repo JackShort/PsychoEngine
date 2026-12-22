@@ -31,7 +31,6 @@ fn modules() -> Vec<Module> {
     for file in ["visibility", "refinement", "vis_raster", "probes", "main", "screen", "clouds", "particles", "emission", "survey"] {
         let src = match file {
             "screen" => shader_source::image_formation(),
-            "emission" => [world::water::WGSL, &shader(file)].join("\n"),
             _ => shader(file),
         };
         list.push(module(file, shader_source::link(&src, matches!(file, "main" | "probes"))));

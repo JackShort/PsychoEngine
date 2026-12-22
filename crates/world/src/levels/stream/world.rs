@@ -219,7 +219,6 @@ impl World {
         let mut result = self.source(origin).map_or_else(|| base.clone(), |(_, t)| t.clone());
         result.paths.clear();
         result.surfaces = None;
-        result.hydrology = None;
         result.water = crate::Water::Dry;
         let label = self.name(origin);
         self.tiles.patch(

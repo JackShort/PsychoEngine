@@ -7,8 +7,7 @@ pub use render::*;
 ///
 /// Safe to call multiple times; global plugin registries are idempotent by `PluginId`.
 pub fn register_plugins() {
-    // Compiled first-party plugins register their SimPlugin + RenderPlugin pairs here
-    // (e.g. `pe_ocean::register()` starting in Phase 2).
+    pe_ocean::register_all();
 }
 
 /// Register all statically compiled first-party plugins for the browser target.

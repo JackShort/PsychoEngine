@@ -143,9 +143,9 @@ impl Renderer {
                 plan.next_rtt,
                 p.held().union(crate::surfaces::opening(&self.steady.world.manifest, project)),
             );
-            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
+            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady, self.water_records_buffer());
         } else if traced_grown {
-            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady);
+            self.bind = SteadyBindings::new(&self.device, &self.program, &self.steady, self.water_records_buffer());
         } else if let Some(bind) = staged_bind {
             self.bind = bind;
         }
@@ -244,6 +244,7 @@ impl Renderer {
             &self.steady,
             materials.as_ref().unwrap_or(&self.steady.materials),
             visuals.as_ref(),
+            self.water_records_buffer(),
         );
         Ok((visuals, materials, bindings))
     }
@@ -421,6 +422,7 @@ impl Renderer {
                     &self.steady,
                     &materials,
                     self.steady.world.visuals.as_ref(),
+                    self.water_records_buffer(),
                 );
                 Ok((materials, bindings))
             })();
@@ -435,7 +437,6 @@ impl Renderer {
             }
             Some((materials, bindings))
         };
-
         let old_bytes = self.steady.materials.bytes;
         let textures_reused = staged.is_none();
         let staged_bind = if let Some((materials, bindings)) = staged {
@@ -525,7 +526,7 @@ impl Renderer {
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
-        let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, extensions::Runtime), String> {
+        let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, extensions::Runtime, Vec<Box<dyn crate::plugin::RenderPluginInstance>>), String> {
             check_manifest(&manifest, game.project.budgets().is_native())?;
             let d = &self.device;
             let q = &self.queue;
@@ -548,12 +549,13 @@ impl Renderer {
                 &manifest.materials,
             );
             let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets)?;
-            let mut transport = Transport::new(
+            let mut transport = Transport::new_with_water(
                 d,
                 &world.manifest,
                 self.compact,
                 game.project.game.terrain(),
                 &game.project.game.environment,
+                Some(world::plugin::services::static_water_field(&game.project, None)),
                 world.trace(crate::lighting::TRACE_BASE),
             );
             if !coarse.is_empty() {
@@ -580,24 +582,38 @@ impl Renderer {
                 world,
                 shadow: self.steady.shadow.clone(),
                 uniform: self.steady.uniform.clone(),
-                hydrology: self.steady.hydrology.clone(),
                 exposure: self.steady.exposure.clone(),
                 noise: self.steady.noise.clone(),
             };
-            let bind = SteadyBindings::new(d, p, &steady);
+            let gpu_ctx = crate::plugin::GpuCtx {
+                device: d,
+                queue: q,
+                hdr_format: HDR,
+                depth_format: DEPTH,
+                extent: [t.color.width, t.color.height],
+                frame_bind_group_layout: &p.plugin_frame_layout,
+            };
+            let native_plugins = crate::plugin::global_render_registry()
+                .instantiate_active(&gpu_ctx, &game.project)?;
+            let bind = SteadyBindings::new(
+                d,
+                p,
+                &steady,
+                Renderer::resolve_water_records(&native_plugins, &self.water_records_fallback),
+            );
             let u = &steady.uniform;
             let s = &steady.world;
             let select = p.select.bind(d, u, s, &t.hiz.view);
             let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
             let extensions = extensions::Runtime::new(d, q, &game.project, t, p, &steady)?;
-            Ok((steady, bind, select, dust, extensions))
+            Ok((steady, bind, select, dust, extensions, native_plugins))
         })();
         let validation_error = validation.pop().await;
         let memory_error = memory.pop().await;
         if let Some(error) = validation_error.or(memory_error) {
             return Err(err(error));
         }
-        let (steady, bind, select, dust, extensions) = staged.map_err(err)?;
+        let (steady, bind, select, dust, extensions, native_plugins) = staged.map_err(err)?;
         if game.tick() != expected_tick {
             return Err(err("Game moved beyond the requested scene replacement boundary"));
         }
@@ -607,6 +623,7 @@ impl Renderer {
         self.steady = steady;
         self.rtt_slots = Default::default();
         self.extensions = extensions;
+        self.native_plugins = native_plugins;
         let outcome = self.reconcile_surface_programs(
             &game.project,
             Some(bind),

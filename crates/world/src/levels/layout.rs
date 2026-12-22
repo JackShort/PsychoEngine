@@ -312,16 +312,21 @@ impl Config {
                         .map_err(|e| format!("{name}.terrain: {e}"))?
                 }
             }
-            if let Some(water) = &d
-                .terrain
-                .as_ref()
-                .unwrap_or_else(|| p.game.terrain())
-                .hydrology
+            if let Some(dry) = p
+                .game
+                .plugin_configs
+                .get("ocean")
+                .and_then(|v| v.get("dry"))
+                .and_then(Value::as_array)
             {
-                water.validate_owners(p)?;
-                for id in water.dry.iter().filter_map(|d| d.follow.as_deref()) {
-                    if !layout.includes(id, name) {
-                        return Err(format!("{name}: dry deck body {id} is unloaded"));
+                for deck in dry {
+                    if let Some(id) = deck.get("follow").and_then(Value::as_str) {
+                        if !p.by_id(id).is_some_and(|e| e.components.body.is_some()) {
+                            return Err(format!("hydrology deck requires Body {id}"));
+                        }
+                        if !layout.includes(id, name) {
+                            return Err(format!("{name}: dry deck body {id} is unloaded"));
+                        }
                     }
                 }
             }

@@ -1350,7 +1350,6 @@ fn compose_lightning_stays_behind_walls_water_and_clouds() {
     let zero_storage = |n: usize| empty(&d, "zero storage", w::BufferUsages::STORAGE, n);
     let zero_uniform = |n: usize| empty(&d, "zero uniform", w::BufferUsages::UNIFORM, n);
     let probes = zero_storage(256);
-    let hydrology = zero_storage(world::water::GPU_BYTES as usize);
     let lights = zero_storage(256);
     let clusters = zero_storage(256);
     let nodes = zero_storage(256);
@@ -1415,7 +1414,6 @@ fn compose_lightning_stays_behind_walls_water_and_clouds() {
                 buf(26, &probes),
                 tex(22, &sky_view),
                 sample(23, &clamp_sampler),
-                buf(27, &hydrology),
                 buf(28, &lights),
                 buf(29, &clusters),
                 buf(13, &nodes),

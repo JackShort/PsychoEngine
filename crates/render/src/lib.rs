@@ -46,6 +46,7 @@ pub fn prepare_background(data:&[u8])->JsResult<Vec<u8>>{art::backdrop::decode(d
 pub mod input;
 /// Native compiled render plugin contracts and registry.
 pub mod plugin;
+pub use plugin::link_shader;
 mod instances;
 mod refinement;
 mod visbuffer;

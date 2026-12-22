@@ -80,7 +80,7 @@ pub fn invalidated(a:&Project,b:&Project)->Result<Value>{
     for row in diff(a,b)?{
         let path=row["path"].as_str().unwrap();
         if path.starts_with("/routes/"){affected.insert("test");continue}
-        if path.starts_with("/game/environment/"){affected.extend(["landscape","light","history"]);}
+        if path.starts_with("/game/environment/")||path.starts_with("/game/pluginConfigs/ocean"){affected.extend(["landscape","light","history"]);}
         if path.contains("/Light/")||path.ends_with("/Light"){affected.extend(["light","history"]);}
         else if path.starts_with("/scene/")||path.starts_with("/assets/"){affected.extend(["geometry","light","history"]);}
         if path.starts_with("/materials/")||path.starts_with("/materialInstances/")||path.starts_with("/materialFunctions/"){

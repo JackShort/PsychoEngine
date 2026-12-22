@@ -276,11 +276,12 @@ pub struct Transport{
  pub hot:Vec<Vec4>,pub history:u32,pub pending:Vec<u32>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
  pub old_center:Vec4,pub tile_origin:[f32;2],pub coarse_origin:[f32;2],pub terrain_origin:[f32;2],pub bytes:usize,
  pub reflection_map:Image,pub reflection_write:w::TextureView,all_probes:Vec<world::reflections::ReflectionProbe>,probes:Vec<world::reflections::ReflectionProbe>,active_probe_indices:Vec<usize>,probe_capacity:usize,probe_cursor:u32,probe_initialized:bool,pub reflection_rays:u32,
+ water_field:Option<Box<dyn world::plugin::services::WaterField>>,
  /// The traced rows as ray-query structures, where the device traces in hardware.
  #[cfg(not(target_arch="wasm32"))]pub hardware:Option<crate::ray_query::Scene>,
 }
 fn dim(w:u32,h:u32)->[u32;4]{[w,h,w,w*h*w]}
-fn sample_terrain(t:&world::Terrain,water_y:f32,ox:f32,oz:f32)->Vec<f32>{
+fn sample_terrain(t:&world::Terrain,water_y:f32,water_field:Option<&dyn world::plugin::services::WaterField>,ox:f32,oz:f32)->Vec<f32>{
    let mut terrain=Vec::with_capacity(if t.surfaces.is_some(){2*129*129}else{129*129});
    for z in -64..=64{for x in -64..=64{
        terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(ox+x as f32,oz+z as f32)});
@@ -288,7 +289,8 @@ fn sample_terrain(t:&world::Terrain,water_y:f32,ox:f32,oz:f32)->Vec<f32>{
    if t.surfaces.is_some(){
        // Additional region weights share the height index. Updating a
        // material only replaces its mean albedo in the frame uniform.
-       let water=world::water::Field::new(t,water_y,None);
+       let fallback=world::plugin::services::TerrainWaterFallback{terrain:t.clone(),water_y};
+       let water:&dyn world::plugin::services::WaterField=water_field.unwrap_or(&fallback);
        for z in -64..=64{for x in -64..=64{
            let i=((z+64)*129+x+64)as usize;
            let (wx,wz)=(ox+x as f32,oz+z as f32);
@@ -304,7 +306,12 @@ fn sample_terrain(t:&world::Terrain,water_y:f32,ox:f32,oz:f32)->Vec<f32>{
 }
 impl Transport{
  /// `mesh` holds the traced rows from row `rigid::ROWS`. See traced.rs.
- pub fn new(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment,mut mesh:crate::traced::Mesh)->Self{
+ #[cfg(test)]
+ pub fn new(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment,mesh:crate::traced::Mesh)->Self{
+   Self::new_with_water(d,manifest,compact,t,env,None,mesh)
+ }
+ /// Construct `Transport` using a plugin-supplied static `WaterField` for GI terrain sand fraction.
+ pub fn new_with_water(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment,water_field:Option<Box<dyn world::plugin::services::WaterField>>,mut mesh:crate::traced::Mesh)->Self{
    let water_y=env.water_y;
    let probe_capacity=(d.limits().max_texture_array_layers as usize/6).clamp(1,world::reflections::MAX_PROBES);
    let all_probes=env.reflection_probes.clone();
@@ -328,7 +335,7 @@ impl Transport{
    let reflection_map=Image{texture,view,bytes:(side*side*layers*8) as usize,name,width:side,height:side};
    let dims=if compact{[dim(18,5),dim(14,6)]}else{[dim(24,6),dim(20,8)]};
    let count=(dims[0][3]+dims[1][3])as usize;
-   let terrain=sample_terrain(t,water_y,0.,0.);
+   let terrain=sample_terrain(t,water_y,water_field.as_deref(),0.,0.);
    let common=B::STORAGE|B::COPY_DST;
    let size=count*PROBE_SIZE;
    let buffers=[empty(d,"irradiance A",common|B::COPY_SRC,size),empty(d,"irradiance B",common|B::COPY_SRC,size)];
@@ -348,7 +355,7 @@ impl Transport{
    let changes=empty(d,"GI dirty cells",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
-   Self{rigid:rigid::Records::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,
+   Self{rigid:rigid::Records::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,count,dims,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],history:0,pending:vec![0;count],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),old_center:Vec4::ZERO,tile_origin:[0.,0.],coarse_origin:[0.,0.],terrain_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -489,7 +496,7 @@ impl Transport{
     self.coarse_origin=coarse_origin;
     if (coarse_origin[0]-self.terrain_origin[0]).abs()>=32.||(coarse_origin[1]-self.terrain_origin[1]).abs()>=32.{
         self.terrain_origin=[(focus.x/16.).round()*16.,(focus.z/16.).round()*16.];
-        let terrain=sample_terrain(t,water_y,self.terrain_origin[0],self.terrain_origin[1]);
+        let terrain=sample_terrain(t,water_y,self.water_field.as_deref(),self.terrain_origin[0],self.terrain_origin[1]);
         q.write_buffer(&self.heights,0,bytemuck::cast_slice(&terrain));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];

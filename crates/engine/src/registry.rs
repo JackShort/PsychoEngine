@@ -315,11 +315,6 @@ commands!{
  "npc.policy.remove" "stage" "edit" "base id" => "revision details:object" "Remove one named NPC policy from play.npc.policies.";
  "npc.policy.inspect" "read" "read" "revision? id? value?:object" => "revision policies:array verdict" "Inspect stored play.npc.policies and entity inline Policy components, or validate an inline value without storing it. Reports modes, transitions, bound agents and any undeclared fact keys.";
  "npc.spots" "read" "read" "revision? run? level? query:object" => "revision tick:integer type candidates:array evaluated:integer passed:integer returned:integer" "Run a deterministic scored spatial query (type: spots) against an authored revision or a committed simulation run. Supports navRing, navGrid, spots and actors generators with reachable, pathCost, coverFrom, lineOfSight, exposure, distance, facing/dot and spacing criteria. See docs/npc.md and docs/scene-queries.md.";
- "water.configure" "stage" "edit" "base level? value:object" => "revision details:object" "Set terrain.hydrology with {bodies,dry?}. Add ocean, lake, river or waterfall surfaces, current, waves, drag and attached dry decks. Optionally target one level.";
- "water.clear" "stage" "edit" "base level?" => "revision details:object" "Remove terrain.hydrology and restore the terrain's fallback water mode. Optionally target one level.";
- "water.inspect" "read" "read" "revision? level?" => "revision configured:boolean limits:object providers:object" "Read the authored hydrology, fallback mode and selected replacement slots, clock, GPU limits and cosmetic channels.";
- "water.sample" "read" "read" "revision? level? tick?:integer points:array" => "revision tick:integer samples:array" "Read up to 256 world XYZ points at the specified wave tick and authored body poses. Returns height, normal, current, depth and cosmetic wake or null outside water.";
- "water.query" "execute" "read" "run points:array" => "tick:integer samples:array providers:object providerCost:object" "Sample up to 256 world XYZ points at the committed run tick. A water.surface provider may replace the default. Reports owners and charged cost.";
  "terrain.configure" "stage" "edit" "base value:object" => "revision details:object" "Replace the ground with flat, hills, island, void or the classic valley. Supply seed, elevation, relief, wavelength, center, radius, water dry or sea, maxGrade, wadeDepth, turf, beach, trail and waterColor. Optional field holds row-major cm, origin, spacing, rows and columns.";
  "terrain.brush" "stage" "edit" "base value:object" => "revision details:object" "Append a height brush. Supply center [x,z], radius, optional core fraction, add and level in metres.";
  "terrain.path" "stage" "edit" "base value:object" => "revision details:object" "Paint a trail with width in metres and points [[x,z],...] on a custom height field.";
@@ -377,7 +372,7 @@ fn schema(fields:&str,extra:bool)->Value{
         let mut d=if kind=="any"{json!({})}else{json!({"type":kind})};
         if kind=="integer"{d["minimum"]=json!(0)}
         if kind=="array"{d["items"]=match key{
-            "ops"=>json!({"type":"object","properties":{"op":{"type":"string","enum":OPS}},"required":["op"],"additionalProperties":true}),
+            "ops"=>json!({"type":"object","properties":{"op":{"type":"string","enum":all_ops()}},"required":["op"],"additionalProperties":true}),
             "fields"|"tags"|"capabilities"|"domains"|"clearPreview"=>json!({"type":"string"}),
             "from"|"to"|"bounds"|"region"|"scale"|"at"|"rotation"=>json!({"type":"number"}),
             _=>json!({})
@@ -401,7 +396,17 @@ fn schema(fields:&str,extra:bool)->Value{
     }
     json!({"type":"object","properties":props,"required":required,"additionalProperties":extra})
 }
-pub const OPS:&[&str]=&["create","remove","duplicate","rename","tags","reparent","set","component.set","component.remove","game.set","ui.set","terrain.configure","terrain.brush","terrain.path","script.set","script.remove","route.set","route.remove","prefab.define","prefab.instantiate","prefab.pool","prefab.remove","prefab.detach","asset.remove","scatter","geometry.generate","geometry.instance","geometry.pcg","geometry.interior","geometry.remove","geometry.layer","material.set","material.instance","material.function","material.remove","plugin.install","plugin.remove","plugin.budget","plugin.bind","level.configure","level.set","level.remove","level.clear","water.configure","water.clear","audio.set","audio.remove","animation.set","animation.remove","npc.policy.set","npc.policy.remove","navigation.configure","navigation.clear"];
+pub const OPS:&[&str]=&["create","remove","duplicate","rename","tags","reparent","set","component.set","component.remove","game.set","ui.set","terrain.configure","terrain.brush","terrain.path","script.set","script.remove","route.set","route.remove","prefab.define","prefab.instantiate","prefab.pool","prefab.remove","prefab.detach","asset.remove","scatter","geometry.generate","geometry.instance","geometry.pcg","geometry.interior","geometry.remove","geometry.layer","material.set","material.instance","material.function","material.remove","plugin.install","plugin.remove","plugin.budget","plugin.bind","level.configure","level.set","level.remove","level.clear","audio.set","audio.remove","animation.set","animation.remove","npc.policy.set","npc.policy.remove","navigation.configure","navigation.clear"];
+pub fn all_ops()->Vec<&'static str>{
+    let mut out=OPS.to_vec();
+    let reg=crate::plugin::global_author_registry();
+    for def in reg.commands().iter(){
+        if def.effect=="edit"&&!out.contains(&def.name){
+            out.push(def.name);
+        }
+    }
+    out
+}
 impl Command{
     pub fn domain(&self)->&'static str{
         if !self.domain.is_empty(){self.domain}else{self.name.split('.').next().unwrap_or(self.name)}
@@ -499,7 +504,6 @@ impl Command{
         if self.name.starts_with("audio."){crate::audio::example(self.name,&mut example);}
         if self.name.starts_with("animation."){crate::animation::example(self.name,&mut example);}
         if self.name.starts_with("npc."){crate::npc::example(self.name,&mut example);}
-        if self.name.starts_with("water."){crate::water::example(self.name,&mut example);}
         if self.name.starts_with("level."){crate::levels::example(self.name,&mut example);}
         if crate::packages::operation(self.name){crate::packages::example(self.name,&mut example);}
         else if self.name.starts_with("plugin."){crate::plugins::example(self.name,&mut example);}
@@ -729,7 +733,7 @@ fn guide_text(topic:&str)->Option<&'static str>{
         "evidence"=>"route.play verifies a named or inline route. Use a build ID with view.capture, view.visibility, geometry.residency and gi.measure. Pair gi.cost with profile.measure for a separate estimate of GI shading cost. For spatial inspection, call view.diagnose with an optional recorded run, entity, tick and camera, or press F1 in pe play --edit / runtime.open({editable:true}) for the 20-mode live GPU buffer inspector and 1-pixel picker (guide diagnostics). Read retained channels with view.buffer, page joints and draw counts with view.records and arrange PNGs with view.sheet. See docs/visual-diagnostics.md and docs/live.md for pass names, units and limits. Use artifact.read for any evidence handle. Browser checks need WebGPU, Node and Playwright. Unavailable checks have no passing verdict.",
         "kits"=>"Use kit.apply with a local manifest and an optional digest. A kit.bundle contains the pinned transitive dependencies for reuse in a second project. Preview migrations with dryRun. Query kit.describe to find namespaced SDK definitions, generators and fixtures. kit.generate returns validated ops for scene.patch. Revert the upgrade revision to roll back. Local kit data cannot authorize external acquisition or publishing.",
         "levels"=>crate::levels::GUIDE,
-        "water"=>crate::water::GUIDE,
+        "water"=>"Water and ocean simulation are provided by the compiled pe-ocean plugin (game.pluginConfigs.ocean). Use water.configure with {bodies:[{id:'bay',kind:'lake',center:[0,0],radius:[8,6],height:1,flow:[0.7,0],waves:[{direction:[1,0],amplitude:0.1,wavelength:6}]}]} or {spectral:{level:0,wind:[-10,0],fetch:90000}}, water.clear, water.inspect, water.sample and water.query. Use ocean.describe, ocean.create, ocean.edit, ocean.validate, ocean.spectrum, ocean.trim and ocean.compile for spectral JONSWAP seas, buoyant Hull/Piece bodies and coastal rocks. Body.buoyancy of 2 floats half-submerged, or return {queries:{bay:{type:'water',point:[0,0,0]}}} in Psychoscript.",
         "audio"=>crate::audio::GUIDE,
         "animation"=>"Author state machines with animation.set {base,id,value:{parameters,entry,states,blends,events,transitions}} and verify clips with animation.inspect {id,model} (remove with animation.remove). States play clips or 1D/2D blend trees; transitions support conditions, exit times, crossfades and single-pose velocity-preserving inertialization (mode:'inertialize'). Drive a bound graph from gameplay via actors[id].animation.graph ({id,set,fire,enter,reset}). Stack animation.layers (weights, additive, masks), animation.look targets, animation.morphs, two-bone animation.ik, multi-effector full-body animation.fbik (pelvis shift/twist and bone limits), post-pose animation.constraints (aim, parentSpace, twist, copyTransform, clamp) and corrective facial animation.expressions. For motion-matched locomotion and contact-locked foot-planting, prepare rigged models with settings.locomotion=true, inspect via models.match and models.pose, and drive animation.locomotion. Assemble ragdoll bodies and joints with geometry.ragdoll and switch into active/powered or partial-body ragdolls with impactTrigger thresholds and get-up recovery through animation.ragdoll. See docs/animation-graph.md and docs/locomotion.md.",
         "navigation"=>crate::navigation::GUIDE,

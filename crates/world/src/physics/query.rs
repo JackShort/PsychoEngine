@@ -232,7 +232,7 @@ fn terrain_surface(
             return Some(rock.material.clone());
         }
         if let Some(shore) = &s.shore
-            && (terrain.water != crate::Water::Dry || terrain.hydrology.is_some())
+            && terrain.water != crate::Water::Dry
             && terrain.bank(x, z, 0.) < 0.6
         {
             return Some(shore.material.clone());

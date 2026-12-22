@@ -69,6 +69,7 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
         "Cargo.lock",
         "LICENSE",
         "crates",
+        "plugins/ocean",
         "sdk",
         "scripts",
         "tools/forks",

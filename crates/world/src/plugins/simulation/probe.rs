@@ -175,13 +175,7 @@ impl Plugin {
             game.joint_layers.advance(&crate::Locks::default());
             let pre = game.systems(&stage, tick, case.seed, Phase::PrePhysics)?;
             let providers = providers::Budget::default();
-            game.step_bodies(
-                &stage,
-                tick,
-                case.seed,
-                &crate::Locks::default(),
-                &providers,
-            )?;
+            game.step_bodies(&stage, tick, &crate::Locks::default())?;
             let usage = providers.usage();
             fuel += usage.fuel;
             if usage.queries > 0 {

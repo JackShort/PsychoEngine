@@ -381,6 +381,7 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
         p.game.environment.terrain_seed,
         p.game.environment.vegetation,
         p.game.environment.water_y,
+        p.game.plugin_configs.get("ocean"),
         &geom_budget,
         &scenery_entities,
         &scenery_assets,

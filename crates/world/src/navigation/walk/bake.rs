@@ -246,6 +246,12 @@ pub struct Mesh {
 }
 impl Mesh {
     pub fn from_project(p: &Project) -> Result<Option<Arc<Self>>> {
+        Self::from_project_with_plugins(p, &crate::plugin::global_sim_registry())
+    }
+    pub fn from_project_with_plugins(
+        p: &Project,
+        plugins: &crate::plugin::PluginRegistry,
+    ) -> Result<Option<Arc<Self>>> {
         let Some(play) = p.game.play.as_ref() else {
             return Ok(None);
         };
@@ -267,11 +273,13 @@ impl Mesh {
             physics.insert(&e.id, body, at, q)?;
         }
         play.cell_solids.install(&mut physics)?;
-        Ok(Some(Arc::new(Self::bake(
+        let water = plugins.build_static_water_field(p, Some(&physics));
+        Ok(Some(Arc::new(Self::bake_with_water(
             config,
             terrain,
             p.game.environment.water_y,
             &physics,
+            water.as_deref(),
         )?)))
     }
     pub fn bake(
@@ -280,7 +288,16 @@ impl Mesh {
         water_y: f32,
         physics: &Physics,
     ) -> Result<Self> {
-        Self::bake_inner(config, terrain, water_y, physics, true)
+        Self::bake_inner(config, terrain, water_y, physics, None, true)
+    }
+    pub fn bake_with_water(
+        config: &Config,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<Self> {
+        Self::bake_inner(config, terrain, water_y, physics, water, true)
     }
     /// Bake span surfaces and connections for a streamed tile without wasting
     /// work on per-tile polygon merging or revision hashing.
@@ -290,13 +307,14 @@ impl Mesh {
         water_y: f32,
         physics: &Physics,
     ) -> Result<Self> {
-        Self::bake_inner(config, terrain, water_y, physics, false)
+        Self::bake_inner(config, terrain, water_y, physics, None, false)
     }
     fn bake_inner(
         config: &Config,
         terrain: &Terrain,
         water_y: f32,
         physics: &Physics,
+        water: Option<&dyn crate::plugin::services::WaterField>,
         finalize: bool,
     ) -> Result<Self> {
         config.validate()?;
@@ -367,7 +385,9 @@ impl Mesh {
                     fixed.contains_key(id) && !matches!(b.shape, Shape::Mesh { .. } | Shape::Compound { .. })
                 })
             });
-        let water = crate::water::Field::new(terrain, water_y, None);
+        let fallback = crate::plugin::services::TerrainWaterRef { terrain, water_y };
+        let water_field: &dyn crate::plugin::services::WaterField = water.unwrap_or(&fallback);
+        let has_custom_water = water.is_some();
         let mut layers = BTreeMap::new();
         let mut count = 0;
         for (name, profile) in &config.profiles {
@@ -390,7 +410,8 @@ impl Mesh {
                 terrain,
                 index: &index,
                 simple: simple.as_ref(),
-                water: &water,
+                water: water_field,
+                has_custom_water,
                 empty: fixed.is_empty(),
                 ground: profile.mask & physics.config().terrain_layer != 0,
             };
@@ -489,7 +510,8 @@ pub(super) struct Context<'a> {
     pub terrain: &'a Terrain,
     pub index: &'a QueryIndex<'a>,
     pub simple: Option<&'a QueryIndex<'a>>,
-    pub water: &'a crate::water::Field<'a>,
+    pub water: &'a dyn crate::plugin::services::WaterField,
+    pub has_custom_water: bool,
     pub empty: bool,
     pub ground: bool,
 }
@@ -722,7 +744,7 @@ impl Context<'_> {
                         || t.field.is_some()
                         || !t.brushes.is_empty()
                         || t.water != Water::Dry
-                        || t.hydrology.is_some()
+                        || self.has_custom_water
                     {
                         for [u, v] in [[x - r, z], [x + r, z], [x, z - r], [x, z + r]] {
                             if t.normal(u, v).y + 0.0001 < floor_y

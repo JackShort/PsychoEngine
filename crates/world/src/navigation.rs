@@ -56,7 +56,8 @@ impl Navigation {
         Self::cook_with_plugins(p,std::sync::Arc::new(crate::plugin::global_sim_registry()))
     }
     pub fn cook_with_plugins(p:&Project,plugins:std::sync::Arc<crate::plugin::PluginRegistry>)->Self{
-        let ground=Clearance::bake(&p.game).map(std::sync::Arc::new);
+        let water=(!p.game.plugin_configs.is_empty()).then(||plugins.build_static_water_field(p,None)).flatten();
+        let ground=Clearance::bake(&p.game,water.as_deref()).map(std::sync::Arc::new);
         let stage=p.game.play.as_ref().map(|_|std::sync::Arc::new(crate::Stage::from_project_with_plugins(p,plugins)));
         let mut nav=Self{ground,stage,..Default::default()};
         for e in &p.scene.entities{
@@ -175,14 +176,13 @@ pub struct Clearance{cm:Vec<u16>}
 impl Clearance{
     const STEP:i32=25;
     const N:usize=(2*BOUND/Self::STEP+1)as usize;
-    fn bake(game:&crate::Game)->Option<Self>{
+    fn bake(game:&crate::Game,water:Option<&dyn crate::plugin::services::WaterField>)->Option<Self>{
         use crate::{Landform,Water};
         const N:usize=Clearance::N;
         let t=game.terrain();
-        if t.form==Landform::Void||t.hydrology.is_none()&&(t.legacy()||(t.form==Landform::Flat&&t.field.is_none()&&t.brushes.is_empty()&&t.water==Water::Dry)){return None}
+        if t.form==Landform::Void||water.is_none()&&(t.legacy()||(t.form==Landform::Flat&&t.field.is_none()&&t.brushes.is_empty()&&t.water==Water::Dry)){return None}
         // Mean height and static dry boxes determine planning clearance.
         // Moving hulls and passing waves belong to the runtime queries.
-        let water=crate::water::Field::new(t,game.environment.water_y,None);
         let level=(game.environment.water_y*100.).round()as i32;
         let limit=(t.wade_depth*100.).round()as i32;
         let max=(t.max_grade*50.).round()as i32;
@@ -196,7 +196,7 @@ impl Clearance{
         for k in 0..h.len(){
             let dx=h[if k%N==0{k}else{k-1}]-h[if k%N==N-1{k}else{k+1}];
             let dz=h[k.saturating_sub(N).max(k%N)]-h[(k+N).min(N*N-N+k%N)];
-            let flooded=if t.hydrology.is_some(){
+            let flooded=if let Some(water)=water{
                 let x=(k%N)as f32*0.25-52.;
                 let z=(k/N)as f32*0.25-52.;
                 water.rest_height(x,z).is_some_and(|w|h[k]<(w*100.).round()as i32-limit)

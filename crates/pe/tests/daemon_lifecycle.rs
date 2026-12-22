@@ -200,6 +200,7 @@ fn assert_structured_fault(op: &str, err: &anyhow::Error) -> Value {
 
 #[test]
 fn daemon_survives_hostile_requests_and_recovers_after_kill() {
+    pe_ocean::register_all();
     let trial = TrialDir::new("life");
     let actor = "life";
     let mut daemon = DaemonGuard::spawn(&trial, actor, "d1");

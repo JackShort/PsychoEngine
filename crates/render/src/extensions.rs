@@ -499,7 +499,6 @@ pub(super) struct Runtime {
     history: Option<history::History>,
     schedule: abi::order::Schedule,
     pub(super) providers:Value,
-    pub(super) replaces_water: bool,
     host: Option<Host>,
     packages: Vec<Package>,
     profile: Option<Profile>,
@@ -522,7 +521,6 @@ impl Runtime {
     ) -> Result<Self, String> {
         let mut state = Self::default();
         state.providers=world::plugins::simulation::providers::inspect(project.game.play.as_ref());
-        state.replaces_water=state.providers.get(world::plugins::simulation::providers::RENDER).is_some();
         let Some(play) = project.game.play.as_ref() else {
             return Ok(state);
         };

@@ -848,8 +848,20 @@ impl Agents {
         query: &Value,
         frame: &Frame<'_>,
     ) -> Result<Value> {
+        self.query_with_water(mesh, t, physics, tick, query, frame, None)
+    }
+    pub fn query_with_water(
+        &mut self,
+        mesh: &Mesh,
+        t: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        query: &Value,
+        frame: &Frame<'_>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<Value> {
         self.begin(tick);
-        self.sync(mesh, t, physics)?;
+        self.sync(mesh, t, physics, water)?;
         let live = self.current(mesh);
         let mesh = live.as_deref().unwrap_or(mesh);
         self.queries += 1;
@@ -982,8 +994,20 @@ impl Agents {
         goals: &BTreeMap<String, Goal>,
         frame: &Frame<'_>,
     ) -> Result<BTreeMap<String, CharacterMove>> {
+        self.travel_with_water(mesh, t, physics, tick, goals, frame, None)
+    }
+    pub fn travel_with_water(
+        &mut self,
+        mesh: &Mesh,
+        t: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        goals: &BTreeMap<String, Goal>,
+        frame: &Frame<'_>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<BTreeMap<String, CharacterMove>> {
         self.begin(tick);
-        self.sync(mesh, t, physics)?;
+        self.sync(mesh, t, physics, water)?;
         let live = self.current(mesh);
         let mesh = live.as_deref().unwrap_or(mesh);
         let _ = MAX_FOLLOWERS;

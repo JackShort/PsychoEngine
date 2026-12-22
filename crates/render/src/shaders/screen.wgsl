@@ -139,45 +139,6 @@ fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
    }
    return vec4f(0.);
 }
-fn reflected(p:vec3f,dir:vec3f,fallback:vec3f,limit:i32,px_pos:vec2f)->vec3f{
-   let hit=reflected_hit(p,dir,limit,px_pos);
-   return mix(fallback,hit.rgb,hit.a);
-}
-fn water(p:vec3f,dir:vec3f,surface_p:vec3f,under:vec3f,uv:vec2f)->vec3f{
-   let t=f.eye.w;
-   let q=surface_p.xz;
-   let dist=distance(surface_p,f.eye.xyz);
-   let foam_field=noise(q*1.17+vec2f(-.23,t*.42));
-   let a=noise(q*.834+vec2f(.083*t,-.56*t));
-   let b=noise(q*vec2f(1.56,5.28)+vec2f(-.33*t,t*.65));
-   let n=normalize(vec3f((a-.5)*.22,1.,(b-.5)*.51));
-   let r=reflect(dir,n);
-   let bright=pow(sat(dot(f.sun.xyz,r)),356.);
-   let sky_r=sky_light(r);
-   let spec=reflected(surface_p+n*.023,r,ssr_fallback(surface_p+n*.023,r,sky_r),select(20,9,f.settings.x!=0u),uv*f.screen.xy);
-   let water_depth=max(.0,surface_p.y-p.y);
-   let fresnel=.025+.975*pow(1.-sat(dot(-dir,n)),5.);
-   // Snell refraction with foreground occlusion guard.
-   let t_ray=refract(dir,n,1./1.333);
-   let refr_dir=select(dir,normalize(t_ray),dot(t_ray,t_ray)>1e-6);
-   let raw_uv=clamp(uv_for(f.clip*vec4f(surface_p+refr_dir*min(water_depth,1.6),1.)),vec2f(.002),vec2f(.998));
-   let cand=point(raw_uv,z_at(raw_uv));
-   let ok=distance(cand,f.eye.xyz)>dist+.018;
-   let refraction=select(under,source(raw_uv),ok);
-   let bed_p=select(p,cand,ok);
-   let sun=sunlight()*cloud_shadow(surface_p);
-   let caustic=water_caustics(bed_p,surface_p.y,t,exp(-.0018*dist*dist))*cloud_shadow(bed_p);
-   let deep=select(f.lake.rgb,vec3f(.026,.073,.064),f.land.w>.5);
-   let shoal=select(f.lake.rgb*1.78+vec3f(.078,.089,.052),vec3f(.123,.182,.134),f.land.w>.5);
-   let absorption=exp(-vec3f(.58,.24,.17)*water_depth);
-   let color=mix(deep,shoal,exp(-water_depth*2.2)+.071*a);
-   let body=mix(color,refraction*(vec3f(1.)+sun*(caustic*.7)),absorption);
-   let cells=foam_cells(q,vec2f(.05,.08)*f.weather.x);
-   let surge=smoothstep(.25,.9,sin(water_depth*13.-t*2.2+cells*4.)*.5+.5);
-   let wave=sat((1.-smoothstep(.02,.46,water_depth))*(.45+.55*surge)*smoothstep(.18,.75,cells+.25)+sat(1.-water_depth*3.26+.193*foam_field)*smoothstep(.363,.768,b)*.45);
-   let sky=mix(body,spec,fresnel)+sun*bright+wave*(sky_factor()*vec3f(.38,.44,.46)+sun*.1);
-   return atmosphere(surface_p,sky,dir,dist);
-}
 // Depth-discontinuity-safe geometric normal from four neighbor taps. Each
 // axis keeps the shorter of its two differences, so a silhouette cannot
 // tilt the plane of the nearer surface. Zero means no stable plane.
@@ -720,26 +681,26 @@ fn compose_legacy_solid(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,ray:v
    }
    return c;
 }
-fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,air_limit:f32,solid:bool,water_hit:bool,px_pos:vec2f)->vec4f{
+fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2f)->vec4f{
    var c=c_in;
    // The flash behind the clouds belongs to the sky. Lit surfaces and
    // participating media already receive the storm in their own passes.
-   // Compose it before extinction so walls, water and clouds can occlude it.
-   if f.storm.y>0. && !solid && !water_hit && air_limit>0. {
+   // Compose it before extinction so walls and clouds can occlude it.
+   if f.storm.y>0. && !solid {
       c+=vec3f(.41,.69,1.31)*f.storm.y;
    }
-   if f.cloud_ctrl.x!=0u&&(!water_hit||planet_altitude(f.eye.xyz)>=f.cloud_shell.y-f.aerial.z){
-      let cl=sample_clouds_bilateral(uv,solid||water_hit,air_limit);
+   if f.cloud_ctrl.x!=0u{
+      let cl=sample_clouds_bilateral(uv,solid,d);
       c=c*cl.a+cl.rgb;
    }
    let shaft_mu=dot(ray,f.sun.xyz);
    if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
    if f.air_counts.w!=0u{
-      c=resolve_medium(c,uv,air_limit);
+      c=resolve_medium(c,uv,d);
    }else if f.air_counts.x>0u{
-      c=integrate_air(c,ray,air_limit,px_pos);
+      c=integrate_air(c,ray,d,px_pos);
    }
-   return vec4f(max(vec3f(0.),c),select(d,air_limit,air_limit>.0&&hydro_enabled()));
+   return vec4f(max(vec3f(0.),c),d);
 }
 // Standalone @group(0)-only compose entry point (no indirect G-buffer / SSGI).
 @fragment fn compose(v:Quad)->@location(0) vec4f{
@@ -753,37 +714,11 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,air_limit:f32,solid:bo
    let opaque=textureLoad(image,ipx,0);
    var c=max(opaque.rgb,vec3f(0.));
    if f.settings.z!=0u{return vec4f(c,d);}
-   var air_limit=d;
-   var water_hit=false;
-   let first=near_along(ray);
    let solid=z>0.;
-   let under=f.lake.w>.5&&p.y<f.weather.w&&ray.y<-.001;
-   if hydro_enabled(){
-      let hit=hydro_trace_window(f.eye.xyz,ray,d,1./max(1.,f.lens.x),first);
-      let immersed=hydro_underwater();
-      if hit.kind!=0u{
-          c=shade_water(hit,ray,d,c,uv,immersed);
-          air_limit=hit.distance;
-          water_hit=true;
-      }else if solid {
-          c=compose_legacy_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,105.);
-      }
-      if immersed>0. {
-          c=submerged_medium(c,ray,air_limit,immersed);
-          air_limit=0.;
-      }
-   }else if under&&f.eye.y+first*ray.y>f.weather.w{
-      let surface_p=f.eye.xyz+(f.weather.w-f.eye.y)/ray.y*ray;
-      let channel=47.7+2.71*sin(surface_p.z*.093)+1.18*cos(surface_p.z*.15);
-      if f.lake.w>1.5||(abs(surface_p.x-channel)<4.67&&abs(surface_p.z)<68.){
-         c=water(p,ray,surface_p,c,uv);
-         air_limit=distance(f.eye.xyz,surface_p);
-         water_hit=true;
-      }
-   }else if solid{
+   if solid{
       c=compose_legacy_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.);
    }
-   return compose_atmosphere(c,uv,ray,d,air_limit,solid,water_hit,v.pos.xy);
+   return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy);
 }
 // Main renderer compose entry point: binds @group(0) (identical to `compose`)
 // plus @group(1) (`indirect_gbuf` + `ssgi_map`) for clean separated specular
@@ -801,37 +736,11 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,air_limit:f32,solid:bo
    // lies behind the glass, which can dip below zero behind stacked panes.
    var c=max(opaque.rgb,vec3f(0.));
    if f.settings.z!=0u{return vec4f(c,d);}
-   var air_limit=d;
-   var water_hit=false;
-   let first=near_along(ray);
    let solid=z>0.;
-   let under=f.lake.w>.5&&p.y<f.weather.w&&ray.y<-.001;
-   if hydro_enabled(){
-      let hit=hydro_trace_window(f.eye.xyz,ray,d,1./max(1.,f.lens.x),first);
-      let immersed=hydro_underwater();
-      if hit.kind!=0u{
-          c=shade_water(hit,ray,d,c,uv,immersed);
-          air_limit=hit.distance;
-          water_hit=true;
-      }else if solid {
-          c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,105.);
-      }
-      if immersed>0. {
-          c=submerged_medium(c,ray,air_limit,immersed);
-          air_limit=0.;
-      }
-   }else if under&&f.eye.y+first*ray.y>f.weather.w{
-      let surface_p=f.eye.xyz+(f.weather.w-f.eye.y)/ray.y*ray;
-      let channel=47.7+2.71*sin(surface_p.z*.093)+1.18*cos(surface_p.z*.15);
-      if f.lake.w>1.5||(abs(surface_p.x-channel)<4.67&&abs(surface_p.z)<68.){
-         c=water(p,ray,surface_p,c,uv);
-         air_limit=distance(f.eye.xyz,surface_p);
-         water_hit=true;
-      }
-   }else if solid{
+   if solid{
       c=compose_solid(c,opaque.a,uv,ipx,p,ray,d,z,v.pos.xy,112.);
    }
-   return compose_atmosphere(c,uv,ray,d,air_limit,solid,water_hit,v.pos.xy);
+   return compose_atmosphere(c,uv,ray,d,solid,v.pos.xy);
 }
 fn rgb_to_ycocg(c:vec3f)->vec3f{
     return vec3f(.25*c.r+.5*c.g+.25*c.b, .5*c.r-.5*c.b, -.25*c.r+.5*c.g-.25*c.b);

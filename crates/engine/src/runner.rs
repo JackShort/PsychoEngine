@@ -365,7 +365,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         return Ok(out)
     }
     if op=="run.inspect"{return Ok(live.info(id))}
-    if matches!(op,"play.inspect"|"play.actors"|"play.why"|"physics.query"|"navigation.query"|"water.query"){
+    if matches!(op,"play.inspect"|"play.actors"|"play.why"|"physics.query"|"navigation.query"){
         let game=run.state.play.as_ref().context("requires a scripted game")?;
         let tick=run.state.tick;
         let stage=run.nav.stage.as_ref().context("missing stage")?;
@@ -375,7 +375,6 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             view["revision"]=json!(live.revision);view["run"]=json!(id);view["build"]=json!(live.build);
             return Ok(view)
         }
-        if op=="water.query"{return crate::water::live(&run,a)}
         if op=="physics.query"{
             let query:world::physics::PhysicsQuery=serde_json::from_value(a["query"].clone())?;
             return Ok(json!({"tick":tick,"hits":game.query_physics(stage,tick,&query).map_err(anyhow::Error::msg)?}))
@@ -475,21 +474,24 @@ pub fn terrain(p:&Project,a:&Value)->Result<Value>{
     ensure!((0.0..=5.).contains(&r)&&(1..=256).contains(&points.len()),"expected 1–256 samples, radius 0–5 m");
     let t=p.game.terrain();
     let nav=world::Navigation::cook(p);
-    let tick=crate::water::tick(a)?;
-    let poses=t.hydrology.as_ref().filter(|h| h.dry.iter().any(|d|d.follow.is_some()))
-        .map(|_|world::geometry::AuthoredSpace::new(p)).transpose().map_err(anyhow::Error::msg)?;
-    let field=world::water::Field::new(t,p.game.environment.water_y,poses.as_ref().map(|s|&s.physics));
+    let tick=a.int("tick",0)?;
+    ensure!(tick<=world::MAX_TICKS,"tick must be within 0..={}",world::MAX_TICKS);
+    let has_ocean=crate::plugin::is_plugin_enabled(p,"ocean");
+    let poses=has_ocean.then(||world::geometry::AuthoredSpace::new(p))
+        .transpose().map_err(anyhow::Error::msg)?;
+    let field=world::plugin::services::static_water_field(p,poses.as_ref().map(|s|&s.physics));
+    let seconds=tick as f32/world::HZ as f32;
     let mut rows=Vec::with_capacity(points.len());
     for [x,z] in points{
         ensure!(x.abs()<=256.&&z.abs()<=256.,"samples limited to ±256 m");
         let pos=Pos::metres(x,z);
         let y=t.height(x,z);let n=t.normal(x,z);
-        let water=field.surface([x,z],tick as f32/world::HZ as f32).map(|v|v.height);
+        let water=field.sample(glam::Vec3::new(x,y,z),seconds).map(|v|v.height);
         let depth=water.map_or(0.,|h|(h-y).max(0.));
         rows.push(json!({"at":[x,z],"height":y,"normal":n.to_array(),"grade":(n.x*n.x+n.z*n.z).sqrt()/n.y,
             "waterDepth":depth,"waterLevel":water,"onPath":t.road(x,z)<1.,
             "terrainClearance":nav.ground.as_ref().filter(|_|pos.inside()).map(|g|g.distance(pos)as f32*0.01),
             "walkable":nav.valid(pos,(r*100.).round()as i32)}));
     }
-    Ok(json!({"form":t.form,"water":t.water,"hydrology":t.hydrology.is_some(),"tick":tick,"samples":rows,"radius":r,"units":"m"}))
+    Ok(json!({"form":t.form,"water":t.water,"hydrology":has_ocean,"tick":tick,"samples":rows,"radius":r,"units":"m"}))
 }

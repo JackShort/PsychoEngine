@@ -461,7 +461,13 @@ impl Agents {
             .then(|| self.cache.0.get_or_init(|| Arc::new(self.patch.rebuild(base))).clone())
     }
     /// Notice baked bodies that moved, then spend this tick's rebuild budget.
-    pub(super) fn sync(&mut self, base: &Mesh, t: &Terrain, physics: &Physics) -> Result<()> {
+    pub(super) fn sync(
+        &mut self,
+        base: &Mesh,
+        t: &Terrain,
+        physics: &Physics,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<()> {
         let budget = base.config.rebake_per_tick;
         if budget == 0 {
             return Ok(());
@@ -559,12 +565,19 @@ impl Agents {
                 .keys()
                 .any(|id| physics.body(id).is_some_and(soup))
                 .then(|| physics.query_index_where(|id, b, _| fixed.contains_key(id) && !soup(b)));
-            let water = crate::water::Field::new(t, base.water_y, None);
+            let fallback = crate::plugin::services::TerrainWaterRef {
+                terrain: t,
+                water_y: base.water_y,
+            };
+            let water_field: &dyn crate::plugin::services::WaterField =
+                water.unwrap_or(&fallback);
+            let has_custom_water = water.is_some();
             let context = |layer: &Layer| Context {
                 terrain: t,
                 index: &index,
                 simple: simple.as_ref(),
-                water: &water,
+                water: water_field,
+                has_custom_water,
                 empty: fixed.is_empty(),
                 ground: layer.profile.mask & physics.config().terrain_layer != 0,
             };

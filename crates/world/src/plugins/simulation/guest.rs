@@ -284,19 +284,6 @@ impl Program {
             p.leave()
         }
         if let Some((proc, _)) = method {
-            if self
-                .providers
-                .surface
-                .as_ref()
-                .is_some_and(|q| wire::key(&q.method) == token)
-                && ["height", "normal", "velocity", "foam", "wet"]
-                    .iter()
-                    .any(|&k| effects.result.get(k).is_none())
-            {
-                return Err(
-                    "water.surface must write height, normal, velocity, foam and wet".into(),
-                );
-            }
             effects.result = proc.results.normalize(&effects.result, None, symbols)?;
         }
         if let Some(range) = state

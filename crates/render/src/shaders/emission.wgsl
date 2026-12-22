@@ -103,6 +103,7 @@ const PARTICLE_FLAG_BORN: u32 = 2u; // written by the CPU at birth, cleared by i
 @group(0) @binding(8) var depth_map:texture_depth_2d;
 @group(0) @binding(10) var<uniform> sim_params:SimStepParams;
 @group(0) @binding(13) var<storage,read> scene_nodes:array<SceneNode>;
+@group(0) @binding(27) var<storage,read> water_records:array<vec4f>;
 
 fn roll_id(v:u32)->u32{
     var x=v;
@@ -123,15 +124,65 @@ fn quat_rotate(q:vec4f,v:vec3f)->vec3f{
     let t=2.*cross(q.xyz,v);
     return v+q.w*t+cross(q.xyz,t);
 }
+// Self-contained bounded-water immersion test matching pe-ocean hydrology::pack_gpu:
+// word 0 = [patch_count, wave_count, dry_count, wake_count], word 1 = [enabled, eye_depth, 0, 0],
+// patches at word 4 (stride 5), waves at word 124 (stride 2), dry cutouts at word 188 (stride 3).
+fn water_clipped(p:vec3f)->bool{
+    let end=188u+3u*u32(water_records[0].z);
+    for(var k=188u;k<end;k+=3u){
+        let v=p-water_records[k].xyz;
+        let q=water_records[k+2u];
+        let t=2.*cross(q.xyz,v);
+        let local=v+q.w*t+cross(q.xyz,t);
+        if all(abs(local)<=water_records[k+1u].xyz){return true;}
+    }
+    return false;
+}
+fn water_patch_immersed(p:vec3f,head:vec4f,span:vec4f,params:vec4f)->bool{
+    let q=p.xz;
+    let v=q-span.xy;
+    var height=params.x;
+    var edge=1e6;
+    if head.x==2.{
+        let local=vec2f(dot(v,params.zw),dot(v,vec2f(-params.w,params.z)))/span.zw;
+        let r=length(local);
+        edge=select((1.-r)*length(v)/max(r,1e-6),min(span.z,span.w),r<=1e-6);
+    }
+    if head.x==3.{
+        let u=dot(v,span.zw)*params.w;
+        let x=clamp(u,0.,1.);
+        edge=params.z-length(v-x*span.zw);
+        let ends=u32(head.w)>>5u;
+        if (ends&1u)!=0u{edge=min(edge,u*length(span.zw));}
+        if (ends&2u)!=0u{edge=min(edge,(1.-u)*length(span.zw));}
+        height+=params.y*x;
+    }
+    if edge<0.{return false;}
+    let start=124u+2u*u32(head.y);
+    let end=start+2u*u32(head.z);
+    for(var j=start;j<end;j+=2u){
+        let w=water_records[j];
+        let a=dot(q,w.xy)+(w.w*f.eye.w+water_records[j+1u].x);
+        height+=w.z*sin(a);
+    }
+    return p.y<=height;
+}
 fn immersed(p:vec3f)->bool{
-    if !hydro_enabled()||hydro_clipped(p){return false;}
-    let end=4u+5u*u32(hydro_records[0].x);
-    for(var k=4u;k<end;k+=5u){
-        let head=hydro_records[k];
-        let bounds=hydro_records[k+4u];
-        if head.x==4.||any(p.xz<bounds.xy)||any(p.xz>bounds.zw){continue;}
-        let surface=hydro_shape(p.xz,head,hydro_records[k+1u],hydro_records[k+2u]);
-        if surface.edge>=0.&&p.y<=surface.height{return true;}
+    if water_records[1].x>.5{
+        if water_clipped(p){return false;}
+        let end=4u+5u*u32(water_records[0].x);
+        for(var k=4u;k<end;k+=5u){
+            let head=water_records[k];
+            let bounds=water_records[k+4u];
+            if head.x==4.||any(p.xz<bounds.xy)||any(p.xz>bounds.zw){continue;}
+            if water_patch_immersed(p,head,water_records[k+1u],water_records[k+2u]){return true;}
+        }
+        return false;
+    }
+    if f.lake.w>.5&&p.y<=f.weather.w{
+        if f.lake.w>1.5{return true;}
+        let channel=47.7+2.71*sin(p.z*.093)+1.18*cos(p.z*.15);
+        return abs(p.x-channel)<4.67&&abs(p.z)<68.;
     }
     return false;
 }

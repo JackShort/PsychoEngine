@@ -18,7 +18,6 @@ fn validate_shaders() {
     ] {
         let src = match file {
             "screen" => shader_source::image_formation(),
-            "emission" => [world::water::WGSL, &shader(file)].join("\n"),
             _ => shader(file),
         };
         let code = shader_source::link(&src, matches!(file, "main" | "probes"));

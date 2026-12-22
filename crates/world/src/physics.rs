@@ -1171,7 +1171,7 @@ impl Physics {
     /// Advance one fixed step ending at a declared global tick. Passing the
     /// match clock keeps wave phases aligned through restarts and transfers.
     pub fn step_at(&mut self, terrain: &Terrain, water_y: f32, tick: u32) -> Result<()> {
-        self.step_using(terrain, water_y, tick, None, None)
+        self.step_using(terrain, water_y, tick, None)
     }
     /// Advance one fixed step using an optional compiled native `WaterField` directly
     /// (zero cloning, zero guest VM overhead).
@@ -1180,20 +1180,16 @@ impl Physics {
         terrain: &Terrain,
         water_y: f32,
         tick: u32,
-        native_water: Option<&dyn crate::plugin::services::WaterField>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
     ) -> Result<()> {
-        self.step_using(terrain, water_y, tick, None, native_water)
-    }
-    pub(crate) fn uses_buoyancy(&self)->bool{
-        self.0.config.plane.is_none()&&self.0.bodies.values().any(|v|v.body.buoyancy>0.&&v.pose.enabled&&v.body.kind==BodyKind::Dynamic)
+        self.step_using(terrain, water_y, tick, water)
     }
     fn step_using(
         &mut self,
         terrain: &Terrain,
         water_y: f32,
         tick: u32,
-        provider: Option<crate::plugins::simulation::providers::Water<'_>>,
-        native_water: Option<&dyn crate::plugin::services::WaterField>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
     ) -> Result<()> {
         self.check_links()?;
         if tick == 0 {
@@ -1207,7 +1203,7 @@ impl Physics {
         }
         let moves = self.moves(terrain)?;
         let wheels = self.wheels(terrain)?;
-        solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels, provider, native_water)
+        solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels, water)
     }
 }
 
@@ -1309,11 +1305,10 @@ impl Physics {
         water_y: f32,
         tick: u32,
         locks: &crate::Locks,
-        provider: Option<crate::plugins::simulation::providers::Water<'_>>,
-        native_water: Option<&dyn crate::plugin::services::WaterField>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
     ) -> Result<()> {
         if locks.actors.is_empty() {
-            return self.step_using(terrain, water_y, tick, provider, native_water);
+            return self.step_using(terrain, water_y, tick, water);
         }
         self.check_links()?;
         let mut scratch = self.clone();
@@ -1345,7 +1340,7 @@ impl Physics {
         }
         let moves = scratch.moves(terrain)?;
         let wheels = scratch.wheels(terrain)?;
-        solver::step(&mut scratch.0, terrain, water_y, tick, &moves, &wheels, provider, native_water)?;
+        solver::step(&mut scratch.0, terrain, water_y, tick, &moves, &wheels, water)?;
         for (key, entry) in keep {
             scratch.0.bodies.insert(key, entry);
         }

@@ -115,6 +115,7 @@ pub struct Neighborhood {
 
 pub struct AuthoredSpace<'a> {
     pub physics: Physics,
+    project: &'a Project,
     terrain: &'a Terrain,
     level: f32,
     entities: Vec<&'a Entity>,
@@ -173,6 +174,7 @@ impl<'a> AuthoredSpace<'a> {
         let index = PointIndex::new(positions)?;
         Ok(Self {
             physics,
+            project: p,
             terrain,
             index,
             entities: map.into_values().collect(),
@@ -355,13 +357,17 @@ impl<'a> AuthoredSpace<'a> {
             return Err("Use 1–1536 XZ points within ±4096 m, radius 0–5 m and optional overhead 0.001–4096 m".into());
         }
         let t = self.terrain;
-        let water = crate::water::Field::new(t, self.level, Some(&self.physics));
+        let water = crate::plugin::services::static_water_field(self.project, Some(&self.physics));
         let seconds = request.tick as f32 / 60.;
         let index = request.overhead.map(|_| self.physics.query_index());
         let mut result = Vec::with_capacity(request.points.len());
         for &[x, z] in &request.points {
             let p = Pos::metres(x, z);
-            let water_level = water.surface([x, z], seconds).map(|v| v.height);
+            let probe_y = water.rest_height(x, z).unwrap_or(self.level);
+            let water_level = water
+                .sample(glam::vec3(x, probe_y, z), seconds)
+                .filter(|v| !v.is_waterfall)
+                .map(|v| v.height);
             let mut row = TerrainSample {
                 at: [x, z],
                 height: None,
@@ -387,7 +393,7 @@ impl<'a> AuthoredSpace<'a> {
                 row.slope_degrees = Some(glam::Vec2::new(n.y, slope).to_angle().to_degrees());
                 row.water_depth = Some(water_level.map_or(0., |w| (w - h).max(0.)));
                 let path = t.road(x, z).min(4.);
-                let sand = sand_fraction(&water, x, z, h);
+                let sand = sand_fraction(&*water, x, z, h);
                 row.surface = Some(
                     if path < 1. {
                         "trail"
@@ -433,7 +439,7 @@ impl<'a> AuthoredSpace<'a> {
 
 /// Match the land material weight computed in art::landscape::tile, before
 /// shader distance filtering and decorative albedo variation.
-fn sand_fraction(water: &crate::water::Field<'_>, x: f32, z: f32, height: f32) -> f32 {
+fn sand_fraction(water: &dyn crate::plugin::services::WaterField, x: f32, z: f32, height: f32) -> f32 {
     use crate::terrain::noise;
     let k = noise(x * 0.085, z * 0.085) * 0.4
         + noise(x * 0.31, z * 0.31) * 0.17

@@ -195,12 +195,14 @@ pub(super) fn edit(p: &mut Project, a: &Value) -> Result<Value> {
 pub fn before(p: &Project, op: &str, a: &Value) -> Option<Terrain> {
     let field = a.opt("field").unwrap_or("");
     let affects = op.starts_with("terrain.")
-        || (op.starts_with("water.") && a.opt("level").is_none())
+        || ((op.starts_with("water.") || op.starts_with("ocean.")) && a.opt("level").is_none())
         || (op == "game.set"
             && (field == "terrain"
                 || field.starts_with("terrain.")
                 || field == "environment.waterY"
-                || field == "environment"));
+                || field == "environment"
+                || field == "pluginConfigs"
+                || field.starts_with("pluginConfigs.ocean")));
     (affects
         && p.scene
             .recipes
@@ -215,14 +217,19 @@ pub fn after(p: &mut Project, op: &str, a: &Value, old: Terrain) -> Result<Value
     let stack = stack(p)?;
     let field = a.opt("field").unwrap_or("");
     let mut changes = Changes::between(&old, t);
-    if field == "environment" || field == "environment.waterY" {
+    if field == "environment"
+        || field == "environment.waterY"
+        || field == "pluginConfigs"
+        || field.starts_with("pluginConfigs.ocean")
+        || op.starts_with("water.")
+        || op.starts_with("ocean.")
+    {
         changes.all = true
     }
     if !stack.layers.is_empty()
-        && matches!(
-            op,
-            "terrain.configure" | "game.set" | "water.configure" | "water.clear"
-        )
+        && (matches!(op, "terrain.configure" | "game.set")
+            || op.starts_with("water.")
+            || op.starts_with("ocean."))
     {
         if op == "terrain.configure" || field == "terrain" {
             let (next, terrain, computed) = checked(stack.rebase(t))?;

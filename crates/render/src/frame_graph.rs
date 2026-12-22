@@ -497,7 +497,7 @@ impl Renderer {
                         "render",
                         &reads,
                         &["scene"],
-                        &["hydrology", "lights", "particles"],
+                        &["lights", "particles"],
                     )
                 }
                 Pass::GeometryInputs => self.extensions.describe(&mut out,true),

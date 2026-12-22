@@ -41,7 +41,7 @@ impl Clone for Box<dyn PluginState> {
 /// Cross-domain engine service interfaces.
 /// Lets core (e.g. Physics buoyancy) and sibling plugins query each other with zero crate cycles.
 pub mod services {
-    use glam::{Mat4, Vec3};
+    use glam::{Mat4, Quat, Vec3};
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub struct WaterSurfaceSample {
@@ -53,10 +53,272 @@ pub mod services {
         pub edge: f32,
         pub density: f32,
         pub drag: f32,
+        pub is_waterfall: bool,
+        pub kind: u8,
     }
 
     pub trait WaterField: Send + Sync {
         fn sample(&self, point: Vec3, seconds: f32) -> Option<WaterSurfaceSample>;
+
+        /// Owner-aware buoyancy query (ignores DryDecks with `follow == Some(owner)`).
+        fn sample_for_body(
+            &self,
+            point: Vec3,
+            seconds: f32,
+            owner: Option<&str>,
+            deck_pose: Option<&dyn Fn(&str) -> Option<(Vec3, Quat)>>,
+        ) -> Option<WaterSurfaceSample> {
+            let _ = (owner, deck_pose);
+            self.sample(point, seconds)
+        }
+
+        /// Owner-aware dry-deck clip test (used by `fluid.rs::Vessel::contribute`).
+        fn is_clipped(
+            &self,
+            _point: Vec3,
+            _owner: Option<&str>,
+            _deck_pose: Option<&dyn Fn(&str) -> Option<(Vec3, Quat)>>,
+        ) -> bool {
+            false
+        }
+
+        /// Waterfall sheet hit test (used by `fluid.rs::Rigid::water_kick`).
+        fn waterfall(
+            &self,
+            _point: Vec3,
+            _owner: Option<&str>,
+            _deck_pose: Option<&dyn Fn(&str) -> Option<(Vec3, Quat)>>,
+        ) -> Option<WaterSurfaceSample> {
+            None
+        }
+
+        /// Time-independent still water height for navmesh baking, PCG, and scatter.
+        fn rest_height(&self, x: f32, z: f32) -> Option<f32> {
+            self.sample(Vec3::new(x, 0.0, z), 0.0).map(|s| s.height)
+        }
+
+        /// Shoreline dampness profile (<0 submerged, >0 bank) for vegetation & terrain surfaces.
+        fn bank(&self, x: f32, z: f32) -> f32 {
+            let _ = (x, z);
+            1000.0
+        }
+
+        /// Shoreline sand blend fraction [0,1] for terrain mesh vertex colors & GI terrain map.
+        fn sand_fraction(&self, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+            let _ = (x, z, height, noise);
+            0.0
+        }
+    }
+
+    /// Borrowed zero-copy fallback `WaterField` for legacy `Terrain.water` (`Dry` / `Sea` / `River`).
+    #[derive(Clone, Copy, Debug)]
+    pub struct TerrainWaterRef<'a> {
+        pub terrain: &'a crate::Terrain,
+        pub water_y: f32,
+    }
+
+    impl WaterField for TerrainWaterRef<'_> {
+        fn sample(&self, point: Vec3, _seconds: f32) -> Option<WaterSurfaceSample> {
+            if !self.terrain.water_at(point.x, point.z) {
+                return None;
+            }
+            let kind = if self.terrain.water == crate::Water::Sea {
+                1
+            } else {
+                3
+            };
+            Some(WaterSurfaceSample {
+                height: self.water_y,
+                normal: Vec3::Y,
+                velocity: Vec3::ZERO,
+                foam: 0.0,
+                wake: 0.0,
+                edge: 1.0e6,
+                density: 1.0,
+                drag: 2.5,
+                is_waterfall: false,
+                kind,
+            })
+        }
+
+        fn rest_height(&self, x: f32, z: f32) -> Option<f32> {
+            self.terrain.water_at(x, z).then_some(self.water_y)
+        }
+
+        fn bank(&self, x: f32, z: f32) -> f32 {
+            self.terrain.bank(x, z, self.water_y)
+        }
+
+        fn sand_fraction(&self, _x: f32, _z: f32, height: f32, noise: f32) -> f32 {
+            if self.terrain.water == crate::Water::Sea {
+                1.0 - crate::terrain::smooth(
+                    self.water_y + 0.04,
+                    self.water_y + 0.55,
+                    height + (noise - 0.48) * 0.28,
+                )
+            } else {
+                0.0
+            }
+        }
+    }
+
+    /// Legacy `Terrain.water` (`Dry` / `Sea` / `River`) fallback `WaterField` used when no
+    /// compiled water plugin supplies a field.
+    #[derive(Clone, Debug)]
+    pub struct TerrainWaterFallback {
+        pub terrain: crate::Terrain,
+        pub water_y: f32,
+    }
+
+    impl TerrainWaterFallback {
+        fn as_ref(&self) -> TerrainWaterRef<'_> {
+            TerrainWaterRef {
+                terrain: &self.terrain,
+                water_y: self.water_y,
+            }
+        }
+    }
+
+    impl WaterField for TerrainWaterFallback {
+        fn sample(&self, point: Vec3, seconds: f32) -> Option<WaterSurfaceSample> {
+            self.as_ref().sample(point, seconds)
+        }
+
+        fn rest_height(&self, x: f32, z: f32) -> Option<f32> {
+            self.as_ref().rest_height(x, z)
+        }
+
+        fn bank(&self, x: f32, z: f32) -> f32 {
+            self.as_ref().bank(x, z)
+        }
+
+        fn sand_fraction(&self, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+            self.as_ref().sand_fraction(x, z, height, noise)
+        }
+    }
+
+    /// Validate that a world XYZ water query point has finite coordinates within ±10000 m.
+    pub fn validate_water_point(point: [f32; 3]) -> crate::Result<()> {
+        if point.into_iter().all(|v| v.is_finite() && v.abs() <= 10000.0) {
+            Ok(())
+        } else {
+            Err("water point must contain finite XYZ coordinates within ±10000 m".into())
+        }
+    }
+
+    pub(crate) fn validate_water_sample(sample: &WaterSurfaceSample) -> crate::Result<Vec3> {
+        let n = sample.normal.normalize_or_zero();
+        if !sample.height.is_finite()
+            || sample.height.abs() > 10000.0
+            || !sample.velocity.is_finite()
+            || sample.velocity.abs().max_element() > 10000.0
+            || !n.is_finite()
+            || (!sample.is_waterfall && n.y <= 0.0)
+            || !sample.density.is_finite()
+            || sample.density < 0.0
+            || !sample.drag.is_finite()
+            || sample.drag < 0.0
+            || !sample.foam.is_finite()
+            || !sample.wake.is_finite()
+            || !sample.edge.is_finite()
+        {
+            return Err("native WaterField returned invalid surface sample".into());
+        }
+        Ok(n)
+    }
+
+    fn water_kind_name(sample: &WaterSurfaceSample) -> &'static str {
+        if sample.is_waterfall {
+            return "waterfall";
+        }
+        match sample.kind {
+            2 => "lake",
+            3 => "river",
+            4 => "waterfall",
+            _ => "ocean",
+        }
+    }
+
+    /// Evaluate a `{type: "water", point: [x, y, z]}` script/SDK query against the active
+    /// `WaterField` (falling back to legacy `Terrain.water` when `stage.terrain.water != Dry`).
+    pub(crate) fn query_water_request(
+        stage: &crate::Stage,
+        tick: u32,
+        query: &serde_json::Value,
+        native: Option<&dyn WaterField>,
+    ) -> crate::Result<serde_json::Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+        enum Request {
+            Water { point: [f32; 3] },
+        }
+        let Request::Water { point } =
+            crate::parse_json_value(query).map_err(|e| format!("water request: {e}"))?;
+        validate_water_point(point)?;
+        let seconds = tick.saturating_sub(1) as f32 / crate::HZ as f32;
+        let p = Vec3::from_array(point);
+        let floor =
+            (stage.terrain.form != crate::Landform::Void).then(|| stage.terrain.height(p.x, p.z));
+        if floor.is_some_and(|h| p.y < h) {
+            return Ok(serde_json::Value::Null);
+        }
+        let fallback = TerrainWaterRef {
+            terrain: &stage.terrain,
+            water_y: stage.water_y,
+        };
+        let field: Option<&dyn WaterField> = match native {
+            Some(f) => Some(f),
+            None if stage.terrain.water != crate::Water::Dry => Some(&fallback),
+            None => None,
+        };
+        let Some(sample) = field.and_then(|f| f.sample(p, seconds)) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let n = validate_water_sample(&sample)?;
+        if floor.is_some_and(|h| h >= sample.height) {
+            return Ok(serde_json::Value::Null);
+        }
+        let fall = sample.is_waterfall || sample.kind == 4;
+        let water_depth = if fall {
+            Some(0.0f32)
+        } else {
+            floor.map(|v| (sample.height - v).max(0.0))
+        };
+        let depth = if fall {
+            0.0f32
+        } else {
+            (sample.height - p.y).max(0.0)
+        };
+        Ok(serde_json::json!({
+            "height": sample.height,
+            "normal": n.to_array(),
+            "velocity": sample.velocity.to_array(),
+            "depth": depth,
+            "waterDepth": water_depth,
+            "foam": sample.foam.clamp(0.0, 1.0),
+            "wake": sample.wake.clamp(0.0, 1.0),
+            "edge": sample.edge,
+            "kind": water_kind_name(&sample),
+            "submerged": depth > 0.0,
+            "seconds": seconds,
+        }))
+    }
+
+    /// Build a static `WaterField` for offline/bake contexts (navmesh, PCG, scatter, art, terrain
+    /// queries), consulting globally registered `SimPlugin`s first and falling back to
+    /// [`TerrainWaterFallback`].
+    pub fn static_water_field(
+        project: &crate::Project,
+        physics: Option<&crate::Physics>,
+    ) -> Box<dyn WaterField> {
+        if let Some(field) = super::global_sim_registry().build_static_water_field(project, physics)
+        {
+            return field;
+        }
+        Box::new(TerrainWaterFallback {
+            terrain: project.game.terrain().clone(),
+            water_y: project.game.environment.water_y,
+        })
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -406,6 +668,27 @@ pub trait SimPlugin: Send + Sync + 'static {
     fn dependencies(&self) -> &'static [PluginId] {
         &[]
     }
+    /// Optional ordering dependencies: if registered, topological ordering places this plugin
+    /// after them without requiring them to be registered or enabled in `game.pluginConfigs`.
+    fn optional_dependencies(&self) -> &'static [PluginId] {
+        &[]
+    }
+    /// Whether this plugin should be instantiated for `project` (default: enabled in `game.plugin_configs`).
+    fn is_active(&self, project: &crate::Project) -> bool {
+        project.game.plugin_configs.contains_key(self.id())
+    }
+    /// Optional project-level validation issues (config bounds, owner refs, component caps).
+    fn validate_project(&self, _project: &crate::Project) -> Vec<crate::Issue> {
+        Vec::new()
+    }
+    /// Build a static `WaterField` for offline/bake contexts (navmesh, PCG, scatter, art, terrain query).
+    fn build_static_water_field(
+        &self,
+        _project: &crate::Project,
+        _physics: Option<&crate::Physics>,
+    ) -> Option<Box<dyn services::WaterField>> {
+        None
+    }
     fn init(&self, ctx: &InitCtx<'_>) -> Result<Box<dyn PluginState>>;
 
     fn pre_physics(&self, _state: &mut dyn PluginState, _ctx: &mut TickCtx<'_>) -> Result<()> {
@@ -533,7 +816,7 @@ impl PluginRegistry {
                 return Err(format!("cyclic plugin dependency involving {id}"));
             }
             if let Some(p) = plugins.get(id) {
-                for &dep in p.dependencies() {
+                for &dep in p.dependencies().iter().chain(p.optional_dependencies()) {
                     if plugins.contains_key(dep) {
                         visit(dep, plugins, visiting, visited, ordered)?;
                     }
@@ -584,6 +867,22 @@ impl PluginRegistry {
 
     pub fn ids(&self) -> &[PluginId] {
         &self.order
+    }
+
+    /// Build a static `WaterField` from the first active registered plugin that provides one.
+    pub fn build_static_water_field(
+        &self,
+        project: &crate::Project,
+        physics: Option<&crate::Physics>,
+    ) -> Option<Box<dyn services::WaterField>> {
+        for plugin in self.iter() {
+            if plugin.is_active(project)
+                && let Some(field) = plugin.build_static_water_field(project, physics)
+            {
+                return Some(field);
+            }
+        }
+        None
     }
 
     pub fn is_empty(&self) -> bool {

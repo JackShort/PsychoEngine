@@ -63,8 +63,6 @@ pub struct Terrain{
     #[serde(skip_serializing_if="Option::is_none")]
     pub surfaces:Option<crate::ground::Surfaces>,
     pub water:Water,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub hydrology:Option<crate::water::Config>,
     pub seed:u32,
     pub elevation:f32,
     pub relief:f32,
@@ -101,7 +99,7 @@ pub struct Brush{
 }
 impl Default for Terrain{
  fn default()->Self{
-    Self{form:Landform::Flat,water:Water::Dry,hydrology:None,seed:83,elevation:0.,relief:1.65,wavelength:19.,
+    Self{form:Landform::Flat,water:Water::Dry,seed:83,elevation:0.,relief:1.65,wavelength:19.,
         center:[0.,0.],radius:[32.,32.],shore:8.,max_grade:0.73,wade_depth:0.12,
         turf:"#789741".into(),beach:"#d8be81".into(),trail:"#b68d5c".into(),water_color:"#197084".into(),
         paths:vec![],brushes:vec![],field:None,surfaces:None,cell_patch:None}
@@ -123,7 +121,6 @@ impl Terrain{
  pub fn has_ground(&self)->bool{self.form!=Landform::Void}
  pub fn validate(&self)->Result<()>{
     if let Some(config)=&self.surfaces{config.validate()?}
-    if let Some(config)=&self.hydrology{config.validate()?}
     let point=|v:&[f32;2]|v.iter().all(|p|p.abs()<=512.);
     if !(self.elevation.abs()<=40.&&(0.0..=32.).contains(&self.relief)&&(1.0..=200.).contains(&self.wavelength)
         &&point(&self.center)&&self.radius.iter().all(|x|(1.0..=256.).contains(x))&&(1.0..=80.).contains(&self.shore)
@@ -205,18 +202,19 @@ impl Terrain{
     }
     d2.sqrt()
  }
- /// Static footprint before terrain depth testing. Use water::Field with
- /// environment.waterY for dynamic decks or an inherited mean water height.
+ /// Static footprint for legacy `Terrain.water` (`Dry` / `Sea` / `River`).
+ /// Use `plugin::services::static_water_field` when a compiled water plugin is active.
  pub fn water_at(&self,x:f32,z:f32)->bool{
-    if self.hydrology.is_some(){
-        return crate::water::Field::new(self,0.,None).rest_height(x,z).is_some()
-    }
     match self.water{
         Water::Dry=>false,Water::Sea=>true,
         Water::River=>(x-stream(z)).abs()<4.67&&z.abs()<68.
     }
  }
  pub fn bank(&self,x:f32,z:f32,level:f32)->f32{
-    crate::water::Field::new(self,level,None).bank(x,z)
+    match self.water{
+        Water::Dry=>1000.,
+        Water::River=>channel(x,z),
+        Water::Sea=>(self.height(x,z)-level-0.06)*2.8,
+    }
  }
 }

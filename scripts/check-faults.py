@@ -13,6 +13,8 @@ This script:
      asserts the test binary compiles cleanly and reports `test result: FAILED.`.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os

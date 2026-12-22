@@ -2,7 +2,7 @@
 //! every split substep, including the first tick after a level transition.
 //! Sample displaced volume and its first moment to recover righting torque.
 use super::*;
-use crate::water::{Field, Surface};
+use crate::plugin::services::{WaterField, WaterSurfaceSample};
 
 /// Weighted impulses per unit mass. Accumulate each component first so
 /// swapping the order of the two sides of a hull cannot integrate time twice.
@@ -27,7 +27,14 @@ impl Default for Forces {
     }
 }
 impl Forces {
-    fn add(&mut self, s: &Surface, weight: f64, offset: V, gravity: V, buoyancy: f64) {
+    fn add(
+        &mut self,
+        s: &WaterSurfaceSample,
+        weight: f64,
+        offset: V,
+        gravity: V,
+        buoyancy: f64,
+    ) {
         if weight <= 0. {
             return;
         }
@@ -45,43 +52,52 @@ impl Forces {
         self.resistance += (Mat::IDENTITY * offset.length_squared() - projection) * drag;
     }
 }
+type DeckPose<'a> = &'a dyn Fn(&str) -> Option<(glam::Vec3, glam::Quat)>;
+
 struct Vessel<'a, 'b> {
     body: &'a Rigid<'b>,
-    water: &'a Field<'b>,
-    provider: Option<crate::plugins::simulation::providers::Water<'b>>,
-    native: Option<&'b dyn crate::plugin::services::WaterField>,
+    terrain: &'a Terrain,
+    water: &'a dyn WaterField,
+    deck_pose: DeckPose<'a>,
     gravity: V,
     time: f32,
+    saw_waterfall: bool,
     forces: Forces,
 }
 impl<'a, 'b> Vessel<'a, 'b> {
-    fn waterline(&self, offset: V) -> Result<Option<Surface<'b>>> {
+    fn waterline(&mut self, offset: V) -> Result<Option<WaterSurfaceSample>> {
         let p = (self.body.origin() + offset).as_vec3();
-        let t = self.water.terrain;
-        let Some(s) = self
-            .water
-            .resolve(p, self.time, Some(self.body.id), self.provider, self.native)?
-        else {
+        let Some(mut s) = self.water.sample_for_body(
+            p,
+            self.time,
+            Some(self.body.id),
+            Some(self.deck_pose),
+        ) else {
             return Ok(None);
         };
-        if s.kind == crate::water::Kind::Waterfall {
+        if s.is_waterfall {
+            self.saw_waterfall = true;
             return Ok(None);
         }
-        if t.form != crate::Landform::Void && t.height(p.x, p.z) >= s.height {
+        let n = crate::plugin::services::validate_water_sample(&s)?;
+        s.normal = n;
+        if self.terrain.form != crate::Landform::Void && self.terrain.height(p.x, p.z) >= s.height {
             return Ok(None);
         }
         Ok(Some(s))
     }
-    fn contribute(&mut self, s: &Surface, weight: f64, offset: V) {
+    fn contribute(&mut self, s: &WaterSurfaceSample, weight: f64, offset: V) {
         if weight > 0.
-            && !self
-                .water
-                .clipped((self.body.origin() + offset).as_vec3(), Some(self.body.id))
+            && !self.water.is_clipped(
+                (self.body.origin() + offset).as_vec3(),
+                Some(self.body.id),
+                Some(self.deck_pose),
+            )
         {
             self.forces.add(
                 s,
                 weight,
-                offset-self.body.q*vec(self.body.body.center_of_mass),
+                offset - self.body.q * vec(self.body.body.center_of_mass),
                 self.gravity,
                 f64::from(self.body.body.buoyancy),
             );
@@ -198,20 +214,21 @@ impl Rigid<'_> {
     pub(super) fn water_kick(
         &mut self,
         gravity: V,
-        field: &Field<'_>,
-        provider: Option<crate::plugins::simulation::providers::Water<'_>>,
-        native: Option<&dyn crate::plugin::services::WaterField>,
+        terrain: &Terrain,
+        field: &dyn WaterField,
+        deck_pose: DeckPose<'_>,
         seconds: f32,
         dt: f64,
     ) -> Result<()> {
         let gravity = gravity * f64::from(self.body.gravity_scale);
         let mut vessel = Vessel {
             body: self,
+            terrain,
             water: field,
-            provider,
-            native,
+            deck_pose,
             gravity,
             time: seconds,
+            saw_waterfall: false,
             forces: Forces::default(),
         };
         match self.body.shape {
@@ -239,14 +256,29 @@ impl Rigid<'_> {
             }
             Shape::Mesh { .. } => {} // never dynamic
         }
+        let saw_waterfall = vessel.saw_waterfall;
         let mut water = vessel.forces;
-        if let Some(s) = field.fall(self.origin().as_vec3(), Some(self.id))
-            && field
-                .resolve(self.origin().as_vec3(), seconds, Some(self.id), provider, native)?
-                .is_some_and(|q| q.kind == crate::water::Kind::Waterfall)
-        {
+        let origin = self.origin().as_vec3();
+        let fall = if let Some(s) = field.waterfall(origin, Some(self.id), Some(deck_pose)) {
+            if field
+                .sample_for_body(origin, seconds, Some(self.id), Some(deck_pose))
+                .is_some_and(|q| q.is_waterfall)
+            {
+                Some(s)
+            } else {
+                None
+            }
+        } else if saw_waterfall {
+            field
+                .sample_for_body(origin, seconds, Some(self.id), Some(deck_pose))
+                .filter(|q| q.is_waterfall)
+        } else {
+            None
+        };
+        if let Some(s) = fall {
+            crate::plugin::services::validate_water_sample(&s)?;
             // A falling curtain imparts momentum but displaces no standing water.
-            water.add(&s, 1., -(self.q*vec(self.body.center_of_mass)), gravity, 0.);
+            water.add(&s, 1., -(self.q * vec(self.body.center_of_mass)), gravity, 0.);
         }
         if self.sleeping {
             if water.lift <= 1.00001
@@ -270,19 +302,4 @@ impl Rigid<'_> {
         }
         self.check()
     }
-}
-pub(super) fn follow(water: &mut Field<'_>, bodies: &[Rigid<'_>]) {
-    if !water
-        .terrain
-        .hydrology
-        .as_ref()
-        .is_some_and(|v| v.dry.iter().any(|d| d.follow.is_some()))
-    {
-        return;
-    }
-    water.update_decks(|id| {
-        let r = &bodies[bodies.binary_search_by_key(&id, |r| r.id).ok()?];
-        r.enabled
-            .then(|| (arr(r.origin()), r.q.to_array().map(|x| x as f32)))
-    });
 }

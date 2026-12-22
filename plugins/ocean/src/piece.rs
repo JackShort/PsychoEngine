@@ -1,137 +1,148 @@
-//! Detached bodies receive incident waves without taking a vessel wake slot.
-//! Projects select computational cost explicitly, independent of load.
-use super::*;
+//! Detached floating `ocean.Piece` bodies (up to 40 dynamic bodies).
+//! Receives incident waves and wakes without taking a vessel wake slot.
 
-pub(super) const COMPONENT: u32 = key("Piece");
-const MAX: usize = 40;
-pub(super) const COLUMN: u32 = 8;
-const UNSUPPORTED: u32 = 9;
-pub(super) const INVALID: u32 = 10;
+use crate::compound;
+use crate::geometry;
+use crate::hydro::{
+    BodyView, DiagSink, Hull, HullEntry, MIN_AREA, N, PieceEntry, StepFrame, V, Wrench, solve_body,
+};
+use crate::schema::{MAX_PIECES, PieceComponent, PieceDiagnostics, PiecePartsComponent};
+use crate::waves::{Sample, sqrt_f32};
+use std::collections::BTreeMap;
+use world::{BodyKind, Physics, Shape};
 
-fn field<T: psy::Words + Default>(id: u32, name: u32) -> T {
-    let mut value = T::default();
-    psy::get(id, COMPONENT, name, &mut value);
-    value
-}
+pub const COLUMN: u32 = 8;
+pub const UNSUPPORTED: u32 = 9;
+pub const INVALID: u32 = 10;
 
-pub(super) fn read_piece(b: &Body) -> Hull {
-    let id = b.id;
+pub(crate) fn read_piece(cfg: &PieceComponent) -> Hull {
     Hull {
         custom: false,
-        columns: [[0.; 4]; N],
-        heights: [0.; N],
-        area: 0.,
-        density: field(id, key("density")),
-        drag: field(id, key("drag")),
-        lift: [0.; 2],
-        damping: field(id, key("damping")),
-        friction: field(id, key("friction")),
-        spin: field(id, key("spin")),
-        ballast: 0.,
-        wake: 0.,
+        columns: [[0.0; 4]; N],
+        heights: [0.0; N],
+        area: 0.0,
+        density: cfg.density,
+        drag: cfg.drag,
+        lift: [0.0; 2],
+        damping: cfg.damping,
+        friction: cfg.friction,
+        spin: cfg.spin,
+        ballast: 0.0,
+        wake: 0.0,
     }
 }
 
-/// None selects exact local clipping of the closed shape.
-/// The prepared column accepts authored volume and geometric centroid,
-/// both independent of the local pivot chosen by the loaded body.
-pub(super) fn shape(b: &mut Body, bounds: &mut geometry::Bounds) -> Option<u32> {
-    if b.kind != psy::DYNAMIC {
+pub(crate) fn piece_shape_mode(
+    b: &BodyView<'_>,
+    cfg: &PieceComponent,
+    bounds: &mut geometry::Bounds,
+) -> Option<u32> {
+    if b.kind != BodyKind::Dynamic {
         return Some(UNSUPPORTED);
     }
-    if field::<u32>(b.id, key("model")) == 0 {
-        return if b.shape == psy::CONVEX {
+    if cfg.model == 0 {
+        return if matches!(b.shape, Shape::Convex { .. }) {
             None
         } else {
             Some(UNSUPPORTED)
         };
     }
-    let [x, y, z, volume] = field::<[f32; 4]>(b.id, key("column"));
-    let half = field::<V>(b.id, key("halfExtents"));
-    prepare([x, y, z, volume], half, bounds)
+    prepare(cfg.column, cfg.half_extents, bounds)
 }
-pub(super) fn prepare(
+
+pub(crate) fn prepare(
     [x, y, z, volume]: [f32; 4],
     half: V,
     bounds: &mut geometry::Bounds,
 ) -> Option<u32> {
     let [a, d, c] = half;
-    if x.abs() > 1000.
-        || y.abs() > 1000.
-        || z.abs() > 1000.
+    if x.abs() > 1000.0
+        || y.abs() > 1000.0
+        || z.abs() > 1000.0
         || half.iter().any(|&r| r < 1e-5)
         || volume < 1e-8
         || volume > 8.001 * a * d * c
-        || volume < (2. * MIN_AREA) * d
+        || volume < (2.0 * MIN_AREA) * d
     {
         return Some(INVALID);
     }
-    // Keep full volume, geometric centroid, height and horizontal aspect
-    // ratio. Tilt the prepared prism with the body. The resulting waterplane
-    // contributes to righting torque even if the centreline is submerged.
-    let k = sqrt(volume / (8. * a * d * c));
+    let k = sqrt_f32(volume / (8.0 * a * d * c));
     bounds[0] = [x, y, z];
     bounds[1] = [a * k, d, c * k];
     Some(COLUMN)
 }
-fn clear(id: u32, status: u32) {
-    let zero = [0f32; 3];
-    psy::set(id, COMPONENT, key("geometry"), &status);
-    for key in [key("capacity"), key("displacement"), key("sectionArea")] {
-        psy::set(id, COMPONENT, key, &0f32);
-    }
-    for key in [
-        key("center"),
-        key("dragForce"),
-        key("buoyancy"),
-        key("moment"),
-    ] {
-        psy::set(id, COMPONENT, key, &zero);
-    }
+
+fn clear(diag: &mut PieceDiagnostics, status: u32) {
+    *diag = PieceDiagnostics {
+        geometry: status,
+        ..Default::default()
+    };
 }
 
-pub(super) fn solve_pieces(
-    frame: &Frame,
-    receiving: &mut impl FnMut(u32, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> (f32, V, V),
-) -> i32 {
-    let mut ids = [0u32; MAX + 1];
-    let count = psy::members(COMPONENT, 0, &mut ids);
-    if count > MAX {
-        return 5;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_pieces(
+    frame: &StepFrame,
+    physics: &Physics,
+    hulls: &BTreeMap<String, HullEntry>,
+    pieces: &mut BTreeMap<String, PieceEntry>,
+    piece_parts: &BTreeMap<String, PiecePartsComponent>,
+    wrenches: &mut Vec<(String, Wrench)>,
+    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
+    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+) -> Result<(), String> {
+    if pieces.len() > MAX_PIECES {
+        return Err(format!("ocean supports at most {MAX_PIECES} Piece entities"));
     }
-    for &id in &ids[..count] {
-        if psy::get(id, HULL, key("bowMinusZ"), &mut 0u32) {
-            return 6;
+    for (id, entry) in pieces.iter_mut() {
+        if hulls.contains_key(id) {
+            return Err(format!("entity {id} cannot have both ocean.Hull and ocean.Piece"));
         }
-        let Some(mut b) = psy::body(id) else {
-            clear(id, UNSUPPORTED);
+        let Some(mut b) = BodyView::from_physics(id, physics) else {
+            clear(&mut entry.diag, UNSUPPORTED);
             continue;
         };
-        if b.flags & psy::ENABLED == 0 {
-            clear(id, 0);
+        if !b.enabled {
+            clear(&mut entry.diag, 0);
             continue;
         }
-        if b.shape == psy::COMPOUND {
-            if b.kind != psy::DYNAMIC {
-                clear(id, UNSUPPORTED);
-            } else if let Err(status) =
-                compound::solve(&mut b, field(id, key("model")), frame, receiving, sample)
-            {
-                clear(id, status);
+        if matches!(b.shape, Shape::Compound { .. }) {
+            if b.kind != BodyKind::Dynamic {
+                clear(&mut entry.diag, UNSUPPORTED);
+            } else {
+                match compound::solve(
+                    &mut b,
+                    &entry.config,
+                    piece_parts.get(id),
+                    &mut entry.diag,
+                    frame,
+                    receiving,
+                    sample,
+                ) {
+                    Ok(Some(w)) => wrenches.push((id.clone(), w)),
+                    Ok(None) => {}
+                    Err(status) => clear(&mut entry.diag, status),
+                }
             }
             continue;
         }
         let mut bounds = geometry::Bounds::default();
-        solve(
+        let mode = piece_shape_mode(&b, &entry.config, &mut bounds);
+        let h = read_piece(&entry.config);
+        let mut sink = DiagSink::Piece(&mut entry.diag);
+        let (_, wrench) = solve_body(
             &mut b,
             false,
-            COMPONENT,
+            h,
+            mode,
             &mut bounds,
             frame,
+            &mut sink,
             receiving,
             sample,
         );
+        if let Some(w) = wrench {
+            wrenches.push((id.clone(), w));
+        }
     }
-    0
+    Ok(())
 }

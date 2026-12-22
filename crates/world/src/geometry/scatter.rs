@@ -86,6 +86,15 @@ impl Scatter {
         water: f32,
         physics: Option<&Physics>,
     ) -> Result<ScatterResult> {
+        self.build_with_water(t, water, physics, None)
+    }
+    pub fn build_with_water(
+        &self,
+        t: &Terrain,
+        water: f32,
+        physics: Option<&Physics>,
+        water_field: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<ScatterResult> {
         t.validate()?;
         let [x0, z0, x1, z1] = self.bounds;
         let ordered = |r: [f32; 2], lo: f32, hi: f32| lo <= r[0] && r[0] <= r[1] && r[1] <= hi;
@@ -141,7 +150,11 @@ impl Scatter {
             rejected: Rejections::default(),
             next,
         };
-        let water = crate::water::Field::new(t, water, physics);
+        let fallback = crate::plugin::services::TerrainWaterRef {
+            terrain: t,
+            water_y: water,
+        };
+        let water: &dyn crate::plugin::services::WaterField = water_field.unwrap_or(&fallback);
         let spacing = f64::from(self.spacing);
         let mut cells: BTreeMap<(i32, i32), Vec<DVec2>> = BTreeMap::new();
         let floor_y = self

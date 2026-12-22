@@ -423,143 +423,21 @@ fn behavior_authority_is_checked_for_immediate_reads_and_queued_effects() {
         run(&p).step().unwrap();
     }
 }
-// A deliberately constant query exercises only the typed host contract.
-fn surface_slot(extra: &str) -> Plugin {
-    let wat = format!(
-        r#"(module
-    (import "psy_v2" "param" (func $read (param i32 i32 i32 i32 i32) (result i32)))
-    (import "psy_v2" "result" (func $out (param i32 i32 i32 i32 i32) (result i32)))
-    (memory (export "memory") 1)
-    (func (export "step") (param i32) (result i32)
-        i32.const {point} i32.const 64 i32.const 3 i32.const 0 i32.const 0 call $read drop
-        i32.const 0 f32.const 1 f32.store
-        i32.const 8 f32.const 1 f32.store
-        i32.const 36 i32.const 1 i32.store
-        {extra}
-        i32.const {height} i32.const 0 i32.const 1 i32.const 0 i32.const 0 call $out drop
-        i32.const {normal} i32.const 4 i32.const 3 i32.const 0 i32.const 0 call $out drop
-        i32.const {velocity} i32.const 16 i32.const 3 i32.const 0 i32.const 0 call $out drop
-        i32.const {foam} i32.const 32 i32.const 1 i32.const 0 i32.const 0 call $out drop
-        i32.const {wet} i32.const 36 i32.const 1 i32.const 0 i32.const 0 call $out drop
-        i32.const 0))"#,
-        point = wire::key("point"),
-        height = wire::key("height"),
-        normal = wire::key("normal"),
-        velocity = wire::key("velocity"),
-        foam = wire::key("foam"),
-        wet = wire::key("wet")
-    );
-    let mut m = manifest(
-        &wat,
-        json!({
-            "providers":{"water.surface":{"method":"lookup","version":1,"outside":"dry"}},
-            "methods":{"lookup":{"params":{"point":{"type":"vec3"}},"results":{
-                "height":{"type":"f32"},"normal":{"type":"vec3"},"velocity":{"type":"vec3"},
-                "foam":{"type":"f32"},"wet":{"type":"bool"}
-            }}}
-        }),
-    );
-    m.capabilities.insert("water.surface".into());
-    Plugin::from_wat(m.clone(), m.capabilities, &wat).unwrap()
-}
-
 #[test]
-fn query_provider_requires_matching_signature_version_permissions_and_unique_slot() {
-    let plugin = surface_slot("");
-    let mut p = Portfolio::default();
-    p.install("one", &plugin, None).unwrap();
-    assert!(
-        p.install("two", &plugin, None)
-            .unwrap_err()
-            .contains("water.surface provider conflict")
-    );
-    let mut other = plugin.clone();
-    other.grants.remove("water.surface");
-    assert!(other.validate_code().is_err());
-    let mut other = plugin.clone();
-    other
-        .manifest
-        .simulation
-        .as_mut()
-        .unwrap()
-        .providers
-        .surface
-        .as_mut()
-        .unwrap()
-        .version = 2;
-    assert!(other.validate_code().is_err());
-    let mut other = plugin.clone();
-    other
-        .manifest
-        .simulation
-        .as_mut()
-        .unwrap()
-        .methods
-        .get_mut("lookup")
-        .unwrap()
-        .mode = Mode::Command;
-    assert!(other.validate_code().is_err());
-    let mut other = plugin;
-    other
-        .manifest
-        .simulation
-        .as_mut()
-        .unwrap()
-        .methods
-        .get_mut("lookup")
-        .unwrap()
-        .results
-        .get_mut("wet")
-        .unwrap()
-        .kind = Kind::U32;
-    assert!(other.validate_code().is_err());
+fn providers_rejects_unknown_and_retired_wasm_water_slots() {
     assert!(serde_json::from_value::<providers::Providers>(json!({"unknown":{}})).is_err());
-}
-fn float_case() -> Value {
-    json!({"ticks":3,"terrain":{"form":"flat","water":"dry","elevation":-2},
-        "entities":[{"id":"marker","at":[1,2,1],"body":{"kind":"dynamic","buoyancy":2.0,
-            "shape":{"type":"sphere","radius":0.25}}}]})
-}
-#[test]
-fn builtin_buoyancy_consumes_a_pure_query_and_replays() {
-    let plugin = surface_slot("");
-    let a = plugin.test_simulation("source", &float_case()).unwrap();
-    let b = plugin.test_simulation("source", &float_case()).unwrap();
-    assert_eq!(a, b);
-    assert!(a["hooks"][0]["providers"]["queries"].as_u64().unwrap() > 0);
     assert!(
-        a["entities"]["marker"]["body"]["velocity"][1]
-            .as_f64()
-            .unwrap()
-            > 0.
+        serde_json::from_value::<providers::Providers>(json!({
+            "water.surface":{"method":"lookup","version":1,"outside":"dry"}
+        }))
+        .is_err()
     );
-    let dry = surface_slot("i32.const 36 i32.const 0 i32.store")
-        .test_simulation("source", &float_case())
-        .unwrap();
     assert!(
-        dry["entities"]["marker"]["body"]["velocity"][1]
-            .as_f64()
-            .unwrap()
-            < 0.
+        serde_json::from_value::<providers::Providers>(json!({
+            "water.render":{"version":1,"pass":"draw"}
+        }))
+        .is_err()
     );
-    let mut off = float_case();
-    off["entities"][0]["body"]["buoyancy"] = json!(0.);
-    let none = plugin.test_simulation("source", &off).unwrap();
-    assert_eq!(none["hooks"][0]["providers"]["queries"], 0);
-}
-#[test]
-fn invalid_surface_data_stops_solver_without_falling_back() {
-    for (code, reason) in [
-        ("i32.const 8 f32.const -1 f32.store", "upward normal"),
-        ("i32.const 32 f32.const 1.5 f32.store", "foam"),
-        ("i32.const 0 return", "must write"),
-        ("unreachable", "water.surface"),
-    ] {
-        let message = surface_slot(code)
-            .test_simulation("source", &float_case())
-            .unwrap_err();
-        assert!(message.contains(reason), "{message}");
-    }
 }
 #[path = "budget_mass_tests.rs"]
 mod budget_mass_tests;

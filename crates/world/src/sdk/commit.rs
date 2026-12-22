@@ -45,7 +45,7 @@ pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Row])->Result<Set<Str
 pub(super) struct Changeset<'a>{
     store:&'a mut Storage,game:&'a mut Arcade,nav:&'a Navigation,plan:&'a Plan,stage:&'a Stage,
     step:&'a mut Step,tick:u32,out:&'a mut Value,writes:Set<(String,String)>,retire:Set<String>,
-    seed:u32,plugins:crate::plugins::Batch,providers:crate::plugins::simulation::providers::Budget,water:crate::water::Queries<'a>,
+    seed:u32,plugins:crate::plugins::Batch,
     cache:crate::physics::FrameQueries,poses:crate::physics::animated::PoseCache,extensions:crate::plugins::simulation::Budget,
     creators:Map<String,String>,root_births:usize,root_retires:usize,queries:usize,visits:usize,commands:usize,results:Map<String,Value>,
 }
@@ -61,7 +61,7 @@ impl<'a> Changeset<'a>{
                 }
             }
         }else{out["actors"]=json!({});}
-        Ok(Self{seed,plugins:Default::default(),water:Default::default(),store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,poses:Default::default(),extensions:scene.extensions,providers:scene.providers,creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
+        Ok(Self{seed,plugins:Default::default(),store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,poses:Default::default(),extensions:scene.extensions,creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
     }
     fn log(&mut self,kind:&str,detail:Value)->Result<()>{
         if self.step.events.len()>=512{return Err("SDK event budget exceeded".into())}
@@ -427,14 +427,17 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 self.visits+=report["rays"].as_u64().unwrap_or(0) as usize;
                 report
             },
-            Some("water")=>self.water.sample(self.stage,&self.game.physics,self.tick,query,self.game.water_provider(self.stage,self.tick.saturating_sub(1),self.seed,&self.providers),self.game.native_water_field(self.stage))?,
+            Some("water")=>crate::plugin::services::query_water_request(self.stage,self.tick,query,self.game.native_water_field(self.stage))?,
             Some("terrain")=>{
                 let [x,z]=coord("point")?;let t=&self.stage.terrain;
-                let provider=self.game.water_provider(self.stage,self.tick.saturating_sub(1),self.seed,&self.providers);
                 let native=self.game.native_water_field(self.stage);
-                let height=if provider.is_some()||native.is_some()||t.hydrology.is_some(){
-                    let (water,time)=self.water.field(self.stage,&self.game.physics,self.tick);
-                    water.resolve(glam::vec3(x,self.stage.water_y,z),time,None,provider,native)?.map(|s|s.height)
+                let height=if let Some(field)=native{
+                    let seconds=self.tick.saturating_sub(1) as f32 / crate::HZ as f32;
+                    let p=glam::vec3(x,self.stage.water_y,z);
+                    match field.sample(p,seconds){
+                        Some(s)=>{crate::plugin::services::validate_water_sample(&s)?;Some(s.height)}
+                        None=>None,
+                    }
                 }else{Some(self.stage.water_y)};
                 json!({"height":t.height(x,z),"normal":t.normal(x,z).to_array(),"road":t.road(x,z),"water":height})
             }

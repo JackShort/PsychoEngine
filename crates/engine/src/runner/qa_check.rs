@@ -548,6 +548,17 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
         let (kind, hint) = map_project_issue_kind(&issue.rule);
         audit.push("error", kind, &issue.path, &issue.message, hint);
     }
+    let mut plugin_issues = Vec::new();
+    crate::plugin::global_author_registry().validate_project(p, &mut plugin_issues);
+    for issue in &plugin_issues {
+        let rule = issue["rule"].as_str().unwrap_or("plugin.invalid");
+        let path = issue["path"].as_str().unwrap_or("game.pluginConfigs");
+        let message = issue["message"]
+            .as_str()
+            .unwrap_or("plugin validation failed");
+        let (kind, hint) = map_project_issue_kind(rule);
+        audit.push("error", kind, path, message, hint);
+    }
 
     // 2. Script compilation & behavior/library cross-checks.
     checked += p.scripts.len();

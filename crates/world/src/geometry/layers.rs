@@ -39,11 +39,19 @@ impl Changes {
             self.regions.push(bounds)
         }
     }
+    pub fn between_projects(before: &crate::Project, after: &crate::Project) -> Self {
+        if before.game.plugin_configs.get("ocean") != after.game.plugin_configs.get("ocean") {
+            return Self {
+                all: true,
+                ..Self::default()
+            };
+        }
+        Self::between(before.game.terrain(), after.game.terrain())
+    }
     pub fn between(before: &Terrain, after: &Terrain) -> Self {
         let mut changes = Self::default();
         if before.form != after.form
             || before.water != after.water
-            || before.hydrology != after.hydrology
             || before.seed != after.seed
             || before.elevation != after.elevation
             || before.relief != after.relief

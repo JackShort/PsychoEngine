@@ -68,29 +68,6 @@ impl Barrier {
     ) -> Option<crate::climate::field::Binding<'a>> {
         self.storage.atmosphere(stage)
     }
-    pub(crate) fn water<'a>(
-        &'a self,
-        stage: &'a crate::Stage,
-        physics: &'a crate::Physics,
-        tick: u32,
-        budget: &'a providers::Budget,
-    ) -> Option<providers::Water<'a>> {
-        providers::Water::bind(
-            View {
-                stage,
-                walk: None,
-                physics,
-                tick,
-                locks: None,
-                seed: self.seed,
-                poses: &self.poses, previous:&self.previous, pose_tick:tick, joint_layers:&self.joint_layers,
-                weather: &self.weather,
-                sounds: &self.sounds,
-            },
-            &self.storage,
-            budget,
-        )
-    }
     pub(crate) fn read(
         &self,
         packet: &Value,

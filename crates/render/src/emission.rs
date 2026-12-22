@@ -419,6 +419,7 @@ impl StatefulPipelines {
 struct CachedStatefulBindings {
     depth: w::TextureView,
     acceleration: Buffer,
+    water: Buffer,
     groups: [w::BindGroup; 2],
 }
 
@@ -1384,7 +1385,7 @@ impl Simulation {
         let mut cache = self.stateful_cache.borrow_mut();
         if cache
             .as_ref()
-            .is_none_or(|c| c.depth != *depth_view || c.acceleration != *acceleration)
+            .is_none_or(|c| c.depth != *depth_view || c.acceleration != *acceleration || c.water != *water)
         {
             let groups = self.build_stateful_groups(
                 d,
@@ -1398,6 +1399,7 @@ impl Simulation {
             *cache = Some(CachedStatefulBindings {
                 depth: depth_view.clone(),
                 acceleration: acceleration.clone(),
+                water: water.clone(),
                 groups,
             });
         }
@@ -1630,10 +1632,7 @@ mod tests {
         let mut run =
             world::Run::new(&project, &world::cook_rules(script).unwrap(), 119, 0).unwrap();
 
-        let source = crate::gpu::shader_source::link(
-            &[world::water::WGSL, include_str!("shaders/emission.wgsl")].join("\n"),
-            false,
-        );
+        let source = crate::gpu::shader_source::link(include_str!("shaders/emission.wgsl"), false);
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("emission test shader"),
             source: w::ShaderSource::Wgsl(source.into()),
@@ -1937,10 +1936,7 @@ mod tests {
         project.scripts.insert(project.game.rules.clone(), script.into());
         let run = world::Run::new(&project, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
 
-        let source = crate::gpu::shader_source::link(
-            &[world::water::WGSL, include_str!("shaders/emission.wgsl")].join("\n"),
-            false,
-        );
+        let source = crate::gpu::shader_source::link(include_str!("shaders/emission.wgsl"), false);
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("stateful emission test shader"),
             source: w::ShaderSource::Wgsl(source.into()),

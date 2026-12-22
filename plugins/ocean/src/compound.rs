@@ -1,13 +1,23 @@
-//! A dynamic compound is one owner of many watertight disjoint boundaries.
-//! Each boundary samples the local water independently. Air between floats
-//! never displaces water and the whole body receives just one force and torque.
-use super::*;
+//! Multi-part `Shape::Compound` flotation (up to 16 disjoint watertight parts).
+//!
+//! Each part samples the local free surface independently so air gaps between
+//! pontoons/floats never displace water; the whole rigid body receives a single
+//! net force and torque in its true principal inertia frame.
 
-const MAX: usize = 16;
-const PREPARED: u32 = key("PieceParts");
-const EXACT_STATUS: u32 = 11;
-const PROXY_STATUS: u32 = 12;
-const INVALID_RANGE: u32 = 13;
+use crate::geometry;
+use crate::hydro::{
+    BodyView, DiagSink, MIN_AREA, N, StepFrame, V, Wrench, add, axes, cross, finish, local_vec,
+    mul, resistance, sub, world_vec,
+};
+use crate::piece;
+use crate::schema::{
+    MAX_COMPOUND_PARTS, PieceComponent, PieceDiagnostics, PiecePartsComponent,
+};
+use crate::waves::{Sample, sqrt_f32};
+
+pub const EXACT_STATUS: u32 = 11;
+pub const PROXY_STATUS: u32 = 12;
+pub const INVALID_RANGE: u32 = 13;
 
 #[derive(Clone, Copy, Default)]
 struct Contact {
@@ -19,75 +29,69 @@ struct Contact {
     flow: V,
 }
 
-/// Solve pressure per member and distribute resistance at its submerged
-/// centroid. Principal moments belong to the complete, possibly ballasted
-/// assembly. No individual member changes mass or acquires a wake slot.
-pub(super) fn solve(
-    b: &mut Body,
-    model: u32,
-    frame: &Frame,
-    receiving: &mut impl FnMut(u32, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> (f32, V, V),
-) -> Result<(), u32> {
-    let mut ranges = [[0; 4]; MAX];
-    let count = psy::mesh_parts(b.id, 0, &mut ranges);
-    if count == 0 || count as f32 != b.dimensions[0] {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve(
+    b: &mut BodyView<'_>,
+    cfg: &PieceComponent,
+    parts_cfg: Option<&PiecePartsComponent>,
+    diag: &mut PieceDiagnostics,
+    frame: &StepFrame,
+    receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
+    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+) -> Result<Option<Wrench>, u32> {
+    let indexed: Vec<(&[[f32; 3]], &[[u16; 3]])> = b.shape.indexed_parts().collect();
+    let count = indexed.len();
+    if count == 0 || count > MAX_COMPOUND_PARTS || count as f32 != b.dimensions[0] {
         return Err(INVALID_RANGE);
     }
-    let mut columns = [[0.; 4]; MAX];
-    let mut orientations = [[0., 0., 0., 1.]; MAX];
-    let mut extents = [[0.; 3]; MAX];
-    let prepared = model == 1;
-    if prepared {
-        let mut n = 0u32;
-        if !psy::get(b.id, PREPARED, key("count"), &mut n)
-            || n as usize != count
-            || !psy::get(b.id, PREPARED, key("orientations"), &mut orientations)
-            || !psy::get(b.id, PREPARED, key("columns"), &mut columns)
-            || !psy::get(b.id, PREPARED, key("halfExtents"), &mut extents)
-        {
+    let prepared = cfg.model == 1;
+    let (orientations, columns, extents) = if prepared {
+        let Some(p) = parts_cfg else {
+            return Err(piece::INVALID);
+        };
+        if p.count as usize != count {
             return Err(piece::INVALID);
         }
-    }
-    let mass = psy::mass_frame(b.id).ok_or(INVALID_RANGE)?;
-    let principal = axes(mass.inertia_orientation);
-    b.inertia = mass.inertia;
+        (p.orientations, p.columns, p.half_extents)
+    } else {
+        (
+            [[0.0, 0.0, 0.0, 1.0]; MAX_COMPOUND_PARTS],
+            [[0.0; 4]; MAX_COMPOUND_PARTS],
+            [[0.0; 3]; MAX_COMPOUND_PARTS],
+        )
+    };
+    let principal = axes(b.inertia_orientation);
     let a = axes(b.rotation);
-    let pivot_world = world(&a, mass.center_of_mass);
-    let mut h = piece::read_piece(b);
+    let pivot_world = world_vec(&a, b.center_of_mass);
+    let mut h = piece::read_piece(cfg);
     let mut total = geometry::Plane {
         status: if prepared { PROXY_STATUS } else { EXACT_STATUS },
         ..Default::default()
     };
-    let mut contacts = [Contact::default(); MAX];
-    let mut pressure_moment = [0.; 3];
-    let mut volume = 0.;
-    let mut area = 0.;
-    let (mut vertex, mut face) = (0, 0);
-    for i in 0..count {
-        let [v0, vertices, t0, faces] = ranges[i];
-        if v0 != vertex
-            || t0 != face
-            || !(4..=64).contains(&vertices)
-            || !(4..=124).contains(&faces)
+    let mut contacts = [Contact::default(); MAX_COMPOUND_PARTS];
+    let mut pressure_moment = [0.0; 3];
+    let mut volume = 0.0;
+    let mut area = 0.0;
+    for (i, &(verts, tris)) in indexed.iter().enumerate() {
+        if !(4..=geometry::VERTICES).contains(&verts.len())
+            || !(4..=geometry::TRIANGLES).contains(&tris.len())
         {
             return Err(INVALID_RANGE);
         }
-        vertex += vertices;
-        face += faces;
         let mut bounds = geometry::Bounds::default();
         if prepared && piece::prepare(columns[i], extents[i], &mut bounds) != Some(piece::COLUMN) {
             return Err(piece::INVALID);
         }
         let subshape = geometry::Part {
-            range: ranges[i],
+            vertices: verts,
+            triangles: tris,
             orientation: orientations[i],
-            pivot: mass.center_of_mass,
+            pivot: b.center_of_mass,
             principal,
         };
         let mut plane = geometry::Plane::default();
-        h.columns[0] = [0.; 4];
-        h.heights[0] = 0.;
+        h.columns[0] = [0.0; 4];
+        h.heights[0] = 0.0;
         geometry::load(
             b,
             false,
@@ -105,20 +109,18 @@ pub(super) fn solve(
         total.second = add(total.second, plane.second);
         let [x, keel, z, s] = h.columns[0];
         let wet = h.heights[0];
-        if wet <= 0. || s < MIN_AREA {
+        if wet <= 0.0 || s < MIN_AREA {
             continue;
         }
         let point = [x, keel + 0.5 * wet, z];
         let dv = s * wet;
         volume += dv;
-        pressure_moment = add(pressure_moment, mul(world(&a, point), dv));
+        pressure_moment = add(pressure_moment, mul(world_vec(&a, point), dv));
         area += s;
-        // Model 1 reuses one sample for the plane and incident motion. Model
-        // 0 samples the actual current at the centre of displaced volume.
         let (_, normal, flow) = if prepared {
             plane.incident
         } else {
-            let p = add(b.translation, world(&a, point));
+            let p = add(b.translation, world_vec(&a, point));
             sample(plane.mask, p[0], p[2])
         };
         contacts[i] = Contact {
@@ -130,23 +132,18 @@ pub(super) fn solve(
             flow,
         };
     }
-    if vertex != b.vertices || face != b.triangles {
-        return Err(INVALID_RANGE);
-    }
 
-    // Defer all publication until every boundary has been checked. Area
-    // fractions partition this body's resistance and impulse budget.
-    let gravity = (-frame.gravity[1] * b.gravity_scale).max(0.);
-    let heave = 2. * h.damping * sqrt(h.density * gravity * area * b.mass);
+    let gravity = (-frame.gravity[1] * b.gravity_scale).max(0.0);
+    let heave = 2.0 * h.damping * sqrt_f32(h.density * gravity * area * b.mass);
     h.area = area;
-    let mut drag = [0.; 3];
-    let mut moment = [0.; 3];
+    let mut drag = [0.0; 3];
+    let mut moment = [0.0; 3];
     for c in &contacts[..count] {
-        if c.wet <= 0. {
+        if c.wet <= 0.0 {
             continue;
         }
-        let r = sub(c.point, mass.center_of_mass);
-        let lever = world(&a, r);
+        let r = sub(c.point, b.center_of_mass);
+        let lever = world_vec(&a, r);
         let velocity = add(b.velocity, cross(b.angular_velocity, lever));
         b.dimensions = c.half;
         let (local_drag, _) = resistance(
@@ -154,23 +151,24 @@ pub(super) fn solve(
             b,
             frame,
             r,
-            local(&a, sub(velocity, c.flow)),
-            local(&a, c.normal),
+            local_vec(&a, sub(velocity, c.flow)),
+            local_vec(&a, c.normal),
             c.area,
             c.wet,
             heave,
             Some(&principal),
         );
-        let force = world(&a, local_drag);
+        let force = world_vec(&a, local_drag);
         drag = add(drag, force);
         moment = add(moment, cross(lever, force));
     }
-    let buoyancy = [0., volume * h.density * gravity, 0.];
-    let principal_world = principal.map(|column| world(&a, column));
-    finish(
+    let buoyancy = [0.0, volume * h.density * gravity, 0.0];
+    let principal_world = principal.map(|column| world_vec(&a, column));
+    let mut sink = DiagSink::Piece(diag);
+    let (_, wrench) = finish(
         b,
         frame,
-        piece::COMPONENT,
+        &mut sink,
         &h,
         principal_world,
         pivot_world,
@@ -181,9 +179,9 @@ pub(super) fn solve(
         pressure_moment,
         buoyancy,
         drag,
-        [0.; 3],
+        [0.0; 3],
         moment,
-        [0.; N],
+        [0.0; N],
     );
-    Ok(())
+    Ok(wrench)
 }
