@@ -99,7 +99,7 @@ The hook into the shared render path is three edits in `crates/render/src/render
 ./scripts/with-env cargo test --locked -p engine --lib pack::tests
 ./scripts/with-env cargo check --locked -p player --target wasm32-unknown-unknown
 ./scripts/with-env scripts/wasm.sh web
-./scripts/with-env cargo build --locked -p engine
+./scripts/with-env cargo build --locked -p pe
 ./scripts/with-env python3 -B tests/e2e/debug_draw.py --engine target/release/engine
 ```
 

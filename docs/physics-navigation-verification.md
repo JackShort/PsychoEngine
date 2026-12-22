@@ -30,7 +30,7 @@ The checks below cover the physical world and world-building portions of design 
 From the engine directory, build a matching browser client with `scripts/wasm.sh` or use an existing one. Set `CLIENT` to its directory. Browser checks require the local Chromium and Playwright setup used by the other player tests.
 
 ```sh
-cargo build --locked -p engine --bin engine
+cargo build --locked -p pe --bin engine
 cargo build --locked -p world --features compiler --example trace
 cargo test --locked -p world --features compiler --lib
 cargo test --locked -p engine --lib

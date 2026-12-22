@@ -72,7 +72,7 @@ All reads see the same committed poses throughout dispatch. A pending command to
 From the engine directory, use a native host, trace executable and exported client built from matching sources.
 
 ```sh
-cargo build --locked -p engine --bin engine
+cargo build --locked -p pe --bin engine
 cargo build --locked -p world --features compiler --example trace
 ```
 

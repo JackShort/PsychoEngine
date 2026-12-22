@@ -17,7 +17,7 @@ Use [point emitters](plugin-lights.md) to supply fixed-tick world lights from a 
 Start in the engine directory with the developer environment on PATH. Rust needs the `wasm32-unknown-unknown` target.
 
 ```sh
-cargo build -p engine --bin engine
+cargo build -p pe --bin engine
 cargo build -p world --features compiler --example trace
 ```
 

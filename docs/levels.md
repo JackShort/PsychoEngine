@@ -107,7 +107,7 @@ Run `cargo test -p world --features compiler --lib levels` and `node tests/unit/
 Build the CLI and browser player, then run the public integration check.
 
 ```sh
-cargo build -p engine --bin engine
+cargo build -p pe --bin engine
 cargo build -p world --features compiler --example trace
 scripts/wasm.sh web
 ```
