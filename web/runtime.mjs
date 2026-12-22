@@ -433,7 +433,7 @@ function queueMaterials(resident){
 }
 // Reconsider outstanding layers at dispatch, after the actual camera and poses
 // have been submitted. No slot implies a character, landscape or other role.
-function nextMaterial(allowExtra=true){
+function nextMaterial(allowExtra=true,readingExtra=false){
   const coverage=renderer.materialDemand?.()
   const model=32,fur=8,armour=16,leaves=2
   const pendingBase=new Set()
@@ -457,9 +457,10 @@ function nextMaterial(allowExtra=true){
       best=i;tier=layerTier;score=area;tie=category
     }
   }
-  // Detail starts on an idle queue. Let it drain for hinted detail instead of
-  // refilling it with offscreen base layers.
-  if(!allowExtra&&tier<2&&materialRequests.some(l=>l.early&&l.extra&&!pendingBase.has(l.slot)))return null
+  // Detail starts on an idle queue. Let it drain for hinted or visible detail
+  // instead of refilling it with offscreen base layers. One of those may still
+  // use the time another detail map takes to read and decode.
+  if(!allowExtra&&!readingExtra&&tier<2&&materialRequests.some(l=>l.extra&&(l.early||coverage?.[l.slot]>0)&&!pendingBase.has(l.slot)))return null
   return best<0?null:materialRequests.splice(best,1)[0]
 }
 // Slots whose detail is being fetched, decoded or uploaded.
@@ -704,7 +705,7 @@ function stream(earlyOnly=false) {
   // Gate the selected job, including retries, while a sliced packet is live.
   followGoals()
   const layer=materialRequests.length && activeLoads<2 && complete.length<2
-    && nextMaterial(activeLoads===0 && complete.length===0)
+    && nextMaterial(activeLoads===0 && complete.length===0,reading.some(edge=>edge>512))
   if(layer)loadMaterial(layer)
   if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!complete.length){
     const job=loadGeneration

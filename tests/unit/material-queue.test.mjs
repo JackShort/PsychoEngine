@@ -56,6 +56,13 @@ test('visible foreground detail preempts zero-demand offscreen base layers',()=>
   const first=w.next()
   assert.deepEqual([first.slot,first.edge],[11,512])
   // 2) Visible hero's 1024px detail now preempts unseen offscreen 512px slots 40 & 41.
+  // It waits for an idle queue, which they must not refill meanwhile.
+  assert.equal(w.next(false),null)
+  // One may go beside a detail map that is still being read.
+  const beside=worker(layers)
+  beside.reset({11:512})
+  beside.demand[11]=.55
+  assert.equal(beside.next(false,true).slot,40)
   const second=w.next()
   assert.deepEqual([second.slot,second.edge],[11,1024])
   // 3) Offscreen bases load next, followed by offscreen detail.

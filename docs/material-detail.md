@@ -52,7 +52,7 @@ A held item that has not been raised yet covers no pixels, so on a cold start it
 }
 ```
 
-Hinted 512 maps go first. Hinted 1K and 2K packets follow once every visible material has its 512 map, ahead of other high packets and all offscreen maps. Models that share a pooled texture layer share the hint, so one hinted model is enough. The order is the same in the browser and the desktop player, after a level change and after `retryDetail()`.
+Without the hint, visible materials already go first: their 512 maps, then their 1K and 2K packets, then the 512 maps of everything offscreen. Hinted 512 maps go ahead of all of these. Hinted 1K and 2K packets follow once every visible material has its 512 map, ahead of other high packets and all offscreen maps. Models that share a pooled texture layer share the hint, so one hinted model is enough. The order is the same in the browser and the desktop player, after a level change and after `retryDetail()`.
 
 By itself, the hint only reorders downloads. It adds no bandwidth, and a player who raises the item before its files arrive still sees the lower level. Every hinted map delays the others, so keep it to a few materials. Virtual tiles still follow the camera; the hint covers only their 512 map. Reimport a model to change the setting. To hold the start until detail has loaded, use `readyWhen: 'detail-strict'` when [embedding](embed.md), at the cost of a longer cold start for the whole scene.
 

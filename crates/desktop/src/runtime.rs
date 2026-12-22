@@ -2362,27 +2362,27 @@ impl Runtime {
             .and_then(View::spatial)
             .map(|r| r.material_demand())
             .unwrap_or_default();
+        let reading_extra = self.reading.iter().any(|&edge| edge > 512);
+        Self::pick(&self.requests, &coverage, allow_extra, reading_extra).map(|i| self.requests.remove(i))
+    }
+    fn pick(requests: &[MaterialRequest], coverage: &[f32], allow_extra: bool, reading_extra: bool) -> Option<usize> {
         const MODEL: u32 = 32;
         const FUR: u32 = 8;
         const ARMOUR: u32 = 16;
         const LEAVES: u32 = 2;
-        let pending: HashSet<u32> = self
-            .requests
+        let seen = |slot: u32| coverage.get(slot as usize).copied().unwrap_or(0.) as f64;
+        let pending: HashSet<u32> = requests
             .iter()
             .filter(|l| !l.extra)
             .map(|l| l.slot)
             .collect();
         let (mut best, mut tier, mut score, mut tie) = (None::<usize>, -1i32, -1f64, -1i32);
-        for (i, layer) in self.requests.iter().enumerate() {
+        for (i, layer) in requests.iter().enumerate() {
             if layer.extra && (!allow_extra || pending.contains(&layer.slot)) {
                 continue;
             }
             // `loadEarly` counts as filling the screen before its model is drawn.
-            let projected = if layer.early {
-                1.
-            } else {
-                coverage.get(layer.slot as usize).copied().unwrap_or(0.) as f64
-            };
+            let projected = if layer.early { 1. } else { seen(layer.slot) };
             let shared = layer.flags & MODEL == 0;
             let area = if shared { projected.max(1. / 64.) } else { projected };
             let layer_tier = if layer.extra {
@@ -2409,13 +2409,14 @@ impl Runtime {
                 (best, tier, score, tie) = (Some(i), layer_tier, area, category);
             }
         }
-        // Detail starts on an idle queue. Let it drain for hinted detail instead
-        // of refilling it with offscreen base layers.
-        let waiting = |l: &MaterialRequest| l.early && l.extra && !pending.contains(&l.slot);
-        if !allow_extra && tier < 2 && self.requests.iter().any(waiting) {
+        // Detail starts on an idle queue. Let it drain for hinted or visible
+        // detail instead of refilling it with offscreen base layers. One of
+        // those may still use the time another detail map takes to read.
+        let waiting = |l: &MaterialRequest| l.extra && (l.early || seen(l.slot) > 0.) && !pending.contains(&l.slot);
+        if !allow_extra && !reading_extra && tier < 2 && requests.iter().any(waiting) {
             return None;
         }
-        best.map(|i| self.requests.remove(i))
+        best
     }
     /// Start reading the next early layers. Base maps go first, and detail
     /// waits for the last of them, so none can replace its own detail.
@@ -3791,6 +3792,24 @@ mod tests {
         assert_eq!(Startup::start(&detail[2..], 1, &[2048]), None);
         assert_eq!(Startup::start(&[request(2, 4096, true)], 0, &[]), Some(0));
         assert_eq!(Startup::start(&detail[..1], 0, &[]), None);
+    }
+
+    #[test]
+    fn visible_detail_goes_ahead_of_offscreen_base_maps() {
+        let model = |slot, edge| MaterialRequest { slot, edge, file: edge, extra: edge > 512, flags: 32, early: false };
+        let requests = [model(1, 512), model(3, 1024), model(2, 2048), model(4, 1024)];
+        let coverage = [0., 0., 0.4, 0.1];
+        assert_eq!(Runtime::pick(&requests, &coverage, true, false), Some(2));
+        // It waits for an idle queue, which offscreen maps must not refill.
+        assert_eq!(Runtime::pick(&requests, &coverage, false, false), None);
+        // One may go beside a detail map that is still being read.
+        assert_eq!(Runtime::pick(&requests, &coverage, false, true), Some(0));
+        // A visible base map need not wait, nor does its own detail go first.
+        let base = [model(1, 512), model(2, 2048), model(2, 512)];
+        assert_eq!(Runtime::pick(&base, &coverage, false, false), Some(2));
+        // With nothing visible left, offscreen base maps go before detail.
+        assert_eq!(Runtime::pick(&requests, &[], false, false), Some(0));
+        assert_eq!(Runtime::pick(&requests, &[], true, false), Some(0));
     }
 
     #[test]
