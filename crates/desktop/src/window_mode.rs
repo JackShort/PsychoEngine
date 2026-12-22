@@ -98,6 +98,12 @@ fn apply(window: &Window, mode: Mode) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn refresh_rate(window: &Window) -> Option<f64> {
+    let rate = window.current_monitor()?.refresh_rate_millihertz()?;
+    Some(rate as f64 / 1000.)
+}
+
 struct Placement {
     monitor: Option<MonitorHandle>,
     position: Option<PhysicalPosition<i32>>,
@@ -180,6 +186,8 @@ pub struct WindowMode {
     exclusive: bool,
     #[cfg(not(target_os = "macos"))]
     monitor: Option<MonitorHandle>,
+    #[cfg(windows)]
+    refresh: (Instant, Option<f64>),
 }
 
 impl WindowMode {
@@ -193,8 +201,19 @@ impl WindowMode {
             exclusive: desktop_video_mode(&window).is_some(),
             #[cfg(not(target_os = "macos"))]
             monitor: window.current_monitor(),
+            #[cfg(windows)]
+            refresh: (Instant::now(), refresh_rate(&window)),
             window,
         }
+    }
+    /// The display's refresh rate in hertz. The user can change it at any
+    /// time and winit sends no event for that, so look once a second.
+    #[cfg(windows)]
+    pub fn refresh_rate(&mut self) -> Option<f64> {
+        if self.refresh.0.elapsed() >= Duration::from_secs(1) {
+            self.refresh = (Instant::now(), refresh_rate(&self.window));
+        }
+        self.refresh.1
     }
     pub fn mode(&self) -> &'static str {
         self.mode.name()
@@ -249,6 +268,10 @@ impl WindowMode {
         {
             self.monitor = monitor;
             self.exclusive = desktop_video_mode(&self.window).is_some();
+            #[cfg(windows)]
+            {
+                self.refresh = (Instant::now(), refresh_rate(&self.window));
+            }
         }
         let observed = Mode::observe(&self.window);
         if let Some(change) = &mut self.change {

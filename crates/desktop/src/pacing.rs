@@ -398,6 +398,16 @@ impl Resolution {
     }
 }
 
+fn common_rate(hz: f64) -> f64 {
+    const COMMON: [f64; 15] = [
+        24., 30., 48., 50., 60., 72., 75., 80., 90., 96., 100., 120., 144., 165., 240.,
+    ];
+    COMMON
+        .into_iter()
+        .find(|x| (hz - x).abs() < x * 0.016)
+        .unwrap_or((hz + 0.5).floor())
+}
+
 /// A display opportunity is one pass of the window's redraw loop. The fixed
 /// tick clock and interpolation use real elapsed time, never this rate.
 pub struct Cadence {
@@ -466,6 +476,21 @@ impl Cadence {
         self.times.clear();
         self.next = None;
     }
+    /// The rate the system reports for the window's display. Use it in place
+    /// of [`Self::callback`] where the redraw loop does not follow the display.
+    pub fn display_rate(&mut self, hz: f64) {
+        if hz.is_finite() && (20. ..=1000.).contains(&hz) {
+            self.refresh = 1000. / common_rate(hz);
+        }
+    }
+    /// When [`Self::due`] next accepts a frame that no input hurries.
+    pub fn wake(&self, active: bool) -> f64 {
+        let duration = 1000. / if active { self.selected } else { 30. };
+        self.next.map_or(0., |next| next - self.slack(duration))
+    }
+    fn slack(&self, duration: f64) -> f64 {
+        0.48 * self.refresh.min(duration)
+    }
     /// The median scan time rejects one missed pass or a display transition.
     pub fn callback(&mut self, scan: f64) {
         if !scan.is_finite() || !(3. ..=45.).contains(&scan) {
@@ -475,14 +500,7 @@ impl Cadence {
         if self.display.len() >= 32 {
             self.display.sort_by(f64::total_cmp);
             let hz = 1000. / ((self.display[15] + self.display[16]) * 0.5);
-            const COMMON: [f64; 15] = [
-                24., 30., 48., 50., 60., 72., 75., 80., 90., 96., 100., 120., 144., 165., 240.,
-            ];
-            let rate = COMMON
-                .into_iter()
-                .find(|x| (hz - x).abs() < x * 0.016)
-                .unwrap_or((hz + 0.5).floor());
-            self.refresh = 1000. / rate;
+            self.refresh = 1000. / common_rate(hz);
             self.display.clear();
         }
     }
@@ -563,7 +581,7 @@ impl Cadence {
             self.next = Some(time + duration);
             return true;
         };
-        let early = time < next - 0.48 * self.refresh.min(duration);
+        let early = time < next - self.slack(duration);
         if early && (active || !has_events) {
             return false;
         }
@@ -599,6 +617,41 @@ mod tests {
             let m = load(r, i);
             r.update(*frame, m, &gpu, true, true, 60.0);
         }
+    }
+
+    #[test]
+    fn a_sleeping_loop_wakes_exactly_when_a_frame_is_due() {
+        for (hz, active) in [(59.94, true), (60., false), (165., true), (240., true)] {
+            let mut c = Cadence::new(false, None);
+            c.display_rate(hz);
+            assert_eq!(c.wake(active), 0.);
+            assert!(c.due(100., active, false));
+            for _ in 0..200 {
+                let wake = c.wake(active);
+                assert!(!c.due(wake - 0.01, active, false));
+                assert!(c.due(wake + 0.01, active, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reported_display_rate_bounds_the_automatic_cadence() {
+        let settle = |hz: f64| {
+            let mut c = Cadence::new(false, None);
+            c.display_rate(hz);
+            let mut frame = 0;
+            for _ in 0..6 {
+                let gpu: Vec<f32> = (1..=32).flat_map(|i| gpu_row(frame + i, 2.)).collect();
+                frame += 32;
+                c.feedback(frame, &gpu);
+            }
+            c.selected
+        };
+        assert_eq!(settle(59.94), 60.);
+        assert_eq!(settle(240.), 120.);
+        // Unknown and absurd rates leave the last one in place.
+        assert_eq!(settle(0.), 60.);
+        assert_eq!(settle(f64::NAN), 60.);
     }
 
     fn gpu_row(frame: u32, ms: f32) -> [f32; 12] {

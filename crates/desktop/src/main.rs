@@ -193,9 +193,11 @@ struct Live {
 impl Live {
     fn occlude(&mut self, occluded: bool) {
         self.ask_covered = None;
-        self.occluded = occluded;
-        self.shell.runtime.times.restart();
-        self.shell.visible(!occluded);
+        if self.occluded != occluded {
+            self.occluded = occluded;
+            self.shell.runtime.times.restart();
+            self.shell.visible(!occluded);
+        }
     }
 }
 struct Host {
@@ -203,6 +205,9 @@ struct Host {
     live: Option<Live>,
     script: Option<Script>,
     origin: Instant,
+    /// The latest time for the next pass of the redraw loop. Controllers are
+    /// read and sound is mixed there, more often than the menu draws.
+    pass: Instant,
     failure: Option<String>,
     awake: awake::Awake,
 }
@@ -676,8 +681,24 @@ impl ApplicationHandler for Host {
                 live.held.clear();
                 live.dragging_window = false;
                 live.shell.focus(focused);
+                // An exclusive window stays above every other one. Without
+                // this, Alt+Tab would reach a program hidden behind the game.
+                if cfg!(windows) && !focused && live.shell.display.settled_at("fullscreen") {
+                    live.window.set_minimized(true);
+                }
             }
             WindowEvent::Occluded(occluded) => live.occlude(occluded),
+            // Windows sends no occlusion event. A minimized window has no
+            // area there, and a scripted run keeps the size it had.
+            WindowEvent::Resized(size) if cfg!(windows) && (size.width == 0 || size.height == 0) => {
+                if !scripted {
+                    live.occlude(true);
+                }
+            }
+            WindowEvent::Resized(_) if cfg!(windows) && live.occluded => {
+                live.occlude(false);
+                live.shell.resized();
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => live.shell.resized(),
             WindowEvent::RedrawRequested => {
                 let begin = Instant::now();
@@ -723,7 +744,7 @@ impl ApplicationHandler for Host {
             live.shell.runtime.times.woke(Instant::now());
         }
     }
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(live) = &mut self.live {
             if live.ask_covered.take_if(|at| Instant::now() >= *at).is_some() && covered(&live.window) == Some(true) {
                 live.occlude(true);
@@ -735,6 +756,18 @@ impl ApplicationHandler for Host {
             } else if live.occluded {
                 // Nothing presents while hidden. Do not spin.
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            } else if cfg!(windows) {
+                // Windows delivers a requested redraw at once, where macOS
+                // waits for the display. Sleep until a frame is due.
+                let due = self.origin + std::time::Duration::from_secs_f64((live.shell.wake() / 1000.).clamp(0., 1e6));
+                let wake = due.min(self.pass);
+                if wake > Instant::now() {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+                    live.shell.runtime.times.idle(Instant::now());
+                    return;
+                }
+                event_loop.set_control_flow(ControlFlow::Poll);
+                self.pass = Instant::now() + std::time::Duration::from_millis(8);
             }
             self.awake.set(awake::needed(self.script.is_some(), live.occluded, loading));
             live.window.request_redraw();
@@ -768,7 +801,7 @@ fn run() -> Res<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut awake = awake::Awake::default();
     awake.set(true);
-    let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None, awake };
+    let mut host = Host { cli, live: None, script, origin: Instant::now(), pass: Instant::now(), failure: None, awake };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let failure = host.failure.take();
     // Close the window before main shows the reason and waits for a click.

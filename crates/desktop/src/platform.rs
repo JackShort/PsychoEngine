@@ -1429,6 +1429,14 @@ impl Platform {
             self.caption_until = self.now() + if ms > 0. { ms } else { 2000. };
         }
     }
+    /// The time of the next frame on the clock given to [`Self::frame`].
+    pub fn wake(&self) -> f64 {
+        let active = self.phase == "playing" || self.phase == "replay";
+        if !self.ops.is_empty() || (!active && !self.events.is_empty()) {
+            return 0.;
+        }
+        if self.ready { self.cadence.wake(active) } else { f64::INFINITY }
+    }
     /// One display callback. Draws when the pacing policy says a frame is due.
     pub fn frame(&mut self, time: f64) -> Res<bool> {
         if self.display.update() {
@@ -1441,6 +1449,14 @@ impl Platform {
         }
         let scan = time - self.last_display;
         self.last_display = time;
+        // The redraw loop sleeps between frames on Windows, so its passes
+        // say nothing about the display.
+        #[cfg(windows)]
+        match self.display.refresh_rate() {
+            Some(hz) => self.cadence.display_rate(hz),
+            None => self.cadence.callback(scan),
+        }
+        #[cfg(not(windows))]
         self.cadence.callback(scan);
         self.output.pump();
         for op in std::mem::take(&mut self.ops) {

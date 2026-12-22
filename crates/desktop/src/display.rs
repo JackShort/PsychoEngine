@@ -56,6 +56,11 @@ impl Display {
         change
     }
 
+    #[cfg(windows)]
+    pub fn refresh_rate(&mut self) -> Option<f64> {
+        self.controller.refresh_rate()
+    }
+
     pub fn pending(&self) -> bool {
         self.controller.pending().is_some()
     }
