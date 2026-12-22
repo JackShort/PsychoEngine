@@ -13,16 +13,17 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | Workspace Rust tests | Passed. |
 | `tests/e2e/reference.py`, `agent.py --socket --browser`, `sdk.py --native`, Echo with `--browser` | Passed. |
 | `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
+| `tests/e2e/live-play-edit.test.mjs` | **One of two tests fails.** The first switch to a debug view compiles the lighting shader again inside one frame, and the page draws nothing for longer than an observation waits. `pe play --edit` passes. |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
 | Direct3D 12 with `dxcompiler.dll` beside the player | Rendered correctly, with half precision and ray queries. |
 | Direct3D 12 without it | **Failed.** FXC refuses the probe shader: `error X3500: array reference cannot be used as an l-value` in `update_probes`. The menu had not opened after 85 seconds. |
 | Frame rate in a small scene | 60 frames per second on a 60 Hz display, with about 4.5 ms of GPU time. |
 
-**First start.** The NVIDIA driver compiles the shaders the first time each executable runs. The seven lighting pipelines took 32 of 36 seconds when built one after another. The player now builds them side by side, except on a Mac, which brought the first start from about 40 seconds to about 20. Windows can mark the window as not responding until it is done. Later starts took about a second. Chrome compiles the same shaders with its own compiler, and took about a minute the first time.
+**First start.** The NVIDIA driver compiles the shaders the first time each executable runs. The seven lighting pipelines took 32 of 36 seconds when built one after another. Building those seven at the same time brought the first start from about 40 seconds to about 20. The player now compiles all its startup pipelines together on every system, which has not been timed on Windows yet. Windows can mark the window as not responding until it is done. Later starts took about a second. Chrome compiles the same shaders with its own compiler, and took about a minute the first time.
 
 **Stack.** Windows gives a program's main thread 1 MiB of stack, where a Mac gives 8 MiB. The player overflowed it before opening its menu. MSVC builds of the engine and player now ask for 8 MiB. The stack size of the binaries cross-built with Zig has not been checked.
 
-**Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/engine/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150.
+**Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/engine/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150. With other builds running on the PC, one cold start passed that too.
 
 Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPUs, film, and `pe fork`.
 
