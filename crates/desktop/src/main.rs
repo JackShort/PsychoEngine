@@ -4,6 +4,7 @@
 #![windows_subsystem = "windows"]
 mod audio;
 mod awake;
+mod backdrop;
 mod bundle;
 mod clipboard;
 mod console;
@@ -342,7 +343,7 @@ impl Host {
         }
         let icon = icon::choose(&bundle);
         attributes = icon.attributes(attributes);
-        let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+        let window = Arc::new(backdrop::open(event_loop, attributes, self.script.is_some()).map_err(|e| e.to_string())?);
         icon.show();
         let options = Options {
             data: self.cli.data.clone(),
@@ -352,6 +353,7 @@ impl Host {
             output: self.cli.output.clone(),
             window_mode: self.cli.window_mode.clone(),
             scripted: self.cli.script.is_some(),
+            icon: icon.image(),
         };
         let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
         let build = bundle.build().to_string();

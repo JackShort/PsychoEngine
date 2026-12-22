@@ -26,10 +26,31 @@ pub struct Progress(Mutex<Counts>);
 #[derive(Default)]
 struct Counts {
     done: usize,
+    /// The work that is over and all there is, by `weight`.
+    share: [f32; 2],
     /// The recipes that have not come back, in the order they started.
     left: Vec<String>,
 }
+/// About how long a pipeline compiles, next to the others. Most take a tenth
+/// of a second and are ready together. The few that light a surface take many
+/// times as long, and a line that counted them alike would be nearly full from
+/// the start.
+fn weight(recipe: &str) -> f32 {
+    let has = |names: &[&str]| names.iter().any(|n| recipe.contains(n));
+    if has(&["surface", "transparent", "vis_resolve"]) {
+        30.
+    } else if has(&["compose_lit", "update_probes"]) {
+        5.
+    } else {
+        1.
+    }
+}
 impl Progress {
+    /// How much of the work is over, from 0 to 1.
+    pub fn share(&self) -> f32 {
+        let [done, all] = self.0.lock().unwrap().share;
+        done / all.max(1.)
+    }
     /// Pipelines that are compiled, and all there are. Both are zero until the
     /// group is known.
     pub fn count(&self) -> (usize, usize) {
@@ -46,13 +67,18 @@ impl Progress {
         names.join(", ")
     }
     fn begin(&self, jobs: &[Job]) {
-        *self.0.lock().unwrap() = Counts { done: 0, left: jobs.iter().map(|j| j.key.1.clone()).collect() };
+        *self.0.lock().unwrap() = Counts {
+            done: 0,
+            share: [0., jobs.iter().map(|j| weight(&j.key.1)).sum()],
+            left: jobs.iter().map(|j| j.key.1.clone()).collect(),
+        };
     }
     fn end(&self, recipe: &str) {
         let mut c = self.0.lock().unwrap();
         if let Some(i) = c.left.iter().position(|n| n == recipe) {
             c.left.remove(i);
             c.done += 1;
+            c.share[0] += weight(recipe);
         }
     }
 }
@@ -313,9 +339,11 @@ mod tests {
         // Somebody can follow the group, and learn what it still waits for.
         let progress = Progress::default();
         assert_eq!((progress.count(), progress.waiting()), ((0, 0), String::new()));
+        assert_eq!(progress.share(), 0.);
         assert!(try_together(&d, &progress, good).is_ok());
         assert_eq!((progress.count(), progress.waiting()), ((2, 2), String::new()));
-        *progress.0.lock().unwrap() = Counts { done: 1, left: ["a", "b", "c", "d", "e"].map(String::from).into() };
+        assert_eq!(progress.share(), 1.);
+        *progress.0.lock().unwrap() = Counts { done: 1, left: ["a", "b", "c", "d", "e"].map(String::from).into(), ..Default::default() };
         progress.end("b");
         assert_eq!((progress.count(), progress.waiting()), ((2, 6), "a, c, d, 1 more".into()));
         MADE.store(0, Ordering::Relaxed);

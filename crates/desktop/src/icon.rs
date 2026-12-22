@@ -74,6 +74,10 @@ pub fn on_grid(side: u32, rgba: &[u8]) -> (u32, Vec<u8>) {
     (canvas, out)
 }
 impl Chosen {
+    /// Width, height and RGBA with straight alpha.
+    pub fn image(&self) -> (u32, u32, Vec<u8>) {
+        (self.width, self.height, self.rgba.clone())
+    }
     /// The image the Dock shows: the icon itself when it already has the
     /// macOS margin, otherwise the icon placed on the grid.
     pub fn dock_png(&self) -> Vec<u8> {

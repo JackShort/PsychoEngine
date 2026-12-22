@@ -53,7 +53,8 @@ Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPU
 | Icon | All nine sizes from 16 to 256 pixels, for the seal and for `--icon`. The window has it too. |
 | Details | The name, also `Nächtliche Straße 灯`, the version and the file name. Task Manager reads the same field. |
 | First start, no shaders cached | 15 to 19 s on Vulkan and 19 to 37 s on Direct3D 12, with builds running beside it. The window answered within 2.8 s. Held to two processor cores it took 29 s and 44 s, and answered within 3.3 s. Windows calls a window unresponsive after 5 s. One start is an exception, described below. |
-| Loading screen | Up within 4 s and until the scene, in a game that has one. `lantern-road` has none. Its window was white for the first seconds and then black. |
+| Loading screen | Up within 4 s and until the scene, in a game that has one. |
+| Game without a loading screen | Never a white window. Black at first, then the icon, the name and the filling line, from 0.7 s after the window first answered until the scene. |
 | Without `dxcompiler.dll` | The game went from Direct3D 12 to Vulkan and said why. |
 | Route `walk` of `lantern-road` | `pass`, with the digest of `dev.route`. |
 | Names and paths | A project called `aux`, a folder with spaces, `&` and non-ASCII letters, a program path of 248 characters with content at 268, and an export to a path of 397. |
@@ -130,7 +131,7 @@ About ten minutes on a Windows 10 or 11 PC. `tests/e2e/desktop_windows.py` does 
 Copy `tests/fixtures/bell-yard/dist/windows` to the PC, to a folder such as `C:\Games\bell-yard`.
 
 1. In Explorer, `bell-yard.exe` has the PsychoEngine seal as its icon, at small and large sizes. Properties, Details gives the name Bell Yard.
-2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds. Until the scene appears, the window can be white and then black. Windows should not call the window unresponsive.
+2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds. Until the scene appears, the window is black, never white, and after about two seconds shows the game's icon, its name and a line that fills. Windows should not call the window unresponsive.
 3. Play with the keyboard. Check the picture and the sound, then close the window. Start it again: it opens in about a second.
 4. In Task Manager the process is called Bell Yard.
 5. In Command Prompt, in that folder: `start /wait bell-yard.exe --version` prints the engine version in the same window. `bell-yard.exe --version > out.txt` writes it to the file and not to the window.

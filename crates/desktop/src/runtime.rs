@@ -1705,6 +1705,8 @@ pub struct Runtime {
     // Only a --script test may advance behind another app. `scripted`
     // below describes the game's simulation and is independent of this.
     render_when_occluded: bool,
+    /// What a game without a loading screen of its own shows while it compiles.
+    brand: render::Brand,
     scripted: bool,
     // Simulation pacing.
     carry: f64,
@@ -1799,6 +1801,7 @@ impl Runtime {
         size: Size,
         output: &str,
         render_when_occluded: bool,
+        icon: (u32, u32, Vec<u8>),
         mut progress: impl FnMut(f64, &str),
     ) -> Res<(Self, World)> {
         let manifest = &bundle.manifest;
@@ -1852,6 +1855,7 @@ impl Runtime {
             output: output.to_string(),
             size,
             render_when_occluded,
+            brand: render::Brand { icon, name: source["game"]["name"].as_str().unwrap_or_default().into() },
             scripted: !source["game"]["play"].is_null(),
             source,
             game,
@@ -2087,7 +2091,10 @@ impl Runtime {
             Some([s.resolve_width, s.resolve_height]),
             Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
             // Only a game with a startup gate knows the loading phase.
-            self.interface.as_deref().filter(|_| self.startup.is_some()),
+            match (self.interface.as_deref(), &self.startup) {
+                (Some(interface), Some(_)) => render::Loading::Interface(interface),
+                (interface, _) => render::Loading::Picture(self.brand.clone(), interface),
+            },
             render::Level {
                 base: self.base.clone(),
                 coarse: self.coarse.clone(),

@@ -217,7 +217,7 @@ impl Renderer {
         fixed_products: bool,
         resolve: Option<[u32; 2]>,
         options: Option<String>,
-        interface: Option<&[u8]>,
+        loading: crate::Loading,
         level: Level,
     ) -> JsResult<Opening> {
         let (plan, recipe, manifest) = crate::backend::open(|attempt| {
@@ -229,7 +229,7 @@ impl Renderer {
         })?;
         let Level { base, coarse } = level;
         let source = Source { manifest, base, coarse };
-        Opening::new(plan, recipe, source, game.project.clone(), interface)
+        Opening::new(plan, recipe, source, game.project.clone(), loading)
     }
     /// Create a windowless native renderer device and start compiling pipelines.
     #[allow(clippy::too_many_arguments)]
@@ -254,7 +254,7 @@ impl Renderer {
         })?;
         let Level { base, coarse } = level;
         let source = Source { manifest, base, coarse };
-        Opening::new(plan, recipe, source, game.project.clone(), interface)
+        Opening::new(plan, recipe, source, game.project.clone(), interface.map_or(crate::Loading::Black, crate::Loading::Interface))
     }
     /// Open a headless renderer to completion, retrying backends and software
     /// fallback automatically if shader compilation or device setup fails.
@@ -488,6 +488,8 @@ const SLOW: f64 = 60_000.;
 pub struct Opening {
     plan: Plan,
     overlay: Option<crate::ui::Overlay>,
+    /// For a game without a loading screen of its own.
+    picture: Option<crate::loading::Picture>,
     /// The interface tests scene depth. There is no scene yet.
     depth: w::TextureView,
     presentation: presentation::Presentation,
@@ -501,7 +503,12 @@ pub struct Opening {
 }
 
 impl Opening {
-    fn new(plan: Plan, recipe: Recipe, source: Source, project: world::Project, interface: Option<&[u8]>) -> JsResult<Self> {
+    fn new(plan: Plan, recipe: Recipe, source: Source, project: world::Project, loading: crate::Loading) -> JsResult<Self> {
+        let (interface, picture) = match loading {
+            crate::Loading::Black => (None, None),
+            crate::Loading::Interface(pack) => (Some(pack), None),
+            crate::Loading::Picture(brand, pack) => (None, Some(crate::loading::Picture::new(brand, pack))),
+        };
         let Context { device, queue, config, output_mode, .. } = &plan.context;
         let device_ready = crate::timestamp();
         // The interface's own small pipeline comes first, so that it does not
@@ -550,6 +557,7 @@ impl Opening {
         Ok(Self {
             depth: depth.create_view(&Default::default()),
             overlay,
+            picture,
             presentation: Default::default(),
             device_ready,
             programs,
@@ -611,20 +619,28 @@ impl Opening {
             }
         }
     }
-    /// Present the interface over black, or black alone without a frame for it.
+    /// Present the interface over black, or the picture once the wait is long
+    /// enough for one, or black alone.
     /// `Ok(false)` means that the surface was not available.
     pub fn draw(&mut self, game: &Game, interface: Option<&str>) -> JsResult<bool> {
-        let Context { device, queue, output, config, .. } = &self.plan.context;
+        let Context { device, queue, output, config, output_mode, .. } = &self.plan.context;
         let Some(frame) = self.presentation.acquire(output.as_ref(), device, config)? else {
             return Ok(false);
         };
         let view = frame.texture().create_view(&Default::default());
         let mut commands = device.create_command_encoder(&Default::default());
-        commands.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("loading"),
-            color_attachments: &[attach(&view, false)],
-            ..Default::default()
-        });
+        {
+            let mut pass = commands.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("loading"),
+                color_attachments: &[attach(&view, false)],
+                ..Default::default()
+            });
+            if let Some(picture) = &mut self.picture {
+                let white = crate::output::shader_white(config.format, config.color_space, output_mode.white());
+                let age = crate::timestamp() - self.device_ready;
+                picture.draw(device, queue, &mut pass, (config.format, white), [config.width, config.height], self.plan.scale, age, self.progress.share());
+            }
+        }
         if let (Some(layer), Some(data)) = (&mut self.overlay, interface) {
             let flat = glam::Mat4::IDENTITY.to_cols_array();
             let drawn = layer

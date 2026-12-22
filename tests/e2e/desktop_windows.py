@@ -191,18 +191,26 @@ def fresh(folder, exe, work):
     return program
 
 
+def driver_cache(work):
+    """A folder of this test for what NVIDIA's Vulkan driver keeps. Its own holds 1 GiB for all programs, and a
+    cold start adds up to 80 MB that nobody reads again, until the driver forgets the shaders of real games."""
+    folder = work/"driver"
+    folder.mkdir(parents=True, exist_ok=True)
+    return dict(__GL_SHADER_DISK_CACHE="1", __GL_SHADER_DISK_CACHE_PATH=str(folder))
+
+
 def first_start(program, work, backend, loads=False):
     """A first start in a window that nobody scripts, with no shader kept anywhere. Windows is asked all the while.
 
-    `loads` is for the game whose loading screen is above. Other games leave the window black until the scene."""
+    `loads` is for the game whose loading screen is above. Other games show the player's own picture on black."""
     log, shots, pictures = work/"stderr.txt", [], []
     work.mkdir(parents=True)
     with log.open("wb") as errors:
         begun = time.monotonic()
         proc = subprocess.Popen([str(program), "--size", "640x360", "--audio", "null", "--data", str(work/"data")], stderr=errors, stdout=errors,
-                                cwd=work, env=environment(WGPU_BACKEND=backend, PSYCHOENGINE_SHADER_CACHE=str(work/"shaders")))
+                                cwd=work, env=environment(WGPU_BACKEND=backend, PSYCHOENGINE_SHADER_CACHE=str(work/"shaders"), **driver_cache(work)))
         try:
-            window, answered, silences, loading, played = None, 0, [], [], None
+            window, answered, silences, loading, brand, up, played = None, 0, [], [], [], None, None
             while played is None:
                 now = time.monotonic()-begun
                 assert proc.poll() is None and now < 170, (proc.returncode, now, log.read_text(errors="replace")[-2000:])
@@ -212,6 +220,7 @@ def first_start(program, work, backend, loads=False):
                 if window and not window.hung and window.ask(0, wait=100) is None:
                     continue
                 if window:
+                    up = up or now
                     silences.append((round(now-answered, 1), round(answered, 1)))
                     answered = now
                     assert not window.hung, f"Windows calls the window unresponsive at {now:.1f} s. Longest silences and their starts: {sorted(silences)[-4:]}"
@@ -220,11 +229,15 @@ def first_start(program, work, backend, loads=False):
                     inside = b"".join(rgba[(y*width+width//10)*4:(y*width+width*9//10)*4] for y in range(height//6, height*9//10, 7))
                     colours = len({inside[i:i+3] for i in range(0, len(inside), 28)})
                     corner = inside[-4:-1]
+                    assert min(corner) < 250 or colours > 400, f"a white window at {now:.1f} s"
                     if not pictures or abs(colours-pictures[-1]) > 40:
                         shots.append((round(now, 1), colours, width, height, rgba))
                         pictures.append(colours)
                     if max(abs(a-b) for a, b in zip(corner, LOADING)) < 6:
                         loading.append(now)
+                    elif max(corner) < 4:
+                        if colours > 2:
+                            brand.append(now)
                     elif colours > 400:
                         played = now
                 time.sleep(.1)
@@ -232,19 +245,22 @@ def first_start(program, work, backend, loads=False):
             shots.append((round(time.monotonic()-begun, 1), 0, *window.picture()))
             assert window.icon(True) and window.icon(False), "the window has no icon"
             window.close()
-            assert proc.wait(20) == 0, log.read_text(errors="replace")
+            # The window is gone at once, but a pipeline that still compiles for later is finished first.
+            assert proc.wait(60) == 0, log.read_text(errors="replace")
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
     assert not loads or loading and loading[0] < played/2, ("no loading screen", loading[:1], played)
+    # Windows can hold a program that it has never seen for many seconds before it starts.
+    assert loads or brand and brand[0]-up < (played-up)/2, ("no picture while the shaders compile", up, brand[:1], played)
     if SHOTS:
         name = work.name
         for i, (at, _, width, height, rgba) in enumerate(shots):
             opaque = bytearray(rgba)
             opaque[3::4] = b"\xff"*(width*height)
             win32.png(Path(SHOTS)/f"{name}-{i}-{at}s.png", width, height, bytes(opaque))
-    return dict(sceneSeconds=round(played, 1), loadingSeconds=[round(t, 1) for t in (loading[0], loading[-1])] if loading else None, longestSilences=[dict(seconds=s, start=at) for s, at in sorted(silences)[:-4:-1]], pictures=len(shots))
+    return dict(sceneSeconds=round(played, 1), loadingSeconds=[round(t, 1) for t in (loading[0], loading[-1])] if loading else None, pictureSeconds=[round(t, 1) for t in (brand[0], brand[-1])] if brand else None, longestSilences=[dict(seconds=s, start=at) for s, at in sorted(silences)[:-4:-1]], pictures=len(shots))
 
 
 def route(exe, recorded, digest, work):

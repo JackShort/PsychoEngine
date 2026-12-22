@@ -208,6 +208,8 @@ pub struct Options {
     pub window_mode: Option<String>,
     /// A `--script` run, whose captures must not depend on the display.
     pub scripted: bool,
+    /// The game's icon as width, height and RGBA.
+    pub icon: (u32, u32, Vec<u8>),
 }
 impl Options {
     /// The quality tier to ask the renderer for: the flag, else the stored
@@ -349,7 +351,7 @@ impl Platform {
         let mut view = measure(&window, compact, &video, &mut resolution);
         let library = Library::new(&bundle);
         let size = Size { ..view.size };
-        let (mut runtime, world) = Runtime::start(bundle, window.clone(), quality, size, &output, options.scripted, &mut progress)?;
+        let (mut runtime, world) = Runtime::start(bundle, window.clone(), quality, size, &output, options.scripted, options.icon.clone(), &mut progress)?;
         // Only the open device tells what the graphics card is.
         if runtime.compact != compact {
             compact = runtime.compact;
@@ -1660,6 +1662,7 @@ mod tests {
             output: None,
             window_mode: None,
             scripted,
+            icon: Default::default(),
         };
         let pick = |profile, scripted| options(profile, scripted).quality(&store).tier;
         assert_eq!(pick(None, false).as_deref(), Some("auto"));

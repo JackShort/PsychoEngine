@@ -60,6 +60,8 @@ mod pools;
 #[cfg(not(target_arch="wasm32"))]mod card;
 mod output;
 mod render;
+#[cfg(not(target_arch="wasm32"))]mod loading;
+#[cfg(not(target_arch="wasm32"))]pub use loading::{Brand,Loading};
 mod ui;
 mod effects;
 mod emission;
