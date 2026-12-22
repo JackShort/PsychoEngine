@@ -250,6 +250,19 @@ fn bounded_progress_survives_snapshot_and_has_no_starvation() {
     }
     assert_eq!(a.report("walker").unwrap()["status"], "moving");
     assert_eq!(a.report("peer").unwrap()["status"], "moving");
+
+    // A follower that stops for good joins the obstacles, which is no change
+    // for itself. It does not plan again.
+    let mut sealed = p.clone();
+    wall(&mut sealed, "seal", BodyKind::Static, [0., 1., 0.], [0.1, 1., 8.]);
+    let apart = Mesh::bake(&open(), &t, -2., &sealed).unwrap();
+    let goals = parse(json!({"walker":{"to":[4.25,0,0.25]}}));
+    let mut a = Agents::default();
+    for tick in 1..=30 {
+        a.moves(&apart, &t, &sealed, tick, &goals).unwrap();
+    }
+    let r = a.report("walker").unwrap();
+    assert_eq!([&r["plans"], &r["status"]], [&json!(1), &json!("blocked")]);
 }
 
 fn docks() -> (Terrain, Physics) {

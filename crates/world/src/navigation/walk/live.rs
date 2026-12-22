@@ -29,6 +29,7 @@ impl Block {
 pub(super) struct Shared<'a> {
     index: QueryIndex<'a>,
     pub moved: Vec<String>,
+    live: Vec<(&'a str, Point, [f32; 4])>,
     stamp: String,
 }
 pub(super) struct View<'a> {
@@ -76,11 +77,12 @@ impl<'a> Shared<'a> {
             }
         }
         let stamp = crate::fingerprint(&(&mesh.revision, name, actor, &live));
-        let moved = live.into_iter().map(|(id, _, _)| id.to_string()).collect();
+        let moved = live.iter().map(|(id, _, _)| id.to_string()).collect();
         let index = physics.query_index_where(include);
         Ok(Self {
             index,
             moved,
+            live,
             stamp,
         })
     }
@@ -131,20 +133,27 @@ impl<'a> View<'a> {
     ) -> Result<Self> {
         let layer = mesh.layer(name)?;
         layer.profile.check_actor(physics, actor)?;
+        // Only a follower at rest is part of its own obstacle set. Coming to
+        // rest is no change in the world for it, so it must not plan again.
+        let resting = shared
+            .moved
+            .binary_search_by(|id| id.as_str().cmp(actor))
+            .is_ok();
+        let stamp = if resting {
+            let others = shared.live.iter().filter(|b| b.0 != actor).collect::<Vec<_>>();
+            crate::fingerprint(&(&mesh.revision, name, None::<&str>, others))
+        } else {
+            shared.stamp.clone()
+        };
         Ok(Self {
             mesh,
             layer,
             physics,
             terrain: t,
-            revision: crate::fingerprint(&(&shared.stamp, actor)),
+            revision: crate::fingerprint(&(stamp, actor)),
             actor: Some(actor.into()),
             shared: shared.clone(),
-            // Only a follower at rest is part of its own obstacle set.
-            ignore: shared
-                .moved
-                .binary_search_by(|id| id.as_str().cmp(actor))
-                .is_ok()
-                .then(|| actor.into()),
+            ignore: resting.then(|| actor.into()),
         })
     }
     pub fn moved(&self) -> &[String] {
