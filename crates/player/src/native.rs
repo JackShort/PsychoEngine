@@ -202,14 +202,15 @@ impl Renderer {
     }
     /// Create the device, pipelines and resident world for a window.
     /// Arguments match `Renderer.connect` on the page, `options` included.
+    /// A backend that fails gives way to the next: see backend.rs.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
-        canvas: impl Into<Canvas>,
+        canvas: impl Into<Canvas> + Clone,
         game: &Game,
-        manifest_text: String,
-        base: Vec<u8>,
-        human: Vec<u8>,
-        horse: Vec<u8>,
+        manifest_text: &str,
+        base: &[u8],
+        human: &[u8],
+        horse: &[u8],
         compact: bool,
         width: u32,
         height: u32,
@@ -219,25 +220,28 @@ impl Renderer {
         options: Option<String>,
     ) -> JsResult<Self> {
         let (rw, rh) = resolve.map_or((None, None), |[x, y]| (Some(x), Some(y)));
-        wait(
-            None,
-            Self::assemble(
-                canvas.into(),
-                game,
-                manifest_text,
-                base,
-                human,
-                horse,
-                compact,
-                width,
-                height,
-                scale,
-                Some(fixed_products),
-                rw,
-                rh,
-                options,
-            ),
-        )
+        crate::backend::open(|attempt| {
+            wait(
+                None,
+                Self::assemble(
+                    canvas.clone().into(),
+                    game,
+                    manifest_text.into(),
+                    base.into(),
+                    human.into(),
+                    horse.into(),
+                    compact,
+                    width,
+                    height,
+                    scale,
+                    Some(fixed_products),
+                    rw,
+                    rh,
+                    options.clone(),
+                    attempt,
+                ),
+            )
+        })
     }
     /// When the device was ready and when its pipelines were, by `timestamp`.
     pub fn opened(&self) -> [f64; 2] {
@@ -311,8 +315,8 @@ impl planar::PlanarRenderer {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
     }
-    pub fn open(canvas: impl Into<Canvas>, compact: bool, width: u32, height: u32) -> JsResult<Self> {
-        wait(None, Self::assemble(canvas.into(), compact, width, height))
+    pub fn open(canvas: impl Into<Canvas> + Clone, compact: bool, width: u32, height: u32) -> JsResult<Self> {
+        crate::backend::open(|attempt| wait(None, Self::assemble(canvas.clone().into(), compact, width, height, attempt)))
     }
     pub fn pump(&self) {
         let _ = self.device.poll(w::PollType::Poll);

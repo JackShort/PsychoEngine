@@ -12,6 +12,7 @@ mod icon;
 mod input;
 mod journey;
 mod levels;
+mod notice;
 mod pacing;
 mod platform;
 mod route;
@@ -419,7 +420,11 @@ impl Host {
             window_mode: self.cli.window_mode.clone(),
             scripted: self.cli.script.is_some(),
         };
-        let shell = Shell::open(bundle, window.clone(), options)?;
+        let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
+        let build = bundle.build().to_string();
+        let shell = Shell::open(bundle, window.clone(), options).inspect_err(|reason| {
+            let _ = storage::last_error(&data, reason, &build);
+        })?;
         Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false })
     }
     /// Returns false when the script has finished and the player should exit.
@@ -807,8 +812,17 @@ fn run() -> Res<()> {
     awake.set(true);
     let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None, awake };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
-    match host.failure {
-        Some(reason) => Err(reason),
+    let failure = host.failure.take();
+    let scripted = host.script.is_some();
+    // Close the window before anything waits for the player to read.
+    drop(host);
+    match failure {
+        Some(reason) => {
+            if !scripted {
+                notice::show(&reason);
+            }
+            Err(reason)
+        }
         None => Ok(()),
     }
 }

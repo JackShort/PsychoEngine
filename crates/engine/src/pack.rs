@@ -639,6 +639,14 @@ pub fn native_player()->Result<PathBuf>{
     Ok(path)
 }
 pub const NATIVE_NOTICES:&str="NATIVE-THIRD-PARTY-NOTICES.txt";
+/// Microsoft's shader compiler, which Direct3D 12 needs beside the player.
+/// `scripts/shader_compiler.py` puts it beside a Windows player.
+const SHADER_COMPILER:[&str;2]=["dxcompiler.dll","dxil.dll"];
+/// Whether Microsoft lets a game include this copy, from the reviewed list.
+fn may_distribute(sha256:&str)->bool{
+    let known:Value=serde_json::from_str(include_str!("../../../licenses/shader-compiler.json")).unwrap_or_default();
+    known["files"].as_array().is_some_and(|f|f.iter().any(|f|f["sha256"]==sha256&&f["distribute"]==true))
+}
 /// Page shell files. A native export leaves them out.
 fn browser_only(name:&str)->bool{
     matches!(name.rsplit('.').next().unwrap_or(""),"mjs"|"js"|"wasm"|"css"|"svg"|"html"|"woff2")
@@ -789,6 +797,21 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Path,options:&NativeOptions)->
     let mut out=json!({"manifestSha256":sha(&text),"files":manifest["files"].as_object().map_or(0,|f|f.len()),
         "executable":executable,"playerSha256":sha(&fs::read(player)?),"icon":if icon.is_some(){"game"}else{"default"},
         "target":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH)});
+    let mut compiler=serde_json::Map::new();
+    for name in SHADER_COMPILER{
+        let from=player.with_file_name(name);
+        if !from.is_file(){continue}
+        fs::copy(&from,programs.join(name)).with_context(||format!("cannot copy {name}"))?;
+        compiler.insert(name.into(),json!(sha(&fs::read(&from)?)));
+    }
+    if compiler.contains_key(SHADER_COMPILER[0]){
+        if compiler.values().any(|v|!v.as_str().is_some_and(may_distribute)){
+            out["warnings"]=json!(["The copy of dxcompiler.dll in this export is for use on this PC. Before giving the game to others, take the file from a DXC release. See docs/native-player.md"]);
+        }
+        out["shaderCompiler"]=json!(compiler);
+    }else if player.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe")){
+        out["warnings"]=json!(["dxcompiler.dll is not beside the native player, so a 3D game runs only where Vulkan works. Run scripts/shader_compiler.py"]);
+    }
     if let Some(b)=&bundle{
         let image=match icon{Some(i)=>i,None=>icon_image(SEAL)?};
         fs::write(b.join("Resources/icon.icns"),icns(&image)?)?;
