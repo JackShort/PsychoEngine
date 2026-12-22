@@ -31,8 +31,8 @@ fn transfers(old: &[Layer], current: &Slots, new: &[Layer], base: &Slots) -> Vec
             let compatible = if edge > 512 {
                 next[3] == 512.
                     && prev[3] == prev[0]
-                    && from.detail_edge == Some(edge)
-                    && to.detail_edge == Some(edge)
+                    && from.detail_edge >= Some(edge)
+                    && to.detail_edge == from.detail_edge
             } else {
                 prev[3] == next[3]
             };
@@ -70,29 +70,43 @@ impl Materials {
         });
         for &[from, to, edge] in &plan {
             let params = src.parameters[from as usize];
-            self.parameters[to as usize] = if edge > 512 {
-                self.allocate(d, art::material::detail::Layout::bank(edge).unwrap());
-                self.resident_params(to, edge, params[2] as u32)
+            let mut parts = vec![];
+            if edge > 512 {
+                // The maps it would fall back to come along.
+                let (fine, coarse) = (src.base_of(from), self.parameters[to as usize]);
+                if fine[0] > coarse[0] && fine[3] == coarse[3] {
+                    parts.push((fine, true));
+                    self.parameters[to as usize] = fine;
+                }
+                if self.adopt(d, to, edge, params[2] as u32) {
+                    parts.push((params, false));
+                }
             } else {
-                params
-            };
-            let dim = params[3] as u32;
-            for map in 0..2 {
-                let (a, src_layer) = src.location(from, map);
-                let (b, dst_layer) = self.location(to, map);
+                parts.push((params, true));
+                self.parameters[to as usize] = params;
+            }
+            for (params, common) in parts {
+              let dim = params[3] as u32;
+              for map in 0..2 {
+                let place = |set: &Self, slot| if common { (set.textures[map].clone(), slot) } else {
+                    let (t, layer) = set.location(slot, map);
+                    (t.clone(), layer)
+                };
+                let (a, src_layer) = place(src, from);
+                let (b, dst_layer) = place(self, to);
                 for mip_level in params[1] as u32..=dim.ilog2() {
                     let side = dim >> mip_level;
                     let copy_side = if self.format.compressed() { side.max(4) } else { side };
                     let origin = |z| w::Origin3d { x: 0, y: 0, z };
                     encoder.copy_texture_to_texture(
                         w::TexelCopyTextureInfo {
-                            texture: a,
+                            texture: &a,
                             mip_level,
                             origin: origin(src_layer),
                             aspect: w::TextureAspect::All,
                         },
                         w::TexelCopyTextureInfo {
-                            texture: b,
+                            texture: &b,
                             mip_level,
                             origin: origin(dst_layer),
                             aspect: w::TextureAspect::All,
@@ -104,6 +118,7 @@ impl Materials {
                         },
                     );
                 }
+              }
             }
         }
         q.write_buffer(&self.settings, 0, bytemuck::cast_slice(&self.parameters));

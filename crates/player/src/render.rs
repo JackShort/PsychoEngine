@@ -789,6 +789,9 @@ pub(crate) struct ConnectOptions{
     /// Absent, the `compact` argument selects Standard or Compact as before.
     /// `auto` lets the project or the graphics card choose.
     tier:Option<String>,
+    /// Keep every texture at full detail, whatever the pool. For film, which
+    /// waits for all of them and has no frame rate to hold.
+    #[serde(default)] whole_textures:bool,
     /// Pretend the graphics card has this much memory. For tests.
     #[cfg_attr(target_arch="wasm32",allow(dead_code))]
     #[serde(rename="graphicsMemoryMiB")] graphics_memory_mib:Option<u32>,
@@ -996,7 +999,8 @@ impl Renderer{
       let compact=tier.compact();
       let mut asked=tier.resolve(&game.project,limits.max_texture_dimension_2d);
       asked.geometry_budget=asked.geometry_budget.min(limits.max_storage_buffer_binding_size as usize);
-      let render_budgets=pools::fit(&asked,card.as_ref());
+      let mut render_budgets=pools::fit(&asked,card.as_ref());
+      if options.whole_textures{render_budgets.texture_pool=usize::MAX/2}
       let pools=pools::Pools{asked,card,source,reason,watch:Default::default(),
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.};
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
@@ -1067,7 +1071,7 @@ impl Renderer{
              if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
          }))
       }).collect::<Result<Vec<_>,String>>().map_err(err)?;
-      let materials=super::materials::Materials::new_with_virtual_budget(&device,&manifest.materials,compact,render_budgets.virtual_cache_bytes).map_err(err)?;
+      let materials=super::materials::Materials::new(&device,&manifest.materials,compact, &render_budgets).map_err(err)?;
       let world=Resources::new(&device,&queue,&game.project,manifest,&base,&render_budgets,&actors).map_err(err)?;
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
       let mut transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
@@ -1129,6 +1133,10 @@ impl Renderer{
    }
    #[wasm_bindgen(js_name=residentMaterials)]
    pub fn resident_materials(&self)->Vec<u32>{self.steady.materials.parameters.iter().map(|p|p[0] as u32).collect()}
+   /// Per slot, the detail edge to load now, or zero. Empty while the texture
+   /// pool holds every layer's detail, so each layer simply loads once.
+   #[wasm_bindgen(js_name=materialGoals)]
+   pub fn material_goals(&self)->Vec<u32>{self.steady.materials.detail_goals()}
    pub fn materials(&mut self,data:&[u8])->JsResult<()>{
       let rebind=self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)?;
       self.steady.transport.ingest_material_albedo(&self.queue,data);
@@ -1698,6 +1706,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.frame=f;
       self.prepare_cells(game,alpha);
       self.grade=grade;self.optics=lens;self.quality=quality;
+      if !self.steady.materials.detail_whole(){
+          let demand=self.material_demand();
+          self.steady.materials.rank_detail(&demand);
+      }
+      if self.steady.materials.take_changed(){self.material_ready(false)}
       if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       #[cfg(not(target_arch="wasm32"))]
       {
@@ -1841,6 +1854,9 @@ impl Renderer{
       if let Some(r)=self.steady.world.visuals.as_mut().and_then(|v|v.residency.as_mut()){
           r.set_limit(Some(next.geometry_budget.min(r.budget)));
       }
+      let r=&mut self.steady;
+      let [tiles,arrays]=r.materials.resize(&self.device,&self.queue,&r.world.manifest.materials,&next);
+      if arrays{self.material_ready(true)}else if tiles{self.tiles_ready()}
   }
   /// The quality tier in use, after the project or graphics card had its say.
   #[cfg(not(target_arch="wasm32"))]

@@ -123,3 +123,34 @@ fn metal(adapter: &w::Adapter, kind: Kind) -> Option<Card> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    /// Every backend this computer has, without opening a device.
+    #[test]
+    fn each_backend_reads_a_plausible_card() {
+        let instance = w::Instance::default();
+        let mut list = std::pin::pin!(instance.enumerate_adapters(w::Backends::all()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let adapters = loop {
+            if let std::task::Poll::Ready(v) = list.as_mut().poll(&mut context) {
+                break v;
+            }
+        };
+        for adapter in adapters {
+            let info = adapter.get_info();
+            let card = Probe::new(&adapter, None).read();
+            println!("{:?} {}: {:?}", info.backend, info.name, card);
+            if card.kind == Kind::Discrete && matches!(info.backend, w::Backend::Vulkan | w::Backend::Dx12) {
+                let (total, budget) = (card.total.unwrap(), card.budget.unwrap());
+                assert!(total >= 1 << 30 && budget <= total + (total >> 3), "{card:?}");
+            }
+            // A pretended size caps both numbers and never raises them.
+            let small = Probe::new(&adapter, Some(1024)).read();
+            assert!(small.total.is_none_or(|v| v <= 1 << 30) && small.budget.is_none_or(|v| v <= 1 << 30), "{small:?}");
+        }
+    }
+}

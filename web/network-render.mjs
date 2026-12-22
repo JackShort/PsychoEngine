@@ -231,6 +231,10 @@ export class NetworkView{
   async #upgrade(){
     const queue=this.#detail
     const item=queue.shift()
+    // A texture pool too small for every layer names what to load now. The
+    // rest waits at the end of the queue for its turn.
+    const goals=this.#renderer.materialGoals?.()??[]
+    if(goals.length&&!item.background&&!goals[item.slot]){queue.push(item);return}
     const {slot,edge,path}=item
     this.#detailBusy=true
     try{
@@ -246,7 +250,10 @@ export class NetworkView{
       }
       if(this.#renderer.residentMaterials()[slot]>=edge)return
       const bytes=await this.#get(path)
-      if(!this.closed&&!this.loading&&this.#detail===queue)this.#renderer.materials(bytes)
+      if(this.closed||this.loading||this.#detail!==queue)return
+      this.#renderer.materials(bytes)
+      // It can lose its place later, so a small pool keeps asking.
+      if(goals.length)queue.push(item)
     }catch{
       if(this.#detail===queue)this.#detailMissing.push(item.background?{background:true}:{slot,edge})
     }finally{this.#detailBusy=false}

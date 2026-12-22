@@ -190,7 +190,7 @@ impl Renderer {
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
             &self.render_budgets,
         )?;
-        let mut materials = Materials::new_with_virtual_budget(&self.device, &next.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
+        let mut materials = Materials::new(&self.device, &next.materials, self.compact, &self.render_budgets)?;
         materials.install(&self.queue, coarse)?;
         let bindings = SteadyBindings::for_visuals(
             &self.device,
@@ -323,7 +323,7 @@ impl Renderer {
             if !coarse.is_empty() {
                 material::check_initial(&manifest.materials, &coarse)?;
             }
-            let mut materials = Materials::new_with_virtual_budget(&self.device, &manifest.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
+            let mut materials = Materials::new(&self.device, &manifest.materials, self.compact, &self.render_budgets)?;
             if !coarse.is_empty() {
                 materials.install(&self.queue, &coarse)?;
             }
@@ -425,7 +425,7 @@ impl Renderer {
             if !sky.is_empty() {
                 dome.install(q, &sky)?;
             }
-            let mut materials = Materials::new_with_virtual_budget(d, &manifest.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
+            let mut materials = Materials::new(d, &manifest.materials, self.compact, &self.render_budgets)?;
             if !coarse.is_empty() {
                 material::check_initial(&manifest.materials, &coarse)?;
                 materials.install(q, &coarse)?;

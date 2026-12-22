@@ -47,7 +47,7 @@ impl Renderer {
         if dome.panorama && !dome.ready {
             return Err("missing level sky".into());
         }
-        let mut materials = crate::materials::Materials::new_with_virtual_budget(d, &manifest.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
+        let mut materials = crate::materials::Materials::new(d, &manifest.materials, self.compact, &self.render_budgets)?;
         if !coarse.is_empty() {
             // A masked foliage atlas may have a larger minimum resident
             // mip than other surfaces in the same level.

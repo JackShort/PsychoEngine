@@ -187,6 +187,9 @@ pub enum Event {
 struct MaterialRequest {
     slot: u32,
     edge: u32,
+    /// The edge of the packet to read. Larger than `edge` when the texture
+    /// pool has no room for its finest levels.
+    file: u32,
     extra: bool,
     flags: u32,
     early: bool,
@@ -244,6 +247,20 @@ impl Startup {
 
     fn presented(&mut self, now: f64, resident: &[u32]) {
         self.elapsed_ms = now - *self.first_frame.get_or_insert(now);
+        self.update(resident);
+    }
+
+    /// With a small texture pool a layer is ready once it holds all it may.
+    fn settle(&mut self, goals: &[u32], resident: &[u32]) {
+        if self.done || goals.is_empty() {
+            return;
+        }
+        let at = |list: &[u32], slot: u32| list.get(slot as usize).copied().unwrap_or(0);
+        for (&slot, edge) in self.pending.iter_mut() {
+            if *edge > 512 && at(resident, slot) >= 512 && at(goals, slot) == 0 {
+                *edge = 512;
+            }
+        }
         self.update(resident);
     }
 
@@ -311,7 +328,7 @@ impl Launch {
 
 enum Loaded {
     Page(u32),
-    Material { slot: u32, edge: u32, extra: bool },
+    Material { slot: u32, edge: u32, file: u32, extra: bool },
     Background,
     /// A virtual page's masked tiles, prepared in the renderer's block format.
     Virtual {
@@ -1674,6 +1691,9 @@ pub struct Runtime {
     failed: HashSet<i64>,
     complete: VecDeque<Item>,
     requests: Vec<MaterialRequest>,
+    /// Slots whose detail is being read or uploaded, and those that failed.
+    detail_jobs: HashSet<u32>,
+    detail_failed: HashSet<u32>,
     pub startup: Option<Startup>,
     launch: Launch,
     /// Virtual material page streamer (LRU compressed cache + generation fencing).
@@ -1818,6 +1838,8 @@ impl Runtime {
             failed: HashSet::new(),
             complete: VecDeque::new(),
             requests: vec![],
+            detail_jobs: HashSet::new(),
+            detail_failed: HashSet::new(),
             startup: Startup::new(&manifest["presentation"]["startup"]),
             launch,
             virtual_pages: VirtualPageStream::default(),
@@ -2112,6 +2134,8 @@ impl Runtime {
                 .unwrap_or(0)
         };
         self.requests.clear();
+        self.detail_jobs.clear();
+        self.detail_failed.clear();
         self.background = self.sky.as_ref().is_some_and(|s| !s.is_empty())
             && !self.compact
             && self.scenery["backgroundWidth"].as_f64().is_some_and(|w| w != 0.);
@@ -2136,6 +2160,7 @@ impl Runtime {
                 self.requests.push(MaterialRequest {
                     slot,
                     edge,
+                    file: edge,
                     extra: false,
                     flags,
                     early,
@@ -2158,12 +2183,57 @@ impl Runtime {
                     self.requests.push(MaterialRequest {
                         slot,
                         edge: detail,
+                        file: detail,
                         extra: true,
                         flags,
                         early,
                     });
                 }
             }
+        }
+    }
+    /// While the texture pool holds every detail layer, each is queued once
+    /// and this does nothing. Otherwise the renderer names the edge each slot
+    /// should load now, or zero, and the queue follows it: a slot can lose
+    /// its place and ask again later.
+    fn follow_goals(&mut self) {
+        let Some(View::Spatial(r)) = &self.view else {
+            return;
+        };
+        let goals = r.material_goals();
+        if goals.is_empty() {
+            return;
+        }
+        if let Some(startup) = &mut self.startup {
+            startup.settle(&goals, &r.resident_materials());
+        }
+        let goal = |slot: u32| goals.get(slot as usize).copied().unwrap_or(0);
+        self.requests.retain_mut(|q| {
+            if q.extra {
+                q.edge = goal(q.slot);
+            }
+            q.edge != 0
+        });
+        for l in self.scenery["materials"].as_array().into_iter().flatten() {
+            let (Some(slot), Some(file)) = (l["slot"].as_u64(), l["detailEdge"].as_u64()) else {
+                continue;
+            };
+            let (slot, file) = (slot as u32, file as u32);
+            if goal(slot) == 0
+                || self.detail_jobs.contains(&slot)
+                || self.detail_failed.contains(&slot)
+                || self.requests.iter().any(|q| q.extra && q.slot == slot)
+            {
+                continue;
+            }
+            self.requests.push(MaterialRequest {
+                slot,
+                edge: goal(slot),
+                file,
+                extra: true,
+                flags: l["flags"].as_u64().unwrap_or(0) as u32,
+                early: l["loadEarly"].as_bool().unwrap_or(false),
+            });
         }
     }
     /// Reconsider outstanding layers at dispatch, after the actual camera
@@ -2259,7 +2329,9 @@ impl Runtime {
                 let bytes = reader.read(&name, &pin)?;
                 // Decompress textures and build mips off the presentation thread.
                 match kind {
-                    Loaded::Material { .. } => player::prepare_tile(&bytes),
+                    Loaded::Material { edge, file, .. } => {
+                        player::prepare_tile(&bytes, (edge < file).then_some(edge))
+                    }
                     Loaded::Background => player::prepare_background(&bytes),
                     Loaded::Page(_) => Ok(bytes),
                     Loaded::Virtual { .. } => unreachable!("virtual pages use load_virtual"),
@@ -2354,7 +2426,11 @@ impl Runtime {
                     offset: 0,
                     background: false,
                 }),
-                (Loaded::Material { slot, edge, extra }, Err(e)) => {
+                (Loaded::Material { slot, edge, extra, .. }, Err(e)) => {
+                    if extra {
+                        self.detail_jobs.remove(&slot);
+                        self.detail_failed.insert(slot);
+                    }
                     if let Some(startup) = &mut self.startup {
                         startup.unavailable(slot, edge);
                     }
@@ -2401,6 +2477,13 @@ impl Runtime {
             } else {
                 r.materials(p).map(|_| 0) // Conventional maps or MAT1 fallback.
             };
+            if item.edge > 512 && !matches!(applied, Ok(1..)) {
+                let slot = (-1 - item.id) as u32;
+                self.detail_jobs.remove(&slot);
+                if applied.is_err() {
+                    self.detail_failed.insert(slot);
+                }
+            }
             match applied {
                 Ok(0) => {}
                 Ok(offset) => {
@@ -2421,12 +2504,16 @@ impl Runtime {
         }
         // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
         // stream first and keep at most one large decoded packet in flight.
+        self.follow_goals();
         if !self.requests.is_empty() && self.active < 2 && self.complete.len() < 2 {
             let allow_extra = self.active == 0 && self.complete.is_empty();
-            if let Some(MaterialRequest { slot, edge, extra, .. }) = self.next_material(allow_extra)
+            if let Some(MaterialRequest { slot, edge, file, extra, .. }) = self.next_material(allow_extra)
             {
-                let name = format!("{}materials/{slot}-{edge}.mat", self.level_prefix);
-                self.load(name, Loaded::Material { slot, edge, extra });
+                let name = format!("{}materials/{slot}-{file}.mat", self.level_prefix);
+                if extra {
+                    self.detail_jobs.insert(slot);
+                }
+                self.load(name, Loaded::Material { slot, edge, file, extra });
             }
         }
         // Leave room for the next large priority upload. Otherwise the mesh
@@ -3486,7 +3573,7 @@ mod tests {
 
     #[test]
     fn startup_drains_the_queue_for_priority_detail_before_background_work() {
-        let layer = |slot, edge, early| MaterialRequest { slot, edge, extra: edge > 512, flags: 0, early };
+        let layer = |slot, edge, early| MaterialRequest { slot, edge, file: edge, extra: edge > 512, flags: 0, early };
         let mut requests = vec![
             layer(0, 512, false), layer(1, 512, true), layer(2, 512, true),
             layer(0, 2048, false), layer(1, 2048, true),
@@ -3500,6 +3587,22 @@ mod tests {
         assert_eq!(requests.remove(index).edge, 2048);
         assert_eq!(Startup::next(&requests, true), None);
         assert!(requests.iter().all(|r| !r.early));
+    }
+
+    #[test]
+    fn startup_accepts_what_a_small_texture_pool_leaves() {
+        let mut startup = Startup::new(&json!({"waitForEarlyMaterials":true})).unwrap();
+        startup.queue(&LAYERS, false, &[64; 3]);
+        // No goals: everything has room, so only the full detail counts.
+        startup.settle(&[], &[64, 512, 512]);
+        startup.presented(100., &[64, 512, 512]);
+        assert!(startup.waiting());
+        // Slot 1 should still load 1024.
+        startup.settle(&[0, 1024, 0], &[64, 512, 512]);
+        assert!(startup.waiting());
+        startup.settle(&[0, 0, 0], &[64, 1024, 512]);
+        assert!(!startup.waiting());
+        assert_eq!(startup.report()["failed"], Value::Null);
     }
 
     #[test]

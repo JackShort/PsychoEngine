@@ -9,7 +9,9 @@ mod dome;
 mod clouds;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 #[wasm_bindgen]
-pub fn prepare_tile(data:&[u8])->JsResult<Vec<u8>>{art::material::prepare(data).map_err(err)}
+pub fn prepare_tile(data:&[u8],edge:Option<u32>)->JsResult<Vec<u8>>{
+    match edge{Some(n)=>art::material::prepare_at(data,n),None=>art::material::prepare(data)}.map_err(err)
+}
 /// Decode the tiles of a virtual page named in `mask` and encode them in
 /// the renderer's block format (`Renderer.virtualFormat`). Worker side.
 #[wasm_bindgen]
