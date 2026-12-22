@@ -5,6 +5,7 @@ WINDOWS_PROOF names a file for the report. WINDOWS_KEEP names a new folder for a
 copy of the exported journey, to take to a Windows PC.
 """
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,10 +16,14 @@ import sys
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(HERE / "plugins"), str(HERE / "unit"), str(HERE / "e2e")]
-from cross_build import WIN, inspect_binary
+sys.path[:0] = [str(HERE / "plugins"), str(HERE / "e2e")]
 from desktop_player import PLAYER as HOST, author, icon_png
 from engine_fixture import ROOT, fixture, link_folder
+
+# The unit test has the name of the script it tests, so load it by path.
+spec = importlib.util.spec_from_file_location("cross_build_checks", HERE / "unit/cross_build.py")
+checks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checks)
 
 CROSS = ROOT / "target/native/windows-x64"
 RECEIPT = "psychoengine-player.json"
@@ -82,7 +87,7 @@ class Program:
 def check_program(path, name):
     """The exported program against the player it was made from."""
     raw, player = path.read_bytes(), Program((CROSS / "psychoengine-player.exe").read_bytes())
-    linkage = inspect_binary(WIN, path)
+    linkage = checks.inspect_binary(checks.WIN, path)
     program = Program(raw)
     assert program.u16(program.optional + 68) == 2, "a windowed program, so no console opens"
     stack, = struct.unpack_from("<Q", raw, program.optional + 72)

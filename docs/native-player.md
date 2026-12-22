@@ -368,4 +368,4 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
 - One game window. A monitor must offer a matching video mode for exclusive fullscreen.
 - Network play and [native extensions](native-extensions.md) are not part of this target.
-- The player is about 20 MB before the game's files.
+- Before the game's files, the player is about 28 MB on a Mac and 40 MB for Windows.
