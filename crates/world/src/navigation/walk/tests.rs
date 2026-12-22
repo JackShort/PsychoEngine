@@ -341,6 +341,21 @@ fn moving_bridge_cannot_connect_two_islands_until_present() {
     let moving = prove(&m, &t, &p, json!([]));
     assert!(moving["controllerVerified"] == true, "{moving}");
     assert_eq!(moving["supports"], json!(["bridge", "east", "west"]));
+
+    // Decks that touch need no bridge, wherever the seam lies in a cell.
+    // A narrow gap between them stays closed.
+    for (at, gap, reachable) in [(0., 0., true), (0.25, 0., true), (0.1, 0., true), (-0.15, 0.3, false)] {
+        let (_, mut p) = docks();
+        for (id, x) in [("west", at - 2.5), ("east", at + gap + 2.5)] {
+            p.apply(id, BodyAction::Teleport { translation: [x, -0.25, 0.], rotation: UNIT }).unwrap();
+        }
+        let m = Mesh::bake(&lane(), &t, -2., &p).unwrap();
+        for (from, to) in [(-1.75, 1.75), (1.75, -1.75)] {
+            p.apply("walker", BodyAction::Teleport { translation: [from, 0.9, 0.25], rotation: UNIT }).unwrap();
+            let route = m.route(&t, &p, &parse(json!({"actor":"walker","to":[to,0,0.25]})), MAX_EXPANSIONS).unwrap();
+            assert_eq!(route["reachable"], reachable, "{at} {gap} {route}");
+        }
+    }
 }
 
 #[test]

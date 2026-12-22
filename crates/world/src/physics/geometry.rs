@@ -852,6 +852,39 @@ impl<'a> Motion<'a> {
     }
 }
 
+/// The normal of a ray that enters a box on an edge. Every face at the edge
+/// is equally close there, but a ray cannot come in through one that it runs
+/// along. Take the last face plane it passes on its way in instead.
+fn entry_face(a: Motion, b: Motion, n: V) -> V {
+    let (Shape::Sphere { radius: 0. }, Shape::Box { half_extents }) = (a.collider.shape, b.collider.shape) else {
+        return n;
+    };
+    let relative = a.travel - b.travel;
+    let least = EPS * relative.length();
+    let local = b.collider.q.conjugate();
+    if n.dot(relative) < -least && (local * n).abs().max_element() > 1. - EPS {
+        return n;
+    }
+    let travel = local * relative;
+    let start = local * (a.collider.p - b.collider.p);
+    let half = vec(*half_extents);
+    let mut last = f64::NEG_INFINITY;
+    let mut face = n;
+    for axis in [V::X, V::Y, V::Z] {
+        let rate = travel.dot(axis);
+        if rate.abs() <= least {
+            continue;
+        }
+        let outward = -axis * rate.signum();
+        let enter = (start.dot(outward) - half.dot(axis)) / rate.abs();
+        if enter > last {
+            last = enter;
+            face = b.collider.q * outward;
+        }
+    }
+    face
+}
+
 /// Conservative advancement on the separating axis, including a bound for
 /// angular travel. No fixed number of discrete samples is used for convex casts.
 fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast> {
@@ -875,6 +908,9 @@ fn cast_convex(a: Motion, b: Motion, triangle: Option<Primitive>) -> Option<Cast
             // that point the winding alone cannot identify the incident side.
             if triangle.is_some() && fraction > 0. && c.n.dot(relative) > 0. {
                 c.n = -c.n;
+            }
+            if fraction > 0. && spin_a == 0. && spin_b == 0. {
+                c.n = entry_face(a, b, c.n);
             }
             return Some(Cast {
                 contact: c,

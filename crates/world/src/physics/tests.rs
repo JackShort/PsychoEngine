@@ -85,6 +85,20 @@ fn queries_report_actual_surface_points_and_stable_ids() {
     let from_below = w.query(&void(), &ray([0., -3., 0.], [0., 1., 0.])).unwrap();
     near(from_below[0].normal[1], -1., 0.0001);
     near(from_below[0].distance, 4., 0.0001);
+    // On an edge the normal is that of the face the ray comes in through,
+    // never of the side it runs along.
+    for angle in [0., 0.4] {
+        let mut w = Physics::default();
+        w.insert("box", &solid(cube(1., 2., 3.)), [0.; 3], q_y(angle)).unwrap();
+        let turn = Q::from_rotation_y(angle);
+        for (from, to) in [([1., 5., 0.5], [0., -1., 0.]), ([-1., -5., 3.], [0., 1., 0.]), ([5., 2., 0.], [-1., 0., 0.]), ([1., 2., -9.], [0., 0., 1.])] {
+            let place = |v: [f64; 3]| (turn * V::from_array(v)).to_array().map(|v| v as f32);
+            for hit in w.query(&void(), &ray(place(from), place(to))).unwrap() {
+                let facing = V::from_array(hit.normal.map(f64::from)).dot(turn * V::from_array(to));
+                assert!(facing < -0.999, "{angle} {from:?} {to:?} {hit:?}");
+            }
+        }
+    }
 }
 
 #[test]
