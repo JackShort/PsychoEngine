@@ -249,7 +249,7 @@ fn a_refused_name_is_reported_where_its_author_wrote_it() {
     let library = "// __engineFreeze, import\nconst a = 1\nreturn {a}";
     project(game, behavior, library).unwrap();
     for (name, place, result) in [
-        ("Date", "scripts/orders.psy:2:30", project("// random\nreturn {step(){return {v:`é${Date}`}}}", behavior, library)),
+        ("Date", "scripts/game.psy:2:30", project("// random\nreturn {step(){return {v:`é${Date}`}}}", behavior, library)),
         ("random", "scripts/motion.psy:3:12", project(game, "// eval\n\nlet a=Math.random\nreturn {}", library)),
         ("console", "scripts/helpers.psy:2:9", project(game, behavior, "const a=1\nreturn {console,a}")),
         ("eval", "scripts/helpers.psy:1:9", project(game, behavior, "const a=eval\nreturn {a}")),
@@ -257,8 +257,8 @@ fn a_refused_name_is_reported_where_its_author_wrote_it() {
         ("export", "scripts/motion.psy:2:1", project(game, "return {}\nexport const a=1", library)),
         ("await", "scripts/motion.psy:2:9", project(game, "// await\nconst a=await  go()\nreturn {}", library)),
         ("import", "scripts/helpers.psy:1:1", project(game, behavior, "import a from 'b'\nreturn {}")),
-        ("prototype", "scripts/orders.psy:1:19", project("return {step(f){f['proto'+'type']}}", behavior, library)),
-        ("__engineFreeze", "scripts/orders.psy:1:17", project("return {step(f){__engineFreeze(f)}}", behavior, library)),
+        ("prototype", "scripts/game.psy:1:19", project("return {step(f){f['proto'+'type']}}", behavior, library)),
+        ("__engineFreeze", "scripts/game.psy:1:17", project("return {step(f){__engineFreeze(f)}}", behavior, library)),
         ("random", "line 2:11", cook_rules("// Date\nreturn {v:random}")),
     ] {
         let error = result.unwrap_err();

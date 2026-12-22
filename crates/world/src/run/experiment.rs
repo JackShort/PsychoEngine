@@ -96,7 +96,7 @@ impl Run{
     }
     fn install_edit(&mut self,game:Arcade,idx:usize){
         self.state.play=Some(game);
-        self.events.push(Event::new(self.state.tick,"experiment.applied",None,None,None,
+        self.events.push(Event::new(self.state.tick,"experiment.applied",
             &json!({"index":idx,"before":self.edits[idx].before,"after":self.edits[idx].after}).to_string()));
     }
     pub fn intervene(&mut self,changes:Value)->Result<Intervention>{

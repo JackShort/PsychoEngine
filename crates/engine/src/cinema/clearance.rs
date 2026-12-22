@@ -52,37 +52,11 @@ impl Moving {
             });
             Ok(())
         };
-        for (i, unit) in state.units.iter().enumerate() {
-            let group = &state.groups[unit.group];
-            let (w, h, d) = if group.role == world::Role::Cavalry {
-                (0.44, 2.4, 1.33)
-            } else {
-                (0.28, 1.79, 0.28)
-            };
-            add(
-                group.member_id(i),
-                Subject::Unit(i),
-                Box3 {
-                    lo: DVec3::new(-w, 0., -d),
-                    hi: DVec3::new(w, h, d),
-                },
-            )?;
-        }
-        if let Some(w) = &state.walker {
-            add(
-                w.id.clone(),
-                Subject::Walker,
-                Box3 {
-                    lo: DVec3::new(-0.28, 0., -0.28),
-                    hi: DVec3::new(0.28, 1.8, 0.28),
-                },
-            )?;
-        }
         for e in &p.scene.entities {
             if e.components.body.as_ref().is_some_and(|b| b.sensor) {
                 continue;
             }
-            if state.host().is_none() || e.components.prop.is_some() {
+            if state.play.is_none() || e.components.prop.is_some() {
                 continue;
             }
             if let Some((b, _)) = Box3::entity(e) {
@@ -214,7 +188,7 @@ impl Scene {
             {
                 continue;
             }
-            if p.game.host().is_some() {
+            if p.game.play.is_some() {
                 let mut current = e;
                 let mut driven = false;
                 for _ in 0..=32 {

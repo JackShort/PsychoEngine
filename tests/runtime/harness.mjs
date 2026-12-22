@@ -225,10 +225,8 @@ export async function initFixture(page,config){
     const wasm=await init()
     const g=new Game(world,code)
     const t1=performance.now()
-    const actors=JSON.parse(meta).actors||[]
-    const [human,horse]=await Promise.all(['human','horse'].map(kind=>actors.includes(kind)?fetchItem('actors/'+kind+'.act'):new Uint8Array()))
     // `options` is the optional trailing JSON of Renderer.connect, such as {textures:'astc'}.
-    const r=await Renderer.connect(surface,g,meta,base,human,horse,compact,width,height,scale,fixedProducts,undefined,undefined,options&&JSON.stringify(options))
+    const r=await Renderer.connect(surface,g,meta,base,compact,width,height,scale,fixedProducts,undefined,undefined,options&&JSON.stringify(options))
     if(JSON.parse(world).game.environment.sky?.asset)r.sky(await fetchItem('world.sky'))
     const loadBackground=async data=>{
       const bytes=prepare_background(data)

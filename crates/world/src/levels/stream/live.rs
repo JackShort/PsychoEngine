@@ -551,9 +551,6 @@ impl Arcade {
             step.events.push(crate::Event::new(
                 tick,
                 "level.parked",
-                None,
-                None,
-                None,
                 &json!({"id":id,"cell":address.cell,"kept":moved}).to_string(),
             ));
         }
@@ -575,9 +572,6 @@ impl Arcade {
             step.events.push(crate::Event::new(
                 tick,
                 "level.rebased",
-                None,
-                None,
-                None,
                 &json!({"from":from,"to":target,"shift":delta}).to_string(),
             ));
             self.camera.cut = true;
@@ -625,9 +619,6 @@ impl Arcade {
             step.events.push(crate::Event::new(
                 tick,
                 "level.cellLoaded",
-                None,
-                None,
-                None,
                 &json!({"cell":c,"name":content.name,"actors":count}).to_string(),
             ));
             changed = true;
@@ -647,9 +638,6 @@ impl Arcade {
             step.events.push(crate::Event::new(
                 tick,
                 "level.cellReleased",
-                None,
-                None,
-                None,
                 &json!({"cell":c,"name":name}).to_string(),
             ));
         }

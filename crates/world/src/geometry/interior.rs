@@ -914,7 +914,6 @@ impl InteriorBlueprint {
                     scattering: None,
                     source: None,
                     profile: None,
-                    when_complete: None,
                     emissive: None,
                 });
                 if comps.visual.is_none() {

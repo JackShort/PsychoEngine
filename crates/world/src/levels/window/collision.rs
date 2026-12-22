@@ -90,12 +90,10 @@ impl SolidDirectory {
             let Some(body) = body.filter(|_| {
                 e.parent.is_none()
                     && x.driver.is_none()
-                    && x.player.is_none()
-                    && x.formation.is_none()
                     && !x.visual.as_ref().is_some_and(moving)
             }) else {
                 return Err(format!(
-                    "cells.collision {} requires an enabled static solid root without a Driver, formation, player or animated Visual",
+                    "cells.collision {} requires an enabled static solid root without a Driver or animated Visual",
                     e.id
                 ));
             };

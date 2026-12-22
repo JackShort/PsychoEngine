@@ -10,9 +10,9 @@ const entry=document.querySelector('textarea')
 let surface=el('world')
 let manifest,peer,lobby,view,description,effects,controls,transportInfo=null
 let joinMode='invite',activeJoinCode='',activeEndpoint=''
-let phase='join',frames=0,lastFrame=0,viewport,resize=true,cut=true,camera,cameraId='',selection=[]
+let phase='join',frames=0,lastFrame=0,viewport,resize=true,cut=true,camera,cameraId=''
 let residentScene
-let pendingSync=false,nextSync,lobbyPoll,grace,failed,orders=0,receipts=0,lastReceipt,animation=0,lastPingAt=0
+let pendingSync=false,nextSync,lobbyPoll,grace,failed,receipts=0,lastReceipt,animation=0,lastPingAt=0
 const errors=[]
 const settings={locale:'',theme:'',scale:1,textScale:1,variables:{},
   reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches}
@@ -372,10 +372,6 @@ function command(name,data){
       resize=true
       break
     case 'sound':effects.mixer.play(data.cue,data);break
-    case 'select':selection=(data.ids||[]).filter(x=>Number.isInteger(x)&&x>=0).slice(0,256);break
-    case 'order':
-      if(!peer.spectator&&!peer.controller&&active()&&peer.pending<12){orders++;input(data)}
-      break
     case 'camera':{
       const lens=data.id?description.cameras[data.id]:data.lens
       if(lens&&(![lens.eye,lens.target].every(v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite))||
@@ -421,7 +417,7 @@ function viewModel(mode){
     ready:peer.ready,roster:peer.roster,generation:peer.generation,status:peer.status,caption,
     confirmed:peer.tick,serverTick:peer.serverTick,slot:peer.slot,events:effects.recent}
   return {phase:mode,cursor:controls.cursor,title:description.name,description:description.description,
-    teams:description.armies,cameras:description.cameras,view:camera,selected:selection,network:net,
+    cameras:description.cameras,view:camera,network:net,
     display:{profile:'compact',scale:.8,frameLimit:30,targetHz:30},settings:effects.settings,
     hasSave:false,persistence:{mode:'network'},caption:'',
     touch:navigator.maxTouchPoints>0}
@@ -434,7 +430,7 @@ async function enterSeat(){
   async function menu(events){
     await new Promise(requestAnimationFrame)
     const model=viewModel('menu')
-    if(!view.draw({camera,selected:selection,cut:true,interface:{model,viewport,events,timeMs:performance.now()}}))
+    if(!view.draw({camera,cut:true,interface:{model,viewport,events,timeMs:performance.now()}}))
       throw Error('The game menu is unavailable.')
     const packet=view.feedback
     if(packet?.errors?.length)throw Error(packet.errors[0])
@@ -443,7 +439,7 @@ async function enterSeat(){
       for(const n of packet.semantics)semantics.set(n.id,n)
     }
     for(const action of packet?.commands||[]){
-      if(action.kind==='platform'&&['camera','select'].includes(action.name))command(action.name,action.data||{})
+      if(action.kind==='platform'&&action.name==='camera')command(action.name,action.data||{})
     }
   }
   await menu([])
@@ -476,7 +472,6 @@ function frame(now){
       description=peer.description
       cameraId=manifest.presentation?.camera||Object.keys(description.cameras)[0]||''
       camera=description.cameras[cameraId]
-      selection=[]
       cut=true
       populateCameras()
       updateStatus()
@@ -484,7 +479,7 @@ function frame(now){
     if(resize){const {width,height,resolveWidth,resolveHeight,scale}=size();view.resize(width,height,scale,resolveWidth,resolveHeight)}
     const events=controls.drain()
     const model=viewModel(peer.confirmedEnded?'result':'playing')
-    if(view.draw({camera,selected:selection,cut,interface:{model,viewport,events,timeMs:now}})){
+    if(view.draw({camera,cut,interface:{model,viewport,events,timeMs:now}})){
       cut=false
       frames++
       controls.feedback(view.feedback,events)
@@ -500,8 +495,7 @@ function frame(now){
 }
 function seatDisplayName(){
   if(peer.spectator)return 'Spectator'
-  return description.armies?.[peer.seat]?.name
-    ||peer.roster?.seats?.[peer.seat]?.label
+  return peer.roster?.seats?.[peer.seat]?.label
     ||'Seat '+(peer.seat+1)
 }
 function start(){
@@ -591,7 +585,7 @@ async function attachAndPlay(linkOrInvitation,connectOpts={}){
     text('detail','Preparing the game and your controls…')
     el('play').inert=true
     el('play').hidden=false
-    view=await peer.attach(surface,{...size(),portable:true,compact:true,clearance:true,planar:manifest.renderer==='planar'})
+    view=await peer.attach(surface,{...size(),portable:true,compact:true,planar:manifest.renderer==='planar'})
     residentScene=view.level
     await Promise.all([effects.prepared,enterSeat()])
     await peer.sync()
@@ -858,7 +852,7 @@ export function inspect(){
     reconciliation:peer?.reconciliation,corrections:peer?.corrections.length,eventGap:peer?.eventGap,
     prediction:peer?.prediction??null,shard:peer?.shard??null,handoffs:peer?.handoffs??0,
     hotpatches:peer?.hotpatches??null,
-    eventOrigin:peer?.eventOrigin,frames,report,receipts,lastReceipt,orders,selected:selection,cameraId,
+    eventOrigin:peer?.eventOrigin,frames,report,receipts,lastReceipt,cameraId,
     ...controls?.report(),effects:effects?.report(),errors,failure:failed})
 }
 

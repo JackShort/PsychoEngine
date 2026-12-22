@@ -44,7 +44,6 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
         .game
         .play
         .as_mut()
-        .or(p.game.passive.as_mut())
         .context("set game.play before adding an animation graph")?
         .animation
         .graphs;
@@ -128,7 +127,7 @@ pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
     if let Some(value) = a.get("value") {
         rows.push(describe(named.unwrap_or("preview"), &parse(value)?, clips.as_ref()));
     } else {
-        let stored = p.game.host().map(|play| &play.animation.graphs);
+        let stored = p.game.play.as_ref().map(|play| &play.animation.graphs);
         if let Some(key) = named {
             ensure!(
                 stored.is_some_and(|m| m.contains_key(key)),

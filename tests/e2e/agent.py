@@ -17,7 +17,7 @@ flags = parser.parse_args()
 out = Path(tempfile.mkdtemp(dir=root/"target", prefix="agent-"))
 env = {**os.environ, "ENGINE_STATE":str(out/"state")}
 engine = str(flags.engine.resolve())
-project = out/"duel"
+project = out/"blank"
 link = []
 evidence = []
 
@@ -103,7 +103,7 @@ def build(sid,rev,key):
 def prove(sid,rev,label):
     bid=build(sid,rev,"build-"+label)
     checks=[]
-    for route in ["watch-order","released","meeting"]:
+    for route in ["cadence.smoke"]:
         for runner in ["native","browser"] if flags.browser else ["native"]:
             verdict=cli("route.play",{"route":route,"runner":runner,"build":bid,
                      "requestKey":f"{label}-{runner}-{route}"},sid)
@@ -115,7 +115,7 @@ def prove(sid,rev,label):
     print(label,bid,len(checks),"passing routes",flush=True)
 
 def scenario():
-    create={"path":str(project),"template":"duel","requestKey":"new"}
+    create={"path":str(project),"template":"blank","requestKey":"new"}
     init=cli("project.create",create)
     assert cli("project.create",create)["revision"]==init["revision"]
     sid=None
@@ -127,10 +127,10 @@ def scenario():
         assert cli("session.attach",session=sid)["revision"]==opened["revision"]
         inspect=tool(send,"call",session=sid,name="project.inspect",args={})
         assert inspect==cli("project.inspect",session=sid)
-        assert inspect["counts"]["soldiers"]==24
-        code='const r=await call("scene.query",{owner:"oak",fields:["name"]}); return r.rows.map(e=>e.id)'
+        assert inspect["counts"]["entities"]>=1
+        code='const r=await call("scene.query",{component:"Camera",fields:["name"]}); return r.rows.map(e=>e.id)'
         first=tool(send,"script_run",session=sid,source=code,requestKey="query")
-        assert first["result"]==["oak_watch"],first
+        assert first["result"]==["camera"],first
         assert cli("script.run",{"source":code,"requestKey":"query"},sid)==first
         bad=send("tools/call",{"name":"call","arguments":{"name":"project.inspect","args":{}}})
         assert bad["isError"] and "structuredContent" not in bad
@@ -142,30 +142,26 @@ def scenario():
         assert sid in json.dumps(tool(send,"session_list"))
         head=tool(send,"session_attach",session=sid)["revision"]
         assert head==init["revision"]
-        kit=lambda version:json.loads((root/"kits/watch"/(version+".json")).read_text())
-        v1=tool(send,"kit_apply",session=sid,manifest=kit("1.0.0"),base=head,requestKey="install")
-        assert cli("kit.describe",{"id":"watch"},sid)["kit"]["version"]=="1.0.0"
-        def route(tick,reason):
-            return {"seat":0,"ticks":tick+2,"commands":[{"id":"order","tick":tick,"seat":0,
-                "action":"advance","groups":[0]}],"expect":{"reason":reason,"accepted":reason=="accept"}}
-        ops=[{"op":"component.set","entity":"oak_watch","component":"watch.Pledge","value":{"until":20}},
-             {"op":"route.set","id":"watch-order","route":route(1,"on_watch")},
-             {"op":"route.set","id":"released","route":route(20,"accept")}]
+        kit=lambda name:json.loads((root/"kits/cadence"/(name+".json")).read_text())
+        dep=tool(send,"kit_apply",session=sid,manifest=kit("rhythm"),base=head,requestKey="install-rhythm")
+        v1=tool(send,"kit_apply",session=sid,manifest=kit("1.0.0"),base=dep["revision"],requestKey="install")
+        assert cli("kit.describe",{"id":"cadence"},sid)["kit"]["version"]=="1.0.0"
+        ops=cli("kit.generate",{"id":"cadence","generator":"line","params":{"count":3,"space":1.5}},sid)["ops"]
         args={"ops":ops,"base":v1["revision"],"requestKey":"apply"}
         edit=cli("scene.patch",args,sid)
         assert cli("scene.patch",{**args,"ops":[dict(reversed(list(op.items()))) for op in ops]},sid)==edit
         cli("scene.patch",{**args,"requestKey":"stale"},sid,expect="revision_conflict")
-        prove(sid,edit["revision"],"watch1")
+        prove(sid,edit["revision"],"cadence1")
         upgrade=tool(send,"kit_apply",session=sid,manifest=kit("2.0.0"),base=edit["revision"],requestKey="upgrade")
-        assert upgrade["details"]["migrated"]==1,upgrade
-        def pledge():
-            return cli("scene.query",{"component":"watch.Pledge"},sid)["rows"][0]["components"]["Custom"]["watch.Pledge"]
-        assert pledge()=={"endTick":20,"caption":"On watch"},pledge()
-        prove(sid,upgrade["revision"],"watch2")
+        assert upgrade["details"]["migrated"]>=1,upgrade
+        def clock():
+            return cli("scene.query",{"component":"Driver"},sid)["rows"][0]["components"]["Driver"]["components"]["cadence.Clock"]
+        assert clock()=={"elapsed":0},clock()
+        prove(sid,upgrade["revision"],"cadence2")
         undo=cli("revision.revert",{"base":upgrade["revision"],"revision":upgrade["revision"],
                   "requestKey":"rollback"},sid)
-        assert pledge()=={"until":20}
-        assert cli("kit.describe",{"id":"watch"},sid)["kit"]["version"]=="1.0.0"
+        assert clock()=={"ticks":0},clock()
+        assert cli("kit.describe",{"id":"cadence"},sid)["kit"]["version"]=="1.0.0"
         prove(sid,undo["revision"],"rollback")
         cli("session.close",{"requestKey":"close"},sid)
     with mcp("--direct") as send:

@@ -155,20 +155,8 @@ impl Fault {
                 .get_mut(&self.entity)
                 .context("missing diagnostic actor")?;
             p.translation[self.axis] += self.amount;
-        } else if let Some(g) = state.groups.iter_mut().find(|g| g.id == self.entity) {
-            ensure!(self.axis != 1, "armies move in XZ");
-            ensure!(
-                self.amount.abs() >= 0.01,
-                "formation offsets require at least one centimetre"
-            );
-            let value = if self.axis == 0 {
-                &mut g.center.0
-            } else {
-                &mut g.center.1
-            };
-            *value += (self.amount * 100.).round() as i32;
         } else {
-            bail!("choose a replicated actor or formation")
+            bail!("choose a replicated actor")
         }
         Ok(())
     }

@@ -3,31 +3,15 @@ use serde_json::{Value,json};
 pub fn rule(r:&str)->Value{
     if let Some(v)=crate::topics::rule(r){return v}
     let text=match r{
-        "accept"=>"Every selected formation passed ownership, activity, destination, queue and gameplay checks.",
         "no_control"=>"The command came from a spectator or a seat other than the current player.",
-        "foreign"|"formation.owner"=>"Use formations owned by the issuing army. Identity is the army ID in the project and the zero-based seat at runtime.",
-        "inactive"=>"An eliminated formation cannot respond. A routing formation can only rally.",
-        "invalid_goal"=>"Choose an available ground point with enough clearance or an active opposing formation.",
-        "invalid_facing"=>"A facing direction needs a nonzero two-component vector within the ground bounds.",
-        "outside_map"=>"Play coordinates are bounded by 5200 centimetres on each axis.",
-        "duplicate"=>"Each formation can appear at most once in an order.",
-        "busy"=>"An earlier accepted order already wrote this formation on this tick. Schedule a later tick.",
-        "cooldown"=>"Wait for the rally cooldown to finish.",
-        "queue_full"=>"Replace the current order or wait for one of the eight queued slots to become free.",
-        "unknown_group"=>"Select at least one live formation index from run.query.",
-        "group_rejected"=>"Another member of this group order failed. No part of the order was applied.",
         "transform.cycle"=>"Parent chains must terminate at a root in 32 links or less.",
-        "formation.slots"=>"Use count 1 to 64, columns 1 to count, a nonzero facing and spacing at least twice the role footprint.",
-        "formation.blocked"|"formation.slot_blocked"=>"Move the formation away from a solid collider or inspect the ground path at its spawn.",
-        "formation.crew"=>"A siege group has exactly two members. They are included in the army total.",
         "edit.expected_head"=>"Read the new branch head, inspect revision.diff, then reapply the intended change using a fresh request key.",
-        "army.empty"=>"Deploy at least one formation per army.",
         "asset.reference"=>"Import a local mesh first and set Prop.asset to its logical ID.",
         _=>"Inspect the reported path with scene.query or trace.explain. Project gameplay programs may return custom reasons."
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","battle.Formation","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Policy","Spot","Player","Walkable","Goal","Interaction","Custom"];
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Policy","Spot","Custom"];
 
 fn deformation_schema() -> Value {
     let span = json!({
@@ -120,14 +104,10 @@ pub fn component(name:&str)->Result<Value>{
             "viewmodel":{"type":"boolean","default":false,"description":"Render in the dedicated first-person viewmodel pass (independent FOV, tight near clip, isolated depth). Inherited by nested parts."},
             "viewmodelShadow":{"type":"boolean","default":false,"description":"Allow a viewmodel piece to cast world shadows (requires viewmodel: true on this node or an ancestor group)."}
         }),json!([])),
-        "battle.Formation"=>("simulation",json!({"owner":{"type":"string","description":"game.armies ID"},"kind":{"enum":["foot","cavalry","siege"]},
-            "count":{"type":"integer","minimum":1,"maximum":64},"columns":{"type":"integer","minimum":1,"maximum":64},
-            "spacingM":range(0.84,5.0,"metres"),"facing":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-1000,"maximum":1000}}}),
-            json!(["owner","kind","count","columns","spacingM","facing"])),
         "Prop"=>("presentation",json!({"kind":{"enum":["box","tree","pine","rock","ruin","arch","cart","tower","wall","shrub","tent","banner","bridge","house","mesh","torch","windmill","fence"]},
             "size":point,"asset":{"type":["string","null"]},"tint":color,"roughness":range(0.,1.,"linear"),"metallic":range(0.,1.,"linear"),
             "variant":{"type":"integer","minimum":0},"castsShadow":{"type":"boolean"}}),json!([])),
-        "Light"=>("presentation",json!({"shadow":{"type":"string","enum":["proxy","map","none"],"default":"proxy","description":"Map requests cached mesh shadows for important local light faces. The default traces bounding volumes."},"color":color,"lumens":range(0.,200000.,"lm"),"radius":range(0.1,100.,"m"),"scattering":range(0.,4.,"volumetric light gain, default 0"),"spot":{"type":"object","additionalProperties":false,"required":["inner","outer"],"properties":{"direction":point,"inner":range(0.,88.9,"degrees"),"outer":range(0.1,89.,"degrees")},"description":"Local axis defaults to [0,0,-1]. Specify half angles with at least 0.1 degrees of falloff."},"source":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["sphere","rect","tube"]},"radius":range(0.,2.,"m, sphere 0.001–2, tube 0–1"),"width":range(0.01,20.,"m along local X"),"height":range(0.01,20.,"m along local Y"),"length":range(0.01,20.,"m along local X")},"description":"Emitter size. A sphere softens mapped shadows. A rect (one-sided, towards local -Z) or tube is an area light and cannot be a spot. The radius must reach past it."},"whenComplete":{"type":"string","description":"Switch on when this interaction completes."},"emissive":{"type":"string","description":"ID of the torch whose emissive surface follows this light."}}),json!(["color","lumens","radius"])),
+        "Light"=>("presentation",json!({"shadow":{"type":"string","enum":["proxy","map","none"],"default":"proxy","description":"Map requests cached mesh shadows for important local light faces. The default traces bounding volumes."},"color":color,"lumens":range(0.,200000.,"lm"),"radius":range(0.1,100.,"m"),"scattering":range(0.,4.,"volumetric light gain, default 0"),"spot":{"type":"object","additionalProperties":false,"required":["inner","outer"],"properties":{"direction":point,"inner":range(0.,88.9,"degrees"),"outer":range(0.1,89.,"degrees")},"description":"Local axis defaults to [0,0,-1]. Specify half angles with at least 0.1 degrees of falloff."},"source":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["sphere","rect","tube"]},"radius":range(0.,2.,"m, sphere 0.001–2, tube 0–1"),"width":range(0.01,20.,"m along local X"),"height":range(0.01,20.,"m along local Y"),"length":range(0.01,20.,"m along local X")},"description":"Emitter size. A sphere softens mapped shadows. A rect (one-sided, towards local -Z) or tube is an area light and cannot be a spot. The radius must reach past it."},"emissive":{"type":"string","description":"ID of the torch whose emissive surface follows this light."}}),json!(["color","lumens","radius"])),
         "Camera"=>("presentation",json!({"target":point,"fov":range(10.,100.,"degrees"),
             "nearMeters":range(0.01,10000.,"near clip plane in metres, default 0.07"),
             "farMeters":range(0.01,10000.,"far clip plane in metres, default 490"),
@@ -231,11 +211,6 @@ pub fn component(name:&str)->Result<Value>{
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",
               "properties":settings}}),json!(["kind","rate","color"]))},
-        "Player"=>("simulation",json!({"goal":{"type":"string"},"color":color,"radius":range(0.15,1.5,"metres"),"speed":range(0.5,12.,"metres per second"),"inventory":{"type":"object"},"dashTicks":{"type":"integer","minimum":0,"maximum":180},"rechargeTicks":{"type":"integer","minimum":0,"maximum":3600}}),json!(["goal"])),
-        "Walkable"=>("simulation",json!({"size":{"type":"array","items":range(2.,104.,"metres"),"minItems":2,"maxItems":2}}),json!(["size"])),
-        "Goal"=>("simulation",json!({"radius":range(0.25,12.,"metres"),"requires":{"type":"array","items":{"type":"string"}},"message":{"type":"string","maxLength":256}}),json!([])),
-        "Interaction"=>("simulation",json!({"prompt":{"type":"string","maxLength":128},"radius":range(0.25,12.,"metres"),"faceTarget":{"type":"boolean"},"priority":{"type":"integer"},"automatic":{"type":"boolean"},
-           "cost":{"type":"object"},"give":{"type":"object"},"requires":{"type":"array","items":{"type":"string"}},"lines":{"type":"object","description":"Start at start. Each line has text and choices with label, optional next and final-only give or cost maps."}}),json!([])),
         "Extensions"=>return Ok(json!({"name":"Extensions","version":1,"class":"simulation","grant":"stage",
             "schema":{"type":"object","description":"Map installed simulation-v2 plugin IDs to component maps on scene roots. plugin.inspect returns exact manifest.simulation.components field types, bounds and defaults.",
                 "additionalProperties":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}}},

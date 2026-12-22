@@ -20,17 +20,13 @@ pub struct PreparedLevel {
 }
 
 impl Renderer {
-    #[allow(clippy::too_many_arguments)]
     fn stage_level(
         &self,
         project: &world::Project,
         manifest: Manifest,
         base: &[u8],
-        human: &[u8],
-        horse: &[u8],
         coarse: &[u8],
         sky: &[u8],
-        ensemble: bool,
         catalog: bool,
     ) -> Result<PreparedLevel, String> {
         crate::stream::check_manifest(&manifest)?;
@@ -64,13 +60,8 @@ impl Renderer {
             return Err("missing level base materials".into());
         }
         materials.inherit(d,q,&self.steady.materials,&self.steady.world.manifest.materials,&manifest.materials);
-        let mut cast = Cast::new(project);
-        let actors = decode_actors(project, &manifest, human, horse, ensemble)?;
-        let world = Resources::new(d, q, project, manifest, base, &self.render_budgets, &actors)?;
+        let world = Resources::new(d, q, project, manifest, base, &self.render_budgets)?;
         let mut transport = Transport::new(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, world.trace(crate::lighting::TRACE_BASE));
-        for actor in actors {
-            cast.install(actor.body)?;
-        }
         if !coarse.is_empty() {
             transport.ingest_material_albedo(q, coarse);
         }
@@ -88,7 +79,6 @@ impl Renderer {
             fx,
             transport,
             materials,
-            cast,
             world,
             shadow: self.steady.shadow.clone(),
             uniform: self.steady.uniform.clone(),
@@ -129,14 +119,11 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn prepare_level_with_actors(
+    pub(super) async fn prepare_scene(
         &self,
         game: &Game,
         manifest_text: &str,
         base: &[u8],
-        human: &[u8],
-        horse: &[u8],
         coarse: &[u8],
         sky: &[u8],
     ) -> JsResult<PreparedLevel> {
@@ -150,11 +137,8 @@ impl Renderer {
             &game.project,
             manifest,
             base,
-            human,
-            horse,
             coarse,
             sky,
-            has_ensemble(game),
             false,
         );
         let validation_error = validation.pop().await;
@@ -211,7 +195,7 @@ impl Renderer {
         let manifest = world::parse_json(&manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
-        let staged = self.stage_level(project, manifest, &base, &[], &[], &coarse, &sky, has_ensemble(game), true);
+        let staged = self.stage_level(project, manifest, &base, &coarse, &sky, true);
         let validation_error = validation.pop().await;
         let memory_error = memory.pop().await;
         if let Some(error) = validation_error.or(memory_error) {

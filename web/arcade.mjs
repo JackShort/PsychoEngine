@@ -698,7 +698,7 @@ function frame(t){
   if(active&&delta>0)bounded(metrics.intervals,delta,180)
   const elapsed=active?Math.min(.2,delta*.001,replay?(replay.end-tick)/60:1):0
   const args={sequence:++sequence,width,height,scale,elapsed,speed:active?1:0,cut,rebuild:cut,
-    menu:titleScreen(),time:t*.001,selected:[],reducedMotion:prefs.motion,fovScale:prefs.fovScale}
+    menu:titleScreen(),time:t*.001,reducedMotion:prefs.motion,fovScale:prefs.fovScale}
   const job={sequence,run,tick,elapsed}
   if(args.menu&&menuCamera)args.camera=menuShot(args.time)
   if(mode==='playing'){

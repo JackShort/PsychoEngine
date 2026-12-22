@@ -382,8 +382,8 @@ impl Sequence {
         if !(4.0..=120.0).contains(&self.sensor_mm) {
             return Err("sensorMm outside 4–120 mm".into());
         }
-        let param_specs = project.game.host().map(|h| &h.params);
-        let trig_specs = project.game.host().map(|h| &h.triggers);
+        let param_specs = project.game.play.as_ref().map(|h| &h.params);
+        let trig_specs = project.game.play.as_ref().map(|h| &h.triggers);
         let mut ids = BTreeSet::new();
         let mut end = 0u32;
         for (i, shot) in self.shots.iter().enumerate() {
@@ -684,7 +684,7 @@ impl SequencePlayer {
         });
 
         let mut params = BTreeMap::new();
-        if let Some(host) = project.game.host() {
+        if let Some(host) = project.game.play.as_ref() {
             for (name, track) in &shot.params {
                 if let Some(spec) = host.params.get(name) {
                     let val = ParamValue::from_dvec4(spec.kind, track.param_value(t));
@@ -853,10 +853,10 @@ impl SequencePlayer {
 }
 
 pub fn param_specs_from(project: &Project) -> Option<&BTreeMap<String, ParamSpec>> {
-    project.game.host().map(|h| &h.params)
+    project.game.play.as_ref().map(|h| &h.params)
 }
 pub fn trigger_specs_from(project: &Project) -> Option<&BTreeMap<String, TriggerSpec>> {
-    project.game.host().map(|h| &h.triggers)
+    project.game.play.as_ref().map(|h| &h.triggers)
 }
 
 #[cfg(all(test, feature = "compiler"))]
@@ -866,7 +866,6 @@ mod tests {
 
     fn test_world() -> (Project, Run) {
         let mut p = fixtures::example();
-        p.game.armies.clear();
         let mut play = Play::default();
         play.params.insert(
             "fuse.progress".into(),

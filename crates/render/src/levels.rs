@@ -169,7 +169,7 @@ mod tests {
         }}"#;
         let project = json!({
             "game":{"schema":1,"id":"atlas","name":"Atlas","scene":"zone","seed":1,"tickLimit":400,
-                "armies":[],"rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
+                "rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
                 "play":{"state":{},"physics":{"gravity":[0,0,0]},
                     "levels":{"version":1,"initial":"start","shared":["camera","hero"],"leadTicks":2,
                         "scenes":{"start":{},"east":{}},

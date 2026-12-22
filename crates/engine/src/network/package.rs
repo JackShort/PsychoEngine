@@ -47,7 +47,6 @@ pub(super) fn gpu_file(name: &str) -> bool {
     };
     let ext = match folder {
         "scenery" => ".mesh",
-        "actors" => ".act",
         "materials" => ".mat",
         _ => return false,
     };
@@ -314,11 +313,8 @@ pub(super) fn export(db: &Db, s: &Session, cfg: &Config, a: &Value) -> Result<Va
         );
     }
     ensure!(
-        world["game"]["play"].is_object()
-            || world["game"]["armies"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty()),
-        "network player requires a control map or authored orders"
+        world["game"]["play"].is_object(),
+        "network player requires a scripted game"
     );
     let parent = dest.parent().context("invalid network destination")?;
     fs::create_dir_all(parent)?;
@@ -493,7 +489,6 @@ mod tests {
             "background.sky",
             "levels/0123456789abcdef1023/background.sky",
             "scenery/foundation.mesh",
-            "actors/horse.act",
             "materials/3-512.mat",
         ] {
             assert!(gpu_file(f))
@@ -503,6 +498,7 @@ mod tests {
             "levels/short/scenery.json",
             "levels/0123456789abcdef1023/../scenery.json",
             "levels/0123456789abcdef1023/actors/script.js",
+            "actors/horse.act",
             "assets/private.glb",
             "assets/input.ogg",
             "scenery/raw.png",

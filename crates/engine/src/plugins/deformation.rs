@@ -39,7 +39,7 @@ fn measure(root: &Path, p: &Project, asset: &str) -> Result<Mesh> {
 // Reuse a verified layout for repeated placements of the same model. Cyclic
 // edits and stale span counts are rejected before publishing the new revision.
 pub fn validate(root: &Path, p: &Project, prior: Option<&Project>) -> Result<()> {
-    if !p.game.host().is_some_and(|g| {
+    if !p.game.play.as_ref().is_some_and(|g| {
         g.plugins.values().any(|v| {
             v.manifest
                 .gpu
@@ -52,7 +52,7 @@ pub fn validate(root: &Path, p: &Project, prior: Option<&Project>) -> Result<()>
     let mut models = BTreeMap::new();
     let previous = prior.filter(|v| {
         v.assets == p.assets
-            && v.game.host().map(|g| &g.plugins) == p.game.host().map(|g| &g.plugins)
+            && v.game.play.as_ref().map(|g| &g.plugins) == p.game.play.as_ref().map(|g| &g.plugins)
     });
     for (i, e) in p.scene.entities.iter().enumerate() {
         let Some(v) = &e.components.visual else {

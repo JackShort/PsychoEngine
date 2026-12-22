@@ -105,7 +105,7 @@ test('connection and device recovery query the new coarse map before dispatch',a
     const context={
       self:{},quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
-      output:{},g:{},base:null,humans:null,horses:null,coarseMaterials:{19:64,81:256,7:64},
+      output:{},g:{},base:null,coarseMaterials:{19:64,81:256,7:64},
       width:640,height:360,resolveWidth:undefined,resolveHeight:undefined,scale:1,renderer:null,interfacePack:null,skyMap:null,
       backgroundRequest:false,fixedProducts:false,discardArm(){},
       Renderer:{connect:async(...args)=>{
@@ -123,8 +123,8 @@ test('connection and device recovery query the new coarse map before dispatch',a
     const packets=()=>Array.from(run.requests(),p=>[p.slot,p.edge])
     assert.deepEqual(packets(),quality==='standard'?[[19,512],[81,512],[7,512],[7,1024]]:[[19,256],[7,256]])
     // The compact flag, then the options: only Mobile names a tier.
-    assert.equal(connected[0][6],quality!=='standard')
-    assert.equal(connected[0][13],quality==='mobile'?'{"tier":"mobile"}':undefined)
+    assert.equal(connected[0][4],quality!=='standard')
+    assert.equal(connected[0][11],quality==='mobile'?'{"tier":"mobile"}':undefined)
     // The lost device's upgraded layers must not suppress the fresh downloads.
     context.renderer.materials({19:512,81:512,7:1024})
     const initial=packets()

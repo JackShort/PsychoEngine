@@ -13,7 +13,7 @@ use serde_json::json;
 
 fn build(root:&str,behavior:&str,batch:bool)->Project{
     let mut p=fixtures::example();
-    p.game.armies.clear();p.game.terrain=Some(Terrain::default());
+    p.game.terrain=Some(Terrain::default());
     p.kits.clear();p.game.requirements.clear();
     let config=json!({"version":1,"components":{"counter":{"type":"object","properties":{"n":{"type":"integer","default":0,"maximum":100}}}},
         "events":{"ping":{"type":"number"}},
@@ -411,7 +411,6 @@ fn link_budget_excludes_engine_prelude_and_reports_breakdown() {
 #[test]
 fn scene_graph_sliding_door_end_to_end_and_replay() {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.game.terrain = Some(Terrain::default());
     p.kits.clear();
     p.game.requirements.clear();
@@ -588,7 +587,6 @@ fn scene_graph_sliding_door_end_to_end_and_replay() {
 #[test]
 fn scene_graph_atomic_subtree_spawn_destroy_and_cooked_parity() {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.game.terrain = Some(Terrain::default());
     p.kits.clear();
     p.game.requirements.clear();

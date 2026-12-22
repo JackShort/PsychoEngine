@@ -10,7 +10,7 @@ class Disk {
   }
 }
 const store=new Disk(), reload=(sim='binaryA')=>new Saves('climb','build3',sim,()=>store)
-const sample=tick=>({tick,camera:{fov:48},selection:[1,2],nextId:6,interface:'private state',
+const sample=tick=>({tick,camera:{fov:48},nextId:6,interface:'private state',
   record:JSON.stringify({simulation:'binaryA',inputs:[],ticks:tick,integrity:'sample'})})
 const slot='local'
 const client=reload()

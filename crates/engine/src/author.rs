@@ -510,7 +510,6 @@ fn generate(p:&mut Project,op:&Value)->Result<Value>{
     let mut template=Components::default();
     if let Some(name)=spec.opt("prefab"){
         template=p.scene.prefabs.get(name).context("unknown prefab")?.clone();
-        ensure!(template.formation.is_none(),"scatter accepts scenery prefabs");
     }else{
         template.prop=Some(world::Prop{kind:spec.opt("kind").unwrap_or("tree").into(),tint:spec.opt("tint").unwrap_or("#ffffff").into(),..Default::default()});
     }
@@ -635,7 +634,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             let target_id=op.text("entity")?.to_string();
             let host=entity(p,&target_id)?;
             let name=op.text("component")?;
-            let custom=name.contains('.')&&name!="battle.Formation";
+            let custom=name.contains('.');
             modify(&mut host.components,|tree|{
                 let root=if custom{
                     if tree.get("Custom").is_none(){tree["Custom"]=json!({})}
@@ -669,14 +668,10 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             ensure!(!matches!(op.text("field")?,"id"|"schema"),"project identity and schema need explicit migration");
             let mut next=serde_json::to_value(&p.game)?;
             assign(&mut next,op)?;
-            if matches!(op.text("field")?.split('.').next(),Some("play"|"passive")){
+            if op.text("field")?.split('.').next()==Some("play"){
                 crate::packages::numbers::exact_pins(&p.game,&mut next)?;
             }
             p.game=serde_json::from_value(next)?;
-        },
-        "army.set"=>{
-            let seat=p.side(op.text("army")?).context("unknown army")?;
-            ensure!(op.text("field")?!="id","army identity is immutable");modify(&mut p.game.armies[seat],|v|assign(v,op))?
         },
         "script.set"=>{
             let source=op.text("source")?;
@@ -734,7 +729,6 @@ pub fn query(p:&Project,revision:&str,a:&Value)->Result<Value>{
     ensure!(fields.len()<=32,"choose up to 32 fields");
     for e in &p.scene.entities{
         if a.opt("id").is_some_and(|id|e.id!=id)||a.opt("tag").is_some_and(|k|!e.tags.iter().any(|s|s==k)){continue}
-        if a.opt("owner").is_some_and(|k|e.components.formation.as_ref().is_none_or(|f|f.owner!=k)){continue}
         if a.opt("search").is_some_and(|k|!format!("{} {}",e.name,e.id).to_lowercase().contains(&k.to_lowercase())){continue}
         let mut row=json!(e);
         if let Some(k)=a.opt("component"){
@@ -792,12 +786,17 @@ mod tests{
         Ok(())
     }
     #[test]fn queries_pin_filters_and_revision()->Result<()>{
-        let p=world::fixtures::example();
-        let mut a=json!({"owner":"oak","limit":2,"fields":["name","/components/battle.Formation/count"]});
+        let mut p=crate::project::template("blank")?;
+        let ops:Vec<Value>=(0..6).map(|i|json!({
+            "op":"create","id":format!("unit_{i}"),"name":format!("Unit {i}"),"tags":["unit"],
+            "at":[i as f32,0.0,0.0],"components":{"Visual":{"kind":"box"}}
+        })).collect();
+        patch(&mut p,"scene.patch",&json!({"ops":ops}))?;
+        let mut a=json!({"tag":"unit","limit":2,"fields":["name","/components/Visual/kind"]});
         let one=query(&p,"r_1",&a)?;assert_eq!(one["total"],6);
         a["cursor"]=one["cursor"].clone();let two=query(&p,"r_1",&a)?;
         assert_ne!(one["rows"],two["rows"]);
-        assert!(query(&p,"r_2",&a).is_err());a["owner"]=json!("sun");assert!(query(&p,"r_1",&a).is_err());Ok(())
+        assert!(query(&p,"r_2",&a).is_err());a["tag"]=json!("other");assert!(query(&p,"r_1",&a).is_err());Ok(())
     }
     #[test]fn nested_prefab_cycle_depth_scale_and_recursive_capture()->Result<()>{
         let mut p=crate::project::template("blank")?;

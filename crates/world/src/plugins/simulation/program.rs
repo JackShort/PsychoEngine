@@ -184,10 +184,6 @@ impl Portfolio {
     }
     pub(super) fn prepare(&mut self, p: &crate::Project) -> Result<Storage> {
         if self.programs.is_empty()
-            && p.game
-                .passive
-                .as_ref()
-                .is_none_or(|h| h.bindings.is_empty())
             && p.scene
                 .entities
                 .iter()
@@ -196,28 +192,6 @@ impl Portfolio {
             return Ok(Storage::default());
         }
         self.symbols = schema::symbols(p.scene.entities.iter().map(|e| &e.id), "entity")?;
-        if let Some(host) = &p.game.passive {
-            let placements = crate::visual::ensemble::placements(p)?;
-            let cast = schema::symbols(placements.iter().map(|e| &e.entity), "controller actor")?;
-            for place in &placements {
-                let k = wire::key(&place.entity);
-                if let Some(old) = self.symbols.insert(k, place.entity.clone())
-                    && (old != place.entity || place.source != place.entity)
-                {
-                    return Err(format!(
-                        "ambiguous controller entity {} and {old}",
-                        place.entity
-                    ));
-                }
-            }
-            for (id, rows) in &host.bindings {
-                if cast.get(&wire::key(id)) != Some(id) || rows.is_empty() {
-                    return Err(format!(
-                        "game.passive.bindings.{id}: expected a controller actor and components"
-                    ));
-                }
-            }
-        }
         self.animation = bones::Catalog::prepare(p)?;
         if let Some(play) = &p.game.play {
             for s in play.cell_solids.physical_ids() {
@@ -249,12 +223,7 @@ impl Portfolio {
             .entities
             .iter()
             .map(|e| (&e.id, &e.components.extensions, e.parent.is_some()));
-        let bound = p
-            .game
-            .passive
-            .iter()
-            .flat_map(|h| h.bindings.iter().map(|(id, rows)| (id, rows, false)));
-        for (entity, extensions, nested) in roots.chain(bound) {
+        for (entity, extensions, nested) in roots {
             for (plugin, records) in extensions {
                 let at = format!("{entity}.Extensions.{plugin}");
                 if nested {

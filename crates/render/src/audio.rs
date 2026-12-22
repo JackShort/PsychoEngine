@@ -161,7 +161,7 @@ impl SoundProbe {
             self.probe.observe(&self.bank, row["voice"].as_str(), &e, sample);
         }
         let now = u64::from(tick).saturating_mul(u64::from(audio::TICK));
-        if let (Some(play), Some(stage)) = (state.host(), game.run.nav.stage.as_ref()) {
+        if let (Some(play), Some(stage)) = (state.play.as_ref(), game.run.nav.stage.as_ref()) {
             self.probe.tick(now, [x, y, z], &play.physics, &stage.terrain).map_err(err)?;
         }
         let rows = self.probe.drain(now).into_iter().map(|r| {

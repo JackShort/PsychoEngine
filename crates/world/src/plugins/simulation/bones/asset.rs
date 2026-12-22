@@ -11,7 +11,6 @@ pub const MAX_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
 
 pub(super) struct Data {
     pub rig: Rig,
-    pub actor: Option<crate::visual::ensemble::Animation>,
     pub keys: Vec<Key>,
     pub correction: Option<[f32; 16]>,
     pub mesh: [u32; 8],
@@ -90,9 +89,6 @@ impl Data {
                 "stale pose binding source. Run plugin.animation.bind on this model".into(),
             );
         }
-        if asset.format == "actor" {
-            return super::actors::load(asset, total);
-        }
         let mesh = words(v["meshId"].as_str().ok_or("pose binding needs meshId")?)?;
         let correction: Option<[f32; 16]> =
             crate::parse_json_value(&v["correction"]).map_err(|_| "invalid pose correction")?;
@@ -146,7 +142,6 @@ impl Data {
         let cost = rig.nodes.len() + rig.joint_count() + rig.morph_count() + channels;
         Ok(Self {
             rig,
-            actor: None,
             keys,
             correction,
             mesh,

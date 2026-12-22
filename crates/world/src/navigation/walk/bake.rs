@@ -246,10 +246,13 @@ pub struct Mesh {
 }
 impl Mesh {
     pub fn from_project(p: &Project) -> Result<Option<Arc<Self>>> {
-        let Some(config) = p.game.host().and_then(|a| a.navigation.as_ref()) else {
+        let Some(play) = p.game.play.as_ref() else {
             return Ok(None);
         };
-        let mut physics = Physics::with_body_limit(p.game.host().unwrap().physics.clone(), p.budgets().world.bodies)?;
+        let Some(config) = play.navigation.as_ref() else {
+            return Ok(None);
+        };
+        let mut physics = Physics::with_body_limit(play.physics.clone(), p.budgets().world.bodies)?;
         let terrain = p.game.terrain();
         for e in &p.scene.entities {
             let Some(body) = &e.components.body else {
@@ -263,7 +266,7 @@ impl Mesh {
                 .to_array();
             physics.insert(&e.id, body, at, q)?;
         }
-        p.game.host().unwrap().cell_solids.install(&mut physics)?;
+        play.cell_solids.install(&mut physics)?;
         Ok(Some(Arc::new(Self::bake(
             config,
             terrain,

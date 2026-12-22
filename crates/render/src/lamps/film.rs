@@ -88,7 +88,6 @@ impl Lamps {
                         shadow: None,
                         source: None,
                         profile: None,
-                        when_complete: None,
                         emissive: None,
                     };
                     light.edit(Default::default())?;

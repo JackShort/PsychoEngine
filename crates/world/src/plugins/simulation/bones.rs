@@ -10,7 +10,6 @@ use crate::{Presentation, Project, Visual};
 use glam::Mat4;
 use wire::key;
 
-pub mod actors;
 pub mod asset;
 mod read;
 mod write;
@@ -22,7 +21,8 @@ pub const MAX_SAMPLE_WORK: usize = 64 * 1024 * 1024;
 
 pub fn required(p: &Project) -> bool {
     p.game
-        .host()
+        .play
+        .as_ref()
         .into_iter()
         .flat_map(|v| v.plugins.values())
         .any(|plugin| {
@@ -37,8 +37,6 @@ pub fn required(p: &Project) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Catalog {
-    pub(crate) slots: Vec<crate::visual::ensemble::Slot>,
-    palettes: Vec<[actors::Memo; 2]>,
     actors: Map<u32, Actor>,
     models: Map<u32, Option<asset::Data>>,
     repeats: Map<u32, usize>,
@@ -52,7 +50,6 @@ struct Actor {
 
 struct Part {
     asset: u32,
-    slot: Option<usize>,
     local: Mat4,
     clip: Option<usize>,
     speed: f32,
@@ -120,7 +117,6 @@ impl<'a> Builder<'a> {
             };
             Some(Part {
                 asset,
-                slot: None,
                 local: fit,
                 clip,
                 primary,
@@ -173,31 +169,23 @@ impl Catalog {
                 return Err(format!("animation entity key collision at {}", e.id));
             }
         }
-        builder.register_ensemble()?;
         Ok(Some(Arc::new(builder.catalog)))
     }
 }
 
 /// A model's checked pose binding outside any plugin dispatch: its rig,
 /// animation keys and correction. A linked physics ragdoll starts from the
-/// pose this evaluates. Ensemble actors are not models and are refused.
+/// pose this evaluates.
 pub(crate) fn binding(
     source: &crate::Asset,
     total: &mut usize,
 ) -> Result<(crate::visual::evaluator::Rig, Vec<crate::visual::evaluator::Key>, Option<[f32; 16]>)> {
-    if source.format == "actor" {
-        return Err("an ensemble actor has no single rig".into());
-    }
     let data = asset::Data::load(source, total)?;
     Ok((data.rig, data.keys, data.correction))
 }
 
-pub(crate) fn ensemble(stage: &crate::Stage) -> Option<&Catalog> {
-    stage.plugins.as_ref().ok()?.1.animation.as_deref()
-}
 type Presentations = Map<String, Presentation>;
 struct Sample {
-    actor: Option<actors::Palette>,
     nodes: Vec<Mat4>,
     locals: Vec<Local>,
     visible: bool,
@@ -221,7 +209,6 @@ pub(super) struct Cache {
 fn sample(
     view: guest::View<'_>,
     previous: bool,
-    frame: Option<&joints::Frame>,
     actor: &Actor,
     part: &Part,
     data: &asset::Data,
@@ -229,9 +216,6 @@ fn sample(
     blend: Blend<'_>,
     shared: Option<&mut ClipSamples>,
 ) -> Result<Sample> {
-    if let Some(rig) = &data.actor {
-        return actors::sample(view, previous, part, rig, blend, frame);
-    }
     let poses = if previous { view.previous } else { view.poses };
     let source = actor
         .anchor
@@ -286,7 +270,6 @@ fn sample(
         && (actor.direct || actor.anchor.visible)
         && state.opacity > 0.;
     Ok(Sample {
-        actor: None,
         nodes,
         locals: pose.local,
         visible,
@@ -326,12 +309,6 @@ pub(super) fn bind(p: &Project, base: String) -> String {
         }
     }
     let mut ids = Set::new();
-    ids.extend(
-        p.assets
-            .iter()
-            .filter(|(_, a)| a.format == "actor" && a.settings.get(asset::FIELD).is_some())
-            .map(|(id, _)| id.as_str()),
-    );
     let rows = p
         .scene
         .entities

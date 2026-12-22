@@ -1717,7 +1717,6 @@ mod tests {
     #[test]
     fn motion_is_visible_in_psychoscript_and_survives_seek_and_restore() {
         let mut p = crate::fixtures::example();
-        p.game.armies.clear();
         p.game.play = Some(crate::Play::default());
         p.game.terrain = Some(crate::Terrain::default());
         p.kits.clear();

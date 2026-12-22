@@ -1807,7 +1807,6 @@ mod tests {
     #[test]
     fn visibility_rules_and_parent_before_child_ordering() {
         let mut p = fixtures::example();
-        p.game.armies.clear();
         p.game.play = Some(serde_json::from_value(json!({
             "network": {
                 "relevancy": { "cellSize": 16, "radius": 80, "dormancyTicks": 60, "byteBudget": 900 },
@@ -1917,7 +1916,6 @@ mod tests {
     #[test]
     fn world_subtree_export_remove_import_round_trip() {
         let mut project = fixtures::example();
-        project.game.armies.clear();
         project.game.play = Some(
             serde_json::from_value(json!({
                 "state": {
@@ -2209,7 +2207,6 @@ mod tests {
     #[test]
     fn border_ghost_sync_inserts_updates_guards_owned_and_removes_expired() {
         let mut project = fixtures::example();
-        project.game.armies.clear();
         project.game.play = Some(
             serde_json::from_value(json!({
                 "state": {"score": 1}
@@ -2386,7 +2383,6 @@ mod tests {
     #[test]
     fn mesh_intent_bridge_inbox_and_outbox_roundtrip_and_bound() {
         let mut project = fixtures::example();
-        project.game.armies.clear();
         project.game.play = Some(
             serde_json::from_value(json!({
                 "state": {"score": 42}

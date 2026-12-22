@@ -1,5 +1,5 @@
 """Desktop player checks: export.native, digest parity with the headless runner, and a windowed run.
-It also exports examples/lantern-road with `pe export --target native`, plays its routes in the
+It also exports examples/after-hours with `pe export --target native`, plays its routes in the
 exported player and plays it in a window with sound, and checks game and default icons. With a
 window it also plays streamed ADPCM music, and, under graphMix.spatial, positional clips placed
 through the stream with live occlusion.
@@ -194,10 +194,10 @@ def sha256(data):
 
 
 def example(p, window):
-    """examples/lantern-road through `pe export --target native`: its routes reach the headless
-    digests in the exported player, and a window run plays the journey's own sounds."""
-    project = p.temp/"lantern-road"
-    shutil.copytree(ROOT/"examples/lantern-road", project, ignore=shutil.ignore_patterns("dist"))
+    """examples/after-hours through `pe export --target native`: its routes reach the headless
+    digests in the exported player, and a window run plays the game's own sounds."""
+    project = p.temp/"after-hours"
+    shutil.copytree(ROOT/"examples/after-hours", project, ignore=shutil.ignore_patterns("dist"))
     run = lambda *a: json.loads(subprocess.run([str(p.binary), *map(str, a)], capture_output=True, text=True,
                                                env=p.env, cwd=ROOT, timeout=600, check=True).stdout)
     out = run("export", project, "--target", "native", "--output", "dist/native")
@@ -206,7 +206,7 @@ def example(p, window):
     report = dict(build=out["build"], routes={})
     for route in sorted((project/"routes").glob("*.json")):
         headless = run("dev.route", project, "--route", route.stem)
-        file = p.temp/("lantern-%s.json" % route.stem)
+        file = p.temp/("after-hours-%s.json" % route.stem)
         proc = subprocess.run([str(binary), "--route", str(route), "--report", str(file)], capture_output=True, text=True, timeout=300)
         assert not proc.returncode, proc.stderr[-2000:]
         desktop = json.loads(file.read_text())
@@ -216,30 +216,29 @@ def example(p, window):
         report["routes"][route.stem] = desktop["digest"]
     if not window:
         return report
-    work = p.temp/"lantern-window"
+    work = p.temp/"after-hours-window"
     work.mkdir()
     steps = [
         {"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"inspect": "menu.json"},
-        {"tap": "Enter"}, {"wait": {"phase": "playing"}}, {"wait": {"tick": 30}},
-        {"tap": "KeyE"}, {"wait": {"tick": 50}}, {"key": "Digit1", "down": True, "typed": "1"}, {"key": "Digit1", "down": False},
-        {"wait": {"tick": 70}}, {"key": "KeyW", "down": True}, {"wait": {"tick": 200}}, {"tap": "Space"},
-        {"wait": {"phase": "result"}}, {"key": "KeyW", "down": False}, {"wait": {"frames": 60}},
+        {"tap": "Enter"}, {"wait": {"phase": "playing"}},
+        {"key": "Space", "down": True}, {"wait": {"tick": 43}}, {"key": "Space", "down": False},
+        {"wait": {"tick": 120}}, {"wait": {"frames": 30}},
         {"inspect": "end.json", "capture": "end.png"}, {"record": "played.json"}, {"exit": True}]
     (work/"script.json").write_text(json.dumps(steps))
     proc = subprocess.run([str(binary), "--size", "960x540", "--data", str(work/"data"), "--audio-dump", str(work/"mix.wav"),
                            "--script", str(work/"script.json")], capture_output=True, text=True, timeout=300, cwd=work)
     assert not proc.returncode, proc.stderr[-4000:]
     menu, end = (json.loads((work/n).read_text()) for n in ("menu.json", "end.json"))
-    assert menu["shell"] == "journey" and menu["icon"] == "default" and not end["errors"], end["errors"]
-    assert end["phase"] == "result" and end["hud"]["outcome"]["winner"] == 0, end["hud"].get("outcome")
-    assert end["audio"]["sound"] and end["audio"]["scheduled"] > 20, end["audio"]
+    assert menu["icon"] == "default" and not end["errors"], end["errors"]
+    assert end["hud"]["play"]["state"]["attempts"] >= 1, end["hud"]
+    assert end["audio"]["sound"], end["audio"]
     with wave.open(str(work/"mix.wav")) as f:
         samples = struct.unpack("<%dh" % (f.getnframes()*2), f.readframes(f.getnframes()))
     peak = max(map(abs, samples), default=0)
-    assert peak > 300, "the journey is silent"
+    assert peak > 300, "the example game is silent"
     assert (work/"end.png").stat().st_size > 2000
     played = json.loads((work/"played.json").read_text())
-    report.update(tick=played["tick"], digest=played["digest"], scheduled=end["audio"]["scheduled"], peak=peak)
+    report.update(tick=played["tick"], digest=played["digest"], peak=peak)
     return report
 
 

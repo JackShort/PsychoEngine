@@ -13,7 +13,6 @@ mod frame_time;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod icon;
 mod input;
-mod journey;
 mod levels;
 mod pacing;
 mod platform;
@@ -25,7 +24,6 @@ mod video;
 mod window_mode;
 use bundle::{Bundle, Res};
 use input::{Pad, RumbleBatch};
-use journey::Journey;
 use platform::{Mods, Options, Platform};
 use runtime::PROFILES;
 use serde_json::{Value, json};
@@ -129,128 +127,21 @@ fn arguments() -> Res<Option<Cli>> {
     Ok(Some(cli))
 }
 
-enum Shell {
-    Platform(Box<Platform>),
-    Journey(Box<Journey>),
+fn open_shell(bundle: Bundle, window: Arc<Window>, options: Options) -> Res<Box<Platform>> {
+    if !bundle.has("interface.pui") {
+        return Err("This game needs an engine interface to run in the desktop player. Its page shell exists only in the browser.".into());
+    }
+    let title = window.clone();
+    let progress = move |amount: f64, caption: &str| title.set_title(&format!("{caption} · {:.0}%", amount * 100.));
+    let mut shell = Platform::open(bundle, window.clone(), options, progress)?;
+    shell.show_title();
+    Ok(Box::new(shell))
 }
-impl Shell {
-    fn open(bundle: Bundle, window: Arc<Window>, options: Options) -> Res<Self> {
-        let title = window.clone();
-        let progress = move |amount: f64, caption: &str| title.set_title(&format!("{caption} · {:.0}%", amount * 100.));
-        if bundle.has("interface.pui") {
-            let mut shell = Platform::open(bundle, window.clone(), options, progress)?;
-            shell.show_title();
-            Ok(Self::Platform(Box::new(shell)))
-        } else {
-            // The arcade and battle pages draw their interface in the DOM.
-            // Without it such a game could be seen but not played.
-            let game = runtime::parse(&bundle.text("world.json")?)["game"].take();
-            let armies = game["armies"].as_array().is_some_and(|a| !a.is_empty());
-            if !game["play"].is_null() || armies {
-                return Err("This game needs an engine interface to run in the desktop player. Its page shell exists only in the browser.".into());
-            }
-            Ok(Self::Journey(Box::new(Journey::open(bundle, window, options, progress)?)))
-        }
-    }
-    fn runtime(&mut self) -> &mut runtime::Runtime {
-        match self {
-            Self::Platform(p) => &mut p.runtime,
-            Self::Journey(j) => &mut j.runtime,
-        }
-    }
-    fn key(&mut self, code: &str, down: bool, repeat: bool, mods: Mods, typed: Option<&str>) {
-        match self {
-            Self::Platform(p) => p.key(code, down, repeat, mods, typed),
-            Self::Journey(j) => j.key(code, down, repeat, mods, typed),
-        }
-    }
-    fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
-        match self {
-            Self::Platform(p) => p.pointer(kind, x, y, button, device, id, mods),
-            Self::Journey(j) => j.pointer(kind, x, y),
-        }
-    }
-    fn wheel(&mut self, x: f64, y: f64, delta: f64) {
-        match self {
-            Self::Platform(p) => p.wheel(x, y, delta),
-            Self::Journey(j) => j.wheel(delta),
-        }
-    }
-    fn focus(&mut self, focused: bool) {
-        match self {
-            Self::Platform(p) => p.focus(focused),
-            Self::Journey(j) => j.focus(focused),
-        }
-    }
-    fn visible(&mut self, visible: bool) {
-        self.runtime().times.restart();
-        match self {
-            Self::Platform(p) => p.visible(visible),
-            Self::Journey(j) => j.visible(visible),
-        }
-    }
-    fn resized(&mut self) {
-        match self {
-            Self::Platform(p) => p.resized(),
-            Self::Journey(j) => j.resized(),
-        }
-    }
-    fn pads(&mut self, list: Vec<Pad>) {
-        match self {
-            Self::Platform(p) => p.set_pads(list),
-            // The journey page follows one controller.
-            Self::Journey(j) => j.pad = list.into_iter().next(),
-        }
-    }
-    /// Rumble the shell asked for since the last frame: global stop,
-    /// per-pad disconnect cancellations, and newly scheduled pulses.
-    fn rumble(&mut self) -> RumbleBatch {
-        match self {
-            Self::Platform(p) => p.input.hub.take_rumble(),
-            Self::Journey(_) => RumbleBatch::default(),
-        }
-    }
-    fn frame(&mut self, time: f64) -> Res<bool> {
-        match self {
-            Self::Platform(p) => p.frame(time),
-            Self::Journey(j) => j.frame(time),
-        }
-    }
-    fn inspect(&mut self) -> Value {
-        match self {
-            Self::Platform(p) => p.inspect(),
-            Self::Journey(j) => j.inspect(),
-        }
-    }
-    fn display(&self) -> &display::Display {
-        match self {
-            Self::Platform(p) => &p.display,
-            Self::Journey(j) => &j.display,
-        }
-    }
-    fn state(&self) -> (&str, u32) {
-        match self {
-            Self::Platform(p) => (&p.phase, p.tick),
-            Self::Journey(j) => (j.mode, j.tick),
-        }
-    }
-    fn failed(&mut self, reason: &str) {
-        match self {
-            Self::Platform(p) => p.failed(reason),
-            Self::Journey(j) => j.failed(reason),
-        }
-    }
-    fn finish(&mut self) {
-        let output = match self {
-            Self::Platform(p) => {
-                p.cursor.release();
-                &mut p.output
-            }
-            Self::Journey(j) => &mut j.sound.output,
-        };
-        if let Err(e) = output.finish() {
-            eprintln!("{e}");
-        }
+
+fn finish_shell(shell: &mut Platform) {
+    shell.cursor.release();
+    if let Err(e) = shell.output.finish() {
+        eprintln!("{e}");
     }
 }
 
@@ -282,7 +173,7 @@ struct Live {
     /// Where the icon came from: `game` or `default`.
     icon: &'static str,
     window: Arc<Window>,
-    shell: Shell,
+    shell: Box<Platform>,
     pads: Option<gilrs::Gilrs>,
     /// Rumble effects still playing, keyed by controller index with end time.
     /// gilrs stops an effect when its handle is dropped.
@@ -301,6 +192,7 @@ impl Live {
     fn occlude(&mut self, occluded: bool) {
         self.ask_covered = None;
         self.occluded = occluded;
+        self.shell.runtime.times.restart();
         self.shell.visible(!occluded);
     }
 }
@@ -434,7 +326,7 @@ impl Host {
         if let Some(live) = &mut self.live {
             live.effects.clear();
             live.shell.failed(&reason);
-            live.shell.finish();
+            finish_shell(&mut live.shell);
         }
         self.failure = Some(reason);
         event_loop.exit();
@@ -463,7 +355,7 @@ impl Host {
         };
         let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
         let build = bundle.build().to_string();
-        let shell = Shell::open(bundle, window.clone(), options).inspect_err(|reason| {
+        let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
         Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
@@ -476,7 +368,7 @@ impl Host {
         if presented {
             script.frames += 1;
             if let Some(path) = script.capture.take() {
-                let view = live.shell.runtime().view.as_mut().ok_or("no renderer")?;
+                let view = live.shell.runtime.view.as_mut().ok_or("no renderer")?;
                 view.pump();
                 match view.take_capture()? {
                     Some(image) => {
@@ -505,8 +397,7 @@ impl Host {
         }
         while let Some(step) = script.steps.get(script.next).cloned() {
             let wait = &step["wait"];
-            let (phase, tick) = live.shell.state();
-            let phase = phase.to_string();
+            let (phase, tick) = (live.shell.phase.clone(), live.shell.tick);
             // An interface node by ID, where it is drawn in logical pixels.
             let node = |live: &mut Live, id: &str| {
                 let nodes = live.shell.inspect()["ui"]["semantics"].take();
@@ -514,7 +405,7 @@ impl Host {
                 Some((b["x"].as_f64()? + b["width"].as_f64()? / 2., b["y"].as_f64()? + b["height"].as_f64()? / 2.))
             };
             let ready = wait["frames"].as_u64().is_none_or(|n| script.frames >= n)
-                && wait["windowMode"].as_str().is_none_or(|wanted| live.shell.display().settled_at(wanted))
+                && wait["windowMode"].as_str().is_none_or(|wanted| live.shell.display.settled_at(wanted))
                 && wait["node"].as_str().is_none_or(|id| node(live, id).is_some())
                 && wait["ms"].as_f64().is_none_or(|ms| script.since.elapsed().as_secs_f64() * 1000. >= ms)
                 && wait["phase"].as_str().is_none_or(|p| p == phase)
@@ -554,8 +445,8 @@ impl Host {
             if let Some(delta) = step["wheel"].as_f64() {
                 live.shell.wheel(step["x"].as_f64().unwrap_or(0.), step["y"].as_f64().unwrap_or(0.), delta);
             }
-            if let (Some(motion), Shell::Platform(p)) = (step["motion"].as_array(), &mut live.shell) {
-                p.motion(motion[0].as_f64().unwrap_or(0.), motion[1].as_f64().unwrap_or(0.));
+            if let Some(motion) = step["motion"].as_array() {
+                live.shell.motion(motion[0].as_f64().unwrap_or(0.), motion[1].as_f64().unwrap_or(0.));
             }
             // `pad` is one scripted controller, or null for none. `pads` is a
             // list, each with an optional index, id and rumble motor.
@@ -577,19 +468,20 @@ impl Host {
                 };
                 live.pads = None;
                 live.effects.clear();
-                live.shell.pads(list);
+                live.shell.set_pads(list);
             }
             if let Some(focused) = step["focus"].as_bool() {
                 live.shell.focus(focused);
             }
             if let Some(visible) = step["visible"].as_bool() {
+                live.shell.runtime.times.restart();
                 live.shell.visible(visible);
             }
             // A platform command as the page would send it, such as a camera.
-            if let (Some(command), Shell::Platform(p)) = (step.get("command"), &mut live.shell) {
-                p.command(command);
+            if let Some(command) = step.get("command") {
+                live.shell.command(command);
             }
-            if let (Some(path), Shell::Platform(p)) = (file(&step["swap"]), &mut live.shell) {
+            if let Some(path) = file(&step["swap"]) {
                 let options = runtime::LiveSwapOptions {
                     pose_mode: step["poseMode"].as_str().unwrap_or("preserve").into(),
                     keep_collider: step["keepCollider"] == true,
@@ -603,15 +495,13 @@ impl Host {
                         .filter_map(|v| v.as_str().map(String::from))
                         .collect(),
                 };
-                p.live_swap(&path, options)?;
+                live.shell.live_swap(&path, options)?;
             }
-            if step["rollback"] == true
-                && let Shell::Platform(p) = &mut live.shell
-            {
-                p.rollback_live_swap()?;
+            if step["rollback"] == true {
+                live.shell.rollback_live_swap()?;
             }
-            if let (Some(path), Shell::Platform(p)) = (file(&step["import"]), &mut live.shell) {
-                p.import(&path);
+            if let Some(path) = file(&step["import"]) {
+                live.shell.import(&path);
             }
             if let Some(path) = file(&step["inspect"]) {
                 let mut state = live.shell.inspect();
@@ -623,12 +513,12 @@ impl Host {
                 // The inputs so far and the digest they led to, taken between
                 // the same two ticks. A headless run of the recording must
                 // arrive at this digest.
-                let game = &live.shell.runtime().game;
+                let game = &live.shell.runtime.game;
                 let report = json!({"tick":game.tick(),"digest":game.digest(),"recording":runtime::parse(&game.save())});
                 std::fs::write(&path, report.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if let Some(path) = file(&step["capture"]) {
-                live.shell.runtime().view.as_mut().ok_or("no renderer")?.request_capture();
+                live.shell.runtime.view.as_mut().ok_or("no renderer")?.request_capture();
                 script.capture = Some(path);
                 return Ok(true);
             }
@@ -656,8 +546,8 @@ impl ApplicationHandler for Host {
         if self.script.is_some() {
             return;
         }
-        if let (DeviceEvent::MouseMotion { delta }, Some(Live { shell: Shell::Platform(p), .. })) = (event, &mut self.live) {
-            p.motion(delta.0, delta.1);
+        if let (DeviceEvent::MouseMotion { delta }, Some(live)) = (event, &mut self.live) {
+            live.shell.motion(delta.0, delta.1);
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -684,7 +574,7 @@ impl ApplicationHandler for Host {
                 // A hidden game may be napping. Save and exit at full speed.
                 self.awake.set(true);
                 live.effects.clear();
-                live.shell.finish();
+                finish_shell(&mut live.shell);
                 event_loop.exit();
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -700,21 +590,17 @@ impl ApplicationHandler for Host {
                     }
                 }
             }
-            WindowEvent::Ime(ime) => {
-                if let Shell::Platform(p) = &mut live.shell {
-                    match ime {
-                        Ime::Preedit(text, _) => {
-                            live.composing = !text.is_empty();
-                            p.compose("composition", &text);
-                        }
-                        Ime::Commit(text) => {
-                            live.composing = false;
-                            p.compose("compositionend", &text);
-                        }
-                        _ => live.composing = false,
-                    }
+            WindowEvent::Ime(ime) => match ime {
+                Ime::Preedit(text, _) => {
+                    live.composing = !text.is_empty();
+                    live.shell.compose("composition", &text);
                 }
-            }
+                Ime::Commit(text) => {
+                    live.composing = false;
+                    live.shell.compose("compositionend", &text);
+                }
+                _ => live.composing = false,
+            },
             WindowEvent::CursorMoved { position, .. } => {
                 live.at = [position.x / scale, position.y / scale];
                 live.shell.pointer("pointermove", live.at[0], live.at[1], live.held.first().copied().unwrap_or(-1), "mouse", 1, mods);
@@ -728,8 +614,8 @@ impl ApplicationHandler for Host {
                     return;
                 }
                 if down && b == 0 && mods.alt && !mods.control && !mods.meta
-                    && live.held.is_empty() && live.shell.display().can_drag()
-                    && matches!(live.shell.state().0, "menu" | "paused" | "result")
+                    && live.held.is_empty() && live.shell.display.can_drag()
+                    && matches!(live.shell.phase.as_str(), "menu" | "paused" | "result")
                     && live.window.drag_window().is_ok()
                 {
                     live.dragging_window = true;
@@ -758,11 +644,7 @@ impl ApplicationHandler for Host {
                 };
                 live.shell.pointer(kind, touch.location.x / scale, touch.location.y / scale, 0, "touch", 2 + touch.id as i64, mods);
             }
-            WindowEvent::DroppedFile(path) => {
-                if let Shell::Platform(p) = &mut live.shell {
-                    p.import(&path);
-                }
-            }
+            WindowEvent::DroppedFile(path) => live.shell.import(&path),
             WindowEvent::Focused(focused) => {
                 live.held.clear();
                 live.dragging_window = false;
@@ -772,38 +654,38 @@ impl ApplicationHandler for Host {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => live.shell.resized(),
             WindowEvent::RedrawRequested => {
                 let begin = Instant::now();
-                live.shell.runtime().times.callback(begin);
+                live.shell.runtime.times.callback(begin);
                 if let Some(gilrs) = &mut live.pads {
                     let list = pads(gilrs);
-                    live.shell.pads(list);
+                    live.shell.set_pads(list);
                 }
                 let time = begin.duration_since(self.origin).as_secs_f64() * 1000.;
                 let presented = match live.shell.frame(time) {
                     Ok(presented) => presented,
                     Err(reason) => return self.fail(event_loop, reason),
                 };
-                let batch = live.shell.rumble();
+                let batch = live.shell.input.hub.take_rumble();
                 if let Some(gilrs) = &mut live.pads {
                     rumble(gilrs, &mut live.effects, batch);
                 }
                 let from = self.script.is_some().then(Instant::now);
                 let next = self.script(presented);
                 if let (Some(from), Some(live)) = (from, &mut self.live) {
-                    live.shell.runtime().times.script(from, Instant::now());
+                    live.shell.runtime.times.script(from, Instant::now());
                 }
                 match next {
                     Ok(true) => {}
                     Ok(false) => {
                         if let Some(live) = &mut self.live {
                             live.effects.clear();
-                            live.shell.finish();
+                            finish_shell(&mut live.shell);
                         }
                         event_loop.exit();
                     }
                     Err(reason) => self.fail(event_loop, reason),
                 }
                 if let Some(live) = &mut self.live {
-                    live.shell.runtime().times.returned(Instant::now());
+                    live.shell.runtime.times.returned(Instant::now());
                 }
             }
             _ => {}
@@ -811,7 +693,7 @@ impl ApplicationHandler for Host {
     }
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
         if let Some(live) = &mut self.live {
-            live.shell.runtime().times.woke(Instant::now());
+            live.shell.runtime.times.woke(Instant::now());
         }
     }
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
@@ -819,8 +701,8 @@ impl ApplicationHandler for Host {
             if live.ask_covered.take_if(|at| Instant::now() >= *at).is_some() && covered(&live.window) == Some(true) {
                 live.occlude(true);
             }
-            let loading = live.shell.runtime().loading();
-            if live.shell.runtime().opening() || live.occluded && loading {
+            let loading = live.shell.runtime.loading();
+            if live.shell.runtime.opening() || live.occluded && loading {
                 // Leave this core to the shader compiler between frames.
                 std::thread::sleep(std::time::Duration::from_millis(4));
             } else if live.occluded {
@@ -829,7 +711,7 @@ impl ApplicationHandler for Host {
             }
             self.awake.set(awake::needed(self.script.is_some(), live.occluded, loading));
             live.window.request_redraw();
-            live.shell.runtime().times.idle(Instant::now());
+            live.shell.runtime.times.idle(Instant::now());
         }
     }
 }

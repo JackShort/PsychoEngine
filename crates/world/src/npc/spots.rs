@@ -2037,7 +2037,8 @@ pub fn evaluate_project(p: &Project, query: &Value) -> Result<Value> {
     let terrain = p.game.terrain();
     let phys_cfg = p
         .game
-        .host()
+        .play
+        .as_ref()
         .map_or_else(crate::PhysicsConfig::default, |h| h.physics.clone());
     let mut physics = Physics::with_body_limit(phys_cfg, p.budgets().world.bodies)?;
     let mut poses = Map::new();
@@ -2068,10 +2069,10 @@ pub fn evaluate_project(p: &Project, query: &Value) -> Result<Value> {
         );
         tags.insert(e.id.clone(), e.tags.clone());
     }
-    if let Some(host) = p.game.host() {
+    if let Some(host) = p.game.play.as_ref() {
         host.cell_solids.install(&mut physics)?;
     }
-    let mesh = match p.game.host().and_then(|h| h.navigation.as_ref()) {
+    let mesh = match p.game.play.as_ref().and_then(|h| h.navigation.as_ref()) {
         Some(cfg) => Some(Mesh::bake(cfg, terrain, p.game.environment.water_y, &physics)?),
         None => None,
     };

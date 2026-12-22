@@ -32,7 +32,7 @@ try {
   await snap('plan')
   await click('#pause')
   await page.waitForFunction(()=>document.getElementById('clock').value!=='0:00')
-  await snap('battle')
+  await snap('play')
   await page.keyboard.press('Digit4')
   await page.keyboard.press('KeyF')
   await delay(500)

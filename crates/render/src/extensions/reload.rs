@@ -101,7 +101,8 @@ impl Package {
     ) -> Result<Package, String> {
         let plugin = project
             .game
-            .host()
+            .play
+            .as_ref()
             .and_then(|h| h.plugins.get(&self.id))
             .ok_or("missing GPU package")?;
         if plugin.digest != self.digest {
@@ -147,7 +148,8 @@ impl Renderer {
     ) -> Result<Option<(usize, Package)>, String> {
         let plugin = project
             .game
-            .host()
+            .play
+            .as_ref()
             .and_then(|h| h.plugins.get(id))
             .ok_or("missing bound package")?;
         if plugin.manifest.gpu.is_none() {
@@ -238,7 +240,8 @@ impl Renderer {
         }
         game.project
             .game
-            .host_or_insert()
+            .play
+            .get_or_insert_with(Default::default)
             .plugin_inputs
             .insert(id.clone(), product);
         Ok(json!({"tick":expected_tick,"receipt":epoch,"gpu":gpu}).to_string())

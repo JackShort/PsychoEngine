@@ -199,7 +199,7 @@ impl Renderer{
             let r=&mut self.steady;
             // Weather sprites wrap around each eye and sort toward it.
             let view=View{eye,clip,px:optic.px,compact:self.compact};
-            r.fx.prepare(t,&self.queue,&game.run,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects);
+            r.fx.prepare(&self.queue,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects);
             r.fx.simulation.prepare(&self.queue,&game.run.state,camera.seconds,alpha,shared.effects,r.fx.count);
             if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.uniform);}
             r.world.rewind(&self.queue);
@@ -218,7 +218,7 @@ impl Renderer{
                 sub.viewmodel_active=false;
             }
             if t.hydrology.is_some(){
-                let coefficients=world::water::pack(t,env.water_y,game.run.state.host().map(|g|&g.physics),camera.seconds,lens.eye);
+                let coefficients=world::water::pack(t,env.water_y,game.run.state.play.as_ref().map(|g|&g.physics),camera.seconds,lens.eye);
                 self.queue.write_buffer(&r.hydrology,0,bytemuck::cast_slice(&coefficients));
             }
             let mut journal=Journal::default();

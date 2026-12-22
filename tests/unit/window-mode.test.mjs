@@ -79,13 +79,13 @@ test('the worker applies choices on connect, changes only requested targets, and
   const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
   const block=(a,b)=>runtime.slice(runtime.indexOf(a),runtime.indexOf(b,runtime.indexOf(a)))
   const calls=[],ctx={
-    output:{},g:{},scenery:{},base:null,humans:null,horses:null,manifest:{renderer:'spatial'},
+    output:{},g:{},scenery:{},base:null,manifest:{renderer:'spatial'},
     reduced:()=>false,fixedProducts:true,connectOptions(){},pipelineBatch(){},loadGeneration:1,nextGeneration:()=>1,
     held:new Set(),failed:new Set(),interfacePack:null,skyMap:null,coarseMaterials:null,
     queueMaterials(){},discardArm(){},width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,
     renderer:null,antiAliasing:'fxaa',
     Renderer:{connect:async(...args)=>{
-      calls.push(['connect',...args.slice(7,10),...args.slice(11,13)])
+      calls.push(['connect',...args.slice(5,8),...args.slice(9,11)])
       return {free(){},resize(...args){calls.push(['resize',...args])},
         setAntiAliasing(mode){calls.push(['aa',mode]);return true}}
     }}

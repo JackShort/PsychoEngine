@@ -233,7 +233,7 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
         ("patrol", "return {onTick(c) { c.state.x = Date.now() }}", "scripts/patrol.psy:1:33 unsupported gameplay identifier Date"),
         ("spare", "return {helper(n) { return n + 1 }", "failed to compile"),
         ("spare", "return missing", "missing"),
-        ("game", "return {tick(f) { return {} }}", "Provide orders or step"),
+        ("game", "return {tick(f) { return {} }}", "Provide step"),
     ] {
         let mut list = good;
         list.iter_mut().find(|s| s.0 == id).unwrap().1 = source;

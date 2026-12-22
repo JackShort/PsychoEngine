@@ -115,7 +115,7 @@ impl Lamps {
         }
         self.current.reserve(self.sources.len());
         for source in &self.sources {
-            let mut lamp = if let Some(pose) = state.presentation(&source.mount.root, alpha) {
+            let lamp = if let Some(pose) = state.presentation(&source.mount.root, alpha) {
                 let changed = if source.mount.direct {
                     pose.light.as_ref()
                 } else {
@@ -134,14 +134,6 @@ impl Lamps {
             } else {
                 source.rest
             };
-            if let Some(target) = &source.light.when_complete
-                && !state
-                    .walker
-                    .as_ref()
-                    .is_some_and(|w| w.completed.contains(target))
-            {
-                lamp.color_watts[3] = 0.;
-            }
             self.current.push(lamp);
         }
         &self.current

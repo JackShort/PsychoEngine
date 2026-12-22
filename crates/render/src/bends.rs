@@ -43,7 +43,7 @@ pub fn authored(p: &Project) -> Vec<BendSample> {
 
 /// Write the rows this state shows `alpha` through its tick.
 pub fn load(f: &mut Frame, state: &State, authored: &[BendSample], alpha: f32) {
-    let live = state.host().map(|g| g.bends.samples(alpha));
+    let live = state.play.as_ref().map(|g| g.bends.samples(alpha));
     let rows = live.as_deref().unwrap_or(authored);
     f.bend = [0; 4];
     for (to, &from) in f.bends.iter_mut().zip(rows.iter().take(MAX_BENDS)) {

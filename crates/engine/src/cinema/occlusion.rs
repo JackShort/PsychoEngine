@@ -126,7 +126,7 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
             if tick != 0 {
                 ensure!(run.advance(1).map_err(anyhow::Error::msg)? == tick, "simulation ended before required tick {tick}");
             }
-            let scene = run.state.host().zip(run.nav.stage.as_deref());
+            let scene = run.state.play.as_ref().zip(run.nav.stage.as_deref());
             for lane in &mut lanes {
                 while let Some(&(t, s, eye)) = lane.steps.get(lane.next)
                     && t == tick

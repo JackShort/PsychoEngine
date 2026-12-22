@@ -22,7 +22,6 @@ fn base() -> Value {
 }
 fn project(script: &str, npc: Value) -> Project {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());
@@ -1003,7 +1002,6 @@ fn policy_utility_scoring_hysteresis_and_deterministic_tie_breaking() {
 fn entity_owned_policy_component_prefab_and_sdk_exposure() {
     // Self-contained prefab entity: NO play.npc.agents entry at all!
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());
@@ -1113,7 +1111,6 @@ fn policy_validation_rejects_unknown_fields_and_invalid_specs() {
 #[test]
 fn spot_component_world_transform_inheritance_and_3d_navmesh_squad_slots() {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());
@@ -1232,7 +1229,6 @@ fn spot_component_world_transform_inheritance_and_3d_navmesh_squad_slots() {
 #[test]
 fn spot_claims_priority_tie_breaking_leases_preempt_and_sdk_retirement() {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());
@@ -1360,7 +1356,6 @@ fn spot_claims_priority_tie_breaking_leases_preempt_and_sdk_retirement() {
 #[test]
 fn spots_query_cover_exposure_nav_reachability_and_tie_breaking() {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());
@@ -1477,7 +1472,6 @@ fn spots_query_cover_exposure_nav_reachability_and_tie_breaking() {
 #[test]
 fn spots_query_nav_ring_nav_grid_actors_flanking_los_and_spacing() {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());
@@ -1568,7 +1562,6 @@ fn spots_query_nav_ring_nav_grid_actors_flanking_los_and_spacing() {
 #[test]
 fn spots_query_via_sdk_scene_request_and_world_queries_replay_identical() {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());
@@ -1702,9 +1695,9 @@ fn scripted_session_survives_the_default_horizon() {
     p.validate().unwrap();
     p.game.tick_limit += 1;
     assert!(p.validate().is_err());
-    let mut battle = fixtures::example();
-    battle.game.tick_limit = crate::MAX_PLAY_TICKS;
-    battle.validate().unwrap();
-    battle.game.tick_limit += 1;
-    assert!(battle.validate().is_err());
+    let mut sample = fixtures::example();
+    sample.game.tick_limit = crate::MAX_PLAY_TICKS;
+    sample.validate().unwrap();
+    sample.game.tick_limit += 1;
+    assert!(sample.validate().is_err());
 }

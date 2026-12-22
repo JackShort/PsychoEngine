@@ -111,38 +111,13 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
     return {sameTick,digest,recording,gameCamera,sceneCameras,sameLevel,
       presentation:stable(frame)===stable(JSON.parse(r.report()))}
   }
-  const groups=JSON.parse(g.hud()).groups??[], actors=frame.cast?.actors??[]
   const labels={...meta.labels}
-  for(const a of actors){
-    labels[a.tag]=a.entity??('soldier_'+(a.tag-1))
-    if(a.mount)labels[a.mount]=labels[a.tag]+'_mount'
-  }
-  groups.forEach((group,i)=>{
-    labels[30000+i]=group.id+'_vehicle'
-    labels[40000+i]=group.id+'_banner'
-  })
   const subject=(entity,part)=>{
     if(!entity)return null
-    const i=groups.findIndex(group=>group.id===entity||group.id+'_banner'===entity)
-    const actor=actors.find(a=>a.entity===entity||
-      groups[a.formation]?.id+'-'+String(a.id-actors.findIndex(b=>a.formation===b.formation)).padStart(2,'0')===entity)
-    let low,high,cloth=false
-    if(i>=0){
-      if(!part||part==='banner'){low=40000+i;cloth=true}
-      else if(part==='vehicle')low=30000+i
-      else if(part==='members'||part==='mounts'){
-        const tags=actors.filter(a=>a.formation===i).map(a=>part==='mounts'?a.mount:a.tag).filter(Boolean)
-        if(tags.length){low=Math.min(...tags);high=Math.max(...tags)}
-      }else throw Error('Choose banner, vehicle, members or mounts for a formation')
-    }else if(actor){
-      if(part&&part!=='mount'&&part!=='body')throw Error('Choose body or mount for an actor')
-      low=part==='mount'?actor.mount:actor.tag
-    }else{
-      if(part)throw Error('This object does not have selectable cast parts')
-      low=Number(Object.keys(labels).find(k=>labels[k]===entity)??(/^[0-9]+$/.test(entity)?entity:0))
-    }
+    if(part)throw Error('This object does not have selectable parts')
+    const low=Number(Object.keys(labels).find(k=>labels[k]===entity)??(/^[0-9]+$/.test(entity)?entity:0))
     if(!Number.isInteger(low)||low<=0||low>0xffffff)throw Error('No object tag for '+entity)
-    return {entity,part:part??null,low,high:high??low,cloth}
+    return {entity,part:null,low,high:low,cloth:false}
   }
   const {simulation,integrity,seed,seat}=JSON.parse(state[2])
   return {camera,tick,shot:shot??null,subject:subject(args.entity,args.part),labels,frame,refinement,materialTable:meta.materials??[],
@@ -199,7 +174,6 @@ async function collect({page,output,args,report},isolate,budget) {
     report.presentation=signature
     const {pose,physics,navigation,overlays,submissions}=result
     Object.assign(report,{pose,physics,navigation,overlays,submissions})
-    report.continuity=await page.evaluate(()=>typeof r.diagnosticRoster==='function'?JSON.parse(r.diagnosticRoster(g)):null)
   }
   report.readbacks[scope]=files
 }

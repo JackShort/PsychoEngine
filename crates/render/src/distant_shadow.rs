@@ -19,14 +19,13 @@ struct StaticLayer {
 }
 
 /// Combined per-cascade shadow caster fingerprints gathered from visuals,
-/// prototype instances, fixed terrain shadow mesh, and rigged crowd actors.
+/// prototype instances, and fixed terrain shadow mesh.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ShadowState {
     pub static_hashes: [u64; CASCADES],
     pub static_counts: [u32; CASCADES],
     pub dynamic_hashes: [u64; CASCADES],
     pub dynamic_counts: [u32; CASCADES],
-    pub has_cast_actors: [bool; CASCADES],
     pub wind: bool,
 }
 
@@ -46,7 +45,6 @@ pub(super) struct Distant {
     pub actions: [Action; CASCADES],
     caches: [CascadeCache; CASCADES],
     pub scene_gen: u64,
-    pub has_cast_actors: [bool; CASCADES],
     pub has_dynamic: [bool; CASCADES],
     pub wind: bool,
     pub plan: Plan,
@@ -102,7 +100,6 @@ impl Distant {
             actions: [Action::Skip; CASCADES],
             caches: [CascadeCache::default(); CASCADES],
             scene_gen: 0,
-            has_cast_actors: [false; CASCADES],
             has_dynamic: [false; CASCADES],
             wind: false,
             plan: Plan::new(false, false, false, false),
@@ -174,11 +171,10 @@ impl Distant {
         &self,
         d: &Device,
         p: &Programs,
-        r: &Persistent,
         maps: &crate::materials::Materials,
         models: Option<&crate::visual::Visuals>,
     ) -> Vec<local_shadow::Binding> {
-        self.uniforms.iter().map(|u| local_shadow::Binding::new(d, p, r, maps, models, u)).collect()
+        self.uniforms.iter().map(|u| local_shadow::Binding::new(d, p, maps, models, u)).collect()
     }
     /// Computes the exact orthographic light-space frustum for every active sun
     /// cascade BEFORE scene extraction so casters are culled and hashed against
@@ -242,7 +238,6 @@ impl Distant {
         self.actions = [Action::Skip; CASCADES];
         self.frames = self.frames.saturating_add(1);
         self.last_skip = skip;
-        self.has_cast_actors = state.has_cast_actors;
         self.has_dynamic = std::array::from_fn(|k| state.dynamic_counts[k] > 0);
         self.wind = state.wind;
         let side = self.image.width;
@@ -341,7 +336,6 @@ impl Distant {
         geo: &Resources,
         p: &Programs,
         b: &[local_shadow::Binding],
-        cast: &Cast,
         timer: Option<&crate::timing::Timer>,
     ) {
         for layer in 0..LAYERS {
@@ -353,7 +347,6 @@ impl Distant {
             let detail = layer == DETAIL;
             let label = if detail { "detail sun cascade" } else { "distant sun cascade" };
             let ts = || timer.map(|c| c.render(crate::timing::Timer::lighting_pair(if detail { DETAIL_PAIR } else { 2 + layer })));
-            let cast_actors = self.has_cast_actors[cascade];
             let has_dyn = self.has_dynamic[cascade];
             match action {
                 Action::Skip => {}
@@ -365,7 +358,7 @@ impl Distant {
                         depth_stencil_attachment: z_attach_shadow(&self.layers[layer]),
                         ..Default::default()
                     });
-                    b[layer].draw_cascade_full(&mut pass, geo, p, cast, cascade, cast_actors);
+                    b[layer].draw_cascade_full(&mut pass, geo, p, cascade);
                 }
                 Action::BuildStaticAndCompose => {
                     {
@@ -387,7 +380,7 @@ impl Distant {
                             depth_stencil_attachment: z_load(&self.layers[layer]),
                             ..Default::default()
                         });
-                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cast, cascade, self.wind, cast_actors);
+                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind);
                     }
                 }
                 Action::ComposeOverStatic => {
@@ -400,7 +393,7 @@ impl Distant {
                             depth_stencil_attachment: z_load(&self.layers[layer]),
                             ..Default::default()
                         });
-                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cast, cascade, self.wind, cast_actors);
+                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind);
                     }
                 }
             }

@@ -59,10 +59,12 @@ impl Proposal {
             (Some(value), None) => Command {
                 action: Action::Input,
                 input: value.clone(),
-                ..Default::default()
+                seat: 0,
+                id: String::new(),
+                tick: 0,
             },
             (None, Some(value)) => {
-                for key in ["tick", "seat", "id", "controlledSeats"] {
+                for key in ["tick", "seat", "id"] {
                     ensure!(value.get(key).is_none(), "the server assigns {key}");
                 }
                 serde_json::from_value(value.clone())?
@@ -87,9 +89,7 @@ impl Proposal {
     }
     pub fn validate(&self, cfg: &Config, state: &State, owner: usize) -> Result<()> {
         ensure!(
-            self.command.controlled_seats.is_empty()
-                && self.seat == owner
-                && self.command.seat as usize == owner,
+            self.seat == owner && self.command.seat as usize == owner,
             "seat does not belong to the connection"
         );
         ensure!(
@@ -104,76 +104,23 @@ impl Proposal {
         );
         let p = &self.command;
         let seat = &cfg.seats[owner];
+        ensure!(state.play.is_some(), "scripted scene required");
         ensure!(
-            p.entity.as_deref().is_none_or(world::valid_id),
-            "invalid order entity"
+            p.action == Action::Input,
+            "scripted scene expects a control record"
         );
-        if state.play.is_none() {
+        sim(world::controls(&p.input))?;
+        if let Some(events) = p.input.get("uiEvents") {
+            let list = events.as_array().context("uiEvents must be a list")?;
             ensure!(
-                p.input.is_null(),
-                "ordinary orders cannot include script input"
-            );
-            ensure!(
-                p.groups.len() <= world::MAX_GROUPS
-                    && p.groups.iter().collect::<BTreeSet<_>>().len() == p.groups.len(),
-                "repeated or excessive groups in one order"
+                list.len() <= 32 && events.to_string().len() <= 8192,
+                "seat {owner} UI event list exceeds per-seat budget"
             );
         }
-        if state.play.is_some() {
+        for key in p.input.as_object().unwrap().keys() {
             ensure!(
-                p.action == Action::Input
-                    && p.groups.is_empty()
-                    && p.entity.is_none()
-                    && p.target.is_none()
-                    && p.point.is_none()
-                    && p.facing.is_none()
-                    && !p.append,
-                "scripted scene expects a control record"
-            );
-            sim(world::controls(&p.input))?;
-            if let Some(events) = p.input.get("uiEvents") {
-                let list = events.as_array().context("uiEvents must be a list")?;
-                ensure!(
-                    list.len() <= 32 && events.to_string().len() <= 8192,
-                    "seat {owner} UI event list exceeds per-seat budget"
-                );
-            }
-            for key in p.input.as_object().unwrap().keys() {
-                ensure!(
-                    seat.axes.contains(key) || (seat.ui && key == "uiEvents"),
-                    "seat {owner} does not own {key}"
-                );
-            }
-        } else if state.walker.is_some() {
-            ensure!(
-                owner == 0
-                    && matches!(
-                        p.action,
-                        Action::Walk | Action::Use | Action::Choose | Action::Cancel | Action::Dash
-                    ),
-                "unexpected walker input"
-            );
-        } else {
-            ensure!(
-                matches!(
-                    p.action,
-                    Action::Hold
-                        | Action::Move
-                        | Action::Engage
-                        | Action::Advance
-                        | Action::Rally
-                        | Action::Regroup
-                ),
-                "unexpected army action"
-            );
-            ensure!(
-                !p.groups.is_empty()
-                    && p.groups.len() <= world::MAX_GROUPS
-                    && p.groups.iter().all(|&i| state
-                        .groups
-                        .get(i)
-                        .is_some_and(|g| g.owner as usize == owner)),
-                "seat {owner} does not own that formation"
+                seat.axes.contains(key) || (seat.ui && key == "uiEvents"),
+                "seat {owner} does not own {key}"
             );
         }
         ensure!(
@@ -207,7 +154,6 @@ pub(super) struct Authority {
     pub processed: BTreeMap<String, u32>,
     /// Authoritative simulation tick at which each client's latest `processed` sequence executed.
     pub processed_tick: BTreeMap<String, u32>,
-    pub controllers: Vec<u8>,
 }
 impl Authority {
     pub fn new(run: Run) -> Self {
@@ -220,7 +166,6 @@ impl Authority {
             scheduled: BTreeMap::new(),
             processed: BTreeMap::new(),
             processed_tick: BTreeMap::new(),
-            controllers: vec![],
         }
     }
     pub fn commit_at(&self, tick: u32) -> Option<&Commit> {
@@ -294,7 +239,6 @@ impl Authority {
                     seat: seat as u8,
                     id: format!("release-{seat}-{tick}"),
                     tick,
-                    ..Default::default()
                 },
                 condition: None,
             };
@@ -304,7 +248,7 @@ impl Authority {
             });
         }
     }
-    pub fn advance(&mut self, cfg: &Config, active: &[u8], trace: &mut Trace) -> Result<()> {
+    pub fn advance(&mut self, cfg: &Config, _active: &[u8], trace: &mut Trace) -> Result<()> {
         let tick = self.run.state.tick + 1;
         let mut due = self.scheduled.remove(&tick).unwrap_or_default();
         due.sort_by_key(|d| (d.proposal.seat, d.proposal.sequence));
@@ -333,12 +277,7 @@ impl Authority {
             }
             proposals.push(p);
         }
-        let mut commands = Vec::new();
-        if self.run.state.sides > 0 && self.controllers != active {
-            self.controllers = active.to_vec();
-            commands.push(controllers(tick, active));
-        }
-        commands.extend(compose(cfg, &self.run.state, &proposals)?);
+        let commands = compose(cfg, &self.run.state, &proposals)?;
         let start = self.run.events.len();
         let receipts = self.run.receipts.len();
         for c in &commands {
@@ -480,7 +419,6 @@ pub(super) fn compose(
                 seat: 0,
                 id: format!("net-{tick}"),
                 tick,
-                ..Default::default()
             }]);
         }
         // A client can release its own held controls without clearing another
@@ -544,33 +482,9 @@ pub(super) fn compose(
             seat: 0,
             id: format!("net-{tick}"),
             tick,
-            ..Default::default()
         }]);
     }
-    Ok(proposals
-        .iter()
-        .map(|p| {
-            let mut c = p.command.clone();
-            c.tick = tick;
-            c
-        })
-        .collect())
-}
-
-// The server owns the seat assignment command. A peer cannot propose it.
-pub(super) fn controllers(tick: u32, seats: &[u8]) -> Command {
-    Command {
-        action: Action::TakeSeat,
-        id: format!("seats-{tick}"),
-        tick,
-        seat: seats.first().copied().unwrap_or(world::PLAYER_NONE),
-        controlled_seats: if seats.len() > 1 {
-            seats.to_vec()
-        } else {
-            Vec::new()
-        },
-        ..Default::default()
-    }
+    bail!("scripted scene required")
 }
 
 #[cfg(test)]

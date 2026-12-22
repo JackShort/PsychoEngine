@@ -13,7 +13,6 @@ pub mod visual;
 pub mod trace;
 pub mod landscape;
 mod cover;
-pub mod cast;
 pub mod cloth;
 #[cfg(feature="cook")]
 pub mod props;
@@ -44,4 +43,3 @@ pub fn shade(color:u32,mul:f32)->u32{
 }
 
 pub mod material;
-pub mod ensemble;

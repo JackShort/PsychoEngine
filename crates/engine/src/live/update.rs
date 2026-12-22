@@ -440,7 +440,7 @@ fn manifest_diff(old: &Value, next: &Value) -> (usize, u64, usize, u64) {
 }
 
 fn host_mut(p: &mut world::Project) -> Option<&mut world::Play> {
-    p.game.play.as_mut().or(p.game.passive.as_mut())
+    p.game.play.as_mut()
 }
 
 fn changed_entity_ids(old: &world::Project, next: &world::Project) -> Vec<String> {
@@ -462,7 +462,6 @@ fn scene_swap_compatible(old: &Snapshot, next: &Snapshot) -> std::result::Result
     if old.project.game.id != next.project.game.id
         || old.project.game.scene != next.project.game.scene
         || old.project.game.play.is_some() != next.project.game.play.is_some()
-        || old.project.game.armies.len() != next.project.game.armies.len()
     {
         return Err("Game identity, scene ID or simulation mode changed; restart required".into());
     }
@@ -634,12 +633,14 @@ pub(super) fn plan_between_with_pose(
     let old_inputs = old
         .project
         .game
-        .host()
+        .play
+        .as_ref()
         .map(|h| &h.plugin_inputs);
     let next_inputs = next
         .project
         .game
-        .host()
+        .play
+        .as_ref()
         .map(|h| &h.plugin_inputs);
     let mut plugin_ids = BTreeSet::new();
     if let Some(m) = old_inputs {
@@ -1082,12 +1083,14 @@ fn plugin_rollback_review(
 ) -> Result<InputReview> {
     let rev_target = old
         .game
-        .host()
+        .play
+        .as_ref()
         .and_then(|h| h.plugin_inputs.get(id))
         .context("missing prior plugin input for rollback")?;
     let cur_input = next
         .game
-        .host()
+        .play
+        .as_ref()
         .and_then(|h| h.plugin_inputs.get(id))
         .context("missing current plugin input for rollback")?;
     // Isolate from `old` with ONLY this plugin updated to `cur_input`, then
@@ -1112,7 +1115,7 @@ fn plugin_rollback_review(
 }
 
 fn declaration<'a>(snap: &'a Snapshot, name: &str) -> Option<&'a world::ParamSpec> {
-    snap.project.game.host()?.params.get(name)
+    snap.project.game.play.as_ref()?.params.get(name)
 }
 
 /// Check the previews an update asks to drop. Undoing an update that added a
@@ -1991,7 +1994,7 @@ mod tests {
         let mut s2 = snapshot_for(p2, "b2", "r2", "ui-1", "prog-1");
         // Omitted renderer in s1 matches explicit "spatial" in s2.
         s2.manifest["renderer"] = json!("spatial");
-        // Neither build includes interface.pui (e.g. a journey game).
+        // Neither build includes interface.pui (e.g. an arcade game).
         s1.manifest["files"].as_object_mut().unwrap().remove("interface.pui");
         s2.manifest["files"].as_object_mut().unwrap().remove("interface.pui");
 

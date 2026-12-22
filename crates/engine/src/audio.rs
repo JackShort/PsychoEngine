@@ -100,7 +100,7 @@ pub fn file_users(p: &Project, id: &str) -> Vec<String> {
     budget::users(&linked(p, &config).unwrap_or(config), id)
 }
 pub(crate) fn linked(p:&Project, base:&Value)->Result<Value>{
-    if let Some(play)=p.game.host(){
+    if let Some(play)=p.game.play.as_ref(){
         audio::linked_config(play,base).map_err(anyhow::Error::msg)
     }else{
         Ok(base.clone())

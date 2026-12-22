@@ -7,7 +7,7 @@ mod cells_tests;
 fn fixture(src: &str) -> Project {
     serde_json::from_value(json!({
         "game":{"schema":1,"id":"travel","name":"Travel","scene":"catalog","seed":1,"tickLimit":520,
-            "armies":[],"rules":"main","terrain":{},"environment":{},
+            "rules":"main","terrain":{},"environment":{},
             "play":{"state":{"base":5},"physics":{"gravity":[0,0,0]},
                 "levels":{"version":1,"initial":"dock","shared":["camera","hero"],
                     "leadTicks":2,"cancelInput":"back",

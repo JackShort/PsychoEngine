@@ -84,11 +84,6 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
         "README.md",
         "examples/programs",
         "examples/native",
-        "examples/four-banners/game.json",
-        "examples/four-banners/kits",
-        "examples/four-banners/scenes",
-        "examples/four-banners/scripts",
-        "examples/four-banners/routes",
     ] {
         walk(root, part, &mut files, true)?;
     }

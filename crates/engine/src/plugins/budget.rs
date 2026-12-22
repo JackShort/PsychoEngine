@@ -12,7 +12,7 @@ pub(super) fn apply(play: &mut Play, name: &str, budget: &Value) -> Result<()> {
 
 pub(super) fn edit(p: &mut Project, a: &Value) -> Result<Value> {
     let name = id(a.text("id")?)?;
-    let host = p.game.host_or_insert();
+    let host = p.game.play.get_or_insert_with(Default::default);
     if let Some(expected) = a.opt("expected") {
         ensure!(
             host.plugins.get(name).is_some_and(|v| v.digest == expected),

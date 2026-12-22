@@ -536,7 +536,6 @@ mod tests {
 
     fn start(src: &str) -> Run {
         let mut p = fixtures::example();
-        p.game.armies.clear();
         p.game.play = Some(Play::default());
         p.game.terrain = Some(Terrain::default());
         p.kits.clear();

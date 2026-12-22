@@ -29,7 +29,8 @@ impl Published {
     pub(super) fn new(project: &Project) -> Self {
         let mut owners: Vec<_> = project
             .game
-            .host()
+            .play
+            .as_ref()
             .into_iter()
             .flat_map(|play| &play.plugins)
             .filter_map(|(id, plugin)| {

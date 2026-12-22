@@ -21,7 +21,7 @@ pub struct Recording{
     pub inputs:Vec<Command>,pub ticks:u32,pub digest:String,pub integrity:String,
 }
 #[derive(Clone)]
-struct Snapshot {state:State,trail:Trail,event_count:usize,receipt_count:usize}
+struct Snapshot {state:State,event_count:usize,receipt_count:usize}
 /// Checkpoints accelerate interactive seeking. Durable recordings carry only trusted inputs and
 /// a version-bound checksum. Loading never installs arbitrary caller-provided engine state.
 pub struct Run{
@@ -29,7 +29,7 @@ pub struct Run{
  edits:Vec<Intervention>,
  transitions:Vec<reload::Transition>,applied:usize,
  native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
- pub state:State,pub trail:Trail,pub nav:Navigation,pub simulation:String,
+ pub state:State,pub nav:Navigation,pub simulation:String,
  template:std::sync::Arc<Project>,pub initial:State,pub inputs:BTreeMap<u32,Vec<Command>>,
  pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,
  code:Vec<u8>,keys:BTreeMap<String,u32>,cache:VecDeque<Snapshot>,temp:Scratch,
@@ -79,20 +79,20 @@ impl Run{
      let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
      let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,native_plugins,template,state:state.clone(),trail:Trail::default(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
-    self.events.push(Event{tick:0,kind:"match.started".into(),group:None,subject:None,other:None,detail:self.initial.seed.to_string(),change:None})
+    self.events.push(Event::new(0,"match.started",&self.initial.seed.to_string()))
  }
  pub fn reset(&mut self,seed:u32,seat:u8)->Result<()>{
-    if seat!=PLAYER_NONE&&(seat as usize)>=self.initial.sides.max(1){return Err("invalid seat".into())}
+    if seat!=PLAYER_NONE&&seat!=0{return Err("invalid seat".into())}
     self.rewind_rules(None)?;
     self.loading=None;
     if crate::levels::config(&self.template).is_some(){
         (self.initial,self.nav)=crate::levels::start_with_plugins(&self.template,seed,seat,self.stream_world(),self.native_plugins.clone())?;
     }else{self.initial=State::start(&self.template,&self.nav,seed,seat)?;}
-    self.state=self.initial.clone();self.trail=Trail::default();
+    self.state=self.initial.clone();
     self.horizon=0;self.inputs.clear();self.keys.clear();self.cache.clear();self.events.clear();self.receipts.clear();self.opening();
     self.paused_error=None;self.cross_epoch()?;self.cross_edits()
  }
@@ -173,11 +173,11 @@ impl Run{
  }
  /// Direct typed read access to an active compiled plugin's simulation state.
  pub fn plugin_state(&self, id: &str) -> Option<&dyn crate::plugin::PluginState> {
-    self.state.host()?.native_states.get_raw(id)
+    self.state.play.as_ref()?.native_states.get_raw(id)
  }
  /// Collect point lights emitted by all active compiled `SimPlugin`s in topological order.
  pub fn collect_plugin_lights(&self, out: &mut Vec<crate::plugin::services::PluginLight>) {
-    let (Some(stage), Some(host)) = (self.nav.stage.as_deref(), self.state.host()) else {
+    let (Some(stage), Some(host)) = (self.nav.stage.as_deref(), self.state.play.as_ref()) else {
         return;
     };
     for plugin in stage.native_plugins.iter() {
@@ -191,7 +191,7 @@ impl Run{
  /// Direct read access to the active compiled `WaterField` provider, if any.
  pub fn native_water_field(&self) -> Option<&dyn crate::plugin::services::WaterField> {
     let stage = self.nav.stage.as_deref()?;
-    self.state.host()?.native_water_field(stage)
+    self.state.play.as_ref()?.native_water_field(stage)
  }
  // One changing control sample per tick plus the historical burst allowance.
  // Use the initial contract for both live input and recording restoration.
@@ -205,11 +205,8 @@ impl Run{
  /// Queue a command exactly as it is written. Replays use this, because `integrity`
  /// covers the spelling of every number. New input goes through `issue`.
  pub fn enqueue(&mut self,mut input:Command)->Result<u32>{
-    if input.action==Action::Input{
-        if self.state.play.is_none(){return Err("input_requires_play".into())}
-        crate::arcade::controls(&input.input)?;
-    }else if !input.input.is_null(){return Err("unexpected_action_data".into())}
-    if input.entity.as_ref().is_some_and(|v|!valid_id(v)){return Err("invalid_entity".into())}
+    if self.state.play.is_none(){return Err("input_requires_play".into())}
+    crate::arcade::controls(&input.input)?;
     if !valid_id(&input.id){return Err("invalid_input_id".into())}
     if let Some(&tick)=self.keys.get(&input.id){
         if input.tick==0{input.tick=tick}
@@ -218,10 +215,10 @@ impl Run{
     if self.state.result.is_some(){return Err("match_finished".into())}
     if input.tick==0{input.tick=self.state.tick+1}
     if input.tick<=self.state.tick||input.tick>self.state.limit{return Err("invalid_input_tick".into())}
-    if input.groups.len()>MAX_GROUPS||self.keys.len()>=self.input_capacity(){return Err("input_capacity".into())}
+    if self.keys.len()>=self.input_capacity(){return Err("input_capacity".into())}
     let tick=input.tick;
     if let Some(existing)=self.inputs.get(&tick){
-        if existing.iter().map(|c|c.groups.len()+1).sum::<usize>()+input.groups.len()+1>128{return Err("too_many_orders".into())}
+        if existing.len()+1>128{return Err("too_many_orders".into())}
     }
     if self.state.tick<self.horizon{
       self.inputs.retain(|&t,_|t<=self.state.tick);
@@ -232,8 +229,6 @@ impl Run{
     self.inputs.entry(tick).or_default().push(input);Ok(tick)
  }
  /// Optional observer for pass timing. No reading enters the authoritative state, script or replay.
- pub fn trace_turns(&mut self,enabled:bool){self.temp.trace=enabled.then(TurnTrace::default)}
- pub fn trace(&self)->Option<&TurnTrace>{self.temp.trace.as_ref()}
  pub fn observe(&mut self,clock:Option<fn()->f64>){self.temp.clock=clock}
  pub fn capture_profiles(&mut self,clock:fn()->f64){
     self.observe(Some(clock));self.temp.profile.capture=true;self.instrument(true);
@@ -255,7 +250,7 @@ impl Run{
         (now(),self.active_level().and_then(|v|v.pending.as_ref()).is_some_and(|p|p.at==next))
     });
     let trace=self.temp.clock.filter(|_|self.temp.profile.metrics.enabled&&
-        self.state.host().is_some_and(|v|!v.extensions.is_empty()))
+        self.state.play.as_ref().is_some_and(|v|!v.extensions.is_empty()))
         .map(|now|crate::sdk::extensions::Recording::begin(now,next));
     let step=match self.step_level(next){
         Ok(step)=>step, Err(e)=>{
@@ -265,17 +260,16 @@ impl Run{
                 format!(" [input {ids}, {} total]",rows.len())
             });
             let message=format!("gameplay tick {next} stopped before commit: {e}{inputs}");
-            self.temp.trace=None;self.paused_error=Some(message.clone());return Err(message)
+            self.paused_error=Some(message.clone());return Err(message)
         }
     };
-    self.trail.collect(&self.state);
     self.events.extend(step.events);self.receipts.extend(step.receipts);
     self.horizon=self.horizon.max(next);
     self.cross_epoch()?;self.cross_edits()?;
     self.prefetch_level();
     if next%SNAP_INTERVAL==0{
        self.state.invariant()?;
-       self.cache.push_back(Snapshot{state:self.state.clone(),trail:self.trail.clone(),event_count:self.events.len(),receipt_count:self.receipts.len()});
+       self.cache.push_back(Snapshot{state:self.state.clone(),event_count:self.events.len(),receipt_count:self.receipts.len()});
        if self.cache.len()>SNAP_CAP{self.cache.pop_front();}
     }
     self.temp.measure(6);
@@ -295,8 +289,8 @@ impl Run{
     if self.state.tick>tick||self.paused_error.is_some(){
         while self.cache.back().is_some_and(|s|s.state.tick>tick){self.cache.pop_back();}
         if let Some(snap)=self.cache.back(){
-            self.state=snap.state.clone();self.trail=snap.trail.clone();self.events.truncate(snap.event_count);self.receipts.truncate(snap.receipt_count);
-        }else{self.state=self.initial.clone();self.trail=Trail::default();self.events.clear();self.opening();self.receipts.clear();}
+            self.state=snap.state.clone();self.events.truncate(snap.event_count);self.receipts.truncate(snap.receipt_count);
+        }else{self.state=self.initial.clone();self.events.clear();self.opening();self.receipts.clear();}
         self.rewind_rules(self.cache.back().map(|s|s.state.tick))?;
         self.loading=None;self.sync_level()?;
         self.cross_epoch()?;
@@ -331,7 +325,7 @@ impl Run{
     *self=fresh; Ok(())
  }
  fn fork_empty(&self)->Result<Self>{
-    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),trail:Trail::default(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
+    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
         rules:Rules::new(&self.code)?,inputs:BTreeMap::new(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{
@@ -363,7 +357,7 @@ impl Run{
    summary["digest"]=json!(self.state.digest());
    summary["simulation"]=json!(self.simulation);summary["horizon"]=json!(self.horizon);
    if !self.transitions.is_empty(){summary["epochs"]=json!(self.epochs());summary["epoch"]=json!(self.applied);}
-   if let Some(host)=self.template.game.host().filter(|h|!h.plugin_inputs.is_empty()){
+   if let Some(host)=self.template.game.play.as_ref().filter(|h|!h.plugin_inputs.is_empty()){
        summary["pluginInputs"]=json!(host.plugin_inputs.iter().map(|(id,input)|(id,&input.digest)).collect::<BTreeMap<_,_>>());
    }
    summary["script"]=json!({"calls":self.rules.invocations,"requests":self.rules.evaluated,"heap":self.rules.heap_bytes()});

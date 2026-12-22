@@ -120,19 +120,3 @@ The following results describe the preview implementation. Re-run the tests for 
 | Visual review | Human review of natural motion, spacing and transitions remains open. Captures and heatmaps support that review |
 
 The current preview has no unbounded population claim. One project owns at most 256 physical or monitored members, 16 groups, eight field handles, 32 predictive obstacles and 32 interaction points of eight positions. These are individual limits. Fuel and host work can constrain a composite scene earlier. The guest uses explicit graph refreshes and authored lane and volume routes. Automated conversion of arbitrary worlds to traffic networks, platform boarding and high-fidelity animation matching need additional integration.
-
-## Optional private roster comparison
-
-Only use an authorized local project with the Four Banners roster. Set `ENSEMBLE_SOURCE` to the read-only project root and keep `ENSEMBLE_PROOF` outside the package. The SDK's roster fixture copies permitted project files to a fresh directory. Keep the copied media, exports, images and detailed records private.
-
-```sh
-export ENSEMBLE_PROOF="$out/local-roster"
-python3 -Bu tests/banners.py --ticks 410 --stride 6 --control --export
-node tests/passive.mjs "$ENSEMBLE_PROOF"
-"$ENGINE_HOME/scripts/with-env" node tests/banners.mjs "$ENSEMBLE_PROOF"
-PROFILE=compact "$ENGINE_HOME/scripts/with-env" node tests/banners.mjs "$ENSEMBLE_PROOF"
-```
-
-The project controller keeps movement ownership. A paired export without the extension checks that groups, units, inputs and game results agree at the sampled ticks. This verifies a passive integration with 200 people and 40 mounts. It cannot establish that the plugin replaces the project's controller. Inspect `profile.json`, `paired.json`, `camera.json` and `camera-compact.json` for independent results. The route picks the earliest highest count of inter-group pairs within four horizontal metres at tick 1, every 12 ticks and the final tick. It checks four camera cuts, actor and partner identity, both IDs on the close-up, and a stable digest around camera changes. A mount's visible ID is measured directly. The renderer reports per-actor submission only for human rows, so the separate mount submission count remains unavailable.
-
-Identity, replay and visibility passed on the 0.2.0 baseline with core-176. The initial 1920 × 1080 Standard route missed the battle timing targets. On an Apple M2 Max under concurrent load, Chromium 147 recorded a 19.8 ms p95 frame interval, 9.9 ms simulation and 13.43 ms measured GPU work with six-tick observer cadence. The respective targets are 18, 3 and 12 ms. This remains an open performance result. The isolated lane and decorative measurements cannot establish a supported 200-person battle profile.

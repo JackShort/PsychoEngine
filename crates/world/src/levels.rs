@@ -204,9 +204,6 @@ impl Active {
         step.events.push(Event::new(
             tick,
             &format!("level.{status}"),
-            None,
-            None,
-            None,
             &json!(&last).to_string(),
         ));
         self.last = Some(last);
@@ -345,9 +342,6 @@ impl Arcade {
                         step.events.push(Event::new(
                             tick,
                             "level.requested",
-                            None,
-                            None,
-                            None,
                             &json!({
                                 "from":level.id,"to":request.to,"at":at
                             })

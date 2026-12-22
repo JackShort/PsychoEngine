@@ -75,7 +75,7 @@ fn state_and_channels_commit_only_at_named_phases() {
 fn scenario(plug: Plugin, fields: Value, src: &str) -> crate::Project {
     serde_json::from_value(json!({
         "game":{"schema":1,"id":"dynamics","name":"SDK guest","scene":"main","seed":7,
-            "tickLimit":600,"armies":[],"rules":"main","environment":{},"terrain":{"form":"flat","water":"dry"},
+            "tickLimit":600,"rules":"main","environment":{},"terrain":{"form":"flat","water":"dry"},
             "play":{"plugins":{"meter":plug},"sdk":{"version":1}}},
         "scene":{"schema":1,"scene":"main","entities":[
             {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":45}}},

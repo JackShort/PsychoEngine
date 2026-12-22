@@ -58,17 +58,11 @@ pub(super) fn resolve(
 }
 
 impl Sample {
-    fn record(&self, data: &asset::Data, index: usize) -> Result<(Mat4, Local)> {
-        if let Some(actor) = &self.actor {
-            return actor.record(
-                data.actor.as_ref().ok_or("missing retained profile")?,
-                index,
-            );
-        }
-        Ok((
+    fn record(&self, data: &asset::Data, index: usize) -> (Mat4, Local) {
+        (
             self.nodes[index],
             self.local(index, data.rig.nodes[index].matrix),
-        ))
+        )
     }
     fn local(&self, index: usize, fixed: Option<[f32; 16]>) -> Local {
         let Some(matrix) = fixed else {
@@ -113,10 +107,7 @@ impl Cache {
             Err(status) => return Ok(status),
         };
         let index = node as usize;
-        let tick = part
-            .slot
-            .and_then(|i| view.ensemble.current.get(i))
-            .map_or(view.pose_tick, |v| v.motion.last);
+        let tick = view.pose_tick;
         let prev = tick.saturating_sub(1);
         let base = row.stage == wire::JOINT_BASE;
         let choose = |frame| {
@@ -136,7 +127,7 @@ impl Cache {
                             .into(),
                     );
                 }
-                let mut shared = (copies > 1 && data.actor.is_none()).then(|| {
+                let mut shared = (copies > 1).then(|| {
                     self.reused.entry(part.asset).or_insert_with(|| {
                         let mut remaining = MAX_SAMPLED_NODES - self.reserved;
                         let cache = ClipSamples::for_model(&data.rig, copies * 2, &mut remaining);
@@ -148,7 +139,6 @@ impl Cache {
                     current: sample(
                         view,
                         false,
-                        (row.stage == wire::JOINT_SOLVED).then_some(&view.joint_layers.current),
                         actor,
                         part,
                         data,
@@ -159,7 +149,6 @@ impl Cache {
                     previous: sample(
                         view,
                         true,
-                        (row.stage == wire::JOINT_SOLVED).then_some(&view.joint_layers.previous),
                         actor,
                         part,
                         data,
@@ -170,8 +159,8 @@ impl Cache {
                 })
             }
         };
-        let (current_world, now) = pair.current.record(data, index)?;
-        let (previous_world, then) = pair.previous.record(data, index)?;
+        let (current_world, now) = pair.current.record(data, index);
+        let (previous_world, then) = pair.previous.record(data, index);
         row.current = current_world.to_cols_array();
         row.previous = previous_world.to_cols_array();
         row.tick = tick;

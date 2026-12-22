@@ -208,6 +208,6 @@ impl PlanarRenderer {
         "memoryEstimate":interface_bytes+timestamps+self.depth.bytes,"allocations":[{"id":"interface","bytes":interface_bytes},
         {"id":"timestamps","bytes":timestamps},{"id":"depthBinding","bytes":self.depth.bytes}],
         "lighting":{"bytes":0,"unavailable":"Unlit orthographic scene"},"localLights":[],"materialBytes":0,"materials":[],
-        "geometry":{"resident":[],"unavailable":"Planar scenes use the shared atlas"},"cast":{"submitted":0}}).to_string()
+        "geometry":{"resident":[],"unavailable":"Planar scenes use the shared atlas"}}).to_string()
     }
 }

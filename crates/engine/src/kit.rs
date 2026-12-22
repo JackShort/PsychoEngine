@@ -1,4 +1,4 @@
-//! Local, declarative packages. Rule filters can restrict orders but never grant authority.
+//! Local, declarative packages for components, SDK behaviors and generators.
 mod content;
 #[cfg(test)]
 mod gameplay;
@@ -56,16 +56,13 @@ fn manifest(v: &Value) -> Result<()> {
     for k in strings(v, "components")? {
         id(k)?;
         ensure!(
-            k.starts_with(&format!("{name}."))
-                || k == "battle.Formation" && name == "battle.companies",
+            k.starts_with(&format!("{name}.")),
             "kit components must be namespaced"
         );
-        if k != "battle.Formation" {
-            ensure!(
-                v["schemas"][k]["type"] == "object",
-                "component needs an object schema"
-            )
-        }
+        ensure!(
+            v["schemas"][k]["type"] == "object",
+            "component needs an object schema"
+        );
     }
     for key in [
         "plugin",
@@ -85,12 +82,6 @@ fn manifest(v: &Value) -> Result<()> {
     for plugin_id in required_plugins {
         id(plugin_id)
             .with_context(|| format!("invalid required plugin ID {plugin_id:?} in kit {name}"))?;
-    }
-    if let Some(src) = v.get("filter") {
-        ensure!(
-            src.is_string() && src.as_str().unwrap().len() < 16 * 1024,
-            "rule filter must be a short function expression"
-        );
     }
     generator::validate(v)?;
     ensure!(
@@ -251,38 +242,8 @@ pub fn program(p: &Project) -> Result<world::Program> {
     let src = p
         .scripts
         .get(&p.game.rules)
-        .context("missing orders program")?;
-    let filters: Vec<_> = p.kits.iter().filter_map(|(k, v)| Some((k, v.opt("filter")?))).collect();
-    if filters.is_empty() {
-        return world::sdk::link(p, src).map_err(anyhow::Error::msg);
-    }
-    ensure!(p.game.play.is_none(), "order filters require an army game");
-    let mut out = world::Program::default();
-    out.push_str("const game = (() => {\n");
-    out.push_script(&world::sdk::script_file(&p.game.rules), src);
-    out.push_str("\n})()\nconst filters = [");
-    for (i, (id, filter)) in filters.into_iter().enumerate() {
-        if i > 0 {
-            out.push_str(",\n");
-        }
-        // Lines count within the filter's own text.
-        out.push_script(&format!("kits/{id}.json filter"), filter);
-    }
-    out.push_str(
-        r#"]
-return { orders(batch) {
-  const answers = game.orders(batch)
-  return answers.map((response, i) => {
-    if (response.result !== "accept") return response
-    for (const filter of filters) {
-      const result = filter(batch[i])
-      if (result !== "accept") return { id: response.id, result }
-    }
-    return response
-  })
-} }"#,
-    );
-    Ok(out)
+        .context("missing gameplay program")?;
+    world::sdk::link(p, src).map_err(anyhow::Error::msg)
 }
 fn migrate(c: &mut Components, m: &Value) -> Result<bool> {
     let id = m.text("component")?;
@@ -444,15 +405,61 @@ mod tests {
     #[test]
     fn kit_upgrade_preserves_behavior() -> Result<()> {
         let root = Path::new(".");
-        let mut p = project::template("duel")?;
-        let first: Value = serde_json::from_str(include_str!("../../../kits/watch/1.0.0.json"))?;
-        let second: Value = serde_json::from_str(include_str!("../../../kits/watch/2.0.0.json"))?;
-        let route = json!({"seat":0,"ticks":4,"commands":[{"id":"early","seat":0,"action":"advance","tick":1,"groups":[0]}],"expect":{"reason":"on_watch","accepted":false}});
+        let mut p = project::template("blank")?;
+        let first = json!({
+            "id": "watch",
+            "version": "1.0.0",
+            "engineApi": world::ENGINE_API,
+            "license": "CC0-1.0",
+            "targets": ["headless", "web"],
+            "permissions": ["scene.read"],
+            "components": ["watch.Pledge"],
+            "schemas": {
+                "watch.Pledge": {
+                    "type": "object",
+                    "required": ["until", "color"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "until": { "type": "integer", "minimum": 0 },
+                        "color": { "type": "string" }
+                    }
+                }
+            }
+        });
+        let second = json!({
+            "id": "watch",
+            "version": "2.0.0",
+            "engineApi": world::ENGINE_API,
+            "license": "CC0-1.0",
+            "targets": ["headless", "web"],
+            "permissions": ["scene.read"],
+            "components": ["watch.Pledge"],
+            "schemas": {
+                "watch.Pledge": {
+                    "type": "object",
+                    "required": ["endTick", "caption", "color"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "endTick": { "type": "integer", "minimum": 0 },
+                        "caption": { "type": "string" },
+                        "color": { "type": "string" }
+                    }
+                }
+            },
+            "migrations": [{
+                "from": "1.0.0",
+                "to": "2.0.0",
+                "component": "watch.Pledge",
+                "rename": { "until": "endTick" },
+                "defaults": { "caption": "On watch" }
+            }]
+        });
+        let route = json!({"seat":0,"ticks":4,"expect":{"ends":false}});
         edit(root, &mut p, "kit.apply", &json!({"manifest":first}))?;
         p.scene
             .entities
             .iter_mut()
-            .find(|e| e.id == "oak_watch")
+            .find(|e| e.id == "camera")
             .unwrap()
             .components
             .custom
@@ -461,7 +468,7 @@ mod tests {
             if c == 1 {
                 let result = edit(root, &mut p, "kit.apply", &json!({"manifest":second}))?;
                 assert_eq!(result["migrated"], 1);
-                let v = &p.by_id("oak_watch").unwrap().components.custom["watch.Pledge"];
+                let v = &p.by_id("camera").unwrap().components.custom["watch.Pledge"];
                 assert_eq!(
                     *v,
                     json!({"endTick":20,"caption":"On watch","color":"green"})
@@ -469,14 +476,10 @@ mod tests {
                 let again = edit(root, &mut p, "kit.apply", &json!({"manifest":second}))?;
                 assert_eq!(again["unchanged"], true);
             }
+            validate(&p)?;
             let code = project::compile(&p)?;
             let result = project::play(&p, &code, &route)?;
             assert_eq!(result["verdict"], "pass", "{result}");
-            let mut later = route.clone();
-            later["ticks"] = json!(22);
-            later["commands"][0]["tick"] = json!(20);
-            let result = project::play(&p, &code, &later)?;
-            assert_eq!(result["receipts"][0]["accepted"], true);
         }
         Ok(())
     }

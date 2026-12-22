@@ -314,13 +314,6 @@ fn strip_dynamic_world(world: &Value) -> Value {
             play.remove("plugins");
             play.remove("audio");
         }
-        if let Some(passive) = game.get_mut("passive").and_then(Value::as_object_mut) {
-            passive.remove("state");
-            passive.remove("plugin_inputs");
-            passive.remove("pluginInputs");
-            passive.remove("plugins");
-            passive.remove("audio");
-        }
     }
     if let Some(entities) = copy
         .get_mut("scene")
@@ -436,11 +429,9 @@ fn derive_fingerprints(
             "id": world_val["game"]["id"],
             "scene": world_val["game"]["scene"],
             "hasPlay": world_val["game"]["play"].is_object(),
-            "armies": world_val["game"]["armies"].as_array().map(Vec::len).unwrap_or(0),
             "gpu": world_val["game"]["gpu"],
             "packageLock": world_val["game"]["packageLock"],
             "playPlugins": world_val["game"]["play"]["plugins"],
-            "passivePlugins": world_val["game"]["passive"]["plugins"],
             "planarInterface": if renderer == "planar" { store.sha256("interface.pui") } else { None },
         })
         .to_string()
@@ -482,15 +473,11 @@ fn derive_fingerprints(
             "version": scenery_val["version"],
             "prototypes": scenery_val["prototypes"],
             "prototypeHierarchy": scenery_val["prototypeHierarchy"],
-            "actors": scenery_val["actors"],
             "proxies": scenery_val["proxies"],
             "lights": scenery_val["lights"],
-            "switches": scenery_val["switches"],
             "labels": scenery_val["labels"],
             "traced": scenery_val["traced"],
             "staticPages": static_pages,
-            "human": store.sha256("actors/human.act"),
-            "horse": store.sha256("actors/horse.act"),
             "levels": store.sha256("levels.json"),
             "nav": store.sha256(world::levels::stream::cooked::FILE),
         })
@@ -871,8 +858,8 @@ impl PreviewSession {
 
         let (scenery_text, scenery_val, foundation_bytes) = if planar {
             (
-                r#"{"materials":[],"pages":[],"actors":[]}"#.to_string(),
-                json!({"materials":[],"pages":[],"actors":[]}),
+                r#"{"materials":[],"pages":[]}"#.to_string(),
+                json!({"materials":[],"pages":[]}),
                 Vec::new(),
             )
         } else {
@@ -1141,8 +1128,6 @@ impl PreviewSession {
         progress: &ProgressTracker,
     ) -> Res<ReloadTier> {
         let nav_tiles = read_nav_tiles(&store)?;
-        let human = read_optional(&store, "actors/human.act")?.unwrap_or_default();
-        let horse = read_optional(&store, "actors/horse.act")?.unwrap_or_default();
         let coarse = read_optional(&store, "materials/coarse.mat")?;
         let sky = read_optional(&store, "world.sky")?;
         let game = Game::with_navigation(world_text, &orders_bytes, &nav_tiles)?;
@@ -1151,14 +1136,13 @@ impl PreviewSession {
             && let Some(r) = active.view.spatial_mut()
         {
             let staged = r
-                .prepare_level_with_actors_now(
+                .prepare_level_now(
                     &game,
-                    scenery_text,
-                    &foundation_bytes,
-                    &human,
-                    &horse,
-                    coarse.as_deref(),
-                    sky.as_deref(),
+                    String::new(),
+                    scenery_text.to_owned(),
+                    foundation_bytes.clone(),
+                    coarse.clone().unwrap_or_default(),
+                    sky.clone().unwrap_or_default(),
                 )
                 .and_then(|prepared| r.commit_level(&game, prepared));
             match staged {
@@ -1168,8 +1152,6 @@ impl PreviewSession {
                         &game,
                         scenery_text,
                         &foundation_bytes,
-                        &human,
-                        &horse,
                         coarse.as_deref(),
                         sky.as_deref(),
                     )
@@ -1274,8 +1256,6 @@ impl PreviewSession {
             }
             HeadlessView::Planar(Box::new(r))
         } else {
-            let human = read_optional(&store, "actors/human.act")?.unwrap_or_default();
-            let horse = read_optional(&store, "actors/horse.act")?.unwrap_or_default();
             let coarse = read_optional(&store, "materials/coarse.mat")?;
             progress.step_tick();
             // Render raw 3D scene without requiring `interface.pui` (DOM-shell parity with tools/preview.mjs).
@@ -1292,8 +1272,6 @@ impl PreviewSession {
                 None,
                 render::Level {
                     base: foundation_bytes,
-                    human,
-                    horse,
                     coarse,
                 },
             )?;

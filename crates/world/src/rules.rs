@@ -9,20 +9,8 @@ pub(crate) use names::with_stack;
 mod timing;
 pub use timing::ScriptTiming;
 use crate::Result;
-use serde::{Deserialize, Serialize};
 use psychoscript::{HostCtx, CompiledModule, DisabledClock, DisabledRandom, LiveSession, ProgramOptions, Limits, Root, Runtime, Val};
 
-#[derive(Clone,Debug,Serialize)]
-#[serde(rename_all="camelCase")]
-pub struct Intent<'a>{
-    pub id:usize,pub seat:u8,pub owner:u8,pub active:bool,pub valid_goal:bool,
-    pub action:&'a str,pub formation:&'a str,pub cooldown:u32,pub queue_size:usize,
-    pub append:bool,pub tick:u32,pub morale:u8,
-    pub components:&'a std::collections::BTreeMap<String,serde_json::Value>
-}
-#[derive(Debug,Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Verdict { pub id:usize,pub result:String }
 pub struct Rules {
     vm:Option<LiveSession>,
     entry:Root,
@@ -59,9 +47,8 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
         }}
         return api.step(input);
       }}
-      if (typeof api.orders === "function") return api.orders(input);
-      if (typeof api.step !== "function") throw new Error("Provide orders or step");
-      return input.map(x => ({{ id:x.id, result:"accept" }}));
+      if (typeof api.step !== "function") throw new Error("Provide step");
+      return true;
     }}"#);
     // Compiling runs nothing. It also refuses source nested too deeply to parse again.
     let module=runtime().compile_module(&wrapped,"orders.psy").map_err(|e|names::compile_error(script,&wrapped,head.len(),e))?;
@@ -83,9 +70,14 @@ impl Rules{
         Ok(Self{vm:Some(vm),entry,invocations:0,evaluated:0})
     }
     /// Prime bytecode and lazy host-call stubs outside the first frame. Use the same
-    /// tick-zero preflight accepted by the compiler, with no game or order handles.
+    /// tick-zero preflight accepted by the compiler, without executing a live gameplay step.
     pub fn preflight(&mut self)->Result<()>{
-        self.decide(&[Intent{id:0,seat:0,owner:0,active:true,valid_goal:true,action:"move",formation:"fixture",cooldown:0,queue_size:0,append:false,tick:0,morale:100,components:&Default::default()}])?;
+        self.enter(&limits(),|c,entry|->Result<()>{
+            let f=c.get_root(entry).ok_or("missing rule module")?;
+            let reply=c.call(f,Val::undefined(),&[Val::undefined(),Val::bool(false)]).map_err(|e|c.format_val(e))?;
+            if reply.as_bool()!=Some(true){return Err("invalid gameplay preflight result".into())}
+            Ok(())
+        })?;
         self.vm.as_mut().ok_or("invalidated gameplay VM")?.collect_garbage();
         self.invocations=0;self.evaluated=0;Ok(())
     }
@@ -124,7 +116,6 @@ pub trait OrderPolicy{
     fn bounded(&mut self,view:&serde_json::Value,_budget:u32)->Result<serde_json::Value>{self.frame(view)}
     fn frame(&mut self,_frame:&serde_json::Value)->Result<serde_json::Value>{Err("no gameplay runner".into())}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,_scale:u32)->Result<serde_json::Value>{self.frame(frame)}
-    fn decide(&mut self,batch:&[Intent])->Result<Vec<Verdict>>;
 }
 fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
     c.set(o,key,v).map_err(|e|c.format_val(e))
@@ -163,30 +154,6 @@ pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:us
         }
     })
 }
-/// Allocate a detached value graph in this invocation. A script never receives a host reference.
-fn marshal<'a>(c:&mut HostCtx<'a>,item:&Intent)->Result<Val<'a>>{
-    let o=c.object_with_capacity(13);
-    for (key,number) in [
-        ("id",item.id as f64),("seat",item.seat as f64),("owner",item.owner as f64),
-        ("cooldown",item.cooldown as f64),("queueSize",item.queue_size as f64),
-        ("tick",item.tick as f64),("morale",item.morale as f64)
-    ]{set(c,o,key,Val::num(number))?}
-    for (key,flag) in [("active",item.active),("validGoal",item.valid_goal),("append",item.append)]{
-        set(c,o,key,Val::bool(flag))?
-    }
-    let action=c.string(item.action);
-    let formation=c.string(item.formation);
-    set(c,o,"action",action)?;
-    set(c,o,"formation",formation)?;
-    let extension=c.object_with_capacity(item.components.len());
-    for (key,value) in item.components{
-        if key=="__proto__"{return Err("invalid extension key".into())}
-        let v=component(c,value,0)?;
-        set(c,extension,key,v)?;
-    }
-    set(c,o,"components",extension)?;
-    Ok(o)
-}
 impl OrderPolicy for Rules{
     fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,scale:u32)->Result<serde_json::Value>{
@@ -198,60 +165,22 @@ impl OrderPolicy for Rules{
         self.transfer(view,budget,Some(clock),sample)
     }
     fn bounded(&mut self,view:&serde_json::Value,budget:u32)->Result<serde_json::Value>{self.update(view,budget)}
-    fn decide(&mut self,batch:&[Intent])->Result<Vec<Verdict>>{
-        if batch.is_empty(){return Ok(Vec::new())}
-        if batch.len()>crate::MAX_SOLDIERS{return Err("order batch limit exceeded".into())}
-        let answers=self.enter(&limits(),|c,entry|->Result<Vec<Verdict>>{
-            let f=c.get_root(entry).ok_or("missing rule module")?;
-            let input=c.array_with_capacity(batch.len());
-            for item in batch{
-                let v=marshal(c,item)?;
-                c.array_push(input,v).map_err(|e|c.format_val(e))?;
-            }
-            let reply=c.call(f,Val::undefined(),&[input]).map_err(|e|c.format_val(e))?;
-            if c.array_len(reply)!=Some(batch.len()){
-                return Err("rules must return one verdict per request".into())
-            }
-            let mut results=Vec::with_capacity(batch.len());
-            for (i,want) in batch.iter().enumerate(){
-                let row=c.get_index(reply,i as u32).map_err(|e|c.format_val(e))?;
-                let mut count=0usize;
-                let mut id=None;
-                let mut result=None;
-                c.for_each_own(row,|k,v|{
-                    count+=1;
-                    match k{
-                        "id"=>id=v.as_f64(),
-                        "result"=>result=Some(v),
-                        _=>{}
-                    }
-                    Ok(())
-                }).map_err(|e|c.format_val(e))?;
-                if count!=2{return Err("expected a verdict with id and result".into())}
-                let result=result.ok_or("rule verdict is not a string")?;
-                let text=c.text(result).ok_or("rule verdict is not a string")?;
-                if id!=Some(want.id as f64)||!crate::valid_id(&text){
-                    return Err("rules must return valid verdicts in request order".into())
-                }
-                results.push(Verdict{id:want.id,result:text.into_owned()});
-            }
-            Ok(results)
-        }).map_err(|e|format!("orders handler ({} items, budget 100000): {e}",batch.len()))?;
-        self.invocations+=1;self.evaluated+=batch.len() as u64;
-        Ok(answers)
-    }
 }
 #[cfg(test)]
 mod tests{
  use super::*;
  #[test] fn compiled_module_bounded(){
-  let code=cook_rules(include_str!("../../../examples/four-banners/scripts/orders.psy")).unwrap();
+  let code=cook_rules("return { step(f) { return { n: (f.n || 0) + 1 }; } }").unwrap();
   let mut rules=Rules::new(&code).unwrap();
-  let item=Intent{id:0,seat:2,owner:0,active:true,valid_goal:true,action:"move",formation:"oak",cooldown:0,queue_size:0,append:false,tick:0,morale:90,components:&Default::default()};
-  let batch=vec![item.clone(),Intent{id:1,owner:2,..item}];
-  for _ in 0..120{let v=rules.decide(&batch).unwrap();assert_eq!(v[0].result,"foreign");assert_eq!(v[1].result,"accept")}
-  assert!(cook_rules("return {orders() {while (true) {} }}").is_err());
-  assert!(cook_rules("return Date.now()").is_err())
+  for i in 0..120{
+   let v=rules.frame(&serde_json::json!({"n":i})).unwrap();
+   assert_eq!(v["n"],i+1);
+  }
+  assert!(cook_rules("return { orders(b) { return b; } }").is_err());
+  assert!(cook_rules("while (true) {} return { step() {} }").is_err());
+  assert!(cook_rules("return Date.now()").is_err());
+  let hung=cook_rules("return { step() { while (true) {} } }").unwrap();
+  assert!(Rules::new(&hung).unwrap().frame(&serde_json::json!({})).is_err());
  }
  #[test] fn json_byte_len_matches_compact_serialization(){
   let samples=[
@@ -284,19 +213,6 @@ mod tests{
   let bad_key=cook_rules(&long_key).unwrap();
   let err=Rules::new(&bad_key).unwrap().frame(&serde_json::json!({})).unwrap_err();
   assert!(err.contains("invalid result field name"),"{err}");
-
-  for (bad,want) in [
-   ("[{id:0,result:'accept',extra:1}]","expected a verdict with id and result"),
-   ("[{id:0,other:1}]","rule verdict is not a string"),
-   ("[{a:0,result:'accept'}]","valid verdicts in request order"),
-  ]{
-   let body=format!("return {{orders(b){{return b[0].tick===0?[{{id:0,result:'accept'}}]:{bad}}}}}");
-   let code=cook_rules(&body).unwrap();
-   let mut r=Rules::new(&code).unwrap();
-   let item=Intent{id:0,seat:0,owner:0,active:true,valid_goal:true,action:"move",formation:"oak",cooldown:0,queue_size:0,append:false,tick:1,morale:90,components:&Default::default()};
-   let err=r.decide(&[item]).unwrap_err();
-   assert!(err.contains(want),"{body} -> {err}");
-  }
  }
 }
 /// Bound both the result size and nesting depth. Quantization strips the

@@ -196,7 +196,6 @@ mod tests {
     #[test]
     fn targets_populate_authored_and_interpolated_runtime_material_and_pass_params() {
         let mut p = world::fixtures::example();
-        p.game.armies.clear();
         p.game.play = Some(world::Play::default());
         p.game.terrain = Some(world::Terrain::default());
         p.kits.clear();

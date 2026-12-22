@@ -101,7 +101,7 @@ function makeStubPlayer() {
 }
 
 const STUB_WORLD = JSON.stringify({
-  game: {id: 'test-world', name: 'Test World', description: '', armies: [], play: {state: {}, controls: {}}},
+  game: {id: 'test-world', name: 'Test World', description: '', play: {state: {}, controls: {}}},
   scene: {entities: [{id: 'hero', components: {Transform: {translation: [0, 0, 0]}}}]},
 })
 const STUB_HANDSHAKE = {

@@ -84,7 +84,8 @@ pub(super) fn prepare(
     let graph = game
         .project
         .game
-        .host()
+        .play
+        .as_ref()
         .and_then(|h| h.plugins.get(&key.plugin))
         .and_then(|plugin| plugin.manifest.gpu.as_ref())
         .ok_or("missing graph for coverage")?;

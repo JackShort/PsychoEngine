@@ -40,7 +40,7 @@ fn declarations(p: &Project, id: Option<&str>) -> String {
     let mut out = String::from(
         "// Requires the gameplay declarations from sdk.types. Generated from installed simulation-v2 schemas.\ninterface GameplayCalls {\n",
     );
-    for (name, plugin) in p.game.host().into_iter().flat_map(|v| &v.plugins) {
+    for (name, plugin) in p.game.play.as_ref().into_iter().flat_map(|v| &v.plugins) {
         if id.is_some_and(|s| s != name) {
             continue;
         }

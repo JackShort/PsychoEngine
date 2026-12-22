@@ -71,8 +71,8 @@ fn detail_preserves_the_existing_actor_packets_and_named_slot() {
     let options = json!({"material":1,"slot":14,"flags":flags,"kind":"surface","textureEdge":1024});
     let (out, report) =
         surfaces::import_local(&project, "plate", "glb", &source, &options).unwrap();
-    let file = actors::embedded(&source).unwrap();
-    let fallback = actors::material(&file, file.materials().nth(1).unwrap())
+    let file = embedded(&source).unwrap();
+    let fallback = material(&file, file.materials().nth(1).unwrap())
         .unwrap()
         .encode(14, flags, &json!({}))
         .unwrap();
@@ -233,7 +233,7 @@ fn documents_the_gltf_reader_would_panic_on_are_refused() {
         ),
     ] {
         let source = document_only(document);
-        let found = format!("{:#}", actors::embedded(&source).err().unwrap());
+        let found = format!("{:#}", embedded(&source).err().unwrap());
         assert!(found.contains(expected), "{found}");
         let options = json!({"material":0});
         let result = surfaces::import_local(&project, "plate", "glb", &source, &options);

@@ -422,21 +422,18 @@ impl Renderer {
         coarse: Vec<u8>,
         sky: Vec<u8>,
     ) -> JsResult<String> {
-        self.replace_scene_inner(game, expected_tick, &manifest_text, &base, &[], &[], &coarse, &sky)
+        self.replace_scene_inner(game, expected_tick, &manifest_text, &base, &coarse, &sky)
             .await
     }
 }
 
 impl Renderer {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn replace_scene_inner(
         &mut self,
         game: &Game,
         expected_tick: u32,
         manifest_text: &str,
         base: &[u8],
-        human: &[u8],
-        horse: &[u8],
         coarse: &[u8],
         sky: &[u8],
     ) -> JsResult<String> {
@@ -454,7 +451,6 @@ impl Renderer {
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
-        let ensemble = has_ensemble(game);
         let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, extensions::Runtime), String> {
             check_manifest(&manifest)?;
             let d = &self.device;
@@ -477,9 +473,7 @@ impl Renderer {
                 &self.steady.world.manifest.materials,
                 &manifest.materials,
             );
-            let mut cast = Cast::new(&game.project);
-            let actors = decode_actors(&game.project, &manifest, human, horse, ensemble)?;
-            let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets, &actors)?;
+            let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets)?;
             let mut transport = Transport::new(
                 d,
                 &world.manifest,
@@ -488,9 +482,6 @@ impl Renderer {
                 &game.project.game.environment,
                 world.trace(crate::lighting::TRACE_BASE),
             );
-            for actor in actors {
-                cast.install(actor.body)?;
-            }
             if !coarse.is_empty() {
                 transport.ingest_material_albedo(q, coarse);
             }
@@ -510,7 +501,6 @@ impl Renderer {
                 fx,
                 transport,
                 materials,
-                cast,
                 world,
                 shadow: self.steady.shadow.clone(),
                 uniform: self.steady.uniform.clone(),

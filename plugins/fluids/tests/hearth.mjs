@@ -63,9 +63,8 @@ for(const profile of (process.argv[3]?[process.argv[3]]:['standard','compact','f
   if(film)await page.evaluate(end=>{
     // Construct a complete take before the first random access into it.
     r.filmStart(2048)
-    for(let t=0;t<=end;t++){
-      if(t&&g.advance(1)!==t)throw Error('Early end during film key generation')
-      r.filmKey(g)
+    for(let t=1;t<=end;t++){
+      if(g.advance(1)!==t)throw Error('Early end during film replay')
     }
   },Math.max(...samples.map(s=>s.tick)))
   const render=async(name,tag,{off=false,alpha=1,camera=a.views[0],image=false}={})=>{

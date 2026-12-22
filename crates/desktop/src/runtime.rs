@@ -140,7 +140,6 @@ pub struct FrameArgs {
     pub stop_at_tick: Option<u32>,
     pub input: Option<Map<String, Value>>,
     pub pulse: Option<Map<String, Value>>,
-    pub selected: Vec<u32>,
     pub camera: Option<Value>,
     pub reduced_motion: bool,
     /// The interval the pacing policy aims for, in milliseconds.
@@ -1340,11 +1339,9 @@ impl DesktopSwapPlan {
                 (Ok(a), Ok(b)) if a.is_object() && b.is_object() => {
                     let ga = &a["game"];
                     let gb = &b["game"];
-                    let armies = |g: &Value| g["armies"].as_array().map_or(0, Vec::len);
                     if ga["id"] != gb["id"]
                         || ga["scene"] != gb["scene"]
                         || ga["play"].is_object() != gb["play"].is_object()
-                        || armies(ga) != armies(gb)
                     {
                         restart_required = true;
                         issues.push(
@@ -1427,8 +1424,11 @@ impl DesktopSwapPlan {
                 return HashSet::new();
             }
             let game = bundle.text("world.json").map(|t| parse(&t)["game"].clone()).unwrap_or_default();
-            let hosts = ["play", "passive"].iter().filter_map(|host| game[host]["params"].as_object());
-            hosts.flat_map(|params| params.keys().cloned()).collect()
+            game["play"]["params"]
+                .as_object()
+                .into_iter()
+                .flat_map(|params| params.keys().cloned())
+                .collect()
         };
         let (before, after) = (declared(current), declared(next));
         let leaves = |name: &String| before.contains(name) && !after.contains(name);
@@ -1691,8 +1691,6 @@ pub struct Runtime {
     scenery: Value,
     scenery_text: String,
     base: Vec<u8>,
-    humans: Vec<u8>,
-    horses: Vec<u8>,
     coarse: Option<Vec<u8>>,
     sky: Option<Vec<u8>>,
     interface: Option<Vec<u8>>,
@@ -1818,7 +1816,7 @@ impl Runtime {
             }
         };
         let (scenery_text, base) = if planar {
-            (r#"{"materials":[],"pages":[],"actors":[]}"#.to_string(), vec![])
+            (r#"{"materials":[],"pages":[]}"#.to_string(), vec![])
         } else {
             (
                 bundle.text("scenery.json")?,
@@ -1826,8 +1824,6 @@ impl Runtime {
             )
         };
         let coarse = optional("materials/coarse.mat")?;
-        let humans = optional("actors/human.act")?.unwrap_or_default();
-        let horses = optional("actors/horse.act")?.unwrap_or_default();
         let sky = optional("world.sky")?;
         let interface = if bundle.has("interface.pui") {
             Some(bundle.read("interface.pui")?)
@@ -1846,8 +1842,6 @@ impl Runtime {
             scenery: parse(&scenery_text),
             scenery_text,
             base,
-            humans,
-            horses,
             coarse,
             sky,
             interface,
@@ -2096,8 +2090,6 @@ impl Runtime {
             self.interface.as_deref().filter(|_| self.startup.is_some()),
             render::Level {
                 base: self.base.clone(),
-                human: self.humans.clone(),
-                horse: self.horses.clone(),
                 coarse: self.coarse.clone(),
             },
         )?;
@@ -3088,7 +3080,6 @@ impl Runtime {
             tick as f64 / 60. + if rate != 0. { self.carry / 60. } else { 0. }
         };
         opts.insert("seconds".into(), json!(seconds));
-        opts.insert("selected".into(), json!(args.selected));
         opts.insert("cut".into(), json!(args.cut || self.must_refresh || cut));
         opts.insert("clearGi".into(), json!(args.rebuild || self.rebuild_level));
         opts.insert("live".into(), json!(true));
@@ -3287,11 +3278,6 @@ impl Runtime {
             Some(&mut commit),
         )?;
         Ok(until)
-    }
-    pub fn order(&mut self, command: &Value) -> Res<u32> {
-        let tick = self.game.command(&command.to_string())?;
-        self.last_hud = -99;
-        Ok(tick)
     }
 
     // Live-swap support: in-place material, model, scene, program, UI and

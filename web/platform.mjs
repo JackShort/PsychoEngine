@@ -38,7 +38,7 @@ let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
 let saves,persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
-let speed=1,selection=[],nextId=1
+let speed=1,nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
   contrast:matchMedia('(prefers-contrast:more)').matches}
 let feedback={},semantics=[],presented=[],intervals=[],lastError,events=[],latestMetrics={},telemetry={},lastInput={},errors=[]
@@ -405,8 +405,7 @@ function restore(item,mode,external=false){
   // active surface must relinquish ownership before replacing the world.
   if(mode!=='load'||cursor.active)cursor.release()
   persistence.error=null
-  const restoredView={nextId:item.nextId,camera:mode==='load'?item.camera:undefined,
-    selection:mode==='load'?item.selection:[],external}
+  const restoredView={nextId:item.nextId,camera:mode==='load'?item.camera:undefined,external}
   send('restore',{id:mode,record:item.record,rewind:mode==='replay',restoredView,
     interface:mode==='load'&&item.build===build?item.interface:undefined})
 }
@@ -438,7 +437,7 @@ function command(c,list){
   switch(c.name){
     case 'start':case 'restart':
       cursor.set(cursorPreference||cursorDefault)
-      rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;selection=[];speed=1;nextId=1
+      rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;speed=1;nextId=1
       send('reset',{id:'start',seed:startSeed(d.seed),seat:d.seat??(c.name==='restart'?hud.seat:0)});break
     case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
@@ -544,10 +543,6 @@ function command(c,list){
            })
          }
        }
-       break
-    case 'select':selection=(d.ids||[]).filter(x=>Number.isInteger(x)&&x>=0).slice(0,256);break
-    case 'order':
-       if(phase==='playing'){const id=nextId++;send('order',{id,command:{seat:hud.seat,id:'action-'+id,...d}})}
        break
     default:sample(errors,'Unknown platform command '+c.name,24)
   }
@@ -820,7 +815,7 @@ function receive({data:d}){
       mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
    }
    case 'snapshot':{
-      d.tick??=d.hud.tick;d.selection=selection;d.camera=camera;d.nextId=nextId
+      d.tick??=d.hud.tick;d.camera=camera;d.nextId=nextId
       try{
         const status=saves.commit(d.id,d)
         if(d.id==='local'){slotAvailable=true;lastSaved=d.tick;persistence=status}
@@ -833,7 +828,6 @@ function receive({data:d}){
         restoring=false
         replayUntil=d.restoredView.until
         camera=d.restoredView.camera||baseCamera
-        selection=d.restoredView.selection||[]
         nextId=d.restoredView.nextId||d.nextId||nextId
         speed=1
         rules.clearMenu();resetInput()
@@ -936,7 +930,7 @@ function step(time,eyes){
  }
  const shading=resolution.shading
  const loading=phase==='loading',menu=loading||phase==='menu'
- const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
+ const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
     cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
  const shape=eyes?headsetShape(eyes.size):view
@@ -946,7 +940,7 @@ function step(time,eyes){
     interface:uiPacket,
     shadowCacheMiB:shadowLimit,antiAliasing:eyes?'tsr':antiAliasing,reportDisplay,
     ...(shading&&{shading}),
-    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
+    stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  send('frame',args);cut=false;reportDisplay=false
  return sequence
 }

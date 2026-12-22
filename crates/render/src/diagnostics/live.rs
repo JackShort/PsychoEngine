@@ -140,7 +140,6 @@ impl<T: Clone + 'static> Later<T> {
 #[derive(Clone)]
 struct LiveStagePipelines {
     scenery: RenderPipeline,
-    actors: RenderPipeline,
     models: Option<RenderPipeline>,
 }
 
@@ -156,7 +155,6 @@ impl LiveStagePipelines {
         let build = |vs| raster(d, module, vs, Some(fragment), &[format], depth);
         Self {
             scenery: build("scenery"),
-            actors: build("character"),
             models: has_models.then(|| build("visual")),
         }
     }
@@ -176,7 +174,6 @@ struct WireCache {
     sorted_capacity: u64,
     sorted_edges: Option<Buffer>,
     sorted_cmd: Buffer,
-    actors_edges: Option<Buffer>,
     instances_edges: Option<Buffer>,
     models_edges: Option<Buffer>,
 }
@@ -449,11 +446,7 @@ impl LiveInspector {
         cost_buf: Option<&Buffer>,
     ) {
         let geo = &r.steady.world;
-        let has_actors = r.steady.cast.ranges.iter().any(|rg| !rg.is_empty());
         let fixed_bg = self.bind_stage(r, &pipes.scenery, kind, None, cost_buf);
-        let actors_bg = has_actors.then(|| {
-            self.bind_stage(r, &pipes.actors, kind, Some((7, &geo.poses)), cost_buf)
-        });
         let models_bg = pipes.models.as_ref().zip(geo.visuals.as_ref()).map(|(p, v)| {
             self.bind_stage(r, p, kind, Some((14, &v.joints)), cost_buf)
         });
@@ -464,11 +457,6 @@ impl LiveInspector {
             depth_stencil_attachment: with_depth.then(|| z_attach_scene(&self.depth.view)).flatten(),
             ..Default::default()
         });
-        if let Some(bg) = &actors_bg {
-            pass.set_pipeline(&pipes.actors);
-            pass.set_bind_group(0, bg, &[]);
-            geo.draw_actors(&mut pass, &r.steady.cast);
-        }
         pass.set_pipeline(&pipes.scenery);
         pass.set_bind_group(0, &fixed_bg, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));
@@ -524,8 +512,6 @@ impl LiveInspector {
                 );
                 Some(out)
             };
-            let rig_count = geo.parts.iter().map(|rg| rg.end).max().unwrap_or(0);
-            let actors_edges = expand_static(e, &geo.rig_indices, rig_count);
             let instances_edges = expand_static(e, &geo.source, geo.index_count as u32);
             let models_edges = geo
                 .visuals
@@ -555,7 +541,6 @@ impl LiveInspector {
                 sorted_capacity: sorted_cap,
                 sorted_edges,
                 sorted_cmd,
-                actors_edges,
                 instances_edges,
                 models_edges,
             });
@@ -590,11 +575,7 @@ impl LiveInspector {
     fn draw_wireframe(&self, e: &mut w::CommandEncoder, r: &Renderer, wire_pipes: &LiveStagePipelines) {
         let Some(cache) = &self.wire_cache else { return };
         let geo = &r.steady.world;
-        let has_actors = r.steady.cast.ranges.iter().any(|rg| !rg.is_empty());
         let fixed_bg = self.bind_stage(r, &wire_pipes.scenery, 2, None, None);
-        let actors_bg = has_actors.then(|| {
-            self.bind_stage(r, &wire_pipes.actors, 2, Some((7, &geo.poses)), None)
-        });
         let models_bg = wire_pipes
             .models
             .as_ref()
@@ -607,18 +588,6 @@ impl LiveInspector {
             depth_stencil_attachment: None,
             ..Default::default()
         });
-        if let (Some(bg), Some(edges)) = (&actors_bg, &cache.actors_edges) {
-            pass.set_pipeline(&wire_pipes.actors);
-            pass.set_bind_group(0, bg, &[]);
-            pass.set_vertex_buffer(0, geo.rig_vertices.slice(..));
-            pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
-            for (k, instances) in r.steady.cast.ranges.iter().enumerate() {
-                let span = &geo.parts[k];
-                if !instances.is_empty() && !span.is_empty() {
-                    pass.draw_indexed(span.start * 2..span.end * 2, 0, instances.clone());
-                }
-            }
-        }
         pass.set_pipeline(&wire_pipes.scenery);
         pass.set_bind_group(0, &fixed_bg, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));
@@ -678,9 +647,6 @@ impl LiveInspector {
                 draw_proxy(sketch, p, 0x7df78a);
             }
         }
-        for p in &r.steady.cast.proxies {
-            draw_proxy(sketch, p, 0xffaa55);
-        }
         // Fallback: authored entities with Prop/Visual/Light.
         for (i, entity) in game.project.scene.entities.iter().enumerate() {
             let tag = 2000 + i as u32;
@@ -738,13 +704,12 @@ impl LiveInspector {
         let _ = spatial::navigation(game, &r.frame, &opts, &mut sketch);
         if sketch.needs("skeleton") || sketch.needs("joints") {
             let g = &r.steady.world;
-            let (mut joints, mut total) = if let Some(v) = &g.visuals {
+            let (joints, _) = if let Some(v) = &g.visuals {
                 v.posed_joints(&g.manifest.visuals, 1, 0x00ff_ffff, 4096)
                     .unwrap_or_default()
             } else {
                 (vec![], 0)
             };
-            pose::add_actor_joints(&r.steady.cast, &opts, &mut joints, &mut total);
             let _ = pose::joint_rows(&joints, &r.frame, &mut sketch);
         }
         let uploaded = sketch.upload_all(&r.device);
@@ -1034,16 +999,6 @@ fn resolve_tag_entity(r: &Renderer, game: &Game, tag: u32) -> (Option<String>, &
         if let Some(entity) = game.project.scene.entities.get(idx) {
             return (Some(entity.id.clone()), "entity");
         }
-    }
-    if let Some(id) = r
-        .steady
-        .cast
-        .marks
-        .iter()
-        .find(|row| row["tag"] == tag)
-        .and_then(|row| row["entity"].as_str())
-    {
-        return (Some(id.to_string()), "actor");
     }
     match tag {
         1000 => (Some("terrain".into()), "terrain"),

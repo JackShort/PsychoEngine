@@ -408,7 +408,6 @@ fn gpu_agreement_fixture() {
 fn sdk_and_frame_read_the_same_pre_step_wave_and_reject_bad_points() {
     use crate::{Run, cook_rules, fixtures, sdk};
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.game.terrain = Some(waves());
     p.game.play = Some(serde_json::from_value(json!({"sdk":{"version":1}})).unwrap());
     p.kits.clear();

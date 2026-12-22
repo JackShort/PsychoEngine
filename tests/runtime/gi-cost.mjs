@@ -84,7 +84,7 @@ export async function measureLighting({args,page,report,camera}){
     const final=JSON.parse(r.report())
     return {samples:{slots,rows:rows.filter(row=>ids.has(row[0]))},detail:{full:a,control:b,last:final},
       summary:{digest,tick:g.tick(),unchanged:digest===g.digest(),scale:config.scale,internal:a.internal,profile:a.profile,
-        probeBytes:a.lighting.bytes,memoryEstimate:a.memoryEstimate,people:a.cast.soldiers,mounts:a.cast.mounts,siege:a.cast.vehicles,
+        probeBytes:a.lighting.bytes,memoryEstimate:a.memoryEstimate,
         probes:a.lighting.probes,rays:[a.lighting.raysScheduled,b?.lighting.raysScheduled],stamp}}
   },{config,tick:report.tick,pairs:args.pairs??48})
   const checks=[

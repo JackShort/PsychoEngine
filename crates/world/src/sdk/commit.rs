@@ -65,7 +65,7 @@ impl<'a> Changeset<'a>{
     }
     fn log(&mut self,kind:&str,detail:Value)->Result<()>{
         if self.step.events.len()>=512{return Err("SDK event budget exceeded".into())}
-        self.step.events.push(Event::new(self.tick,kind,None,None,None,&detail.to_string()));Ok(())
+        self.step.events.push(Event::new(self.tick,kind,&detail.to_string()));Ok(())
     }
     fn module(&self,owner:&str)->Option<&Behavior>{
         self.store.instance(owner).and_then(|inst|self.plan.config.behaviors.get(&inst.module))

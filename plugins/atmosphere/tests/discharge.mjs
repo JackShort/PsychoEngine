@@ -86,10 +86,7 @@ async function inspect(profile) {
     results.browser=page.context().browser().version()
     if(film)await page.evaluate(()=>{
       r.filmStart(2048)
-      for(let i=0;i<=11;i++){
-        if(i)g.advance(1)
-        r.filmKey(g)
-      }
+      for(let i=1;i<=11;i++)g.advance(1)
     })
     async function sample(key,tick,extra={}){
       const x=rows[key]=await page.evaluate(measure,{cam:camera,tick,alpha:1,film,profile,override:false,sky:moon,...extra})

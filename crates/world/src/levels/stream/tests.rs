@@ -22,7 +22,7 @@ pub(crate) fn world(src: &str, start: Cell, w: i32, size: u32, velocity: [f32; 3
     });
     serde_json::from_value(json!({
         "game":{"schema":1,"id":"atlas","name":"Atlas","scene":"atlas","seed":1,"tickLimit":4000,
-            "armies":[],"rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
+            "rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
             "play":{"state":{},"physics":{"gravity":[0,0,0]},
                 "levels":{"version":1,"initial":"start","shared":["camera","hero"],"leadTicks":2,
                     "references":["hero","post"],
@@ -539,7 +539,7 @@ fn streamed_cells_stamp_nested_scene_graph_prefabs_and_bake_child_colliders() {
     });
     let p: Project = serde_json::from_value(json!({
         "game":{"schema":1,"id":"atlas_sg","name":"Atlas SG","scene":"atlas_sg","seed":1,"tickLimit":4000,
-            "armies":[],"rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
+            "rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
             "play":{"state":{},"physics":{"gravity":[0,0,0]},
                 "navigation":nav,
                 "levels":{"version":1,"initial":"start","shared":["camera","hero"],"leadTicks":2,
@@ -843,7 +843,7 @@ fn packed_tiles_shrink_memory_and_support_multistratum_nav_links_and_blockers() 
     let p: Project = serde_json::from_value(json!({
         "game": {
             "schema": 1, "id": "multi_stratum", "name": "MultiStratum", "scene": "multi_stratum",
-            "seed": 1, "tickLimit": 2000, "armies": [], "rules": "main",
+            "seed": 1, "tickLimit": 2000, "rules": "main",
             "terrain": {"form": "flat", "water": "dry"}, "environment": {},
             "play": {
                 "state": {},
@@ -1131,7 +1131,7 @@ fn play_sdk_and_scene_graph_work_in_streamed_worlds_across_load_rebase_release_a
     let p: Project = serde_json::from_value(json!({
         "game": {
             "schema": 1, "id": "sdk_stream", "name": "SdkStream", "scene": "sdk_stream",
-            "seed": 1, "tickLimit": 2000, "armies": [], "rules": "main",
+            "seed": 1, "tickLimit": 2000, "rules": "main",
             "terrain": {"form": "flat", "water": "dry"}, "environment": {},
             "play": {
                 "state": {},

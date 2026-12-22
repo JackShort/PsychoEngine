@@ -80,7 +80,8 @@ impl Binding {
         // Keep the authored declaration dormant across package removal.
         let Some(plugin) = p
             .game
-            .host()
+            .play
+            .as_ref()
             .and_then(|g| g.plugins.get(&self.plugin))
         else {
             return Ok(None);

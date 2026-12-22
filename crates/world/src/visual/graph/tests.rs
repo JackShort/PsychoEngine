@@ -415,7 +415,6 @@ fn the_evaluator_blends_resolved_samples_and_recovers_subframes() {
 
 fn project() -> crate::Project {
     let mut p = crate::fixtures::example();
-    p.game.armies.clear();
     p.game.terrain = Some(crate::Terrain::default());
     p.kits.clear();
     p.game.requirements.clear();

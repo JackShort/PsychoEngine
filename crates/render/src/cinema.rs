@@ -2,7 +2,6 @@
 //! upstream player passes. Readback stripes have no optical seams because the
 //! lens, lighting and screen-space effects are evaluated on the entire image.
 use super::*;
-use crate::rig::FilmPose;
 use wgpu::BufferUsages as B;
 
 pub(super) struct Film {
@@ -10,8 +9,6 @@ pub(super) struct Film {
     params: Buffer,
     resolve: ComputePipeline,
     channels: [BindGroup; 3],
-    poses: Vec<FilmPose>,
-    pose_bytes: usize,
 }
 
 /// The images a sample can come from: beauty, a debug pass and motion.
@@ -28,14 +25,7 @@ impl Film {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.sum.size() as usize + 16 + self.pose_bytes
-    }
-
-    pub(super) fn pose(&self, cast: &mut Cast, tick: u32, alpha: f32) -> JsResult<()> {
-        let index = tick as usize;
-        let key = self.poses.get(index).ok_or_else(|| err("missing film pose key"))?;
-        cast.film_pose(&self.poses[index.saturating_sub(1)], key, alpha.clamp(0., 1.));
-        Ok(())
+        self.sum.size() as usize + 16
     }
 }
 
@@ -103,22 +93,7 @@ impl Renderer {
         });
         let resolve = cs(d, &shader, "accumulate");
         let channels = channels(d, &self.targets, &resolve, &sum, &params);
-        self.film = Some(Film{ sum, params, resolve, channels, poses: Vec::new(), pose_bytes: 0 });
-        Ok(())
-    }
-
-    #[wasm_bindgen(js_name = filmKey)]
-    pub fn film_key(&mut self, game: &Game) -> JsResult<()> {
-        let film = self.film.as_mut().ok_or_else(|| err("film not started"))?;
-        if film.poses.len() != game.run.state.tick as usize {
-            return Err(err("film keys must be committed exactly once per tick starting at 0"));
-        }
-        let pose = self.steady.cast.film_key(&game.run.state);
-        film.pose_bytes += pose.bytes();
-        if film.pose_bytes > 96 * 1024 * 1024 {
-            return Err(err("clip history exceeds 96 MiB; shorten the take"));
-        }
-        film.poses.push(pose);
+        self.film = Some(Film{ sum, params, resolve, channels });
         Ok(())
     }
 
@@ -169,7 +144,7 @@ pub(super) fn overrides(
 ) -> JsResult<world::State> {
     if layers.len()>128 {return Err(err("film override budget exceeded"))}
     let mut state=source.clone();
-    let play=state.play.as_mut().or(state.passive.as_mut()).ok_or_else(||err("animation tracks require a driven scene"))?;
+    let play=state.play.as_mut().ok_or_else(||err("animation tracks require a driven scene"))?;
     for (id,layer) in layers{
         let pose=source.presentation(id,alpha).ok_or_else(||err(format!("missing actor {id}")))?;
         let (layer,edit)=world::visual::film::project(&pose,layer).map_err(err)?;

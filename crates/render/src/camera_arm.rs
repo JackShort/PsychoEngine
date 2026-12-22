@@ -359,7 +359,8 @@ impl CameraController {
         let physics = game
             .run
             .state
-            .host()
+            .play
+            .as_ref()
             .map_or(&fallback, |host| &host.physics);
         let mut hit = ray
             .physical(physics, game.project.game.terrain())

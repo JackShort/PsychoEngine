@@ -112,7 +112,6 @@ fn copy_current_with_patches(
     if run.active_level().is_some() {
         copy.nav.clone_from(&run.nav);
     }
-    copy.trail.clone_from(&run.trail);
     copy.horizon = run.state.tick;
     Ok(copy)
 }

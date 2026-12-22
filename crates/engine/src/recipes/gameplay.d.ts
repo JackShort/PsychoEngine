@@ -160,7 +160,7 @@ interface EmitterSimulation {
 }
 interface LightSnapshot {
   color:string, radius:number, lumens:number, scattering?:number,
-  spot?:Required<LightSpot>, source?:LightSource, whenComplete?:string, emissive?:string
+  spot?:Required<LightSpot>, source?:LightSource, emissive?:string
 }
 type EmitterSnapshot = Required<EmitterEdit>
 interface TransformSnapshot {

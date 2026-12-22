@@ -139,7 +139,7 @@ impl Graph {
     }
 
     fn behaviors(&mut self, p: &Project) {
-        let Some(play) = p.game.host() else { return };
+        let Some(play) = p.game.play.as_ref() else { return };
         for (id, plugin) in &play.plugins {
             let key = format!("plugin:{id}");
             let bytes = format!("wasm:{}", plugin.digest);

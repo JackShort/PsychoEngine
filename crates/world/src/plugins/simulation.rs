@@ -186,7 +186,7 @@ impl crate::Run {
     /// Last successful write. The renderer may observe the bytes many ticks later.
     pub fn extension_publication_tick(&self, plugin: &str, channel: &str) -> Option<u32> {
         Some(
-            self.state.host()?
+            self.state.play.as_ref()?
                 .extensions
                 .0
                 .get(plugin)?
@@ -196,7 +196,7 @@ impl crate::Run {
         )
     }
     pub fn extension_channel(&self, plugin: &str, channel: &str) -> Option<&[u8]> {
-        self.state.host()?.extension_channel(plugin, channel)
+        self.state.play.as_ref()?.extension_channel(plugin, channel)
     }
 }
 
@@ -243,7 +243,8 @@ impl Plan {
     pub fn from_project(p: &crate::Project) -> Result<Self> {
         let mut plan = p
             .game
-            .host()
+            .play
+            .as_ref()
             .map(Self::compile)
             .transpose()?
             .unwrap_or_default();
@@ -259,7 +260,7 @@ impl Plan {
 }
 
 pub(crate) fn bind(p: &crate::Project, base: String) -> String {
-    if !p.game.host().is_some_and(|play| {
+    if !p.game.play.as_ref().is_some_and(|play| {
         play.plugins
             .values()
             .any(|plugin| plugin.manifest.abi == ABI)

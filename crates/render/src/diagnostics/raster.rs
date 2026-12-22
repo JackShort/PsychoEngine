@@ -8,7 +8,6 @@ pub(super) type Batch = (Range<u32>, Range<u32>);
 #[derive(serde::Serialize)]
 pub(super) struct Lists {
     pub sorted: u32,
-    pub actors: Vec<Batch>,
     pub instances: Vec<Batch>,
     pub models: Vec<Batch>,
     indirect: [(usize,usize);2],
@@ -21,13 +20,6 @@ impl Lists {
         if sorted % 3 != 0 || u64::from(sorted) * 4 > geo.sorted.size() {
             return Err(err("invalid committed terrain draw length"));
         }
-        let actors = geo
-            .parts
-            .iter()
-            .cloned()
-            .zip(r.steady.cast.ranges.iter().cloned())
-            .filter(|(mesh, group)| !mesh.is_empty() && !group.is_empty())
-            .collect();
         let mut instances:Vec<Batch> = geo.instances.submitted().collect();
         let mut models=Vec::new();
         let mut indirect=[(0,0);2];
@@ -40,7 +32,6 @@ impl Lists {
         models.extend(geo.visuals.iter().flat_map(|v|v.submitted()));
         Ok(Self {
             sorted,
-            actors,
             instances,
             models,
             indirect,
@@ -58,7 +49,7 @@ impl Lists {
                 "instances":instances-patches+commands,"sourceRanges":rows.len(),"indirect":commands})
         };
         json!({"static":{"calls":1,"indexedTriangles":self.sorted/3,"instances":1},
-            "actor":describe(&self.actors,(0,0)),"prototype":describe(&self.instances,self.indirect[1]),"visual":describe(&self.models,self.indirect[0])})
+            "prototype":describe(&self.instances,self.indirect[1]),"visual":describe(&self.models,self.indirect[0])})
     }
     pub fn submissions(&self) -> Value {
         const LIMIT: usize = 8192;
@@ -80,7 +71,6 @@ impl Lists {
         };
         group("static", &[(0..self.sorted, 0..1)]);
         group("prototype", &self.instances);
-        group("actor", &self.actors);
         group("visual", &self.models);
         json!({"count":total,"omitted":total-rows.len(),"rows":rows})
     }
@@ -90,7 +80,6 @@ impl Lists {
 /// instance IDs are the same ones used by the forward pass.
 struct Lines {
     sorted: Option<Buffer>,
-    actors: Option<Buffer>,
     instances: Option<Buffer>,
     models: Option<Buffer>,
 }
@@ -139,7 +128,6 @@ impl Lines {
                 .unwrap_or_default()
         };
         let sorted = generate(&s.sorted, batches.sorted)?;
-        let actors = generate(&s.rig_indices, end(&batches.actors))?;
         let instances = generate(&s.source, end(&batches.instances))?;
         let models = match &s.visuals {
             Some(scene) if !batches.models.is_empty() => {
@@ -150,7 +138,6 @@ impl Lines {
         r.queue.submit([e.finish()]);
         Ok(Self {
             sorted,
-            actors,
             instances,
             models,
         })
@@ -166,7 +153,6 @@ enum Step {
 }
 struct Stages {
     step: Step,
-    actors: Option<RenderPipeline>,
     scenery: RenderPipeline,
     models: Option<RenderPipeline>,
 }
@@ -181,7 +167,6 @@ impl Stages {
         let build = |vertex| raster(d, m, vertex, Some(fragment), &[format], z);
         Self {
             step,
-            actors: (!lists.actors.is_empty()).then(|| build("character")),
             scenery: build("scenery"),
             models: (!lists.models.is_empty()).then(|| build("visual")),
         }
@@ -269,10 +254,6 @@ impl Stages {
             std::slice::from_ref(frame),
         );
         let fixed = self.bind(r, &self.scenery, &u, None, depth, cost);
-        let actors = self
-            .actors
-            .as_ref()
-            .map(|p| self.bind(r, p, &u, Some((7, &geo.poses)), depth, cost));
         let models = self
             .models
             .as_ref()
@@ -299,18 +280,6 @@ impl Stages {
                 );
             }
         };
-        if let Some((program, binding)) = self.actors.as_ref().zip(actors.as_ref()) {
-            pass.set_pipeline(program);
-            pass.set_bind_group(0, binding, &[]);
-            pass.set_vertex_buffer(0, geo.rig_vertices.slice(..));
-            use_batch(
-                &mut pass,
-                lines
-                    .and_then(|v| v.actors.as_ref())
-                    .unwrap_or(&geo.rig_indices),
-                &lists.actors,
-            );
-        }
         pass.set_pipeline(&self.scenery);
         pass.set_bind_group(0, &fixed, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));

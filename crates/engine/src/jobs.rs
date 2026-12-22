@@ -31,7 +31,7 @@ fn plan(db:&Db,rev:&str)->Result<Value>{
     let settings=json!({"engine":crate::VERSION,"api":world::ENGINE_API,"tree":world::fingerprint(&p),
         "module":world::digest(&code),"client":frontend(&web),"sources":sources,"target":"webgpu","wire":pack::WIRE_FORMAT});
     Ok(json!({"revision":rev,"inputs":settings,"fingerprint":world::fingerprint(&settings),"sourceBytes":bytes,
-        "counts":p.counts(),"deliverable":rights.is_none(),"rightsError":rights,
+        "entities":p.scene.entities.len(),"deliverable":rights.is_none(),"rightsError":rights,
         "target":budgets.target.as_str(),"budgets":budgets,"webPortabilityWarnings":budgets.web_portability_warnings_for_project(&p),
         "limits":{"standardStartup":8_000_000,"compactStartup":6_000_000}}))
 }

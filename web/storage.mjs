@@ -54,8 +54,8 @@ export class Saves {
   commit(name,data){
     if(!validSlot(name))throw Error('Invalid save slot name')
     const previous=this.open(name)
-    const {tick,record,selection,camera,nextId,interface:ui}=data
-    const item={schema:1,game:this.game,build:this.build,tick,record,selection,camera,nextId,interface:ui}
+    const {tick,record,camera,nextId,interface:ui}=data
+    const item={schema:1,game:this.game,build:this.build,tick,record,camera,nextId,interface:ui}
     if(!this.usable(item))throw Error('This recording does not match the game')
     let generation=0,index
     try{

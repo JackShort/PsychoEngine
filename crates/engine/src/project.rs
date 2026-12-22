@@ -130,15 +130,6 @@ pub(crate) fn cook_scope(p:&Project,root:&Path,dir:&Path)->Result<()>{
     let mut cooked=art::props::cook_with_surfaces(p,&meshes,visuals.models,
         Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string()))).map_err(anyhow::Error::msg)?;
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
-    for asset in p.assets.values().filter(|asset|asset.format=="actor"){
-        let data=crate::assets::bytes(root,asset)?;
-        let outfit=art::ensemble::Outfit::decode(&data).map_err(anyhow::Error::msg)?;
-        let kind=outfit.body.info.kind;
-        ensure!(matches!(kind.as_str(),"human"|"horse")&&!cooked.index.actors.contains(&kind),"invalid or duplicate actor binding {kind}");
-        ensure!(outfit.lod.iter().flat_map(|m|&m.verts).all(|v| v.finish[2]>=32&&cooked.index.materials.iter().any(|l|l.slot==u32::from(v.finish[2]-32))),"actor material is missing");
-        atomic(dir.join(format!("actors/{kind}.act")),data)?;
-        cooked.index.actors.push(kind);
-    }
     for (meta,geom) in cooked.index.pages.iter().zip(&cooked.pages){
         atomic(dir.join(format!("scenery/{}.mesh",meta.name)),geom)?;
     }
@@ -178,8 +169,8 @@ pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
         for b in sdk.behaviors.values(){c.scripts.insert(b.script.clone(),String::new());}
         for key in sdk.libraries.values(){c.scripts.insert(key.clone(),String::new());}
     }
-    for (name,kit) in &mut c.kits{
-        *kit=if name=="battle.companies"{json!({"parameters":p.battle_settings().map_err(anyhow::Error::msg)?})}else{Value::Null}
+    for kit in c.kits.values_mut(){
+        *kit=Value::Null;
     }
     c.assets.retain(|k,_|!crate::assets::users(p,k).is_empty());
     let poses=world::plugins::simulation::bones::required(p);
@@ -193,9 +184,8 @@ pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
                 if let Some(info)=asset.settings.get(kind){meta[kind]=info.clone()}
             }
             meta
-        }else if poses && asset.format=="actor"{serde_json::json!({"actor":asset.settings["actor"]})}
         // The player builds its light profile texture from the raster.
-        else if asset.format=="profile"{serde_json::json!({"profile":asset.settings["profile"]})}
+        }else if asset.format=="profile"{serde_json::json!({"profile":asset.settings["profile"]})}
         else if let Some(m)=asset.settings.get("motion"){serde_json::json!({"motion":m})}else{Value::Null};
         if let Some(data)=binding{asset.settings[world::plugins::simulation::bones::asset::FIELD]=data;}
         for(key,value) in live{asset.settings[key]=value;}
@@ -210,7 +200,7 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     let c=strip_world(p,root)?;
     atomic(dir.join("world.json"),serde_json::to_vec(&c)?)?;
     atomic(dir.join("orders.psbc"),&bytes)?;
-    Ok(json!({"world":world::fingerprint(&c),"module":world::digest(&bytes),"counts":p.counts()}))
+    Ok(json!({"world":world::fingerprint(&c),"module":world::digest(&bytes),"entities":p.scene.entities.len()}))
 }
 pub fn play(p:&Project,code:&[u8],route:&Value)->Result<Value>{
     let seat=route["seat"].as_u64().unwrap_or(255).try_into()?;
@@ -236,11 +226,7 @@ pub fn play(p:&Project,code:&[u8],route:&Value)->Result<Value>{
               "winner"=>json!(run.state.result.as_ref().and_then(|r|r.winner)),
               "reason"=>json!(run.receipts.last().map(|r|&r.reason)),
               "accepted"=>json!(run.receipts.last().map(|r|r.accepted)),
-              "atLeastPairs"=>json!(run.state.encounters.count_ones()),
-              "uniqueMembers"=>json!(run.state.units.len()),
               "objective"=>json!(run.state.result.as_ref().map(|r|&r.reason)),
-              "completed"=>json!(run.state.walker.as_ref().map(|w|&w.completed)),
-              "inventory"=>json!(run.state.walker.as_ref().map(|w|&w.inventory)),
               "digest"=>json!(run.state.digest()),
               "eventCount"=>json!(run.events.len()),
               "level"=>json!(run.active_level().map(|v|&v.id)),
@@ -254,7 +240,7 @@ pub fn play(p:&Project,code:&[u8],route:&Value)->Result<Value>{
               k if k.starts_with("events/")=>json!(run.events.iter().filter(|e|e.kind==&k[7..]).count()),
               _=>bail!("unknown assertion {k}")
             };
-            let pass=if k=="atLeastPairs"{value.as_u64()>=expected.as_u64()}else{&value==expected};
+            let pass=&value==expected;
             checks.push(json!({"assert":k,"expected":expected,"observed":value,"pass":pass}))
         }
     }
@@ -272,68 +258,25 @@ pub fn validate(p:&Project)->Result<()>{
     if !plugin_issues.is_empty(){
         return crate::error::fault("validation_failed","Fix the plugin configuration and retry",json!({"issues":plugin_issues}))
     }
-    if p.game.play.is_none()&&p.game.armies.is_empty()&&p.counts().players==0{
-        crate::native_extensions::validate(p)?;
-        crate::packages::cook::validate_documents(p)?;
-        p.validate().map_err(anyhow::Error::msg)?;
-        crate::kit::validate(p)?;
-        world::cook_rules(&crate::kit::program(p)?).map_err(anyhow::Error::msg)?;
-    }else{compile(p)?;}
+    ensure!(p.game.play.is_some(),"game.play is required");
+    compile(p)?;
     Ok(())
 }
 pub fn template(name:&str)->Result<Project>{
-    if name=="blank"{
-        let mut p:Project=serde_json::from_value(json!({
-            "game":{"schema":world::ENGINE_API,"id":"blank","name":"Untitled","scene":"main","seed":1,
-                "tickLimit":world::MAX_TICKS,"armies":[],"rules":"game",
-                "play":{"sdk":{"version":1},"state":{},"controls":{"move":false}},"environment":{"vegetation":0.0},"terrain":{}},
-            "scene":{"schema":world::ENGINE_API,"scene":"main","entities":[
-                {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,8,16]},"Camera":{"target":[0,1,0],"fov":52}}}
-            ]}
-        }))?;
-        p.scripts.insert("game".into(),include_str!("../../../examples/programs/default.psy").into());
-        p.ui=json!({"version":1,"fonts":{"numbers":"builtin:mono"},"initial":{"saved":false},
-            "hotKeys":{"Escape":"back","Back":"back"},
-            "jsx":concat!(include_str!("../../../examples/programs/lib/play.jsx"),"\n",include_str!("../../../examples/programs/default.jsx")),
-            "css":include_str!("../../../examples/programs/lib/play.css")});
-        validate(&p)?;
-        return Ok(p)
-    }
-    let mut p=world::fixtures::example();
-    match name{
-        "four-banners"=>{},
-        "duel"=>{
-            p.game.id="duel".into();p.game.name="The Meeting".into();p.game.armies.truncate(2);
-            p.game.description="A meeting in the meadow".into();
-            p.scene.entities.retain(|e|matches!(e.id.as_str(),"oak_watch"|"sun_watch")||e.components.camera.is_some());
-            for e in &mut p.scene.entities{
-                if let Some(f)=e.components.formation.as_mut(){
-                    let z=if f.owner=="oak"{1}else{-1};
-                    e.components.transform=world::Transform::at(0.,0.,z as f32*15.);
-                    f.facing=[0,-z];
-                }
-            }
-            p.routes.clear();
-            p.routes.insert("meeting".into(),json!({"id":"meeting","seat":255,"ticks":36000,"expect":{"ends":true,"uniqueMembers":24}}));
-            p.kits.get_mut("battle.companies").unwrap()["fixtures"]=json!(["meeting"]);
-        }
-        _=>bail!("templates are blank, duel and four-banners")
-    }
-    // Expand project-authored JSX and styles into editable project files.
-    // A template has no rights to the reference game's acquired asset files.
-    let mut ui:Value=serde_json::from_str(include_str!("../../../examples/programs/four-banners.ui/config.json"))?;
-    ui["jsx"]=Value::String(concat!(include_str!("../../../examples/programs/lib/play.jsx"),"\n",
-        include_str!("../../../examples/programs/four-banners.ui/game.jsx")).into());
-    ui["css"]=Value::String(concat!(include_str!("../../../examples/programs/lib/play.css"),"\n",
-        include_str!("../../../examples/programs/four-banners.ui/game.css")).into());
-    ui["fonts"]=json!({"numbers":"builtin:mono"});
-    ui["images"]=json!({});
-    ui["presentation"]["audio"]=json!({"cues":{"choose":{"preset":"beep","bus":"ui"},"confirm":{"preset":"ping","bus":"ui"}}});
-    if name=="duel"{
-        ui["initial"]=json!({"saved":false});
-        ui["presentation"].as_object_mut().unwrap().remove("workload");
-    }
-    p.ui=ui;
+    ensure!(name=="blank","only the blank template is supported");
+    let mut p:Project=serde_json::from_value(json!({
+        "game":{"schema":world::ENGINE_API,"id":"blank","name":"Untitled","scene":"main","seed":1,
+            "tickLimit":world::MAX_TICKS,"rules":"game",
+            "play":{"sdk":{"version":1},"state":{},"controls":{"move":false}},"environment":{"vegetation":0.0},"terrain":{}},
+        "scene":{"schema":world::ENGINE_API,"scene":"main","entities":[
+            {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,8,16]},"Camera":{"target":[0,1,0],"fov":52}}}
+        ]}
+    }))?;
+    p.scripts.insert("game".into(),include_str!("../../../examples/programs/default.psy").into());
+    p.ui=json!({"version":1,"fonts":{"numbers":"builtin:mono"},"initial":{"saved":false},
+        "hotKeys":{"Escape":"back","Back":"back"},
+        "jsx":concat!(include_str!("../../../examples/programs/lib/play.jsx"),"\n",include_str!("../../../examples/programs/default.jsx")),
+        "css":include_str!("../../../examples/programs/lib/play.css")});
     validate(&p)?;
     Ok(p)
 }
@@ -342,7 +285,7 @@ mod template_tests {
     use super::*;
     #[test]
     fn starting_projects_do_not_depend_on_another_projects_asset_grants() -> Result<()> {
-        for id in ["blank", "duel", "four-banners"] {
+        for id in ["blank"] {
             let p=template(id)?;
             assert!(p.assets.is_empty());
             assert!(p.ui["fonts"].as_object().unwrap().values().all(|v|v=="builtin:mono"));

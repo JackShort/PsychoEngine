@@ -415,7 +415,7 @@ def check(delivery, project, proof):
                 for part in records[name]["settings"]["parts"]:
                     require(part.get("slot") in layers, "unknown prototype material")
                     stats["prototypeParts"] += 1
-        for tag in scene["actors"]:
+        for tag in scene.get("actors", []):
             require(actors.get(tag)==get(prefix+"actors/"+tag+".act"), "actor payload changed")
             actor(actors[tag],tag,layers,stats)
             stats["actors"] += 1

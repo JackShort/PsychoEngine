@@ -164,10 +164,8 @@ pub struct Manifest{
  #[serde(default,skip_serializing_if="crate::visual::Catalog::is_empty")]pub visuals:crate::visual::Catalog,
  #[serde(default)]pub prototypes:Vec<Prototype>,
  #[serde(default,skip_serializing_if="Vec::is_empty")]pub prototype_hierarchy:Vec<crate::refinement::Group>,
- #[serde(default)]pub actors:Vec<String>,
  #[serde(default)]pub materials:Vec<crate::material::Layer>,
  pub proxies:Vec<BoxProxy>,pub lights:Vec<Radiance>,
- #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub switches:BTreeMap<usize,String>,
  pub labels:BTreeMap<u32,String>,
  /// Shapes of the traced triangle trees. Older packages have none and
  /// the player builds them at load.

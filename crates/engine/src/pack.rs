@@ -246,7 +246,7 @@ pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
       if !e.file_type()?.is_file()||!["mjs","svg","woff2","css","txt"].contains(&name.rsplit('.').next().unwrap_or("")){continue}
       files.insert(name,fs::read(e.path())?);
    }
-   for name in ["index.html","journey.html","arcade.html","platform.html"]{files.insert(name.into(),fs::read(web.join(name))?);}
+   for name in ["arcade.html","platform.html"]{files.insert(name.into(),fs::read(web.join(name))?);}
    ensure!(files.contains_key(NOTICES),"missing web/{NOTICES}");
    Ok(files)
 }
@@ -270,28 +270,23 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let mut reuse=reuse::Reuse::default();
    let mut crowded=None;
    reuse.previous=if options.active(){None}else{previous};
-   let scripted=p.game.play.is_some();
-   let journey=p.game.armies.is_empty()&&!scripted;
    let portable=!p.ui.is_null();
    let planar=p.ui["plane"].is_object();
-   let template=String::from_utf8(files.remove(if portable{"platform.html"}else if scripted{"arcade.html"}else if journey{"journey.html"}else{"index.html"}).context("missing HTML template")?)?;
+   let template=String::from_utf8(files.remove(if portable{"platform.html"}else{"arcade.html"}).context("missing HTML template")?)?;
    check_notices(files.get(NOTICES).with_context(||format!("missing web/{NOTICES}"))?)?;
    check_notice_link(&template,"{{APP}}",true)?;
-   for file in ["journey.html","arcade.html","platform.html","index.html"]{files.remove(file);}
-   if scripted&&!portable{
-       for file in ["panels.mjs","controls.mjs","marks.mjs","overlay.mjs","sound.mjs","journey.css","journey.mjs"]{files.remove(file);}
-       for (file,name) in [("arcade.css","style.css"),("arcade.mjs","main.mjs")]{
-           files.insert(name.into(),files.get(file).context("missing game player")?.clone());
-           files.remove(file);
-       }
-   }else if !portable{
-       for file in ["arcade.mjs","arcade.css","audio.mjs","input.mjs","dom-input.mjs","hud.mjs"]{files.remove(file);}
-   }
+   for file in ["arcade.html","platform.html"]{files.remove(file);}
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"camera.mjs"|"support.mjs"|"xr.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"support.mjs"|"xr.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
-   }else{files.remove("platform.mjs");files.remove("resolution.mjs");files.remove("xr.mjs");}
+   }else{
+       for (file,name) in [("arcade.css","style.css"),("arcade.mjs","main.mjs")]{
+           let bytes=files.remove(file).context("missing game player")?;
+           files.insert(name.into(),bytes);
+       }
+       for file in ["platform.mjs","resolution.mjs","xr.mjs"]{files.remove(file);}
+   }
    let audio=crate::audio::linked(p, &crate::audio::effective(p))?;
    // Under graphMix.spatial the stream also plays positional clips.
    if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true))&&!audio["graphMix"]["spatial"].is_object(){
@@ -301,13 +296,6 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    if audio["graphs"].as_object().is_none_or(|m|m.is_empty()){
        files.remove("audio-graphs.mjs");
    }
-   if journey&&!portable{
-       for file in ["panels.mjs","controls.mjs","marks.mjs","overlay.mjs"]{files.remove(file);}
-       for (name,desired) in [("journey.mjs","main.mjs"),("journey.css","style.css")]{
-           let bytes=files.remove(name).context("missing journey runtime")?;
-           files.insert(desired.into(),bytes);
-       }
-   }else{files.remove("journey.mjs");files.remove("journey.css");}
    let temp=std::env::temp_dir().join(format!("cook-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
    fs::create_dir(&temp)?;
    let _guard=Staging(temp.clone());
@@ -325,10 +313,6 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
       if temp.join(name).is_file(){files.insert(name.into(),fs::read(temp.join(name))?);}
    }
    let index:art::scene::Manifest=super::project::json_file(temp.join("scenery.json"))?;
-   for kind in &index.actors{
-      let name=format!("actors/{kind}.act");
-      files.insert(name.clone(),fs::read(local(&temp,&name)?)?);
-   }
    if !index.materials.is_empty(){
       files.insert("materials/coarse.mat".into(),fs::read(temp.join("materials/coarse.mat"))?);
       for layer in &index.materials{for name in layer.streamed_files(){
@@ -373,7 +357,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let mut catalog=BTreeMap::new();let mut initial_bytes=0;let mut deferred_bytes=0;let mut savings=0;let mut direct_savings=0;let mut compressed_only_files=0u64;
    for (name,data) in &files{
       let relative=format!("{folder}/{name}");
-      let startup=name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("actors/")||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
+      let startup=name!=NOTICES&&name!="background.sky"&&!(planar&&(name=="scenery.json"||name=="world.sky"||name.starts_with("scenery/")||name.starts_with("materials/")))&&(!name.starts_with("scenery/")||name=="scenery/foundation.mesh")&&(!name.starts_with("materials/")||name=="materials/coarse.mat")&&!name.starts_with("audio/")&&!name.starts_with("levels/")&&!name.starts_with("stream/");
       let item=if options.active(){
           emit_with_options(dest,&relative,data,startup,options)?
       }else{
@@ -397,7 +381,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    initial_bytes+=compressed.len()as u64;
    let entry=json!({"path":"index.html","bytes":initial.len(),"transfer":compressed.len(),"gzipSha256":sha(&compressed),"sha256":sha(initial),"type":mime("index.html")});
    let mut manifest=json!({"kind":"local-webgpu","schema":1,"wire":WIRE_FORMAT,"build":id,"project":p.game.id,"version":crate::VERSION,
-       "renderer":if planar{"planar"}else{"spatial"},"entry":entry,"files":catalog,"presentation":p.ui["presentation"],"counts":scene["counts"],"gameplay":scene["module"],"scene":scene["world"]});
+       "renderer":if planar{"planar"}else{"spatial"},"entry":entry,"files":catalog,"presentation":p.ui["presentation"],"entities":scene["entities"],"gameplay":scene["module"],"scene":scene["world"]});
    // The players hold cue, music and ambient files to the limits checked here.
    if audio["files"].as_array().is_some_and(|f|!f.is_empty()){manifest["audioLimits"]=audio["limits"].clone();}
    let data=serde_json::to_vec(&manifest)?;
@@ -410,7 +394,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    emit_with_options(dest,"index.html",initial,true,discovery_opts)?;
    verify(dest)?;
    let mut out=json!({"build":id,"reuse":reuse.summary(),"initialGzipBytes":initial_bytes,"deferredGzipBytes":deferred_bytes,"files":files.len()+3,
-       "initialTransferBytes":preferred,"initialDirectBytes":initial_bytes-direct_savings,"standardTarget":preferred<=8_000_000,"compactTarget":preferred<=6_000_000,"audio":audio,"counts":scene["counts"],"scene":scene["world"],"entry":"index.html"});
+       "initialTransferBytes":preferred,"initialDirectBytes":initial_bytes-direct_savings,"standardTarget":preferred<=8_000_000,"compactTarget":preferred<=6_000_000,"audio":audio,"entities":scene["entities"],"scene":scene["world"],"entry":"index.html"});
    if options.active(){
        out["compressedOnlyFiles"]=json!(compressed_only_files);
        if let Some(limit)=options.max_file_bytes{out["maxFileBytes"]=json!(limit);}
@@ -610,7 +594,7 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
            ensure!(if direct{br["direct"]==1}else{br.get("direct").is_none()},"invalid direct transfer: {name}");
        }
    }
-   let mut proof=json!({"build":manifest["build"],"verified":entries.len()+3,"manifestSha256":sha(&bytes),"counts":manifest["counts"]});
+   let mut proof=json!({"build":manifest["build"],"verified":entries.len()+3,"manifestSha256":sha(&bytes)});
    if hosted.is_some(){
        proof["hosted"]=json!({"verifiedFiles":layout.files,"largestFileBytes":layout.largest,
            "omittedGzip":layout.omitted_gzip,"compressedOnlyFiles":layout.compressed_only,
@@ -737,10 +721,10 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     #[derive(serde::Deserialize)]
     struct WorldHeader { game: Value }
     let WorldHeader {game}=super::project::cooked_world(&local(dir,&app)?)?;
-    if sealed["files"].get("interface.pui").is_none(){
-        ensure!(game["play"].is_null()&&game["armies"].as_array().is_none_or(|a|a.is_empty()),
-            "a native export needs a game with an engine interface, or a single-character journey. The arcade and battle page shells exist only in the browser");
-    }
+    ensure!(
+        sealed["files"].get("interface.pui").is_some(),
+        "a native export needs a game with an engine interface. The arcade page shell exists only in the browser"
+    );
     let id=crate::error::id(sealed["project"].as_str().context("missing project ID")?)?.to_string();
     let target=player.target;
     let executable=target.executable(&id);
@@ -785,7 +769,7 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     }
     let mut manifest=json!({"kind":"local-native","schema":1,"source":sha(&fs::read(local(dir,"manifest.json")?)?),"files":files});
     if icon.is_some(){manifest["icon"]=json!(NATIVE_ICON)}
-    for key in ["build","project","version","renderer","presentation","counts","gameplay","scene"]{manifest[key]=sealed[key].clone()}
+    for key in ["build","project","version","renderer","presentation","entities","gameplay","scene"]{manifest[key]=sealed[key].clone()}
     let text=serde_json::to_vec_pretty(&manifest)?;
     fs::write(content.join("manifest.json"),&text)?;
     let name=game["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
@@ -865,10 +849,8 @@ mod tests {
     #[test]
     fn notice_links_match_the_sealed_manifest()->Result<()>{
         for html in [
-            include_str!("../../../web/index.html"),
             include_str!("../../../web/platform.html"),
             include_str!("../../../web/arcade.html"),
-            include_str!("../../../web/journey.html"),
         ]{
             check_notice_link(html,"{{APP}}",true)?;
             assert!(check_notice_link(html,"{{APP}}",false).is_err());

@@ -68,7 +68,7 @@ fn edit(db:&Db,s:&Session,a:&Value,v:f32)->Result<Value>{
     let result=db.edit(&a,"scene.patch",&json!({"base":a.head,"key":"edits"}),|p|{
         p.game.environment.fog=1.3;
         p.scene.entities[0].name="New".into();
-        p.routes.remove("own-order");
+        p.routes.insert("probe".into(),json!({"id":"probe","ticks":10}));
         Ok(json!({}))
     })?;
     let rev=result.text("revision")?;
@@ -130,16 +130,17 @@ fn edit(db:&Db,s:&Session,a:&Value,v:f32)->Result<Value>{
             _=>anyhow::bail!("unexpected call")
         }
     });
+    let expected_entities=read(&db.sql,&s.head)?.scene.entities.len();
     let script=json!({"session":s.id,"requestKey":"test","source":r#"
         const change = await call("scene.patch", {base:ctx.revision, requestKey:ctx.task+"/fog",
             ops:[{op:"game.set", field:"environment.fog", value:1.8}]})
-        const groups = await call("scene.query", {owner:"oak", limit: 10})
-        return { revision:change.revision, groups:groups.rows.map(e=>e.name), first:ctx.revision }
+        const entities = await call("scene.query", {limit: 10})
+        return { revision:change.revision, entities:entities.rows.map(e=>e.name), first:ctx.revision }
     "#});
     let first=crate::program::execute(&db,&s,&script,invoke.clone());
     assert!(first.is_err());assert_eq!(seen.load(Ordering::Relaxed),2,"{first:?}");
     let again=crate::program::execute(&db,&s,&script,invoke.clone())?;
-    assert_eq!(again["result"]["groups"].as_array().unwrap().len(),6);
+    assert_eq!(again["result"]["entities"].as_array().unwrap().len(),expected_entities);
     assert_eq!(again["result"]["first"],s.head);
     assert_eq!(again["result"]["revision"],head(&db.sql,"main")?);
     assert_eq!(again,crate::program::execute(&db,&s,&script,invoke)?);

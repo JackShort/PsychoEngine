@@ -9,7 +9,6 @@ pub(crate) struct Barrier {
     poses: Map<String, crate::arcade::Presentation>,
     previous: Map<String, crate::arcade::Presentation>,
     joint_layers: crate::visual::joints::History,
-    ensemble: crate::visual::ensemble::Tracks,
     weather: crate::climate::Weather,
     sounds: crate::audio::Transport,
     storage: Storage,
@@ -50,7 +49,6 @@ impl Barrier {
             poses: std::mem::take(&mut game.poses),
             previous: std::mem::take(&mut game.previous),
             joint_layers: std::mem::take(&mut game.joint_layers),
-            ensemble: std::mem::take(&mut game.ensemble),
             storage: std::mem::take(&mut game.extensions),
         })
     }
@@ -63,7 +61,6 @@ impl Barrier {
         game.poses = self.poses;
         game.previous = self.previous;
         game.joint_layers = self.joint_layers;
-        game.ensemble = self.ensemble;
     }
     pub(crate) fn atmosphere<'a>(
         &'a self,
@@ -86,7 +83,7 @@ impl Barrier {
                 tick,
                 locks: None,
                 seed: self.seed,
-                poses: &self.poses, previous:&self.previous, pose_tick:tick, joint_layers:&self.joint_layers, ensemble:&self.ensemble,
+                poses: &self.poses, previous:&self.previous, pose_tick:tick, joint_layers:&self.joint_layers,
                 weather: &self.weather,
                 sounds: &self.sounds,
             },
@@ -114,7 +111,7 @@ impl Barrier {
             physics,
             tick,
             locks: None,
-            poses: &self.poses, previous:&self.previous, pose_tick:tick, joint_layers:&self.joint_layers, ensemble:&self.ensemble,
+            poses: &self.poses, previous:&self.previous, pose_tick:tick, joint_layers:&self.joint_layers,
             weather: &self.weather,
             sounds: &self.sounds,
             seed: self.seed,

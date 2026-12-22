@@ -161,19 +161,13 @@ impl Source {
         })
     }
     pub fn run(&self, seed: u32) -> Result<Run> {
-        let seat = if self.project.game.armies.is_empty() {
-            0
-        } else {
-            world::PLAYER_NONE
-        };
-        project::run(&self.project, &self.code, seed, seat)
+        project::run(&self.project, &self.code, seed, 0)
     }
 }
 impl Config {
     pub fn create(db: &Db, s: &Session, a: &Value, source: &Source) -> Result<Self> {
         let seed = a.int("seed", source.project.game.seed)?;
         let run = source.run(seed)?;
-        let battle = run.state.sides > 0;
         let mode: ReplicationMode = a
             .get("mode")
             .cloned()
@@ -182,21 +176,8 @@ impl Config {
             .context("mode must be \"lockstep\" or \"projected\"")?
             .unwrap_or(ReplicationMode::Lockstep);
         let explicit_compact = a.flag("compactInputs");
-        let mut seats: Vec<Seat> = if let Some(v) = a.get("seats") {
+        let seats: Vec<Seat> = if let Some(v) = a.get("seats") {
             serde_json::from_value(v.clone())?
-        } else if battle {
-            (0..run.state.sides)
-                .map(|n| Seat {
-                    entities: run
-                        .state
-                        .groups
-                        .iter()
-                        .filter(|g| g.owner as usize == n)
-                        .map(|g| g.id.clone())
-                        .collect(),
-                    ..Seat::default()
-                })
-                .collect()
         } else if let Some(play) = &source.project.game.play {
             // Share the checked authoring map with the player. The sealed
             // interface can override game.play.controls, and a movement
@@ -226,26 +207,6 @@ impl Config {
             vec![Seat::default()]
         };
         seat_count(seats.len())?;
-        if battle {
-            ensure!(seats.len() == run.state.sides, "use one seat per army");
-            for (idx, seat) in seats.iter_mut().enumerate() {
-                let ids = run
-                    .state
-                    .groups
-                    .iter()
-                    .filter(|g| g.owner as usize == idx)
-                    .map(|g| g.id.clone())
-                    .collect::<Vec<_>>();
-                ensure!(
-                    seat.entities.is_empty() || seat.entities == ids,
-                    "army ownership comes from the sealed build"
-                );
-                seat.entities = ids;
-            }
-        }
-        if run.state.walker.is_some() {
-            ensure!(seats.len() == 1, "the authored walker has one seat");
-        }
         let compact_inputs =
             validate_seats_with_mode(&seats, &run.state, mode, explicit_compact)?;
         let diagnostics: DiagnosticsMode = if let Some(v) = a.get("diagnostics") {
@@ -487,16 +448,6 @@ impl Interest {
                 }
             }
         }
-        for g in &state.groups {
-            add(&g.id, Actor::xz(g.center));
-        }
-        for (i, u) in state.units.iter().enumerate() {
-            let g = &state.groups[u.group];
-            add(&format!("{}-{:02}", g.id, i - g.first), Actor::xz(u.p));
-        }
-        if let Some(w) = &state.walker {
-            add("player", Actor::xz(w.p));
-        }
         out
     }
 }
@@ -507,13 +458,6 @@ pub(super) struct Actor {
     pub rotation: [f32; 4],
 }
 impl Actor {
-    pub fn xz(p: world::Pos) -> Self {
-        let [x, z] = p.xy();
-        Self {
-            at: [x, 0., z],
-            rotation: [0., 0., 0., 1.],
-        }
-    }
     pub fn blend(&self, to: &Self, t: f32) -> Self {
         let a = glam::Quat::from_array(self.rotation);
         let b = glam::Quat::from_array(to.rotation);
@@ -613,24 +557,7 @@ pub(super) fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     glam::Vec3::from_array(a).distance(b.into())
 }
 pub(super) fn pose(state: &State, id: &str) -> Option<Actor> {
-    if let Some(play) = &state.play {
-        return play.poses.get(id).map(Actor::from);
-    }
-    if id == "player"
-        && let Some(w) = &state.walker
-    {
-        return Some(Actor::xz(w.p));
-    }
-    if let Some(g) = state.groups.iter().find(|g| g.id == id) {
-        return Some(Actor::xz(g.center));
-    }
-    let (group, index) = id.rsplit_once('-')?;
-    let g = state.groups.iter().find(|g| g.id == group)?;
-    let n = index.parse::<usize>().ok()?;
-    if n >= g.count {
-        return None;
-    }
-    state.units.get(g.first + n).map(|u| Actor::xz(u.p))
+    state.play.as_ref()?.poses.get(id).map(Actor::from)
 }
 
 #[cfg(test)]

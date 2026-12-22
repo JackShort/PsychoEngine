@@ -16,7 +16,7 @@ const module=[
   "  manifest={renderer:planar?'planar':'spatial'}; source={game:{play:true}}",
   "  width=640;height=360;scale=1;base=new Uint8Array(4);mustRefresh=true;rebuildLevel=false",
   "  g={tick:()=>42,ended:()=>false,game_camera:()=>JSON.stringify(lens),events:()=>'[]',",
-  "     positions:()=>new Float32Array(),hud:()=>JSON.stringify({tick:42,play:{camera:lens}})}",
+  "     hud:()=>JSON.stringify({tick:42,play:{camera:lens}})}",
   "  renderer={draw(game,opts){calls.push(JSON.parse(opts));return true},matrix:()=>new Float32Array(16),",
   "      cpu:()=>[],frame_number:()=>calls.length}",
   "  CameraController=class{",
@@ -44,7 +44,7 @@ test('unarmed and menu views never construct an index',async()=>{
   const worker=await create('off')
   worker.setup(request)
   const first=await worker.frame()
-  assert.deepEqual(first.draw,{...request,scale:1,alpha:1,seconds:0.7,selected:[],cut:true,clearGi:false,live:true})
+  assert.deepEqual(first.draw,{...request,scale:1,alpha:1,seconds:0.7,cut:true,clearGi:false,live:true})
   assert.ok(!('cameraArm' in first.frame))
   assert.ok(!('listener' in first.state))
   const menu=await worker.frame({menu:true,time:1,camera:armed})

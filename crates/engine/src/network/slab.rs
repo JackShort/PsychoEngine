@@ -355,17 +355,6 @@ impl TickSlab {
         let mut live_ids: Vec<String> = Vec::new();
         if let Some(play) = &state.play {
             live_ids.extend(play.poses.keys().cloned());
-        } else {
-            for g in &state.groups {
-                live_ids.push(g.id.clone());
-            }
-            for (i, u) in state.units.iter().enumerate() {
-                let g = &state.groups[u.group];
-                live_ids.push(format!("{}-{:02}", g.id, i - g.first));
-            }
-            if state.walker.is_some() {
-                live_ids.push("player".into());
-            }
         }
         // Intern all live IDs + any referenced parent IDs in deterministic sorted order.
         live_ids.sort();

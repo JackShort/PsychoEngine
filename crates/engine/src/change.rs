@@ -7,7 +7,7 @@ use world::Project;
 
 fn normalized(p:&Project)->Result<Value>{
     let mut v=serde_json::to_value(p)?;
-    for (section,name,ord) in [("game","armies","seating"),("scene","entities","entityOrder")]{
+    for (section,name,ord) in [("scene","entities","entityOrder")]{
         let a=v[section][name].take();
         let mut map=Map::new();let mut order=Vec::new();
         for entry in a.as_array().context("expected an array of records")?{
@@ -45,7 +45,7 @@ fn project(mut v:Value)->Result<Project>{
             }
         }
     }
-    for (section,name,ord) in [("game","armies","seating"),("scene","entities","entityOrder")]{
+    for (section,name,ord) in [("scene","entities","entityOrder")]{
         let ids=v[section].as_object_mut().unwrap().remove(ord).context("order missing")?;
         let map=v[section][name].as_object_mut().context("records missing")?;
         let mut array=Vec::new();
@@ -81,7 +81,6 @@ pub fn invalidated(a:&Project,b:&Project)->Result<Value>{
         let path=row["path"].as_str().unwrap();
         if path.starts_with("/routes/"){affected.insert("test");continue}
         if path.starts_with("/game/environment/"){affected.extend(["landscape","light","history"]);}
-        if path.starts_with("/game/armies/"){affected.extend(["heraldry","hud"]);}
         if path.contains("/Light/")||path.ends_with("/Light"){affected.extend(["light","history"]);}
         else if path.starts_with("/scene/")||path.starts_with("/assets/"){affected.extend(["geometry","light","history"]);}
         if path=="/ui"||path.starts_with("/ui/"){affected.insert("interface");}

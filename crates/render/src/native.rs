@@ -227,8 +227,8 @@ impl Renderer {
                 Plan::new(Some(canvas), game, manifest_text.into(), compact, width, height, scale, Some(fixed_products), resolve, options.clone(), attempt),
             )
         })?;
-        let Level { base, human, horse, coarse } = level;
-        let source = Source { manifest, base, human, horse, coarse, ensemble: has_ensemble(game) };
+        let Level { base, coarse } = level;
+        let source = Source { manifest, base, coarse };
         Opening::new(plan, recipe, source, game.project.clone(), interface)
     }
     /// Create a windowless native renderer device and start compiling pipelines.
@@ -252,8 +252,8 @@ impl Renderer {
                 Plan::new(None, game, manifest_text.into(), compact, width, height, scale, Some(fixed_products), resolve, options.clone(), attempt),
             )
         })?;
-        let Level { base, human, horse, coarse } = level;
-        let source = Source { manifest, base, human, horse, coarse, ensemble: has_ensemble(game) };
+        let Level { base, coarse } = level;
+        let source = Source { manifest, base, coarse };
         Opening::new(plan, recipe, source, game.project.clone(), interface)
     }
     /// Open a headless renderer to completion, retrying backends and software
@@ -321,7 +321,7 @@ impl Renderer {
     ) -> JsResult<u32> {
         self.material_rows(slot, edge, data, offset)
     }
-    /// Stage a level package and wait for its validation scopes.
+    /// Stage a level package or full scene reload and wait for its validation scopes.
     pub fn prepare_level_now(
         &self,
         game: &Game,
@@ -331,36 +331,15 @@ impl Renderer {
         coarse: Vec<u8>,
         sky: Vec<u8>,
     ) -> JsResult<PreparedLevel> {
+        if id.is_empty() || (game.run.active_level().is_none() && id == game.project.scene.scene) {
+            return wait(
+                Some(&self.device),
+                self.prepare_scene(game, &manifest_text, &base, &coarse, &sky),
+            );
+        }
         wait(
             Some(&self.device),
             self.prepare_level(game, id, manifest_text, base, coarse, sky),
-        )
-    }
-    /// Stage a full scene reload (including ensemble actor bytes) while
-    /// keeping the device and compiled pipelines alive.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_level_with_actors_now(
-        &mut self,
-        game: &Game,
-        manifest_text: &str,
-        base: &[u8],
-        human: &[u8],
-        horse: &[u8],
-        coarse: Option<&[u8]>,
-        sky: Option<&[u8]>,
-    ) -> JsResult<PreparedLevel> {
-        let device = self.device.clone();
-        wait(
-            Some(&device),
-            self.prepare_level_with_actors(
-                game,
-                manifest_text,
-                base,
-                human,
-                horse,
-                coarse.unwrap_or(&[]),
-                sky.unwrap_or(&[]),
-            ),
         )
     }
     /// Synchronously replace material textures at the current game tick.
@@ -389,16 +368,13 @@ impl Renderer {
             self.replace_models(game, game.tick(), manifest_text.to_owned(), base.to_vec(), Vec::new()),
         )
     }
-    /// Synchronously replace the scene, including optional ensemble actors,
-    /// coarse materials and sky, at the current game tick.
-    #[allow(clippy::too_many_arguments)]
+    /// Synchronously replace the scene, including optional coarse materials and
+    /// sky, at the current game tick.
     pub fn replace_scene_now(
         &mut self,
         game: &Game,
         manifest_text: &str,
         base: &[u8],
-        human: &[u8],
-        horse: &[u8],
         coarse: Option<&[u8]>,
         sky: Option<&[u8]>,
     ) -> JsResult<String> {
@@ -410,8 +386,6 @@ impl Renderer {
                 game.tick(),
                 manifest_text,
                 base,
-                human,
-                horse,
                 coarse.unwrap_or(&[]),
                 sky.unwrap_or(&[]),
             ),
@@ -466,8 +440,6 @@ impl Renderer {
 #[derive(Clone)]
 pub struct Level {
     pub base: Vec<u8>,
-    pub human: Vec<u8>,
-    pub horse: Vec<u8>,
     /// The maps to start with.
     pub coarse: Option<Vec<u8>>,
 }
@@ -781,7 +753,6 @@ mod headless_tests {
         manifest.labels.insert(2001, "pillar".into());
 
         let mut project = world::fixtures::example();
-        project.game.armies.clear();
         project.game.requirements.clear();
         project.kits.clear();
         project.game.terrain = Some(world::Terrain::default());
@@ -868,8 +839,6 @@ mod headless_tests {
             None,
             Level {
                 base: base.clone(),
-                human: vec![],
-                horse: vec![],
                 coarse: None,
             },
         )
@@ -944,16 +913,16 @@ mod headless_tests {
 
         let scene_reply: Value = serde_json::from_str(
             &renderer
-                .replace_scene_now(&game, &manifest_text, &base, &[], &[], None, None)
+                .replace_scene_now(&game, &manifest_text, &base, None, None)
                 .expect("replace_scene_now"),
         )
         .unwrap();
         assert_eq!(scene_reply["modelGeneration"], 3);
 
-        // Full level preparation with actor bytes + commit_level keeps device alive.
+        // Full level preparation + commit_level keeps device alive.
         let prepared = renderer
-            .prepare_level_with_actors_now(&game, &manifest_text, &base, &[], &[], None, None)
-            .expect("prepare_level_with_actors_now");
+            .prepare_level_now(&game, String::new(), manifest_text.clone(), base.clone(), vec![], vec![])
+            .expect("prepare_level_now");
         renderer.commit_level(&game, prepared).expect("commit_level");
         renderer.request_capture();
         assert!(renderer.draw(&game, draw_opts).expect("draw after commit_level"));
@@ -979,8 +948,6 @@ mod headless_tests {
             None,
             Level {
                 base,
-                human: vec![],
-                horse: vec![],
                 coarse: None,
             },
         )

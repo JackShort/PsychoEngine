@@ -24,7 +24,7 @@ await fixture(async(page)=>{
     },{view,tick,count:Number(process.env.N||18),debug:Number(process.env.DEBUG||0)})
     results[name]=result
     const {report,samples}=result
-    console.log(name,report.cast.tiers,report.geometry.resident,Math.round(samples.slice(4).reduce((a,b)=>a+b,0)/(samples.length-4)),'ms',result.wasm)
+    console.log(name,report.geometry.resident,Math.round(samples.slice(4).reduce((a,b)=>a+b,0)/(samples.length-4)),'ms',result.wasm)
     await delay(75)
     await page.screenshot({path:dir+'/'+name+'.png'})
   }

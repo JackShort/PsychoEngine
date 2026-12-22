@@ -84,7 +84,7 @@ pub fn holds_skin(models: &art::visual::Catalog, project: &world::Project) -> bo
 impl Demand {
     pub fn new(project: &world::Project, fixed_products: bool) -> Result<Self, String> {
         let mut result = Self { fixed_products, ..Self::default() };
-        if let Some(play) = project.game.host() {
+        if let Some(play) = project.game.play.as_ref() {
             for (id, plugin) in &play.plugins {
                 let Some(graph) = plugin.manifest.gpu.as_ref() else { continue };
                 let choice = graph.select_product(fixed_products, play.plugin_inputs.get(id).map(|p| &p.buffers))?;

@@ -4422,7 +4422,6 @@ mod tests {
         manifest.visuals.slots.push(0);
 
         let mut project = world::fixtures::example();
-        project.game.armies.clear();
         project.game.play = Some(world::Play::default());
         project.game.terrain = Some(world::Terrain::default());
         project.kits.clear();
@@ -4786,6 +4785,13 @@ mod tests {
                     "Transform": {"translation": [0, 0, 0]},
                     "Visual": {"kind": "model", "asset": "panel"}
                 }
+            }, {
+                "id": "camera",
+                "name": "Camera",
+                "components": {
+                    "Transform": {"translation": [0, 2, 6]},
+                    "Camera": {"target": [0, 0, 0], "fov": 50}
+                }
             }]
         }))
         .unwrap();
@@ -4855,6 +4861,13 @@ mod tests {
                 "components": {
                     "Transform": {"translation": [0, 0, 0]},
                     "Visual": {"kind": "model", "asset": "plain_grid"}
+                }
+            }, {
+                "id": "camera",
+                "name": "Camera",
+                "components": {
+                    "Transform": {"translation": [0, 2, 6]},
+                    "Camera": {"target": [0, 0, 0], "fov": 50}
                 }
             }]
         }))

@@ -276,7 +276,7 @@ fn project_with_enemy(
     let mut project: crate::Project = serde_json::from_value(json!({
         "game": {
             "schema": 1, "scene": "stage", "id": "hitregions", "name": "Hit Regions",
-            "seed": 7, "tickLimit": 300, "armies": [], "rules": "logic",
+            "seed": 7, "tickLimit": 300, "rules": "logic",
             "environment": {}, "terrain": {"form": "void"},
             "play": play
         },

@@ -230,7 +230,7 @@ impl Survey {
                 omitted.insert(v.entity.into());
                 return Ok(());
             }
-            let reason = if v.anchor.controller.is_some() && p.game.host().is_some() {
+            let reason = if v.anchor.controller.is_some() && p.game.play.is_some() {
                 Some("driven")
             } else if v.visual.deformation.is_some() {
                 Some("deformed")

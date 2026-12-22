@@ -21,7 +21,8 @@ fn review(id: &str, old: &Snapshot, new: &Snapshot) -> Result<InputReview, Strin
     let prior = old
         .project
         .game
-        .host()
+        .play
+        .as_ref()
         .and_then(|h| h.plugin_inputs.get(id))
         .ok_or("expected an existing bound input")?;
     InputReview::between(

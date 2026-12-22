@@ -71,7 +71,7 @@ impl Service{
         let db=Db::open(&root,&self.actor)?;
         store::once(&db.sql,&self.actor,"project.create",a,|sql|{
             let rev=store::head(sql,"main")?;
-            Ok(json!({"project":root,"id":p.game.id,"revision":rev,"template":template,"counts":p.counts()}))
+            Ok(json!({"project":root,"id":p.game.id,"revision":rev,"template":template,"entities":p.scene.entities.len()}))
         })
     }
     fn open(&self,a:&Value)->Result<Value>{
@@ -153,7 +153,7 @@ impl Service{
             "gpu.validate"=>return serde_json::from_value::<world::graphics::Graph>(a["graph"].clone())?.report().map_err(anyhow::Error::msg),
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
                 "protocol":world::ENGINE_API,"commands":registry::all_commands().len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
-                "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"groups":world::MAX_GROUPS,"members":world::MAX_SOLDIERS,"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":crate::network::MAX_SEATS},
+                "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":crate::network::MAX_SEATS},
                 "externalAcquisition":self.allowed.iter().any(|c|c=="acquire"),"publishing":false})),
             "sdk.types"=>return Ok(json!({"schema":&*registry::DIGEST,"declarations":registry::types()})),
             "schema.describe"=>{
@@ -237,7 +237,7 @@ impl Service{
             "qa.playtest"=>runner::qa_playtest(&db,&s,&a),
             "profile.triage"=>runner::profile_triage(&db,&s,&a),
             _ if cmd.effect=="run"=>runner::mutate(&db,&s,op,&a),
-            _ if op.starts_with("run.")||matches!(op,"journey.inspect"|"physics.query"|"navigation.query"|"water.query"|"play.inspect"|"play.actors"|"play.bindings"|"play.why")||op.starts_with("battle.")&&cmd.effect=="read"||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
+            _ if op.starts_with("run.")||matches!(op,"physics.query"|"navigation.query"|"water.query"|"play.inspect"|"play.actors"|"play.bindings"|"play.why")||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
             _ if matches!(cmd.effect,"edit"|"preview")=>{
                 db.edit(&s,op,&a,|p|match op{
                     "ui.set"=>crate::ui::set(p,&a),
@@ -249,7 +249,6 @@ impl Service{
                             g.report().map_err(anyhow::Error::msg)
                         }else{Ok(json!({"enabled":false}))}
                     },
-                    "battle.tune"=>crate::battle::tune(p,&a),
                     "kit.apply"|"kit.remove"=>crate::kit::edit(&db.root,p,op,&a),
                     "fab.import" if matches!(a.opt("kind"),Some("sky"|"audio"|"font"|"image"))=>crate::media::import(&db.root,p,&a),
                     "fab.import"=>crate::surfaces::import(&db.root,p,&a),
@@ -320,7 +319,7 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             Ok(json!({"revision":rev,"enabled":report.is_some(),"graph":p.game.gpu,"analysis":report}))
         },
         "project.inspect"=>Ok(json!({"game":p.game,"scene":p.scene.scene,"revision":rev,
-            "entities":p.scene.entities.len(),"counts":p.counts(),"tree":world::fingerprint(p),
+            "entities":p.scene.entities.len(),"tree":world::fingerprint(p),
             "scripts":p.scripts.keys().collect::<Vec<_>>(),"routes":p.routes.keys().collect::<Vec<_>>(),
             "recipes":p.scene.recipes.keys().collect::<Vec<_>>(),"assets":p.assets.keys().collect::<Vec<_>>(),
             "kits":p.kits.keys().collect::<Vec<_>>(),"prefabs":p.scene.prefabs.keys().collect::<Vec<_>>() })),
@@ -332,7 +331,7 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             if issues.is_empty(){
                 if let Err(e)=project::validate(p).and_then(|_|crate::plugins::deformation::validate(&db.root,p,None)){issues.push(json!({"rule":"project.compile","message":format!("{e:#}")}))}
             }
-            Ok(json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,"revision":rev,"counts":p.counts()}))
+            Ok(json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,"revision":rev,"entities":p.scene.entities.len()}))
         }
         "revision.diff"=>{
             let base=a.text("base")?;let before=store::read(&db.sql,base)?;

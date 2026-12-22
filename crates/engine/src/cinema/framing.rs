@@ -59,16 +59,13 @@ impl Binding {
             ensure!(
                 matches!(
                     socket.as_str(),
-                    "root" | "center" | "eyes" | "head" | "saddle" | "top"
+                    "root" | "center" | "top"
                 ),
                 "unknown anchor socket on {name}"
             );
         }
         if let Some(part) = &self.part {
-            ensure!(
-                matches!(part.as_str(), "full" | "rider" | "mount"),
-                "invalid part on {name}"
-            );
+            ensure!(part == "full", "invalid part on {name}");
         }
         for v in self
             .offset
@@ -236,109 +233,57 @@ impl Box3 {
 impl Shape {
     pub fn resolve(
         p: &Project,
-        state: &world::State,
-        subject: &Subject,
+        _state: &world::State,
+        _subject: &Subject,
         b: &Binding,
     ) -> Result<Self> {
         let mut tags = vec![];
-        let mut eye = None;
-        let mut saddle = None;
-        let mut source = "actor";
-        let part = b.part.as_deref().unwrap_or("full");
-        let (center, size) = match subject {
-            Subject::Unit(i) => {
-                let role = state.groups[state.units[*i].group].role;
-                let first = *i as u32 + 1;
-                if part != "mount" {
-                    tags.push(first);
-                }
-                if role == world::Role::Cavalry {
-                    if part != "rider" {
-                        tags.push(10000 + first);
-                    }
-                    saddle = Some(DVec3::new(0., 1.51, -0.121));
-                    eye = Some(DVec3::new(0., 2.22, 0.025));
-                    if part == "rider" {
-                        (DVec3::new(0., 1.78, -0.1), DVec3::new(1.3, 1.9, 1.3))
-                    } else if part == "mount" {
-                        (DVec3::new(0., 1.08, 0.), DVec3::new(1.25, 2.23, 3.2))
-                    } else {
-                        (DVec3::new(0., 1.33, 0.), DVec3::new(1.45, 2.77, 3.4))
-                    }
-                } else {
-                    eye = Some(DVec3::new(0., 1.64, 0.11));
-                    (DVec3::Y * 0.96, DVec3::new(1.3, 2., 1.3))
-                }
+        let mut source = "anchor";
+        let e = p.by_id(&b.entity).context("binding has no scene root")?;
+        let mut bounds = Box3::empty();
+        for (i, child) in p.scene.entities.iter().enumerate() {
+            let visible =
+                child.components.visual.is_some() || child.components.prop.is_some();
+            if child != e && !visible {
+                continue;
             }
-            Subject::Walker => {
-                tags.push(1);
-                eye = Some(DVec3::new(0., 1.64, 0.11));
-                (DVec3::Y * 0.96, DVec3::new(1.3, 2., 1.3))
-            }
-            Subject::Group(i) => {
-                let g = &state.groups[*i];
-                tags.push(40000 + *i as u32);
-                let mounted = g.role == world::Role::Cavalry;
-                source = "standard";
-                (
-                    DVec3::Y * if mounted { 2.9 } else { 1.98 },
-                    DVec3::new(2., 3.9, 2.),
-                )
-            }
-            _ => {
-                let e = p.by_id(&b.entity).context("binding has no scene root")?;
-                let mut bounds = Box3::empty();
-                source = "anchor";
-                for (i, child) in p.scene.entities.iter().enumerate() {
-                    let visible =
-                        child.components.visual.is_some() || child.components.prop.is_some();
-                    if child != e && !visible {
-                        continue;
+            let mut m = DMat4::IDENTITY;
+            let mut current = child;
+            for _ in 0..=32 {
+                if current.id == e.id {
+                    if visible {
+                        tags.push(2000 + i as u32);
                     }
-                    let mut m = DMat4::IDENTITY;
-                    let mut current = child;
-                    for _ in 0..=32 {
-                        if current.id == e.id {
-                            if visible {
-                                tags.push(2000 + i as u32);
-                            }
-                            if let Some((shape, label)) = Box3::entity(child) {
-                                source = label;
-                                for v in shape.points() {
-                                    bounds.add(m.transform_point3(v));
-                                }
-                            }
-                            break;
+                    if let Some((shape, label)) = Box3::entity(child) {
+                        source = label;
+                        for v in shape.points() {
+                            bounds.add(m.transform_point3(v));
                         }
-                        let c = &current.components;
-                        if c.driver.is_some() || c.body.is_some() {
-                            break;
-                        }
-                        let Some(parent) = current.parent.as_ref().and_then(|id| p.by_id(id))
-                        else {
-                            break;
-                        };
-                        let tr = &c.transform;
-                        m = DMat4::from_scale_rotation_translation(
-                            as_vec(tr.scale),
-                            as_q(tr.rotation),
-                            as_vec(tr.translation),
-                        ) * m;
-                        current = parent;
                     }
+                    break;
                 }
-                if bounds.lo.is_finite() {
-                    (bounds.center(), bounds.size().max(DVec3::splat(0.001)))
-                } else {
-                    (DVec3::ZERO, DVec3::ZERO)
+                let c = &current.components;
+                if c.driver.is_some() || c.body.is_some() {
+                    break;
                 }
+                let Some(parent) = current.parent.as_ref().and_then(|id| p.by_id(id))
+                else {
+                    break;
+                };
+                let tr = &c.transform;
+                m = DMat4::from_scale_rotation_translation(
+                    as_vec(tr.scale),
+                    as_q(tr.rotation),
+                    as_vec(tr.translation),
+                ) * m;
+                current = parent;
             }
+        }
+        let (center, size) = if bounds.lo.is_finite() {
+            (bounds.center(), bounds.size().max(DVec3::splat(0.001)))
+        } else {
+            (DVec3::ZERO, DVec3::ZERO)
         };
-        ensure!(
-            part == "full" || saddle.is_some(),
-            "{} is not a mounted subject",
-            b.entity
-        );
         let center = b.center.map(DVec3::from_array).unwrap_or(center);
         let size = b.size.map(DVec3::from_array).unwrap_or(size);
         if b.size.is_some() {
@@ -348,10 +293,6 @@ impl Shape {
         let anchor = match socket.as_str() {
             "center" => center,
             "top" => center + DVec3::Y * (size.y * 0.5),
-            "eyes" | "head" => {
-                eye.context("head socket requires a humanoid or a custom offset from root")?
-            }
-            "saddle" => saddle.context("saddle requires a mounted actor")?,
             _ => DVec3::ZERO,
         } + DVec3::from_array(b.offset);
         Ok(Self {

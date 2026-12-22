@@ -41,13 +41,6 @@ pub mod water;
 pub mod audio;
 pub use terrain::{Terrain,Landform,Water};
 pub mod navigation;
-mod crowd;
-mod trail;
-pub use trail::*;
-pub mod journey;
-pub use journey::*;
-pub mod battle;
-pub use battle::*;
 pub mod rules;
 pub mod sim;
 pub mod run;
@@ -111,8 +104,6 @@ pub fn parse_json_value<T: serde::de::DeserializeOwned>(value:&serde_json::Value
 pub type Result<T> = std::result::Result<T,String>;
 pub const ENGINE_API:u32=1;
 pub const HZ:u32=60;
-pub const MAX_SOLDIERS:usize=1_048_576;
-pub const MAX_GROUPS:usize=65_536;
 /// Default match length and inline work batch unit.
 pub const MAX_TICKS:u32=36_000;
 /// Maximum session horizon (~1.13 years at 60 Hz; backed by a 64-bit 48 kHz audio sample clock).
@@ -120,5 +111,3 @@ pub const MAX_PLAY_TICKS:u32=u32::MAX / 2;
 
 #[cfg(any(test,feature="compiler"))]
 pub mod fixtures;
-#[cfg(any(feature="verification",test))]
-pub mod verification;

@@ -561,7 +561,7 @@ mod tests {
         serde_json::from_value(json!({
             "game": {
                 "schema": 1, "id": "atlas_export", "name": "AtlasExport", "scene": "atlas_export",
-                "seed": 1, "tickLimit": 2000, "armies": [], "rules": "main",
+                "seed": 1, "tickLimit": 2000, "rules": "main",
                 "terrain": {"form": "flat", "water": "dry"}, "environment": {},
                 "play": {
                     "state": {},

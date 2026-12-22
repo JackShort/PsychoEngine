@@ -193,7 +193,7 @@ const TREK: &str = r#"return {step(f){
 fn project() -> Project {
     parse(json!({
         "game":{"schema":1,"id":"trek","name":"Trek","scene":"catalog","seed":1,"tickLimit":2000,
-            "armies":[],"rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
+            "rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
             "play":{"state":{},"physics":{"gravity":[0,0,0]},
                 "navigation":{"bounds":[-10,-8,10,8]},
                 "levels":{"version":1,"initial":"west","shared":["camera","hero"],"leadTicks":2,

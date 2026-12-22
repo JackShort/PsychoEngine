@@ -12,7 +12,7 @@ const errors=[]
 try{
  // The overview at 400 px tall usually needs only a prefetch. Keep the
  // nearest wall above its authored pixel budget to exercise substitution.
- const viewport=state.battle?{width:960,height:600}:{width:640,height:400}
+ const viewport={width:640,height:400}
  const page=await browser.newPage({viewport,serviceWorkers:'block'})
  page.on('pageerror',e=>errors.push(e.message))
  page.on('console',m=>{if(m.type()==='error')errors.push(m.text())})
@@ -38,22 +38,6 @@ try{
    await route.continue()
  })
  await page.goto(host.url)
- if(state.battle){
-   await page.waitForFunction(()=>document.body.dataset.phase==='menu')
-   let bounds
-   const deadline=performance.now()+5000
-   do{
-     bounds=await page.evaluate(async()=>{
-       const game=await import(document.querySelector('script[type=module]').src)
-       return game.inspect().ui?.semantics?.find(n=>n.id==='watch'&&n.interactive&&!n.disabled)?.bounds
-     })
-     if(!bounds)await delay(25)
-   }while(!bounds&&performance.now()<deadline)
-   assert(bounds,'No enabled observer control')
-   const {x,y,width,height}=bounds
-   await page.mouse.click(x+width/2,y+height/2)
-   await page.waitForFunction(()=>cuts.some(c=>c.selected>0),null,{timeout:6000})
- }
  await page.waitForFunction(()=>window.cuts.length>0||document.body.dataset.phase==='failure',null,{timeout:15000})
  await page.screenshot({path:path.join(out,'worker-parent.png')})
  await page.waitForFunction(()=>window.cuts.some(c=>c.resident>0&&!c.misses)||document.body.dataset.phase==='failure',null,{timeout:12000}).catch(()=>{})

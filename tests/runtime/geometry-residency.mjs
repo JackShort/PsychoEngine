@@ -38,8 +38,7 @@ export async function geometrySweep({page,view,entity,snap,overview,extra=false,
         residentBytes:s.residentPageBytes,geometryBufferBytes:s.geometryBufferBytes,
         cutBufferBytes:s.cutBufferBytes,rendererBytes:frame.memoryEstimate,wasmBytes:wasm.memory.buffer.byteLength,
         feedback:domains.map(d=>[d.domain,d.gpu.feedbackFrame,d.gpu.failed,d.gpu.skipped]),
-        subjects:details?s.clusters.filter(t=>t.tag===tag&&t.selected).length:undefined,
-        soldiers:frame.cast.soldiers,mounts:frame.cast.mounts,vehicles:frame.cast.vehicles
+        subjects:details?s.clusters.filter(t=>t.tag===tag&&t.selected).length:undefined
       }
       rows.push(row)
       return row

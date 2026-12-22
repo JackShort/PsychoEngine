@@ -7,11 +7,9 @@ use super::{gpu,rig::View};
 use wgpu::{Buffer,BufferUsages as Usage,Device,Queue};
 
 const VAPOR:u32=0;
-const PRINT:u32=1;
 const MOTE:u32=2;
 const EMBER:u32=3;
 const DROP:u32=4;
-const TRACK:u32=5;
 #[allow(dead_code)]
 pub(crate) const RIBBON:u32=6;
 #[allow(dead_code)]
@@ -32,10 +30,8 @@ pub struct Effects{
     pub count:u32,
     sources:Vec<Source>,mounts:Vec<crate::lamps::Mount>,
     data:Vec<Instance>,
-    recent:usize,
     dropped:usize,
     emitted:usize,
-    decals:usize,
     capacity:usize,
 }
 impl Effects{
@@ -57,16 +53,16 @@ impl Effects{
         let max_slots=(d.limits().max_storage_buffer_binding_size as usize/std::mem::size_of::<Instance>()).max(capacity);
         let total_slots=(capacity+simulation.capacity as usize).min(max_slots);
         let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,total_slots*std::mem::size_of::<Instance>());
-        Self{simulation,buffer,count:0,sources,mounts,data:Vec::with_capacity(capacity),recent:0,dropped:0,emitted:0,decals:0,capacity}
+        Self{simulation,buffer,count:0,sources,mounts,data:Vec::with_capacity(capacity),dropped:0,emitted:0,capacity}
     }
     /// Marks on the ground. They come first in the buffer.
-    pub fn marks(&self)->u32{self.decals as u32}
+    pub fn marks(&self)->u32{0}
     pub fn sprites(&self)->u32{self.count+self.simulation.count}
     pub fn airborne(&self)->bool{self.sprites()>self.marks()}
     pub fn bytes(&self)->usize{self.buffer.size()as usize+self.simulation.bytes()}
     pub fn report(&self,clock:Option<&crate::timing::Timer>)->Value{
         json!({"active":self.count,"budget":self.capacity,"culled":self.emitted-self.data.len()-self.dropped,"drops":self.dropped,
-            "trail":self.recent,"decals":self.decals,"sources":self.sources.len(),"bytes":self.bytes(),"simulation":self.simulation.report(clock)})
+            "sources":self.sources.len(),"bytes":self.bytes(),"simulation":self.simulation.report(clock)})
     }
     #[allow(clippy::too_many_arguments)]
     fn add(&mut self,view:View,kind:u32,p:Vec3,r:f32,color:Vec3,opacity:f32,angle:f32,seed:f32,ratio:f32){
@@ -75,40 +71,7 @@ impl Effects{
         let d2=p.distance_squared(view.eye);
         if d2<(r*1.22).powi(2)||d2>(view.px*r*2.2).powi(2){return}
         if self.data.len()>=self.capacity{self.dropped+=1;return}
-        self.decals+=(kind==PRINT||kind==TRACK)as usize;
         self.data.push(Instance{pos:p.extend(r),color:color.extend(opacity),shape:vec4(kind as f32,angle,seed,ratio)});
-    }
-    fn footsteps(&mut self,t:&world::Terrain,run:&world::Run,view:View,alpha:f32,wind:f32,rain:f32){
-        let now=run.state.tick as f32-1.+alpha;
-        for mark in run.trail.recent.iter().rev(){
-            let age=(now-mark.tick as f32)/60.;
-            if age<0.{continue}
-            let [x,z]=mark.pos.xy();
-            let d2=(x-view.eye.x).powi(2)+(z-view.eye.z).powi(2);
-            let age01=age/if mark.mounted{1.61}else{1.19};
-            let close=d2<if view.compact{300.}else{806.}&&view.eye.y<18.;
-            if !close&&age01>=1.{continue}
-            let foot=t.position(x,z);
-            let mut random=Dice::new(mark.tick.wrapping_mul(845369)^(mark.actor as u32).wrapping_mul(71));
-            let seed=random.unit();
-            let force=(mark.speed as f32*0.123).min(1.15);
-            if close{
-               let yaw=(mark.direction.0 as f32).atan2(mark.direction.1 as f32);
-               let k=if mark.mounted{TRACK}else{PRINT};
-               let fade=1.-landscape::smooth(1.3,2.4,age);
-               self.add(view,k,foot,0.17+seed*0.02,vec3(0.041,0.025,0.011),0.41*fade,yaw,seed,if k==TRACK{0.83}else{0.46});
-            }
-            if age01>=1.||rain>0.96||view.compact&&!mark.mounted&&seed<0.38{continue}
-            let rise=(age01*0.82).sqrt();
-            let size=(if mark.mounted{0.87}else{0.55})*(0.88+seed*0.38);
-            let drift=vec3(0.41*wind+random.f(-0.22,0.24),0.0,wind*0.16+random.f(-0.27,0.26));
-            let p=foot+drift*age+Vec3::Y*(0.049+size*rise*0.67);
-            let soil=t.road(x,z).clamp(0.,1.);
-            let opacity=(if mark.mounted{0.31}else{0.224})*force*(0.446+soil*0.62)*(1.-rain)
-                *landscape::smooth(0.,0.07,age01)*(1.-age01).powi(2);
-            self.add(view,VAPOR,p,size*(0.207+rise),vec3(0.413,0.281,0.164),opacity,
-                seed*TAU+age*(seed-0.3),seed,0.76);
-        }
     }
     #[allow(clippy::too_many_arguments)]
     fn ambient(&mut self,state:&world::State,alpha:f32,view:View,time:f32,wind:f32,rain:f32,snow:f32){
@@ -174,19 +137,16 @@ impl Effects{
         }
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&mut self,terrain:&world::Terrain,q:&Queue,run:&world::Run,state:&world::State,view:View,t:f32,alpha:f32,wind:f32,rain:f32,snow:f32,enabled:bool){
-        self.data.clear();self.dropped=0;self.decals=0;self.emitted=0;
-        self.recent=run.trail.recent.len();
+    pub fn prepare(&mut self,q:&Queue,state:&world::State,view:View,t:f32,alpha:f32,wind:f32,rain:f32,snow:f32,enabled:bool){
+        self.data.clear();self.dropped=0;self.emitted=0;
         if enabled{
-            self.footsteps(terrain,run,view,alpha,wind,rain);
             self.ambient(state,alpha,view,t,wind,rain,snow);
         }
         self.count=self.data.len()as u32;
         if self.count>0{
             self.data.sort_unstable_by_key(|s|{
                 let d=view.eye.distance_squared(s.pos.truncate());
-                let mark=matches!(s.shape.x as u32,PRINT|TRACK);
-                (!mark,std::cmp::Reverse(d.to_bits()))
+                std::cmp::Reverse(d.to_bits())
             });
             q.write_buffer(&self.buffer,0,bytemuck::cast_slice(&self.data))
         }

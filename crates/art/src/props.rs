@@ -108,7 +108,6 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
     let mut m=entity_matrix(project,e);
     index.labels.insert(id,e.id.clone());
     if let Some(l)=&e.components.light {
-        if let Some(when)=&l.when_complete{index.switches.insert(index.lights.len(),when.clone());}
         index.lights.push(Radiance::local(l,m))
     }
     let Some(p)=&e.components.prop else{continue};
@@ -636,7 +635,21 @@ mod tests{
     assert_eq!(hi.clusters.len(),40-capacity);
  }
  #[test]fn pages(){
-    let p=world::fixtures::example();let pack=cook(&p,&BTreeMap::new()).unwrap();
+    let mut p=world::fixtures::example();
+    for i in 0..12u32 {
+        let x=(i as f32 - 5.5) * 4.0;
+        for (tag,kind,z) in [("wall","wall",-12.0),("house","house",12.0),("tree","tree",-20.0),("pine","pine",20.0),("rock","rock",0.0)] {
+            p.scene.entities.push(world::Entity{
+                id:format!("{tag}_{i}"),name:tag.into(),parent:None,tags:vec![],
+                components:world::Components{
+                    transform:world::Transform::at(x,0.,z),
+                    prop:Some(Prop{kind:kind.into(),variant:i,..Default::default()}),
+                    ..Default::default()
+                },
+            });
+        }
+    }
+    let pack=cook(&p,&BTreeMap::new()).unwrap();
     assert!(pack.pages.len()>3);let mut ids=BTreeMap::new();
     for (page,data) in pack.index.pages.iter().zip(&pack.pages){
       let g=Geometry::decode(page,data).unwrap();

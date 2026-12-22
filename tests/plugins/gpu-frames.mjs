@@ -25,8 +25,7 @@ export async function frames(folder,builds,exercise){
               g.reset(32,0)
               if(film){
                 r.filmStart(2048)
-                r.filmKey(g)
-                for(let i=1;i<=5;i++){g.advance(1);r.filmKey(g)}
+                for(let i=1;i<=5;i++)g.advance(1)
                 g.seek(0)
               }
               globalThis.submit=(options={})=>{

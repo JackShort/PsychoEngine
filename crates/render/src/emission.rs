@@ -814,7 +814,7 @@ impl Simulation {
             site.enabled = enabled;
             site.trail_samples = 0;
             let trail_opt = if c.space == world::particles::Space::World {
-                state.host().and_then(|g| g.emitter_trail(&site.id))
+                state.play.as_ref().and_then(|g| g.emitter_trail(&site.id))
             } else {
                 None
             };
@@ -863,7 +863,8 @@ impl Simulation {
                 }
                 (w, [first_sample, sample_count, 0, 0])
             } else if let Some((log, at)) = state
-                .host()
+                .play
+                .as_ref()
                 .and_then(|g| g.emission.rates(&site.id))
                 .map(|log| {
                     let at = world::particles::trail_seconds(state.tick, alpha);
@@ -1037,7 +1038,7 @@ impl Simulation {
                 let births = &mut s.births;
                 let first = births.taken.is_none();
                 fresh.clear();
-                let host = state.host();
+                let host = state.play.as_ref();
                 let ended = host.map_or(0, |g| g.emission.life(&s.site.id));
                 if births.life != ended {
                     births.end(ended);
@@ -1599,7 +1600,6 @@ mod tests {
             ..Default::default()
         };
         let mut project = world::fixtures::example();
-        project.game.armies.clear();
         project.game.play = Some(world::Play::default());
         project.game.terrain = Some(world::Terrain::default());
         project.kits.clear();
@@ -1829,7 +1829,7 @@ mod tests {
                 e.components.emitter.as_mut().unwrap().rate = 60.;
             }
             let mut state = run.state.clone();
-            (state.play, state.passive) = (None, None);
+            state.play = None;
             let mut sim = Simulation::new(&d, &still);
             sim.prepare(&q, &state, 0.3, 1., true, 0);
             let live = sim.stateful_sites[0].births.live.len();
@@ -1917,7 +1917,6 @@ mod tests {
         ribbon_vortex_cfg.validate().unwrap();
 
         let mut project = world::fixtures::example();
-        project.game.armies.clear();
         project.game.play = Some(world::Play::default());
         project.game.terrain = Some(world::Terrain::default());
         project.kits.clear();

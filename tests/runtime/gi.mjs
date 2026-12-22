@@ -10,7 +10,6 @@ export async function lightingGate({page,report,snap,fieldStats}){
   const single=refs.singleOn.rgb.map((v,i)=>v-refs.singleOff.rgb[i])
   const stability=Math.abs(refs.doubleOn.rgb[0]-refs.doubleOn.early[0])/refs.doubleOn.rgb[0]
   const hue=refs.red.rgb[0]-refs.blue.rgb[0]+refs.blue.rgb[2]-refs.red.rgb[2]
-  test(checks,'battle.roster',[receiver.people,receiver.mounts,receiver.siege],receiver.people===200&&receiver.mounts===40&&receiver.siege===8)
   test(checks,'source.outsideDirectRange',receiver.minDistance,receiver.minDistance>light.pos_radius[3])
   test(checks,'reference.signal',referenceDelta,referenceDelta>.015)
   test(checks,'seal.leak',leak,leak<=.05)
@@ -57,18 +56,10 @@ export async function lightingGate({page,report,snap,fieldStats}){
   const liveLeak=Math.abs((y(closed)-y(closedOff))/referenceDelta)
   test(checks,'seal.live',{liveLeak,open,closed,closedOff,reopened},liveLeak<=.05&&Math.abs(y(reopened)-refs.on.luma)<referenceDelta*.1)
   test(checks,'light.independentOfGame',state,state===receiver.digest)
-  const redRiders=await rider(page,[.92,.022,.018])
-  const blueRiders=await rider(page,[.015,.021,.95])
-  const pairs=redRiders.map((s,i)=>{
-      const b=blueRiders[i]
-      return {tick:s.tick,pixels:s.pixels,red:s.rgb[0]-b.rgb[0],blue:b.rgb[2]-s.rgb[2],
-        same:s.digest===b.digest&&s.mount===b.mount&&s.mount>0}
-  })
-  test(checks,'rider.colorTransfer',pairs,pairs.length>=3&&pairs.every(p=>p.same&&p.pixels>=64)&&pairs.filter(p=>p.red>.001&&p.blue>.001).length>=3)
   const summary={leak,liveLeak,referenceDelta,second,signalRed:hue,peakRays:Math.max(...rising.map(v=>v.rays)),
     gpuMemoryEstimate:frame.memoryEstimate,probeBytes:receiver.storageBytes,freezeRejected:frozenResponse<.8}
   Object.assign(report,{verdict:checks.every(c=>c.pass)?'pass':'fail',geometry:frame.geometry,frame,summary,checks,probe,receiver,
-      highSamples:96,camera:view,tick:0,fixtures:cases,reference:refs,rising,falling,redRiders,blueRiders,
+      highSamples:96,camera:view,tick:0,fixtures:cases,reference:refs,rising,falling,
       timing:'Direct GPU readback elapsed time and nominal profile cadence are reported independently. The steady frame budget is measured on the static player.'})
 }
 // Fixed receiving patch on the scanned arch. Only lighting inputs change.
@@ -126,7 +117,7 @@ async function setup(page){
     await draw({...view,cut:true,debug:9},1)
     const pos=await r.linearPixels(...region)
     const minDistance=valid.reduce((d,i)=>Math.min(d,Math.hypot(pos[i]-96+17.65,pos[i+1]-96-2.24,pos[i+2]-96+16.94)),Infinity)
-    return {tag,region,pixels:valid.length,minDistance,people:f.cast.soldiers,mounts:f.cast.mounts,siege:f.cast.vehicles,
+    return {tag,region,pixels:valid.length,minDistance,
       digest:g.digest(),storageBytes:f.lighting.bytes,pass:'linear indirect diffuse',exposure:view.exposure}
   },view)
 }
@@ -158,39 +149,4 @@ async function response(page,config,compact){
     return res
   },{config,sequence})
   return result.map(a=>({...a,nominalMs:a.frame*1000/(compact?30:60),luma:y(a.rgb)}))
-}
-async function rider(page,tone){
-  return page.evaluate(async tone=>{
-    const tag=37
-    const lights=[25.7,27.63,29.56].map(z=>({pos_radius:[-18.63,2.36,z,2.38],color_watts:[1,1,1,470]}))
-    const screen={min:[-19.98,-1,21,50002],max:[-19.64,8,34,0],albedo:[...tone,0]}
-    const camera={eye:[-18.15,2.8,26.6],target:[-15,2.1,27.6],fov:52,
-      jitter:false,boxes:[screen],lights,rays:64,exposure:1,audit:true}
-    const samples=[]
-    if(g.tick()>0)g.seek(0)
-    g.advance(49)
-    for(let i=0;i<36;i++){
-      g.advance(1)
-      const cam={...camera,seconds:g.tick()/60}
-      r.draw(g,JSON.stringify({...cam,debug:2,clearGi:i===0,cut:i===0}))
-      if(i%4===3)await new Promise(requestAnimationFrame)
-      if((i+1)%9!==0)continue
-      const report=JSON.parse(r.report())
-      const [w,h]=report.internal
-      r.draw(g,JSON.stringify({...cam,debug:4}))
-      const tags=await r.objectIds()
-      let x=w,y=h,right=0,bottom=0
-      for(let k=0;k<tags.length;k++)if(tags[k]===tag){
-         x=Math.min(x,k%w);y=Math.min(y,Math.floor(k/w));right=Math.max(right,k%w);bottom=Math.max(bottom,Math.floor(k/w))
-      }
-      if(x>right)continue
-      const W=right-x+1,H=bottom-y+1,idx=[]
-      for(let j=0;j<H;j++)for(let i=0;i<W;i++)if(tags[(y+j)*w+x+i]===tag)idx.push((j*W+i)*3)
-      r.draw(g,JSON.stringify({...cam,debug:2}))
-      const rgb=await maskMean([x,y,W,H],idx)
-      const actor=report.cast.actors.find(a=>a.tag===tag)
-      samples.push({tick:g.tick(),rgb,pixels:idx.length,position:actor.world,mount:actor.mount,digest:g.digest()})
-    }
-    return samples
-  },tone)
 }

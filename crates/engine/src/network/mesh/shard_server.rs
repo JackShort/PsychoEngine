@@ -1919,7 +1919,6 @@ impl ShardRuntime {
                 tick: tick.max(self.run.state.tick.saturating_add(1)),
                 id: format!("mesh-v2-s{seat}-q{sequence}-{seq}"),
                 input: payload.clone(),
-                ..Default::default()
             };
             let _ = self.run.enqueue(cmd);
             return;
@@ -1938,7 +1937,6 @@ impl ShardRuntime {
                 tick: tick.max(self.run.state.tick.saturating_add(1)),
                 id: format!("mesh-res-s{seat}-q{sequence}-{seq}"),
                 input: payload.clone(),
-                ..Default::default()
             };
             let _ = self.run.enqueue(cmd);
             return;
@@ -1977,7 +1975,6 @@ impl ShardRuntime {
             tick: self.run.state.tick.saturating_add(1),
             id: format!("mesh-axes-{seq}"),
             input: Value::Object(record),
-            ..Default::default()
         };
         let _ = self.run.enqueue(cmd);
     }

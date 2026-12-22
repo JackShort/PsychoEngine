@@ -2644,7 +2644,7 @@ impl Visuals {
         self.bytes += frame.pres_sim.fit_fine(&self.device, &self.deltas, frame.sim_offline);
         frame.streams.begin(alpha);
         let seconds = (state.tick as f32 - (1. - alpha)).max(0.) / world::HZ as f32;
-        let joints = state.host()
+        let joints = state.play.as_ref()
             .filter(|game| !game.joint_layers.is_empty())
             .map(|game| (&game.joint_layers,alpha));
         frame.extract(catalog, sight, seconds, reset, audit, limit, joints, |id| {

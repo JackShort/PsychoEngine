@@ -170,16 +170,8 @@ impl Settings {
             );
         }
         let mix_through = if outputs.iter().any(|o| o == "wav") && range[1] < seq.end() {
-            // A gain ramp uses the next key. Footsteps also need the rest
-            // of their absolute 100 ms voice-priority window.
-            let mut through = range[1] + 1;
-            if !seq.audio["footsteps"].is_null() {
-                let stop = seq.sample(range[1]).div_ceil(4800) * 4800;
-                while through < seq.end() && seq.sample(through) < stop {
-                    through += 1
-                }
-            }
-            Some(through)
+            // A gain ramp uses the next key.
+            Some(range[1] + 1)
         } else {
             None
         };
@@ -576,7 +568,7 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
         event_hash: take.event_hash,
         sequence,
         settings,
-        counts: json!(p.counts()),
+        counts: json!({"entities": p.scene.entities.len()}),
     };
     let bytes = serde_json::to_vec(&plan)?;
     ensure!(bytes.len() <= 32 * 1024 * 1024, "oversized film plan");

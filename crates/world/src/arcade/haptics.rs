@@ -43,7 +43,7 @@ pub(super) fn emit(list:Vec<Rumble>,step:&mut Step,tick:u32)->Result<()>{
         let mut detail=json!({"strong":r.strong,"weak":r.weak,"ticks":r.ticks});
         if let Some(seat)=r.seat{detail["seat"]=json!(seat)}
         if let Some(hand)=r.hand{detail["hand"]=json!(hand)}
-        step.events.push(Event::new(tick,"haptic",None,None,None,&detail.to_string()));
+        step.events.push(Event::new(tick,"haptic",&detail.to_string()));
     }
     Ok(())
 }
@@ -52,7 +52,7 @@ mod tests{
     use super::*;
     fn start(body:&str)->Run{
         let mut p=fixtures::example();
-        p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+        p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
         p.kits.clear();p.game.requirements.clear();
         p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
          "entities":[{"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},

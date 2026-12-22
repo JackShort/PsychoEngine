@@ -131,16 +131,13 @@ fn make_project(
 
 fn clearance_only(p: &Project, terrain: &crate::Terrain) -> Option<Arc<crate::navigation::Clearance>> {
     // Only bake 2D Clearance when legacy 2D path/sight queries can read it
-    // (armies, SDK legacy path queries, or projects without 3D walk nav).
+    // (SDK legacy path queries, or projects without 3D walk nav).
     let play = p.game.play.as_ref();
-    if p.game.armies.is_empty()
-        && play.is_some_and(|v| v.navigation.is_some() && v.sdk.is_none())
-    {
+    if play.is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) {
         return None;
     }
     let mut game = p.game.clone();
     game.play = None;
-    game.passive = None;
     game.terrain = Some(terrain.clone());
     let dummy = Project {
         game,
@@ -195,12 +192,11 @@ impl Region {
         let terrain = w.ground(live.origin, span)?;
         let cell_extras = needs_full_stage(&w.project, &entities, shared_count);
         let (project, navigation) = make_project(w, entities, terrain, initial)?;
-        let mut nav = if !cell_extras && w.project.game.play.as_ref().is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) && w.project.game.armies.is_empty() {
+        let mut nav = if !cell_extras && w.project.game.play.as_ref().is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) {
             // Skip unused 2D Clearance::bake in 3D play.navigation streamed worlds.
             Navigation {
                 stage: Some(Arc::new(crate::Stage::from_project(&project))),
                 ground: None,
-                level: project.level().unwrap_or_default(),
                 solids: vec![],
                 sensors: vec![],
             }

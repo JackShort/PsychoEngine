@@ -123,7 +123,7 @@ test('worker draws native samples, advances only one clock, and emits crossed cu
   worker.setup({
     sequence_step:dt=>calls.push(['step',dt]),sequence_status:()=>JSON.stringify(status),
     advance_profiled:n=>calls.push(['advance',n]),ended:()=>false,tick:()=>1,
-    positions:()=>new Float32Array(),hud:()=>'{"play":true}',events:()=>'[]'
+    hud:()=>'{"play":true}',events:()=>'[]'
   },(_,raw)=>{draws.push(JSON.parse(raw));return true})
   const frame=(speed=1,clip)=>worker.render({sequence:1,camera:{fov:90},clip,time:99,menu:true,
     speed,elapsed:.125,width:320,height:180,scale:1,deferDetail:true})

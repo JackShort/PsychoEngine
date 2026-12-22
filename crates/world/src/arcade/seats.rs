@@ -82,7 +82,7 @@ mod tests{
     use super::*;
     fn start(body:&str)->Run{
         let mut p=fixtures::example();
-        p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+        p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
         p.kits.clear();p.game.requirements.clear();
         p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
          "entities":[{"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
@@ -180,7 +180,7 @@ mod tests{
     }
     #[test]fn camera_component_validates_and_serializes_viewmodel_settings(){
         let mut p=fixtures::example();
-        p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+        p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
         p.kits.clear();p.game.requirements.clear();
         let make=|cam:Value|{
             let mut q=p.clone();

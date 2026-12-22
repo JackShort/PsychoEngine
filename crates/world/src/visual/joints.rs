@@ -125,35 +125,6 @@ impl<'a> Blend<'a> {
     pub(crate) fn active(&self) -> bool {
         self.previous.is_some() || self.current.is_some() || !self.directed.is_empty()
     }
-    pub(crate) fn writes(&self, after: bool) -> bool {
-        let owns =
-            |layers: &Layers| !(if after { &layers.after } else { &layers.before }).is_empty();
-        self.previous.is_some_and(owns)
-            || self.current.is_some_and(owns)
-            || self
-                .directed
-                .iter()
-                .any(|j| j.after_ik == after && j.weight > 0.)
-    }
-    /// Compact actors retain at most 32 pivots. A sparse override only needs
-    /// local decompositions at its directly edited pivots.
-    pub(crate) fn retained_mask(&self, after: bool) -> u32 {
-        let mut mask = 0u32;
-        for frame in [self.previous, self.current].into_iter().flatten() {
-            let nodes = if after { &frame.after } else { &frame.before };
-            for &node in nodes.keys() {
-                if node < 32 {
-                    mask |= 1 << node
-                }
-            }
-        }
-        for j in self.directed {
-            if j.after_ik == after && j.node < 32 && j.weight > 0. {
-                mask |= 1 << j.node
-            }
-        }
-        mask
-    }
     pub(crate) fn apply(&self, locals: &mut [Local], after: bool) -> bool {
         let select = |layers: &'a Layers| if after { &layers.after } else { &layers.before };
         let old = self.previous.map(select);

@@ -149,7 +149,6 @@ fn end_to_end_two_shard_world_run_seam_crossing_with_zero_pop_and_input_continui
             seat: 0,
             action: world::Action::Input,
             input: routed.payload.clone(),
-            ..Default::default()
         };
         if owner == ShardId(0) {
             run_a.enqueue(cmd).unwrap();

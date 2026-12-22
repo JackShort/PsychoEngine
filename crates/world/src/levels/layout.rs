@@ -365,7 +365,7 @@ impl Config {
                 return Err(format!("{}: Driver and Body require a scene root", e.id));
             }
             if let Some(light) = &e.components.light {
-                for target in light.emissive.iter().chain(&light.when_complete) {
+                for target in light.emissive.iter() {
                     if self
                         .scenes
                         .keys()

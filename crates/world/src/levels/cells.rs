@@ -434,9 +434,6 @@ impl Storage {
                 step.events.push(Event::new(
                     tick,
                     "level.trackCompleted",
-                    None,
-                    None,
-                    None,
                     &data.to_string(),
                 ));
             }
@@ -455,7 +452,7 @@ impl Storage {
                     Command::Restart => "level.trackRestarted",
                 };
                 step.events
-                    .push(Event::new(tick, kind, None, None, None, id));
+                    .push(Event::new(tick, kind, id));
             }
         }
         self.schedule(plan);

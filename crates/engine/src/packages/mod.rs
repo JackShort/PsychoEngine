@@ -55,7 +55,8 @@ pub(crate) use resolve::validate_lock;
 type Lock = Map<String, world::PackagePin>;
 type Budgets = Map<String, world::plugins::simulation::FuelBudget>;
 fn project_budgets(game: &world::Game) -> Budgets {
-    game.host()
+    game.play
+        .as_ref()
         .into_iter()
         .flat_map(|p| p.plugin_budgets.iter())
         .filter(|(key, _)| game.package_lock.contains_key(*key))

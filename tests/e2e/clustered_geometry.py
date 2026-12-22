@@ -1,7 +1,6 @@
 """Author a deterministic, two-material static relief and test streamed WebGPU cuts.
 
 No external assets, downloads, project edits or authoring service are needed.
-With --battle, also run the valley route on a private build of Four Banners.
 """
 import argparse
 import json
@@ -13,7 +12,6 @@ import tempfile
 import zlib
 
 import sys as _sys; from pathlib import Path as _Path; _sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "plugins"))
-from motion_roster import copy_project
 from skinned_bend import bend
 from cutout_lattice import lattice
 from visual_diagnostics import Client, binary, root
@@ -182,13 +180,11 @@ def conventional(c, out):
 
 
 def observe(c,state,out):
-    battle = bool(state.get("battle"))
-    camera = dict(eye=[-15,4.7,-8.8], target=[-22,3.3,-21], fov=49) if battle else dict(
-        eye=[0,2.25,7.5], target=[0,2.25,0], fov=45)
-    entity = "arch" if battle else "ridge"
+    camera = dict(eye=[0,2.25,7.5], target=[0,2.25,0], fov=45)
+    entity = "ridge"
     common = dict(build=state["build"],entity=entity,width=512,height=320)
     header = json.loads((Path(state["app"])/"scenery.json").read_text())
-    groups = header["prototypeHierarchy"] if battle else header["visuals"]["hierarchy"]
+    groups = header["visuals"]["hierarchy"]
     pages = sorted({n["geometry"][0] for g in groups for n in g["nodes"]} - {0})
     samples = {}
     for key,hold in [("base",pages),("fine",[])]:
@@ -219,10 +215,6 @@ def observe(c,state,out):
     sweep = c("geometry.residency",**common,camera=camera,requestKey="residency")
     (out/"residency.json").write_bytes(binary(c,sweep["evidence"]))
     assert sweep["verdict"]=="pass",sweep
-    if battle:
-        classic = c("geometry.residency",build=state["build"],width=800,height=500,requestKey="classic-route")
-        (out/"classic.json").write_text(json.dumps(classic,indent=2))
-        assert classic["verdict"]=="pass",classic
     print("Agent inspection and residency passed",sweep["evidence"])
 
 
@@ -231,7 +223,6 @@ def main():
     parser.add_argument("--engine",type=Path, default=root/"target/release/engine")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--prepare", action="store_true")
-    parser.add_argument("--battle", type=Path)
     parser.add_argument("--agent",action="store_true")
     parser.add_argument("--agent-only",action="store_true")
     parser.add_argument("--compact",action="store_true")
@@ -247,24 +238,16 @@ def main():
     if state_path.exists():
         state = json.loads(state_path.read_text())
         c.session = state["session"]
-    elif args.battle:
-        stage = out / "battle"
-        copy_project(args.battle.resolve(), stage)
-        opened = c("session.open", project=str(stage), requestKey="open")
-        c.session = opened["session"]
-        state = build(c, stage, opened["revision"])
-        state["battle"] = True
     else:
         state = author(c,out,args.crowd)
     state_path.write_text(json.dumps(state,indent=2))
     meta = json.loads((Path(state["app"])/"scenery.json").read_text())
-    groups = meta.get("prototypeHierarchy",[]) if state.get("battle") else meta["visuals"].get("hierarchy",[])
+    groups = meta["visuals"].get("hierarchy",[])
     print("Prepared", state["build"], len(groups), "groups", len(meta["pages"]), "pages at", out, flush=True)
     assert groups, meta.get("visuals",{}).get("conventional")
-    if not state.get("battle"):
-        # The moving copy shares the relief's forest instead of demoting it.
-        assert not meta["visuals"].get("conventional"), meta["visuals"]["conventional"]
-    if args.conventional and not state.get("battle"):
+    # The moving copy shares the relief's forest instead of demoting it.
+    assert not meta["visuals"].get("conventional"), meta["visuals"]["conventional"]
+    if args.conventional:
         conventional(c, out)
     if args.prepare:
         return

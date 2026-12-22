@@ -103,9 +103,6 @@ fn ordinary_and_live_marker_runs_do_not_walk_the_vm_heap() {
         rules: &'a mut Rules,
     }
     impl OrderPolicy for CountReads<'_> {
-        fn decide(&mut self, items: &[Intent]) -> Result<Vec<Verdict>> {
-            self.rules.decide(items)
-        }
         fn retained(&self) -> usize {
             self.reads.set(self.reads.get() + 1);
             self.rules.retained()

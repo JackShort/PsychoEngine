@@ -77,7 +77,6 @@ const RULES:&[(&str,&str,&str)]=&[
  ("collider.radius","Set a finite positive collider radius.","component.Collider"),
  ("prefab.binding","The named prefab and the scene instance must both exist.","scene.query"),
  ("asset.reference","Import the source and assign an existing logical asset ID in the same revision.","asset.import"),
- ("scene.capacity","Scene army groups and members exceed overflow-safe limits.","scene.query"),
  ("npc.invalid","Check entity Policy and Spot components: Policy belongs on a root Driver or Body with either policy or inline; Spot IDs must be unique with nonzero facing, capacity 1–32 and valid tags.","component.Policy"),
 ];
 const ERRORS:&[(&str,&str)]=&[

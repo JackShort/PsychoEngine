@@ -543,7 +543,6 @@ impl SimPlugin for CyclePlugin {
 
 fn base_scripted_project(script: &str) -> Project {
     let mut p = fixtures::example();
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain::default());

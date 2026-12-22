@@ -124,7 +124,7 @@ pub(super) fn physics(game: &Game, sketch: &mut Sketch) -> Value {
     let mut constraints = vec![];
     let mut total = 0;
     let mut mesh_budget = 32768usize;
-    if let Some(arcade) = game.run.state.host() {
+    if let Some(arcade) = game.run.state.play.as_ref() {
         let physics = &arcade.physics;
         for (id, pose) in physics.poses() {
             let Some(body) = physics.body(id) else {
@@ -241,8 +241,8 @@ pub(super) fn navigation(
     if options.navigation.get("profile").is_some() {
         use world::navigation::walk::{Mark, Preview};
         let q: Preview = serde_json::from_value(options.navigation.clone()).map_err(err)?;
-        let Some(arcade) = game.run.state.host() else {
-            return Ok(json!({"available":false,"reason":"A navigation profile needs a scripted or passive host"}));
+        let Some(arcade) = game.run.state.play.as_ref() else {
+            return Ok(json!({"available":false,"reason":"A navigation profile needs a scripted play host"}));
         };
         let Some(stage) = game.run.nav.stage.as_ref() else {
             return Ok(json!({"available":false,"reason":"No active navigation stage"}));

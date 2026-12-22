@@ -309,26 +309,15 @@ fn compare(mut left:Run,mut right:Run)->Result<Value>{
     Ok(json!({"equal":full,"through":end,"ticks":labels,"sameInputs":same_inputs,"first":null,"sameSimulation":left.simulation==right.simulation}))
 }
 fn explain(run:&Run,a:&Value)->Result<Value>{
-    if let Some(k)=a.opt("input"){
-        let cmd=run.inputs.values().flatten().find(|cmd|cmd.id==k).context("input was never received in this run")?;
-        let mut facts=vec![json!({"source":"input","value":cmd})];
-        let Some(r)=run.receipts.iter().find(|r|r.id==k)else{return Ok(json!({"facts":facts,"cause":"pending","tick":cmd.tick}))};
-        let prior=run.branch(r.tick-1).map_err(anyhow::Error::msg)?;
-        facts.push(json!({"source":"before","tick":r.tick-1,"seat":prior.state.player}));
-        for &id in &cmd.groups{
-            if let Some(g)=prior.state.groups.get(id){
-                facts.push(json!({"source":"formation","group":id,"entity":g.id,"owner":g.owner,"active":g.active,"routing":g.routing,"cooldown":g.cooldown,"queue":g.queue.len(),"morale":g.morale}));
-            }
-        }
-        facts.push(json!({"source":"receipt","value":r}));
-        let events:Vec<_>=run.events.iter().filter(|e|e.tick==r.tick&&e.group.is_some_and(|g|cmd.groups.contains(&g))).take(12).collect();
-        Ok(json!({"facts":facts,"cause":r.reason,"events":events,"tick":r.tick,"predicate":crate::reference::rule(&r.reason)}))
-    }else{
-        let idx=a.int("group",0)?as usize;
-        let g=run.state.groups.get(idx).context("formation out of range")?;
-        let recent:Vec<_>=run.events.iter().rev().filter(|e|e.group==Some(idx)).take(10).collect();
-        Ok(json!({"cause":g.reason,"tick":run.state.tick,"facts":[{"source":"formation","entity":g.id,"status":g.state(),"goal":g.goal,"target":g.focus,"contact":g.in_contact,"lastOrder":g.last_order,"lastProgress":g.last_progress,"path":g.path},{"source":"recentEvents","value":recent}]}))
-    }
+    let k=a.text("input")?;
+    let cmd=run.inputs.values().flatten().find(|cmd|cmd.id==k).context("input was never received in this run")?;
+    let mut facts=vec![json!({"source":"input","value":cmd})];
+    let Some(r)=run.receipts.iter().find(|r|r.id==k)else{return Ok(json!({"facts":facts,"cause":"pending","tick":cmd.tick}))};
+    let prior=run.branch(r.tick-1).map_err(anyhow::Error::msg)?;
+    facts.push(json!({"source":"before","tick":r.tick-1,"seat":prior.state.player}));
+    facts.push(json!({"source":"receipt","value":r}));
+    let events:Vec<_>=run.events.iter().filter(|e|e.tick==r.tick).take(12).collect();
+    Ok(json!({"facts":facts,"cause":r.reason,"events":events,"tick":r.tick,"predicate":crate::reference::rule(&r.reason)}))
 }
 pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     if op=="state.diff"{return compare(resume(db,s,a.text("left")?)?.run,resume(db,s,a.text("right")?)?.run)}
@@ -377,7 +366,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     }
     if op=="run.inspect"{return Ok(live.info(id))}
     if matches!(op,"play.inspect"|"play.actors"|"play.why"|"physics.query"|"navigation.query"|"water.query"){
-        let game=run.state.host().context("requires a scripted game or installed extension host")?;
+        let game=run.state.play.as_ref().context("requires a scripted game")?;
         let tick=run.state.tick;
         let stage=run.nav.stage.as_ref().context("missing stage")?;
         if op=="play.why"{return crate::audit::play_why(game,stage,tick,a)}
@@ -408,9 +397,9 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                 }
             }
             let probes=a.get("extensionQueries").map(|q|run.extension_queries(q).map_err(anyhow::Error::msg)).transpose()?;
-            let mut report=json!({"tick":tick,"host":if run.state.passive.is_some(){"passive"}else{"scripted"},"soundCursors":game.sounds.snapshot(),"soundTimeline":game.sound_timeline.inspect(stage.sound_bank.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?,tick),"weatherTransition":game.weather_blend,"air":{"volumes":stage.atmosphere.volumes,"affectsSight":stage.atmosphere.sight,
+            let mut report=json!({"tick":tick,"host":"scripted","soundCursors":game.sounds.snapshot(),"soundTimeline":game.sound_timeline.inspect(stage.sound_bank.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?,tick),"weatherTransition":game.weather_blend,"air":{"volumes":stage.atmosphere.volumes,"affectsSight":stage.atmosphere.sight,
                 "lines":sight,"optics":optics,"source":"Height fog, eye-local field and 12 samples per intersected volume. Geometry excluded."},"state":game.state,"level":run.level_view(),"plugins":game.plugins,"extensions":game.extensions.describe(),"jointControls":game.joint_controls(stage),"ui":game.ui,"contacts":game.physics.events(),"camera":game.camera,
-                "cameraSource":if run.state.passive.is_some(){"reference"}else{"scripted"},
+                "cameraSource":"scripted",
                 "gravity":game.physics.config().gravity,"weather":game.weather(stage),"freeze":game.locks,
                 "controls":game.controls.iter().map(|(k,n)|(k,*n as f64/1000.)).collect::<std::collections::BTreeMap<_,_>>(),
                 "outcome":run.state.result,"hits":game.hits,"digest":run.state.digest()});
@@ -428,9 +417,6 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             if dist>radius{continue}
             let mut result=game.actor(k).context("missing pose")?;
             if let Some(driver)=stage.actors.get(k){result["data"]=json!(driver.data)}
-            if let Some(subject)=stage.subjects.iter().find(|v|v.entity==*k){
-                result["subject"]=json!(subject);
-            }
             if let Some(handle)=game.level_handle(stage,k){result["handle"]=json!(handle);}
             if let Some(m)=game.sdk.as_ref().and_then(|s|s.members.get(k)){
                 result["handle"]=json!(m.handle);result["components"]=json!(m.components);
@@ -453,32 +439,14 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         out["tick"]=json!(tick);
         return Ok(out)
     }
-    if op=="journey.inspect"{
-        let walker=run.state.walker.as_ref().context("expected a walking game")?;
-        let mut data=walker.summary(run.nav.level.as_ref().context("missing level")?,&run.nav);
-        data["tick"]=json!(run.state.tick);data["digest"]=json!(run.state.digest());data["outcome"]=json!(run.state.result);return Ok(data)
-    }
-    if op.starts_with("battle."){return crate::battle::inspect(run,live.version,op,a)}
     if op=="trace.explain"{return explain(run,a)}
-    let group=a.get("group").map(|_|a.int("group",0).map(|v|v as usize)).transpose()?;
-    let owner=a.get("owner").map(|_|a.int("owner",0)).transpose()?;
-    let filter=|g:usize|group.is_none_or(|k|g==k)&&owner.is_none_or(|k|run.state.groups.get(g).is_some_and(|f|f.owner as u32==k));
-    let table=if op=="run.events"{"events"}else{a.opt("table").unwrap_or("groups")};
+    let table=if op=="run.events"{"events"}else{a.opt("table").unwrap_or("events")};
     let mut rows=match table{
         "events"=>run.events.iter().enumerate().skip(a.int("after",0)?as usize).filter(|(_,e)|
-               a.opt("kind").is_none_or(|kind|kind==e.kind)&&e.group.map(filter).unwrap_or(group.is_none()&&owner.is_none()))
+               a.opt("kind").is_none_or(|kind|kind==e.kind))
             .map(|(i,e)|{let mut v=json!(e);v["sequence"]=json!(i+1);v}).collect::<Vec<Value>>(),
-        "groups"=>run.state.groups.iter().enumerate().filter(|(i,_)|filter(*i)).map(|(i,g)|{
-            let mut v=json!(g);v["index"]=json!(i);v["status"]=json!(g.state());v
-        }).collect(),
-        "members"=>run.state.units.iter().enumerate().filter(|(_,u)|filter(u.group)).map(|(i,u)|{
-            let g=&run.state.groups[u.group];
-            let mut v=json!(u);v["index"]=json!(i);v["entity"]=json!(format!("{}-{:02}",g.id,i-g.first));
-            v["mount"]=json!((g.role==world::Role::Cavalry).then_some(i+10001));v
-        }).collect(),
-        "receipts"=>run.receipts.iter().filter(|r|r.groups.iter().copied().any(filter)||group.is_none()&&owner.is_none()).map(|r|json!(r)).collect(),
-        "sensors"=>run.state.sensors.iter().map(|e|json!(e)).collect(),
-        _=>anyhow::bail!("choose groups, members, receipts, events or sensors")
+        "receipts"=>run.receipts.iter().map(|r|json!(r)).collect(),
+        _=>anyhow::bail!("choose events or receipts")
     };
     if let Some(keys)=a["fields"].as_array(){
         for row in &mut rows{

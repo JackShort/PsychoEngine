@@ -13,9 +13,7 @@ pub fn capabilities() -> Value {
     json!({
         "version":1,"permission":"animation.read","import":"psy_v2.bone",
         "authoring":["models.mesh","plugin.animation.bind","plugin.animation.inspect"],
-        "part":"Visual or Visual.parts.0.parts.2 (zero-based), Cast for fixed actor placements",
-        "actors":{"format":"actor","source":"ACT1","part":"Cast","nodes":"binding.poseKeys",
-            "pin":"meshId is the authenticated actor digest","owner":"game.passive.bindings[entity]"},
+        "part":"Visual or Visual.parts.0.parts.2 (zero-based)",
         "meshId":"32 raw BLAKE3 bytes in first eight input words",
         "pose":"two column-major 4x4 world matrices, fixed ticks, flags, node",
         "bytes":176,"status":{"missing":0,"ready":1,"unauthored":2,"unloaded":3,
@@ -68,26 +66,6 @@ pub fn bind(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
             meta.remove(FIELD);
         }
         return summarize(name, model);
-    }
-    if model.format == "actor" {
-        if let Some(expected) = a.opt("meshId") {
-            ensure!(
-                expected == model.digest,
-                "actor meshId changed. Inspect the actor digest again"
-            );
-        }
-        let bytes = crate::assets::bytes(root, model)?;
-        let outfit = art::ensemble::Outfit::decode(&bytes).map_err(anyhow::Error::msg)?;
-        let binding = bones::actors::encode(model, &outfit.body).map_err(anyhow::Error::msg)?;
-        model.settings[FIELD] = binding;
-        let mut info = summarize(name, model)?;
-        info["nodes"] = json!(outfit.body.info.names.len());
-        info["clips"] = json!(outfit.body.clips.len());
-        info["keys"] = json!(outfit.body.clips.iter().map(Vec::len).sum::<usize>());
-        info["poseKeys"] =
-            json!(bones::actors::inspect(&model.settings[FIELD]).map_err(anyhow::Error::msg)?);
-        info["active"] = json!(bones::required(p));
-        return Ok(info);
     }
     let data = imported(root, model)?;
     let (mesh_id, rig_id) = data.mesh_ids();
@@ -160,26 +138,6 @@ pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
             visit(&p, a, &e.id, v, "Visual", &mut rows)?;
         }
     }
-    for item in world::visual::ensemble::placements(&p).map_err(anyhow::Error::msg)? {
-        if a.opt("entity").is_some_and(|v| v != item.entity)
-            || a.opt("part").is_some_and(|v| v != item.part)
-            || a.opt("asset").is_some_and(|v| v != item.asset)
-        {
-            continue;
-        }
-        let mut row = if let Some(actor) = p.assets.get(&item.asset) {
-            summarize(&item.asset, actor)?
-        } else {
-            json!({"authored":false,"bound":false})
-        };
-        row["entityKey"] = json!(key(&item.entity));
-        row["partKey"] = json!(key(&item.part));
-        row["profile"] = json!("ACT1");
-        row.as_object_mut()
-            .unwrap()
-            .extend(serde_json::to_value(&item)?.as_object().unwrap().clone());
-        rows.push(row);
-    }
     let owner = world::fingerprint(&(
         "animation",
         rev,
@@ -194,38 +152,16 @@ pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
     if let Some(name) = a.opt("asset") {
         let model = p.assets.get(name).context("unknown model asset")?;
         result["binding"] = summarize(name, model)?;
-        if model.format == "actor"
-            && let Some(data) = model.settings.get(FIELD)
-        {
-            result["binding"]["poseKeys"] =
-                json!(bones::actors::inspect(data).map_err(anyhow::Error::msg)?);
-        }
     }
     Ok(result)
 }
 
 /// Run before stripping source settings. Match the live decoder against the
 /// actual pre-catalog model, including both LODs and all animation channels.
-pub fn retain(root: &Path, model: &Asset, guest_reader: bool) -> Result<Option<Value>> {
-    // Native scene queries, hit regions and ragdolls consume single-rig
-    // bindings without a guest. Only ensemble actor pins are guest-only.
-    // The caller has already removed unreferenced assets.
-    if model.format == "actor" && !guest_reader {
-        return Ok(None);
-    }
+pub fn retain(root: &Path, model: &Asset, _guest_reader: bool) -> Result<Option<Value>> {
     let Some(binding) = model.settings.get(FIELD) else {
         return Ok(None);
     };
-    if model.format == "actor" {
-        let bytes = crate::assets::bytes(root, model)?;
-        let outfit = art::ensemble::Outfit::decode(&bytes).map_err(anyhow::Error::msg)?;
-        let pin = bones::actors::encode(model, &outfit.body).map_err(anyhow::Error::msg)?;
-        ensure!(
-            binding == &pin,
-            "stale animated actor profile, refresh plugin.animation.bind"
-        );
-        return Ok(Some(pin));
-    }
     let data = imported(root, model)?;
     let (mesh, rig) = data.mesh_ids();
     ensure!(

@@ -750,7 +750,7 @@ impl Renderer {
             st.validate()
                 .map_err(|e| format!("renderTargets.{id}: {e}"))?;
         }
-        let host_targets = game.run.state.host().map(|g| g.render_targets(alpha));
+        let host_targets = game.run.state.play.as_ref().map(|g| g.render_targets(alpha));
         let atlas_edge = self.steady.rtt.atlas_edge;
         let mut due = Vec::new();
         for spec in &self.steady.rtt.specs {
@@ -937,9 +937,7 @@ impl Renderer {
                     compact: self.compact,
                 };
                 r.fx.prepare(
-                    t,
                     &self.queue,
-                    &game.run,
                     posed,
                     rtt_view,
                     camera.seconds,
@@ -965,7 +963,7 @@ impl Renderer {
                     let coefficients = world::water::pack(
                         t,
                         env.water_y,
-                        game.run.state.host().map(|g| &g.physics),
+                        game.run.state.play.as_ref().map(|g| &g.physics),
                         camera.seconds,
                         plan.state.eye,
                     );
@@ -1119,9 +1117,6 @@ impl Renderer {
             pass.set_index_buffer(geo.sorted.slice(..), w::IndexFormat::Uint32);
             pass.draw_indexed_indirect(&geo.commands, 0);
             geo.instances.draw(&mut pass, &geo.source, false);
-            pass.set_pipeline(&p.figures);
-            pass.set_bind_group(0, &b.figures[probe_idx], &[]);
-            geo.draw_actors(&mut pass, &r.cast);
             if let Some(((v, program), bind)) = models {
                 use crate::visual::Program;
                 for (kind, pipeline, group) in [

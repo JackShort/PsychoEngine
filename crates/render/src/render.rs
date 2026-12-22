@@ -1,7 +1,7 @@
 use art::{*,scene::{Manifest,BoxProxy,Radiance}};
 use wgpu::{self as w,BindGroup,Buffer,Device,Queue,RenderPipeline,ComputePipeline,TextureFormat};
 use std::sync::{Arc,Mutex};
-use super::{Game,JsResult,err,gpu::*,rig::{Cast,Sight,View},lighting::{Frame,Transport,shadow_matrix},stream::Resources};
+use super::{Game,JsResult,err,gpu::*,rig::{Sight,View},lighting::{Frame,Transport,shadow_matrix},stream::Resources};
 use wasm_bindgen::prelude::*;
 use serde::Deserialize;
 #[path="cinema.rs"]
@@ -55,7 +55,7 @@ struct Camera{
     eye:[f32;3],target:[f32;3],fov:f32,roll:f32,seconds:f32,alpha:f32,scale:f32,
     near_meters:Option<f32>,far_meters:Option<f32>,
     viewmodel_fov:Option<f32>,viewmodel_near_meters:Option<f32>,viewmodel:Option<bool>,
-    mask:[u32;4],selected:Vec<usize>,cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
+    mask:[u32;4],cut:bool,audit:bool,focus:f32,debug:u32,gi:u32,rays:u32,
     lights:Option<Vec<Radiance>>,boxes:Vec<BoxProxy>,film_lights:Vec<crate::lamps::Cue>,
     sun:Option<[f32;3]>,strength:Option<f32>,rain:Option<f32>,fog:Option<f32>,clouds:Option<f32>,
     exposure:Option<f32>,wind:Option<f32>,effects:bool,jitter:bool,clear_gi:bool,
@@ -76,7 +76,7 @@ impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
-      measure_draw:None,mask:[0;4],selected:vec![],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
+      measure_draw:None,mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
@@ -148,8 +148,8 @@ struct SurfacePrograms{
     #[cfg_attr(target_arch="wasm32",allow(dead_code))]
     ray_queries:bool,
     visuals:Option<VisualPrograms>,
-    fixed:[RenderPipeline;2],animated:[RenderPipeline;2],
-    coverage:[RenderPipeline;4],sky:RenderPipeline,scenery:RenderPipeline,figures:RenderPipeline,
+    fixed:[RenderPipeline;2],
+    coverage:[RenderPipeline;2],sky:RenderPipeline,scenery:RenderPipeline,
     /// Collects the virtual tiles that the coverage pass asked for.
     gather:Option<ComputePipeline>,
 }
@@ -159,7 +159,6 @@ impl SurfacePrograms{
     let attachments=signals.formats();
     let coverage_writes=signals.ids||signals.material_ids||signals.feedback;
     let build=|lighting:&w::ShaderModule|{
-       let shadow=|vs:&str|raster(d,lighting,vs,None,&[],true);
        (
           models.then(||VisualPrograms{
               shadow:std::array::from_fn(|i|raster(d,lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
@@ -173,19 +172,17 @@ impl SurfacePrograms{
               viewmodel_blend:viewmodel_blend_pipeline(d,lighting,attachments,forward),
           }),
           [raster(d,lighting,"terrain_near",Some("cutout"),&[],true),raster(d,lighting,"terrain_far",Some("cutout"),&[],true)],
-          [shadow("figure_near"),shadow("figure_far")],
-          std::array::from_fn(|i|raster(d,lighting,["scenery","character"][i%2],Some(if i>=2{"id_coverage"}else{"coverage"}),attachments,true)),
+          std::array::from_fn(|i|raster(d,lighting,"scenery",Some(if i==1{"id_coverage"}else{"coverage"}),attachments,true)),
           raster(d,lighting,"fullscreen",Some("sky"),attachments,true),
           forward_surface(d,lighting,"scenery","surface",attachments,forward),
-          forward_surface(d,lighting,"character","surface",attachments,forward),
        )
     };
     #[cfg(not(target_arch="wasm32"))]
-    let ((visuals,fixed,animated,coverage,sky,scenery,figures),ray_queries)=crate::pipeline_batch::together(d,||crate::ray_query::forward_module_and_build(d,&src,&build));
+    let ((visuals,fixed,coverage,sky,scenery),ray_queries)=crate::pipeline_batch::together(d,||crate::ray_query::forward_module_and_build(d,&src,&build));
     #[cfg(target_arch="wasm32")]
-    let ((visuals,fixed,animated,coverage,sky,scenery,figures),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
+    let ((visuals,fixed,coverage,sky,scenery),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
     let gather=signals.feedback.then(||crate::materials::tiles::gather(d));
-    Self{detail,rtt,ray_queries,visuals,fixed,animated,coverage,sky,scenery,figures,gather}
+    Self{detail,rtt,ray_queries,visuals,fixed,coverage,sky,scenery,gather}
  }
 }
 impl std::ops::Deref for Programs{
@@ -321,7 +318,7 @@ struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,bends:Vec<world::BendSample>,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,hydrology:Buffer,exposure:Buffer,
-    fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,cast:Cast,transport:Transport,world:Resources,
+    fx:super::effects::Effects,materials:super::materials::Materials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
 }
 struct ViewmodelBindings{
     pub(super) uniform:Buffer,
@@ -334,8 +331,8 @@ struct VisualBindings{
 struct SteadyBindings{
     medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
     visuals:Option<VisualBindings>,
-    fixed:[BindGroup;2],animated:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;4],gi:[BindGroup;2],
-    scenery:[BindGroup;2],figures:[BindGroup;2]
+    fixed:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;2],gi:[BindGroup;2],
+    scenery:[BindGroup;2],
 }
 fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials,pass:&RenderPipeline,entries:&[w::BindGroupEntry<'a>])->BindGroup {
     if !p.detail&&!p.signals.feedback{return group(d,pass,entries)}
@@ -392,8 +389,7 @@ impl SteadyBindings{
     let decals=p.signals.feedback.then(||buf(29,&t.cluster_words));
     let coverage=std::array::from_fn(|i|{
         let mut bindings=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)];
-        if i%2==1{bindings.push(buf(7,&r.world.poses))}
-        if i<2{bindings.extend(decals.clone())}
+        if i==0{bindings.extend(decals.clone())}
         material_group(d,p,maps,&p.coverage[i],&bindings)
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
@@ -429,13 +425,12 @@ impl SteadyBindings{
         }
     });
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,&r.hydrology);
-    Self{local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),
+    Self{local:r.local.bind(d,p,maps,models),distant:r.distant.bind(d,p,maps,models),
          medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile),
          medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
-         animated:std::array::from_fn(|i|group(d,&p.animated[i],&[buf(0,u),buf(7,&r.world.poses)])),
-         scenery:std::array::from_fn(|i|forward(i,u,&p.scenery,None)),figures:std::array::from_fn(|i|forward(i,u,&p.figures,Some((7,&r.world.poses))))}
+         scenery:std::array::from_fn(|i|forward(i,u,&p.scenery,None))}
  }
 }
 // The optional lens passes need full-size scratch only on first use.
@@ -1085,8 +1080,8 @@ extern "C"{
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
-   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
-      Self::assemble(canvas,game,manifest_text,base,human,horse,compact,w,h,scale,fixed_products,resolve_w,resolve_h,options,pipelines).await
+   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
+      Self::assemble(canvas,game,manifest_text,base,compact,w,h,scale,fixed_products,resolve_w,resolve_h,options,pipelines).await
    }
    #[wasm_bindgen(js_name=backgroundSlice)]
    pub fn background_slice(&mut self,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{self.background_rows(data,offset)}
@@ -1098,7 +1093,7 @@ impl Renderer{
 impl Renderer{
    #[cfg(target_arch="wasm32")]
    #[allow(clippy::too_many_arguments)]
-   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
+   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
       let (plan,recipe,manifest)=Plan::new(Some(canvas),game,manifest_text,compact,w,h,scale,fixed_products,resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]),options).await?;
       let device=&plan.context.device;
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
@@ -1115,7 +1110,7 @@ impl Renderer{
       if let Some(batch)=&pipelines{batch.finish()}
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
-      let source=Source{manifest,base,human,horse,coarse:None,ensemble:has_ensemble(game)};
+      let source=Source{manifest,base,coarse:None};
       let contents=Contents::new(device,&plan.context.queue,&game.project,source,&plan.choice.render_budgets).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       Ok(Renderer{pipelines,..plan.finish(game,program,contents).await?})
@@ -1124,44 +1119,25 @@ impl Renderer{
 /// The quality tier and the memory pools that suit the game and the card.
 struct Choice{tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,asked:crate::tier::RenderBudgets,card:Option<crate::pools::Card>,source:&'static str,reason:&'static str}
 /// The files that `Contents` come from.
-struct Source{manifest:Manifest,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,
+struct Source{manifest:Manifest,base:Vec<u8>,
    /// The maps to start with, unless the host installs them later.
-   coarse:Option<Vec<u8>>,
-   /// The game has background figures, whose files must be the ones it names.
-   ensemble:bool}
-fn has_ensemble(game:&Game)->bool{game.run.state.passive.as_ref().is_some_and(|p|!p.ensemble.is_empty())}
-pub(super) fn decode_actors(project:&world::Project,manifest:&Manifest,human:&[u8],horse:&[u8],ensemble:bool)->Result<Vec<art::ensemble::Outfit>,String>{
-   [("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{
-      if ensemble &&
-         let Some(pin)=project.assets.values().find(|a|a.format=="actor"&&a.settings["actor"]==key&&a.settings.get("poseBinding").is_some()) &&
-         (data.len()!=pin.bytes||world::digest(data)!=pin.digest){
-          return Some(Err(format!("ACT1 profile digest mismatch for {key}")))
-      }
-      if data.is_empty()&&!manifest.actors.iter().any(|name|name==key){return None}
-      Some(art::ensemble::Outfit::decode(data).and_then(|actor|{
-          if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
-      }))
-   }).collect()
-}
+   coarse:Option<Vec<u8>>}
 /// The level's geometry, materials and traced scene. They take longest to
 /// create after the pipelines and need none of them, so the desktop player
 /// creates them while the pipelines compile.
-struct Contents{cast:Cast,materials:super::materials::Materials,world:Resources,transport:Transport}
+struct Contents{materials:super::materials::Materials,world:Resources,transport:Transport}
 impl Contents{
    fn new(device:&Device,queue:&Queue,project:&world::Project,source:Source,budgets:&crate::tier::RenderBudgets)->Result<Self,String>{
-      let Source{manifest,base,human,horse,coarse,ensemble}=source;
+      let Source{manifest,base,coarse}=source;
       let compact=budgets.tier.compact();
-      let mut cast=Cast::new(project);
-      let actors=decode_actors(project,&manifest,&human,&horse,ensemble)?;
       let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
-      let world=Resources::new(device,queue,project,manifest,&base,budgets,&actors)?;
+      let world=Resources::new(device,queue,project,manifest,&base,budgets)?;
       let mut transport=Transport::new(device,&world.manifest,compact,project.game.terrain(),&project.game.environment,world.trace(crate::lighting::TRACE_BASE));
-      for actor in actors{cast.install(actor.body)?;}
       if let Some(coarse)=coarse{
          materials.stream(device,queue,&coarse)?;
          transport.ingest_material_albedo(queue,&coarse);
       }
-      Ok(Self{cast,materials,world,transport})
+      Ok(Self{materials,world,transport})
    }
 }
 /// A renderer before its pipelines: the device, the configured surface and the
@@ -1233,14 +1209,14 @@ impl Plan{
       let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
       let noise=grain_map(&device,&queue);
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
-      let Contents{cast,materials,world,mut transport}=contents;
+      let Contents{materials,world,mut transport}=contents;
       #[cfg(not(target_arch="wasm32"))]
       settle_ray_queries(&device,&mut program,&mut transport);
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);
       let exposure=views::exposure_buffer(&device);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,cast,world};
+      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,hydrology,exposure,fx,uniform,materials,shadow,transport,noise,world};
       let bind=SteadyBindings::new(&device,&program,&steady);
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let extensions=extensions::Runtime::new(&device,&queue,&game.project,&targets,&program,&steady).map_err(err)?;
@@ -1449,7 +1425,7 @@ impl Renderer{
               }info
           }),"device":self.device_info,"profile":self.tier.name(),"frame":self.frames,
           "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"cloudSkyBytes":r.dome.cloud_sky_bytes(),"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered||(f.cloud_ctrl[3]&2)!=0{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
-          "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"cast":r.cast.report(),"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
+          "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
           "pluginLights":r.lamps.published_report(&r.transport.clusters.omitted,&r.transport.clusters.partial),"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
           "mode":f.settings[3],"debug":f.settings[2]});
@@ -1477,17 +1453,17 @@ impl Renderer{
        report["sunCascadeRefresh"]=r.distant.refresh_report();
        report["scalableTargetBytes"]=json!(self.targets.scalable_bytes()+
            self.subs.iter().map(views::Sub::scalable_bytes).sum::<usize>());
-       let (vis_opaque,inst_opaque,actor_opaque,static_opaque)=r.world.opaque_triangles(&r.cast);
-       let opaque_triangles=vis_opaque+inst_opaque+actor_opaque+static_opaque;
+       let (vis_opaque,inst_opaque,static_opaque)=r.world.opaque_triangles();
+       let opaque_triangles=vis_opaque+inst_opaque+static_opaque;
        let transparent_triangles=r.world.transparent_triangles();
        let [iw,ih,_,_]=self.targets.dimensions();
        let internal_pixels=u64::from(iw)*u64::from(ih);
        report["opaqueTriangles"]=json!(opaque_triangles);
        report["overdraw"]=json!({
            "opaqueTriangles":opaque_triangles,
-           "opaqueBreakdown":{"visuals":vis_opaque,"instanced":inst_opaque,"actors":actor_opaque,"staticResident":static_opaque},
+           "opaqueBreakdown":{"visuals":vis_opaque,"instanced":inst_opaque,"staticResident":static_opaque},
            "transparentTriangles":transparent_triangles,
-           "opaqueDraws":r.world.opaque_draws(&r.cast),
+           "opaqueDraws":r.world.opaque_draws(),
            "transparentDraws":r.world.transparent_draws(),
            "internalPixels":internal_pixels,
            "opaqueTrianglesPerPixel":if internal_pixels>0{opaque_triangles as f64/internal_pixels as f64}else{0.0},
@@ -1598,7 +1574,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let last=self.frame;
       let delta=last.eye.truncate().distance(eye);
       let env=&game.project.game.environment;
-      let mut weather_state=game.run.state.host().and_then(|g|g.weather.clone()).unwrap_or_else(||env.into());
+      let mut weather_state=game.run.state.play.as_ref().and_then(|g|g.weather.clone()).unwrap_or_else(||env.into());
       if let Some(v)=camera.sun{weather_state.sun=v}
       if let Some(v)=camera.strength{weather_state.sun_strength=v}
       if let Some(v)=camera.fog{weather_state.fog=v}
@@ -1728,16 +1704,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       };
       let r=&mut self.steady;
       let prep=super::timestamp();
-      if let Some(film)=&self.film{film.pose(&mut r.cast,ticks,camera.alpha)?;}
-      r.cast.realtime=!offline;
-      r.cast.wind=weather.x;
       let sight=Sight::new(&sights[..seen]);
-      r.cast.prepare(t,&game.run.state,sight,camera.seconds,alpha,reset&&!offline,&camera.selected,camera.audit);
       let poses=super::timestamp();
       let layered=if offline&&!camera.film_actors.is_empty(){
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
-      r.fx.prepare(t,&self.queue,&game.run,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
+      r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
       let entered=r.fx.simulation.enter(game.renderer_epoch,camera.clear_gi&&!camera.live);
       // Cloth and hair follow the game as well. Films and stills start them with the picture.
       let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
@@ -1748,7 +1720,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
-      r.world.update(&self.queue,&r.cast,sight,layered.as_ref().unwrap_or(&game.run.state),alpha,reset,camera.audit,camera.boxes.len());
+      r.world.update(&self.queue,sight,layered.as_ref().unwrap_or(&game.run.state),alpha,reset,camera.audit,camera.boxes.len());
       // Skin near enough for its light to cross pixels leaves that light to
       // the screen filter. Farther off the surface shader keeps it all, and
       // neither the mark nor the pass costs anything.
@@ -1802,7 +1774,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let posed=layered.as_ref().unwrap_or(&game.run.state);
       let decal_alpha=camera.alpha.clamp(0.,1.);
       let decal_tick_f=posed.tick as f32+decal_alpha-1.;
-      let runtime_decals=posed.host().map(|g|&g.decals);
+      let runtime_decals=posed.play.as_ref().map(|g|&g.decals);
       if r.decals.update(quality.has(quality::DECALS),quality.has(quality::DECAL_MAPS),[center.x,center.z],runtime_decals,decal_tick_f,|id|posed.presentation(id,decal_alpha),|id|r.materials.slot(id)){
           self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
       }
@@ -1818,26 +1790,17 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           ||(f.cloud_shape-last.cloud_shape).abs().max_element()>0.04||f.cloud_ctrl[0]!=last.cloud_ctrl[0]||f.cloud_ctrl[1]!=last.cloud_ctrl[1]||(f.cloud_ctrl[3]&2)!=(last.cloud_ctrl[3]&2)
           ||(f.sky-last.sky).abs().max_element()>0.015||(f.zenith-last.zenith).abs().max_element()>0.015||f.sky_diffuse!=last.sky_diffuse;
       self.box_signature=signature;
-      let mut dynamic;
-      let moving=if let Some(models)=&r.world.visuals{
-          dynamic=Vec::with_capacity(r.cast.proxies.len()+models.proxies().len());
-          dynamic.extend_from_slice(&r.cast.proxies);
-          dynamic.extend_from_slice(models.proxies());
-          dynamic.as_slice()
-      }else{r.cast.proxies.as_slice()};
+      let moving=r.world.visuals.as_ref().map(|models|models.proxies()).unwrap_or(&[]);
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
       if let Some(models)=&r.world.visuals{
           r.transport.refit_traced(&self.queue,models.traced_updates());
       }
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
-      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(r.cast.proxies.len(),planes),quality.has(quality::MESH_TRACING));
+      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
-      // Rigged actors draw over cached static depth. Wind moves terrain cards.
-      let actors=r.cast.proxies.iter().map(|b|{let (lo,hi)=(Vec4::from_array(b.min).truncate(),Vec4::from_array(b.max).truncate());
-          crate::shadows::Caster{center:(lo+hi)*0.5,radius:(hi-lo).length()*0.5,stamp:0}}).collect::<Vec<_>>();
       let wind=(r.world.shadow_count>0||r.world.visuals.as_ref().is_some_and(|v|v.has_wind()))&&f.weather.x!=0.;
-      r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,shadow_keys,&actors,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights(),offline);
-      let shadow_state=r.world.shadow_state(&r.cast,&frustums,f.weather.x,camera.seconds);
+      r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,shadow_keys,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,self.extensions.reads_local_lights(),offline);
+      let shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.
       let side=self.steady.distant.image.width;
@@ -1868,7 +1831,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Upload the same coefficients used for buoyancy, flow and wake queries.
       // A dry level must clear the active bit left behind by the previous scene.
       if t.hydrology.is_some() && !self.extensions.replaces_water{
-          let coefficients=world::water::pack(t,env.water_y,game.run.state.host().map(|g|&g.physics),camera.seconds,camera.eye);
+          let coefficients=world::water::pack(t,env.water_y,game.run.state.play.as_ref().map(|g|&g.physics),camera.seconds,camera.eye);
           self.queue.write_buffer(&r.hydrology,0,bytemuck::cast_slice(&coefficients));
       }else if self.generation==0{
           self.queue.write_buffer(&r.hydrology,0,&[0u8;32]);
@@ -1907,12 +1870,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
          self.frame.rtt=[0,populated_mask,0,0];
          let r=&mut self.steady;
-         r.fx.prepare(t,&self.queue,&game.run,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects);
+         r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects);
          r.fx.simulation.prepare(&self.queue,posed,camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
          r.world.rewind(&self.queue);
          self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&self.frame));
          if t.hydrology.is_some() && !self.extensions.replaces_water{
-             let coefficients=world::water::pack(t,env.water_y,game.run.state.host().map(|g|&g.physics),camera.seconds,camera.eye);
+             let coefficients=world::water::pack(t,env.water_y,game.run.state.play.as_ref().map(|g|&g.physics),camera.seconds,camera.eye);
              self.queue.write_buffer(&r.hydrology,0,bytemuck::cast_slice(&coefficients));
          }
          commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame display")});
@@ -2220,14 +2183,13 @@ impl Renderer{
         let p=&self.program;let r=&self.steady;let b=&self.bind;
         let geo=&r.world;
         let models=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
-        let k=if ids{2}else{0};
-        // Match the forward pass submission order (scenery, instances, actors, models)
+        let k=usize::from(ids);
+        // Match the forward pass submission order (scenery, instances, models)
         // so equal-depth ties resolve identically between coverage and shading.
         pass.set_pipeline(&p.coverage[k]);pass.set_bind_group(0,&b.coverage[k],&[]);
         pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));pass.set_index_buffer(geo.sorted.slice(..),w::IndexFormat::Uint32);
         pass.draw_indexed_indirect(&geo.commands,0);
         geo.instances.draw(pass,&geo.source,false);
-        pass.set_pipeline(&p.coverage[k+1]);pass.set_bind_group(0,&b.coverage[k+1],&[]);geo.draw_actors(pass,&r.cast);
         if let Some(((v,program),bind))=models{
             if ids{
                 pass.set_pipeline(&program.coverage[1]);pass.set_bind_group(0,&bind.coverage[1],&[]);
@@ -2354,10 +2316,6 @@ impl Renderer{
             if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
             geo.instances.draw_cascade(pass,&geo.source,level);
         }
-        if r.distant.has_cast_actors[level]{
-            pass.set_pipeline(&p.animated[level]);pass.set_bind_group(0,&b.animated[level],&[]);
-            geo.draw_actors(pass,&r.cast);
-        }
         if let Some(((v,program),bind))=models{
             pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
             v.draw_cascade(pass,level,true);
@@ -2377,10 +2335,6 @@ impl Renderer{
                     pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
                     if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
                     geo.instances.draw_cascade(&mut pass,&geo.source,level);
-                }
-                if r.distant.has_cast_actors[level]{
-                    pass.set_pipeline(&p.animated[level]);pass.set_bind_group(0,&b.animated[level],&[]);
-                    geo.draw_actors(&mut pass,&r.cast);
                 }
                 if let Some(((v,program),bind))=models{
                     pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
@@ -2418,11 +2372,11 @@ impl Renderer{
     }
     if r.distant.due.contains(&true){
         journal.add(Pass::DistantShadows);
-        r.distant.record(e,geo,p,&b.distant,&r.cast,timer);
+        r.distant.record(e,geo,p,&b.distant,timer);
     }
     if r.local.busy(){
         journal.add(Pass::LocalShadows);
-        r.local.record(e,geo,p,&b.local,&r.cast,timer);
+        r.local.record(e,geo,p,&b.local,timer);
     }
     if self.frame.cloud_ctrl[0]!=0&&(self.frame.cloud_ctrl[1]!=0||(self.frame.cloud_ctrl[3]&2)!=0){
         journal.add(Pass::CloudShadow);
@@ -2517,7 +2471,6 @@ impl Renderer{
         pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));pass.set_index_buffer(geo.sorted.slice(..),w::IndexFormat::Uint32);
         pass.draw_indexed_indirect(&geo.commands,0);
         geo.instances.draw(&mut pass,&geo.source,false);
-        pass.set_pipeline(&p.figures);pass.set_bind_group(0,&b.figures[i],&[]);geo.draw_actors(&mut pass,&r.cast);
         if let Some(((m_vis,program),bind))=models{
             use crate::visual::Program;
             for (kind,pipeline,group) in [(Program::Plain,&program.solid,&bind.solid),(Program::Deep,&program.deep,&bind.deep),(Program::Living,&program.living,&bind.living)]{

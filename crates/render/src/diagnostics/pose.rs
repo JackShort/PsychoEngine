@@ -5,7 +5,6 @@
 use super::overlay::Sketch;
 use super::*;
 use crate::visual::{MeasuredBatch, PosedJoint, VertexPayload};
-use art::cast::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -178,7 +177,7 @@ impl Extents {
         } else {
             json!({"metres":null,"reason":"No terrain in this world. Supply groundY for a reference plane."})
         };
-        let support=game.run.state.host().and_then(|play|{
+        let support=game.run.state.play.as_ref().and_then(|play|{
             let filter=QueryFilter{ignore:entity.map(str::to_string),terrain:false,limit:1,..Default::default()};
             let query=PhysicsQuery::Ray{origin:(self.lowest+Vec3::Y*0.12).to_array(),
                 direction:Vec3::NEG_Y.to_array(),distance:100.,filter};
@@ -301,152 +300,6 @@ async fn scenery_bounds(
     Ok(())
 }
 
-fn actor_pos(skin: &crate::rig::Skin, vertex: &Vertex) -> Vec3 {
-    let [x, y, kind, z] = vertex.finish;
-    let p = Vec3::from_array(vertex.pos);
-    if kind == art::CAPE {
-        let [u,v]=vertex.uv.map(|t|t as f32/65535.);
-        return art::cloth::point(&skin.current, z, p, u, v);
-    }
-    if !(32..64).contains(&kind) {
-        return skin.current[z as usize].transform_point3(p);
-    }
-    let weights = [
-        x,
-        y,
-        z,
-        255u8.saturating_sub(x).saturating_sub(y).saturating_sub(z),
-    ];
-    vertex
-        .tag
-        .to_le_bytes()
-        .into_iter()
-        .zip(weights)
-        .filter(|(_, w)| *w > 0)
-        .map(|(j, w)| skin.current[16 + j as usize].transform_point3(p) * (w as f32 / 255.))
-        .sum()
-}
-
-async fn actor_bounds(
-    r: &Renderer,
-    terrain: &Terrain,
-    o: &Options,
-    output: &mut Measurements,
-    budget: &mut Budget,
-) -> Result<(), String> {
-    let g = &r.steady.world;
-    let cast = &r.steady.cast;
-    let groups = cast
-        .batches
-        .iter()
-        .enumerate()
-        .filter_map(|(k, batch)| {
-            let skins = batch
-                .iter()
-                .filter(|v| (o.low..=o.high).contains(&(v.data.x as u32)))
-                .collect::<Vec<_>>();
-            (!skins.is_empty()).then(|| (g.parts[k].clone(), skins))
-        })
-        .collect::<Vec<_>>();
-    let ranges = groups
-        .iter()
-        .map(|(span, _)| span.clone())
-        .collect::<Vec<_>>();
-    let data = vertices::<Vertex>(r, &g.rig_vertices, &g.rig_indices, &ranges, budget).await?;
-    for ((_, skins), vertices) in groups.iter().zip(&data) {
-        for skin in skins {
-            let selected = |v: &&Vertex| !o.cloth || matches!(v.finish[2], 9 | 25);
-            charge(budget, vertices.len())?;
-            let b = output.entry(skin.data.x as u32).or_default();
-            b.source = "actor";
-            b.draws += 1;
-            for v in vertices.iter().map(|(_, v)| v).filter(selected) {
-                b.add(actor_pos(skin, v), terrain, o.ground_y)?
-            }
-        }
-    }
-    for ((range, skins), _) in groups.iter().zip(&data) {
-        for skin in skins {
-            output.get_mut(&(skin.data.x as u32)).unwrap().triangles += range.len() / 3
-        }
-    }
-    output.retain(|_, b| b.samples > 0);
-    Ok(())
-}
-
-pub(super) fn add_actor_joints(cast: &Cast, o: &Options, rows: &mut Vec<PosedJoint>, total: &mut usize) {
-    // Compact cast rigs use a canonical order for retained motion channels.
-    // Their matrices transform bind-space points. Procedural joints instead
-    // transform geometry modeled relative to each pivot.
-    use world::visual::ensemble::{HUMAN_LINKS,HORSE_LINKS};
-    const PERSON: [&str; 16] = [
-        "pelvis",
-        "spine",
-        "head",
-        "shoulder0",
-        "shoulder1",
-        "elbow0",
-        "elbow1",
-        "hip0",
-        "hip1",
-        "knee0",
-        "knee1",
-        "foot0",
-        "foot1",
-        "hand0",
-        "hand1",
-        "back",
-    ];
-    const PERSON_LINKS: [usize; 16] = [0, 0, 1, 1, 1, 3, 4, 0, 0, 7, 8, 9, 10, 6, 5, 1];
-    const MOUNT_LINKS: [usize; 16] = [0, 0, 1, 0, 0, 0, 0, 0, 4, 5, 6, 7, 8, 9, 10, 11];
-    for (k, group) in cast.batches.iter().enumerate() {
-        let kind = k / LEVELS;
-        let rig = cast.inspection_rig(kind);
-        let imported = rig.is_some();
-        let links: &[usize] = match (kind, imported) {
-            (BODY | RIDER, true) => &HUMAN_LINKS,
-            (BODY | RIDER, false) => &PERSON_LINKS,
-            (HORSE, true) => &HORSE_LINKS,
-            (HORSE, false) => &MOUNT_LINKS,
-            (ENGINE, _) => &[0, 0, 0, 0, 0, 0],
-            _ => &[0],
-        };
-        for skin in group {
-            let tag = skin.data.x as u32;
-            if !(o.low..=o.high).contains(&tag) {
-                continue;
-            }
-            *total += links.len();
-            for (node, &parent) in links.iter().enumerate() {
-                if rows.len() >= MAX_JOINTS {
-                    break;
-                }
-                let (name, matrix) = if let Some(info) = rig {
-                    let rest = Vec3::from_array(info.rest[node]);
-                    let m = skin.current[16 + node] * Mat4::from_translation(rest);
-                    (info.names[node].clone(), m)
-                } else {
-                    let name = if matches!(kind, BODY | RIDER) {
-                        PERSON[node].into()
-                    } else {
-                        format!("pivot-{node}")
-                    };
-                    (name, skin.current[node])
-                };
-                rows.push(PosedJoint {
-                    tag,
-                    part: 0,
-                    node,
-                    name,
-                    parent: (node != 0).then_some(parent),
-                    world: matrix,
-                    skin: imported,
-                });
-            }
-        }
-    }
-}
-
 pub(super) fn joint_rows(rows: &[PosedJoint], f: &Frame, sketch: &mut Sketch) -> Vec<Value> {
     let all = rows
         .iter()
@@ -488,20 +341,18 @@ pub(super) async fn observe(
         );
     }
     let g = &r.steady.world;
-    let (mut joints, mut total) = if let Some(v) = &g.visuals {
+    let (joints, total) = if let Some(v) = &g.visuals {
         v.posed_joints(&g.manifest.visuals, o.low, o.high, MAX_JOINTS)
             .map_err(err)?
     } else {
         (vec![], 0)
     };
-    add_actor_joints(&r.steady.cast, o, &mut joints, &mut total);
     let records = joint_rows(&joints, &r.frame, sketch);
     let mut budget = Budget::default();
     let mut measured = Measurements::default();
     let terrain = game.project.game.terrain();
     let result = async {
         visual_bounds(r, terrain, o, &mut measured, &mut budget, lists).await?;
-        actor_bounds(r, terrain, o, &mut measured, &mut budget).await?;
         if measured.is_empty() {
             scenery_bounds(r, terrain, o, &mut measured, &mut budget, lists).await?
         }
@@ -520,14 +371,7 @@ pub(super) async fn observe(
     let bounds = measured
         .iter()
         .map(|(&tag, b)| {
-            let name = g.manifest.labels.get(&tag).map(String::as_str).or_else(|| {
-                r.steady
-                    .cast
-                    .marks
-                    .iter()
-                    .find(|row| row["tag"] == tag)
-                    .and_then(|row| row["entity"].as_str())
-            });
+            let name = g.manifest.labels.get(&tag).map(String::as_str);
             let mut data = b.finish(tag, sketch, &r.frame, game, o, name);
             if b.source == "static" {
                 data["submittedTriangles"] = Value::Null
@@ -540,7 +384,7 @@ pub(super) async fn observe(
         "source":"submitted LOD vertices, blend shapes and current skin matrices before shader-only wind and opacity",
         "geometryReadBytes":budget.bytes,"vertexSamples":budget.vertices,
         "joints":records,"jointCount":total,"jointRowsOmitted":total.saturating_sub(records.len()),
-        "jointSource":"sampled visual hierarchy or compact cast palette and bind pivots",
+        "jointSource":"sampled visual hierarchy",
         "jointUnavailable":(total==0).then_some("No active rig for this subject")}),
     )
 }

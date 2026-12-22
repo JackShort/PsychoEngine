@@ -19,7 +19,6 @@ pub(crate) struct View<'a> {
     pub previous: &'a Map<String, crate::arcade::Presentation>,
     pub pose_tick: u32,
     pub joint_layers: &'a crate::visual::joints::History,
-    pub ensemble: &'a crate::visual::ensemble::Tracks,
     pub weather: &'a crate::climate::Weather,
     pub sounds: &'a crate::audio::Transport,
 }

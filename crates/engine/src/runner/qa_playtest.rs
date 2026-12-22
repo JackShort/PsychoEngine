@@ -161,11 +161,7 @@ impl Plan {
             !persist || active_runs < MAX_RUNS,
             "session already holds {MAX_RUNS} active runs; stop old runs before persisting reproducers"
         );
-        let default_seat = if p.game.play.is_some() || !p.game.armies.is_empty() || p.counts().players > 0 {
-            0
-        } else {
-            PLAYER_NONE as u32
-        };
+        let default_seat = 0;
         let seat: u8 = a.int("seat", default_seat)?.try_into()?;
         let work = (seeds.len() as u64).saturating_mul(ticks as u64);
         ensure!(work <= MAX_WORK, "playtest exceeds {MAX_WORK} simulated ticks");
@@ -354,7 +350,6 @@ fn find_primary_actor(p: &Project) -> Option<String> {
                     .is_some_and(|b| b.kind == world::BodyKind::Kinematic && !b.sensor)
         })
         .or_else(|| p.scene.entities.iter().find(|e| e.components.driver.is_some()))
-        .or_else(|| p.scene.entities.iter().find(|e| e.components.player.is_some()))
         .map(|e| e.id.clone())
 }
 
@@ -438,22 +433,8 @@ fn progress_digest(run: &Run) -> String {
             .collect();
         let level_id = play.level.as_ref().map(|l| l.id.as_str());
         world::fingerprint(&(&play.state, &poses, &play.ui, level_id, &run.state.result))
-    } else if let Some(walker) = &run.state.walker {
-        world::fingerprint(&(
-            walker.p.0,
-            walker.p.1,
-            &walker.completed,
-            &walker.inventory,
-            &run.state.result,
-        ))
     } else {
-        let groups: Vec<(&str, i32, i32, i32, bool)> = run
-            .state
-            .groups
-            .iter()
-            .map(|g| (g.id.as_str(), g.center.0, g.center.1, g.active, g.routing))
-            .collect();
-        world::fingerprint(&(&groups, &run.state.result))
+        world::fingerprint(&run.state.result)
     }
 }
 
@@ -806,8 +787,6 @@ fn make_ui_model(p: &Project, run: &Run, phase: &str) -> Value {
         "title": p.game.name,
         "description": p.game.description,
         "input": controls_plan,
-        "selected": [],
-        "teams": p.game.armies,
         "settings": {"sound": true},
     })
 }
@@ -1126,49 +1105,9 @@ fn run_seed(shared: &Shared, index: usize) -> Result<Option<SeedOutcome>> {
                         seat: plan.seat,
                         action: Action::Input,
                         input: Value::Object(map),
-                        ..Default::default()
                     };
                     if run.enqueue(cmd.clone()).is_ok() {
                         recorded_inputs.push(cmd);
-                        inputs_since_progress += 1;
-                    }
-                }
-            } else if !run.state.groups.is_empty() && due {
-                // Battle mode autonomous commands for owned active groups.
-                let owned: Vec<usize> = run
-                    .state
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, g)| g.owner == plan.seat && g.active > 0 && !g.routing)
-                    .map(|(i, _)| i)
-                    .collect();
-                if !owned.is_empty() {
-                    let g_idx = owned[rng.range(owned.len())];
-                    let action = match rng.range(3) {
-                        0 => Action::Advance,
-                        1 => Action::Move,
-                        _ => Action::Hold,
-                    };
-                    let dx = (rng.range(2000) as i32) - 1000;
-                    let dy = (rng.range(2000) as i32) - 1000;
-                    let g = &run.state.groups[g_idx];
-                    cmd_seq += 1;
-                    let cmd = Command {
-                        id: format!("qa-s{seed}-t{}-{cmd_seq}", tick + 1),
-                        tick: tick + 1,
-                        seat: plan.seat,
-                        action: action.clone(),
-                        groups: vec![g_idx],
-                        point: Some(Pos(
-                            (g.center.0 + dx).clamp(-4500, 4500),
-                            (g.center.1 + dy).clamp(-4500, 4500),
-                        )),
-                        ..Default::default()
-                    };
-                    if run.enqueue(cmd.clone()).is_ok() {
-                        recorded_inputs.push(cmd);
-                        controls_exercised.insert(format!("{action:?}"));
                         inputs_since_progress += 1;
                     }
                 }

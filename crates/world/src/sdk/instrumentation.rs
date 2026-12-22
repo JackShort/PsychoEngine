@@ -87,30 +87,6 @@ impl Profiler {
                 ("cpu.commit", e, f),
                 ("cpu.trail", f, g),
             ]);
-        } else if state.walker.is_some() {
-            phases.extend([
-                ("cpu.prepareInputs", a, b),
-                ("cpu.actions", b, c),
-                ("cpu.prepareMovement", c, d),
-                ("cpu.movement", d, e),
-                ("cpu.interactions", e, f),
-                ("cpu.trail", f, g),
-            ]);
-        } else {
-            if b >= a && c >= b && d >= c && (b != 0. || c != 0.) {
-                phases.extend([
-                    ("cpu.plan", a, b),
-                    ("cpu.script", b, c),
-                    ("cpu.applyOrders", c, d),
-                ]);
-            } else {
-                phases.push(("cpu.plan", a, d));
-            }
-            phases.extend([
-                ("cpu.navigation", d, e),
-                ("cpu.crowd", e, f),
-                ("cpu.resolveAndTrail", f, g),
-            ]);
         }
         let ticks = &mut self.history.ticks;
         if ticks.len() == HISTORY {

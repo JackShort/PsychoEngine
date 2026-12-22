@@ -1365,7 +1365,6 @@ mod tests {
 
     fn world_trail_run(src: &str, emitter_json: Value, extra_entities: Vec<Value>) -> crate::Run {
         let mut p = crate::fixtures::example();
-        p.game.armies.clear();
         p.game.play = Some(crate::Play::default());
         p.game.terrain = Some(crate::Terrain::default());
         p.kits.clear();
@@ -1421,7 +1420,7 @@ mod tests {
 
         // After 60 ticks (30 east + 30 north), both legs of the 90-degree turn exist in world space.
         run.advance(60).unwrap();
-        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let trail = &run.state.play.as_ref().unwrap().emitter_trails["mover"];
         let now60 = trail_seconds(run.state.tick, 1.0);
         let live60 = collect_live(trail, now60, &config);
         assert_eq!(live60.len(), 60);
@@ -1439,7 +1438,7 @@ mod tests {
 
         // Cut rate to 0 for 30 ticks (0.5 s) while emitter runs far away (+150 m in X).
         run.advance(30).unwrap();
-        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let trail = &run.state.play.as_ref().unwrap().emitter_trails["mover"];
         let now90 = trail_seconds(run.state.tick, 1.0);
         let live90 = collect_live(trail, now90, &config);
         assert_eq!(live90.len(), 60, "cutting rate to 0 must not wipe already-born particles");
@@ -1451,14 +1450,14 @@ mod tests {
 
         // At tick 150 (t = 2.5 s, lifetime = 2.0 s), leg 1 [0..0.5s] expired, leg 2 [0.5..1.0s] still alive.
         run.advance(60).unwrap();
-        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let trail = &run.state.play.as_ref().unwrap().emitter_trails["mover"];
         let live150 = collect_live(trail, trail_seconds(run.state.tick, 1.0), &config);
         assert_eq!(live150.len(), 30);
         assert!(live150.iter().all(|&(b, s)| b >= 30 && (s.position[0] - 30.).abs() < 1e-5));
 
         // At tick 185 (t > 3.0 s), every particle has aged out cleanly.
         run.advance(35).unwrap();
-        let trail = &run.state.host().unwrap().emitter_trails["mover"];
+        let trail = &run.state.play.as_ref().unwrap().emitter_trails["mover"];
         let live185 = collect_live(trail, trail_seconds(run.state.tick, 1.0), &config);
         assert!(live185.is_empty(), "all particles should expire once age >= lifetime");
     }
@@ -1491,7 +1490,7 @@ mod tests {
         run.advance(45).unwrap();
 
         let end_digest = run.state.digest();
-        let end_trail = run.state.host().unwrap().emitter_trails["mover"].clone();
+        let end_trail = run.state.play.as_ref().unwrap().emitter_trails["mover"].clone();
         let paused_now = trail_seconds(run.state.tick, 1.0);
         let live_paused = collect_live(&end_trail, paused_now, &config);
         let live_half = collect_live(&end_trail, trail_seconds(run.state.tick, 0.5), &config);
@@ -1501,18 +1500,18 @@ mod tests {
         run.seek(20).unwrap();
         run.advance(70).unwrap();
         assert_eq!(run.state.digest(), end_digest);
-        assert_eq!(run.state.host().unwrap().emitter_trails["mover"], end_trail);
-        assert_eq!(collect_live(&run.state.host().unwrap().emitter_trails["mover"], paused_now, &config), live_paused);
+        assert_eq!(run.state.play.as_ref().unwrap().emitter_trails["mover"], end_trail);
+        assert_eq!(collect_live(&run.state.play.as_ref().unwrap().emitter_trails["mover"], paused_now, &config), live_paused);
 
         // Restore recording checkpoint and advance to tick 90.
         run.restore(&saved).unwrap();
         run.advance(45).unwrap();
         assert_eq!(run.state.digest(), end_digest);
-        assert_eq!(run.state.host().unwrap().emitter_trails["mover"], end_trail);
-        assert_eq!(collect_live(&run.state.host().unwrap().emitter_trails["mover"], trail_seconds(run.state.tick, 0.5), &config), live_half);
+        assert_eq!(run.state.play.as_ref().unwrap().emitter_trails["mover"], end_trail);
+        assert_eq!(collect_live(&run.state.play.as_ref().unwrap().emitter_trails["mover"], trail_seconds(run.state.tick, 0.5), &config), live_half);
 
         // Paused presentation (speed = 0 -> tick fixed at 90, alpha = 1.0) is invariant across repeated frames.
-        let paused_again = collect_live(&run.state.host().unwrap().emitter_trails["mover"], trail_seconds(run.state.tick, 1.0), &config);
+        let paused_again = collect_live(&run.state.play.as_ref().unwrap().emitter_trails["mover"], trail_seconds(run.state.tick, 1.0), &config);
         assert_eq!(paused_again, live_paused);
     }
 
@@ -1601,7 +1600,6 @@ mod tests {
             ..Default::default()
         };
         let mut p = crate::fixtures::example();
-        p.game.armies.clear();
         p.game.play = Some(crate::Play::default());
         p.game.terrain = Some(crate::Terrain::default());
         p.kits.clear();
@@ -1626,7 +1624,7 @@ mod tests {
         p.scripts.insert(p.game.rules.clone(), src.into());
         let mut run = crate::Run::new(&p, &crate::cook_rules(src).unwrap(), 119, 0).unwrap();
         run.advance(20).unwrap();
-        let trail = &run.state.host().unwrap().emitter_trails["exhaust"];
+        let trail = &run.state.play.as_ref().unwrap().emitter_trails["exhaust"];
         let live = collect_live(trail, trail_seconds(run.state.tick, 1.0), &config);
         assert_eq!(live.len(), 20);
         // Child offset +2 in Z follows parent's X translation while leaving older particles behind.
@@ -1725,7 +1723,7 @@ mod tests {
         let src = "return {step(f){return {actors:{mover:{emitter:{rate:f.tick%40===0?300:0}}}}}}";
         let mut run = world_trail_run(src, emitter, vec![]);
         run.advance(130).unwrap();
-        let log = run.state.host().unwrap().emission.rates("mover").unwrap().clone();
+        let log = run.state.play.as_ref().unwrap().emission.rates("mover").unwrap().clone();
         assert_eq!([79., 80., 119., 120.].map(|t| log.count(t)), [5, 10, 10, 15]);
         let last: Vec<_> = log.runs(10, 15).collect();
         assert!(matches!(last[..], [BirthRun { first: 10, count: 5, .. }]), "{last:?}");
@@ -1735,7 +1733,7 @@ mod tests {
         assert!(!serde_json::to_string(&run.state).unwrap().contains("emission\":{"));
         run.seek(35).unwrap();
         run.advance(95).unwrap();
-        assert_eq!(run.state.host().unwrap().emission.rates("mover"), Some(&log));
+        assert_eq!(run.state.play.as_ref().unwrap().emission.rates("mover"), Some(&log));
 
         // 6. Up to its first change, the log agrees with the steady window it takes over from.
         for (rate, start) in [(7.3f32, 0.), (60., 0.4), (490., 0.)] {
@@ -1768,14 +1766,14 @@ mod tests {
         let mut run = world_trail_run(src, emitter, vec![]);
         for (ticks, gameplay, shown) in [(30, 30, 30), (30, 30, 60), (10, 40, 70)] {
             run.advance(ticks).unwrap();
-            let game = run.state.host().unwrap();
+            let game = run.state.play.as_ref().unwrap();
             assert_eq!(game.emitter_trails["mover"].total_births, gameplay);
             assert_eq!(game.emitter_trail("mover").unwrap().total_births, shown);
         }
 
         // 9. A burst is born whole at the start of a pulse, on top of the rate, and once per pulse.
         let births = |run: &crate::Run, at: f64, c: &Config| {
-            let game = run.state.host().unwrap();
+            let game = run.state.play.as_ref().unwrap();
             match c.space {
                 Space::Local => game.emission.rates("mover").unwrap().count(at * 60.),
                 Space::World => game.emitter_trail("mover").unwrap().births_at_or_before(at),
@@ -1812,13 +1810,13 @@ mod tests {
             run.advance(45).unwrap();
             assert_eq!(births(&run, 45. / 60., &c), 20 + 41, "{space:?}");
             if space == Space::World {
-                assert_eq!(run.state.host().unwrap().emitter_trails["mover"].total_births, 20 + 31);
+                assert_eq!(run.state.play.as_ref().unwrap().emitter_trails["mover"].total_births, 20 + 31);
             }
             // A state from the network carries no local record. That is not a new pulse.
             let mut state = serde_json::from_value::<crate::State>(json!(run.state)).unwrap();
             assert_eq!(state.digest(), run.state.digest());
             let live = |s: &crate::State| {
-                let game = s.host().unwrap();
+                let game = s.play.as_ref().unwrap();
                 match space {
                     Space::Local => game.emission.rates("mover").unwrap().window(46., &c).requested,
                     Space::World => game.emitter_trail("mover").unwrap().window(46. / 60., &c).requested,

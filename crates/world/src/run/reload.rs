@@ -152,14 +152,13 @@ impl Run{
         if self.template.game.id!=next_project.game.id
             || self.template.game.scene!=next_project.game.scene
             || self.template.game.play.is_some()!=next_project.game.play.is_some()
-            || self.template.game.armies.len()!=next_project.game.armies.len()
         {
             return Err("restart_required: game identity, scene ID or mode changed".into());
         }
         let baked_ops=self.settled_pose_ops();
         let mut effective=next_project.clone();
         if pose_mode==PoseMode::BakeSettled{
-            if let Some(host)=self.state.host(){
+            if let Some(host)=self.state.play.as_ref(){
                 for entity in &mut effective.scene.entities{
                     if let Some(body)=host.physics.pose(&entity.id){
                         entity.components.transform.translation=body.translation;
@@ -267,7 +266,7 @@ impl Run{
     /// poses currently differ from the authored scene template.
     pub fn settled_pose_ops(&self)->Vec<Value>{
         let mut ops=Vec::new();
-        let Some(host)=self.state.host() else{return ops};
+        let Some(host)=self.state.play.as_ref() else{return ops};
         let eps=1e-4f32;
         let diff3=|a:[f32;3],b:[f32;3]|(0..3).any(|i|(a[i]-b[i]).abs()>eps);
         let diff4=|a:[f32;4],b:[f32;4]|(0..4).any(|i|(a[i]-b[i]).abs()>eps);
@@ -375,7 +374,7 @@ impl Run{
         let kind=if t.epoch.input.is_some(){"plugin.inputChanged"}
             else if t.epoch.kind.as_deref()==Some("scene"){"scene.swapped"}
             else{"module.reloaded"};
-        self.events.push(Event::new(state.tick,kind,None,None,None,&json!(t.epoch).to_string()));
+        self.events.push(Event::new(state.tick,kind,&json!(t.epoch).to_string()));
         self.state=state;self.applied+=1;self.paused_error=None;
     }
     pub(super) fn cross_epoch(&mut self)->Result<()>{
@@ -407,7 +406,6 @@ mod live_swap_tests {
 
     fn test_project(script: &str) -> Project {
         let mut p = crate::fixtures::example();
-        p.game.armies.clear();
         p.kits.clear();
         p.game.requirements.clear();
         p.game.terrain = Some(crate::Terrain::default());

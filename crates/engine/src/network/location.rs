@@ -74,16 +74,9 @@ pub(super) fn first(left: &Value, right: &Value) -> Option<Value> {
     let after = right.pointer(&path);
     let parts = segments.iter().map(String::as_str).collect::<Vec<_>>();
     let mut id = "world";
-    let mut member = None;
     let mut binding = None;
     let mut timer = None;
     let from = if before.is_some() { left } else { right };
-    let group = |i: &str| {
-        i.parse::<usize>()
-            .ok()
-            .and_then(|index| from["groups"][index]["id"].as_str())
-            .unwrap_or("world")
-    };
     let (system, component, base) = match parts.as_slice() {
         ["play", "poses", actor, kind, ..]
             if matches!(*kind, "light" | "emitter" | "animation") =>
@@ -163,37 +156,10 @@ pub(super) fn first(left: &Value, right: &Value) -> Option<Value> {
         ["play", "camera", ..] => ("camera", "Camera", 2),
         ["play", "previousCamera", ..] => ("camera", "PreviousCamera", 2),
         ["play", "ui", ..] => ("interface", "UI", 2),
-        ["groups", n, "components", name, ..] => {
-            id = group(n);
-            ("formations", *name, 4)
-        }
-        ["groups", n, ..] => {
-            id = group(n);
-            ("formations", "Formation", 2)
-        }
-        ["units", n, ..] => {
-            id = *n;
-            if let Ok(i) = n.parse::<usize>()
-                && let Some(g) = from["units"][i]["group"].as_u64()
-            {
-                let parent = &from["groups"][g as usize];
-                if let Some(name) = parent["id"].as_str()
-                    && let Some(first) = parent["first"].as_u64()
-                    && let Some(offset) = i.checked_sub(first as usize)
-                {
-                    member = Some(format!("{name}-{offset:02}"));
-                }
-            }
-            ("crowd", "Member", 2)
-        }
-        ["walker", ..] => {
-            id = "player";
-            ("journey", "Walker", 1)
-        }
         _ => ("simulation", "World", 0),
     };
     let axes = matches!(system, "presentation" | "physics" | "camera");
-    let entity = member.as_deref().unwrap_or(id);
+    let entity = id;
     let mut result = json!({
         "entity":entity,"system":system,"component":component,"field":field(&parts[base..],axes),
         "path":path,"expectedPresent":before.is_some(),"actualPresent":after.is_some()
@@ -272,18 +238,13 @@ mod tests {
         assert!(first(&a, &a).is_none());
     }
     #[test]
-    fn motion_axes_and_named_crowd_members() {
-        let a = json!({"play":{"poses":{"flight":{"translation":[0,1,2]}}},
-            "groups":[{"id":"team","first":0}],"units":[{"group":0,"p":{"x":2}}]});
+    fn motion_axes_resolve_translation_channels() {
+        let a = json!({"play":{"poses":{"flight":{"translation":[0,1,2]}}}});
         let mut b = a.clone();
         b["play"]["poses"]["flight"]["translation"][0] = json!(3);
         let out = first(&a, &b).unwrap();
+        assert_eq!(out["entity"], "flight");
         assert_eq!(out["field"], "translation.x");
         assert_eq!(out["path"], "/play/poses/flight/translation/0");
-        let mut b = a.clone();
-        b["units"][0]["p"]["x"] = json!(9);
-        let out = first(&a, &b).unwrap();
-        assert_eq!(out["entity"], "team-00");
-        assert_eq!(out["field"], "p.x");
     }
 }

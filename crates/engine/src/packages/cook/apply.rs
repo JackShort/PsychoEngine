@@ -102,7 +102,7 @@ pub fn validate_documents(p: &Project) -> Result<()> {
         );
     }
     ensure!(size <= 4 * 1024 * 1024, "document collection exceeds 4 MiB");
-    if let Some(host) = p.game.host() {
+    if let Some(host) = p.game.play.as_ref() {
         for (name, input) in &host.plugin_inputs {
             let Some(key) = &input.source else { continue };
             let doc = p.documents.get(key).context("bound source not present")?;
@@ -201,7 +201,8 @@ pub fn bind(db: &Db, p: &mut Project, a: &Value) -> Result<Value> {
         );
         let previous = p
             .game
-            .host_or_insert()
+            .play
+            .get_or_insert_with(Default::default)
             .plugin_inputs
             .remove(name)
             .context("no active input")?;
@@ -237,7 +238,7 @@ pub fn bind(db: &Db, p: &mut Project, a: &Value) -> Result<Value> {
     let digest = sha(&serde_json::to_vec(&val)?);
     let mut doc = json!({"schema":1,"plugin":name,"release":run["release"],"method":run["method"],
         "digest":digest,"value":val,"assets":assets});
-    let host = p.game.host_or_insert();
+    let host = p.game.play.get_or_insert_with(Default::default);
     let guest = host.plugins.get(name).context("plugin not installed")?;
     if let Some(product) = a.opt("config") {
         let bytes = file(db, product, &run, "config", DATA, &inv)?;
@@ -311,7 +312,8 @@ pub fn documents(p: &Project, revision: &str, a: &Value) -> Result<Value> {
             .is_some_and(|pin| pin.sha256 == doc["release"]);
         let active = ready
             && p.game
-                .host()
+                .play
+                .as_ref()
                 .and_then(|h| h.plugin_inputs.get(name))
                 .is_some_and(|i| i.source.as_ref() == Some(key));
         let mut item = doc.clone();

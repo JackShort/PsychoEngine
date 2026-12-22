@@ -354,10 +354,6 @@ pub fn stage(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,conten
 pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     if a.opt("kind")==Some("model"){return crate::model::pipeline::from_fab(root,p,a)}
     if a.opt("kind")==Some("prototype"){return crate::prototype::import(root,p,a)}
-    if a.opt("kind")==Some("actor"){
-       if a["settings"]["file"].as_str().is_some_and(|v|v.to_lowercase().ends_with(".fbx")){return crate::fbx::import(root,p,a)}
-       return crate::actors::import(root,p,a)
-    }
     let hash=a.text("digest")?;let key=id(a.text("id")?)?;
     let (meta,raw)=local_source(root,hash)?;
     let settings=a.get("settings").cloned().unwrap_or_else(||json!({}));
@@ -391,7 +387,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
             crate::model::parse(&bytes,&settings)?;
             stage(root,p,key,&meta,"glb",&bytes,&settings,a.flag("dryRun"))
         }
-        _=>bail!("expected model, surface, actor, prototype or mesh")
+        _=>bail!("expected model, surface, prototype or mesh")
     }
 }
 /// Write each virtual page of a material stream to its own file.

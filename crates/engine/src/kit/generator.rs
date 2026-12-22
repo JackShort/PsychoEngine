@@ -123,6 +123,6 @@ pub(super) fn propose(p: &Project, kit: &Value, args: &Value) -> Result<Value> {
     Ok(
         json!({"id":kit["id"],"version":kit["version"],"generator":name,"kitDigest":world::fingerprint(kit),
         "inputDigest":world::fingerprint(&input),"digest":world::fingerprint(&ops),"budget":generator.budget,
-        "ops":ops,"summary":changes,"result":preview.counts(),"committed":false}),
+        "ops":ops,"summary":changes,"result":{"entities":preview.scene.entities.len()},"committed":false}),
     )
 }

@@ -188,5 +188,4 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [plugin-lights.md](plugin-lights.md) | Emit dynamic point lights directly from `simulation-v2` guests into the engine lighting clusters. |
 | [plugin-reload.md](plugin-reload.md) | Recook and hot-swap compiled plugin inputs on a live game (`plugin.preflight`, `plugin.swap`). |
 | [authoring-tools.md](authoring-tools.md) | Pure Wasm package authoring cookers (`plugin.tools`, `plugin.cook`, `plugin.apply`, `plugin.bake`). |
-| [passive-plugins.md](passive-plugins.md) | Attach plugins to built-in game controllers (`game.passive`) outside scripted `game.play`. |
 | [native-extensions.md](native-extensions.md) | Operator-approved native CPU authoring extensions (`native.*`), baking, and Wasm fallback verification. |

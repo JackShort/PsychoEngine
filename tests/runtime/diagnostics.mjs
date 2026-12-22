@@ -9,7 +9,7 @@ async function prepare({page,report,camera},loadAll=true){
     await draw({...view,cut:true,clearGi:!!tiles},8)
     return {digest:g.digest(),tick:g.tick(),frame:JSON.parse(r.report()),tiles}
   },{tick:report.tick,all:loadAll,view})
-  if(report.tick!==start.tick)throw Error('Requested tick follows the end of the battle')
+  if(report.tick!==start.tick)throw Error('Requested tick follows the end of the simulation')
   report.frame=start.frame
   report.initialDigest=start.digest
   if(start.tiles)report.virtualTiles=start.tiles
@@ -70,47 +70,26 @@ async function visibility(ctx){
   const {page,report,snap,args}=ctx
   const view=await prepare(ctx)
   await snap('color')
-  const mask=await page.evaluate(async({view,entity,part})=>{
-    const groups=JSON.parse(g.hud()).groups
-    const actors=JSON.parse(r.report()).cast.actors
+  const mask=await page.evaluate(async({view,entity})=>{
     const asEntity=Object.entries(meta.labels).find(([,name])=>name===entity)
-    const i=groups.findIndex(group=>group.id===entity||group.id+'_banner'===entity)
-    const actor=actors.find(a=>a.entity===entity||groups[a.formation]?.id+'-'+String(a.id-actors.findIndex(b=>a.formation===b.formation)).padStart(2,'0')===entity)
-    let low,high,cloth=false
-    if(i>=0){
-      const members=actors.filter(a=>a.formation===i)
-      if(!part||part==='banner'){low=40000+i;cloth=true}
-      else if(part==='vehicle'){low=30000+i}
-      else if(part==='members'||part==='mounts'){
-        const tags=members.map(a=>part==='mounts'?a.mount:a.tag).filter(Boolean)
-        if(!tags.length)throw Error('No matching formation parts')
-        low=Math.min(...tags);high=Math.max(...tags)
-      }else throw Error('Choose banner, vehicle, members or mounts')
-    }else if(actor){low=part==='mount'?actor.mount:actor.tag}
-    else if(asEntity)low=Number(asEntity[0])
+    let low
+    if(asEntity)low=Number(asEntity[0])
     else if(/^[0-9]+$/.test(entity))low=Number(entity)
-    if(!low)throw Error('Unknown object or formation')
+    if(!low)throw Error('Unknown object')
     window.inspectView={...view,debug:4,cut:true,jitter:false,mask:[0,0,0,0]}
-    window.range=[low,high||low,Number(cloth),0]
+    window.range=[low,low,0,0]
     await draw(inspectView,1)
     window.sceneTag=await r.objectIds()
-    return {low,high:high||low,cloth,group:i,actor:actor??null,actors:i>=0?actors.filter(a=>a.formation===i):actor?[actor]:[]}
-  },{view,entity:args.entity,part:args.part})
+    return {low,high:low,cloth:false}
+  },{view,entity:args.entity})
   await snap('ids',4)
   const result=await page.evaluate(async()=>{
     await draw({...inspectView,mask:range},1)
     const own=await r.objectIds()
     const [width,height]=JSON.parse(r.report()).internal
     let x=width,y=height,right=-1,bottom=-1,visible=0,projected=0
-    const count=new Map(),groups=JSON.parse(g.hud()).groups
-    const label=id=>{
-       if(id>=40000&&id<40100)return groups[id-40000]?.id+'_banner'
-       if(id>=30000&&id<30100)return groups[id-30000]?.id+'_vehicle'
-       if(id>10000&&id<12000)return 'mount_'+(id-10000)
-       if(meta.labels[id])return meta.labels[id]
-       if(id>0&&id<=1024)return 'soldier_'+(id-1)
-       return id?'object_'+id:'uncovered'
-    }
+    const count=new Map()
+    const label=id=>meta.labels[id]||(id?'object_'+id:'uncovered')
     for(let i=0;i<own.length;i++)if(own[i]){
        const u=i%width,v=Math.floor(i/width)
        x=Math.min(x,u);y=Math.min(y,v);right=Math.max(right,u);bottom=Math.max(bottom,v)
@@ -127,9 +106,9 @@ async function visibility(ctx){
   const minimum=args.minimum??.8
   if(!(minimum>=0&&minimum<=1))throw Error('Minimum visible fraction must be between 0 and 1')
   const verdict=result.projected&&result.visibleFraction>=minimum&&report.initialDigest===result.digest?'pass':'fail'
-  const cause=!result.projected?mask.actor?.status==='out'?'retired':'outside_view_or_absent':result.visibleFraction<minimum?'occluded':'visible'
-  Object.assign(report,result,{mask,minimum,cause,verdict,summary:{entity:args.entity,part:args.part||(mask.cloth?'banner':'model'),
-     visible:result.visible,projected:result.projected,bounds:result.bounds,minimum,actors:mask.actors,seatDriftM:report.frame.cast.seatDriftM,penetrationM:report.frame.cast.penetrationM}})
+  const cause=!result.projected?'outside_view_or_absent':result.visibleFraction<minimum?'occluded':'visible'
+  Object.assign(report,result,{mask,minimum,cause,verdict,summary:{entity:args.entity,part:args.part||'model',
+     visible:result.visible,projected:result.projected,bounds:result.bounds,minimum}})
 }
 async function residency(ctx){
   if(ctx.args.entity){
@@ -177,8 +156,8 @@ async function residency(ctx){
           }
           window.coarseIds=ids;window.coarseScene=scene
       }
-      return {geometry:frame.geometry,gpu,covered,missing,occludedBy,protectedPixels,tiers:frame.cast.tiers,
-         pose:frame.cast.seatDriftM,feet:frame.cast.penetrationM,digest:g.digest(),memoryEstimate:frame.memoryEstimate}
+      return {geometry:frame.geometry,gpu,covered,missing,occludedBy,protectedPixels,
+         digest:g.digest(),memoryEstimate:frame.memoryEstimate}
     },{view,frames,mask})
     samples.push({shot,...data})
     return data
@@ -202,7 +181,7 @@ async function residency(ctx){
   await snap('fine')
   const sweep=await page.evaluate(async shots=>{
     const key=[shots.arch,shots.overview,shots.rider,shots.overview]
-    let maxSeat=0,maxPenetration=0,delay=0,holes=0
+    let delay=0
     const path=[]
     for(let i=1;i<key.length;i++){
       const a=key[i-1],b=key[i],frames=36
@@ -212,14 +191,12 @@ async function residency(ctx){
          const mix=(a,b)=>a.map((x,k)=>interp(x,b[k]))
          const cam={eye:mix(a.eye,b.eye),target:mix(a.target,b.target),fov:interp(a.fov,b.fov),seconds:2+((i-1)*frames+n)/60,audit:true}
          await draw(cam,1)
-         const {geometry,cast}=JSON.parse(r.report())
-         maxSeat=Math.max(maxSeat,cast.seatDriftM);maxPenetration=Math.max(maxPenetration,cast.penetrationM)
+         const {geometry}=JSON.parse(r.report())
          if(geometry.parentCandidates)delay++
-         if(cast.soldiers!==200||cast.mounts!==40||cast.vehicles!==8)holes++
-         if(n%6===0)path.push({eye:cam.eye,tiers:cast.tiers,submitted:cast.submitted,contact:cast.penetrationM})
+         if(n%6===0)path.push({eye:cam.eye})
       }
     }
-    return {path,maxSeat,maxPenetration,delay,holes}
+    return {path,delay}
   },{arch:shots.arch,overview:shots.overview,rider:shots.rider})
   await record('saddle',shots.rider,14)
   await snap('saddle')
@@ -239,9 +216,7 @@ async function residency(ctx){
       {parentPixels:coarse.covered,finePixels:fine.covered,protected:fine.protectedPixels,missing:fine.missing,coarseTags:fine.occludedBy,preloadChanges:waiting.occludedBy}),
     check('detail.delayed',delayed.length>0&&fallback(waiting)>0&&fallback(fine)===0,delayed),
     check('gpu.counters',samples.every(s=>s.gpu.visible>0&&s.gpu.visible+s.gpu.culled===s.geometry.clusters&&s.gpu.indices>0),samples.map(s=>s.gpu.visible)),
-    check('roster.constant',sweep.holes===0&&sweep.delay===0,sweep.holes),
-    check('rig.seat',sweep.maxSeat<.03,sweep.maxSeat),
-    check('rig.contact',sweep.maxPenetration<.03,sweep.maxPenetration),
+    check('sweep.steady',sweep.delay===0,sweep.delay),
     check('replay.reset',seek.reset===1&&seek.invalidated===seek.probes&&seek.digest===initial,seek),
     check('camera.independent',samples.every(s=>s.digest===initial),initial)
   ]
@@ -264,7 +239,7 @@ export async function measure(ctx){
        const {lightingGate}=await import('./gi.mjs')
        return lightingGate({...ctx,fieldStats})
     }
-    case 'view.visibility':case 'battle.visibility':return visibility(ctx)
+    case 'view.visibility':return visibility(ctx)
     case 'geometry.residency':return residency(ctx)
     default:throw Error('Unknown inspection')
   }

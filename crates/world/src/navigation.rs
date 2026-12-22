@@ -45,7 +45,7 @@ impl Disc{
 
 /// The static collider field is immutable for a run. A changed field starts a new build.
 #[derive(Clone,Default,Debug)]
-pub struct Navigation {pub stage:Option<std::sync::Arc<crate::Stage>>,pub ground:Option<std::sync::Arc<Clearance>>,pub level:Option<crate::Level>,pub solids:Vec<Disc>,pub sensors:Vec<Disc>}
+pub struct Navigation {pub stage:Option<std::sync::Arc<crate::Stage>>,pub ground:Option<std::sync::Arc<Clearance>>,pub solids:Vec<Disc>,pub sensors:Vec<Disc>}
 const TILE:i32=150;
 const W:i32=(BOUND*2/TILE)+1;
 const NN:usize=(W*W)as usize;
@@ -57,8 +57,8 @@ impl Navigation {
     }
     pub fn cook_with_plugins(p:&Project,plugins:std::sync::Arc<crate::plugin::PluginRegistry>)->Self{
         let ground=Clearance::bake(&p.game).map(std::sync::Arc::new);
-        let stage=p.game.host().map(|_|std::sync::Arc::new(crate::Stage::from_project_with_plugins(p,plugins)));
-        let mut nav=Self{ground,stage,level:p.level().unwrap_or_default(),..Default::default()};
+        let stage=p.game.play.as_ref().map(|_|std::sync::Arc::new(crate::Stage::from_project_with_plugins(p,plugins)));
+        let mut nav=Self{ground,stage,..Default::default()};
         for e in &p.scene.entities{
             if let Some(c)=&e.components.collider{
                 let [x,_,z]=p.position(e);
@@ -70,9 +70,7 @@ impl Navigation {
         nav.solids.sort_by(|a,b|a.id.cmp(&b.id));nav.sensors.sort_by(|a,b|a.id.cmp(&b.id));nav
     }
     pub fn includes(&self,p:Pos,r:i32)->bool{
-        p.inside()&&self.ground.as_ref().is_none_or(|g|g.allows(p,r))&&self.level.as_ref().is_none_or(|l|{
-            let [lo,hi]=l.area;p.0>=lo.0+r&&p.1>=lo.1+r&&p.0<=hi.0-r&&p.1<=hi.1-r
-        })
+        p.inside()&&self.ground.as_ref().is_none_or(|g|g.allows(p,r))
     }
     pub fn sight(&self,a:Pos,b:Pos,except:&str)->bool{
         self.solids.iter().all(|d|d.id==except||!d.cuts(a,b,0))
@@ -127,36 +125,11 @@ impl Navigation {
     }
 }
 
-/// Linked-cell index for local movement and contact queries. No allocations during rebuild.
-#[derive(Default)]
-pub struct Cells {heads:Vec<i32>,next:Vec<i32>}
-// Maximum swept pair extent including strides and contact correction.
-const BUCKET:i32=406;
-const SIDE:i32=BOUND*2/BUCKET+3;
-impl Cells{
- fn cell(p:Pos)->i32{(p.1+BOUND)/BUCKET*SIDE+(p.0+BOUND)/BUCKET+SIDE+1}
- pub fn rebuild(&mut self,count:usize,points:impl Iterator<Item=(usize,Pos)>){
-    self.heads.resize((SIDE*SIDE)as usize,-1);self.heads.fill(-1);
-    self.next.resize(count,-1);
-    for (idx,p) in points{
-      let cell=Self::cell(p) as usize;
-      self.next[idx]=self.heads[cell];self.heads[cell]=idx as i32
-    }
- }
- pub fn visit(&self,p:Pos,mut f:impl FnMut(usize)){
-    let center=Self::cell(p);
-    for dv in [-SIDE,0,SIDE]{for dx in -1..=1{
-      let mut i=self.heads[(center+dv+dx)as usize];
-      while i>=0{f(i as usize);i=self.next[i as usize]}
-    }}
- }
-}
-
 #[cfg(test)]
 mod tests{
  use super::*;
  #[test]fn grid(){
-    let n=Navigation{stage:None,ground:None,level:None,solids:vec![Disc{id:"rock".into(),center:Pos::ZERO,radius:220}],sensors:vec![]};
+    let n=Navigation{stage:None,ground:None,solids:vec![Disc{id:"rock".into(),center:Pos::ZERO,radius:220}],sensors:vec![]};
     let a=Pos(-500,0);let b=Pos(500,0);
     assert!(n.path(a,Pos::ZERO,50).is_none());
     let path=n.path(a,b,50).unwrap();assert_eq!(path.last(),Some(&b));assert!(path.len()>=2);

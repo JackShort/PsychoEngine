@@ -426,7 +426,6 @@ fn motion_matching_inertialize_cut_replaces_double_blend_and_replays() {
         ("walk".into(), clip(Gait::Cycle, 0., [0., 1.2])),
     ]);
     let mut p = crate::fixtures::example();
-    p.game.armies.clear();
     p.game.play = Some(crate::Play::default());
     p.game.terrain = Some(crate::Terrain::default());
     p.kits.clear();

@@ -1487,7 +1487,7 @@ fn scripted_run(script: &str) -> crate::Run {
     }
     let project: crate::Project = serde_json::from_value(json!({
         "game":{"schema":1,"scene":"stage","id":"motion","name":"Motion test","seed":81,
-            "tickLimit":600,"armies":[],"rules":"logic","environment":{},
+            "tickLimit":600,"rules":"logic","environment":{},
             "terrain":ops[0]["value"],"play":ops[1]["value"]},
         "scripts":{"logic":script},
         "scene":{"schema":1,"scene":"stage","entities":entities}

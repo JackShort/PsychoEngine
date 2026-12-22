@@ -308,7 +308,6 @@ fn psychoscript_boards_walks_in_local_space_and_disembarks_moving_frame() {
     use crate::{Components, Entity, Play, Transform, Visual};
     let mut p = crate::fixtures::example();
     p.scene.entities.retain(|e| e.components.camera.is_some());
-    p.game.armies.clear();
     p.kits.clear();
     p.game.requirements.clear();
     p.game.terrain = Some(Terrain {

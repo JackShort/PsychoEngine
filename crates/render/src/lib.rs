@@ -136,7 +136,7 @@ impl Game{
             merged.insert(k.clone(),v.clone());
         }
         if let Some(overrides)=extra
-            && let Some(host)=self.project.game.host()
+            && let Some(host)=self.project.game.play.as_ref()
         {
             for (k,v) in overrides{
                 if let Some(spec)=host.params.get(k)
@@ -154,7 +154,7 @@ impl Game{
         Ok(tick)
     }
     fn set_param_preview_value(&mut self,name:&str,value:Value)->Result<(),String>{
-        let host=self.project.game.host().ok_or("set_param_preview requires a scripted scene")?;
+        let host=self.project.game.play.as_ref().ok_or("set_param_preview requires a scripted scene")?;
         let spec=host.params.get(name).ok_or_else(||format!("unknown runtime parameter {name:?}"))?;
         if !spec.allows(world::ParamSource::Host){return Err(format!("host writer not allowed for parameter {name:?}"))}
         let parsed=spec.parse_value(name,&value)?;
@@ -391,8 +391,6 @@ impl Game{
         if let Some(g)=&s.play{
             sample["input"]=json!(g.controls.iter().map(|(k,v)|(k,*v as f64/1000.)).collect::<std::collections::BTreeMap<_,_>>());
             sample["camera"]=json!(g.camera.interpolated(&g.previous_camera,alpha));
-        }
-        if let Some(g)=s.host(){
             for k in &ids{
                 if g.sdk.as_ref().is_some_and(|sdk|!sdk.members.contains_key(k)){continue}
                 let Some(pose)=s.presentation(k,alpha)else{continue};
@@ -402,14 +400,6 @@ impl Game{
                     data["bodyVelocity"]=json!(b.velocity);data["grounded"]=json!(b.grounded);
                 }
                 actors.insert(k.clone(),data);
-            }
-        }
-        if s.play.is_none(){
-            for k in ids{
-                if let Some(g)=s.groups.iter().find(|g|g.id==k){
-                    let [x,z]=g.center.xy();
-                    actors.insert(k,json!({"translation":self.project.game.terrain().position(x,z).to_array(),"clip":g.state()}));
-                }
             }
         }
         sample["actors"]=Value::Object(actors);
@@ -428,30 +418,6 @@ impl Game {
       }}
       data
   }
-  pub fn positions(&self)->Vec<f32>{
-     let s=&self.run.state;
-     if let Some(w)=&s.walker{let [x,z]=w.p.xy();return vec![x,z,0.,100.]}
-     let mut data=Vec::with_capacity(s.units.len()*4);
-     for unit in &s.units{
-        let [x,z]=unit.p.xy();
-        data.extend_from_slice(&[x,z,unit.group as f32,unit.health as f32]);
-     }
-     data
-  }
-  pub fn preview(&self,batch:&str)->JsResult<String>{
-      let cmd:Command=world::parse_json(batch).map_err(err)?;
-      let mut r=self.run.branch(self.run.state.tick).map_err(err)?;
-      r.enqueue(cmd.clone()).map_err(err)?;r.step().map_err(err)?;
-      let paths=cmd.groups.iter().filter_map(|i|r.state.groups.get(*i)).map(|g|&g.path).collect::<Vec<_>>();
-      Ok(json!({"receipt":r.receipts.last(),"paths":paths}).to_string())
-  }
-}
-#[cfg(all(target_arch="wasm32",feature="verification"))]
-#[wasm_bindgen]
-impl Game {
-    pub fn rule_time(&mut self,n:u32,batch:bool)->JsResult<f64>{
-        world::verification::exercise(&mut self.run.rules,n as usize,batch,timestamp).map_err(err)
-    }
 }
 #[cfg(feature="verification")]
 pub mod verify_hooks {
@@ -480,7 +446,6 @@ mod param_preview_tests {
     #[test]
     fn rejected_set_param_preserves_paused_preview() {
         let mut p = world::fixtures::example();
-        p.game.armies.clear();
         let mut play = world::Play::default();
         play.params.insert(
             "fuse.progress".into(),

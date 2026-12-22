@@ -42,7 +42,6 @@ struct JournalCheckpoint {
     digest: String,
     state_zlib_b64: String,
     peers: Vec<PeerCheckpoint>,
-    controllers: Vec<u8>,
     wire_clock: u32,
     interventions: u32,
     closed: bool,
@@ -102,7 +101,6 @@ fn capture_checkpoint(room: &Room, base_ops: usize, prev_compactions: u32) -> Re
         digest: room.server.run.state.digest(),
         state_zlib_b64,
         peers,
-        controllers: room.server.controllers.clone(),
         wire_clock: room.clock,
         interventions: room.interventions,
         closed: room.closed,
@@ -138,7 +136,6 @@ fn restore_checkpoint(
     ))?;
     room.server.commits.clear();
     room.server.commits_base_tick = cp.tick;
-    room.server.controllers = cp.controllers.clone();
     room.clock = cp.wire_clock;
     room.interventions = cp.interventions;
     room.closed = cp.closed;
@@ -541,11 +538,7 @@ impl Network {
             .iter()
             .enumerate()
             .map(|(i, seat)| {
-                if let Some(army) = self.source.project.game.armies.get(i)
-                    && !army.name.trim().is_empty()
-                {
-                    army.name.clone()
-                } else if seat.entities.len() == 1
+                if seat.entities.len() == 1
                     && (self.room.config.mode != ReplicationMode::Projected
                         || world::network_view::effective_entity_visibility(
                             &self.source.project,

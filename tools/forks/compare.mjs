@@ -95,7 +95,7 @@ async function trial(source,number){
       const report=JSON.parse(r.report())
       return {checks,view,levelChanges,times,cpu,gpu,states,bytes:report.memoryEstimate,
         wasm:wasm.memory.buffer.byteLength,physical:report.internal,device:report.device,
-        actors:report.cast.soldiers,passes:JSON.parse(r.frame_graph()).stages.map(x=>x.name)}
+        passes:JSON.parse(r.frame_graph()).stages.map(x=>x.name)}
     },{routes,route,frames,camera,name,compact})
     if(errors.length||external.length)throw Error(JSON.stringify({errors,external}).slice(0,1600))
     const png=await page.screenshot({path:path.join(out,'frame-'+number+'.png')})

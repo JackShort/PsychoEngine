@@ -37,7 +37,7 @@ geometry gpu-order gpu-signals grading graphics install instrumentation kits
 levels libraries live-audio live local-shadows locomotion mass-frames
 mass-properties material-detail materials model-lod-advice model-mesh models
 motion-sweep native-extensions navigation network-services network npc
-passive-plugins physics-planar physics planar plugin-budgets plugin-lights
+physics-planar physics planar plugin-budgets plugin-lights
 plugin-packages plugin-reload plugin-sdk plugins portable-ui presentation profiling
 providers scene-queries sdk simulation-extensions sound-cursors startup
 visual-diagnostics visual-samples water
@@ -148,7 +148,7 @@ def common(out,source,host,player,installers,public_key,version,fixture):
                 "CLI version or schema mismatch")
         write(out/"docs/api.json",encode(api))
         write(out/"docs/psychoscript.d.ts",api["declarations"].encode())
-        for name in ["blank","duel"]:
+        for name in ["blank"]:
             project=tmp/name
             pe("project.create",json.dumps(dict(path=str(project),template=name,requestKey="starter-"+name)))
             require(not (project/"assets/data").exists(),"Starter contains cooked assets")
@@ -227,7 +227,7 @@ def allow_common(key):
     if key in {"VERSION","signing-public.pem","build.json","docs/api.json","docs/psychoscript.d.ts",
         "scripts/install.ps1","scripts/install.sh","package.json","target/client/player_bg.wasm","target/client/player.js","target/client/player.transfer"}:
         return True
-    return bool(re.fullmatch(r"templates/(?:blank|duel)/(?:game\.(?:json|lock)|(?:scenes|routes|kits|ui|scripts)/[^/]+\.(?:json|psy|jsx|css))",key))
+    return bool(re.fullmatch(r"templates/blank/(?:game\.(?:json|lock)|(?:scenes|routes|kits|ui|scripts)/[^/]+\.(?:json|psy|jsx|css))",key))
 
 def inspect_payload(path):
     privacy.payload(path.name,path)

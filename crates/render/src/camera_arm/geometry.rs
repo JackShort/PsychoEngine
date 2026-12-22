@@ -344,7 +344,7 @@ impl Index {
             };
             let root = placement::Anchor::new(p, e)?;
             let visible = root.visible && !sensor(e);
-            let driven = root.controller.is_some() && p.game.host().is_some();
+            let driven = root.controller.is_some() && p.game.play.is_some();
             visuals.visit(&e.id, visual, root.fallback, visible, driven)?;
         }
         if visuals.cursor.next().is_some() {

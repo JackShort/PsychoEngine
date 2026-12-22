@@ -743,7 +743,8 @@ pub fn scene_audit(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Resul
         );
         let game = run
             .state
-            .host()
+            .play
+            .as_ref()
             .context("live scene.audit requires a scripted run")?;
         let stage = run.nav.stage.as_deref().context("missing stage in run")?;
         let physics = &game.physics;

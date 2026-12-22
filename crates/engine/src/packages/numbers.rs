@@ -24,11 +24,10 @@ pub(crate) fn exact_pins(game: &world::Game, next: &mut Value) -> anyhow::Result
     if game.package_lock.is_empty() {
         return Ok(());
     }
-    let Some(play) = game.host() else {
+    let Some(play) = game.play.as_ref() else {
         return Ok(());
     };
-    let field=if game.play.is_some(){"play"}else{"passive"};
-    let Some(changed) = next.get_mut(field).and_then(|p| p.get_mut("plugins")) else {
+    let Some(changed) = next.get_mut("play").and_then(|p| p.get_mut("plugins")) else {
         return Ok(());
     };
     for key in game.package_lock.keys() {

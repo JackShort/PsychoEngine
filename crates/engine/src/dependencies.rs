@@ -81,7 +81,7 @@ impl Graph{
         for (key,doc) in &p.documents{
             let node=file(&format!("documents/{key}.json"));
             if let Some(name)=doc["plugin"].as_str() {
-                if p.game.host().and_then(|h|h.plugin_inputs.get(name)).is_some_and(|i|i.source.as_ref()==Some(key)){
+                if p.game.play.as_ref().and_then(|h|h.plugin_inputs.get(name)).is_some_and(|i|i.source.as_ref()==Some(key)){
                     g.edge("file:game.json",&node,"active compiled plugin input");
                 }
                 for input in doc["assets"].as_object().into_iter().flat_map(|m|m.keys()){
@@ -192,7 +192,7 @@ impl Graph{
             else if user.starts_with("audio:"){self.edge("file:game.json",key,&user)}
             else if !p.scene.entities.iter().any(|e|e.id==user){self.edge("scene",key,&user)}
         }
-        if matches!(&a.format[..],"actor"|"prototype"){
+        if a.format=="prototype"{
             for item in std::iter::once(&a.settings).chain(members(&a.settings["parts"])){
                 if let Some(slot)=item.get("slot").and_then(Value::as_u64){
                     if let Some((name,_))=p.assets.iter().find(|(_,v)|v.format=="surface"&&v.settings["slot"]==slot){
@@ -316,11 +316,6 @@ fn attach_build(&mut self,db:&Db,p:&Project,id:&str)->Result<()>{
                 if let Some(owner)=s["labels"].get(placement["tag"].to_string()).and_then(Value::as_str){
                     self.edge(&entity(owner),key,"resolved prototype instance")
                 }
-            }
-        }
-        for (name,v) in &p.assets{
-            if let Some(role)=v.settings.opt("actor").filter(|_|v.format=="actor"){
-                self.edge(&c(&format!("actors/{role}.act")),&asset(name),"skinned actor LODs and clips");
             }
         }
         for e in &p.scene.entities{

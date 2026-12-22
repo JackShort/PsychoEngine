@@ -4,7 +4,7 @@ use crate::physics::ContactPhase;
 fn start(script: &str) -> Run {
     let project: Project = serde_json::from_value(json!({
         "game":{"schema":1,"scene":"stage","id":"lab","name":"Freeze","seed":81,
-            "tickLimit":600,"armies":[],"rules":"logic","environment":{},
+            "tickLimit":600,"rules":"logic","environment":{},
             "play":{"physics":{"gravity":[0,0,0]},"sdk":{"version":1,"behaviors":{
                 "listen":{"script":"listen"}
             }}}},

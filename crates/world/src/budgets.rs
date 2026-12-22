@@ -1242,7 +1242,6 @@ mod tests {
         script: &str,
     ) -> crate::Project {
         let mut p = crate::fixtures::example();
-        p.game.armies.clear();
         p.game.budgets = budgets;
         p.game.play = Some(crate::Play::default());
         p.scripts.insert(p.game.rules.clone(), script.into());
@@ -1454,7 +1453,6 @@ mod tests {
             let mut p = crate::fixtures::example();
             p.game.budgets = budgets;
             p.scene.entities.clear();
-            p.game.armies.clear();
             for i in 0..count {
                 p.scene.entities.push(
                     serde_json::from_value(json!({

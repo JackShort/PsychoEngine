@@ -584,7 +584,6 @@ mod tests {
 
 pub mod evaluator;
 pub mod film;
-pub mod ensemble;
 pub mod joints;
 pub mod material_override;
 pub mod placement;

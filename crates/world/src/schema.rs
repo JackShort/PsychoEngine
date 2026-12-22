@@ -1,6 +1,6 @@
 use serde::{Serialize, Deserialize};
 use std::collections::{BTreeSet,BTreeMap};
-use crate::{ENGINE_API,MAX_SOLDIERS,MAX_GROUPS,Result,fingerprint};
+use crate::{ENGINE_API,Result,fingerprint};
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
@@ -32,13 +32,11 @@ pub struct Asset {
 #[serde(deny_unknown_fields,rename_all="camelCase")]
 pub struct Game {
     pub schema:u32,pub id:String,pub name:String,pub scene:String,pub seed:u32,
-    pub tick_limit:u32,pub armies:Vec<Army>,pub rules:String,
+    pub tick_limit:u32,pub rules:String,
     pub environment:Environment,
     #[serde(default,skip_serializing_if="Option::is_none")]pub gpu:Option<crate::graphics::Graph>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub budgets:Option<crate::Budgets>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub play:Option<crate::Play>,
-    /// Extension host for a world with a separate controller.
-    #[serde(default,skip_serializing_if="Option::is_none")] pub passive:Option<crate::Play>,
     /// Exact project-owned pins. Local paths, account names and credentials are never game data.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub package_lock:BTreeMap<String,PackagePin>,
     /// Authoring pins and typed delivery proofs. Stripped after checking the web target.
@@ -93,25 +91,10 @@ impl PackageSource {
     }
 }
 impl Game {
-    pub fn host(&self)->Option<&crate::Play>{self.play.as_ref().or(self.passive.as_ref())}
-    /// Installation opts controller-driven worlds into fixed-step hooks.
-    pub fn host_or_insert(&mut self)->&mut crate::Play{
-        if let Some(play)=&mut self.play{return play}
-        self.passive.get_or_insert_with(crate::Play::default)
-    }
-    pub fn prune_host(&mut self){
-        if let Some(host)=&mut self.passive{
-            host.bindings.retain(|_,components|{
-                components.retain(|key,_|host.plugins.contains_key(key));
-                !components.is_empty()
-            });
-            if host.plugins.is_empty()&&host.extension_requirements.is_empty(){self.passive=None}
-        }
-    }
     fn packages_match(&self)->bool{
         let lock=&self.package_lock;
         if lock.is_empty(){return true}
-        let Some(play)=self.host() else{return false};
+        let Some(play)=self.play.as_ref() else{return false};
         if lock.len()>crate::plugins::MAX_PLUGINS{return false}
         let mut used=BTreeSet::new();
         let mut ready=BTreeSet::new();
@@ -140,12 +123,6 @@ impl Game {
         }
         false
     }
-}
-
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Army {
-   pub id:String,pub name:String,pub color:String,pub emblem:String,
 }
 
 #[derive(Clone,Debug,Serialize,PartialEq)]
@@ -490,11 +467,6 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     if overlay.visual.is_some() { base.visual = overlay.visual.clone(); }
     if overlay.body.is_some() { base.body = overlay.body.clone(); }
     if overlay.driver.is_some() { base.driver = overlay.driver.clone(); }
-    if overlay.formation.is_some() { base.formation = overlay.formation.clone(); }
-    if overlay.player.is_some() { base.player = overlay.player.clone(); }
-    if overlay.walkable.is_some() { base.walkable = overlay.walkable.clone(); }
-    if overlay.goal.is_some() { base.goal = overlay.goal.clone(); }
-    if overlay.interaction.is_some() { base.interaction = overlay.interaction.clone(); }
     if overlay.prop.is_some() { base.prop = overlay.prop.clone(); }
     if overlay.collider.is_some() { base.collider = overlay.collider.clone(); }
     if overlay.light.is_some() { base.light = overlay.light.clone(); }
@@ -763,12 +735,6 @@ pub struct Components {
     #[serde(skip_serializing_if="Option::is_none")] pub body:Option<crate::Body>,
     #[serde(skip_serializing_if="Option::is_none")] pub driver:Option<crate::Driver>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub ragdoll:Option<crate::visual::ragdoll::Config>,
-    #[serde(skip_serializing_if="Option::is_none", rename="battle.Formation")]
-    pub formation:Option<Formation>,
-    #[serde(skip_serializing_if="Option::is_none")]pub player:Option<crate::Player>,
-    #[serde(skip_serializing_if="Option::is_none")]pub walkable:Option<crate::Walkable>,
-    #[serde(skip_serializing_if="Option::is_none")]pub goal:Option<crate::Objective>,
-    #[serde(skip_serializing_if="Option::is_none")]pub interaction:Option<crate::Interaction>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub prop:Option<Prop>,
     #[serde(skip_serializing_if="Option::is_none")]
@@ -805,19 +771,6 @@ impl Transform {
       self.rotation=[0.,(t*0.5).sin(),0.,(t*0.5).cos()];self
     }
 }
-#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(rename_all="lowercase")]
-pub enum Role {Foot,Cavalry,Siege}
-impl Role {
-    pub fn name(&self)->&'static str{match self{Self::Foot=>"foot",Self::Cavalry=>"cavalry",Self::Siege=>"siege"}}
-    pub fn radius(self)->i32{match self{Self::Foot=>42,Self::Cavalry=>72,Self::Siege=>102}}
-}
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
-#[serde(rename_all="camelCase",deny_unknown_fields)]
-pub struct Formation {
- pub owner:String,pub kind:Role,pub count:u16,pub columns:u16,
- pub spacing_m:f32,pub facing:[i32;2],
-}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(default,deny_unknown_fields,rename_all="camelCase")]
 pub struct Prop {pub kind:String,pub tint:String,pub roughness:f32,pub metallic:f32,pub casts_shadow:bool,pub asset:Option<String>,pub size:[f32;3],pub variant:u32}
@@ -836,8 +789,7 @@ pub struct Light {
     #[serde(default,skip_serializing_if="Option::is_none")] pub source:Option<crate::illumination::Source>,
     /// A spot's photometric or projected distribution, from a profile asset.
     #[serde(default,skip_serializing_if="Option::is_none")] pub profile:Option<crate::illumination::Profile>,
-    /// Optional source of the switch and the lamp mesh to drive with it.
-    #[serde(default,rename="whenComplete",skip_serializing_if="Option::is_none")] pub when_complete:Option<String>,
+    /// Optional lamp mesh driven by this light.
     #[serde(default,skip_serializing_if="Option::is_none")] pub emissive:Option<String>,
 }
 pub const DEFAULT_NEAR_METERS:f32=0.07;
@@ -1020,25 +972,10 @@ pub fn valid_id(s:&str)->bool{
 pub fn valid_color(s:&str)->bool{s.len()==7&&s.starts_with('#')&&s[1..].chars().all(|v| v.is_ascii_hexdigit())}
 #[derive(Debug,Serialize,Deserialize,Clone,PartialEq)]
 pub struct Issue{pub rule:String,pub path:String,pub message:String}
-#[derive(Default,Debug,Serialize,Deserialize,Clone,PartialEq)]
-pub struct Counts {#[serde(default,skip_serializing_if="zero")]pub players:usize,pub soldiers:usize,pub horses:usize,pub siege:usize,pub groups:usize,pub sides:Vec<usize>}
-
-fn zero(v:&usize)->bool{*v==0}
 impl Project {
     pub fn by_id(&self,id:&str)->Option<&Entity> {self.scene.entities.iter().find(|e|e.id==id)}
     pub fn budgets(&self)->crate::ResolvedBudgets{
         self.game.budgets.as_ref().and_then(|b|b.resolve().ok()).unwrap_or_default()
-    }
-    pub fn side(&self,id:&str)->Option<usize> {self.game.armies.iter().position(|a|a.id==id)}
-    pub fn counts(&self)->Counts{
-        let mut c=Counts{sides:vec![0;self.game.armies.len()],..Default::default()};
-        c.players=self.scene.entities.iter().filter(|e|e.components.player.is_some()).count();
-        for f in self.scene.entities.iter().filter_map(|e|e.components.formation.as_ref()){
-            c.groups+=1;c.soldiers+=f.count as usize;
-            if let Some(t)=self.side(&f.owner){c.sides[t]+=f.count as usize;}
-            if f.kind==Role::Cavalry{c.horses+=f.count as usize;}
-            if f.kind==Role::Siege{c.siege+=1;}
-        } c
     }
     pub fn validate(&self)->Result<()>{
         let v=self.issues();
@@ -1084,17 +1021,7 @@ impl Project {
             }
         }
         check(self.game.packages_match(),"package.lock","game.packageLock","Package graph, runtime or permissions disagree with the project lock");
-        if let Some(passive)=&self.game.passive{
-            check(self.game.play.is_none(),"plugin.conflict","game.passive","Choose exactly one extension host");
-            check(!passive.plugins.is_empty(),"plugin.missing","game.passive","Install a plugin or omit the passive host");
-            check(passive.levels.is_none()&&passive.sdk.is_none()&&passive.npc.is_none()
-                && passive.state.is_null()&&passive.controls.is_null()&&passive.ui.is_null()&&passive.audio.is_null(),
-                "plugin.controller","game.passive","A passive host may configure plugins, bindings, navigation and physics");
-            if let Err(e)=passive.validate(){check(false,"plugin.invalid","game.passive",&e)}
-            if let Err(e)=crate::plugins::Plan::from_project(self){check(false,"plugin.invalid","game.passive.plugins",&e)}
-        }
         if let Some(play)=&self.game.play{
-            check(play.bindings.is_empty(),"plugin.controller","game.play.bindings","Use Extensions on authored scene entities");
             if let Some(levels)=&play.levels && let Err(e)=levels.validate_project(self){
                 check(false,"level.invalid","game.play.levels",&e)
             }
@@ -1104,22 +1031,12 @@ impl Project {
             }
             if let Err(e)=play.validate(){check(false,"play.invalid","game.play",&e)}
             if let Err(e)=crate::npc::validate_project_entities(self){check(false,"npc.invalid","scene",&e)}
-            check(self.game.armies.is_empty()&&!self.scene.entities.iter().any(|e|e.components.player.is_some()),"play.conflict","game.play","Script control owns its own player");
         }
-        if let Err(message)=self.level(){check(false,"journey.level","scene",&message);}
-        if let Err(message)=self.battle_settings(){check(false,"kit.parameters","kits/battle.companies",&message);}
         check(self.scene.schema==ENGINE_API&&self.game.schema==ENGINE_API,"schema.version","schema","Expected schema 1");
         check(self.game.scene==self.scene.scene&&valid_id(&self.scene.scene),"scene.reference","game.scene","Missing startup scene");
         check(valid_id(&self.game.id)&&!self.game.name.is_empty()&&self.game.name.len()<=100,"game.identity","game","Invalid game ID or name");
         check((1..=crate::MAX_PLAY_TICKS).contains(&self.game.tick_limit),"time.range","game.tickLimit",&format!("Must be within 1..{}", crate::MAX_PLAY_TICKS));
-        check(self.game.armies.is_empty()||(2..=4).contains(&self.game.armies.len()),"armies.size","game.armies","Expected two to four seats");
         check(self.scripts.contains_key(&self.game.rules),"script.missing","game.rules","Gameplay script is missing");
-        let mut ids=BTreeSet::new();
-        for f in &self.game.armies {
-            check(valid_id(&f.id)&&ids.insert(&f.id),"army.id",&f.id,"Invalid or repeated army ID");
-            check(valid_color(&f.color)&&!f.name.is_empty()&&f.name.len()<64,"army.color",&f.id,"Expected name and #RRGGBB color");
-            check(["oak","sun","river","thorn"].contains(&f.emblem.as_str()),"army.emblem",&f.id,"Expected oak, sun, river or thorn");
-        }
         if let Err(message)=self.game.terrain().validate(){check(false,"terrain.invalid","game.terrain",&message)}
         if let Some(s)=&self.game.terrain().surfaces && let Err(e)=s.check_assets(self){
             check(false,"terrain.surface","game.terrain.surfaces",&e)
@@ -1139,7 +1056,7 @@ impl Project {
             );
             check(false, "scene.limit", "scene", &msg);
         }
-        ids.clear();
+        let mut ids=BTreeSet::new();
         let (mut emitters,mut slots)=(0usize,0u32);
         let mut render_targets=0usize;
         let mut bends=0usize;
@@ -1157,12 +1074,6 @@ impl Project {
             let c=&e.components;
             let tr=&c.transform;
             check(tr.translation.iter().all(|t| t.is_finite())&&tr.scale.iter().all(|v| v.is_finite()&&*v>0.)&&(tr.rotation.iter().map(|v|v*v).sum::<f32>()-1.).abs()<0.001,"transform.bounds",id,"Invalid position, scale or rotation quaternion");
-            if let Some(f)=&c.formation{
-                check(self.side(&f.owner).is_some(),"formation.owner",id,"Unknown owner");
-                check(e.parent.is_none()&&tr.translation[0].abs()<=50.&&tr.translation[2].abs()<=50.,"formation.spawn",id,"Formation spawn must be a map root inside 50m");
-                check(f.count>0&&f.count<=64&&f.columns>0&&f.columns<=f.count&&f.spacing_m>=f.kind.radius()as f32/50.&&f.spacing_m<=5.&&f.facing!=[0,0]&&f.facing.iter().all(|v|(-1000..=1000).contains(v)),"formation.slots",id,"Invalid rank width, facing or spacing");
-                check(f.kind!=Role::Siege||f.count==2,"formation.crew",id,"Each siege group must have exactly two crew");
-            }
             if let Some(p)=&c.prop{
                 check(valid_color(&p.tint)&&(0.0..=1.).contains(&p.roughness)&&(0.0..=1.).contains(&p.metallic)&&p.size.iter().all(|s|s.is_finite()&&*s>0.),"material.range",id,"Invalid material or dimensions");
                 check(["box","tree","pine","rock","ruin","arch","cart","tower","wall","shrub","tent","banner","bridge","house","mesh","torch","water","windmill","fence"].contains(&p.kind.as_str()),"prop.kind",id,"Unknown prop type");
@@ -1170,9 +1081,6 @@ impl Project {
                 check(p.kind!="mesh"||p.asset.is_some(),"asset.reference",id,"A mesh requires an asset");
             }
             if let Some(l)=&c.light{
-                if let Some(link)=&l.when_complete{
-                    check(self.by_id(link).is_some_and(|e|e.components.interaction.is_some()),"light.trigger",id,"whenComplete needs an existing interaction");
-                }
                 if let Some(link)=&l.emissive{
                     check(driven.insert(link)&&self.by_id(link).is_some_and(|e|e.components.prop.as_ref().is_some_and(|p|p.kind=="torch")),"light.emissive",id,"emissive needs a torch driven by a single light");
                 }
@@ -1218,7 +1126,7 @@ impl Project {
             if let Some(driver)=&c.driver{
                 check(self.game.play.as_ref().is_some_and(|s|s.sdk.is_some())||(driver.pool.is_none()&&driver.bindings.is_empty()&&driver.components.is_empty()),"sdk.required",id,"Actor bindings and pools need a play.sdk contract");
             }
-            if !c.extensions.is_empty() && self.game.host().is_none(){check(false,"plugin.invalid",id,"Extensions require an installed module")}
+            if !c.extensions.is_empty() && self.game.play.is_none(){check(false,"plugin.invalid",id,"Extensions require an installed module")}
             for pid in c.plugin_data.keys() {
                 check(
                     valid_id(pid),
@@ -1286,9 +1194,6 @@ impl Project {
                 }
             }
         }
-        let c=self.counts();
-        check(c.groups<=MAX_GROUPS&&c.soldiers<=MAX_SOLDIERS,"scene.capacity","scene","Scene exceeds group or member capacity");
-        check(c.sides.iter().all(|v|*v>0),"army.empty","game.armies","All armies need members");
         for r in &self.game.requirements{check(self.kits.contains_key(r),"kit.missing",r,"Required kit not installed")}
         issues
     }
@@ -1309,9 +1214,8 @@ impl Project {
         self.game.play.as_ref().and_then(|p|p.sdk.as_ref()).is_some_and(crate::sdk::Config::uses_scene_graph)
     }
     pub fn simulation_id(&self)->String{
-        let items=self.scene.entities.iter().filter(|e| e.components.formation.is_some()||e.components.collider.is_some())
-        .map(|e|(&e.id,e.components.formation.as_ref().map(|_|&e.name),self.position(e),&e.components.formation,&e.components.collider,&e.components.custom)).collect::<Vec<_>>();
-        let gameplay=self.scene.entities.iter().filter(|e|e.components.player.is_some()||e.components.walkable.is_some()||e.components.goal.is_some()||e.components.interaction.is_some()).map(|e|(&e.id,self.position(e),&e.components.player,&e.components.goal,&e.components.interaction,&e.components.walkable,&e.components.custom)).collect::<Vec<_>>();
+        let items=self.scene.entities.iter().filter(|e| e.components.collider.is_some())
+        .map(|e|(&e.id,self.position(e),&e.components.collider,&e.components.custom)).collect::<Vec<_>>();
         let actors=self.scene.entities.iter().filter(|e|e.components.driver.is_some()||e.components.body.is_some()).map(|e|(&e.id,&e.components.transform,&e.components.driver,&e.components.body,crate::visual::signature(self,e.components.visual.as_ref()))).collect::<Vec<_>>();
         let ground=self.game.terrain.as_ref().map(|t|(&t.form,&t.water,t.seed,t.elevation,t.relief,t.wavelength,t.center,t.radius,t.shore,t.max_grade,t.wade_depth,&t.brushes,&t.field,self.game.environment.water_y));
         // The export cache changes package bytes only, never replay identity.
@@ -1321,12 +1225,11 @@ impl Project {
                 .and_then(|l|l.cells.as_mut()).and_then(|g|g.stream.as_mut()){
             s.budget.navigation_cache_kib=0;
         }
-        let base=fingerprint(&(ENGINE_API,(&*play,actors),ground,gameplay,self.game.seed,self.game.tick_limit,&self.game.armies.iter().map(|a|&a.id).collect::<Vec<_>>(),items,&self.game.rules,self.battle_settings().ok()));
+        let base=fingerprint(&(ENGINE_API,(&*play,actors),ground,self.game.seed,self.game.tick_limit,items,&self.game.rules));
         let base=if self.uses_scene_graph(){
             let graph=self.scene.entities.iter().map(|e|(&e.id,&e.name,&e.parent,&e.tags,&e.components.transform,&e.components.light,&e.components.emitter)).collect::<Vec<_>>();
             fingerprint(&(base,"sceneGraph.v1",graph))
         }else{base};
-        let base=if let Some(host)=&self.game.passive{fingerprint(&(base,"passive.v1",host))}else{base};
         let base=crate::plugins::simulation::bind(self,base);
         let base=if let Some(h)=&self.game.terrain().hydrology{fingerprint(&(base,h))}else{base};
         let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()||e.components.spot.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy,&e.components.spot)).collect();

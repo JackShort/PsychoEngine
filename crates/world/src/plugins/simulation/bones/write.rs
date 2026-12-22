@@ -163,10 +163,9 @@ pub(in crate::plugins::simulation) fn solve(
                     "joint validation budget exceeded (16384 nodes or 1048576 work)".into(),
                 );
             }
-            let verified = sample(
+            let _ = sample(
                 view,
                 false,
-                Some(&frame),
                 actor,
                 part,
                 data,
@@ -174,11 +173,6 @@ pub(in crate::plugins::simulation) fn solve(
                 Blend::exact(Some(layers), false),
                 None,
             )?;
-            if let (Some(pose), Some(profile)) = (&verified.actor, &data.actor) {
-                for index in 0..data.rig.nodes.len() {
-                    pose.record(profile, index)?;
-                }
-            }
         }
     }
     Ok(frame)

@@ -377,7 +377,7 @@ impl Catalog {
                 enabled: true,
                 history: History::default(),
             };
-            if let Some(host) = state.host() {
+            if let Some(host) = state.play.as_ref() {
                 if let Some(id) = &actor.anchor.controller {
                     exposure.current = host.poses.get(id).cloned();
                     exposure.previous = host.previous.get(id).cloned();

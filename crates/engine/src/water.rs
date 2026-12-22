@@ -78,7 +78,7 @@ pub fn authored(p: &Project, rev: &str, op: &str, a: &Value) -> Result<Value> {
             json!({"revision":rev,"configured":t.hydrology.is_some(),"fallback":t.water,"waterY":level,"hydrology":t.hydrology,
             "limits":{"patches":world::water::MAX_TILES,"waves":world::water::MAX_WAVES,"perBody":4,"dry":world::water::MAX_DRY,"wakes":world::water::MAX_WAKES,
                 "storageBytes":world::water::GPU_BYTES},
-            "providers":world::plugins::simulation::providers::inspect(p.game.host()),"clockHz":world::HZ,"cosmetic":["foam","wake","microRipples"]}),
+            "providers":world::plugins::simulation::providers::inspect(p.game.play.as_ref()),"clockHz":world::HZ,"cosmetic":["foam","wake","microRipples"]}),
         );
     }
     let space = AuthoredSpace::new(&p).map_err(anyhow::Error::msg)?;
@@ -90,7 +90,7 @@ pub fn authored(p: &Project, rev: &str, op: &str, a: &Value) -> Result<Value> {
 
 pub fn live(run: &world::Run, a: &Value) -> Result<Value> {
     let stage = run.nav.stage.as_deref().context("missing game stage")?;
-    let game = run.state.host().context("missing game")?;
+    let game = run.state.play.as_ref().context("missing game")?;
     let tick = run.state.tick;
     let budget = world::plugins::simulation::providers::Budget::default();
     let provider = game.water_provider(stage, tick, run.state.seed, &budget);

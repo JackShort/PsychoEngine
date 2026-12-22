@@ -56,7 +56,7 @@ export function instrument() {
           for(let i=0;i<data.gpu.length;i+=12)bounded(times,[...data.gpu.slice(i,i+12)],2048)
           for(let i=0;i<data.cpu.length;i+=7)bounded(cpu,[...data.cpu.slice(i,i+7)],4096)
           bounded(allocations,{at:now(),frame:data.frame,bytes:data.bytes,gi:data.gi,internal:data.internal,profile:data.profile,
-              device:data.device,slots:data.slots?.length,cast:data.cast},96)
+              device:data.device,slots:data.slots?.length},96)
         }
         if(data?.type!=='frame'||!data.observed)return
         for(const entry of data.surveys||[]){

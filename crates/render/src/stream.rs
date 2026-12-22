@@ -1,7 +1,7 @@
-use art::{*,cast::*,scene::*};
+use art::{*,scene::*};
 use crate::rig::*;
 use super::gpu::*;
-use std::{ops::Range,collections::BTreeSet};
+use std::collections::BTreeSet;
 use wgpu::{self as w,Buffer,BufferUsages as B};
 use serde_json::{json,Value};
 
@@ -10,7 +10,7 @@ use serde_json::{json,Value};
 pub(crate) fn fixed_signature(m:&Manifest,base:&[u8],visual_bytes:usize)->String{
     let geometry=if visual_bytes==0{m.pages[0].digest.clone()}else{world::digest(&base[..base.len()-visual_bytes])};
     let pages=m.pages.iter().filter(|p|p.id>0&&p.id<32).collect::<Vec<_>>();
-    world::fingerprint(&(m.version,geometry,pages,&m.prototypes,&m.prototype_hierarchy,&m.actors,&m.proxies,&m.lights,&m.switches,&m.labels))
+    world::fingerprint(&(m.version,geometry,pages,&m.prototypes,&m.prototype_hierarchy,&m.proxies,&m.lights,&m.labels))
 }
 
 pub(crate) fn check_manifest(manifest:&Manifest)->Result<(),String>{
@@ -28,8 +28,6 @@ pub struct Resources{
  pub scenery_trace:crate::traced::Library,
  pub fixed:Buffer,pub source:Buffer,pub shadow:Buffer,pub shadow_count:u32,
  pub sorted:Buffer,pub commands:Buffer,pub clusters:Buffer,
- pub rig_vertices:Buffer,pub rig_indices:Buffer,pub parts:[Range<u32>;BATCHES],pub poses:Buffer,
- pub part_vertices:[usize;BATCHES],
  pub ranges:Vec<Cluster>,pub resident:BTreeSet<u32>,pub requests:Vec<u32>,
  /// Pages that left residency, or were refused room, since the client
  /// last asked. The client forgets it fetched them.
@@ -38,7 +36,7 @@ pub struct Resources{
  pub checks:u32,pub misses:u32,pub peak_error:f32,
 }
 impl Resources{
- pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets,actors:&[ensemble::Outfit])->Result<Self,String>{
+ pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets)->Result<Self,String>{
     let compact=budgets.tier.compact();
     check_manifest(&manifest)?;
     let mut g=Geometry::decode(&manifest.pages[0],base)?;
@@ -71,37 +69,10 @@ impl Resources{
     let clusters=if g.clusters.is_empty(){empty(d,"empty cluster hierarchy",B::STORAGE,std::mem::size_of::<Cluster>())}else{upload(d,"cluster hierarchy",B::STORAGE|B::COPY_DST,&g.clusters)};
     let sorted=empty(d,"compact visible indices",B::STORAGE|B::INDEX|B::COPY_SRC,max_indices*4);
     let commands=empty(d,"indexed indirect commands and counters",B::STORAGE|B::INDIRECT|B::COPY_DST|B::COPY_SRC,48+16*g.clusters.len().max(1));
-    let mut merged=Mesh::default();
-    let mut parts:[Range<u32>;BATCHES]=std::array::from_fn(|_|0..0);
-    let mut part_vertices=[0;BATCHES];
-    let human=actors.iter().find(|a|a.body.info.kind=="human");
-    let horse=actors.iter().find(|a|a.body.info.kind=="horse");
-    let c=p.counts();
-    for k in 0..BATCHES{
-        let tier=k%LEVELS;
-        let start=merged.indices.len()as u32;
-        let first=merged.verts.len();
-        if p.game.armies.is_empty()&&(k/LEVELS!=BODY||c.players==0){continue}
-        match k/LEVELS{
-           RIDER if human.is_some()=>{parts[k]=parts[tier].clone();part_vertices[k]=part_vertices[tier];continue}
-           BODY if human.is_some()=>{
-               merged.join(&human.unwrap().lod[tier]);
-               if !p.game.armies.is_empty(){regalia(&mut merged,tier);}
-           }
-           BODY if p.game.armies.is_empty()=>merged.join(&traveler(tier)),
-           HORSE if horse.is_some()=>{merged.join(&horse.unwrap().lod[tier]);tack(&mut merged,tier)},
-           model_id=>merged.join(&model(model_id,tier))
-        }
-        parts[k]=start..merged.indices.len()as u32;
-        part_vertices[k]=merged.verts.len()-first;
-    }
-    let rig_vertices=if merged.verts.is_empty(){empty(d,"empty cast vertices",B::VERTEX,4)}else{upload(d,"cast vertices",B::VERTEX|B::COPY_SRC,&merged.verts)};
-    let rig_indices=if merged.indices.is_empty(){empty(d,"empty cast indices",B::INDEX,4)}else{upload(d,"cast indices",B::INDEX|B::STORAGE|B::COPY_SRC,&merged.indices)};
-    let poses=empty(d,"rig palettes",B::STORAGE|B::COPY_DST,(c.soldiers+c.horses+c.siege+c.groups+c.players).max(1)*std::mem::size_of::<Skin>());
-    let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&rig_vertices,&rig_indices,&poses,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()
+    let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()
         +instances.cuts.as_ref().map_or(0,|v|v.bytes);
-    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,sorted,commands,clusters,rig_vertices,rig_indices,parts,poses,
-       ranges:g.clusters,part_vertices,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
+    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,sorted,commands,clusters,
+       ranges:g.clusters,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
  }
  /// Models count as they are now. Fine cloth, hair and instance lists add buffers while the game runs.
  pub fn gpu_bytes(&self)->usize{self.bytes+self.visuals.as_ref().map_or(0,|v|v.bytes)}
@@ -167,7 +138,6 @@ impl Resources{
  }
  pub(crate) fn shadow_state(
     &self,
-    cast:&Cast,
     frustums:&[crate::cascades::Frustum;crate::cascades::CASCADES],
     wind_strength:f32,
     seconds:f32,
@@ -210,14 +180,6 @@ impl Resources{
             }
         }
     }
-    let (ch,cc,ca)=cast.cascade_state(frustums,wind_strength,seconds);
-    for k in 0..crate::cascades::CASCADES{
-        if cc[k]>0{
-            state.dynamic_hashes[k]=state.dynamic_hashes[k].wrapping_mul(0x100000001b3)^ch[k];
-            state.dynamic_counts[k]+=cc[k];
-            state.has_cast_actors[k]=ca[k];
-        }
-    }
     state
  }
  pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:bool)->bool{
@@ -225,9 +187,8 @@ impl Resources{
     self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions))
  }
  #[allow(clippy::too_many_arguments)]
- pub fn update(&mut self,q:&w::Queue,cast:&Cast,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){
+ pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize){
     self.rewind(q);
-    if !cast.skins.is_empty(){q.write_buffer(&self.poses,0,bytemuck::cast_slice(&cast.skins));}
     self.instances.update(q,&self.manifest.prototypes,&self.ranges,sight);
     self.requests.clone_from(&self.instances.requests);self.pending=self.instances.deferred;self.max_extent=self.instances.peak;self.checks+=1;
     for c in &self.ranges{
@@ -244,7 +205,7 @@ impl Resources{
         if estimate>=c.fine[3]as f32*0.64&&!self.requests.contains(&page){self.requests.push(page)}
     }
     if let Some(visuals)=&mut self.visuals{
-        let budget=4096usize.saturating_sub(self.manifest.proxies.len()+extra+cast.proxies.len());
+        let budget=4096usize.saturating_sub(self.manifest.proxies.len()+extra);
         visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget);
         self.requests.extend(visuals.requests());
     }
@@ -252,21 +213,19 @@ impl Resources{
     self.peak_error=self.peak_error.max(self.max_extent);
     self.requests.sort();
  }
- pub fn opaque_triangles(&self,cast:&Cast)->(usize,usize,usize,usize){
+ pub fn opaque_triangles(&self)->(usize,usize,usize){
      let visuals=self.visuals.as_ref().map_or(0,|v|v.opaque_triangles());
      let instanced=self.instances.triangles+self.instances.cuts.as_ref().map_or(0,|c|c.triangles());
-     let actors=self.parts.iter().zip(cast.ranges.iter()).map(|(p,r)|(p.len()/3)*r.len()).sum();
      let static_resident=self.index_count/3;
-     (visuals,instanced,actors,static_resident)
+     (visuals,instanced,static_resident)
  }
  pub fn transparent_triangles(&self)->usize{
      self.visuals.as_ref().map_or(0,|v|v.transparent_triangles())
  }
- pub fn opaque_draws(&self,cast:&Cast)->usize{
+ pub fn opaque_draws(&self)->usize{
      let visuals=self.visuals.as_ref().map_or(0,|v|v.opaque_draws());
-     let actors=self.parts.iter().zip(cast.ranges.iter()).filter(|(p,r)|!p.is_empty()&&!r.is_empty()).count();
      let static_draw=usize::from(!self.ranges.is_empty());
-     visuals+self.instances.draws+actors+static_draw
+     visuals+self.instances.draws+static_draw
  }
  pub fn transparent_draws(&self)->usize{
      self.visuals.as_ref().map_or(0,|v|v.transparent_draws())
@@ -286,11 +245,5 @@ impl Resources{
        "transparentTriangles":transparent_triangles,
        "residentVertices":self.vertex_count,"residentIndices":self.index_count,"bytes":self.gpu_bytes(),
        "parentCandidates":self.pending,"projectedDiameter":self.max_extent,"peakMissDiameter":self.peak_error,"missingCandidates":self.misses,"frames":self.checks})
- }
- pub fn draw_actors(&self,p:&mut w::RenderPass<'_>,cast:&Cast){
-    p.set_vertex_buffer(0,self.rig_vertices.slice(..));p.set_index_buffer(self.rig_indices.slice(..),w::IndexFormat::Uint32);
-    for (k,instances) in cast.ranges.iter().enumerate(){
-      if !instances.is_empty(){p.draw_indexed(self.parts[k].clone(),0,instances.clone())}
-    }
  }
 }

@@ -152,8 +152,6 @@ pub(crate) fn model(p: &Project, phase: &str) -> Value {
         "title": p.game.name,
         "description": p.game.description,
         "input": controls,
-        "selected": [],
-        "teams": p.game.armies,
         "settings": {"sound": true},
     });
     if phase == "loading" {
@@ -281,15 +279,9 @@ pub fn inspect(db: &Db, p: &Project, rev: &str, op: &str, a: &Value, mut run:Opt
         interface::bind_world(&mut model,active);
     }
     if let Some(obj)=model.as_object_mut(){
-        obj.entry("selected").or_insert(json!([]));
-        obj.entry("teams").or_insert(json!(p.game.armies));
         obj.entry("settings").or_insert(json!({"sound":true}));
         obj.entry("description").or_insert(json!(p.game.description));
         obj.entry("title").or_insert(json!(p.game.name));
-        if !obj.contains_key("hud")&&!p.game.armies.is_empty(){
-            let opening=project::run(&trial,&project::compile(&trial)?,p.game.seed,0)?;
-            obj.insert("hud".into(),opening.hud());
-        }
     }
     let sample=|surface:&Surface,view:&Viewport|->Result<_>{
         plane.as_ref().zip(run.as_ref()).map(|(q,r)|convert(q.sample(&trial,&r.state,alpha,view,&surface.package.images))).transpose()

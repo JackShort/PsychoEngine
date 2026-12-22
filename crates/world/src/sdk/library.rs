@@ -1181,7 +1181,6 @@ mod tests {
 
     fn project_with_lib(root: &str, lib_name: &str, lib_src: &str) -> Project {
         let mut p = fixtures::example();
-        p.game.armies.clear();
         p.game.terrain = Some(Terrain::default());
         p.kits.clear();
         p.game.requirements.clear();

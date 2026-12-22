@@ -854,39 +854,6 @@ pub fn bind_world(model: &mut Value, run: &world::Run) {
             model["level"] = level.summary()
         }
     } else {
-        let mut hud = run.hud();
-        bind_network_seat(model, &mut hud, state.sides);
-        model["hud"] = hud;
+        model["hud"] = run.hud();
     }
-}
-
-// Each peer sees its own team in the HUD. A seat here is local presentation
-// data only. The room still determines ownership for every submitted order.
-fn bind_network_seat(model: &Value, hud: &mut Value, sides: usize) {
-    if let Some(seat) = model["network"]["seat"].as_u64()
-        && seat < sides as u64
-        && hud.get("seat").is_some()
-    {
-        hud["seat"] = json!(seat);
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn network_seat_is_display_only() {
-    let original = json!({"seat":0,"tick":80,"armies":[{"active":2},{"active":3}]});
-    for model in [
-        json!({}),
-        json!({"network":{"seat":3}}),
-        json!({"network":{"seat":-1}}),
-    ] {
-        let mut hud = original.clone();
-        bind_network_seat(&model, &mut hud, 2);
-        assert_eq!(hud, original);
-    }
-    let mut hud = original.clone();
-    bind_network_seat(&json!({"network":{"seat":1}}), &mut hud, 2);
-    assert_eq!(hud["seat"], 1);
-    assert_eq!(original["seat"], 0);
-    assert_eq!(hud["armies"], original["armies"]);
 }

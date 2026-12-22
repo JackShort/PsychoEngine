@@ -231,7 +231,7 @@ fn prop_ancestors(p: &Project) -> BTreeSet<&str> {
 /// Compute separate deterministic SHA-256 component hashes for incremental preview
 /// caching and warm worker resource diffing.
 pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
-    let host = p.game.host();
+    let host = p.game.play.as_ref();
     let gpu_graph = if p.game.gpu.is_none()
         && p.game.package_lock.is_empty()
         && host.is_none_or(|h| h.plugins.is_empty())
@@ -271,7 +271,7 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
                 .components
                 .light
                 .as_ref()
-                .map(|l| (true, l.emissive.as_deref(), l.when_complete.as_deref()));
+                .map(|l| (true, l.emissive.as_deref()));
             (
                 &e.id,
                 &e.parent,

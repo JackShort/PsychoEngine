@@ -100,7 +100,6 @@ pub(super) struct Atlas {
 /// Bind groups that draw casters into one light view.
 pub(super) struct Binding {
     fixed: BindGroup,
-    actors: BindGroup,
     models: Option<BindGroup>,
 }
 impl Binding {
@@ -109,7 +108,6 @@ impl Binding {
     pub fn new(
         d: &Device,
         p: &Programs,
-        r: &Persistent,
         maps: &crate::materials::Materials,
         models: Option<&crate::visual::Visuals>,
         u: &Buffer,
@@ -125,7 +123,6 @@ impl Binding {
                     buf(12, &maps.settings),
                 ],
             ),
-            actors: group(d, &p.animated[0], &[buf(0, u), buf(7, &r.world.poses)]),
             models: p.visuals.as_ref().zip(models).map(|(g, m)| {
                 super::material_group(
                     d,p,maps,
@@ -142,11 +139,6 @@ impl Binding {
                 )
             }),
         }
-    }
-    /// Every shadow caster of the world into a local light depth view.
-    pub fn draw(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cast: &Cast, _distant: Option<usize>) {
-        self.draw_static(pass, geo, p, None);
-        self.draw_actors(pass, geo, p, cast);
     }
     /// Terrain, instances and models for local light shadows.
     pub fn draw_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, _distant: Option<usize>) {
@@ -185,16 +177,13 @@ impl Binding {
         }
     }
     /// Dynamic casters of one frustum-culled sun cascade (distant or detail).
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_cascade_dynamic(
         &self,
         pass: &mut w::RenderPass<'_>,
         geo: &Resources,
         p: &Programs,
-        cast: &Cast,
         cascade: usize,
         wind: bool,
-        cast_actors: bool,
     ) {
         if wind && (geo.shadow_count > 0 || geo.instances.count > 0) {
             pass.set_pipeline(&p.fixed[0]);
@@ -206,9 +195,6 @@ impl Binding {
                 pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
             }
             geo.instances.draw_cascade(pass, &geo.source, cascade);
-        }
-        if cast_actors {
-            self.draw_actors(pass, geo, p, cast);
         }
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
             pass.set_pipeline(&program.shadow[0]);
@@ -222,9 +208,7 @@ impl Binding {
         pass: &mut w::RenderPass<'_>,
         geo: &Resources,
         p: &Programs,
-        cast: &Cast,
         cascade: usize,
-        cast_actors: bool,
     ) {
         if geo.shadow_count > 0 || geo.instances.count > 0 {
             pass.set_pipeline(&p.fixed[0]);
@@ -237,21 +221,12 @@ impl Binding {
             }
             geo.instances.draw_cascade(pass, &geo.source, cascade);
         }
-        if cast_actors {
-            self.draw_actors(pass, geo, p, cast);
-        }
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
             pass.set_pipeline(&program.shadow[0]);
             pass.set_bind_group(0, binding, &[]);
             v.draw_cascade(pass, cascade, false);
             v.draw_cascade(pass, cascade, true);
         }
-    }
-    /// Rigged actors of the cast, drawn over restored static depth.
-    pub fn draw_actors(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cast: &Cast) {
-        pass.set_pipeline(&p.animated[0]);
-        pass.set_bind_group(0, &self.actors, &[]);
-        geo.draw_actors(pass, cast);
     }
 }
 fn on_tile(pass: &mut w::RenderPass<'_>, d: &Draw) {
@@ -331,11 +306,10 @@ impl Atlas {
         &self,
         d: &Device,
         p: &Programs,
-        r: &Persistent,
         maps: &crate::materials::Materials,
         models: Option<&crate::visual::Visuals>,
     ) -> Vec<Binding> {
-        self.uniforms.iter().map(|u| Binding::new(d, p, r, maps, models, u)).collect()
+        self.uniforms.iter().map(|u| Binding::new(d, p, maps, models, u)).collect()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
@@ -346,7 +320,6 @@ impl Atlas {
         lights: &[Radiance],
         clusters: &crate::lighting::clusters::Clusters,
         geometry: &[Caster],
-        actors: &[Caster],
         wind: bool,
         overrides: bool,
         skip: bool,
@@ -357,7 +330,7 @@ impl Atlas {
         let eye = f.eye.truncate();
         let camera = Camera { eye, forward: (f.view.truncate() - eye).normalize_or_zero(), clip: f.clip, focal: f.lens.x.max(1.) };
         let maps = f.shading[0] & crate::quality::LOCAL_MAPS != 0;
-        self.plan.plan(lights, &camera, geometry, actors, wind, overrides, skip, maps, plugins && self.legacy_group.is_some());
+        self.plan.plan(lights, &camera, geometry, &[], wind, overrides, skip, maps, plugins && self.legacy_group.is_some());
         if !offline && f.shading[2] > 0 {
             clusters.budget_mesh_lamps(&mut self.plan.modes, lights, crate::lighting::clusters::MAX_MESH_LAMPS_PER_CELL);
         }
@@ -453,12 +426,10 @@ impl Atlas {
         geo: &Resources,
         p: &Programs,
         b: &[Binding],
-        cast: &Cast,
         timer: Option<&crate::timing::Timer>,
     ) {
         let plan = &self.plan;
         if !plan.updates.is_empty() {
-            // Into the cache when actors compose over it, else straight into the atlas.
             let target = self.cache.as_ref().filter(|_| plan.cache).map_or(&self.target, |c| &c.target);
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("local shadow static depth"),
@@ -471,11 +442,7 @@ impl Atlas {
                 on_tile(&mut pass, face);
                 pass.set_pipeline(&self.blits.clear);
                 pass.draw(0..3, 0..1);
-                if plan.cache {
-                    b[face.slot].draw_static(&mut pass, geo, p, None);
-                } else {
-                    b[face.slot].draw(&mut pass, geo, p, cast, None);
-                }
+                b[face.slot].draw_static(&mut pass, geo, p, None);
             }
         }
         if let Some(cache) = self.cache.as_ref().filter(|_| !plan.compositions.is_empty()) {
@@ -491,9 +458,6 @@ impl Atlas {
                 pass.set_pipeline(&self.blits.restore);
                 pass.set_bind_group(0, &cache.restore, &[]);
                 pass.draw(0..3, 0..1);
-                if face.actors {
-                    b[face.slot].draw_actors(&mut pass, geo, p, cast);
-                }
             }
         }
         if let Some(copy) = &self.legacy_group {

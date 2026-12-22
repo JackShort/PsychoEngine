@@ -118,18 +118,20 @@ impl Plugin {
         }
         let mut project:Project=serde_json::from_value(json!({
             "game":{"schema":1,"id":"probe","name":"Plugin probe","scene":"main","seed":case.seed,"tickLimit":600,
-                "armies":[],"rules":"script","terrain":case.terrain,"environment":case.environment,
+                "rules":"script","terrain":case.terrain,"environment":case.environment,
                 "play":{"physics":{"gravity":case.gravity},"plugins":{(id):self}}},
             "scene":{"schema":1,"scene":"main","entities":scene},
             "scripts":{"script":"return {step(){return {}}}"}
         })).map_err(|e|format!("case: {e}"))?;
         if let Some(input) = input {
-            project.game.host_or_insert().plugin_inputs.insert(id.to_owned(),input.clone());
+            project.game.play.as_mut().unwrap().plugin_inputs.insert(id.to_owned(),input.clone());
         }
         if let Some(policy) = policy {
             project
                 .game
-                .host_or_insert()
+                .play
+                .as_mut()
+                .unwrap()
                 .set_plugin_budget(id, policy.clone())?;
         }
         if let Some(graph) = project

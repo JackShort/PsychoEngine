@@ -275,7 +275,6 @@ impl Run {
     pub fn navigation_copy(&self) -> Result<Self> {
         let mut next = self.fork_empty()?;
         next.state = self.state.clone();
-        next.trail = self.trail.clone();
         next.receipts = self.receipts.clone();
         next.events = self.events.clone();
         next.inputs = self.inputs.clone();

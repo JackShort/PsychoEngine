@@ -62,7 +62,7 @@ fn example(migrate: bool) -> Project {
         json!({"meter":{"Trace":{"ticks":15}}}),
         "return {step(f){return {state:{last:f.tick}}}}",
     );
-    let host = p.game.host_or_insert();
+    let host = p.game.play.get_or_insert_with(crate::Play::default);
     host.plugins.insert("other".into(), accumulator());
     host.plugin_inputs.insert(
         "meter".into(),
@@ -71,7 +71,7 @@ fn example(migrate: bool) -> Project {
     p
 }
 fn update(p: &Project, amount: u8) -> Input {
-    Input::new(&p.game.host().unwrap().plugins["meter"], &[amount], None).unwrap()
+    Input::new(&p.game.play.as_ref().unwrap().plugins["meter"], &[amount], None).unwrap()
 }
 fn request(r: &Run) -> InputChange {
     InputChange {
@@ -80,7 +80,7 @@ fn request(r: &Run) -> InputChange {
     }
 }
 fn count(r: &Run) -> u32 {
-    let data = &r.state.host().unwrap().extensions.0["meter"].state.0;
+    let data = &r.state.play.as_ref().unwrap().extensions.0["meter"].state.0;
     if data.is_empty() {
         0
     } else {
@@ -94,7 +94,7 @@ fn input_transition_resets_or_migrates_just_one_guest_and_replays() {
         let mut r = run(&p);
         r.advance(120).unwrap();
         let before = r.recording();
-        let other = r.state.host().unwrap().extensions.0["other"].clone();
+        let other = r.state.play.as_ref().unwrap().extensions.0["other"].clone();
         let start = request(&r);
         let product = update(&p, 5);
         let applied = r
@@ -105,7 +105,7 @@ fn input_transition_resets_or_migrates_just_one_guest_and_replays() {
         assert_eq!(applied.input(), &product);
         let step = r.commit_input(applied).unwrap();
         assert_eq!(step.tick, 120);
-        let guest = &r.state.host().unwrap().extensions;
+        let guest = &r.state.play.as_ref().unwrap().extensions;
         assert_eq!(guest.0["other"], other);
         assert_eq!(
             guest.component("meter", "sample", "Trace").unwrap()["ticks"],
@@ -141,7 +141,8 @@ fn input_transition_resets_or_migrates_just_one_guest_and_replays() {
         assert_eq!(count(&restarted), 620);
         let mut next = p.clone();
         next.game
-            .host_or_insert()
+            .play
+            .get_or_insert_with(crate::Play::default)
             .plugin_inputs
             .insert("meter".into(), product);
         let mut rebuilt = run(&p);
@@ -185,7 +186,8 @@ fn input_transition_is_atomic_and_requires_an_explicit_fresh_digest() {
     assert!(r.prepare_product("a", "b", &expected, bad).is_err());
     let mut q = p.clone();
     q.game
-        .host_or_insert()
+        .play
+        .get_or_insert_with(crate::Play::default)
         .plugin_inputs
         .insert("meter".into(), update(&p, 3));
     assert!(

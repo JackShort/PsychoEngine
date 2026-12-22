@@ -1,7 +1,7 @@
 //! Material-preserving prototype cooker. A source can contribute several parts to
 //! one two-level model. FBX and glTF buffers are read strictly within one archive.
-use crate::{actors,error::Args,fbx,surfaces};
-use art::{Mesh,mat,Mat4,Vec3,Vec2,scene::{Page,Geometry}};
+use crate::{error::Args,fbx,surfaces};
+use art::{Mesh,VERTEX_BYTES,mat,Mat4,Vec3,Vec2,scene::{Page,Geometry}};
 use anyhow::{Result,Context,ensure,bail};
 use serde_json::{Value,json};
 use std::{path::Path,collections::BTreeMap};
@@ -105,6 +105,30 @@ fn transform(spec:&Value)->Result<Mat4>{
     let m=art::trs(triple("position",[0.;3])?,triple("rotation",[0.;3])?,triple("scale",[1.;3])?);
     ensure!(m.determinant().abs()>1e-12,"zero scale in model");Ok(m)
 }
+fn simplify(m:&Mesh,triangles:usize)->Result<Mesh>{
+    use meshopt::{VertexDataAdapter,SimplifyOptions as S};
+    let adapter=VertexDataAdapter::new(bytemuck::cast_slice(&m.verts),VERTEX_BYTES,0)?;
+    let mut attr=Vec::with_capacity(m.verts.len()*5);
+    for v in &m.verts{
+        attr.extend([v.normal[0]as f32/127.,v.normal[1]as f32/127.,v.normal[2]as f32/127.,
+           v.uv[0]as f32/65535.,v.uv[1]as f32/65535.]);
+    }
+    let target=(triangles.max(1)*3).min(m.indices.len());
+    let mut idx=if target==m.indices.len(){m.indices.clone()}else{
+        meshopt::simplify_with_attributes_and_locks(&m.indices,&adapter,&attr,&[0.005,0.005,0.005,0.058,0.058],20,&vec![false;m.verts.len()],
+            target,1.0,S::Permissive|S::Regularize|S::Prune,None)
+    };
+    if idx.len()>target.saturating_mul(3)||idx.is_empty(){
+        idx=meshopt::simplify_sloppy(&m.indices,&adapter,target,1.,None);
+    }
+    if idx.is_empty(){return Ok(Mesh::default())}
+    let mut idx=meshopt::optimize_vertex_cache(&idx,m.verts.len());
+    let mut mesh=Mesh::default();
+    mesh.verts=meshopt::optimize_vertex_fetch(&mut idx,&m.verts);
+    mesh.indices=idx;
+    Ok(mesh)
+}
+
 /// Ordinary simplification collapses the discontinuous surfaces of leaf cards.
 /// Sample whole quads, retain their atlas coordinates and adjust projected area.
 fn foliage(m:&Mesh,triangles:usize,scale:f32)->Result<Mesh>{
@@ -160,7 +184,7 @@ fn make(files:&BTreeMap<String,Vec<u8>>,settings:&Value)->Result<[Mesh;2]>{
                 let stretch=part["expand"][k].as_f64().map(|x|x as f32).unwrap_or_else(||fraction.powf(0.436));
                 ensure!((0.1..=16.).contains(&stretch),"invalid foliage expansion");
                 foliage(&src,count,stretch)?
-            }else{actors::simplify(&src,count)?};
+            }else{simplify(&src,count)?};
             ensure!(m.verts.len()+out.verts.len()<260_000&&out.indices.len()+m.indices.len()<900_000,"prototype geometry budget exceeded");
             out.join(&m)
         }

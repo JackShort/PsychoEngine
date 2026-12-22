@@ -31,35 +31,13 @@ impl Pose {
             scale: scale.as_dvec3(),
         }
     }
-    fn ground(p: &Project, point: world::Pos, dir: world::Pos) -> Self {
-        let [x, z] = point.xy();
-        Self {
-            scale: DVec3::ONE,
-            at: p.game.terrain().position(x, z).as_dvec3(),
-            q: DQuat::from_rotation_y((dir.0 as f64).atan2(dir.1 as f64)),
-        }
-    }
 }
 pub(super) enum Subject {
-    Unit(usize),
-    Group(usize),
-    Walker,
     Driver(String, glam::Mat4),
     Scene(Pose),
 }
 impl Subject {
     pub fn resolve(p: &Project, s: &world::State, id: &str) -> Result<Self> {
-        for (i, g) in s.groups.iter().enumerate() {
-            if id == g.id {
-                return Ok(Self::Group(i));
-            }
-            if let Some(index) = g.indices().find(|&j| g.member_id(j) == id) {
-                return Ok(Self::Unit(index));
-            }
-        }
-        if s.walker.as_ref().is_some_and(|w| w.id == id) {
-            return Ok(Self::Walker);
-        }
         let e = p
             .by_id(id)
             .with_context(|| format!("unknown subject {id}"))?;
@@ -82,20 +60,8 @@ impl Subject {
         }
         Ok(Self::Scene(Pose::matrix(art::scene::entity_matrix(p, e))))
     }
-    pub fn pose(&self, p: &Project, s: &world::State) -> Option<Pose> {
+    pub fn pose(&self, _p: &Project, s: &world::State) -> Option<Pose> {
         match self {
-            Self::Unit(i) => {
-                let u = s.units.get(*i)?;
-                u.alive().then(|| Pose::ground(p, u.p, u.dir))
-            }
-            Self::Group(i) => {
-                let g = s.groups.get(*i)?;
-                (g.active > 0).then(|| Pose::ground(p, g.center, g.dir))
-            }
-            Self::Walker => {
-                let w = s.walker.as_ref()?;
-                Some(Pose::ground(p, w.p, w.dir))
-            }
             Self::Driver(id, m) => {
                 let pose = s.presentation(id, 1.)?;
                 (pose.visible && pose.opacity > 0.).then(|| {
@@ -128,7 +94,6 @@ pub(super) struct Take {
     poses: BTreeMap<String, Vec<Option<Pose>>>,
     lenses: Vec<world::Lens>,
     events: Vec<Event>,
-    steps: Vec<world::Footfall>,
     tension: Vec<f64>,
     weather: Vec<Option<world::climate::Weather>>,
 }
@@ -253,7 +218,6 @@ impl Take {
         let mut hashes = Vec::with_capacity(ticks as usize + 1);
         let mut lenses = Vec::new();
         let mut events = Vec::new();
-        let mut steps = Vec::new();
         let mut tension = Vec::new();
         let mut weather = Vec::new();
         for tick in 0..=ticks {
@@ -272,13 +236,7 @@ impl Take {
                 weather.push(game.weather.clone());
                 tension.push(game.ui["tension"].as_f64().unwrap_or(0.).clamp(0., 1.));
             } else {
-                tension.push(
-                    s.groups
-                        .iter()
-                        .filter(|g| g.active > 0 && g.in_contact)
-                        .count() as f64
-                        / s.groups.len().max(1) as f64,
-                );
+                tension.push(0.);
             }
             for (i, event) in run.events.iter().enumerate().skip(previous) {
                 let data = if event.kind == "audio" {
@@ -286,11 +244,7 @@ impl Take {
                 } else if let Some(cue) =
                     seq.audio["events"].get(&event.kind).and_then(Value::as_str)
                 {
-                    let at = event
-                        .group
-                        .and_then(|i| s.groups.get(i))
-                        .map(|g| Pose::ground(p, g.center, g.dir).at.to_array());
-                    json!({"cue":cue,"at":at})
+                    json!({"cue":cue,"at":Value::Null})
                 } else {
                     continue;
                 };
@@ -299,16 +253,6 @@ impl Take {
                     id: format!("event-{i}"),
                     data,
                 });
-            }
-            if !seq.audio["footsteps"].is_null() {
-                steps.extend(
-                    run.trail
-                        .recent
-                        .iter()
-                        .rev()
-                        .take_while(|mark| mark.tick == tick)
-                        .copied(),
-                );
             }
         }
         run.state.invariant().map_err(anyhow::Error::msg)?;
@@ -328,7 +272,6 @@ impl Take {
             code: code.to_vec(),
             lenses,
             events,
-            steps,
             tension,
             weather,
             poses,
@@ -765,7 +708,7 @@ impl Director<'_> {
         }
         let mut params = Value::Null;
         if !shot.params.is_empty()
-            && let Some(host) = project.game.host()
+            && let Some(host) = project.game.play.as_ref()
         {
             let mut map = serde_json::Map::new();
             for (name, track) in &shot.params {
@@ -1014,12 +957,7 @@ impl Director<'_> {
         if let Some(b) = streams {
             sustained::schedule(self.seq, &windows, b, &self.take.events, &mut events)?;
         }
-        let mut ranked: BTreeMap<u64, Vec<(f64, Value)>> = BTreeMap::new();
         let mut distinct = BTreeSet::new();
-        let foot = &self.seq.audio["footsteps"];
-        let budget = foot.int("voices", 2)?;
-        ensure!(budget >= 1, "footsteps.voices must be at least 1");
-        let mut foot_count = 0;
         for shot in &self.seq.shots {
             if shot.mute_events || shot.range[0] >= context_end {
                 continue;
@@ -1065,51 +1003,13 @@ impl Director<'_> {
                 data["sample"] = json!(sample);
                 events.push(data);
             }
-            if !foot.is_null() {
-                for step in &self.take.steps {
-                    let Some((sample, frame)) = map(step.tick) else {
-                        continue;
-                    };
-                    let Some(cue) = foot.opt(if step.mounted { "mount" } else { "foot" }) else {
-                        continue;
-                    };
-                    let [x, z] = step.pos.xy();
-                    let p = self.take.levels.scene(step.tick).project(self.p).game.terrain().position(x, z).as_dvec3();
-                    let distance = eyes[frame].distance(p);
-                    if distance > foot["range"].as_f64().unwrap_or(32.) {
-                        continue;
-                    }
-                    let id = format!("foot-{}-{}", step.tick, step.actor);
-                    if !distinct.insert((id.clone(), sample)) {
-                        continue;
-                    }
-                    let rank = distance * if step.mounted { 0.55 } else { 1. };
-                    let data = json!({"id":format!("{}-{id}",shot.id),"tick":step.tick,"actor":step.actor,"cue":cue,
-                        "sample":sample,"at":p.to_array(),"gain":if step.mounted{0.93}else{0.44},"pitch":1.0+(step.actor%7)as f64*0.02});
-                    let window = ranked.entry(sample / 4800).or_default();
-                    window.push((rank, data));
-                    window.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    window.truncate(budget as usize);
-                    foot_count += usize::from(sample < stop);
-                }
-            }
-        }
-        let mut heard = 0;
-        for (_, window) in ranked {
-            for (_, e) in window {
-                if e["sample"].as_u64().is_none_or(|s| s >= stop) {
-                    continue;
-                }
-                events.push(e);
-                heard += 1;
-            }
         }
         events.sort_by_key(|e| e["sample"].as_u64());
         // Under graphMix.spatial occlusion, name the positional clips and
         // measure them. Any other bank leaves this input exactly as it was.
         let acoustics = occlusion::measure(self, bank.as_ref(), &mut events, &windows, &eyes)?;
         let mut mix = json!({"op":"mix","events":events,"listeners":listeners,"audio":self.seq.audio,
-            "footfalls":{"candidates":foot_count,"scheduled":heard},"samples":stop-origin,"offset":origin});
+            "footfalls":{"candidates":0,"scheduled":0},"samples":stop-origin,"offset":origin});
         if let Some((rows, report)) = acoustics {
             mix["acoustics"] = json!(rows);
             mix["occlusion"] = report;

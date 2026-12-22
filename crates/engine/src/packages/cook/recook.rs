@@ -90,7 +90,7 @@ pub(crate) fn prepare(
         Map::new()
     };
     let mut active = Map::new();
-    if let Some(play) = p.game.host() {
+    if let Some(play) = p.game.play.as_ref() {
         for (name, input) in &play.plugin_inputs {
             let Some(next) = plan.picks.get(name) else {
                 continue;
@@ -217,7 +217,7 @@ fn apply_one(
         "recook must preserve the source document, use a private branch for source migrations"
     );
     let config = product("config", DATA)?;
-    let host = p.game.host_or_insert();
+    let host = p.game.play.get_or_insert_with(Default::default);
     let guest = host.plugins.get(name).context("missing recook runtime")?;
     doc["release"] = json!(r.sha256);
     doc["method"] = json!(r.method);

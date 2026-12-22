@@ -182,7 +182,6 @@ enum Op {
     Restore { mode: &'static str, item: Value, external: bool },
     Seek(u32),
     Rebind { reset: bool, remap: Option<Map<String, Value>>, reference: Option<String>, key: Option<Value>, loading: bool },
-    Order(Value),
 }
 struct Sent {
     phase: String,
@@ -273,7 +272,6 @@ pub struct Platform {
     caption: String,
     caption_until: f64,
     speed: f64,
-    selection: Vec<u32>,
     next_id: u64,
     settings: Map<String, Value>,
     feedback: Value,
@@ -437,7 +435,6 @@ impl Platform {
             caption: String::new(),
             caption_until: 0.,
             speed: 1.,
-            selection: vec![],
             next_id: 1,
             settings: settings.as_object().cloned().unwrap_or_default(),
             feedback: json!({}),
@@ -682,7 +679,6 @@ impl Platform {
                     None => self.base_camera.clone(),
                 };
                 self.follows_default = named.is_none() || self.camera.is_none();
-                self.selection.clear();
                 self.speed = 1.;
                 self.next_id = 1;
                 let seed = self.launch_seed.select(&d["seed"], &self.game["seed"]);
@@ -891,20 +887,6 @@ impl Platform {
                 }
                 self.cut = truthy(&d["cut"]);
             }
-            "select" => {
-                self.selection = d["ids"].as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).take(256).collect();
-            }
-            "order" => {
-                if self.phase == "playing" {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    let mut order = json!({"seat":self.hud["seat"],"id":format!("action-{id}")});
-                    if let (Some(order), Some(d)) = (order.as_object_mut(), d.as_object()) {
-                        order.extend(d.clone());
-                    }
-                    self.ops.push(Op::Order(order));
-                }
-            }
             // Copy and cut raised by the interface, which names the text.
             "clipboard" => crate::clipboard::write(d["text"].as_str().unwrap_or_default()),
             other => self.note(format!("Unknown platform command {other}")),
@@ -936,7 +918,7 @@ impl Platform {
             Op::Save(slot) => {
                 let s = self.runtime.checkpoint();
                 let data = json!({"id":slot,"tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,
-                    "selection":self.selection,"camera":self.camera,"nextId":self.next_id});
+                    "camera":self.camera,"nextId":self.next_id});
                 match self.saves.commit(&slot, &data) {
                     Ok(status) => {
                         if slot == "local" {
@@ -967,7 +949,6 @@ impl Platform {
                         self.replay_until = until;
                         self.camera = item.get("camera").filter(|c| load && c.is_object()).cloned().or_else(|| self.base_camera.clone());
                         self.follows_default = !(load && item["camera"].is_object());
-                        self.selection = if load { item["selection"].as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect() } else { vec![] };
                         self.next_id = item["nextId"].as_u64().filter(|n| *n > 0).or(continued).unwrap_or(self.next_id);
                         self.speed = 1.;
                         self.input.menu.clear();
@@ -1004,11 +985,6 @@ impl Platform {
                     self.binding_state.insert("error".into(), json!(reason));
                 }
             },
-            Op::Order(command) => {
-                if let Err(reason) = self.runtime.order(&command) {
-                    self.note(reason);
-                }
-            }
         }
     }
     fn poll_devices(&mut self) -> Sample {
@@ -1469,7 +1445,7 @@ impl Platform {
         input.extend(self.binding_state.clone());
         let menu = self.phase == "menu" || self.phase == "loading";
         let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
-            "selected":self.selection,"teams":self.game["armies"],"cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
+            "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
@@ -1501,7 +1477,6 @@ impl Platform {
             stop_at_tick: (self.phase == "replay").then_some(self.replay_until),
             input: playing.then(|| sent.values.clone()),
             pulse: sent.pulse.clone(),
-            selected: self.selection.clone(),
             camera: if menu { self.menu_camera.clone() } else { self.camera.clone() },
             reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
             target_ms: 1000. / if active { self.cadence.selected } else { 30. },
@@ -1610,7 +1585,7 @@ impl Platform {
             return;
         }
         let s = self.runtime.checkpoint();
-        let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"selection":self.selection,"camera":self.camera,"nextId":self.next_id});
+        let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
         let _ = self.saves.commit("recovery", &data);
     }
     /// The game's name, and what holds up a launch that takes too long.

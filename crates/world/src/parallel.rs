@@ -1536,106 +1536,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sim_battle_multi_tick_bit_parity_across_thread_counts() {
-        use crate::{Action, Command, Disc, Navigation, Pos, Scratch, State};
-        let mut project = crate::fixtures::example();
-        // Replicate formations across 4 sides to get 16+ formations for parallel steering & resolve.
-        let mut extra = Vec::new();
-        let existing: Vec<_> = project
-            .scene
-            .entities
-            .iter()
-            .filter(|e| e.components.formation.is_some())
-            .cloned()
-            .collect();
-        for copy in 1..4 {
-            for (k, e) in existing.iter().enumerate() {
-                let mut clone = e.clone();
-                clone.id = format!("{}_c{copy}_{k}", e.id);
-                clone.components.transform.translation[0] += (copy as f32) * 3.5 - 5.0;
-                clone.components.transform.translation[2] += if copy % 2 == 0 { 4.0 } else { -4.0 };
-                extra.push(clone);
-            }
-        }
-        project.scene.entities.extend(extra);
-        let mut nav = Navigation::cook(&project);
-        nav.solids.push(Disc {
-            id: "rock_mid_a".into(),
-            center: Pos(0, 0),
-            radius: 320,
-        });
-        nav.solids.push(Disc {
-            id: "rock_mid_b".into(),
-            center: Pos(900, 400),
-            radius: 260,
-        });
-        let initial = State::start(&project, &nav, project.game.seed, 0).unwrap();
-        assert!(initial.groups.len() >= 12);
-
-        let run_with = |threads: usize| {
-            with_threads(threads, || {
-                let mut state = initial.clone();
-                let mut scratch = Scratch::default();
-                let mut policy = crate::verification::Reference;
-                let mut digests = Vec::new();
-                let mut all_events = Vec::new();
-                let side0_groups: Vec<usize> = state
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, g)| g.owner == 0)
-                    .map(|(i, _)| i)
-                    .collect();
-                for tick in 1..=60u32 {
-                    let cmds = if tick == 1 {
-                        vec![Command {
-                            action: Action::Move,
-                            seat: 0,
-                            groups: side0_groups.clone(),
-                            point: Some(Pos(400, 200)),
-                            id: "move_all".into(),
-                            tick,
-                            ..Default::default()
-                        }]
-                    } else if tick == 20 {
-                        vec![Command {
-                            action: Action::Advance,
-                            seat: 0,
-                            groups: side0_groups.clone(),
-                            id: "advance_all".into(),
-                            tick,
-                            ..Default::default()
-                        }]
-                    } else {
-                        vec![]
-                    };
-                    let step = state.step(&cmds, &nav, &mut policy, &mut scratch).unwrap();
-                    all_events.extend(step.events.into_iter().map(|e| serde_json::to_string(&e).unwrap()));
-                    if tick % 15 == 0 {
-                        digests.push(state.digest());
-                    }
-                    if state.result.is_some() {
-                        break;
-                    }
-                }
-                (digests, state.digest(), all_events)
-            })
-        };
-
-        let base = run_with(1);
-        for threads in [2, 4, 8] {
-            let actual = run_with(threads);
-            assert_eq!(actual, base, "sim.rs battle diverged at {threads} threads");
-        }
-    }
-
     #[cfg(feature = "compiler")]
     #[test]
     fn sdk_batched_dispatch_bit_parity_across_thread_counts() {
         use serde_json::json;
         let mut p = crate::fixtures::example();
-        p.game.armies.clear();
         p.kits.clear();
         p.game.requirements.clear();
         p.game.terrain = Some(crate::Terrain::default());
@@ -1755,7 +1660,6 @@ return { onTick: update, onBatch(ctx, rows) { for (const r of rows) update(r); }
 
         // 2. Heavy NPC perception: 96 agents × 24 targets × 16 occluders + sun + 4 shadow lights + 8 sounds
         let mut p = crate::fixtures::example();
-        p.game.armies.clear();
         p.kits.clear();
         p.game.requirements.clear();
         p.game.terrain = Some(crate::Terrain::default());

@@ -87,8 +87,8 @@ pub fn prepare(
         sealed.game.environment.exposure = x;
     }
     if let (Some(a), Some(p)) = (
-        author.game.host(),
-        sealed.game.play.as_mut().or(sealed.game.passive.as_mut()),
+        author.game.play.as_ref(),
+        sealed.game.play.as_mut(),
     ) {
         ensure!(
             a.plugins == p.plugins,

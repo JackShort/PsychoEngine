@@ -142,6 +142,7 @@ pub struct Draw {
     pub tile: Tile,
     pub clip: Mat4,
     pub axis: Vec3,
+    #[allow(dead_code)]
     pub actors: bool,
 }
 /// The view of the camera that decides which faces matter.

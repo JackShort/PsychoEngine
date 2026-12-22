@@ -274,7 +274,6 @@ mod tests {
 
     fn project_with_play() -> Project {
         let mut p = world::fixtures::example();
-        p.game.armies.clear();
         p.kits.clear();
         p.game.requirements.clear();
         p.game.play = Some(world::Play::default());

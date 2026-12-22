@@ -185,7 +185,7 @@ pub(super) fn scan_script_inputs(source: &str) -> BTreeSet<String> {
 
 /// Compile and load every script the way the runtime does, and return what is wrong with each
 /// broken one. The game, a behavior and a library are all function bodies that run with only
-/// `useLibrary` in scope. Only the game must return `step` or `orders`. An unused script has to
+/// `useLibrary` in scope. Only the game must return `step`. An unused script has to
 /// load too, as nothing says which role it is meant for.
 fn script_errors(p: &Project) -> BTreeMap<String, String> {
     use world::{OrderPolicy, Program};
@@ -223,8 +223,8 @@ fn script_errors(p: &Project) -> BTreeMap<String, String> {
 return {step(input) {
     const value = scripts[input.id]()
     if (value === undefined || value === null) throw new Error(\"The script returns nothing\")
-    if (input.game && typeof value.step !== \"function\" && typeof value.orders !== \"function\")
-        throw new Error(\"Provide orders or step\")
+    if (input.game && typeof value.step !== \"function\")
+        throw new Error(\"Provide step\")
     return {}
 }}",
     );
@@ -828,7 +828,8 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
                 if let Some(graph_id) = vis_json.pointer("/animation/graph").and_then(Value::as_str) {
                     let has_graph = p
                         .game
-                        .host()
+                        .play
+                        .as_ref()
                         .is_some_and(|h| h.animation.graphs.contains_key(graph_id));
                     if !has_graph {
                         audit.push(
@@ -848,7 +849,7 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
     }
 
     // 4. Animation graph validation & clip / reachability checks.
-    if let Some(host) = p.game.host() {
+    if let Some(host) = p.game.play.as_ref() {
         let all_project_clips: BTreeSet<String> = model_clips
             .values()
             .flat_map(|s| s.iter().cloned())
@@ -1074,50 +1075,6 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
 fn audit_navigation(p: &Project, audit: &mut Audit) -> Value {
     let before = audit.issues.len();
     let Some(cfg) = p.game.play.as_ref().and_then(|v| v.navigation.as_ref()) else {
-        // Also check battle/journey ground navigation when present.
-        if !p.game.armies.is_empty() {
-            let nav = world::Navigation::cook(p);
-            let mut spawns = Vec::new();
-            for e in &p.scene.entities {
-                if let Some(f) = &e.components.formation {
-                    let pos = p.position(e);
-                    let pt = world::Pos::metres(pos[0], pos[2]);
-                    let r = f.kind.radius();
-                    if !nav.valid(pt, r) {
-                        audit.push(
-                            "error",
-                            "unreachable_spawn",
-                            format!("entity/{}", e.id),
-                            format!("Formation '{}' spawns on unwalkable ground", e.id),
-                            "Move the formation onto walkable terrain clear of obstacles.",
-                        );
-                    } else {
-                        spawns.push((e.id.as_str(), pt, r));
-                    }
-                }
-            }
-            if let Some((first_id, first_pt, first_r)) = spawns.first().copied() {
-                for (other_id, other_pt, other_r) in spawns.iter().skip(1).copied() {
-                    if nav.path(first_pt, other_pt, first_r.max(other_r)).is_none() {
-                        audit.push(
-                            "error",
-                            "disconnected_nav_region",
-                            format!("entity/{other_id}"),
-                            format!(
-                                "Formation '{other_id}' has no walkable ground path from '{first_id}'"
-                            ),
-                            "Clear blocking obstacles or adjust terrain slope/water between spawns.",
-                        );
-                    }
-                }
-            }
-            return json!({
-                "configured": true,
-                "mode": "planar",
-                "spawnsChecked": spawns.len(),
-                "issues": audit.issues.len() - before,
-            });
-        }
         return json!({
             "configured": false,
             "issues": 0,
@@ -1163,9 +1120,6 @@ fn audit_navigation(p: &Project, audit: &mut Audit) -> Value {
     let mut actors: Vec<(&str, [f32; 3], bool)> = Vec::new();
     for e in &p.scene.entities {
         let is_spawn = e.components.driver.is_some()
-            || e.components.player.is_some()
-            || e.components.goal.is_some()
-            || e.components.interaction.is_some()
             || p.game
                 .play
                 .as_ref()

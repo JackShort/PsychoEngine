@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-/// A private state folder and one example project with a script named `orders`.
+/// A private state folder and one example project with a script named `game`.
 struct Fixture {
     dir: PathBuf,
     project: PathBuf,
@@ -82,7 +82,7 @@ fn tool_fault(result: &Value) -> Value {
     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 fn script_uri(session: &str) -> String {
-    format!("psychoengine://session/{session}/script/orders")
+    format!("psychoengine://session/{session}/script/game")
 }
 /// The tool refuses, and the resource and the prompt refuse with the same fault.
 fn refused_alike(bridge: &mut Bridge, session: &str, op: &str, args: Value, uri: &str, prompt: Value) {
@@ -139,7 +139,7 @@ fn resources_serve_what_the_matching_tool_serves() {
     }
     assert!(listed["result"]["_meta"].get("engine/sessionError").is_none());
 
-    let source = tool(&mut bridge, &session, "script.read", json!({"id":"orders"}));
+    let source = tool(&mut bridge, &session, "script.read", json!({"id":"game"}));
     let source = source["structuredContent"]["source"].as_str().unwrap();
     assert!(!source.is_empty());
     let read = rpc(&mut bridge, "resources/read", json!({"uri":script_uri(&session)}));
@@ -204,23 +204,23 @@ fn a_service_without_read_cannot_read_a_script_by_tool_resource_or_prompt() {
     let owner = fixture.service("agent", ALL);
     let session = fixture.open(&owner, ALL);
     let secret = owner
-        .call("script.read", json!({"session":session,"id":"orders"}))
+        .call("script.read", json!({"session":session,"id":"game"}))
         .unwrap();
     let secret = secret["source"].as_str().unwrap();
     let marker = &secret[..secret.len().min(40)];
 
     // Same actor and state, but the bridge's service was narrowed below read.
     let mut bridge = bridge(fixture.service("agent", &["stage"]));
-    let denied = tool_fault(&tool(&mut bridge, &session, "script.read", json!({"id":"orders"})));
+    let denied = tool_fault(&tool(&mut bridge, &session, "script.read", json!({"id":"game"})));
     assert_eq!(denied["code"], "capability_denied");
     assert_eq!(denied["capability"], "read");
     refused_alike(
         &mut bridge,
         &session,
         "script.read",
-        json!({"id":"orders"}),
+        json!({"id":"game"}),
         &script_uri(&session),
-        json!({"name":"review_script","arguments":{"session":session,"id":"orders"}}),
+        json!({"name":"review_script","arguments":{"session":session,"id":"game"}}),
     );
     refused_alike(
         &mut bridge,
@@ -246,7 +246,7 @@ fn a_service_without_read_cannot_read_a_script_by_tool_resource_or_prompt() {
         json!({"_meta":{"engine/session":session}}),
     );
     let text = listed.to_string();
-    assert!(!text.contains("/script/") && !text.contains("orders"), "{text}");
+    assert!(!text.contains("/script/") && !text.contains("script/game"), "{text}");
     assert!(!text.contains(&format!("session/{session}")));
     assert_eq!(
         listed["result"]["_meta"]["engine/sessionError"]["code"],
@@ -257,7 +257,7 @@ fn a_service_without_read_cannot_read_a_script_by_tool_resource_or_prompt() {
     // Nothing above carried the script's text.
     for (method, params) in [
         ("resources/read", json!({"uri":script_uri(&session)})),
-        ("prompts/get", json!({"name":"review_script","arguments":{"session":session,"id":"orders"}})),
+        ("prompts/get", json!({"name":"review_script","arguments":{"session":session,"id":"game"}})),
         ("resources/templates/list", json!({})),
         ("prompts/list", json!({})),
     ] {
@@ -276,9 +276,9 @@ fn another_actor_or_a_narrower_root_is_refused_on_every_path() {
         &mut stranger,
         &session,
         "script.read",
-        json!({"id":"orders"}),
+        json!({"id":"game"}),
         &script_uri(&session),
-        json!({"name":"review_script","arguments":{"session":session,"id":"orders"}}),
+        json!({"name":"review_script","arguments":{"session":session,"id":"game"}}),
     );
     let listed = rpc(&mut stranger, "resources/list", json!({"_meta":{"engine/session":session}}));
     assert!(!listed.to_string().contains("/script/"));
@@ -288,15 +288,15 @@ fn another_actor_or_a_narrower_root_is_refused_on_every_path() {
     let mut scoped = fixture.service("agent", ALL);
     scoped.scope = Some(elsewhere);
     let mut scoped = bridge(scoped);
-    let fault = tool_fault(&tool(&mut scoped, &session, "script.read", json!({"id":"orders"})));
+    let fault = tool_fault(&tool(&mut scoped, &session, "script.read", json!({"id":"game"})));
     assert!(fault["message"].as_str().unwrap().contains("outside this service's root"));
     refused_alike(
         &mut scoped,
         &session,
         "script.read",
-        json!({"id":"orders"}),
+        json!({"id":"game"}),
         &script_uri(&session),
-        json!({"name":"review_script","arguments":{"session":session,"id":"orders"}}),
+        json!({"name":"review_script","arguments":{"session":session,"id":"game"}}),
     );
     let listed = rpc(&mut scoped, "resources/list", json!({"_meta":{"engine/session":session}}));
     assert!(!listed.to_string().contains("/script/"));
@@ -317,10 +317,10 @@ fn only_registry_backed_uris_are_resources() {
         format!("psychoengine://session/{session}"),
         format!("psychoengine://session/{session}/journal"),
         format!("psychoengine://session/{session}/script"),
-        format!("psychoengine://session/{session}/script/orders/extra"),
-        format!("psychoengine://session/{session}/script//orders"),
+        format!("psychoengine://session/{session}/script/game/extra"),
+        format!("psychoengine://session/{session}/script//game"),
         format!("psychoengine://session/{session}/workspace?revision=x"),
-        format!("psychoengine://session/{session}/script/orders?path=/etc/passwd"),
+        format!("psychoengine://session/{session}/script/game?path=/etc/passwd"),
         format!("psychoengine://session/{session}/script/%zz"),
         "PSYCHOENGINE://guide/start".to_string(),
     ] {
@@ -391,11 +391,11 @@ fn prompts_list_validate_arguments_and_embed_resources() {
     assert_eq!(messages[1]["content"]["type"], "resource");
     assert_eq!(messages[1]["content"]["resource"]["uri"], "psychoengine://guide/start");
 
-    let source = tool(&mut bridge, &session, "script.read", json!({"id":"orders"}));
+    let source = tool(&mut bridge, &session, "script.read", json!({"id":"game"}));
     let got = rpc(
         &mut bridge,
         "prompts/get",
-        json!({"name":"review_script","arguments":{"session":session,"id":"orders"}}),
+        json!({"name":"review_script","arguments":{"session":session,"id":"game"}}),
     );
     let embedded = &got["result"]["messages"][1]["content"]["resource"];
     assert_eq!(embedded["uri"], script_uri(&session));

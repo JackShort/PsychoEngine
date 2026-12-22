@@ -3,7 +3,7 @@ use super::*;
 fn stage(config: Value) -> crate::Stage {
     let p:crate::Project=serde_json::from_value(json!({
       "game":{"schema":1,"id":"echo","name":"Audio","scene":"main","seed":7,
-        "tickLimit":600,"armies":[],"rules":"game","environment":{},"terrain":{"form":"flat","water":"dry"},
+        "tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat","water":"dry"},
         "play":{"sdk":{"version":1},"audio":config}},
       "scene":{"schema":1,"scene":"main","entities":[]},"scripts":{"game":"return {step(f){}}"}
     })).unwrap();

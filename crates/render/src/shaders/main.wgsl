@@ -1,10 +1,3 @@
-struct Skin{
-    pose:array<mat4x4f,48>,
-    last_pose:array<mat4x4f,48>,
-    dye:vec4f,
-    data:vec4f,
-}
-@group(0) @binding(7) var<storage,read> skins:array<Skin>;
 @group(0) @binding(8) var material_map:texture_2d<f32>;
 @group(0) @binding(9) var tile_sampler:sampler;
 
@@ -190,39 +183,6 @@ const IDENTITY=mat4x4f(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){o.pos=vec4f(0.,0.,2.,1.);}
     return o;
 }
-fn joint(i:u32,k:u32,previous:bool)->mat4x4f{
-    if previous {return skins[i].last_pose[k];}
-    return skins[i].pose[k];
-}
-fn palette(v:Vertex,i:u32,previous:bool)->mat4x4f{
-    // Same pinned skin in the visible, velocity, shadow and ID passes.
-    // See art::cloth::point for diagnostic geometry in physical metres.
-    if v.props.z==20u{
-        let root=joint(i,v.props.w,previous);
-        let u=v.uv.x;
-        let free=v.uv.y*v.uv.y;
-        if v.props.w==15u{
-            let hem=joint(i,46u,previous)*(1.-u)+joint(i,47u,previous)*u;
-            return root*(1.-v.uv.y)+hem*v.uv.y;
-        }
-        let side=joint(i,select(10u,11u,v.pos.x>0.),previous);
-        let lift=free*sq(2.*u-1.);
-        return root*(1.-lift)+side*lift;
-    }
-    if v.props.z<32u||v.props.z>=64u {return joint(i,v.props.w,previous);}
-    let idx=unpack4xU8(v.tag)+vec4u(16u);
-    let weight=vec4u(v.props.xyw,255u-v.props.x-v.props.y-v.props.w);
-    if weight.x==255u{return joint(i,idx.x,previous);}
-    var m=joint(i,idx.x,previous)*f32(weight.x);
-    if weight.y>0u{m+=joint(i,idx.y,previous)*f32(weight.y);}
-    if weight.z>0u{m+=joint(i,idx.z,previous)*f32(weight.z);}
-    if weight.w>0u{m+=joint(i,idx.w,previous)*f32(weight.w);}
-    return m*(1./255.);
-}
-@vertex fn character(v:Vertex,@builtin(instance_index) instance:u32)->Varying{
-    return vs_main(v,palette(v,instance,false),palette(v,instance,true),
-         skins[instance].dye,skins[instance].data);
-}
 fn caster(v:Vertex,model:mat4x4f,light:mat4x4f)->vec4f{
     let p=model*vec4f(v.pos,1.);
     return light*vec4f(sway(p.xyz,v,f.eye.w),1.);
@@ -270,9 +230,6 @@ fn card_alpha(alpha:f32,uv:vec2f,card:vec2f)->f32{
         }
     }
 }
-@vertex fn figure_near(v:Vertex,@builtin(instance_index) i:u32)->@builtin(position) vec4f{return caster(v,palette(v,i,false),f.sun_near);}
-@vertex fn figure_far(v:Vertex,@builtin(instance_index) i:u32)->@builtin(position) vec4f{return caster(v,palette(v,i,false),f.sun_far);}
-
 
 // Local model instances share a geometry page. A zero joint base selects the
 // rigid path. Previous and current joint palettes use the exact same indices.

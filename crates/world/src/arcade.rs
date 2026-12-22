@@ -121,17 +121,17 @@ impl Default for Presentation{
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
-    let frame=self.host()?;
+    let frame=self.play.as_ref()?;
     let current=frame.poses.get(id)?;
     let mut pose=current.sample(frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.));
     pose.visible&=frame.physics.pose(id).is_none_or(|b|b.enabled);
     Some(pose)
  }
  pub fn material_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
-    self.host().map_or(default,|g|g.material_param(id,default,alpha))
+    self.play.as_ref().map_or(default,|g|g.material_param(id,default,alpha))
  }
  pub fn pass_param(&self,id:&str,default:[f32;4],alpha:f32)->[f32;4]{
-    self.host().map_or(default,|g|g.pass_param(id,default,alpha))
+    self.play.as_ref().map_or(default,|g|g.pass_param(id,default,alpha))
  }
 }
 use glam::{Quat,Vec3};
@@ -159,7 +159,6 @@ pub struct Play{
     #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugin_budgets:BTreeMap<String,crate::plugins::simulation::FuelBudget>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugin_inputs:BTreeMap<String,crate::plugins::simulation::config::Input>,
     #[serde(skip_serializing_if="BTreeMap::is_empty")]pub extension_requirements:BTreeMap<String,crate::plugins::Requirement>,
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub bindings:BTreeMap<String,crate::plugins::simulation::Attachments>,
     #[serde(skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Config>,
     #[serde(skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Config>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub params:BTreeMap<String,crate::params::ParamSpec>,
@@ -421,7 +420,6 @@ impl EmitterSpec{
 
 #[derive(Clone,Debug)]
 pub struct Stage{
-    pub subjects:Vec<crate::visual::ensemble::Placement>,
     pub walk:Result<Option<std::sync::Arc<crate::navigation::walk::Mesh>>>,
     pub level:Option<crate::levels::Context>,
     pub plugins:Result<crate::plugins::Plan>,
@@ -467,15 +465,12 @@ impl Stage{
         let emitters=EmitterSpec::from_project(p,&actor_ids);
         let hierarchy=SceneHierarchy::from_project(p,&actor_ids);
         let plugins=crate::plugins::Plan::from_project(p);
-        let subjects=if p.game.passive.is_some() && plugins.is_ok(){
-            crate::visual::ensemble::placements(p).unwrap_or_default()
-        }else{vec![]};
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
-        let (param_specs,trigger_specs)=p.game.host().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
+        let (param_specs,trigger_specs)=p.game.play.as_ref().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
         let has_gpu=p.game.gpu.is_some();
         let gpu_materials=p.game.gpu.as_ref().map(|g|g.materials.iter().map(|m|m.id.clone()).collect()).unwrap_or_default();
         let gpu_passes=p.game.gpu.as_ref().map(|g|g.passes.iter().map(|p|p.id.clone()).collect()).unwrap_or_default();
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
+        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -618,8 +613,6 @@ pub struct Arcade{
     pub locals:BTreeMap<String,Transform>,
     #[serde(default,skip_serializing_if="crate::visual::joints::History::is_empty")]
     pub joint_layers:crate::visual::joints::History,
-    #[serde(default,skip_serializing_if="crate::visual::ensemble::Tracks::is_empty")]
-    pub ensemble:crate::visual::ensemble::Tracks,
     pub hits:Value,
     #[serde(default,skip_serializing_if="crate::params::RuntimeParams::is_empty")]pub params:crate::params::RuntimeParams,
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
@@ -864,10 +857,6 @@ impl Arcade{
             Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,
                 viewmodel_fov:lens.viewmodel_fov,viewmodel_near_meters:lens.viewmodel_near_meters,viewmodel:lens.viewmodel,
                 grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true}
-        })).or_else(||p.game.passive.as_ref().map(|_|Lens{
-            eye:[0.,1.,0.],target:[0.,0.,0.],fov:60.,near_meters:None,far_meters:None,
-            viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
-            grade:None,optics:None,arm:None,roll:0.,focus:0.,cut:true
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?;
@@ -992,7 +981,7 @@ impl Arcade{
         }
         let previous_render_targets=render_targets.clone();
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
             ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
@@ -1442,7 +1431,7 @@ impl Arcade{
                     link.drive(&mut self.physics,Some((&target,&profile))).map_err(|e|format!("ragdolls.{actor_id}: {e}"))?;
                 }
             }
-            step.events.push(Event::new(tick,"ragdoll.impact",None,None,None,&json!({
+            step.events.push(Event::new(tick,"ragdoll.impact",&json!({
                 "actor":actor_id,"other":record.other,"node":record.node,"region":record.region,
                 "impulse":record.impulse,"point":record.point,"normal":record.normal
             }).to_string()));
@@ -1725,11 +1714,11 @@ impl Arcade{
     fn record_effects(&mut self,stage:&Stage,step:&mut Step,tick:u32,seed:u32,changes:&mut Changes)->Result<()>{
         let locked=self.locks.as_ref().is_some_and(|locks|locks.has("audio"));
         for value in self.sound_timeline.tick(stage,&mut self.sounds,tick,seed,locked,std::mem::take(&mut changes.sounds))?{
-            step.events.push(Event::new(tick,"audio",None,None,None,&value.to_string()));
+            step.events.push(Event::new(tick,"audio",&value.to_string()));
         }
         for signal in changes.events.drain(..){
             if !valid_id(&signal.kind){return Err("invalid game event".into())}
-            step.events.push(Event::new(tick,&format!("game.{}",signal.kind),None,None,None,&signal.detail.to_string()));
+            step.events.push(Event::new(tick,&format!("game.{}",signal.kind),&signal.detail.to_string()));
         }
         haptics::emit(std::mem::take(&mut changes.rumble),step,tick)?;
         Ok(())
@@ -1769,16 +1758,16 @@ impl State{
                         if fired_triggers.len()>=crate::params::MAX_TRIGGERS_PER_TICK{return Err("trigger budget exceeded".into())}
                         let (name,detail)=crate::params::parse_trigger_item(item)?;
                         let fired=game.params.fire(&stage.trigger_specs,name,detail,crate::params::ParamSource::Host,tick)?;
-                        step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),None,None,None,&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
+                        step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
                         fired_triggers.push(fired);
                     }
                 }
             }
-            step.receipts.push(Receipt{tick,id:cmd.id.clone(),accepted,reason:reason.to_string(),per_group:vec![],groups:vec![]});
+            step.receipts.push(Receipt{tick,id:cmd.id.clone(),accepted,reason:reason.to_string()});
         }
         if !game.locks.as_ref().is_some_and(|v|v.has("weather")) { game.advance_weather(); }
         for event in game.sounds.advance(tick,game.locks.as_ref().is_some_and(|v|v.has("audio")))?{
-            step.events.push(Event::new(tick,"audio",None,None,None,&event.to_string()));
+            step.events.push(Event::new(tick,"audio",&event.to_string()));
         }
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;
@@ -1814,7 +1803,7 @@ impl State{
         for item in std::mem::take(&mut changes.triggers){
             let (name,detail)=crate::params::parse_trigger_item(&item)?;
             let fired=game.params.fire(&stage.trigger_specs,name,detail,crate::params::ParamSource::Script,tick)?;
-            step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),None,None,None,&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
+            step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
         }
         if let Some(state)=changes.state.take(){
             crate::state_size::check("state",&state,64)?;
@@ -2000,7 +1989,7 @@ impl State{
                     (true,ContactPhase::Begin)=>"trigger.begin",(true,_)=>"trigger.end",
                     (false,ContactPhase::Begin)=>"contact.begin",(false,_)=>"contact.end",
                 };
-                step.events.push(Event::new(tick,kind,None,None,None,&json!([&c.a,&c.b]).to_string()))
+                step.events.push(Event::new(tick,kind,&json!([&c.a,&c.b]).to_string()))
             }
         }
         // A post hook that consumes final joint attachments needs the same
@@ -2040,7 +2029,7 @@ impl State{
         let end=changes.finish.or_else(||(tick==self.limit).then_some(Finish{win:false,reason:"time_limit".into()}));
         if let Some(end)=end{
             if end.reason.trim().is_empty()||end.reason.len()>256{return Err("finish needs a reason of 1–256 bytes".into())}
-            step.events.push(Event::new(tick,"match.ended",None,None,None,&end.reason));
+            step.events.push(Event::new(tick,"match.ended",&end.reason));
             self.result=Some(MatchEnd{tick,winner:end.win.then_some(0),reason:end.reason,active:vec![1]});
         }
         self.tick=tick;self.orders+=step.receipts.iter().filter(|r|r.accepted).count()as u32;
@@ -2056,7 +2045,7 @@ mod tests{
  use super::*;
  fn start(src:&str)->Run{
     let mut p=fixtures::example();
-    p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+    p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
     p.kits.clear();p.game.requirements.clear();
     p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
      "entities":[{"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
@@ -2229,7 +2218,6 @@ mod tests{
  }
  #[test]fn runtime_params_triggers_gpu_and_replay(){
     let mut p=fixtures::example();
-    p.game.armies.clear();
     let mut play=Play::default();
     play.params.insert("fuse.progress".into(),serde_json::from_value(json!({
         "type":"number","default":0.0,"min":0.0,"max":1.0,"unit":"fraction","slot":0
@@ -2336,7 +2324,7 @@ mod tests{
  }
  fn door(src:&str)->Run{
     let mut p=fixtures::example();
-    p.game.armies.clear();p.game.terrain=Some(Terrain::default());
+    p.game.terrain=Some(Terrain::default());
     p.kits.clear();p.game.requirements.clear();
     p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"joints":[
         {"id":"door.hinge","a":"door","b":"frame","anchorA":[-0.5,0,0],
@@ -2451,7 +2439,7 @@ mod tests{
  }
  #[test]fn sdk_visual_material_overrides_and_projection(){
     let mut p=fixtures::example();
-    p.game.armies.clear();p.game.terrain=Some(Terrain::default());
+    p.game.terrain=Some(Terrain::default());
     p.kits.clear();p.game.requirements.clear();
     p.game.play=Some(serde_json::from_value(json!({
         "sdk":{
@@ -2501,7 +2489,7 @@ mod tests{
     assert_eq!(pose1.wetness_direct,Some(true));
     assert_eq!(pose1.layer_blend_offset,Some(0.4));
     r.step().unwrap();
-    let st=&r.state.host().unwrap().state;
+    let st=&r.state.play.as_ref().unwrap().state;
     assert_eq!(st["r"],json!(0.25));
     assert_eq!(st["wd"],json!(true));
     assert!((st["lbo"].as_f64().unwrap()-0.4).abs()<1e-6,"{st}");
@@ -2510,7 +2498,7 @@ mod tests{
     assert_eq!(pose2.layer_blend,Some(0.6));
     assert_eq!(pose2.layer_blend_offset,None);
     r.step().unwrap();
-    let st3=&r.state.host().unwrap().state;
+    let st3=&r.state.play.as_ref().unwrap().state;
     assert_eq!(st3["r"],Value::Null);
     assert!((st3["lb"].as_f64().unwrap()-0.6).abs()<1e-6,"{st3}");
     assert_eq!(st3["lbo"],Value::Null);
@@ -2521,7 +2509,7 @@ mod tests{
  }
  #[test]fn dynamic_gpu_material_and_pass_params_validate_interpolate_and_emit_uniforms(){
     let mut p=fixtures::example();
-    p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+    p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
     p.kits.clear();p.game.requirements.clear();
     p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,
       "entities":[
@@ -2611,7 +2599,7 @@ mod tests{
     }}"##);
     r.step().unwrap();
     {
-        let dec=&r.state.host().unwrap().decals;
+        let dec=&r.state.play.as_ref().unwrap().decals;
         assert_eq!(dec.items.len(),2);
         assert!(dec.items.contains_key("_d0"));
         assert!(dec.items.contains_key("scorch"));
@@ -2621,25 +2609,25 @@ mod tests{
     }
     r.step().unwrap();
     {
-        let s=&r.state.host().unwrap().decals.items["scorch"];
+        let s=&r.state.play.as_ref().unwrap().decals.items["scorch"];
         assert_eq!(s.opacity,0.6);
         assert_eq!(s.roughness,None);
         assert_eq!(s.translation,[0.5,0.5,0.]);
     }
     // At tick 4 (born_tick=1, ttl=4 => expires at tick 5), _d0 is still alive.
     r.advance(2).unwrap();
-    assert!(r.state.host().unwrap().decals.items.contains_key("_d0"));
+    assert!(r.state.play.as_ref().unwrap().decals.items.contains_key("_d0"));
     // At tick 5, _d0 expires deterministically.
     r.step().unwrap();
-    assert!(!r.state.host().unwrap().decals.items.contains_key("_d0"));
-    assert!(r.state.host().unwrap().decals.items.contains_key("scorch"));
+    assert!(!r.state.play.as_ref().unwrap().decals.items.contains_key("_d0"));
+    assert!(r.state.play.as_ref().unwrap().decals.items.contains_key("scorch"));
     // Tick 6 removes scorch; tick 7 spawns temp; tick 8 clears while keeping monotonic serial.
     r.step().unwrap();
-    assert!(r.state.host().unwrap().decals.items.is_empty());
+    assert!(r.state.play.as_ref().unwrap().decals.items.is_empty());
     let saved=r.recording();
     r.advance(2).unwrap();
-    assert!(r.state.host().unwrap().decals.items.is_empty());
-    assert!(r.state.host().unwrap().decals.serial>=3);
+    assert!(r.state.play.as_ref().unwrap().decals.items.is_empty());
+    assert!(r.state.play.as_ref().unwrap().decals.serial>=3);
     let end=r.state.digest();
     r.seek(0).unwrap();r.advance(8).unwrap();assert_eq!(r.state.digest(),end);
     r.restore(&saved).unwrap();r.advance(2).unwrap();assert_eq!(r.state.digest(),end);
@@ -2651,7 +2639,7 @@ mod tests{
         return {decals:{spawn:batch}}
     }}"#);
     ring.advance(9).unwrap(); // 270 spawned -> 256 retained, oldest 14 (_d0.._d13) evicted!
-    let dec=&ring.state.host().unwrap().decals;
+    let dec=&ring.state.play.as_ref().unwrap().decals;
     assert_eq!(dec.items.len(),MAX_RUNTIME_DECALS);
     assert_eq!(dec.serial,270);
     assert!(!dec.items.contains_key("_d0"));
@@ -2685,7 +2673,7 @@ mod tests{
         return {}
     }}"#;
     let mut p=crate::fixtures::example();
-    p.game.armies.clear();p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+    p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
     p.kits.clear();p.game.requirements.clear();
     p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
         {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
@@ -2697,14 +2685,14 @@ mod tests{
     p.scripts.insert(p.game.rules.clone(),src.into());
     let mut r=Run::new(&p,&cook_rules(src).unwrap(),42,0).unwrap();
     // Initialized from scene Transform + RenderTarget defaults.
-    let init=r.state.host().unwrap().render_targets(1.0);
+    let init=r.state.play.as_ref().unwrap().render_targets(1.0);
     assert_eq!(init["cctv"].eye,[0.,4.,0.]);
     assert_eq!(init["cctv"].fov,60.);
     assert_eq!(init["cctv"].refresh_serial,0);
 
     // Tick 1 updates eye/target/fov/roll/exposure/every and increments refresh_serial.
     r.advance(1).unwrap();
-    let mid1=r.state.host().unwrap().render_targets(0.5);
+    let mid1=r.state.play.as_ref().unwrap().render_targets(0.5);
     assert!((mid1["cctv"].eye[0]-5.).abs()<1e-5);
     assert!((mid1["cctv"].fov-50.).abs()<1e-5);
     assert_eq!(mid1["cctv"].refresh_serial,1);
@@ -2712,7 +2700,7 @@ mod tests{
 
     // Tick 2 smoothly interpolates from tick 1 to tick 2 at alpha=0.5.
     r.advance(1).unwrap();
-    let mid2=r.state.host().unwrap().render_targets(0.5);
+    let mid2=r.state.play.as_ref().unwrap().render_targets(0.5);
     assert!((mid2["cctv"].eye[0]-15.).abs()<1e-5);
     assert!((mid2["cctv"].eye[1]-5.).abs()<1e-5);
     assert!((mid2["cctv"].target[1]-3.).abs()<1e-5);
@@ -2724,7 +2712,7 @@ mod tests{
     // Tick 3 with cut=true snaps without interpolation and sets active=false.
     let saved=r.recording();
     r.advance(1).unwrap();
-    let mid3=r.state.host().unwrap().render_targets(0.25);
+    let mid3=r.state.play.as_ref().unwrap().render_targets(0.25);
     assert_eq!(mid3["cctv"].eye,[0.,1.,0.]);
     assert!(mid3["cctv"].cut);
     assert!(!mid3["cctv"].active);

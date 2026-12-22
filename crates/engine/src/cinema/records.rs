@@ -92,28 +92,9 @@ fn ids_for(p: &Project, meta: &Path) -> Result<Value> {
         objects = json!({});
     }
     objects["0"] = json!("background");
-    let (mut member, mut group) = (1u32, 0u32);
     for (i, e) in p.scene.entities.iter().enumerate() {
         if e.components.visual.is_some() {
             objects[(2000 + i).to_string()] = json!(e.id);
-        }
-        if e.components.player.is_some() {
-            objects["1"] = json!(e.id);
-        }
-        if let Some(f) = &e.components.formation {
-            for j in 0..f.count {
-                let name = format!("{}-{j:02}", e.id);
-                objects[member.to_string()] = json!(name);
-                if f.kind == world::Role::Cavalry {
-                    objects[(10000 + member).to_string()] = json!(format!("{name}/mount"));
-                }
-                member += 1;
-            }
-            if f.kind == world::Role::Siege {
-                objects[(30000 + group).to_string()] = json!(format!("{}/cart", e.id));
-            }
-            objects[(40000 + group).to_string()] = json!(format!("{}/banner", e.id));
-            group += 1;
         }
     }
     let mut materials = json!({"0":"background"});

@@ -156,13 +156,13 @@ fn run(
 
 pub fn check(vault: &Vault, plan: &resolve::Plan, checked: &verify::Installation) -> Result<Value> {
     let mut project = project::template("blank")?;
-    project
+    let play = project
         .game
         .play
         .as_mut()
-        .context("blank project requires game.play")?
-        .plugins = checked.plugins.clone();
-    project.game.host_or_insert().plugin_budgets = checked.budgets.clone();
+        .context("blank project requires game.play")?;
+    play.plugins = checked.plugins.clone();
+    play.plugin_budgets = checked.budgets.clone();
     project.game.package_lock = checked.lock.clone();
     let project = Arc::new(project);
     let budget = Arc::new(Mutex::new(Budget::default()));

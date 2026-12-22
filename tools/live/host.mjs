@@ -845,7 +845,7 @@ async function swapPlugin(a){
   const bytes=await fs.readFile(a.world)
   if(createHash('sha256').update(bytes).digest('hex')!==a.sha256)throw Error('Plugin input seal changed')
   const {game}=JSON.parse(bytes)
-  const input=(game.play??game.passive)?.pluginInputs?.[id]
+  const input=game.play?.pluginInputs?.[id]
   if(!input||review.change.id!==id||input.digest!==review.target||input.module!==review.module)
     throw Error('Wrong compiled input')
   return worker.evaluate(plan=>globalThis.__replacePluginInput(plan),

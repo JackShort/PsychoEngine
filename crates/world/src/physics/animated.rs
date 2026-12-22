@@ -472,11 +472,10 @@ impl Catalog {
             let Some(source) = project.assets.get(id) else {
                 continue;
             };
-            if source.format == "actor"
-                || source
-                    .settings
-                    .get(crate::plugins::simulation::bones::asset::FIELD)
-                    .is_none()
+            if source
+                .settings
+                .get(crate::plugins::simulation::bones::asset::FIELD)
+                .is_none()
             {
                 continue;
             }

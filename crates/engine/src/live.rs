@@ -621,7 +621,7 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
         // Reject unsupported or unknown shaders before touching the game.
         // A live input replacement preserves the graph from this build.
         let project=store::read(&db.sql,&h.revision)?;
-        let graph=project.game.host().and_then(|game|game.plugins.get(selection["plugin"].as_str().unwrap()))
+        let graph=project.game.play.as_ref().and_then(|game|game.plugins.get(selection["plugin"].as_str().unwrap()))
             .and_then(|p|p.manifest.gpu.as_ref()).context("unknown plugin for measureDraw")?;
         let pass=graph.passes.iter().find(|p|p.id==selection["pass"]).context("unknown draw pass for measureDraw")?;
         graph.coverage_wgsl(pass).map_err(anyhow::Error::msg)?;

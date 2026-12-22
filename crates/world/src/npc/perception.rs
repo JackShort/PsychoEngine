@@ -1206,7 +1206,6 @@ mod parallel_perception_tests {
 
     fn build_crowd_npc_scene(agent_count: usize, target_count: usize) -> (Stage, Arcade) {
         let mut p = fixtures::example();
-        p.game.armies.clear();
         p.kits.clear();
         p.game.requirements.clear();
         p.game.terrain = Some(Terrain::default());

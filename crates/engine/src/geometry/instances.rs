@@ -90,7 +90,7 @@ impl Source {
             _ => bail!("Provide one Visual template or prefab ID"),
         };
         ensure!(
-            template.formation.is_none() && template.camera.is_none() && template.player.is_none(),
+            template.camera.is_none(),
             "Expected a scenery prefab"
         );
         if let Some(v) = &template.visual {

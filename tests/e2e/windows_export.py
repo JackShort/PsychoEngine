@@ -2,7 +2,7 @@
 
 Needs both players: scripts/native.sh, and scripts/native.sh --target windows-x64.
 WINDOWS_PROOF names a file for the report. WINDOWS_KEEP names a new folder for a
-copy of the exported journey, to take to a Windows PC.
+copy of the exported game, to take to a Windows PC.
 """
 import hashlib
 import importlib.util
@@ -211,16 +211,16 @@ def session(p):
 
 def example(p):
     """The documented command, on a project folder."""
-    project = p.temp / "lantern-road"
-    shutil.copytree(ROOT / "examples/lantern-road", project, ignore=shutil.ignore_patterns("dist"))
+    project = p.temp / "after-hours"
+    shutil.copytree(ROOT / "examples/after-hours", project, ignore=shutil.ignore_patterns("dist"))
     proc = subprocess.run([str(p.binary), "export", str(project), "--target", "windows-x64", "--output", "dist/windows"],
                           capture_output=True, text=True, env=p.env, cwd=ROOT, timeout=600)
     assert not proc.returncode, proc.stdout + proc.stderr
     out = json.loads(proc.stdout)
     folder, exe = Path(out["path"]), Path(out["executable"])
-    assert out["target"] == "windows-x64" and exe == folder / "lantern-road.exe", out
+    assert out["target"] == "windows-x64" and exe == folder / "after-hours.exe", out
     files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt", *out.get("shaderCompiler", {})})
-    program = check_program(exe, "Lantern Road")
+    program = check_program(exe, "After Hours")
     if "WINDOWS_KEEP" in os.environ:
         shutil.copytree(folder, os.environ["WINDOWS_KEEP"])
     return dict(files=files, program=program)

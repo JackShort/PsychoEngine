@@ -162,7 +162,7 @@ fn execution_and_result_budgets_trap() {
 fn game(src: &str, sdk: Value, behavior: &str) -> Project {
     let mut p:Project=serde_json::from_value(json!({
         "game":{"schema":1,"id":"extensions","name":"Scheduler","scene":"main","seed":7,
-            "tickLimit":600,"armies":[],"rules":"main","environment":{},"terrain":{},
+            "tickLimit":600,"rules":"main","environment":{},"terrain":{},
             "play":{"plugins":{"cost":module(ADD)},"sdk":sdk}},
         "scene":{"schema":1,"scene":"main","entities":[
             {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":45}}},

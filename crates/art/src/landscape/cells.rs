@@ -45,7 +45,7 @@ mod tests {
     fn joined_tiles_keep_world_space_surface_for_both_quality_paths() {
         let source:world::Project=serde_json::from_value(json!({
             "game":{"schema":1,"id":"cross","name":"Cross","scene":"world","seed":13,"tickLimit":900,
-                "armies":[],"rules":"game","terrain":{"turf":"#527733"},"environment":{},
+                "rules":"game","terrain":{"turf":"#527733"},"environment":{},
                 "play":{"levels":{"version":1,"initial":"west","shared":["camera"],
                     "scenes":{"west":{},"east":{"terrain":{"turf":"#325B4F","brushes":[{"center":[-11,1],"radius":4,"add":2}]}}},
                     "cells":{"size":32,"origins":{"west":[1900000000,0,-1700000000],"east":[1900000001,0,-1700000000]},

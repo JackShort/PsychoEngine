@@ -34,7 +34,7 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     for kind in ["fonts","images"]{
         if p.ui[kind].as_object().is_some_and(|refs|refs.values().any(|v|v.as_str()==Some(id))){out.push(format!("ui:{kind}"))}
     }
-    if let Some(v)=p.assets.get(id){if v.format=="prototype"&&v.settings.opt("role").is_some(){out.push(format!("model:{}",v.settings["role"]))}if v.format=="actor"{out.push(format!("actor:{}",v.settings["actor"]))}if v.format=="surface"{out.push(format!("material:{}",v.settings["slot"]));}}
+    if let Some(v)=p.assets.get(id){if v.format=="prototype"&&v.settings.opt("role").is_some(){out.push(format!("model:{}",v.settings["role"]))}if v.format=="surface"{out.push(format!("material:{}",v.settings["slot"]));}}
     if let Some(c)=world::levels::config(p){
         for (name,level) in &c.scenes{
             if let Some(surface)=level.terrain.as_ref().and_then(|t|t.surfaces.as_ref()){
@@ -60,7 +60,7 @@ pub fn validate(p:&Project)->Result<()>{
     for(k,asset)in &p.assets{
         id(k)?;
         ensure!(asset.bytes>0&&(asset.bytes as u64)<=ab.max_file_bytes&&asset.digest.len()==64&&asset.digest.bytes().all(|b|b.is_ascii_hexdigit()),"invalid source metadata for {k}");
-        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"actor"|"prototype"|"model"|"profile"),"unsupported format {}",asset.format);
+        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"prototype"|"model"|"profile"),"unsupported format {}",asset.format);
         ensure!(asset.source==source_name(&asset.digest,&asset.format),"asset {k} has a noncanonical source path");
         ensure!(!asset.license.trim().is_empty()&&asset.license.len()<=4096&&!asset.author.trim().is_empty()&&asset.author.len()<=256,"enter an author and license for {k}");
         if asset.format=="wav"{ensure!(world::valid_id(asset.settings.text("cue")?),"audio requires a cue event")}
@@ -173,7 +173,7 @@ pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
     let vertex_limit=p.budgets().geometry.vertices;
     let mut out=BTreeMap::new();let mut vertices=0usize;
     for(k,v)in &p.assets{
-        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"actor"|"model"|"profile"){continue}
+        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"model"|"profile"){continue}
         if v.format!="prototype"&&!p.scene.entities.iter().any(|e|e.components.prop.as_ref().and_then(|p|p.asset.as_deref())==Some(k.as_str())){continue}
         let b=bytes(base,v)?;
         if v.format=="prototype"{
@@ -340,7 +340,7 @@ mod profile_tests {
                 "budget":{"maxLive":9,"loadsPerTick":4,"maxEntities":256,"maxParked":8},"stamps":stamps}});
         let asset = json!({"digest":"0".repeat(64),"format":"profile","source":"","license":"CC0","author":"test","distribute":true,"bytes":1});
         let mut p: Project = serde_json::from_value(json!({
-            "game":{"schema":1,"id":"lamps","name":"Lamps","scene":"lamps","seed":1,"tickLimit":100,"armies":[],"rules":"main",
+            "game":{"schema":1,"id":"lamps","name":"Lamps","scene":"lamps","seed":1,"tickLimit":100,"rules":"main",
                 "terrain":{"form":"flat","water":"dry"},"environment":{},
                 "play":{"state":{},"levels":{"version":1,"initial":"start","shared":["hero"],"scenes":{"start":{}},"cells":cells}}},
             "scene":{"schema":1,"scene":"lamps","prefabs":{"lamp":lamp},"entities":[

@@ -284,7 +284,7 @@ class ReleaseTests(unittest.TestCase):
         for value in ["private/data","projects/1","../project","assets/raw.bin","bin/pe.","./file","state/lock"]:
             with self.assertRaises(ValueError):
                 product.path_key(value)
-        self.assertFalse(product.allow_common("templates/duel/assets/data/model.glb"))
+        self.assertFalse(product.allow_common("templates/blank/assets/data/model.glb"))
         self.assertTrue(product.allow_common("templates/blank/ui/game.jsx"))
         with self.assertRaisesRegex(ValueError,"Private material"):
             product.inspect_payload(self.key)

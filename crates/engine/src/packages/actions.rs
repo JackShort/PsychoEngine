@@ -391,7 +391,7 @@ pub fn change(
         "applied"
     });
     if let Some(ProjectEdit { project: p, reader }) = project {
-        let play = p.game.host_or_insert();
+        let play = p.game.play.get_or_insert_with(Default::default);
         play.plugin_budgets.retain(|id, _| !old.contains_key(id));
         play.plugin_budgets.extend(budgets);
         let installed = &mut play.plugins;
@@ -415,8 +415,7 @@ pub fn change(
                 recooks,
             )?;
         }
-        p.game.prune_host();
-        result["reservations"] = crate::plugins::budget::summary(p.game.host())?;
+        result["reservations"] = crate::plugins::budget::summary(p.game.play.as_ref())?;
     } else if !a.flag("dryRun") && old != next {
         vault.record(&next, verb)?;
     }

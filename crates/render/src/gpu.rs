@@ -142,7 +142,7 @@ fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,
  render(d,module,recipe,move|d,m|raster_now(d,m,&vs,fs.as_deref(),&formats,depth,&constants))
 }
 fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
- let shadow=matches!(vs,"terrain_near"|"terrain_far"|"figure_near"|"figure_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
+ let shadow=matches!(vs,"terrain_near"|"terrain_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
  let layer=fs==Some("dust_layer");let particles=layer||fs==Some("dust");
  let depth_only=fs==Some("solid_depth");
  let vis_resolve=fs==Some("vis_resolve");

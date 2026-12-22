@@ -8,7 +8,7 @@ let g, renderer, output, wasm, source, manifest, scenery, base, width, height, r
 let rendererOptions
 let antiAliasing='tsr'
 let timeline=null
-let humans, horses, coarseMaterials, skyMap, materialRequests=[]
+let coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let nextTile=0,program
@@ -401,7 +401,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions(),pipelineBatch())
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions(),pipelineBatch())
   if (generation !== loadGeneration) { next.free(); return }
   // The display preference survives device loss and output/profile reconnects.
   next.setAntiAliasing?.(antiAliasing)
@@ -571,12 +571,10 @@ async function start(data) {
   const overlap = wasmDirect && coarse?.transfer >= 262144
   let nearingEnd
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
-  const [module, world, code, meta, foundation, materials, people, mounts, skyData, uiData, levelIndex, walkTiles] = await Promise.all([
+  const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles] = await Promise.all([
     asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.psbc'),
     planar?null:asset('scenery.json'),planar?null:asset('scenery/foundation.mesh'),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
-    !planar&&manifest.files['actors/human.act']?asset('actors/human.act'):new Uint8Array(),
-    !planar&&manifest.files['actors/horse.act']?asset('actors/horse.act'):new Uint8Array(),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,
     manifest.files['interface.pui']?asset('interface.pui'):null,
     manifest.files['levels.json']?asset('levels.json'):null,
@@ -584,10 +582,8 @@ async function start(data) {
   ])
   const loaded = now()
   source = JSON.parse(text(world))
-  scenery = planar ? {materials:[],pages:[],actors:[]} : JSON.parse(text(meta))
+  scenery = planar ? {materials:[],pages:[]} : JSON.parse(text(meta))
   base = foundation
-  humans=people
-  horses=mounts
   skyMap=skyData
   interfacePack=uiData
   coarseMaterials=materials
@@ -615,11 +611,10 @@ async function start(data) {
   progress(.48,'Preparing the world')
   const terrain = planar?new Float32Array():g.terrain()
   const initial = JSON.parse(g.hud())
-  const tags = source.scene.entities.filter(e=>e.components['battle.Formation']).map(e=>({id:e.id,name:e.name,formation:e.components['battle.Formation']}))
   const landmarks = source.scene.entities.filter(e=>e.components.Prop || e.components.Collider || e.components.Camera)
   const audioModule=source.game.play?.audio?.graphs||manifest.presentation?.audio?.graphs?module:undefined
   const mapping=interfacePack?resolveControls({},true):undefined
-  send('world',{game:source.game,mapping,presentation:manifest.presentation,player:module,audioModule,groups:tags,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
+  send('world',{game:source.game,mapping,presentation:manifest.presentation,player:module,audioModule,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
   progress(.66,planar?'Preparing sprites':'Preparing lighting')
   try { await connect() }
   catch(e) { if(!await recover(e,data))return }
@@ -801,13 +796,12 @@ function streamUnseen(request){
 function state(all=false,listener) {
   lastHud = g.tick()
   const hud = JSON.parse(g.hud())
-  const positions = g.positions()
   const events = JSON.parse(g.events(all ? 0 : eventsIndex))
   eventsIndex = all ? events.length : eventsIndex + events.length
-  const receipts = hud.journey||hud.play?(hud.receipt?[hud.receipt]:[]):JSON.parse(g.receipts())
+  const receipts = hud.receipt?[hud.receipt]:[]
   // Occlusion for the sounds now playing, measured beside the simulation.
   const acoustics = !all&&occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
-  send('state',{hud,positions,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})},[positions.buffer])
+  send('state',{hud,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})})
 }
 async function stepLevels(data,steps){
   const baseKey=data.input!==undefined?JSON.stringify(data.input):null
@@ -890,7 +884,7 @@ async function render(data) {
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
-     selected:data.selected||[], cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
+     cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip
   if(Number.isInteger(data.shadowCacheMiB))opts.shadowCacheMiB=data.shadowCacheMiB
@@ -945,7 +939,7 @@ async function render(data) {
      const cpu=g.timings(),gpu=renderer.timings()
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
      send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
-        internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
+        internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),
         ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report()}})},[gpu.buffer,cpu.buffer])
@@ -1048,13 +1042,6 @@ async function handle(data) {
     case 'reset':
       try{await navigate(next=>next.reset(data.seed,data.seat));return send('reset',{id})}
       catch(e){return send('invalid',{id,reason:message(e)})}
-    case 'order':
-      try {
-        const tick=g.command(JSON.stringify(data.command))
-        lastHud = -99
-        send('requested',{tick,id})
-      } catch (e) {send('rejected',{reason:message(e),id})}
-      return
     case 'save': return checkpoint(id)
     case 'restore':
       try {

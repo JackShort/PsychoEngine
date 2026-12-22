@@ -442,7 +442,7 @@ fn recook_previews_include_changed_dependencies_and_refuse_unbound_files() -> Re
                 request: (id != "dep").then(|| "*".into()),
             },
         );
-        let play = p.game.host_or_insert();
+        let play = p.game.play.get_or_insert_with(Default::default);
         play.plugin_inputs.insert(
             id.into(),
             world::plugins::simulation::config::Input {

@@ -116,9 +116,7 @@ export async function start(config,onVerified){
   const files=scene.game.play?.levels?.cells?.stream?JSON.parse(await read('manifest.json',true)).files:null
   g=files?.['navigation.tiles']?Game.with_navigation(world,orders,await read('navigation.tiles')):new Game(world,orders)
   const canvas=new OffscreenCanvas(width,height)
-  const [human,horse]=await Promise.all(['human','horse'].map(kind=>
-    graph.actors?.includes(kind)?read('actors/'+kind+'.act'):new Uint8Array()))
-  r=await Renderer.connect(canvas,g,meta,base,human,horse,false,width,height,1,
+  r=await Renderer.connect(canvas,g,meta,base,false,width,height,1,
     undefined,undefined,undefined,'{"wholeTextures":true}')
   tiles=window.tileStream(r,player.prepare_virtual_page,read)
   settled=undefined
@@ -154,7 +152,6 @@ export async function start(config,onVerified){
         cuts.push({tick,level})
       }
     }
-    r.filmKey(g)
     // Return to the browser event loop during long takes. Only a committed
     // tick that passed both the state and scene checks can extend the wait.
     if(onVerified&&tick>0&&(tick%120===0||tick===recording.ticks))
@@ -401,9 +398,6 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
     if(bytes.byteLength!==width*rows*16)throw Error('incomplete stripe')
     await send(bytes)
   }
-  delete report.cast.actors
-  delete report.cast.humanRig
-  delete report.cast.horseRig
   return {samples:n,draws,...(levels?{visits}:{}),seconds:(performance.now()-start)/1000,
     ...(history?{pluginHistory:history}:{}),
     ...(virtualTiles.length?{virtualTiles}:{}),
@@ -412,7 +406,7 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
       tick:samples.at(-1).tick,shot:samples.at(-1).shot,
       sources:report.localLights,shadows:report.localShadows
     }}:{}),
-    cast:report.cast,effects:report.effects,visibility:JSON.parse(visibility),
+    effects:report.effects,visibility:JSON.parse(visibility),
     wasmBytes:wasm.memory.buffer.byteLength,gpuBytes:report.memoryEstimate}
 }
 export async function mix(input){

@@ -41,8 +41,7 @@ impl Filter{
                 let d=&row["data"];
                 if ![&d["entity"],&d["id"],&d["actor"],&d["source"],&d["target"],&d["handle"],&d["owner"]].iter()
                   .any(|v|v.as_str().is_some_and(|k|k==id||k.split('/').next()==Some(id.as_str()))||v["id"]==*id)
-                  &&!d.as_array().is_some_and(|items|items.iter().any(|v|v==id))
-                  &&!e.group.and_then(|k|r.state.groups.get(k)).is_some_and(|g|g.id==*id){continue}
+                  &&!d.as_array().is_some_and(|items|items.iter().any(|v|v==id)){continue}
             }
             if self.fields.iter().all(|(k,v)|row.pointer(k)==Some(v)){return Ok(Some(row))}
         }
@@ -79,11 +78,6 @@ impl Probe{
                }
                if let Some(stage)=&r.nav.stage{data["data"]=stage.actors[id].data.clone();}
                at(&data,key)
-           }else if let Some(g)=state.groups.iter().find(|g|g.id==*id){
-               at(&json!(g),key)
-           }else if let Some((g,k))=id.rsplit_once('-').and_then(|(g,n)|Some((state.groups.iter().find(|row|row.id==g)?,n.parse::<usize>().ok()?))){
-               let Some(u)=g.first.checked_add(k).and_then(|i|state.units.get(i)).filter(|u|state.groups[u.group].id==g.id)else{return Ok(json!({"status":"absent_entity"}))};
-               at(&json!(u),key)
            }else{return Ok(json!({"status":"absent_entity"}))}
        }else if let Some(game)=&state.play{
            let (prefix,rest)=key[1..].split_once('/').map_or((&key[1..],""),|(p,_)|(p,&key[p.len()+1..]));

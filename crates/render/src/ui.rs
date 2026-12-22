@@ -244,7 +244,7 @@ impl Overlay {
             match self.surface.event_in_scene(
                 &e,
                 game.project.game.terrain(),
-                game.run.state.host().map(|play| &play.physics),
+                game.run.state.play.as_ref().map(|play| &play.physics),
             ) {
                 Ok(value) => results.push(value),
                 Err(reason) => {

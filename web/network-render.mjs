@@ -24,82 +24,20 @@ function indexOf(bytes){
 async function bundle(get,folder,compact,sky){
   const read=name=>get(folder+name)
   const graph=decode(await read('scenery.json'))
-  const {actors=[],materials=[],pages=[],backgroundWidth}=JSON.parse(graph)
-  const actor=id=>actors.includes(id)?read('actors/'+id+'.act'):empty
-  const [base,human,horse,coarse,dome]=await Promise.all([read('scenery/foundation.mesh'),
-    actor('human'),actor('horse'),materials.length?read('materials/coarse.mat'):empty,sky?read('world.sky'):empty])
+  const {materials=[],pages=[],backgroundWidth}=JSON.parse(graph)
+  const [base,coarse,dome]=await Promise.all([read('scenery/foundation.mesh'),
+    materials.length?read('materials/coarse.mat'):empty,sky?read('world.sky'):empty])
   const fine=[],chunks=[]
   for(const item of materials)fine.push(await read('materials/'+item.slot+'-'+(compact?256:512)+'.mat'))
   for(const page of pages)if(page.id!==0)chunks.push([page.id,await read('scenery/'+page.name+'.mesh')])
   const detail=compact?[]:materials.filter(layer=>layer.detailEdge).map(layer=>({
     slot:layer.slot,edge:layer.detailEdge,path:folder+'materials/'+layer.slot+'-'+layer.detailEdge+'.mat'}))
   if(!compact&&sky&&backgroundWidth)detail.push({background:true,path:folder+'background.sky'})
-  return {base,human,horse,coarse,dome,graph,fine,chunks,detail}
+  return {base,coarse,dome,graph,fine,chunks,detail}
 }
 function install(gpu,b){
   for(const bytes of b.fine)gpu.materials(bytes)
   for(const [id,bytes] of b.chunks)gpu.page(id,bytes)
-}
-
-// A short follow lens can sit inside a nearby actor, especially on a slope.
-// Test the near portion of the view ray against terrain and upright bounds.
-// Keep the focus point fixed, rise immediately and settle over simulation
-// ticks. This changes only the local rendered view and HUD projection.
-export class CameraClearance{
-  #ground
-  #bounds
-  #lift=0
-  #tick=-1
-  last=null
-  constructor(game){
-    this.#ground=game.terrain()
-    this.#bounds=JSON.parse(game.hud()).groups.map(g=>({
-      foot:[.42,2.1],cavalry:[.72,3.3],siege:[1.02,2.6]
-    }[g.k]||[.52,2.1]))
-  }
-  #height(x,z){
-    const u=Math.min(255.999,Math.max(0,x*2+128)),v=Math.min(255.999,Math.max(0,z*2+128))
-    const i=Math.floor(u),j=Math.floor(v),f=u-i,t=v-j,k=j*257+i
-    const h=this.#ground
-    return (h[k]*(1-f)+h[k+1]*f)*(1-t)+(h[k+257]*(1-f)+h[k+258]*f)*t
-  }
-  sample(game,lens,cut){
-    if(!lens?.eye||!lens?.target)return lens
-    const [x,y,z]=lens.eye
-    const [dx,dy,dz]=lens.target.map((a,i)=>a-lens.eye[i])
-    const len=dx*dx+dz*dz
-    const tick=game.tick()
-    let lift=0,reason=null
-    if(len>.05&&y-this.#height(x,z)<8){
-      const step=1/Math.max(2,Math.min(64,Math.ceil(Math.sqrt(len)*2)))
-      function avoid(t,h,category){
-        const required=(h-y-dy*t)/(1-t)
-        if(required>lift){lift=required;reason=category}
-      }
-      for(let t=0;t<.77;t+=step)avoid(t,this.#height(x+t*dx,z+t*dz)+.42,'terrain')
-      const units=game.positions()
-      for(let i=0;i<units.length;i+=4){
-        if(units[i+3]<=0)continue
-        const row=this.#bounds[units[i+2]]
-        if(!row)continue
-        const [radius,top]=row
-        const u=units[i]-x,v=units[i+1]-z
-        const t=Math.max(0,(u*dx+v*dz)/len)
-        if(t>.67)continue
-        const away=Math.hypot(u-dx*t,v-dz*t)
-        if(away>radius+.42)continue
-        const h=this.#height(units[i],units[i+1])+top+.35
-        avoid(t,h,'actor')
-      }
-    }
-    lift=Math.min(5.5,lift)
-    if(!cut&&tick>=this.#tick)lift=Math.max(lift,this.#lift*Math.exp(-(tick-this.#tick)/10))
-    if(lift<.005)lift=0
-    this.#lift=lift
-    this.#tick=tick
-    this.last={lift,reason,requested:lens.eye,eye:[x,y+lift,z]}
-    return lift?{...lens,eye:this.last.eye}:lens
-  }
 }
 
 export class NetworkView{
@@ -115,7 +53,6 @@ export class NetworkView{
   #feedback=null
   #hasInterface=false
   #closed=false
-  #clearance
   #compact
   #detail=[]
   #detailBusy=false
@@ -131,7 +68,7 @@ export class NetworkView{
   get level(){return this.#resident}
   get loading(){return !!this.#loading}
   get closed(){return this.#closed}
-  static async create(peer,canvas,get,scene,{width,height,resolveWidth,resolveHeight,scale=1,compact=true,portable=false,planar=false,clearance=false}={}){
+  static async create(peer,canvas,get,scene,{width,height,resolveWidth,resolveHeight,scale=1,compact=true,portable=false,planar=false}={}){
     width=extent(width,canvas.width);height=extent(height,canvas.height)
     if(resolveWidth!==undefined)resolveWidth=extent(resolveWidth,width)
     if(resolveHeight!==undefined)resolveHeight=extent(resolveHeight,height)
@@ -146,7 +83,7 @@ export class NetworkView{
       portable?get('interface.pui'):null])
     if(typeof canvas.transferControlToOffscreen==='function')canvas=canvas.transferControlToOffscreen()
     const gpu=planar?await Player.PlanarRenderer.connect(canvas,compact,width,height):
-      await Player.Renderer.connect(canvas,peer.game,b.graph,b.base,b.human,b.horse,compact,width,height,scale,undefined,resolveWidth,resolveHeight)
+      await Player.Renderer.connect(canvas,peer.game,b.graph,b.base,compact,width,height,scale,undefined,resolveWidth,resolveHeight)
     try{
       if(ui)gpu.interface_load(ui)
       if(b){
@@ -165,7 +102,6 @@ export class NetworkView{
       view.#get=get
       view.#compact=compact
       view.#detail=b?.detail??[]
-      if(clearance&&!planar&&scene.game.armies?.length)view.#clearance=new CameraClearance(peer.game)
       const fallback=scene.scene.entities.find(e=>e.components.Camera&&!e.parent&&(!header||header.ids.includes(e.id)))
       if(fallback)view.#camera={...fallback.components.Camera,eye:fallback.components.Transform?.translation??[0,10,15]}
       return view
@@ -258,7 +194,7 @@ export class NetworkView{
       if(this.#detail===queue)this.#detailMissing.push(item.background?{background:true}:{slot,edge})
     }finally{this.#detailBusy=false}
   }
-  draw({camera,alpha=1,cut=false,interface:ui,selected=[]}={}){
+  draw({camera,alpha=1,cut=false,interface:ui}={}){
     if(!this.ready())return false
     if(!Number.isFinite(alpha)||alpha<0||alpha>1)throw Error('Interpolation must be within [0, 1]')
     const peer=this.#peer
@@ -267,8 +203,7 @@ export class NetworkView{
     const lens=camera??JSON.parse(actor.game_camera(alpha))??this.#camera
     const corrected=peer.revision!==this.#revision
     const changed=this.#cut||tick<this.#lastTick||corrected||cut||Boolean(lens?.cut&&tick!==this.#lastTick)
-    const visible=this.#clearance?this.#clearance.sample(actor,lens,changed):lens
-    const opts={...visible,alpha,selected,seconds:Math.max(0,tick-1+alpha)/60,scale:this.#scale,
+    const opts={...lens,alpha,seconds:Math.max(0,tick-1+alpha)/60,scale:this.#scale,
       cut:changed,clearGi:this.#cut||corrected||tick<this.#lastTick,live:true}
     this.#feedback=null
     if(ui)this.#renderer.interface_frame(JSON.stringify(ui))
@@ -289,7 +224,7 @@ export class NetworkView{
     return {client:peer.client,confirmed:peer.tick,predicted:peer.game.tick(),displayed:this.#lastTick,
       corrections:this.#corrections,status:peer.status,renderer:JSON.parse(this.#renderer.report()),
       unavailableMaterials:this.#detailMissing,
-      clearance:this.#clearance?.last,level:this.#resident,loading:this.loading,switches:this.#switches}
+      level:this.#resident,loading:this.loading,switches:this.#switches}
   }
   #dispose(){this.#renderer?.free();this.#renderer=null}
   close(){

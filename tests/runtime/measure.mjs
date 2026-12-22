@@ -90,15 +90,15 @@ async function capture(){
     const tiles=await settleTiles(first=>draw({...config,debug:0,cut:first}))
     const intervals=await draw({...config,cut:true,clearGi:!!tiles},warmup)
     const frame=JSON.parse(r.report())
-    return {tick:g.tick(),frameGraph:r.frame_graph?JSON.parse(r.frame_graph()):null,summary:{digest:g.digest(),unchanged:g.digest()===start,people:frame.cast.soldiers,
-        mounts:frame.cast.mounts,siege:frame.cast.vehicles,memoryEstimate:frame.memoryEstimate,wasm:wasm.memory.buffer.byteLength,
+    return {tick:g.tick(),frameGraph:r.frame_graph?JSON.parse(r.frame_graph()):null,summary:{digest:g.digest(),unchanged:g.digest()===start,
+        memoryEstimate:frame.memoryEstimate,wasm:wasm.memory.buffer.byteLength,
         lighting:frame.lighting,...(tiles&&{virtualTiles:tiles})},frame,intervals}
   },{config,tick:report.tick,warmup:Math.max(1,args.warmup??16)})
   const reached=result.tick===report.tick
   Object.assign(report,result)
   await snap('frame',config.debug)
   report.verdict=reached&&result.summary.unchanged?'pass':'fail'
-  if(!reached)report.reason='The battle ended before the requested tick'
+  if(!reached)report.reason='The simulation ended before the requested tick'
 }
 try{
   server=await serve(root,{fixture:!release,cache:release,link:release?compact?{mbps:10,rtt:80}:{mbps:20,rtt:50}:null})

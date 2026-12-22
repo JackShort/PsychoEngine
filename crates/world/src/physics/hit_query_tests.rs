@@ -684,7 +684,7 @@ return {step}
     let project: crate::Project = serde_json::from_value(json!({
         "game": {
             "schema": 1, "scene": "stage", "id": "hits", "name": "Hit metadata",
-            "seed": 11, "tickLimit": 60, "armies": [], "rules": "logic",
+            "seed": 11, "tickLimit": 60, "rules": "logic",
             "environment": {}, "terrain": {"form": "void"},
             "play": {"sdk": {"version": 1}, "physics": {"gravity": [0, 0, 0]}}
         },

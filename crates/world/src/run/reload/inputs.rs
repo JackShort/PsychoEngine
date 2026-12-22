@@ -32,7 +32,8 @@ pub struct InputReceipt {
 pub(super) fn changed(before: &Project, after: &Project) -> bool {
     fn inputs(p: &Project) -> Option<&BTreeMap<String, Input>> {
         p.game
-            .host()
+            .play
+            .as_ref()
             .map(|v| &v.plugin_inputs)
             .filter(|m| !m.is_empty())
     }
@@ -44,7 +45,7 @@ impl InputReview {
     /// asset, permission, buffer declaration and package lock must still match.
     pub fn between(before: &Project, after: &Project, change: &InputChange) -> Result<Self> {
         let id = &change.id;
-        let prior = before.game.host().ok_or("missing extension host")?;
+        let prior = before.game.play.as_ref().ok_or("missing extension host")?;
         let old = prior
             .plugin_inputs
             .get(id)
@@ -63,14 +64,16 @@ impl InputReview {
         }
         let next = after
             .game
-            .host()
+            .play
+            .as_ref()
             .and_then(|host| host.plugin_inputs.get(id))
             .ok_or("missing replacement input")?;
         if old.digest == next.digest {
             return Err("the compiled plugin input is unchanged".into());
         }
         let mut game = before.game.clone();
-        game.host_or_insert()
+        game.play
+            .get_or_insert_with(Play::default)
             .plugin_inputs
             .insert(id.clone(), next.clone());
         if game != after.game
@@ -117,7 +120,7 @@ impl PendingInput {
     }
     pub fn input(&self) -> &Input {
         let change = &self.tr.epoch.input.as_ref().unwrap().review.change;
-        &self.tr.next.template.game.host().unwrap().plugin_inputs[&change.id]
+        &self.tr.next.template.game.play.as_ref().unwrap().plugin_inputs[&change.id]
     }
 }
 impl Run {
@@ -135,7 +138,8 @@ impl Run {
         }
         let mut p = previous.template.as_ref().clone();
         p.game
-            .host_or_insert()
+            .play
+            .get_or_insert_with(Play::default)
             .plugin_inputs
             .insert(change.id.clone(), product.clone());
         if InputReview::between(&previous.template, &p, change)? != receipt.review {
@@ -188,7 +192,7 @@ impl Run {
     }
 
     pub fn plugin_input(&self, id: &str) -> Option<&Input> {
-        self.template.game.host()?.plugin_inputs.get(id)
+        self.template.game.play.as_ref()?.plugin_inputs.get(id)
     }
 
     fn input_guard(&self) -> String {
@@ -212,7 +216,6 @@ impl Run {
         let game = state
             .play
             .as_mut()
-            .or(state.passive.as_mut())
             .ok_or("no active extension host")?;
         game.extensions
             .change_input(&change.id, review.method.is_some())?;
@@ -275,7 +278,6 @@ impl Run {
         trial.transitions.clear();
         trial.use_edition(&target, Rules::new(&target.code)?);
         trial.state = state.clone();
-        trial.trail = self.trail.clone();
         let tick = self.state.tick;
         if let Some(batch) = self.inputs.get(&(tick + 1)) {
             trial.inputs.insert(tick + 1, batch.clone());
@@ -319,7 +321,8 @@ impl Run {
         let mut project = self.template.as_ref().clone();
         project
             .game
-            .host_or_insert()
+            .play
+            .get_or_insert_with(Play::default)
             .plugin_inputs
             .insert(change.id.clone(), input);
         let next = Run::new(&project, &self.code, self.initial.seed, self.initial.player)?;

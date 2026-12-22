@@ -1140,7 +1140,7 @@ impl Machine {
 
 impl Timelines {
     pub(super) fn compile_graphs(&mut self, p: &Project) {
-        let Some(play) = p.game.host() else { return };
+        let Some(play) = p.game.play.as_ref() else { return };
         for (id, graph) in &play.animation.graphs {
             match Compiled::new(graph.clone()) {
                 Ok(compiled) => {

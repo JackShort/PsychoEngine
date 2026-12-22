@@ -12,7 +12,7 @@ pub mod deformation;
 mod subjects;
 pub(crate) mod budget;
 
-pub const GUIDE: &str = "Call plugin.inspect for ABI 1 imports, target names and ceilings. For any controller, preview plugin.install with dryRun, explicit grants, manifest and either wat source or standard base64 wasm. Bytecode and grants are pinned to the revision. plugin.run tests one guest call with args, tick and seed. A gameplay step can return {plugins:{cost:{plugin:'score',args:[42]}}}. Read f.plugins.cost.value and .output next tick. SDK behaviors list their plugins and call c.request('cost',{type:'plugin',plugin:'score',args:[42]}). Read c.results.cost next tick. Traps stop the whole tick before commit. For ABI 2 simulation-v2, plugin.inspect host.simulation lists hooks, capabilities, GPU grants and limits. plugin.inspect sdk:'rust', 'c' or 'typescript' returns guest source or generated gameplay overloads at host.simulation.files. Enable play.sdk.version 1 for scripted extension methods. Use plugin.budget to lower per-hook fuel and inspect reservations with plugin.inspect. Discover plugin.subjects and use plugin.bind for explicit component batches. Games with an existing controller attach game.passive on first install and keep their inputs and outcome. Inspect committed component rows with play.actors. In scripted games, author entity.components.Extensions and invoke typed f.extension(id) or c.extension(id) methods. Use plugin.run case {ticks:60,entities:[],calls:[]} for a headless test. Use host.simulation.providers for replacement slots. Discover optional directional shadows and local light sources in host.simulation.gpuScene.lighting. To add point emitters through a fixed-tick channel see host.simulation.lights and docs/plugin-lights.md. Review plugin.preflight {id,fromBuild,build}, then publish the same pair through plugin.swap with a control attachment and requestKey. A run.reload input change requires pluginInput {id,expected}. See docs/plugin-reload.md. Use render.sweep measureDraw for surface overdraw. Inspect providers for resolved owners. Use models.mesh table nodes, plugin.animation.bind and plugin.animation.inspect for authorized bone and socket reads. Use the animation system hook for weighted joint edits with animation.write. For vertex streams see host.simulation.deformation, plugin.deformation.inspect and docs/deformation.md. See docs/animation-bindings.md, docs/plugins.md, docs/simulation-extensions.md and docs/providers.md.";
+pub const GUIDE: &str = "Call plugin.inspect for ABI 1 imports, target names and ceilings. Preview plugin.install with dryRun, explicit grants, manifest and either wat source or standard base64 wasm. Bytecode and grants are pinned to the revision. plugin.run tests one guest call with args, tick and seed. A gameplay step can return {plugins:{cost:{plugin:'score',args:[42]}}}. Read f.plugins.cost.value and .output next tick. SDK behaviors list their plugins and call c.request('cost',{type:'plugin',plugin:'score',args:[42]}). Read c.results.cost next tick. Traps stop the whole tick before commit. For ABI 2 simulation-v2, plugin.inspect host.simulation lists hooks, capabilities, GPU grants and limits. plugin.inspect sdk:'rust', 'c' or 'typescript' returns guest source or generated gameplay overloads at host.simulation.files. Enable play.sdk.version 1 for scripted extension methods. Use plugin.budget to lower per-hook fuel and inspect reservations with plugin.inspect. Discover plugin.subjects and use plugin.bind for explicit component batches. Inspect committed component rows with play.actors. Author entity.components.Extensions and invoke typed f.extension(id) or c.extension(id) methods. Use plugin.run case {ticks:60,entities:[],calls:[]} for a headless test. Use host.simulation.providers for replacement slots. Discover optional directional shadows and local light sources in host.simulation.gpuScene.lighting. To add point emitters through a fixed-tick channel see host.simulation.lights and docs/plugin-lights.md. Review plugin.preflight {id,fromBuild,build}, then publish the same pair through plugin.swap with a control attachment and requestKey. A run.reload input change requires pluginInput {id,expected}. See docs/plugin-reload.md. Use render.sweep measureDraw for surface overdraw. Inspect providers for resolved owners. Use models.mesh table nodes, plugin.animation.bind and plugin.animation.inspect for authorized bone and socket reads. Use the animation system hook for weighted joint edits with animation.write. For vertex streams see host.simulation.deformation, plugin.deformation.inspect and docs/deformation.md. See docs/animation-bindings.md, docs/plugins.md, docs/simulation-extensions.md and docs/providers.md.";
 pub fn example(op: &str, a: &mut Value) {
     if matches!(op,"plugin.preflight"|"plugin.swap"){a["id"]=json!("vfx");return}
     if matches!(op,"plugin.tools"|"plugin.documents"){return}
@@ -208,8 +208,8 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
         !p.game.package_lock.contains_key(name),
         "package managed plugin, use engine plugin update/remove"
     );
-    let host=if p.game.play.is_some(){"play"}else{"passive"};
-    let play = p.game.host_or_insert();
+    let host = "play";
+    let play = p.game.play.get_or_insert_with(Default::default);
     let current = play.plugins.get(name);
     if let Some(expected) = a.opt("expected") {
         ensure!(
@@ -264,7 +264,6 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
             );
             play.plugin_budgets.remove(name);
             play.plugin_inputs.remove(name);
-            p.game.prune_host();
             Ok(json!({"op":op,"removed":previous,"host":host}))
         }
         _ => bail!("unknown plugin operation {op}"),
@@ -273,7 +272,7 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
 pub fn inspect(p: &Project, rev: &str, op: &str, a: &Value) -> Result<Value> {
     if op == "plugin.subjects"{return subjects::inspect(p,rev,a)}
     if op == "plugin.animation.inspect" { return animation::inspect(p,rev,a); }
-    let modules = p.game.host().map(|v| &v.plugins);
+    let modules = p.game.play.as_ref().map(|v| &v.plugins);
     let get = |name: &str| {
         modules
             .and_then(|m| m.get(name))
@@ -294,12 +293,12 @@ pub fn inspect(p: &Project, rev: &str, op: &str, a: &Value) -> Result<Value> {
                 |(name, cap, signature)| json!({"name":name,"requires":cap,"signature":signature}),
             );
             let mut simulation = interface();
-            let order = p.game.host().map(world::extension_gpu::order::resolve)
+            let order = p.game.play.as_ref().map(world::extension_gpu::order::resolve)
                 .transpose().map_err(anyhow::Error::msg)?.unwrap_or_default();
             if a.get("sdk").is_some() {
                 simulation["files"] = bindings::files(p,a)?;
             }
-            Ok(json!({"revision":rev,"mode":if p.game.play.is_some(){"scripted"}else if p.game.passive.is_some(){"passive"}else{"available"},"plugins":items,"reservations":budget::summary(p.game.host())?,"gpuOrder":order,"providers":simulation::providers::inspect(p.game.host()),"host":{
+            Ok(json!({"revision":rev,"mode":if p.game.play.is_some(){"scripted"}else{"available"},"plugins":items,"reservations":budget::summary(p.game.play.as_ref())?,"gpuOrder":order,"providers":simulation::providers::inspect(p.game.play.as_ref()),"host":{
                 "abi":ABI,"profile":PROFILE,"targets":["headless","web"],"imports":imports,
                 "simulation":simulation,"entry":"run(argc: i32) -> i32","instance":"fresh per request","delivery":"next tick",
                 "limits":{"plugins":MAX_PLUGINS,"bytes":MAX_MODULE_BYTES,"fuel":MAX_FUEL,"memoryPages":MAX_PAGES,
@@ -316,7 +315,7 @@ pub fn inspect(p: &Project, rev: &str, op: &str, a: &Value) -> Result<Value> {
                     "ABI 2 expects a case object with ticks, seed, entities or calls"
                 );
                 let report = plugin
-                    .test_simulation_with_input(name, a.get("case").unwrap_or(&json!({})),p.game.host().and_then(|v|v.plugin_budgets.get(name)),p.game.host().and_then(|v|v.plugin_inputs.get(name)))
+                    .test_simulation_with_input(name, a.get("case").unwrap_or(&json!({})),p.game.play.as_ref().and_then(|v|v.plugin_budgets.get(name)),p.game.play.as_ref().and_then(|v|v.plugin_inputs.get(name)))
                     .map_err(anyhow::Error::msg)?;
                 return Ok(json!({"revision":rev,"plugin":info(name,plugin),"report":report}));
             }

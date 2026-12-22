@@ -99,8 +99,6 @@ impl Directory {
                 let x = &child.components;
                 visible |= x.visual.as_ref().is_some_and(|v| v.visible) || x.prop.is_some();
                 group.dynamic |= x.driver.is_some()
-                    || x.formation.is_some()
-                    || x.player.is_some()
                     || x.body
                         .as_ref()
                         .is_some_and(|body| body.kind != crate::BodyKind::Static)

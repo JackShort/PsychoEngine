@@ -36,7 +36,6 @@ impl<'a> View<'a> {
             previous: &game.previous,
             pose_tick: tick,
             joint_layers: &game.joint_layers,
-            ensemble: &game.ensemble,
             weather: game.weather(stage),
             sounds: &game.sounds,
         }
@@ -372,7 +371,7 @@ impl Storage {
 }
 impl crate::Run {
     pub fn atmosphere_provider(&self) -> Option<crate::climate::field::Binding<'_>> {
-        self.state.host()?
+        self.state.play.as_ref()?
             .extensions
             .atmosphere(self.nav.stage.as_deref()?)
     }
@@ -393,7 +392,7 @@ impl crate::Run {
         }
         let requests:Vec<Inspection>=serde_json::from_value(rows.clone()).map_err(|e|e.to_string())?;
         let stage=self.nav.stage.as_ref().ok_or("no active stage")?;
-        let game=self.state.host().ok_or("no running extension host")?;
+        let game=self.state.play.as_ref().ok_or("no running extension host")?;
         let tick=self.state.tick;
         let view=View::new(game,stage,tick,self.state.seed);
         let mut budget=Budget::default();

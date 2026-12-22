@@ -469,7 +469,8 @@ impl Shot {
         if !self.params.is_empty() {
             let specs = p
                 .game
-                .host()
+                .play
+                .as_ref()
                 .map(|h| &h.params)
                 .context("parameter tracks require a scripted host")?;
             for (name, track) in &self.params {
@@ -488,7 +489,7 @@ impl Shot {
         for (id, actor) in &self.actors {
             let target = p.by_id(id).with_context(|| format!("unknown actor {id}"))?;
             ensure!(
-                p.game.host().is_some()
+                p.game.play.is_some()
                     && (target.components.driver.is_some() || target.components.body.is_some()),
                 "presentation overrides need a Driver or Body on {id}"
             );

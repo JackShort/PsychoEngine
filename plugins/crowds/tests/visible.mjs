@@ -19,9 +19,8 @@ await fixture(async(page,errors)=>{
   if(report.internal.some((n,i)=>n!==[width,height,width,height][i]))throw Error("Unavailable resolution")
   g.reset(rec.seed,rec.seat)
   for(const c of rec.inputs)g.command(JSON.stringify(c))
-  for(let tick=0;tick<=rec.ticks;tick++){
-   if(tick&&g.advance(1)!==tick)throw Error("Interrupted replay")
-   r.filmKey(g)
+  for(let tick=1;tick<=rec.ticks;tick++){
+   if(g.advance(1)!==tick)throw Error("Interrupted replay")
   }
   if(g.digest()!==rec.digest)throw Error("Replay mismatched")
   const rows=[]
