@@ -475,5 +475,24 @@ fn motion_matching_inertialize_cut_replaces_double_blend_and_replays() {
         };
         let planted = since(9);
         assert_eq!([since(6) == planted, since(10) == planted], held, "{limits}");
+        if held[1] {
+            continue;
+        }
+        // A renewed pin keeps its weight and slides from the old anchor to the sole.
+        run.advance(40).unwrap();
+        let mut gait = |tick| {
+            run.seek(tick).unwrap();
+            run.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap().locomotion.clone().unwrap()
+        };
+        let [old, new, last] = [19, 20, 40].map(&mut gait);
+        let [a, b, c] = [&old, &new, &last].map(|g| g.feet[0].anchor[0]);
+        assert_eq!([new.feet[0].weight, new.feet[0].landed.unwrap() as f32], [1., old.feet[0].landed.unwrap_or(old.feet[0].since) as f32]);
+        assert!(b - a > 0.01 && b - a < 0.013 && (c - a - 0.04).abs() < 1e-3, "{limits}: {a} {b} {c}");
+        assert!(last.feet[0].settle.is_none());
+        for (t, x, w) in [(0., a, old.feet[0].weight), (1., b, 1.)] {
+            let mut seen = new.clone();
+            seen.interpolate(&old, t);
+            assert!((seen.feet[0].anchor[0] - x).abs() < 1e-5 && seen.feet[0].weight == w, "{limits}: {seen:?}");
+        }
     }
 }

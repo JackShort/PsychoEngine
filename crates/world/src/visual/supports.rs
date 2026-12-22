@@ -20,8 +20,29 @@ pub struct Plant {
     pub anchor: [f32; 3],
     pub target: [f32; 3],
     pub bend: [f32; 3],
+    /// Tick of the first contact, if the pin was renewed after it. The weight
+    /// keeps rising from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<Settle>,
+}
+/// What is left of the way from an old anchor and normal to renewed ones, in
+/// the support's frame. `normal` is the one to reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settle {
+    pub offset: [f32; 3],
+    pub normal: [f32; 3],
 }
 impl Plant {
+    /// Where the foot is held now, which trails `local` while it settles.
+    fn held(&self) -> Vec3 {
+        let local = Vec3::from_array(self.local);
+        self.settle
+            .as_ref()
+            .map_or(local, |v| local + Vec3::from_array(v.offset))
+    }
     pub fn to_local(&self, world: Vec3) -> Vec3 {
         Quat::from_array(self.rotation).conjugate() * (world - Vec3::from_array(self.origin))
     }
@@ -30,7 +51,7 @@ impl Plant {
     pub(super) fn carry(&mut self, origin: Vec3, support: Quat, scale: f32) {
         let normal =
             support * (Quat::from_array(self.rotation).conjugate() * Vec3::from_array(self.normal));
-        let anchor = origin + support * Vec3::from_array(self.local);
+        let anchor = origin + support * self.held();
         self.origin = origin.to_array();
         self.normal = normal.normalize_or(Vec3::Y).to_array();
         self.anchor = anchor.to_array();
@@ -39,6 +60,9 @@ impl Plant {
         self.rotation = support.to_array();
     }
 }
+
+/// Part of a renewed pin's offset left after each tick, half of it after two.
+const SETTLE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 struct Surface {
     id: String,
@@ -108,7 +132,9 @@ impl Locomotion {
         self.scale = previous.scale + (self.scale - previous.scale) * t;
         for p in &mut self.feet {
             let Some(old) = previous.feet.iter().find(|a| {
-                a.foot.node == p.foot.node && a.support == p.support && a.since == p.since
+                a.foot.node == p.foot.node
+                    && a.support == p.support
+                    && (a.since == p.since || p.landed.is_some())
             }) else {
                 p.weight *= t;
                 continue;
@@ -121,6 +147,13 @@ impl Locomotion {
             let support = Quat::from_array(old.rotation)
                 .slerp(Quat::from_array(p.rotation), t)
                 .normalize();
+            let held = old.held().lerp(p.held(), t);
+            if let Some(v) = &mut p.settle {
+                v.offset = (held - Vec3::from_array(p.local)).to_array();
+                let [from, to] = [(old.rotation, old.normal), (p.rotation, p.normal)]
+                    .map(|(q, n)| Quat::from_array(q).conjugate() * Vec3::from_array(n));
+                p.normal = (Quat::from_array(p.rotation) * from.lerp(to, t)).to_array();
+            }
             // A point on a turning deck follows an arc. Interpolating the
             // two world endpoints would slide it through the chord instead.
             p.carry(origin, support, self.scale);
@@ -341,29 +374,60 @@ impl MotionIndex {
                 None
             };
             if let Some(s) = surface {
-                let continuing = old.filter(|p| {
-                    let apart = sole - s.world(p.local.into());
-                    p.contact
-                        && p.support == s.id
-                        && apart.length() <= q.max_pin
+                let same = old.filter(|p| p.contact && p.support == s.id);
+                let apart = same.map_or(Vec3::ZERO, |p| sole - s.world(p.local.into()));
+                let continuing = same.filter(|_| {
+                    apart.length() <= q.max_pin
                         && q.max_slide.is_none_or(|v| apart.xz().length() <= v)
                 });
-                let anchor = continuing.map_or(s.point, |p| s.world(p.local.into()));
+                // Past the limit the pin moves under the sole. The foot keeps
+                // its weight and slides there, unless the actor was moved away.
+                let renewed = same.filter(|_| {
+                    continuing.is_none() && apart.length() <= q.max_pin + q.step_height
+                });
                 let raw = s.local(sole);
-                let normal = if let Some(p) = continuing {
-                    let local =
-                        Quat::from_array(p.rotation).conjugate() * Vec3::from_array(p.normal);
-                    (s.rotation * local).normalize_or(Vec3::Y)
-                } else {
-                    s.normal
-                };
                 let since = continuing.map_or(tick, |p| p.since);
+                let local = continuing.map_or_else(|| s.local(s.point), |p| p.local.into());
+                let mut anchor = continuing.map_or(s.point, |_| s.world(local));
+                let mut normal = s.normal;
+                let mut settle = None;
+                if let Some(p) = continuing.or(renewed) {
+                    let held =
+                        Quat::from_array(p.rotation).conjugate() * Vec3::from_array(p.normal);
+                    let goal = match &p.settle {
+                        _ if renewed.is_some() => s.rotation.conjugate() * s.normal,
+                        Some(v) => v.normal.into(),
+                        None => held,
+                    };
+                    normal = (s.rotation * goal).normalize_or(Vec3::Y);
+                    if renewed.is_some() || p.settle.is_some() {
+                        // While the animated foot slides on, the held one
+                        // trails it by no more than twice the limits.
+                        let mut offset = s.rotation * (p.held() - local);
+                        if let Some(v) = q.max_slide {
+                            let flat = offset.xz().clamp_length_max(2. * v);
+                            offset = Vec3::new(flat.x, offset.y, flat.y);
+                        }
+                        let offset = offset.clamp_length_max(2. * q.max_pin) * SETTLE;
+                        let eased = goal.lerp(held, SETTLE).normalize_or(goal);
+                        if offset.length() > 1e-4 || eased.distance(goal) > 1e-3 {
+                            anchor += offset;
+                            normal = (s.rotation * eased).normalize_or(Vec3::Y);
+                            settle = Some(Settle {
+                                offset: (s.rotation.conjugate() * offset).to_array(),
+                                normal: goal.to_array(),
+                            });
+                        }
+                    }
+                }
+                let landed = continuing
+                    .or(renewed)
+                    .map_or(tick, |p| p.landed.unwrap_or(p.since));
                 let w = if preview {
                     1.
                 } else {
-                    ((tick.saturating_sub(since) + 1) as f32 / 3.).min(1.)
+                    ((tick.saturating_sub(landed) + 1) as f32 / 3.).min(1.)
                 };
-                let local = continuing.map_or_else(|| s.local(anchor).to_array(), |p| p.local);
                 feet.push(Plant {
                     foot: foot.clone(),
                     contact: true,
@@ -371,7 +435,7 @@ impl MotionIndex {
                     weight: q.plant * w,
                     origin: s.origin.to_array(),
                     rotation: s.rotation.to_array(),
-                    local,
+                    local: local.to_array(),
                     normal: normal.to_array(),
                     raw: raw.to_array(),
                     support: s.id,
@@ -382,6 +446,8 @@ impl MotionIndex {
                         .transform_vector3(foot.forward.into())
                         .normalize_or(Vec3::Z)
                         .to_array(),
+                    landed: (landed != since).then_some(landed),
+                    settle,
                 })
             } else if let Some(p) = old.filter(|p| p.weight > 0.001 && q.grounded) {
                 let mut p = p.clone();
