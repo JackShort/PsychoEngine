@@ -6,6 +6,7 @@ case "$1" in /*) out="$1";; *) out="$PWD/$1";; esac
 cd "$(dirname "$0")/.."
 export ENGINE_HOME="${ENGINE_HOME:-$PWD}"
 binary="${ENGINE_BINARY:-$ENGINE_HOME/target/release/engine}"
+if [ -f "$binary.exe" ]; then binary="$binary.exe"; fi
 if [ ! -x "$binary" ] || [ ! -f "$ENGINE_HOME/target/client/player_bg.wasm" ]; then
   echo "Build the CLI and WebGPU player first or select the reviewed kit." >&2
   exit 1

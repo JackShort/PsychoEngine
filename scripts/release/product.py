@@ -6,7 +6,7 @@ SDK remains a different, explicitly selected product of plugin-sdk.py.
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 import re
 import shutil
 import stat
@@ -58,6 +58,8 @@ def sha(path):
     return h.hexdigest()
 
 def path_key(rel):
+    if isinstance(rel,PurePath):
+        rel=rel.as_posix()
     s=PurePosixPath(rel).as_posix()
     require(str(rel)==s, "Noncanonical release path")
     require(re.fullmatch(r"[A-Za-z0-9_.+/@-]+",s) and not s.startswith("/") and len(s)<220,

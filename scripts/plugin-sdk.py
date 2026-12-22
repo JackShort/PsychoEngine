@@ -10,6 +10,7 @@ import private_documents as privacy
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "psychoengine.sdk.v1"
 LEGACY = "outerengine.sdk.v1"
+EXE = ".exe" if os.name=="nt" else ""
 
 def sdk_document_names():
     # The standalone verification client has no release-builder dependency.
@@ -101,9 +102,13 @@ home=$(CDPATH='' cd -P -- "$(dirname -- "$0")/../.." && pwd)
 exec "$home/engine" "$@"
 """
 
+def launcher(home):
+    """What starts the kit. Windows runs no shell script, so it takes the program itself."""
+    return home/"bin/pe.exe" if EXE else home/"pe"
+
 def command(home,state,*args):
-    env=dict(os.environ,ENGINE_STATE=str(state))
-    proc = subprocess.run([home/"pe",*args],env=env,cwd=home,stdout=subprocess.PIPE)
+    env=dict(os.environ,ENGINE_STATE=str(state),ENGINE_HOME=str(home))
+    proc = subprocess.run([launcher(home),*args],env=env,cwd=home,stdout=subprocess.PIPE)
     if proc.returncode:
         raise RuntimeError(f"SDK {args[0]} failed ({proc.returncode}) "+proc.stdout.decode(errors="replace")[:1024])
     return json.loads(proc.stdout)
@@ -122,11 +127,11 @@ def headers(home):
             if set(spec["files"])!=names or spec["abi"]!=2:
                 raise ValueError("Check simulation SDK layout")
             for name,text in spec["files"].items():
-                (home/"sdk/simulation"/name).write_text(text)
+                (home/"sdk/simulation"/name).write_text(text,encoding="utf-8",newline="\n")
         native=api("native.inspect",session=token,sdk="c")["host"]
         if "files" in native:
             for name,rel in {"guest.h":"sdk/native","offset.c":"examples/native","offset.wat":"examples/native"}.items():
-                (home/rel/name).write_text(native["files"][name])
+                (home/rel/name).write_text(native["files"][name],encoding="utf-8",newline="\n")
         return command(home,Path(folder)/"state","--version")
 
 def content_id(obj,sort=False):
@@ -170,7 +175,7 @@ def package(out,source,trace,notes,revision=None,test_base=None):
     import browser_notices
     import release_licenses
     receipt=source_receipt(source,revision,test_base)
-    for artifact in [source/"target/release/engine",source/"target/client/player_bg.wasm",trace]:
+    for artifact in [source/("target/release/engine"+EXE),source/"target/client/player_bg.wasm",trace]:
         if artifact:release_env.verify(artifact)
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}",out.name):
         raise ValueError("Use a versioned SDK directory name")
@@ -202,7 +207,7 @@ def package(out,source,trace,notes,revision=None,test_base=None):
         if folder or pin:
             if not folder or not pin:
                 raise ValueError("Supply both the review folder and its independent digest")
-            software=release_licenses.Supplement(software,Path(folder),pin,source/"target/release/engine").apply()
+            software=release_licenses.Supplement(software,Path(folder),pin,source/("target/release/engine"+EXE)).apply()
         release_licenses.write(home/"licenses"/"software",software.files)
         release_licenses.verify(home/"licenses"/"software",software.files)
         if (source/"tools/preview.mjs").is_file():
@@ -218,22 +223,22 @@ def package(out,source,trace,notes,revision=None,test_base=None):
             for rel in files(registry):
                 if rel.parent==Path("archives") and rel.suffix==".zip" or rel.as_posix()=="index.json":
                     copy(registry.relative_to(source)/rel)
-        copy("target/release/engine","bin/pe")
+        copy("target/release/engine"+EXE,"bin/pe"+EXE)
         for rel in sorted(privacy.SKILL_PAGES):
             origin = Path("crates/engine/skills/psychoengine")/rel
             if (source/origin).is_file():
                 copy(origin,Path("skills/psychoengine")/rel)
         if trace:
-            copy(trace.resolve(),"target/debug/examples/trace")
+            copy(trace.resolve(),"target/debug/examples/trace"+EXE)
         for helper in ("plugin-sdk.py","private_documents.py","private-content.sha256"):
             shutil.copyfile(Path(__file__).with_name(helper),home/"scripts"/helper)
         for name,body in [("pe",LAUNCHER),("engine",LAUNCHER),("target/release/engine",STUB)]:
             (home/name).parent.mkdir(exist_ok=True,parents=True)
-            (home/name).write_text(body)
+            (home/name).write_text(body,newline="\n")
             (home/name).chmod(0o755)
         if receipt:
             for path,expected in receipt["runtime"].items():
-                actual="bin/pe" if path=="release/engine" else "target/"+path
+                actual="bin/"+Path("pe").with_suffix(EXE).name if Path(path).stem=="engine" and path.startswith("release/") else "target/"+path
                 if sha(home/actual)!=expected:
                     raise ValueError("Runtime changed during copy")
         # bin/pe is also the installed version dispatcher. Identify the
@@ -247,7 +252,7 @@ def package(out,source,trace,notes,revision=None,test_base=None):
         from product import prepare_player
         with tempfile.TemporaryDirectory() as tmp:
             api=command(home,Path(tmp)/"state","api")
-        prepare_player(home,home/"pe",api.get("playerCache"))
+        prepare_player(home,launcher(home),api.get("playerCache"))
         if receipt and (version!=receipt["engine"] or source_receipt(source,revision,test_base)!=receipt):
             raise ValueError("The engine revision changed during packaging")
         if receipt:
