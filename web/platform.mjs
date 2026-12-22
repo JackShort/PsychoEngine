@@ -423,6 +423,13 @@ function importRecording(replay){
   }
   picker.click()
 }
+// Keep the host's choice outside fixed-step code. Saves and replays carry
+// the same numeric seed as an explicit start, even after a page reload.
+let launchSeed
+function startSeed(value){
+  if(value!=='session')return value??game.seed
+  return launchSeed??=Math.max(1,crypto.getRandomValues(new Uint32Array(1))[0])
+}
 function command(c,list){
   if(c.kind==='input'){rules.menuInput(c.name,JSON.stringify(c.value??null));return}
   if(c.kind==='event'){rules.menuEvent(JSON.stringify(c.event??null));return}
@@ -432,7 +439,7 @@ function command(c,list){
     case 'start':case 'restart':
       cursor.set(cursorPreference||cursorDefault)
       rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;selection=[];speed=1;nextId=1
-      send('reset',{id:'start',seed:d.seed??game.seed,seat:d.seat??(c.name==='restart'?hud.seat:0)});break
+      send('reset',{id:'start',seed:startSeed(d.seed),seat:d.seat??(c.name==='restart'?hud.seat:0)});break
     case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
     case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});break
