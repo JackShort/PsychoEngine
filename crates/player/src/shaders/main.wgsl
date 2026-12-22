@@ -525,6 +525,12 @@ fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,old:bool)->vec3f{
     for(var i=0u;i<min(count,8u);i++){p=foliage_press(p,norm_w,f.bends[first+i]);}
     return p;
 }
+// Metallic in the low byte. Bit 8 marks a glowing piece that is changing,
+// which the CPU stores as an offset of two: see GlowWatch in visual.rs.
+fn metal_and_glow(y:f32)->u32{
+    let live=y>1.5;
+    return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
+}
 @vertex fn visual(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) index:u32)->Varying{
     let instance=model_instances[inst];
     var o:Varying;
@@ -564,7 +570,7 @@ fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,old:bool)->vec3f{
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
     o.dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),u32(round(sat(instance.response.y)*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
@@ -2270,7 +2276,13 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
       default:{}
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
-   let reactive=max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&(luma(glow)>.25||(glow_slot>=129u&&glow_slot<133u)))),select(bend_stir(v.p),0.,is_viewmodel));
+   // A steady light keeps its history like any other surface. Only one that
+   // is changing, a camera feed or a glowing decal has to follow at once.
+   // While upscaling, every light stays reactive: the resolve gives up history
+   // where a sample lands, which makes a steady lamp flicker at rest.
+   let upscaled=f.lens.w>.01&&f.lens.w<.99;
+   let live_glow=((upscaled||(v.props.y&256u)!=0u)&&luma(glow)>.25)||luma(painted_glow)>.25;
+   let reactive=max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&(live_glow||(glow_slot>=129u&&glow_slot<133u)))),select(bend_stir(v.p),0.,is_viewmodel));
    var o:Pixel;
    // Diffuse light on skin near enough to filter, as the filter will see it
    // through the air. Everything else leaves the mark of no skin.
@@ -2374,7 +2386,7 @@ struct VisPixel{
    v.albedo=instance.tint*vec4f(rgb(vcol.rgb),vcol.a);
    v.uv=uv;
    let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),u32(round(sat(instance.response.y)*255.)),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+   v.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
    v.dye=instance.glow;
    let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
    v.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);

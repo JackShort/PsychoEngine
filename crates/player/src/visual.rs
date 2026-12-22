@@ -107,6 +107,40 @@ pub(crate) fn pack_joints_material(joints: u32, mat_flags: u32) -> u32 {
     debug_assert!(joints <= JOINT_MASK);
     (joints & JOINT_MASK) | ((mat_flags & 0x0fff) << 20)
 }
+/// Added to `Object.response.y`, whose metallic share stays within 0 and 1,
+/// while a glowing piece is changing. See `GlowWatch`.
+pub(crate) const LIVE_GLOW: f32 = 2.;
+/// Frames a glowing piece stays live after its last change: one jitter cycle
+/// at native scale, enough to replace its old history.
+const GLOW_SETTLE: u8 = 8;
+/// Tells a light that is changing from one that only glows. The temporal
+/// filter must follow a pulsing, scrolling or moving light at once. A steady
+/// one needs its history like any other surface, or thin lamps and window
+/// strips flicker as the sampling position shifts.
+#[derive(Clone, Copy, Default)]
+struct GlowWatch {
+    look: [f32; 7],
+    map: u32,
+    ttl: u8,
+}
+impl GlowWatch {
+    /// Records this frame's emission, its UV transform and map. `moving` marks
+    /// a piece whose shape or place changed. A cut has no history to protect.
+    fn live(&mut self, glow: Vec3, uv: Vec4, map: u32, moving: bool, cut: bool) -> bool {
+        let look = [glow.x, glow.y, glow.z, uv.x, uv.y, uv.z, uv.w];
+        let changed = moving || self.look != look || self.map != map;
+        self.look = look;
+        self.map = map;
+        self.ttl = if cut {
+            0
+        } else if changed {
+            GLOW_SETTLE
+        } else {
+            self.ttl.saturating_sub(1)
+        };
+        self.ttl > 0
+    }
+}
 /// The least width a strand is drawn at, in pixels. A thinner one keeps
 /// this width and covers that much less of it. The model shader holds the
 /// same number.
@@ -360,6 +394,7 @@ struct Part {
     previous_joints: Vec<Mat4>,
     previous_morphs: MorphWeights,
     previous: Vec<Mat4>,
+    glow: Vec<GlowWatch>,
     drawn: bool,
     high: bool,
     /// How far hair that has both forms has turned from cards to strands.
@@ -537,6 +572,7 @@ impl Root {
                 previous_joints: vec![],
                 previous_morphs: Default::default(),
                 previous: vec![Mat4::IDENTITY; model.pieces.len()],
+                glow: vec![GlowWatch::default(); model.pieces.len()],
                 drawn: false,
                 high: false,
                 tress: 0.,
@@ -1154,6 +1190,7 @@ impl Planner {
                         clips.push(json!({"name":model.rig.clips[i].name,"time":time,"looping":looping}));
                     }
                 }
+                let cut = reset;
                 let reset = reset || !part.drawn;
                 let world = parent * part.local;
                 std::mem::swap(&mut part.pose.joints, &mut part.previous_joints);
@@ -1835,6 +1872,17 @@ impl Planner {
                     let wind_bits = 0u32;
                     #[cfg(not(fault = "foliage_wind_skip_pack"))]
                     let wind_bits = wind_cfg.map_or(0, |w| w.pack());
+                    let glow_map = eff_rtt_slot.map_or_else(
+                        || response.emissive_map.unwrap_or(NO_LAYER),
+                        |r| RTT_SLOT_BASE + r,
+                    );
+                    let moving = matrix != old
+                        || piece.skin.is_some()
+                        || morph != 0
+                        || binding.is_some()
+                        || has_pres_sim
+                        || wind_moving;
+                    let live = part.glow[i].live(glow, uv_xform, glow_map, moving, cut);
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(old),
@@ -1842,7 +1890,7 @@ impl Planner {
                         glow: glow.extend(cutoff),
                         response: vec4(
                             response.roughness,
-                            response.metallic,
+                            response.metallic + if live && glow.max_element() > 0. { LIVE_GLOW } else { 0. },
                             repeat,
                             // Glass adds its thinnest extent in metres, for
                             // refraction: a quarter per metre keeps the
@@ -1853,10 +1901,7 @@ impl Planner {
                             pack_tag_wetness(root.tag, response.wetness),
                             pack_joints_material(joints, mat_flags),
                             response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
-                            eff_rtt_slot.map_or_else(
-                                || response.emissive_map.unwrap_or(NO_LAYER),
-                                |r| RTT_SLOT_BASE + r,
-                            ) | meta,
+                            glow_map | meta,
                         ],
                         uv_xform,
                     };

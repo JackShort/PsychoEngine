@@ -1340,7 +1340,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           display:display_params,optics,
           exposure_ctrl:grade.auto_exposure_params(),
           prev_eye:if reset{eye.extend(0.)}else{last.eye.truncate().extend(last.air_counts[2] as f32)},
-          motion_ctrl:if offline||stereo||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)},
+          motion_ctrl:if offline||stereo||!self.tier.lens_effects(){Vec4::ZERO}else{grade.motion_blur_params(lens)}.with_w(settling(self.generation)),
           shading:[quality.features,0,quality.mesh_lamp_visits,quality.proxy_lamp_visits],refraction:Vec4::from_array(quality.refraction),occlusion:Vec4::from_array(quality.occlusion),occlusion_range:Vec4::from_array(quality.occlusion_range),
           clip,previous:if reset{clip}else{last.clip},
           inv_clip,
@@ -2328,6 +2328,10 @@ pub(super) fn build_viewmodel_frame(
     vf.bend=[0;4];
     (vf,vm_clip)
 }
+/// Least share of the newest frame, `frames` after a reset. The first eight
+/// frames get a plain average, which at native scale covers every jitter phase
+/// once. Otherwise the first sample would long outweigh the ones that follow.
+fn settling(frames:u32)->f32{if frames<8{1./(frames+1) as f32}else{0.}}
 fn halton(n:u32)->Vec2{
     let radical=|base:u32|{
       let mut num=n;let mut v=0.0;let mut denom=1.;

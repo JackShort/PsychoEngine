@@ -189,7 +189,7 @@ impl Renderer{
             f.view=focus.extend(if reset{camera.seconds}else{last.eye.w});
             f.screen=vec4(width,height,size[2]as f32,size[3]as f32);
             f.lens=vec4(optic.px,jitter.x,jitter.y,camera.scale);
-            f.settings[1]=reset as u32;
+            f.settings[1]=reset as u32;f.motion_ctrl.w=settling(sub.generation);
             f.aux=vec4(camera.focus,(clip_changed||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z);
             f.clip_planes=vec4(optic.near,optic.far,optic.near.recip(),optic.far.recip());
             f.camera_dir=camera_dir.extend(optic.directed as u32 as f32);

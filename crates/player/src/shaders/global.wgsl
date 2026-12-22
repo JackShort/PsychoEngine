@@ -73,7 +73,7 @@ struct Frame {
     domain:vec4f, // light tile xz origin, terrain heightmap xz origin
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
     prev_eye:vec4f, // previous frame eye position and volumetric reach
-    motion_ctrl:vec4f, // shutter fraction, max blur px, aperture blades, reserved
+    motion_ctrl:vec4f, // shutter fraction, max blur px, aperture blades, least share of a new frame while history settles
     shading:vec4u,       // enabled lighting features, skin screen filter active, mesh lamp shadow visits, proxy lamp shadow visits
     occlusion:vec4f,     // ambient occlusion radius in metres, strength, slices, steps per side
     occlusion_range:vec4f, // fade start and end in metres, largest footprint in pixels, reserved

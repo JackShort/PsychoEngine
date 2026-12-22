@@ -1076,10 +1076,12 @@ fn tsr_rcas_gain()->f32{
     let pos=old*dim;
     let tc1=floor(pos-.5)+.5;
     let t=pos-tc1;
-    let w0=t*(-.5+t*(1.-.5*t));
-    let w1=1.+t*t*(-2.5+1.5*t);
-    let w2=t*(.5+t*(2.-1.5*t));
-    let w3=t*t*(-.5+.5*t);
+    // Slightly crisper than Catmull-Rom (.53 in place of .5), which returns
+    // the detail that the longer memory of a pan loses to resampling.
+    let w0=t*(-.53+t*(1.06-.53*t));
+    let w1=1.+t*t*(-2.47+1.47*t);
+    let w2=t*(.53+t*(1.94-1.47*t));
+    let w3=t*t*(-.53+.53*t);
     let w12=w1+w2;
     let off12=w2/max(w12,vec2f(1e-5));
     let half_px=inv*.5;
@@ -1145,11 +1147,17 @@ fn tsr_rcas_gain()->f32{
         (1.-smoothstep(.62,.91,reactive)),jittered);
     let still=stable*(1.-sat(reactive));
     let stable_target=mix(.885,.938,upscale_t);
-    let pan_target=mix(.925,.942,upscale_t);
+    // Motion scrambles the order of the jitter phases. A coherent pan needs a
+    // longer memory than a still view to average the same thin detail.
+    let pan_target=mix(.94,.942,upscale_t);
     let hold_target=mix(.936,.948,upscale_t);
     let pan=select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
-    let normal_weight=mix(select(mix(base,stable_target,stable),0.,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
+    // The centre sample changes layer with the jitter along a silhouette, and
+    // its depth with it. While the layers slip less than the 3x3 footprint,
+    // the clamp can still judge both, so a depth jump alone keeps history.
+    let layered=select(0.,(1.-smoothstep(1.,2.,mismatch))*(1.-smoothstep(.1,.65,reactive)),edge&&support&&jittered);
+    let normal_weight=mix(select(mix(base,stable_target,stable),base*layered,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
     let weight=mix(normal_weight,pan_target,pan);
     let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
     if weight<=0.&&!(parked&&(support||edge)){return vec4f(cur_rgb,out_w);}
@@ -1201,13 +1209,15 @@ fn tsr_rcas_gain()->f32{
         hold=(1.-smoothstep(.025,.10,gap))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
             (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive))*(1.-var_disocc);
     }
-    var k=mix(weight,hold_target,hold)*(1.-var_disocc*.85);
+    var k=mix(weight,max(weight,hold_target),hold)*(1.-var_disocc*.85);
     if upscaling&&!stale&&!vm_case&&reactive<.30&&mismatch<.35{
         let sub_off_out=sub_off_in/scale;
         let sample_hit=exp(-2.2*dot(sub_off_out,sub_off_out));
         let k_hit=k*mix(1.,.84,sample_hit*upscale_t);
         k=mix(min(.95,max(k,stable_target)),k_hit,sample_hit);
     }
+    // After a cut, average the frames there are instead of trusting the first.
+    k=min(k,1.-f.motion_ctrl.w);
     if k<=0.{return vec4f(cur_rgb,out_w);}
     let clipped_y=mix(clip_aabb(box_lo,box_hi,hist_y),hist_y,hold);
 

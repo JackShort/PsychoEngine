@@ -878,7 +878,7 @@ impl Renderer {
                 || (last.clip_planes.y - plan.optic.far).abs() > 1e-4;
             let mut f = *base_frame;
             f.optics = Vec4::ZERO;
-            f.motion_ctrl = Vec4::ZERO;
+            f.motion_ctrl = Vec4::W * settling(slot.generation);
             f.prev_eye = if reset {
                 eye.extend(0.)
             } else {
