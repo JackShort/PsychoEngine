@@ -437,6 +437,7 @@ function createDomHarness() {
       this.tagName = String(tagName).toUpperCase()
       this.attributes = new Map()
       this.style = { cssText: '' }
+      this.dataset = {}
       this.classList = new ClassList(this)
       this.disabled = false
       this.onclick = null

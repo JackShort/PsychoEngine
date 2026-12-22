@@ -132,8 +132,8 @@ def run(folder, engine, reuse=False, browser=True):
             route=put("route.play",route="switches",runner="browser",build=target)
             assert route["verdict"]=="pass"
         env=dict(os.environ,REPORT=str(folder),FRAMES=str(folder/"controls"))
-        for script_name in ("sdk_browser","echo"):
-            subprocess.run(["node","tests/"+script_name+".mjs"],cwd=root,env=env,check=True,timeout=120)
+        for script_name in ("sdk-browser","sdk-echo"):
+            subprocess.run(["node","tests/e2e/"+script_name+".mjs"],cwd=root,env=env,check=True,timeout=120)
     after={p.name:sha(p) for p in host}
     assert before==after,"Host changed during test"
     proof=dict(sha256=before,revision=report["revision"],build=bid,moving=mid["digest"],first=rec["ticks"],
