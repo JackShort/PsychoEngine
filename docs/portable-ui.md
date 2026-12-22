@@ -153,7 +153,7 @@ Set `controls.cursor` in the project’s gameplay controls or in `presentation.c
 | --- | --- |
 | `visible` (default) | Use a free cursor for selecting units, menus or pointing. |
 | `hidden` | Hide the cursor over the game surface. Screen coordinates still work. |
-| `captured` | Request [Pointer Lock](https://developer.mozilla.org/en-US/docs/Web/API/Pointer_Lock_API) on a real mouse or keyboard gesture. Hide the cursor and read relative movement across screen edges. Set `look:true` to route it into `lookX` and `lookY`. |
+| `captured` | Request [Pointer Lock](https://developer.mozilla.org/en-US/docs/Web/API/Pointer_Lock_API) on a real mouse or keyboard gesture. Hide the cursor and read relative movement across screen edges. Set `look:true` to route it into `lookX` and `lookY`. Add [`lookDelta:true`](presentation.md#input) for tick-based displacement on `lookDX` and `lookDY`. |
 
 ```js
 const controls = {cursor:"captured", look:true, move:true,

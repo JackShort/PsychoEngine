@@ -102,6 +102,41 @@ export class ActionQueue {
   }
 }
 
+// Pointer displacement is a one-tick pulse, separate from held look axes.
+// One worker frame can be in flight. Sampling again without a commit (no
+// simulation step, or a skipped frame) must include the original motion.
+export class LookDelta {
+  constructor(){this.clear()}
+  clear(){
+    this.pending=[0,0]
+    this.remainder=[0,0]
+    this.sent=null
+  }
+  move(dx,dy,{sensitivity=1,invertY=false}){
+    if(Number.isFinite(dx))this.pending[0]+=dx*sensitivity
+    if(Number.isFinite(dy))this.pending[1]+=dy*sensitivity*(invertY?1:-1)
+  }
+  sample(){
+    this.sent=null
+    if(!this.pending[0]&&!this.pending[1])return
+    // Round half away from zero on both hosts. Don't re-quantize a
+    // half-count remainder until this axis receives new displacement.
+    const totals=this.pending.map((n,i)=>n+this.remainder[i])
+    const whole=totals.map((n,i)=>this.pending[i]?Math.sign(n)*Math.round(Math.abs(n)):0)
+    this.sent={counts:this.pending.slice(),remainder:totals.map((n,i)=>n-whole[i])}
+    const [x,y]=whole
+    if(x||y)return {...(x&&{lookDX:clamp(x/1000)}),...(y&&{lookDY:clamp(y/1000)})}
+  }
+  commit(){
+    if(!this.sent)return
+    // Keep events received in flight. Retire the full sample even if its
+    // transmitted pulse saturated, so a fast flick cannot trail or replay.
+    for(let i=0;i<2;i++)this.pending[i]-=this.sent.counts[i]
+    this.remainder=this.sent.remainder
+    this.sent=null
+  }
+}
+
 export function radial(x,y,deadzone=.17){
   const length=Math.hypot(x,y)
   if(!Number.isFinite(length)||length<=deadzone)return [0,0]

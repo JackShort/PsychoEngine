@@ -65,6 +65,12 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
     }
     let movement = source.is_object() && source["move"] != false;
     let look = source["look"] == true;
+    let look_delta = match source.get("lookDelta") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if look => true,
+        Some(Value::Bool(true)) => return Err("controls.lookDelta requires look:true".into()),
+        _ => return Err("controls.lookDelta expects a boolean".into()),
+    };
     let cursor = match source.get("cursor") {
         None => "visible",
         Some(Value::String(s)) if matches!(s.as_str(), "visible" | "hidden" | "captured") => {
@@ -86,6 +92,9 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
      -> Result<()> {
         if !world::valid_id(id) || label.len() > 128 {
             return Err(format!("invalid action ID or label {id}"));
+        }
+        if look_delta && matches!(id, "lookDX" | "lookDY") {
+            return Err(format!("binding {id} is reserved by controls.lookDelta"));
         }
         let name = format!("{id}{}", if sign < 0 { "-" } else { "+" });
         if claimed.insert(format!("id:{name}"), name.clone()).is_some() {
@@ -246,6 +255,9 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
         "lookDeadzone":number(source,"lookDeadzone",0.,0.95,dead)?,
         "sensitivity":number(source,"sensitivity",0.05,8.,1.)?,
         "trigger":number(source,"trigger",0.05,1.,0.45)?});
+    if look_delta {
+        plan["lookDelta"] = json!(true);
+    }
     if let Some(suffixes) = players(source, &rows)? {
         plan["players"] = json!(suffixes);
     }
@@ -293,7 +305,9 @@ fn players(source: &Value, rows: &[Value]) -> Result<Option<Vec<String>>> {
             }
         }
     }
-    if names.len() * suffixes.len() > 48 {
+    // The captured mouse contributes only to the first seat.
+    let pointer_axes = if source["lookDelta"] == true { 2 } else { 0 };
+    if names.len() * suffixes.len() + pointer_axes > 48 {
         return Err("controls with these players exceed 48 input axes".into());
     }
     Ok(Some(suffixes))
@@ -311,6 +325,35 @@ mod tests {
         for bad in [json!("capture"), json!(false), json!(null)] {
             assert!(resolve(&json!({"cursor":bad}), &Value::Null).is_err());
         }
+    }
+    #[test]
+    fn look_delta_reserves_only_the_first_seats_pointer_axes() {
+        let legacy = json!({"look":true,"cursor":"captured"});
+        let original = resolve(&legacy, &Value::Null).unwrap();
+        assert!(original.get("lookDelta").is_none());
+        let mut src = legacy.clone();
+        src["lookDelta"] = json!(false);
+        assert_eq!(resolve(&src, &Value::Null).unwrap(), original);
+        src["lookDelta"] = json!(true);
+        let plan = resolve(&src, &json!({"lookX+":"KeyL"})).unwrap();
+        assert_eq!(plan["lookDelta"], true);
+        assert_eq!(plan["bindings"][5]["keys"][0], "KeyL");
+        for bad in [
+            json!({"lookDelta":true}),
+            json!({"look":true,"lookDelta":1}),
+            json!({"look":true,"lookDelta":true,"actions":[{"id":"lookDX"}]}),
+            json!({"look":true,"lookDelta":true,"axes":[{"id":"lookDY"}]}),
+        ] {
+            assert!(resolve(&bad, &Value::Null).is_err());
+        }
+        src["players"] = json!(4);
+        let actions = |n| json!((0..n).map(|i| json!({"id":format!("a{i}")})).collect::<Vec<_>>());
+        src["actions"] = actions(7);
+        assert!(resolve(&src, &Value::Null).is_ok());
+        src["actions"] = actions(8);
+        assert!(resolve(&src, &Value::Null).unwrap_err().contains("48"));
+        src["lookDelta"] = json!(false);
+        assert!(resolve(&src, &Value::Null).is_ok());
     }
     #[test]
     fn aliases_and_cross_device_overrides() {

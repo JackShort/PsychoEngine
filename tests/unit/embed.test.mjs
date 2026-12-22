@@ -79,7 +79,7 @@ test('sequence requests call the corresponding Wasm exports with typed arguments
   await assert.rejects(api.sequence({op:'reset'}),/Unknown/)
 })
 
-test('worker draws native samples, advances only one clock, and emits crossed cues once', async () => {
+async function renderWorker(id){
   const runtime=await readFile(new URL('../../web/runtime.mjs', import.meta.url),'utf8')
   const source=[
     'const self={},messages=[],postMessage=data=>messages.push(data)',
@@ -91,7 +91,31 @@ test('worker draws native samples, advances only one clock, and emits crossed cu
     '  wasm={memory:{buffer:new ArrayBuffer(0)}}',
     '}'
   ].join('\n')
-  const worker=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))
+  return import('data:text/javascript;base64,'+Buffer.from(source).toString('base64')+'#'+id)
+}
+
+test('skipped draws acknowledge only the simulation ticks that consumed input', async () => {
+  const worker=await renderWorker('skip')
+  const controls=[]
+  let tick=0
+  const frame=(sequence,elapsed)=>worker.render({sequence,camera:{fov:90},speed:1,elapsed,
+    width:320,height:180,scale:1,input:{lookX:-.4},pulse:{lookDX:.5}})
+  await frame(1,1/60)
+  assert.deepEqual(worker.messages.pop(),{type:'skip'})
+  worker.setup({
+    advance_profiled:n=>tick+=n,ended:()=>false,tick:()=>tick,
+    controls:raw=>controls.push(JSON.parse(raw))
+  },()=>false)
+  await frame(2,0)
+  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:2,tick:0})
+  assert.deepEqual(controls,[])
+  await frame(3,3/60)
+  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:3,tick:3})
+  assert.deepEqual(controls,[{lookX:-.4,lookDX:.5},{lookX:-.4}])
+})
+
+test('worker draws native samples, advances only one clock, and emits crossed cues once', async () => {
+  const worker=await renderWorker('sequence')
   const sample={alpha:.25,seconds:3.2,frame:76.8,shot:'opening',camera:{fov:45},
     lighting:{fog:.02},cues:[{cue:'impact'}],markers:[],triggers:[]}
   const calls=[], draws=[]

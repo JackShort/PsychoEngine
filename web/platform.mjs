@@ -1,6 +1,6 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,LookDelta,PlayCursor,XrInput} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence,shadowCacheBudget} from './resolution.mjs'
@@ -45,7 +45,7 @@ haptics.enabled=preference('game.input.haptics')!=='off'
 // Touch look follows each finger from its own last position, so it does not
 // depend on movementX. A finger that lands on an interactive part of the
 // game's interface, such as its own on-screen buttons, does not turn the view.
-const fingers=new Map()
+const fingers=new Map(),lookDelta=new LookDelta()
 const onControl=(x,y)=>semantics.some(({interactive,disabled,bounds:b})=>interactive&&!disabled&&b&&
   x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
 let bindingState={mode:'default'},focused=true
@@ -142,7 +142,7 @@ function size(){
 // Drop device state and one-shot actions, but keep the interface's queued
 // records. A run boundary empties `pending` first.
 function resetInput(){
-  input.clear();aim=[0,0];fingers.clear();pads.reset();xrInput.reset();sentControls=''
+  input.clear();aim=[0,0];lookDelta.clear();fingers.clear();pads.reset();xrInput.reset();sentControls=''
   const {uiEvents}=pending
   pendingCount=uiEvents?.length||0
   pending=pendingCount?{uiEvents}:{}
@@ -568,6 +568,7 @@ function actions(){
   surface.addEventListener('contextmenu',e=>e.preventDefault())
   surface.addEventListener('wheel',e=>{e.preventDefault();route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY})},{passive:false})
   function look(e,touch=false){
+     if(controls.lookDelta===true&&cursor.locked&&!touch)return lookDelta.move(e.movementX,e.movementY,controls)
      const factor=(touch?.059:.034)*controls.sensitivity
      const limit=cursor.locked?4:1
      aim[0]=Math.min(limit,Math.max(-limit,aim[0]+e.movementX*factor))
@@ -755,16 +756,15 @@ function receive({data:d}){
         restoring=false;previous=0;persistence={...persistence,error:d.reason}
       }else sample(errors,d.reason)
       break
-   // A skip answers the one frame in flight.
-   case 'skip':busy=false;settleStereo(stereoWait?.sequence,null);break
+   // A skipped draw can still acknowledge simulation ticks. A skip before
+   // simulation carries no sequence and leaves the sampled input pending.
+   case 'skip':
    case 'frame':{
       busy=false
-      settleStereo(d.sequence,d.stereo)
+      settleStereo(d.sequence??stereoWait?.sequence,d.stereo)
       if(!frame||d.sequence!==frame.sequence)break
-      cameraArm=d.cameraArm
       const arrival=now()
       tick=d.tick
-      if(frame.phase===phase&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
       if(tick>frame.tick&&frame.phase==='playing'){
         const signature=JSON.stringify(frame.values)
         if(frame.values?.xr===null)xrClearPending=false
@@ -773,9 +773,13 @@ function receive({data:d}){
           sentControls=frame.pulse?'':signature
         }
         input.commit()
+        lookDelta.commit()
         if(frame.movement&&aim===frame.buffer)for(let i=0;i<2;i++)aim[i]-=frame.movement[i]
         if(frame.pulse){pending={};pendingCount=0}
       }
+      if(d.type==='skip')break
+      cameraArm=d.cameraArm
+      if(frame.phase===phase&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
       if(frame.phase===phase)feedbackReceived(d.interface,frame.events)
       if(hud?.outcome&&(phase==='playing'||phase==='replay'))change('result')
       if(phase==='replay'&&tick>=replayUntil)change('paused')
@@ -833,6 +837,12 @@ function step(time,eyes){
  let pulse=pendingCount>0&&phase==='playing'?pending:undefined
  if(xrPulse&&phase==='playing')pulse={...pulse,...xrPulse}
  let movement
+ if(controls.lookDelta===true){
+   if(cursor.locked&&inGame()){
+     const delta=lookDelta.sample()
+     if(delta)pulse={...pulse,...delta}
+   }else lookDelta.clear()
+ }
  if(cursor.locked&&inGame()&&(aim[0]||aim[1])){
    movement=aim.map(x=>Math.max(-1,Math.min(1,x)))
    pulse={...pulse}
@@ -872,7 +882,7 @@ function headsetShape([w,h]){
  return {width,height,resolveWidth:Math.max(64,Math.round(width*s)),resolveHeight:Math.max(48,Math.round(height*s))}
 }
 function settleStereo(sequence,image){
- if(stereoWait?.sequence===sequence){stereoWait.resolve(image||null);stereoWait=null}
+ if(stereoWait&&stereoWait.sequence===sequence){stereoWait.resolve(image||null);stereoWait=null}
  else image?.close()
 }
 // Open an immersive session. Browsers require a user gesture, so call it from

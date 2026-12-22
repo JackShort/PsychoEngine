@@ -116,6 +116,48 @@ struct Sent {
     movement: Option<[f64; 2]>,
     ms: f64,
 }
+
+/// Captured pointer displacement, in sensitivity-adjusted device counts.
+/// The native frame is synchronous. Until a tick commits, repeated samples
+/// must include the same pending motion plus any newly arrived events.
+#[derive(Default)]
+struct LookDelta {
+    pending: [f64; 2],
+    remainder: [f64; 2],
+}
+impl LookDelta {
+    fn add(&mut self, dx: f64, dy: f64, controls: &Value) {
+        let scale = controls["sensitivity"].as_f64().unwrap_or(1.);
+        let y = if controls["invertY"] == true { dy } else { -dy };
+        for (pending, delta) in self.pending.iter_mut().zip([dx, y]) {
+            let sum = *pending + delta * scale;
+            if sum.is_finite() {
+                *pending = sum;
+            }
+        }
+    }
+    fn counts(&self, i: usize) -> f64 {
+        // A half-count rounds away from zero, leaving the opposite half.
+        // Don't round it again until this axis actually moves.
+        if self.pending[i] == 0. { 0. } else { (self.pending[i] + self.remainder[i]).round() }
+    }
+    fn sample(&self, pulse: &mut Option<Map<String, Value>>) {
+        for (i, name) in ["lookDX", "lookDY"].into_iter().enumerate() {
+            let counts = self.counts(i);
+            if counts != 0. {
+                pulse.get_or_insert_with(Map::new).insert(name.into(), json!(counts.clamp(-1000., 1000.) / 1000.));
+            }
+        }
+    }
+    fn commit(&mut self) {
+        for i in 0..2 {
+            // Retire all whole counts, even when the wire value saturated.
+            self.remainder[i] = (self.pending[i] + self.remainder[i]) - self.counts(i);
+        }
+        self.pending = [0.; 2];
+    }
+}
+
 pub struct View {
     pub size: Size,
     logical: [f64; 2],
@@ -185,6 +227,7 @@ pub struct Platform {
     pending_count: u32,
     speed: f64,
     aim: [f64; 2],
+    look_delta: LookDelta,
     selection: Vec<u32>,
     next_id: u64,
     settings: Map<String, Value>,
@@ -352,6 +395,7 @@ impl Platform {
             pending_count: 0,
             speed: 1.,
             aim: [0.; 2],
+            look_delta: LookDelta::default(),
             selection: vec![],
             next_id: 1,
             settings: settings.as_object().cloned().unwrap_or_default(),
@@ -441,6 +485,7 @@ impl Platform {
     fn reset_input(&mut self) {
         self.input.clear();
         self.aim = [0.; 2];
+        self.look_delta = LookDelta::default();
         self.pending.retain(|name, _| name == "uiEvents");
         self.pending_count = self.pending.get("uiEvents").and_then(Value::as_array).map_or(0, |list| list.len() as u32);
         self.hub.reset();
@@ -1037,7 +1082,11 @@ impl Platform {
     /// Relative mouse motion from the device, used while the pointer is held.
     pub fn motion(&mut self, dx: f64, dy: f64) {
         if self.cursor.locked && self.in_game() && truthy(&self.controls["look"]) {
-            self.look(dx, dy, false);
+            if self.controls["lookDelta"] == true {
+                self.look_delta.add(dx, dy, &self.controls);
+            } else {
+                self.look(dx, dy, false);
+            }
         }
     }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
@@ -1310,7 +1359,13 @@ impl Platform {
         let playing = self.phase == "playing";
         let mut pulse = (self.pending_count > 0 && playing).then(|| self.pending.clone());
         let mut movement = None;
-        if self.cursor.locked && self.in_game() && (self.aim[0] != 0. || self.aim[1] != 0.) {
+        let captured = self.cursor.locked && self.in_game();
+        if captured {
+            self.look_delta.sample(&mut pulse);
+        } else {
+            self.look_delta = LookDelta::default();
+        }
+        if captured && (self.aim[0] != 0. || self.aim[1] != 0.) {
             let moved = self.aim.map(|x| x.clamp(-1., 1.));
             let pulse = pulse.get_or_insert_with(Map::new);
             for (i, name) in ["lookX", "lookY"].into_iter().enumerate() {
@@ -1354,6 +1409,7 @@ impl Platform {
             reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
         };
         let size = Size { ..self.view.size };
+        let before = self.runtime.game.tick();
         let out = match self.runtime.frame(size, args) {
             Ok(out) => out,
             Err(reason) => {
@@ -1375,6 +1431,11 @@ impl Platform {
                 return Ok(false);
             }
         };
+        // Simulation can advance even when the surface skips presentation.
+        // In that case self.tick still describes an older displayed frame.
+        if playing && self.runtime.game.tick() > before {
+            self.look_delta.commit();
+        }
         self.cut = false;
         self.drain();
         let Some(out) = out else {
@@ -1475,5 +1536,66 @@ fn text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pulse(delta: &LookDelta) -> Value {
+        let mut out = None;
+        delta.sample(&mut out);
+        out.map(Value::Object).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn look_delta_coalesces_before_clamping_and_retries_until_commit() {
+        let mut delta = LookDelta::default();
+        let controls = json!({"sensitivity":2.});
+        delta.add(700., -800., &controls);
+        assert_eq!(pulse(&delta), json!({"lookDX":1., "lookDY":1.}));
+        // No tick committed. A reversal cancels even the excess counts.
+        delta.add(-480., 840., &controls);
+        let expected = json!({"lookDX":0.44, "lookDY":-0.08});
+        assert_eq!(pulse(&delta), expected);
+        assert_eq!(pulse(&delta), expected);
+        let mut other = Some(Map::from_iter([("lookX".into(), json!(-1)), ("fire".into(), json!(1))]));
+        delta.sample(&mut other);
+        assert_eq!(Value::Object(other.unwrap()), json!({"lookX":-1,"fire":1,"lookDX":0.44,"lookDY":-0.08}));
+        delta.commit();
+        assert_eq!(pulse(&delta), Value::Null);
+    }
+
+    #[test]
+    fn look_delta_saturation_has_no_tail() {
+        let mut delta = LookDelta::default();
+        let controls = json!({"invertY":true});
+        delta.add(-2800., 1800., &controls);
+        assert_eq!(pulse(&delta), json!({"lookDX":-1., "lookDY":1.}));
+        delta.commit();
+        assert_eq!(pulse(&delta), Value::Null);
+        delta.add(1., -1., &controls);
+        assert_eq!(pulse(&delta), json!({"lookDX":0.001,"lookDY":-0.001}));
+    }
+
+    #[test]
+    fn look_delta_keeps_subcounts_without_replaying_half_counts() {
+        let mut delta = LookDelta::default();
+        let controls = json!({"sensitivity":0.25});
+        delta.add(1., 1., &controls);
+        assert_eq!(pulse(&delta), Value::Null);
+        delta.commit();
+        delta.add(1., 1., &controls);
+        assert_eq!(pulse(&delta), json!({"lookDX":0.001,"lookDY":-0.001}));
+        delta.commit();
+        assert_eq!(pulse(&delta), Value::Null);
+        delta.commit();
+        delta.add(20., 4., &controls);
+        delta.add(-20., 0., &controls);
+        assert_eq!(pulse(&delta), json!({"lookDY":-0.001}));
+        delta.commit();
+        delta.add(2., 0., &controls);
+        assert_eq!(pulse(&delta), Value::Null);
     }
 }

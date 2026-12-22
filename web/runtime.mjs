@@ -720,7 +720,8 @@ async function render(data) {
       lastUiStatic=staticKey
     }
   }
-  if (!renderer.draw(g,JSON.stringify(opts))) { send('skip'); return }
+  // Surface acquisition can fail after input has already advanced the game.
+  if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick()}); return }
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.

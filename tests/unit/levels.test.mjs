@@ -115,9 +115,9 @@ function makeStream() {
   const {stream} = makeStream()
   const game = makeGame()
   let controlKey = null
-  const baseInput = {moveX: 0}
+  const baseInput = {moveX: 0, lookY: -0.25}
   const baseKey = JSON.stringify(baseInput)
-  const res = await stream.step(game, null, 6, baseInput, {lookX: 0.5}, pulse => {
+  const res = await stream.step(game, null, 6, baseInput, {lookX: 0.5, lookDY: 0.8}, pulse => {
     const key = pulse ? JSON.stringify({...baseInput, ...pulse}) : baseKey
     if (pulse || key !== controlKey) game.controls(key)
     controlKey = pulse ? null : key
@@ -127,8 +127,8 @@ function makeStream() {
   assert.deepEqual(game.calls.advanceLevelsProfiled, [1, 5])
   assert.equal(game.calls.levelStatus, 0)
   assert.equal(game.calls.controls.length, 2)
-  assert.equal(JSON.parse(game.calls.controls[0].s).lookX, 0.5)
-  assert.equal(JSON.parse(game.calls.controls[1].s).lookX, undefined)
+  assert.deepEqual(JSON.parse(game.calls.controls[0].s), {...baseInput, lookX: 0.5, lookDY: 0.8})
+  assert.deepEqual(JSON.parse(game.calls.controls[1].s), baseInput)
 }
 
 // 3. Level transition triggered mid-batch breaks early, observes pending, and holds on due tick

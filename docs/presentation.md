@@ -66,6 +66,16 @@ Choose `precision`, `bold`, `classic` or `noir` for `ui.style`. Override its HUD
 
 WASD and the left stick generate `moveX` positive right and `moveY` positive forward. Set `move: false` to omit them. With `look: true`, arrows, drag and the right stick generate `lookX` positive right and `lookY` positive up. Otherwise arrows move. Multiply rates by `f.dt`. Input levels are in −1 through 1, with absent channels at zero. Read `f.pressed` and `f.released` for edges. The worker records resolved input changes.
 
+For first-person aiming, set `controls: {cursor: "captured", look: true, lookDelta: true}`. While captured, the mouse sends displacement on `lookDX` (right) and `lookDY` (up) on the next committed tick. Apply the displacement once, independent of `f.dt`. Keep using the rates above for arrows, unlocked drag, touch and the right stick. For example:
+
+```js
+const input = f.input
+yaw += (input.lookDX || 0) * 2.5 + (input.lookX || 0) * 2.25 * f.dt
+pitch += (input.lookDY || 0) * 2.5 + (input.lookY || 0) * 1.33 * f.dt
+```
+
+Each unit represents 1,000 pointer counts after `sensitivity` and `invertY`. Each axis saturates at ±1 per tick. Fractional counts carry into later motion. Releasing capture clears pending motion. These two names are reserved for seat one when enabled. The default leaves captured movement on the original rate channels.
+
 Omitting `actions` gives one `fire` action on Space, left click and the first controller button. An empty array disables it. Action keys are physical browser codes, controller buttons follow standard numeric indices, and mouse buttons 0, 1 and 2 mean left, middle and right. The first 16 actions can have touch buttons. Set `touch: false` to exclude one. Add up to six signed control pairs through `axes`, for example `[{"id":"lift","label":"Lift","negative":"KeyQ","positive":"KeyE","buttons":[4,5]}]`.
 
 Escape or controller Start pauses. Use Controls to rebind keys, set the dead zone, tune sensitivity or opt into mouse capture. Drag remains available if capture fails. Buttons released between frames retain their press until a simulation tick acknowledges it. Pause and restore clear held controls before new input. Disconnecting the active controller pauses play.
