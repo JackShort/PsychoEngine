@@ -76,7 +76,7 @@ Use `run.profile` to compare `rows[].inputBytes` and `vmTotals`. Omit the settin
 
 ### Names a script cannot use
 
-Gameplay scripts and `ui/game.jsx` must give the same result on every machine and in every replay, so the compiler refuses these names: `Date`, `random`, `crypto`, `console`, `eval`, `Function`, `RegExp`, `Promise`, `async`, `await`, `import`, `export`, `globalThis`, `setTimeout`, `Atomics`, `WebAssembly`, `SharedArrayBuffer`, `constructor`, `prototype` and `__proto__`. The error is `unsupported gameplay identifier <name>`. Use `f.tick` for time and `c.draw(stream)` or `f.draw(stream)` for randomness.
+Gameplay scripts and `ui/game.jsx` must give the same result on every machine and in every replay, so the compiler refuses these names: `Date`, `random`, `crypto`, `console`, `eval`, `Function`, `RegExp`, `Promise`, `async`, `await`, `import`, `export`, `globalThis`, `setTimeout`, `Atomics`, `WebAssembly`, `SharedArrayBuffer`, `constructor`, `prototype` and `__proto__`. The error gives the file, line and column where you wrote the name, such as `scripts/orders.psy:12:7 unsupported gameplay identifier Date`. Use `f.tick` for time and `c.draw(stream)` or `f.draw(stream)` for randomness.
 
 The words are free in strings, template text, JSX text, attribute values and comments: `<button id="console-tab">Random date</button>` is accepted. Three uses are still refused:
 

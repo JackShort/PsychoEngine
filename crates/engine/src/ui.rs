@@ -228,7 +228,7 @@ pub fn inspect(db: &Db, p: &Project, rev: &str, op: &str, a: &Value, mut run:Opt
     }
     if op == "ui.transform" {
         let jsx=a.opt("jsx").or_else(||p.ui["jsx"].as_str()).context("supply jsx or author a portable interface")?;
-        return Ok(json!({"revision":rev,"transformed":convert(interface::jsx::transform(jsx))?,"types":interface::jsx::TYPES}));
+        return Ok(json!({"revision":rev,"transformed":convert(interface::jsx::transform(jsx))?.to_string(),"types":interface::jsx::TYPES}));
     }
     if op == "ui.bindings" {
         let controls=a.get("controls").unwrap_or_else(||interface::controls::source(p));

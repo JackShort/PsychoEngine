@@ -466,19 +466,21 @@ impl Storage{
         let(id,k)=owner.split_once('/')?;self.members.get_mut(id)?.bindings.get_mut(k)
     }
 }
+/// Where a project keeps a script, as errors name it.
+#[cfg(any(feature="compiler",test))]
+pub fn script_file(id:&str)->String{format!("scripts/{id}.psy")}
 /// Link library factories into the normal gameplay sandbox. No factory runs
 /// until requested. Stateful libraries receive a fresh scope on every call;
 /// pure data and verified stateless helper libraries are lazily evaluated once
 /// per VM, deep-frozen, and reused deterministically across calls and ticks.
 #[cfg(any(feature="compiler",test))]
-pub fn library_factories(project:&Project)->Result<String>{
-    let mut text=String::new();
+pub fn library_factories(project:&Project)->Result<crate::Program>{
+    let mut text=crate::Program::default();
     if let Some(sdk)=project.game.play.as_ref().and_then(|v|v.sdk.as_ref()).filter(|s|!s.libraries.is_empty()){
         text.push_str("\nfunction useLibrary(name){\n");
         for (id,key) in &sdk.libraries{
             let script=project.scripts.get(key).ok_or_else(||format!("library {id}: missing script {key}"))?;
-            library::reject_internal_names(script,&format!("library {id}"))?;
-            text.push_str(&library::emit_arm(id,script));
+            library::emit_arm(&mut text,id,&script_file(key),script);
         }
         text.push_str("throw new Error('unknown gameplay library '+name)\n}\n");
     }
@@ -486,28 +488,28 @@ pub fn library_factories(project:&Project)->Result<String>{
 }
 /// The runtime wrapper compiles once and ships as portable bytecode.
 #[cfg(any(feature="compiler",test))]
-pub fn link(project:&Project,game:&str)->Result<String>{
-    library::reject_internal_names(game,"game")?;
+pub fn link(project:&Project,game:&str)->Result<crate::Program>{
+    let file=script_file(&project.game.rules);
     let Some(sdk)=project.game.play.as_ref().and_then(|p|p.sdk.as_ref())else{
-        return Ok(game.into());
+        return Ok(crate::Program::script(&file,game));
     };
     sdk.validate_project(project)?;
-    let mut text=String::from(include_str!("sdk/api.psy"));
-    crate::plugins::simulation::script::link(&mut text,project.game.play.as_ref().unwrap())?;
+    let mut api=String::from(include_str!("sdk/api.psy"));
+    crate::plugins::simulation::script::link(&mut api,project.game.play.as_ref().unwrap())?;
+    let mut text=crate::Program::default();
+    text.push_str(&api);
     for (id,key) in &sdk.libraries{
         project.scripts.get(key).ok_or_else(||format!("library {id}: missing script {key}"))?;
     }
-    for (name,module) in &sdk.behaviors{
-        let script=&project.scripts[&module.script];
-        library::reject_internal_names(script,&format!("behavior {name}"))?;
-    }
-    text.push_str(&library_factories(project)?);
+    text.append(library_factories(project)?);
     text.push_str("\nfunction loadBehavior(id){\n");
     for(name,module)in &sdk.behaviors{
-        text.push_str(&format!("if(id==={name:?}){{\n{}\n}}\n",project.scripts[&module.script]));
+        text.push_str(&format!("if(id==={name:?}){{\n"));
+        text.push_script(&script_file(&module.script),&project.scripts[&module.script]);
+        text.push_str("\n}\n");
     }
     text.push_str("throw new Error('unknown behavior')\n}\nfunction loadGame(){\n");
-    text.push_str(game);
+    text.push_script(&file,game);
     text.push_str("\n}\nreturn {step:runFrame}\n");
     Ok(text)
 }

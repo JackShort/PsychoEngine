@@ -1,22 +1,28 @@
 //! A build-only transform. Lower JSX elements to Psychoscript calls. It never
 //! evaluates the file and the shipped program contains no source parser.
 use crate::Result;
+use world::Program;
 pub const TYPES: &str=include_str!("ui.d.ts");
-pub fn transform(src: &str) -> Result<String> {
+pub(crate) const FILE: &str = "ui/game.jsx";
+pub fn transform(src: &str) -> Result<Program> {
     if src.len() > 48 * 1024 {
-        return Err("ui/game.jsx exceeds 48 KiB".into());
+        return Err(format!("{FILE} exceeds 48 KiB"));
     }
     let mut p = Parser {
         s: src.as_bytes(),
         i: 0,
         count: 0,
+        out: Program::default(),
     };
-    p.code(false, 0)
+    p.out.open(FILE, src);
+    p.code(false, 0)?;
+    Ok(p.out)
 }
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     count: usize,
+    out: Program,
 }
 fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap()
@@ -47,10 +53,14 @@ impl Parser<'_> {
     fn text(&self, start: usize) -> String {
         String::from_utf8_lossy(&self.s[start..self.i]).into_owned()
     }
+    fn copy(&mut self, start: usize) {
+        let text = self.text(start);
+        self.out.copy(&text, start)
+    }
     fn location(&self) -> String {
         let before = &self.s[..self.i];
         format!(
-            "ui/game.jsx:{}:{}",
+            "{FILE}:{}:{}",
             before.iter().filter(|&&c| c == b'\n').count() + 1,
             before.iter().rev().take_while(|&&c| c != b'\n').count() + 1
         )
@@ -83,12 +93,11 @@ impl Parser<'_> {
         }
         self.err("unterminated string")
     }
-    fn code(&mut self, end: bool, depth: usize) -> Result<String> {
+    fn code(&mut self, end: bool, depth: usize) -> Result<()> {
         if depth > 56 {
             return self.err("JSX nesting limit");
         }
         let mut start = self.i;
-        let mut out = String::new();
         let mut operand = true;
         let mut braces = 0;
         while self.i < self.s.len() {
@@ -135,8 +144,8 @@ impl Parser<'_> {
                     .get(self.i + 1)
                     .is_some_and(|x| x.is_ascii_alphabetic() || *x == b'>')
             {
-                out.push_str(&self.text(start));
-                out.push_str(&self.element(depth + 1)?);
+                self.copy(start);
+                self.element(depth + 1)?;
                 start = self.i;
                 operand = false;
                 continue;
@@ -146,9 +155,9 @@ impl Parser<'_> {
             }
             if c == b'}' {
                 if braces == 0 && end {
-                    out.push_str(&self.text(start));
+                    self.copy(start);
                     self.i += 1;
-                    return Ok(out);
+                    return Ok(());
                 }
                 braces -= 1;
             }
@@ -158,10 +167,10 @@ impl Parser<'_> {
         if end {
             return self.err("missing } in JSX expression");
         }
-        out.push_str(&self.text(start));
-        Ok(out)
+        self.copy(start);
+        Ok(())
     }
-    fn element(&mut self, depth: usize) -> Result<String> {
+    fn element(&mut self, depth: usize) -> Result<()> {
         if depth > 32 || self.count >= 1024 {
             return self.err("too many JSX elements or levels");
         }
@@ -170,6 +179,7 @@ impl Parser<'_> {
         if !self.take("<") {
             return self.err("expected <");
         }
+        let start = self.i;
         let tag = if self.has(">") {
             String::new()
         } else {
@@ -183,8 +193,10 @@ impl Parser<'_> {
         } else {
             quote(&tag)
         };
-        let mut props = vec![];
-        let mut children = vec![];
+        self.out.push_str("__jsx(");
+        self.out.copy(&kind, start);
+        self.out.push_str(",{");
+        let mut first = true;
         let closed = loop {
             self.ws();
             if self.take("/>") {
@@ -193,11 +205,16 @@ impl Parser<'_> {
             if self.take(">") {
                 break false;
             }
+            if !std::mem::take(&mut first) {
+                self.out.push_str(",")
+            }
             if self.take("{...") {
-                let expr = self.code(true, depth + 1)?;
-                props.push(format!("...({expr})"));
+                self.out.push_str("...(");
+                self.code(true, depth + 1)?;
+                self.out.push_str(")");
                 continue;
             }
+            let start = self.i;
             let mut name = self.name()?;
             if name == "className" {
                 name = "class".into()
@@ -205,23 +222,28 @@ impl Parser<'_> {
             if name == "__proto__" || name == "constructor" {
                 return self.err("reserved JSX property");
             }
+            self.out.copy(&quote(&name), start);
+            self.out.push_str(":");
             self.ws();
-            let value = if self.take("=") {
+            if self.take("=") {
                 self.ws();
                 if self.take("{") {
-                    format!("({})", self.code(true, depth + 1)?)
+                    self.out.push_str("(");
+                    self.code(true, depth + 1)?;
+                    self.out.push_str(")");
                 } else if matches!(self.ch(), b'\'' | b'"') {
                     let start = self.i;
                     self.string()?;
-                    self.text(start)
+                    self.copy(start);
                 } else {
                     return self.err("expected a quoted value or {expression}");
                 }
             } else {
-                "true".into()
-            };
-            props.push(format!("{}:{value}", quote(&name)));
+                self.out.push_str("true");
+            }
         };
+        self.out.push_str("},[");
+        let mut first = true;
         if !closed {
             loop {
                 if self.i >= self.s.len() {
@@ -239,16 +261,25 @@ impl Parser<'_> {
                     }
                     break;
                 }
+                let before = self.out.len();
+                if !first {
+                    self.out.push_str(",")
+                }
                 if self.has("<") {
-                    children.push(self.element(depth + 1)?);
+                    self.element(depth + 1)?;
+                    first = false;
                     continue;
                 }
                 if self.take("{") {
-                    let expr = self.code(true, depth + 1)?;
-                    if !expr.trim().is_empty()
-                        && !(expr.trim().starts_with("/*") && expr.trim().ends_with("*/"))
-                    {
-                        children.push(format!("({expr})"))
+                    self.out.push_str("(");
+                    let start = self.out.len();
+                    self.code(true, depth + 1)?;
+                    let expr = self.out[start..].trim();
+                    if expr.is_empty() || expr.starts_with("/*") && expr.ends_with("*/") {
+                        self.out.truncate(before)
+                    } else {
+                        self.out.push_str(")");
+                        first = false
                     }
                     continue;
                 }
@@ -257,28 +288,31 @@ impl Parser<'_> {
                     self.i += 1
                 }
                 let strval = self.text(start);
+                let blank = strval.len() - strval.trim_start().len();
                 let text = if strval.contains('\n') {
                     strval.split_whitespace().collect::<Vec<_>>().join(" ")
                 } else {
                     strval
                 };
-                if !text.is_empty() {
-                    children.push(quote(
+                if text.is_empty() {
+                    self.out.truncate(before)
+                } else {
+                    let text = quote(
                         &text
                             .replace("&lt;", "<")
                             .replace("&gt;", ">")
                             .replace("&amp;", "&")
                             .replace("&nbsp;", "\u{a0}"),
-                    ))
+                    );
+                    self.out.copy(&text, start + blank);
+                    first = false
                 }
             }
         }
-        Ok(format!(
-            "__jsx({kind},{{{}}},[{}],{})",
-            props.join(","),
-            children.join(","),
-            quote(&span)
-        ))
+        self.out.push_str("],");
+        self.out.push_str(&quote(&span));
+        self.out.push_str(")");
+        Ok(())
     }
 }
 #[test]

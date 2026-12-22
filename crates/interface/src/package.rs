@@ -147,12 +147,14 @@ pub mod compiler {
         }
         let sheet = css::Sheet::parse(&css)?;
         let src = jsx::transform(&jsx)?;
-        let program = format!(
-            "{}\n{}\nreturn {{step:__frame}}",
-            include_str!("ui.psy"),
-            src
-        );
-        let code = world::cook_rules(&program).map_err(|e| format!("ui/game.jsx {e}"))?;
+        let mut program = world::Program::default();
+        program.push_str(concat!(include_str!("ui.psy"), "\n"));
+        program.append(src);
+        program.push_str("\nreturn {step:__frame}");
+        let code = world::cook_rules(&program).map_err(|e| match e.strip_prefix(jsx::FILE) {
+            Some(_) => e,
+            None => format!("{} {e}", jsx::FILE),
+        })?;
         Ok((config, sheet, code))
     }
     pub fn svg(bytes: &[u8]) -> Result<Image> {
@@ -278,13 +280,20 @@ pub mod compiler {
         let button = &out["tree"][0]["children"][0];
         assert_eq!(button["props"]["id"], "console-tab");
         assert_eq!(button["text"], "Don't await a random Date ");
-        for (body, name) in [
-            ("<text>console {Date.now()}</text>", "Date"),
-            ("<text id={`a${console}`}/>", "console"),
-            ("<text {...u['constructor']}/>", "constructor"),
+        // The body starts at column 33 of the first line.
+        for (body, name, place) in [
+            ("<text>console {Date.now()}</text>", "Date", "1:48"),
+            ("\n<text id={`a${console}`}/>", "console", "2:15"),
+            ("<row/>\n{/* é */}<text {...u['constructor']}/>", "constructor", "2:22"),
+            ("{1 // eval\n}<text>\n  prototype</text>", "prototype", "3:3"),
+            ("<text random/>", "random", "1:39"),
+            ("<row/>\n<Date/>", "Date", "2:2"),
         ] {
             let error = view(body).err().unwrap();
-            assert!(error.contains(&format!("unsupported gameplay identifier {name}")), "{error}");
+            assert!(
+                error.starts_with(&format!("ui/game.jsx:{place} unsupported gameplay identifier {name}")),
+                "{error}"
+            );
         }
     }
 }
