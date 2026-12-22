@@ -2278,10 +2278,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
    // A steady light keeps its history like any other surface. Only one that
    // is changing, a camera feed or a glowing decal has to follow at once.
-   // While upscaling, every light stays reactive: the resolve gives up history
-   // where a sample lands, which makes a steady lamp flicker at rest.
-   let upscaled=f.lens.w>.01&&f.lens.w<.99;
-   let live_glow=((upscaled||(v.props.y&256u)!=0u)&&luma(glow)>.25)||luma(painted_glow)>.25;
+   let live_glow=((v.props.y&256u)!=0u&&luma(glow)>.25)||luma(painted_glow)>.25;
    let reactive=max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&(live_glow||(glow_slot>=129u&&glow_slot<133u)))),select(bend_stir(v.p),0.,is_viewmodel));
    var o:Pixel;
    // Diffuse light on skin near enough to filter, as the filter will see it

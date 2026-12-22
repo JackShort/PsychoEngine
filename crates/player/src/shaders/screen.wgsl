@@ -960,18 +960,19 @@ fn tsr_rcas_gain()->f32{
     var vm_has_both=false;
     var vm_min_d=abs(exact_w);
     var vm_max_d=abs(exact_w);
-    let center_uv=select(uv,(vec2f(cur_px)+.5)*px,upscaling);
-    var vm_best_uv=center_uv;
+    var vm_best_uv=uv;
     // 3x3 neighborhood stats in tone-mapped YCoCg, sub-pixel Lanczos-2 / Blackman-Harris
     // spatial reconstruction for TSR upscaling, and closest-depth velocity dilation.
+    // Every scale filters the stats around the output pixel. Whole input texels
+    // would move the clamp in steps as the jitter picks another centre, and
+    // flicker wherever a thin detail enters or leaves the block.
     let exact_rgb=max(vec3f(0.),exact_center.rgb);
-    let center_sample_rgb=select(max(vec3f(0.),current.rgb),exact_rgb,upscaling);
-    let c_y=rgb_to_ycocg(taa_tonemap(center_sample_rgb));
+    let c_y=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),current.rgb)));
     var m1=c_y;var m2=c_y*c_y;
     var lo_y=c_y;var hi_y=c_y;
-    let center_d=select(current.w,exact_w,upscaling);
+    let center_d=current.w;
     var min_d=center_d;var max_d=center_d;
-    var best_uv=center_uv;var far_uv=center_uv;
+    var best_uv=uv;var far_uv=uv;
     var cross_x=vec3f(0.);var cross_y=vec3f(0.);
     var cross_lo=current.rgb;var cross_hi=current.rgb;
     let bh_sigma=mix(.85,.62,upscale_t);
@@ -1001,7 +1002,7 @@ fn tsr_rcas_gain()->f32{
             let same_layer=s_vm==cur_vm;
             if s_vm{has_vm=true;}
             if !same_layer{vm_has_both=true;}
-            let tap_uv=select(clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in),(vec2f(tap_px)+.5)*px,upscaling);
+            let tap_uv=clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in);
             if same_layer{
                 let ad=abs(sw);
                 if ad<vm_min_d{vm_min_d=ad;vm_best_uv=tap_uv;}
@@ -1028,25 +1029,16 @@ fn tsr_rcas_gain()->f32{
                     l2_w+=w_l2;
                 }
             }
-            if upscaling{
-                let stat_rgb=select(exact_rgb,max(vec3f(0.),exact_tap.rgb),same_layer);
-                let sy=rgb_to_ycocg(taa_tonemap(stat_rgb));
-                m1+=sy;m2+=sy*sy;
-                lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
-                if sw<min_d{min_d=sw;best_uv=tap_uv;}
-                if sw>max_d{max_d=sw;far_uv=tap_uv;}
-            }else{
-                let s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
-                let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
-                m1+=sy;m2+=sy*sy;
-                lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
-                if s.w<min_d{min_d=s.w;best_uv=tap_uv;}
-                if s.w>max_d{max_d=s.w;far_uv=tap_uv;}
-                if oy==0||ox==0{
-                    if oy==0{cross_x+=s.rgb;}
-                    if ox==0{cross_y+=s.rgb;}
-                    cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
-                }
+            let s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
+            let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
+            m1+=sy;m2+=sy*sy;
+            lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
+            if s.w<min_d{min_d=s.w;best_uv=tap_uv;}
+            if s.w>max_d{max_d=s.w;far_uv=tap_uv;}
+            if oy==0||ox==0{
+                if oy==0{cross_x+=s.rgb;}
+                if ox==0{cross_y+=s.rgb;}
+                cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
             }
         }
     }
@@ -1076,12 +1068,14 @@ fn tsr_rcas_gain()->f32{
     let pos=old*dim;
     let tc1=floor(pos-.5)+.5;
     let t=pos-tc1;
-    // Slightly crisper than Catmull-Rom (.53 in place of .5), which returns
-    // the detail that the longer memory of a pan loses to resampling.
-    let w0=t*(-.53+t*(1.06-.53*t));
-    let w1=1.+t*t*(-2.47+1.47*t);
-    let w2=t*(.53+t*(1.94-1.47*t));
-    let w3=t*t*(-.53+.53*t);
+    // Slightly crisper than Catmull-Rom (.5), which returns the detail that the
+    // longer memory of a pan loses to resampling. Upscaling loses more, and
+    // limits the overshoot below.
+    let a=select(.53,.66,upscaling);
+    let w0=t*(-a+t*(2.*a-a*t));
+    let w1=1.+t*t*(a-3.+(2.-a)*t);
+    let w2=t*(a+t*(3.-2.*a-(2.-a)*t));
+    let w3=t*t*(-a+a*t);
     let w12=w1+w2;
     let off12=w2/max(w12,vec2f(1e-5));
     let half_px=inv*.5;
@@ -1104,7 +1098,7 @@ fn tsr_rcas_gain()->f32{
     let sub_off_in=in_pos-(vec2f(cur_px)+.5);
     let plane_d=max(.01,cur_d_abs+dot(d_slope,sub_off_in));
     let tolerance=select(max(.32,cur_d_abs*.046),max(.05,cur_d_abs*.05),cur_vm);
-    let world_hd=select(center_h.w,exact_hw,upscaling);
+    let world_hd=center_h.w;
     let world_err=min(abs(cur_d_abs-world_hd),abs(plane_d-world_hd));
     var stale=world_err>tolerance;
     var edge=max_d-min_d>tolerance;
@@ -1149,7 +1143,7 @@ fn tsr_rcas_gain()->f32{
     let stable_target=mix(.885,.938,upscale_t);
     // Motion scrambles the order of the jitter phases. A coherent pan needs a
     // longer memory than a still view to average the same thin detail.
-    let pan_target=mix(.94,.942,upscale_t);
+    let pan_target=select(.94,.95,upscaling);
     let hold_target=mix(.936,.948,upscale_t);
     let pan=select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
@@ -1172,7 +1166,14 @@ fn tsr_rcas_gain()->f32{
     r+=east.rgb*(w3.x*w12.y);
     r+=south.rgb*(w12.x*w3.y);
     let norm=w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y;
-    let hist_rgb=clamp(r/max(1e-5,norm),vec3f(0.),vec3f(65504.));
+    var hist_rgb=clamp(r/max(1e-5,norm),vec3f(0.),vec3f(65504.));
+    if upscaling{
+        // Sharpen no further than this frame confirms: a thin line may regain its
+        // contrast, but the ground beside it must not turn into an outline.
+        let seen_lo=min(center_h.rgb,min(min(north.rgb,south.rgb),min(east.rgb,west.rgb)));
+        let seen_hi=max(center_h.rgb,max(max(north.rgb,south.rgb),max(east.rgb,west.rgb)));
+        hist_rgb=clamp(hist_rgb,min(seen_lo,taa_untonemap(tm_min)),max(seen_hi,taa_untonemap(tm_max)));
+    }
 
     // Variance clipping in tone-mapped YCoCg space (Karis-weighted).
     let mean=m1*(1./9.);
@@ -1210,11 +1211,13 @@ fn tsr_rcas_gain()->f32{
             (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive))*(1.-var_disocc);
     }
     var k=mix(weight,max(weight,hold_target),hold)*(1.-var_disocc*.85);
+    // Twice the jitter phases need a longer memory. In motion every sample gets
+    // the same share, or thin details would follow each one that lands on the
+    // pixel in turn. At rest those can count for more, which is sharper. Over a
+    // pixel dot(offset,offset) averages 1/6, so the memory stays as long.
     if upscaling&&!stale&&!vm_case&&reactive<.30&&mismatch<.35{
-        let sub_off_out=sub_off_in/scale;
-        let sample_hit=exp(-2.2*dot(sub_off_out,sub_off_out));
-        let k_hit=k*mix(1.,.84,sample_hit*upscale_t);
-        k=mix(min(.95,max(k,stable_target)),k_hit,sample_hit);
+        let landing=1.+2.8*stable*(1./6.-dot(sub_off_in,sub_off_in));
+        k=1.-(1.-max(k,.95-reactive))*landing;
     }
     // After a cut, average the frames there are instead of trusting the first.
     k=min(k,1.-f.motion_ctrl.w);
