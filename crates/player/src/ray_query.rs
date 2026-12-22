@@ -15,6 +15,9 @@
 //! software walk. `path` says which, and why. `PSYCHOENGINE_RAY_QUERY=off`
 //! keeps the walk everywhere, for comparison; `fail-device`, `fail-pipeline`
 //! and `fail-build` make that step fail on purpose, for tests.
+//!
+//! On Metal the forward pass takes the walk by choice, see `forward_pays`.
+//! `PSYCHOENGINE_RAY_QUERY=forward` traces it in hardware there too.
 use crate::traced::Mesh;
 use art::trace::{Row, ROW_BYTES};
 use serde_json::{json, Value};
@@ -30,6 +33,8 @@ const RAY_QUERY: w::Features = w::Features::EXPERIMENTAL_RAY_QUERY;
 enum Switch {
     On,
     Off,
+    /// Trace the forward pass in hardware even where that does not pay.
+    Forward,
     /// Make one step fail on purpose.
     Fail(Step),
 }
@@ -42,6 +47,7 @@ enum Step {
 fn parse(value: Option<&str>) -> Switch {
     match value.map(str::to_lowercase).as_deref() {
         Some("0" | "off" | "false" | "no") => Switch::Off,
+        Some("forward") => Switch::Forward,
         Some("fail-device") => Switch::Fail(Step::Device),
         Some("fail-pipeline") => Switch::Fail(Step::Pipeline),
         Some("fail-build") => Switch::Fail(Step::Build),
@@ -130,9 +136,20 @@ pub fn wanted(adapter: w::Features) -> bool {
 pub fn enabled(d: &w::Device) -> bool {
     d.features().contains(RAY_QUERY) && path(d).hardware()
 }
+/// Whether ray queries in the forward pass are worth having on a back end.
+///
+/// On Metal they are not. For one fragment pipeline with a ray query the
+/// driver sets aside 1.4 to 1.5 GB (M3 Max, macOS 27), whatever the scene or
+/// the size of the picture, and the first frame has to find it. The pass is
+/// also slower than with the walk in every scene measured. Compute pipelines
+/// take 0.5 GB and the probes gain from them, so they keep theirs. See
+/// docs/mesh-tracing.md. Vulkan and Direct3D 12 have not been measured.
+fn forward_pays(backend: w::Backend, switch: Switch) -> bool {
+    backend != w::Backend::Metal || switch == Switch::Forward
+}
 /// Whether the device also traces forward reflections & proxy lamp shadows in hardware.
 pub fn forward_enabled(d: &w::Device) -> bool {
-    if !enabled(d) {
+    if !enabled(d) || !forward_pays(d.adapter_info().backend, switch()) {
         return false;
     }
     PATHS
@@ -618,6 +635,15 @@ mod tests {
         assert_eq!(parse(Some("fail-pipeline")), Switch::Fail(Step::Pipeline));
         assert_eq!(parse(Some("fail-build")), Switch::Fail(Step::Build));
         assert_eq!(parse(Some("on")), Switch::On);
+        assert_eq!(parse(Some("forward")), Switch::Forward);
+    }
+
+    #[test]
+    fn metal_traces_the_forward_pass_in_hardware_only_when_asked() {
+        assert!(!forward_pays(w::Backend::Metal, Switch::On));
+        assert!(forward_pays(w::Backend::Metal, Switch::Forward));
+        assert!(forward_pays(w::Backend::Vulkan, Switch::On));
+        assert!(forward_pays(w::Backend::Dx12, Switch::On));
     }
 
     #[test]

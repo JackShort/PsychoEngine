@@ -2,7 +2,7 @@
 //!
 //! Modeled on `crates/engine/src/runner/sweep.rs`:
 //! - Reads project, compiled bytecode, and optional cooked portable UI once on the calling thread.
-//! - Fans seeds out across scoped worker threads (1..16 workers) with bounded ticks and memory.
+//! - Fans seeds out across scoped worker threads with bounded memory.
 //! - Produces byte-identical reports regardless of worker count (only `execution` telemetry varies).
 //! - Autonomously exercises declared controls, portable UI transitions, and navigation exploration.
 //! - Detects soft-locks, script faults / tick aborts, dead UI controls, and audio issues.
@@ -25,13 +25,12 @@ use world::{
 
 pub(super) const OP: &str = "qa.playtest";
 const MAX_SEEDS: usize = usize::MAX / 2;
-const MAX_WORKERS: usize = 1024;
+use super::workers::MAX as MAX_WORKERS;
 const INLINE_WORK: u64 = 4 * world::MAX_TICKS as u64;
 const MAX_WORK: u64 = u64::MAX / 2;
 const MAX_JOURNAL: usize = usize::MAX / 2;
 const MAX_LEDGER: usize = usize::MAX / 2;
 const MAX_RUNS: usize = usize::MAX / 2;
-const MEMORY: usize = 64usize << 30;
 const STATE_COPIES: usize = 52;
 const STACK: usize = 8 << 20;
 const MAX_MINIMIZE_REPLAYS: usize = 24;
@@ -404,13 +403,7 @@ impl Prepared {
         })
     }
     fn workers(&self) -> usize {
-        let cores = thread::available_parallelism().map_or(1, |n| n.get());
-        let fit = (MEMORY / self.bytes.max(1)).max(1);
-        let target = self.plan.workers.unwrap_or_else(|| cores.min(fit));
-        target
-            .min(MAX_WORKERS)
-            .min(self.plan.seeds.len())
-            .max(1)
+        super::workers::count(self.plan.workers, self.plan.seeds.len(), self.bytes)
     }
     fn pin(&self) -> Value {
         json!({

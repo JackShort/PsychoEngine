@@ -988,14 +988,16 @@ fn marked(d:vec4f)->bool{
     var vm_best_uv=center_uv;
     // 3x3 neighborhood stats in tone-mapped YCoCg, sub-pixel Lanczos-2 / Blackman-Harris
     // spatial reconstruction for TSR upscaling, and closest-depth velocity dilation.
-    // Every scale filters the stats around the output pixel. Whole input texels
+    // At native scale the stats are filtered around the output pixel. Whole texels
     // would move the clamp in steps as the jitter picks another centre, and
-    // flicker wherever a thin detail enters or leaves the block.
+    // flicker wherever a thin detail enters or leaves the block. While upscaling,
+    // filtering would narrow the clamp until it cuts into swaying grass, which
+    // flickers more than those steps do.
     let exact_rgb=max(vec3f(0.),exact_center.rgb);
-    let c_y=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),current.rgb)));
+    let c_y=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),select(current.rgb,exact_rgb,upscaling))));
     var m1=c_y;var m2=c_y*c_y;
     var lo_y=c_y;var hi_y=c_y;
-    let center_d=current.w;
+    let center_d=select(current.w,exact_w,upscaling);
     var min_d=center_d;var max_d=center_d;
     var best_uv=center_uv;var far_uv=center_uv;
     var cross_x=vec3f(0.);var cross_y=vec3f(0.);
@@ -1055,17 +1057,20 @@ fn marked(d:vec4f)->bool{
                     l2_w+=w_l2;
                 }
             }
-            let s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
+            var s=vec4f(max(vec3f(0.),exact_tap.rgb),sw);
+            if !upscaling{
+                s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
+                if oy==0||ox==0{
+                    if oy==0{cross_x+=s.rgb;}
+                    if ox==0{cross_y+=s.rgb;}
+                    cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
+                }
+            }
             let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
             m1+=sy;m2+=sy*sy;
             lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
             if s.w<min_d{min_d=s.w;best_uv=tap_mv;}
             if s.w>max_d{max_d=s.w;far_uv=tap_mv;}
-            if oy==0||ox==0{
-                if oy==0{cross_x+=s.rgb;}
-                if ox==0{cross_y+=s.rgb;}
-                cross_lo=min(cross_lo,s.rgb);cross_hi=max(cross_hi,s.rgb);
-            }
         }
     }
     let out_w=select(center_d,exact_w,has_vm);
@@ -1173,7 +1178,9 @@ fn marked(d:vec4f)->bool{
     // longer memory than a still view to average the same thin detail.
     let pan_target=select(.94,.95,upscaling);
     let hold_target=mix(.936,.948,upscale_t);
-    let pan=select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
+    // Something that moves by itself is no pan. It would leave copies on what it
+    // passes, and hold on to grass that has swayed away.
+    let pan=(1.-select(0.,smoothstep(.05,.25,own),upscaling))*select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
     // The centre sample changes layer with the jitter along a silhouette, and
     // its depth with it. While the layers slip less than the 3x3 footprint,
@@ -1275,9 +1282,10 @@ fn marked(d:vec4f)->bool{
         k=1.-(1.-max(k,.95-reactive))*landing;
     }
     // Where something moves past something else, one can hold copies of the
-    // other. Forget those sooner. The camera moving past both leaves none.
-    if upscaling&&mismatch>.02&&!vm_case{
-        k*=1.-.08*smoothstep(.05,.25,min(mismatch,max(own,own_motion(far_uv))));
+    // other. Forget those sooner. The camera moving past both leaves none, and
+    // slow movement is left alone, because swaying grass would flicker.
+    if upscaling&&mismatch>.25&&!vm_case{
+        k*=1.-.08*smoothstep(.25,1.,min(mismatch,max(own,own_motion(far_uv))));
     }
     // After a cut, average the frames there are instead of trusting the first.
     k=min(k,1.-f.motion_ctrl.w);

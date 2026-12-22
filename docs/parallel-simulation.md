@@ -36,7 +36,7 @@ return sweep.variants.map(v => [v.name, v.status, v.summary.height.firstMatchTic
 | `from` | each variant's fork tick | First sampled tick. It may precede the fork. |
 | `every` | 1 | Sample cadence in ticks. |
 | `keepInputs` | false | Keep the stored run's commands after the fork tick. |
-| `workers` | one per core | Worker threads, 1 to 1,024. |
+| `workers` | one per core, fewer when memory is short | Worker threads, 1 to 1,024. |
 | `persist` | false | Keep each variant as an experimental run. |
 | `background` | false | Queue the sweep as a job whatever its size. |
 | `requestKey` | required | Reuse it for an identical retry. The first result is returned again. |
@@ -117,11 +117,11 @@ A job is pinned to the base run it was checked against. If that run is stepped, 
 | Worker threads | 1,024, at most one per variant |
 | Finished variants waiting for the collector | one per worker |
 | Simulated ticks per inline sweep | 144000 |
-| Estimated memory of live runs | 64 GiB, only for the default worker count |
+| Estimated memory of live runs | Three quarters of the memory free at the start, only for the default worker count |
 
 The number of variants, simulated ticks, inputs, interventions, samples, events and active runs is not limited, nor is the size of a request, report or stored ledger. A larger sweep than the inline one runs as a job.
 
-A worker holds one run at a time. Its size is estimated as 52 copies of the serialized state, for the checkpoint cache, plus the ledger, and reported as `execution.workerBytes`. Without `workers`, the count is lowered until that estimate times the count fits 64 GiB. An explicit `workers` is not lowered. Neither looks at the memory the computer has, so set `workers` yourself for a large world on a small computer. One worker always runs.
+A worker holds one run at a time. Its size is estimated as 52 copies of the serialized state, for the checkpoint cache, plus the ledger, and reported as `execution.workerBytes`. Without `workers`, the count is lowered until that estimate times the count fits three quarters of the memory that is free when the sweep starts, on Windows, macOS and Linux. If the system does not say how much is free, the engine assumes 2 GiB. An explicit `workers` is never lowered for memory. One worker always runs.
 
 ## Threads and panics
 

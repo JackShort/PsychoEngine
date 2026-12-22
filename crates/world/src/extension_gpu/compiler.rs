@@ -160,26 +160,41 @@ fn check_graphics(m: &naga::Module, pass: &Pass) -> Result<()> {
 
 fn check_program(source: &str, pass: &Pass) -> Result<Checked> {
     let m = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
+    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&m)
         .map_err(|e| e.emit_to_string(source))?;
     if !m.overrides.is_empty() {
         return Err("use params instead of pipeline overrides".into());
     }
     let mut group_bytes = 0;
+    let mut largest = (0, "");
     let mut slots = Set::new();
     let last_binding = pass.bindings.len() + pass.scene_inputs().count();
-    for (_, var) in m.global_variables.iter() {
+    for (handle, var) in m.global_variables.iter() {
         if let Some(b) = &var.binding {
             if b.group != 0 || b.binding as usize > last_binding || !slots.insert(b.binding) {
                 return Err("undeclared or repeated resource binding".into());
             }
         } else if var.space == AddressSpace::WorkGroup {
-            let size = m.types[var.ty].inner.size(m.to_ctx());
-            group_bytes += (size as u64).next_multiple_of(16);
+            // Counted as WebGPU does: what an entry point uses, rounded up.
+            if (0..m.entry_points.len()).all(|e| info.get_entry_point(e)[handle].is_empty()) {
+                continue;
+            }
+            let size = (m.types[var.ty].inner.size(m.to_ctx()) as u64).next_multiple_of(16);
+            group_bytes += size;
+            if size > largest.0 {
+                largest = (size, var.name.as_deref().unwrap_or("unnamed"));
+            }
         } else if var.space != AddressSpace::Private {
             return Err("unexpected global".into());
         }
+    }
+    if group_bytes > WORKGROUP_BYTES {
+        let shader = if pass.shader.is_empty() { &pass.id } else { &pass.shader };
+        return Err(format!(
+            "shader {shader} uses {group_bytes} bytes of workgroup memory. WebGPU guarantees {WORKGROUP_BYTES} on every device. Its largest variable is {} with {} bytes",
+            largest.1, largest.0
+        ));
     }
     if pass.compute() {
         let [e] = &m.entry_points[..] else {

@@ -7,7 +7,7 @@ mod allocation;
 mod geometry;
 use geometry::Geometry;
 
-const MAX_BYTES: usize = 1024 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 1024 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Request {
@@ -88,7 +88,7 @@ impl Request {
         };
         ensure!(
             (1..=MAX_BYTES).contains(&cap),
-            "maxStreamBytes must be 1..25165824"
+            "maxStreamBytes must be 1..{MAX_BYTES}"
         );
         Ok(())
     }

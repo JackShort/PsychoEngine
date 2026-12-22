@@ -240,7 +240,7 @@ The same ranges work in `runtime.capture` alongside a PNG and optional `hdrPoint
 | Per fixed allocation | 32 MiB |
 | Per package | 16 GiB, 17,179,869,184 compute invocations, 2,147,483,648 vertices |
 | Project | 32 GiB, 34,359,738,368 invocations, 4,294,967,296 vertices, 128 passes |
-| Dispatch | 65535 groups per axis, 256 invocations per workgroup, 64 along Z |
+| Dispatch | 65535 groups per axis, 256 invocations per workgroup, 64 along Z, 16 KiB shared memory |
 | Per pass | 24 explicit bindings including at most 8 storage buffers, 16 sampled textures, 4 storage textures |
 | WGSL | 96 KiB source per pass and 2 MiB source across uses per graph. |
 
@@ -253,7 +253,7 @@ x+=values[i];
 // oe:end
 ```
 
-Each iteration has a local `const i:u32`. Repeats may contain barriers if control flow remains uniform. The engine does not limit shared workgroup memory or the size of the expanded code. WebGPU only guarantees 16 KiB of shared memory per workgroup, so a graph that uses more can pass authoring and fail on a player's device. The declared budgets are ceilings, not a promise that a graphics card has that much memory. The checks cannot predict the execution time of a valid draw with heavy overdraw. Profile on the actual device and record the profile, resolution and camera with any result.
+Each iteration has a local `const i:u32`. Repeats may contain barriers if control flow remains uniform. A workgroup can use 16 KiB of shared memory, which is what WebGPU guarantees on every device. A graph cannot ask for a higher device limit. Every `var<workgroup>` that the entry point uses counts, rounded up to 16 bytes, and the error names the shader and the size. The size of the expanded code is not limited. The declared budgets are ceilings, not a promise that a graphics card has that much memory. The checks cannot predict the execution time of a valid draw with heavy overdraw. Profile on the actual device and record the profile, resolution and camera with any result.
 ## Read scene lighting
 
 To **add** world light sources from a simulation guest, use [fixed-tick point emitters](plugin-lights.md). Both authored and admitted guest sources are visible to the queries below.
