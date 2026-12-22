@@ -16,10 +16,10 @@
 //! This does nothing on other systems.
 
 /// Whether the work now under way must run at full speed.
-pub fn needed(scripted: bool, hidden: bool, phase: &str) -> bool {
+pub fn needed(scripted: bool, hidden: bool, loading: bool) -> bool {
     // A script waits on every frame wherever its window is. Loading is worth
     // finishing while the player looks at something else.
-    scripted || !hidden || phase == "loading"
+    scripted || !hidden || loading
 }
 
 #[derive(Default)]
@@ -60,11 +60,10 @@ mod tests {
 
     #[test]
     fn only_a_settled_hidden_game_may_nap() {
-        assert!(needed(false, false, "playing"));
-        assert!(needed(false, true, "loading"));
-        assert!(!needed(false, true, "paused"));
-        assert!(!needed(false, true, "menu"));
-        assert!(needed(true, true, "paused"));
+        assert!(needed(false, false, false));
+        assert!(needed(false, true, true));
+        assert!(!needed(false, true, false));
+        assert!(needed(true, true, false));
     }
     #[cfg(target_os = "macos")]
     #[test]

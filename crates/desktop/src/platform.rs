@@ -1427,6 +1427,12 @@ impl Platform {
         for op in std::mem::take(&mut self.ops) {
             self.run(op);
         }
+        if self.ready && self.hidden {
+            let before = self.runtime.game.tick();
+            if let Err(reason) = self.runtime.load_unseen() {
+                self.recover(reason, before)?;
+            }
+        }
         if !self.ready || self.hidden {
             return Ok(false);
         }
@@ -1493,21 +1499,7 @@ impl Platform {
         let out = match self.runtime.frame(size, args) {
             Ok(out) => out,
             Err(reason) => {
-                let tick = self.tick;
-                sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
-                self.cursor.release();
-                // The lost frame's tick may have committed and delivered its records.
-                if self.runtime.game.tick() > before {
-                    self.input.menu.clear();
-                }
-                self.reset_input();
-                if !self.runtime.recover(&reason) {
-                    return Err(reason);
-                }
-                sample(&mut self.recoveries, json!({"event":"recovered","tick":tick,"frame":self.sequence}), 8);
-                self.reset_presentation(Some(0));
-                self.cut = true;
-                self.previous = 0.;
+                self.recover(reason, before)?;
                 return Ok(false);
             }
         };
@@ -1530,6 +1522,25 @@ impl Platform {
         };
         self.presented_frame(out, sent, time);
         Ok(true)
+    }
+    /// Reconnect after a lost device. `before` is the tick the step began at.
+    fn recover(&mut self, reason: String, before: u32) -> Res<()> {
+        let tick = self.tick;
+        sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
+        self.cursor.release();
+        // The lost frame's tick may have committed and delivered its records.
+        if self.runtime.game.tick() > before {
+            self.input.menu.clear();
+        }
+        self.reset_input();
+        if !self.runtime.recover(&reason) {
+            return Err(reason);
+        }
+        sample(&mut self.recoveries, json!({"event":"recovered","tick":tick,"frame":self.sequence}), 8);
+        self.reset_presentation(Some(0));
+        self.cut = true;
+        self.previous = 0.;
+        Ok(())
     }
     fn presented_frame(&mut self, out: FrameOut, sent: Sent, time: f64) {
         let FrameOut { tick, frame, alpha, interface, camera_arm, views, .. } = out;

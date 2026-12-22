@@ -496,6 +496,11 @@ impl Journey {
         }
         self.sound.output.pump();
         if self.hidden {
+            if let Err(reason) = self.runtime.load_unseen()
+                && !self.runtime.recover(&reason)
+            {
+                return Err(reason);
+            }
             return Ok(false);
         }
         let dt = if self.stamp != 0. { (time - self.stamp) / 1000. } else { 0. };

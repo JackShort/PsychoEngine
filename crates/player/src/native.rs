@@ -239,6 +239,12 @@ impl Renderer {
     pub fn pump(&self) {
         let _ = self.device.poll(w::PollType::Poll);
     }
+    /// Hand uploads to the GPU when no frame will, so that their staging
+    /// memory is released.
+    pub fn flush(&self) {
+        self.queue.submit([]);
+        self.pump();
+    }
     pub fn background_slice(&mut self, data: &crate::shared::Packet, offset: u32) -> JsResult<u32> {
         self.background_rows(data, offset)
     }

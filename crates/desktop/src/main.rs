@@ -785,16 +785,15 @@ impl ApplicationHandler for Host {
     }
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
         if let Some(live) = &mut self.live {
-            if live.occluded {
-                // Nothing presents while hidden. Do not spin.
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            } else if live.shell.runtime().opening() {
+            let loading = live.shell.runtime().loading();
+            if live.shell.runtime().opening() || live.occluded && loading {
                 // Leave this core to the shader compiler between frames.
                 std::thread::sleep(std::time::Duration::from_millis(4));
+            } else if live.occluded {
+                // Nothing presents while hidden. Do not spin.
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            // A journey is in its menu while the pipelines still compile.
-            let phase = if live.shell.runtime().opening() { "loading" } else { live.shell.state().0 };
-            self.awake.set(awake::needed(self.script.is_some(), live.occluded, phase));
+            self.awake.set(awake::needed(self.script.is_some(), live.occluded, loading));
             live.window.request_redraw();
             live.shell.runtime().times.idle(Instant::now());
         }

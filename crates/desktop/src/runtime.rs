@@ -2147,6 +2147,29 @@ impl Runtime {
     pub fn opening(&self) -> bool {
         self.opening.is_some()
     }
+    /// Whether the game cannot be played yet: its pipelines are compiling or
+    /// its menu waits for materials.
+    pub fn loading(&self) -> bool {
+        self.opening() || self.startup.as_ref().is_some_and(Startup::waiting)
+    }
+    /// Carry on with that while nothing can be drawn. The deadline for the
+    /// materials still counts from the first frame that somebody could see.
+    pub fn load_unseen(&mut self) -> Res<()> {
+        if self.suspended {
+            return Ok(());
+        }
+        if self.opening.as_ref().is_some_and(|o| o.ready()) {
+            self.complete(None)?;
+        }
+        if self.view.is_some() && self.startup.as_ref().is_some_and(Startup::waiting) {
+            self.stream();
+            if let (Some(startup), Some(View::Spatial(r))) = (&mut self.startup, &self.view) {
+                startup.update(&r.resident_materials());
+                r.flush();
+            }
+        }
+        Ok(())
+    }
     /// Draw the loading screen while the pipelines compile, then create the
     /// renderer. Returns whether there is one.
     fn open_frame(&mut self, size: Size, interface: Option<&Value>) -> Res<bool> {
@@ -3025,6 +3048,7 @@ impl Runtime {
         let frame = view.frame_number();
         self.times.draw(start, Instant::now(), view.take_handoff(), matches!(drawn, Ok(true)).then_some(frame));
         if !drawn? {
+            self.load_unseen()?;
             return Ok(None);
         }
         if let (Some(feed), Some(renderer)) = (&mut self.cells, view.spatial()) {
