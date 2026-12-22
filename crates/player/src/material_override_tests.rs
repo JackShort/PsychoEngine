@@ -491,7 +491,7 @@ impl GpuHarness {
                     ..Default::default()
                 })
             };
-            let mut layers = [[0.0f32; 4]; 128];
+            let mut layers = [[0.0f32; 4]; art::material::MAX_LAYERS];
             // Layer 0 loaded: x > 0 (loaded), y = min mip 0, z = flags 0, w = edge.
             layers[0] = [1.0, 0.0, 0.0, edge as f32];
             (
@@ -503,7 +503,7 @@ impl GpuHarness {
             (
                 make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&white)),
                 make_tex(w::TextureFormat::Rgba8Unorm, 2, Some(&[128, 128, 255, 255])),
-                empty(&d, "surfaces", B::UNIFORM, 128 * 16),
+                empty(&d, "surfaces", B::UNIFORM, art::material::MAX_LAYERS * 16),
             )
         };
 

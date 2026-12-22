@@ -1899,7 +1899,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
     let nodes_buf = storage_zero(256);
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-    let surfaces_buf = uniform_zero(128 * 16);
+    let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
     let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
     let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
@@ -2422,7 +2422,7 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
 
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-    let mut surfaces_data = [[0f32; 4]; 128];
+    let mut surfaces_data = [[0f32; 4]; art::material::MAX_LAYERS];
     for slot in 0..3 {
         surfaces_data[slot] = [1.0, 0.0, 0.0, 1.0];
     }
@@ -2794,7 +2794,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     let nodes_buf = storage_zero(256);
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-    let surfaces_buf = uniform_zero(128 * 16);
+    let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
     let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
     let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
@@ -3013,6 +3013,23 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     let blue_rm = render_with_decals(&dec_big, 15);
     assert!(blue_base[0] < 0.05 && blue_base[1] < 0.05 && blue_base[2] > 0.95, "decal index 300 (>256) failed: {blue_base:?}");
     assert!((blue_rm[0] - 0.35).abs() < 0.02, "decal index 300 roughness failed: {blue_rm:?}");
+}
+
+#[test]
+fn surface_tables_and_camera_slots_match_packed_ids() {
+    use crate::materials::{link, link_rtt, link_virtual};
+    let main = include_str!("shaders/main.wgsl");
+    let gather = include_str!("shaders/virtual_gather.wgsl");
+    for src in [main, gather] {
+        assert!(src.contains(&format!("const MATERIAL_COUNT={}u;", material::MAX_LAYERS)));
+    }
+    assert!(main.contains(&format!("const RTT_END=RTT_FIRST+{}u;", world::MAX_RENDER_TARGETS)));
+    let full = link_rtt(link_virtual(link(main.to_owned(), true), true), true);
+    for (name, code) in [("surface tables", crate::gpu::shader_source::link(&full, true)), ("virtual gather", gather.to_owned())] {
+        let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&code)));
+        let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+        validator.validate(&module).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&code)));
+    }
 }
 
 #[test]

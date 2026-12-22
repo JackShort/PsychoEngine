@@ -360,7 +360,7 @@ impl SubstrateGpu {
         let mat_rgb = mk_mat_arr(false);
         let mat_orm = mk_mat_arr(true);
 
-        let mut surfaces_data = [[0.0f32; 4]; 128];
+        let mut surfaces_data = [[0.0f32; 4]; art::material::MAX_LAYERS];
         for slot in 0..layers.len() {
             surfaces_data[slot] = [edge as f32, 0.0, 0.0, edge as f32];
         }

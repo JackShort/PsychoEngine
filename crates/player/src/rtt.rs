@@ -1768,7 +1768,7 @@ mod tests {
         let nodes_buf = empty(&d, "nodes", B::STORAGE, 256);
         let joints_buf = upload(&d, "joints", B::STORAGE, &[TestJoint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
         let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-        let surfaces_buf = empty(&d, "surfaces", B::UNIFORM, 128 * 16);
+        let surfaces_buf = empty(&d, "surfaces", B::UNIFORM, art::material::MAX_LAYERS * 16);
         let lamp_book_buf = empty(&d, "lamp book", B::UNIFORM, 192 * 16 + 512 * 80);
         let lamp_tables_buf = empty(&d, "lamp tables", B::UNIFORM, 576 * 16 + 8 * 16);
 

@@ -74,20 +74,6 @@ mod live_shader_tests {
     }
 
     #[test]
-    fn surface_tables_and_camera_slots_match_packed_ids() {
-        use crate::materials::{link as detail, link_rtt, link_virtual};
-        let main = include_str!("shaders/main.wgsl");
-        let gather = include_str!("shaders/virtual_gather.wgsl");
-        for src in [main, gather] {
-            assert!(src.contains(&format!("const MATERIAL_COUNT={}u;", art::material::MAX_LAYERS)));
-        }
-        assert!(main.contains(&format!("const RTT_END=RTT_FIRST+{}u;", world::MAX_RENDER_TARGETS)));
-        let full = link_rtt(link_virtual(detail(main.to_owned(), true), true), true);
-        validate_wgsl("surface tables", &link(&full, true));
-        validate_wgsl("virtual gather", gather);
-    }
-
-    #[test]
     fn live_diagnostic_shaders_parse_and_validate() {
         let present = include_str!("shaders/diagnostic_live_present.wgsl");
         validate_wgsl("diagnostic_live_present.wgsl", present);
