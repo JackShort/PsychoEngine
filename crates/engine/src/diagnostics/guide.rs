@@ -71,6 +71,7 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 "gi":{"type":"integer","minimum":0,"maximum":2},"rays":{"type":"integer","minimum":0,"maximum":192},
                 "clusterError":{"type":"number","minimum":0,"maximum":1000000,"description":"Override the static geometry error target in pixels. Zero requests leaves."},
                 "clusterDepth":{"type":"boolean","description":"Use conservative depth rejection for static clusters. Defaults off for object isolation."},
+                "shadowCacheMiB":{"type":"integer","minimum":0,"maximum":2048,"description":"Override sun shadow static cache budget in MiB. Zero forces full redraws."},
                 "lights":{"type":"array","maxItems":64,"items":{"type":"object","required":["pos_radius","color_watts"],
                     "properties":{"pos_radius":vector(4),"color_watts":vector(4)}}}
             });
@@ -85,6 +86,18 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 "ceiling":{"type":"number"},"budget":{"type":"integer","minimum":1,"maximum":65536},
                 "radius":{"type":"number","minimum":0,"maximum":5},"path":{"type":"array","items":vector(2),"minItems":2,"maxItems":2}});
             p["xray"]["description"] = json!("Draw hidden edges and strokes at full intensity.");
+            p["shadowHighlight"] = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Filter world-space AABB bounds drawn by the shadowCasters overlay to a matching rowId or (cascade, asset, lod, bucket).",
+                "properties": {
+                    "rowId": {"type": "string", "maxLength": 256},
+                    "cascade": {"type": "string", "enum": ["near", "far", "distant0", "distant1", "detail"]},
+                    "asset": {"type": "string", "maxLength": 256},
+                    "lod": {"type": "string", "enum": ["fine", "coarse", "foundation", "static"]},
+                    "bucket": {"type": "string", "enum": ["static", "dynamic"]}
+                }
+            });
             for (key, default) in [("width", 640), ("height", 360)] {
                 p[key] = json!({"type":"integer","minimum":64,"maximum":2048,"default":default})
             }
@@ -124,6 +137,8 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 "clusters",
                 "pages",
                 "visuals",
+                "shadowCascades",
+                "shadowCasters",
                 "coverage",
                 "materials",
                 "assets",

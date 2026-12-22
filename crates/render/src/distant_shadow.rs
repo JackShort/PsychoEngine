@@ -5,7 +5,7 @@ use super::*;
 use crate::shadow_cache::{Budget, Policy};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
-    DynamicKey, Frustum, LAYERS, Plan, StaticKey,
+    DynamicKey, Frustum, LAYERS, Plan, RefreshInput, RefreshReason, StaticKey,
 };
 use wgpu as w;
 
@@ -26,7 +26,19 @@ pub(crate) struct ShadowState {
     pub static_counts: [u32; CASCADES],
     pub dynamic_hashes: [u64; CASCADES],
     pub dynamic_counts: [u32; CASCADES],
+    pub wind_hashes: [u64; CASCADES],
+    pub non_wind_dynamic_hashes: [u64; CASCADES],
     pub wind: bool,
+}
+
+/// Per-frame sun cascade frustums plus snapped geometry metadata used to
+/// explain whether a refresh followed camera movement vs sun movement.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FrustumPlan {
+    pub frustums: [Frustum; CASCADES],
+    pub centers: [[u32; 3]; CASCADES],
+    pub widths: [u32; CASCADES],
+    pub cadence_due: [bool; CASCADES],
 }
 
 pub(super) struct Distant {
@@ -43,6 +55,8 @@ pub(super) struct Distant {
     pub due: [bool; LAYERS],
     /// Per-cascade action for all 5 sun cascades (0=near, 1=far, 2..3=distant, 4=detail).
     pub actions: [Action; CASCADES],
+    /// Explicit refresh/skip explanations for all 5 sun cascades.
+    pub reasons: [Vec<RefreshReason>; CASCADES],
     caches: [CascadeCache; CASCADES],
     pub scene_gen: u64,
     pub has_dynamic: [bool; CASCADES],
@@ -98,6 +112,7 @@ impl Distant {
             valid: [false; LAYERS],
             due: [false; LAYERS],
             actions: [Action::Skip; CASCADES],
+            reasons: std::array::from_fn(|_| vec![RefreshReason::ColdStart]),
             caches: [CascadeCache::default(); CASCADES],
             scene_gen: 0,
             has_dynamic: [false; CASCADES],
@@ -186,33 +201,47 @@ impl Distant {
         plan: Plan,
         near_clip: Mat4,
         far_clip: Mat4,
+        near_width: f32,
         center: Vec3,
         detail: Vec3,
         sun: Vec3,
         frame: u32,
         fresh: bool,
         skip: bool,
-    ) -> [Frustum; CASCADES] {
-        let mut out = [Frustum::default(); CASCADES];
+    ) -> FrustumPlan {
+        let mut out = FrustumPlan::default();
         if skip {
             return out;
         }
-        out[0] = Frustum::from_clip(near_clip);
-        out[1] = Frustum::from_clip(far_clip);
+        let center_bits = center.to_array().map(f32::to_bits);
+        let detail_bits = detail.to_array().map(f32::to_bits);
+        out.frustums[0] = Frustum::from_clip(near_clip);
+        out.centers[0] = center_bits;
+        out.widths[0] = near_width.to_bits();
+        out.frustums[1] = Frustum::from_clip(far_clip);
+        out.centers[1] = center_bits;
+        out.widths[1] = 148f32.to_bits();
         let side = self.image.width;
         for layer in 0..plan.distant {
+            let cadence_turn = plan.due(layer, frame, false);
             let active = fresh
                 || !self.valid[layer]
                 || self.caches[2 + layer].needs_immediate_recenter(self.scene_gen, sun)
-                || plan.due(layer, frame, false);
+                || cadence_turn;
             if active {
                 let width = Plan::width(layer);
                 let clip = cascades::matrix(center, sun, width, side, cascades::reach(width));
-                out[2 + layer] = Frustum::from_clip(clip);
+                out.frustums[2 + layer] = Frustum::from_clip(clip);
+                out.centers[2 + layer] = center_bits;
+                out.widths[2 + layer] = width.to_bits();
+                out.cadence_due[2 + layer] = cadence_turn;
             }
         }
         if plan.detail {
-            out[DETAIL_CASCADE] = Frustum::from_clip(cascades::matrix(detail, sun, DETAIL_WIDTH, side, 118.));
+            out.frustums[DETAIL_CASCADE] =
+                Frustum::from_clip(cascades::matrix(detail, sun, DETAIL_WIDTH, side, 118.));
+            out.centers[DETAIL_CASCADE] = detail_bits;
+            out.widths[DETAIL_CASCADE] = DETAIL_WIDTH.to_bits();
         }
         out
     }
@@ -227,16 +256,19 @@ impl Distant {
         f: &mut Frame,
         budget: Budget,
         plan: Plan,
-        frustums: &[Frustum; CASCADES],
+        fp: &FrustumPlan,
         sun: Vec3,
         state: &ShadowState,
-        fresh: bool,
+        cut_or_reset: bool,
         offline: bool,
         skip: bool,
     ) {
+        let frustums = &fp.frustums;
+        let fresh = cut_or_reset || offline;
         self.plan = plan;
         self.due = [false; LAYERS];
         self.actions = [Action::Skip; CASCADES];
+        self.reasons = std::array::from_fn(|_| Vec::new());
         self.frames = self.frames.saturating_add(1);
         self.last_skip = skip;
         self.has_dynamic = std::array::from_fn(|k| state.dynamic_counts[k] > 0);
@@ -254,27 +286,58 @@ impl Distant {
         // Held distant layers retain their live state between scheduled turns.
         let mut trial = self.caches;
         let mut want = [false; CASCADES];
-        if !skip {
-            for k in 0..CASCADES {
-                if !active[k] || !frustums[k].active {
-                    continue;
-                }
-                let sk = StaticKey::new(
-                    frustums[k].clip, sun, self.scene_gen, state.static_hashes[k], state.static_counts[k],
-                );
-                let dk = DynamicKey { hash: state.dynamic_hashes[k], count: state.dynamic_counts[k] };
-                let force = fresh || (k >= 2 && !self.valid[k - 2]);
-                let action = trial[k].decide(sk, dk, force, !offline);
-                want[k] = matches!(action, Action::BuildStaticAndCompose | Action::ComposeOverStatic);
-                self.actions[k] = action;
-                if k >= 2 {
-                    self.clip[k - 2] = frustums[k].clip;
-                    self.valid[k - 2] = true;
-                    self.due[k - 2] = action != Action::Skip;
-                }
+        for k in 0..CASCADES {
+            if skip {
+                self.reasons[k].push(RefreshReason::SkipMaps);
+                continue;
+            }
+            if !active[k] {
+                self.reasons[k].push(RefreshReason::Disabled);
+                continue;
+            }
+            if !frustums[k].active {
+                self.reasons[k].push(RefreshReason::CadenceHold);
+                continue;
+            }
+            let sk = StaticKey::new(
+                frustums[k].clip,
+                sun,
+                self.scene_gen,
+                state.static_hashes[k],
+                state.static_counts[k],
+            );
+            let dk = DynamicKey {
+                hash: state.dynamic_hashes[k],
+                count: state.dynamic_counts[k],
+            };
+            let force = fresh || (k >= 2 && !self.valid[k - 2]);
+            let decision = trial[k].decide_explained(RefreshInput {
+                static_key: sk,
+                dynamic_key: dk,
+                center_bits: fp.centers[k],
+                width_bits: fp.widths[k],
+                wind_hash: state.wind_hashes[k],
+                non_wind_hash: state.non_wind_dynamic_hashes[k],
+                force_full: force,
+                cut_or_reset,
+                offline,
+                allow_static_cache: !offline,
+                cadence_due: fp.cadence_due[k],
+            });
+            want[k] = matches!(
+                decision.action,
+                Action::BuildStaticAndCompose | Action::ComposeOverStatic
+            );
+            self.actions[k] = decision.action;
+            self.reasons[k] = decision.reasons;
+            if k >= 2 {
+                self.clip[k - 2] = frustums[k].clip;
+                self.valid[k - 2] = true;
+                self.due[k - 2] = decision.action != Action::Skip;
             }
         }
 
+        let prev_owners = self.policy.owners();
         let keep = self.policy.assign(budget, active.map(|on| on && !offline && !skip), want);
         // Evict before allocating. Transfer identical depth textures directly
         // between cascades so priority changes never transiently grow the pool.
@@ -290,6 +353,10 @@ impl Distant {
                 if want[k] {
                     // Both Full and Compose leave exactly the same live keys.
                     self.actions[k] = Action::Full;
+                    if prev_owners[k] {
+                        self.reasons[k].push(RefreshReason::BudgetEvicted);
+                    }
+                    self.reasons[k].push(RefreshReason::BudgetMiss);
                 }
             }
         }
@@ -448,6 +515,12 @@ impl Distant {
         report["refresh"] = self.refresh_report();
         report["cachedLayers"] = json!((0..self.plan.distant).filter(|&l| self.valid[l] && !self.due[l]).collect::<Vec<_>>());
         report["actions"] = json!(self.actions.map(Action::name));
+        report["reasons"] = json!(
+            self.reasons
+                .iter()
+                .map(|r| r.iter().map(|reason| reason.as_str()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
         if self.plan.detail {
             report["detail"]["drawn"] = json!(self.due[DETAIL]);
             report["detail"]["cached"] = json!(self.valid[DETAIL] && !self.due[DETAIL]);

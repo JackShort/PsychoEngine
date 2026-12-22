@@ -124,6 +124,7 @@ pub(super) struct ProfileSnapshot {
     /// Wasm extensions keyed by extension name.
     pub extensions: BTreeMap<String, ExtensionMetrics>,
     pub hints: ProjectHints,
+    pub shadow_attribution: Option<Value>,
     pub fault: Option<Value>,
 }
 
@@ -589,7 +590,16 @@ pub(super) fn load_from_profile_measure(id: &str, doc: &Value) -> Result<Profile
         }
     }
 
-    Ok(snap)
+        if let Some(attr) = doc
+            .get("sunShadowAttribution")
+            .or_else(|| doc.pointer("/frame/sunShadowAttribution"))
+            .or_else(|| doc.pointer("/shadows"))
+            .filter(|v| v.is_object() && v["cascades"].is_array())
+        {
+            snap.shadow_attribution = Some(attr.clone());
+        }
+
+        Ok(snap)
 }
 
 pub(super) fn load_from_chrome_trace(id: &str, doc: &Value) -> Result<ProfileSnapshot> {
@@ -747,7 +757,16 @@ pub(super) fn load_from_chrome_trace(id: &str, doc: &Value) -> Result<ProfileSna
         }
     }
 
-    Ok(snap)
+        if let Some(attr) = doc
+            .get("sunShadowAttribution")
+            .or_else(|| doc.pointer("/frame/sunShadowAttribution"))
+            .or_else(|| doc.pointer("/shadows"))
+            .filter(|v| v.is_object() && v["cascades"].is_array())
+        {
+            snap.shadow_attribution = Some(attr.clone());
+        }
+
+        Ok(snap)
 }
 
 fn load_from_evidence(db: &Db, id: &str) -> Result<ProfileSnapshot> {
@@ -1616,7 +1635,7 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
             0.0
         };
         let norm_ms = gpu_frame_mean * norm_share;
-        let evidence = if gpu_overlapped {
+        let mut evidence = if gpu_overlapped {
             json!({
                 "samples": stats.count,
                 "overlapped": true,
@@ -1634,6 +1653,67 @@ pub(super) fn analyze(snap: &ProfileSnapshot, budget_override: Option<f64>, top:
                 "overlapNote": "GPU passes may overlap on device"
             })
         };
+        let mut rem = rem;
+        if let Some(cascade_name) = match pass.as_str() {
+            "gpu.shadowNear" => Some("near"),
+            "gpu.shadowFar" => Some("far"),
+            _ => None,
+        } && let Some(attr) = &snap.shadow_attribution
+            && let Some(cascade) = attr["cascades"]
+                .as_array()
+                .and_then(|list| list.iter().find(|c| c["name"] == cascade_name))
+        {
+            let top_rows: Vec<Value> = cascade["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .map(|r| {
+                    json!({
+                        "rowId": r["rowId"],
+                        "source": r["source"],
+                        "asset": r["asset"],
+                        "lod": r["lod"],
+                        "bucket": r["bucket"],
+                        "instanceCount": r["instanceCount"],
+                        "submittedTriangles": r["submittedTriangles"],
+                        "cascadeShare": r["cascadeShare"],
+                        "reasons": r["reasons"],
+                    })
+                })
+                .collect();
+            evidence["shadowAttribution"] = json!({
+                "cascade": cascade_name,
+                "action": cascade["action"],
+                "refreshReasons": cascade["refreshReasons"],
+                "submittedTriangles": cascade["submittedTriangles"],
+                "staticTriangles": cascade["staticTriangles"],
+                "dynamicTriangles": cascade["dynamicTriangles"],
+                "reconciles": attr["reconciliation"]["reconciles"],
+                "metricNote": "Submitted shadow geometry counts only; whole-pass gpuMs does not attribute GPU time per object.",
+                "topCasters": top_rows,
+            });
+            if let Some(first) = top_rows.first() {
+                let asset = first["asset"].as_str().unwrap_or("unknown");
+                let lod = first["lod"].as_str().unwrap_or("unknown");
+                let bucket = first["bucket"].as_str().unwrap_or("unknown");
+                let tris = first["submittedTriangles"].as_u64().unwrap_or(0);
+                let reasons_str = cascade["refreshReasons"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|| "unknown".into());
+                if let Some(item) = rem.first_mut() {
+                    item["detail"] = json!(format!(
+                        "Top submitted caster in '{cascade_name}' cascade ({reasons_str}): '{asset}' ({lod}, {bucket}, {tris} submitted triangles; geometry count, not per-object GPU time). Inspect with view.diagnose overlays:['shadowCasters'] or Studio Sun cache."
+                    ));
+                }
+            }
+        }
         candidates.insert(
             pass.clone(),
             Candidate {
@@ -2036,4 +2116,62 @@ pub(crate) fn dispatch(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod shadow_triage_tests {
+    use super::*;
+
+    #[test]
+    fn shadow_attribution_enriches_gpu_shadow_bottleneck() {
+        let doc = json!({
+            "profile": "standard",
+            "quantiles": {
+                "gpu": {"n": 10, "p50": 8.0, "p95": 9.0, "max": 10.0, "mean": 8.2},
+                "shadowNear": {"n": 10, "p50": 4.2, "p95": 4.8, "max": 5.1, "mean": 4.3},
+                "forward": {"n": 10, "p50": 2.0, "p95": 2.2, "max": 2.4, "mean": 2.1}
+            },
+            "sunShadowAttribution": {
+                "frame": 42,
+                "tick": 120,
+                "reconciliation": {"reconciles": true},
+                "cascades": [{
+                    "name": "near",
+                    "action": "full",
+                    "refreshReasons": ["cameraMoved"],
+                    "submittedTriangles": 44000000,
+                    "staticTriangles": 43500000,
+                    "dynamicTriangles": 500000,
+                    "rows": [{
+                        "rowId": "near:visual:pine_cluster:fine:static",
+                        "source": "visual",
+                        "asset": "pine_cluster",
+                        "lod": "fine",
+                        "bucket": "static",
+                        "instanceCount": 240,
+                        "submittedTriangles": 38000000,
+                        "cascadeShare": 0.8636,
+                        "reasons": ["staticFullRedraw"]
+                    }]
+                }]
+            }
+        });
+        let snap = load_from_profile_measure("ev_shadow", &doc).unwrap();
+        let analysis = analyze(&snap, Some(16.66), 8);
+        let bn = analysis.report["bottlenecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == "gpu.shadowNear")
+            .expect("gpu.shadowNear bottleneck");
+        let sa = &bn["evidence"]["shadowAttribution"];
+        assert_eq!(sa["cascade"], "near");
+        assert_eq!(sa["reconciles"], true);
+        assert_eq!(sa["topCasters"][0]["asset"], "pine_cluster");
+        assert_eq!(sa["topCasters"][0]["submittedTriangles"], 38000000);
+        let detail = bn["remediation"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("pine_cluster"));
+        assert!(detail.contains("cameraMoved"));
+        assert!(detail.contains("not per-object GPU time"));
+    }
 }

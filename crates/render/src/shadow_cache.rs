@@ -90,6 +90,9 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub fn owners(&self) -> Mask {
+        self.owners
+    }
     /// Decide all ownership before recording any draws. A dormant backup may
     /// stay while there is space, but can never trigger an allocation.
     pub fn assign(&mut self, budget: Budget, enabled: Mask, want: Mask) -> Mask {

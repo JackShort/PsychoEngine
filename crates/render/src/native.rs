@@ -998,4 +998,572 @@ mod headless_tests {
         assert_eq!((resized.width, resized.height), (128, 80));
         assert_eq!(resized.rgba.len(), 128 * 80 * 4);
     }
+
+    fn push_quads(
+        stream: &mut art::visual::Stream,
+        quads: usize,
+        x0: f32,
+        y0: f32,
+        z0: f32,
+        w: f32,
+        h: f32,
+    ) -> usize {
+        let first = stream.indices.len();
+        for q in 0..quads {
+            let dz = q as f32 * 0.05;
+            let v0 = stream.vertices.len() as u32;
+            stream.vertices.extend([
+                art::visual::ModelVertex::new(vec3(x0, y0, z0 + dz), Vec3::Z, vec2(0.0, 0.0)),
+                art::visual::ModelVertex::new(vec3(x0 + w, y0, z0 + dz), Vec3::Z, vec2(1.0, 0.0)),
+                art::visual::ModelVertex::new(vec3(x0 + w, y0 + h, z0 + dz), Vec3::Z, vec2(1.0, 1.0)),
+                art::visual::ModelVertex::new(vec3(x0, y0 + h, z0 + dz), Vec3::Z, vec2(0.0, 1.0)),
+            ]);
+            stream
+                .indices
+                .extend([v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3]);
+        }
+        first
+    }
+
+    fn er97_test_scene() -> (Game, String, Vec<u8>) {
+        let mut stream = art::visual::Stream::default();
+
+        // 1. Stationary tree: 2 pieces (6 quads = 12 tris, 8 quads = 16 tris => 28 tris total, 1 instance)
+        let t_first_a = push_quads(&mut stream, 6, -2.0, 0.0, 0.0, 1.2, 2.5);
+        let mut tree_a = art::visual::Piece::measure(&stream, t_first_a).unwrap();
+        tree_a.material = art::visual::Finish {
+            color: [0.25, 0.45, 0.2, 1.0],
+            roughness: 0.7,
+            ..Default::default()
+        };
+        let t_first_b = push_quads(&mut stream, 8, -2.2, 2.0, -0.2, 1.6, 1.8);
+        let mut tree_b = art::visual::Piece::measure(&stream, t_first_b).unwrap();
+        tree_b.material = art::visual::Finish {
+            color: [0.18, 0.52, 0.16, 1.0],
+            roughness: 0.8,
+            ..Default::default()
+        };
+
+        // 2. Wind-blown leaves: 1 piece (5 quads = 10 tris) with wind enabled
+        let l_first = push_quads(&mut stream, 5, 0.0, 0.2, 0.0, 1.2, 1.8);
+        let mut leaves = art::visual::Piece::measure(&stream, l_first).unwrap();
+        leaves.material = art::visual::Finish {
+            color: [0.22, 0.65, 0.24, 1.0],
+            roughness: 0.7,
+            wind: Some(art::visual::wind::Wind::default()),
+            ..Default::default()
+        };
+
+        // 3. Moving door: 1 piece (2 quads = 4 tris), driven by Psychoscript
+        let d_first = push_quads(&mut stream, 2, -0.5, 0.0, 0.0, 1.0, 2.2);
+        let mut door = art::visual::Piece::measure(&stream, d_first).unwrap();
+        door.material = art::visual::Finish {
+            color: [0.55, 0.35, 0.2, 1.0],
+            roughness: 0.6,
+            ..Default::default()
+        };
+
+        // 4. Static terrain shadow mesh cluster (3 quads = 6 tris)
+        let mut ground = art::Mesh::default();
+        for q in 0..3 {
+            let x = -4.0 + q as f32 * 3.0;
+            let base = ground.verts.len() as u32;
+            let mk_v = |pos: [f32; 3]| art::Vertex {
+                pos,
+                normal: [0, 127, 0, 0],
+                color: [120, 130, 110, 255],
+                finish: [200, 0, 0, 0],
+                uv: [0, 0],
+                tag: 1000,
+            };
+            ground.verts.extend([
+                mk_v([x, 0.0, -2.0]),
+                mk_v([x + 2.5, 0.0, -2.0]),
+                mk_v([x + 2.5, 0.0, 2.0]),
+                mk_v([x, 0.0, 2.0]),
+            ]);
+            ground.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+
+        let mut geo = art::scene::Geometry {
+            visuals: stream,
+            ..Default::default()
+        };
+        geo.add(&ground, 1000, 0, art::scene::CAST, 0);
+        let (page, base) = geo.encode(0, "base.bin", 0);
+
+        let mut manifest = Manifest {
+            version: 1,
+            ..Default::default()
+        };
+        manifest.pages.push(page);
+        manifest.visuals.models.push(art::visual::Model {
+            source: "stationary_tree".into(),
+            pieces: vec![tree_a, tree_b],
+            ..Default::default()
+        });
+        manifest.visuals.models.push(art::visual::Model {
+            source: "wind_leaves".into(),
+            pieces: vec![leaves],
+            ..Default::default()
+        });
+        manifest.visuals.models.push(art::visual::Model {
+            source: "moving_door".into(),
+            pieces: vec![door],
+            ..Default::default()
+        });
+        manifest.visuals.slots.extend([0, 1, 2]);
+        manifest.labels.insert(1000, "terrain".into());
+        manifest.labels.insert(2000, "camera".into());
+        manifest.labels.insert(2001, "stationary_tree".into());
+        manifest.labels.insert(2002, "wind_leaves".into());
+        manifest.labels.insert(2003, "moving_door".into());
+
+        let mut project = world::fixtures::example();
+        project.game.requirements.clear();
+        project.kits.clear();
+        project.game.terrain = Some(world::Terrain::default());
+        project.game.play = Some(world::Play::default());
+        project.game.environment.wind = 0.0;
+        for asset in ["stationary_tree", "wind_leaves", "moving_door"] {
+            project.assets.insert(
+                asset.into(),
+                serde_json::from_value(json!({
+                    "format": "model",
+                    "digest": format!("dg_{asset}"),
+                    "source": format!("{asset}.glb"),
+                    "license": "fixture"
+                }))
+                .unwrap(),
+            );
+        }
+        project.scene = serde_json::from_value(json!({
+            "schema": 1,
+            "scene": project.game.scene,
+            "entities": [
+                {"id": "camera", "name": "Camera", "components": {
+                    "Transform": {"translation": [0, 3, 8]},
+                    "Camera": {"target": [0, 1, 0], "fov": 50}
+                }},
+                {"id": "stationary_tree", "name": "Stationary Tree", "components": {
+                    "Transform": {"translation": [0, 0, 0]},
+                    "Visual": {"kind": "model", "asset": "stationary_tree"}
+                }},
+                {"id": "wind_leaves", "name": "Wind Leaves", "components": {
+                    "Transform": {"translation": [0, 0, 0]},
+                    "Visual": {"kind": "model", "asset": "wind_leaves"}
+                }},
+                {"id": "moving_door", "name": "Moving Door", "components": {
+                    "Transform": {"translation": [2.0, 0, 0]},
+                    "Driver": {},
+                    "Visual": {"kind": "model", "asset": "moving_door"}
+                }}
+            ]
+        }))
+        .unwrap();
+        let src = "return {step(f){let x=f.tick<2?2.0:(f.tick<=6?2.0+(f.tick-1)*0.4:4.0);return {state:{t:f.tick},actors:{moving_door:{translation:[x,0,0]}}}}}";
+        project.scripts.insert(project.game.rules.clone(), src.into());
+        let code = world::cook_rules(src).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let manifest_text = serde_json::to_string(&manifest).unwrap();
+        (game, manifest_text, base)
+    }
+
+    #[test]
+    fn er97_shadow_caster_attribution_reasons_reconciliation_and_bounds() {
+        let (mut game, manifest_text, base) = er97_test_scene();
+        let (mut control_game, _, _) = er97_test_scene();
+
+        let mut renderer = Renderer::open_headless(
+            &game,
+            &manifest_text,
+            false,
+            160,
+            120,
+            1.0,
+            false,
+            None,
+            None,
+            None,
+            Level {
+                base: base.clone(),
+                coarse: None,
+            },
+        )
+        .expect("open_headless er97");
+
+        let assert_reconciles = |rep: &Value, label: &str| {
+            let attr = &rep["sunShadowAttribution"];
+            assert!(attr.is_object(), "{label}: missing sunShadowAttribution");
+            let rec = &attr["reconciliation"];
+            assert_eq!(rec["reconciles"], true, "{label}: reconciliation failed: {rec}");
+            assert_eq!(rec["deltaTriangles"], 0, "{label}: nonzero delta: {rec}");
+            assert_eq!(
+                rec["visualsAttributedTriangles"],
+                rep["geometry"]["visuals"]["shadowTriangles"],
+                "{label}: visuals shadow triangles mismatch"
+            );
+            assert!(
+                attr["metricNote"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("not per-object GPU time"),
+                "{label}: metricNote must explicitly disclaim per-object GPU timing"
+            );
+        };
+        let near_cascade = |rep: &Value| -> Value {
+            rep["sunShadowAttribution"]["cascades"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "near")
+                .unwrap()
+                .clone()
+        };
+
+        let base_eye = [0.0f32, 3.0, 8.0];
+        let base_target = [0.0f32, 1.0, 0.0];
+        let base_sun = [0.4f32, 0.85, 0.35];
+
+        let draw_frame = |r: &mut Renderer, g: &Game, opts: Value| -> Value {
+            assert!(r.draw(g, &opts.to_string()).expect("draw"));
+            serde_json::from_str(&r.report()).unwrap()
+        };
+
+        // 1. Cold start: stationary_tree (28 tris, 1 inst), wind_leaves (10), terrain (staticMesh), moving_door (4)
+        let rep1 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 0.0,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep1, "cold_start");
+        let near1 = near_cascade(&rep1);
+        assert_eq!(near1["redrawn"], true);
+        let rows1 = near1["rows"].as_array().unwrap();
+        assert!(rows1.len() >= 4, "expected at least 4 caster rows in near: {rows1:?}");
+        // Ranked strictly descending by submittedTriangles
+        assert!(
+            rows1
+                .windows(2)
+                .all(|w| w[0]["submittedTriangles"].as_u64() >= w[1]["submittedTriangles"].as_u64()),
+            "rows must be ranked descending by submittedTriangles: {rows1:?}"
+        );
+        let find_row = |rows: &[Value], asset: &str| {
+            rows.iter()
+                .find(|r| r["asset"] == asset)
+                .unwrap_or_else(|| panic!("missing row for {asset} in {rows:?}"))
+                .clone()
+        };
+        let tree1 = find_row(rows1, "stationary_tree");
+        assert_eq!(tree1["instanceCount"], 1);
+        assert_eq!(tree1["submittedTriangles"], 28);
+        assert_eq!(tree1["bucket"], "static");
+        let leaves1 = find_row(rows1, "wind_leaves");
+        assert_eq!(leaves1["instanceCount"], 1);
+        assert_eq!(leaves1["submittedTriangles"], 10);
+        assert_eq!(leaves1["bucket"], "static");
+        let terrain1 = find_row(rows1, "terrain");
+        assert_eq!(terrain1["source"], "staticMesh");
+        assert_eq!(terrain1["bucket"], "static");
+        assert!(terrain1["submittedTriangles"].as_u64().unwrap() >= 6);
+        let door1 = find_row(rows1, "moving_door");
+        assert_eq!(door1["instanceCount"], 1);
+        assert_eq!(door1["submittedTriangles"], 4);
+        assert_eq!(door1["bucket"], "static");
+
+        // 2. Same state -> Skip / unchanged
+        let rep2 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 0.0,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep2, "settled_skip");
+        let near2 = near_cascade(&rep2);
+        assert_eq!(near2["action"], "skip");
+        assert_eq!(near2["refreshReasons"], json!(["unchanged"]));
+        assert_eq!(near2["submittedTriangles"], 0);
+
+        // 3. Move ONLY the door (tick 2 -> door leaves static, enters dynamic; tick 3 -> composeOverStatic)
+        game.advance(2).unwrap();
+        let rep3 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 0.03,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep3, "door_first_move");
+        let near3 = near_cascade(&rep3);
+        let door3 = near3["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["asset"] == "moving_door")
+            .expect("moving_door row");
+        assert_eq!(door3["bucket"], "dynamic");
+        assert!(door3["reasons"].as_array().unwrap().contains(&json!("moved")));
+
+        game.advance(1).unwrap();
+        let rep4_build = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 0.05,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep4_build, "door_build_static");
+        let near4_build = near_cascade(&rep4_build);
+        assert_eq!(near4_build["action"], "buildStatic");
+        assert_eq!(near4_build["refreshReasons"], json!(["dynamicCastersChanged"]));
+
+        game.advance(1).unwrap();
+        let rep4 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 0.07,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep4, "door_compose_over_static");
+        let near4 = near_cascade(&rep4);
+        assert_eq!(near4["action"], "compose");
+        assert_eq!(near4["refreshReasons"], json!(["dynamicCastersChanged"]));
+        assert_eq!(near4["staticTriangles"], 0);
+        assert_eq!(near4["dynamicTriangles"], 4);
+        assert_eq!(near4["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(near4["rows"][0]["asset"], "moving_door");
+        assert_eq!(near4["rows"][0]["bucket"], "dynamic");
+
+        // 4. Budget miss: shadowCacheMiB = 0 forces Full + budgetMiss while door moves
+        game.advance(1).unwrap();
+        let rep5 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 0.09,
+                "shadowCacheMiB": 0, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep5, "budget_miss");
+        let near5 = near_cascade(&rep5);
+        assert_eq!(near5["action"], "full");
+        let reasons5 = near5["refreshReasons"].as_array().unwrap();
+        assert!(reasons5.contains(&json!("budgetMiss")), "expected budgetMiss: {reasons5:?}");
+        assert!(near5["staticTriangles"].as_u64().unwrap() > 0);
+        assert_eq!(near5["dynamicTriangles"], 4);
+
+        // 5. Stop door (tick 7+) and settle dynamic_ttl (20 frames) with wind = 0
+        game.advance(2).unwrap();
+        for step in 0..20 {
+            let _ = draw_frame(
+                &mut renderer,
+                &game,
+                json!({
+                    "eye": base_eye, "target": base_target, "fov": 50,
+                    "sun": base_sun, "wind": 0.0, "seconds": 0.1 + step as f32 * 0.016,
+                    "shadowCacheMiB": 32, "shadowAttribution": true
+                }),
+            );
+        }
+
+        // Enable wind: frame 1 transitions leaves & terrain into dynamic (full),
+        // frame 2 builds static backup (buildStatic), frame 3 reuses static backup (compose)!
+        let rep_wind1 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.8, "seconds": 1.0,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep_wind1, "wind_first");
+        let rep_wind2 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.8, "seconds": 1.05,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep_wind2, "wind_build_static");
+        assert_eq!(near_cascade(&rep_wind2)["action"], "buildStatic");
+        let rep_wind3 = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": base_sun, "wind": 0.8, "seconds": 1.1,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep_wind3, "wind_compose");
+        let near_w3 = near_cascade(&rep_wind3);
+        assert_eq!(near_w3["action"], "compose");
+        assert!(
+            near_w3["refreshReasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("windInvalidated")),
+            "expected windInvalidated: {:?}",
+            near_w3["refreshReasons"]
+        );
+        let w_rows = near_w3["rows"].as_array().unwrap();
+        let leaves_row = w_rows
+            .iter()
+            .find(|r| r["asset"] == "wind_leaves")
+            .expect("wind_leaves dynamic row");
+        assert_eq!(leaves_row["bucket"], "dynamic");
+        assert!(leaves_row["reasons"].as_array().unwrap().contains(&json!("wind")));
+        let terrain_row = w_rows
+            .iter()
+            .find(|r| r["asset"] == "terrain")
+            .expect("terrain globalWindBucket row");
+        assert_eq!(terrain_row["bucket"], "dynamic");
+        assert!(
+            terrain_row["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("globalWindBucket"))
+        );
+        // Stationary tree was NOT redrawn on wind compose!
+        assert!(!w_rows.iter().any(|r| r["asset"] == "stationary_tree"));
+
+        // 6. Wind off, settle, then move ONLY the camera -> cameraMoved (NOT sunMoved)
+        for _ in 0..2 {
+            let _ = draw_frame(
+                &mut renderer,
+                &game,
+                json!({
+                    "eye": base_eye, "target": base_target, "fov": 50,
+                    "sun": base_sun, "wind": 0.0, "seconds": 2.0,
+                    "shadowCacheMiB": 32, "shadowAttribution": true
+                }),
+            );
+        }
+        let moved_eye = [3.5f32, 3.0, 8.0];
+        let moved_target = [3.5f32, 1.0, 0.0];
+        let rep_cam = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": moved_eye, "target": moved_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 2.0,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep_cam, "camera_only_move");
+        let near_cam = near_cascade(&rep_cam);
+        let cam_reasons = near_cam["refreshReasons"].as_array().unwrap();
+        assert!(cam_reasons.contains(&json!("cameraMoved")), "expected cameraMoved: {cam_reasons:?}");
+        assert!(!cam_reasons.contains(&json!("sunMoved")), "unexpected sunMoved: {cam_reasons:?}");
+        assert!(
+            near_cam["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["asset"] == "stationary_tree" && r["bucket"] == "static")
+        );
+
+        // 7. Settle at moved camera, then move ONLY the sun -> sunMoved (NOT cameraMoved)
+        let _ = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": moved_eye, "target": moved_target, "fov": 50,
+                "sun": base_sun, "wind": 0.0, "seconds": 2.0,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        let rep_sun = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": moved_eye, "target": moved_target, "fov": 50,
+                "sun": [-0.5, 0.8, 0.3], "wind": 0.0, "seconds": 2.0,
+                "shadowCacheMiB": 32, "shadowAttribution": true
+            }),
+        );
+        assert_reconciles(&rep_sun, "sun_only_move");
+        let near_sun = near_cascade(&rep_sun);
+        let sun_reasons = near_sun["refreshReasons"].as_array().unwrap();
+        assert!(sun_reasons.contains(&json!("sunMoved")), "expected sunMoved: {sun_reasons:?}");
+        assert!(!sun_reasons.contains(&json!("cameraMoved")), "unexpected cameraMoved: {sun_reasons:?}");
+
+        // 8. Freeze shadow attribution while orbiting camera back to face the tree, and render shadowCasters overlay!
+        let frozen_frame = rep_sun["sunShadowAttribution"]["frame"].as_u64().unwrap();
+        let rep_frozen = draw_frame(
+            &mut renderer,
+            &game,
+            json!({
+                "eye": base_eye, "target": base_target, "fov": 50,
+                "sun": [-0.5, 0.8, 0.3], "wind": 0.0, "seconds": 2.0,
+                "shadowCacheMiB": 32, "shadowAttribution": true, "freezeShadowAttribution": true
+            }),
+        );
+        assert_eq!(rep_frozen["sunShadowAttribution"]["frozen"], true);
+        assert_eq!(rep_frozen["sunShadowAttribution"]["frame"], frozen_frame);
+
+        let tree_row_id = rep_frozen["sunShadowAttribution"]["cascades"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "near")
+            .unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["asset"] == "stationary_tree")
+            .unwrap()["rowId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let diag = renderer
+            .diagnostic_frame_now(
+                &game,
+                &json!({
+                    "passes": ["color"],
+                    "overlays": ["shadowCasters"],
+                    "xray": true,
+                    "shadowHighlight": { "rowId": tree_row_id }
+                })
+                .to_string(),
+            )
+            .expect("diagnostic_frame_now shadowCasters");
+        assert_eq!(diag.report["overlays"]["shadowCasters"]["available"], true);
+        assert_eq!(diag.report["overlays"]["shadowCasters"]["strokes"], 12);
+        assert_eq!(
+            diag.report["sunShadowAttribution"]["reconciliation"]["reconciles"],
+            true
+        );
+        let overlay_rgba = diag
+            .buffers
+            .get("shadowCasters")
+            .expect("shadowCasters overlay buffer");
+        assert!(
+            overlay_rgba.chunks_exact(4).any(|px| px[3] > 0 && px[2] > 128),
+            "expected visible cyan strokes in shadowCasters overlay"
+        );
+
+        // 9. Untouched simulation digest matches identically
+        control_game.advance(game.tick()).unwrap();
+        assert_eq!(game.digest(), control_game.digest());
+    }
 }

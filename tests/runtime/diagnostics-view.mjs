@@ -63,7 +63,7 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
     const source=shot==='$game'||(!shot&&game)?game:
       found?{...found.components.Camera,eye:found.components.Transform.translation}:
       preset??{eye:[0,52,59],target:[0,0,0],fov:49}
-    const camera={...source,...custom,alpha,scale:1,audit:true,jitter:false,debug:0,cut:false,clearGi:false}
+    const camera={...source,...custom,alpha,scale:1,audit:true,shadowAttribution:true,jitter:false,debug:0,cut:false,clearGi:false}
     if(r.clusterSnapshot&&args.isolate)camera.clusterDepth??=false
     delete camera.tick
     camera.seconds=(custom.seconds??tick/60)-(tick-at)/60
@@ -132,7 +132,8 @@ async function collect({page,output,args,report},isolate,budget) {
   const {low=0,high=0,cloth=false}=report.subject??{}
   const scope=isolate?'isolated':'context'
   const opts={low,high,cloth,isolate,passes:args.passes,overlays:isolate?[]:args.overlays,
-    navigation:args.navigation,groundY:args.groundY,xray:args.xray}
+    navigation:args.navigation,groundY:args.groundY,xray:args.xray,
+    ...(args.shadowHighlight&&!isolate&&{shadowHighlight:args.shadowHighlight})}
   const {sizes,result}=await page.evaluate(async options=>{
     window.probeData=await r.diagnosticFrame(g,JSON.stringify(options))
     const sizes={}

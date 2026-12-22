@@ -63,6 +63,7 @@ struct Options {
     isolate: bool,
     navigation: Value,
     ground_y: Option<f32>,
+    shadow_highlight: Option<crate::shadow_attribution::HighlightFilter>,
 }
 impl Options {
     fn wants(&self, name: &str) -> bool {
@@ -82,7 +83,7 @@ impl Options {
                 _ => return Err(err("unknown diagnostic channel")),
             };
         }
-        if self.overlays.len() > 5 || pixels * (size + 4 * self.overlays.len()) > 96 * 1024 * 1024 {
+        if self.overlays.len() > 6 || pixels * (size + 4 * self.overlays.len()) > 96 * 1024 * 1024 {
             return Err(err("reduce diagnostic passes or viewport to fit 96 MiB"));
         }
         Ok(())
@@ -119,12 +120,22 @@ impl Renderer {
             let mut report = json!({"frame":self.frames,"tick":self.last_tick,"width":w,"height":h,
                 "isolate":options.isolate,"drawGroups":lists.report(),"matrix":self.frame.clip.to_cols_array(),
                 "inverse":self.frame.inv_clip.to_cols_array(),"drawDigest":world::fingerprint(&lists)});
+            if let Some((attr, frozen)) = self.active_shadow_attribution() {
+                report["sunShadowAttribution"] = attr.to_json(frozen);
+            }
+            if let Some(filter) = &options.shadow_highlight {
+                report["shadowHighlight"] = json!(filter);
+            }
             if !options.isolate {
                 report["submissions"] = lists.submissions();
                 let mut sketch = overlay::Sketch::new(&options)?;
                 report["pose"] = pose::observe(self, game, &options, &lists, &mut sketch).await?;
                 report["physics"] = spatial::physics(game, &mut sketch);
                 report["navigation"] = spatial::navigation(game, &self.frame, &options, &mut sketch)?;
+                sketch.shadow_casters(
+                    self.active_shadow_attribution().map(|(a, _)| a),
+                    options.shadow_highlight.as_ref(),
+                );
                 report["overlays"] = sketch.summary();
                 sketch.render(self, &depth, options.xray, &mut buffers).await?;
             }

@@ -289,6 +289,8 @@ impl Renderer {
         self.box_signature.clear();
         self.cells.invalidate();
         *self.reference.borrow_mut() = None;
+        self.shadow_attribution = None;
+        self.frozen_shadow_attribution = None;
         self.invalidate_live_inspector();
         Ok(())
     }

@@ -665,6 +665,7 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
                             | "gameplay"
                             | "renderer"
                             | "lights"
+                            | "shadows"
                             | "memory"
                             | "passes"
                             | "entities"
@@ -916,6 +917,41 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
             }
             if let Some(v) = a.get("historyOpen") {
                 ensure!(v.is_boolean(), "historyOpen must be a boolean");
+            }
+            if let Some(v) = a.get("freezeShadows") {
+                ensure!(v.is_boolean(), "freezeShadows must be a boolean");
+            }
+            if let Some(v) = a.get("resampleShadows") {
+                ensure!(v.is_boolean(), "resampleShadows must be a boolean");
+            }
+            if let Some(hl) = a.get("shadowHighlight")
+                && !hl.is_null()
+            {
+                let obj = hl
+                    .as_object()
+                    .context("shadowHighlight must be an object or null")?;
+                for (k, v) in obj {
+                    let text = v
+                        .as_str()
+                        .with_context(|| format!("shadowHighlight.{k} must be a string"))?;
+                    ensure!(!text.is_empty() && text.len() <= 256, "shadowHighlight.{k} must be 1–256 bytes");
+                    match k.as_str() {
+                        "rowId" | "asset" => {}
+                        "cascade" => ensure!(
+                            matches!(text, "near" | "far" | "distant0" | "distant1" | "detail"),
+                            "invalid shadowHighlight.cascade"
+                        ),
+                        "lod" => ensure!(
+                            matches!(text, "fine" | "coarse" | "foundation" | "static"),
+                            "invalid shadowHighlight.lod"
+                        ),
+                        "bucket" => ensure!(
+                            matches!(text, "static" | "dynamic"),
+                            "invalid shadowHighlight.bucket"
+                        ),
+                        _ => bail!("unknown shadowHighlight field {k}"),
+                    }
+                }
             }
             if let Some(sel) = a.get("select") {
                 let ids = sel.as_array().context("select must be an array of entity IDs")?;

@@ -47,6 +47,8 @@ pub(crate) struct LiveView {
     pub isolate: bool,
     pub selected_tags: Vec<u32>,
     pub highlight_selected: bool,
+    pub shadow_highlight: Option<crate::shadow_attribution::HighlightFilter>,
+    pub freeze_shadows: bool,
 }
 
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -697,12 +699,21 @@ impl LiveInspector {
             self.stroke_cache = None;
             return;
         }
+        let shadow_key = if view.overlays.iter().any(|o| o == "shadowCasters") {
+            let meta = r
+                .active_shadow_attribution()
+                .map(|(a, frozen)| (a.frame, a.tick, frozen, a.total_submitted_triangles));
+            format!("{meta:?}:{:?}", view.shadow_highlight)
+        } else {
+            String::new()
+        };
         let key = format!(
-            "{}:{}:{:?}:{:?}",
+            "{}:{}:{:?}:{:?}:{}",
             game.tick(),
             r.steady.world.model_generation,
             view.overlays,
-            view.selected_tags
+            view.selected_tags,
+            shadow_key
         );
         if self.stroke_cache.as_ref().is_some_and(|c| c.key == key) {
             return;
@@ -712,6 +723,7 @@ impl LiveInspector {
             low: 1,
             high: 0x00ff_ffff,
             xray: view.xray,
+            shadow_highlight: view.shadow_highlight.clone(),
             ..Default::default()
         };
         let Ok(mut sketch) = overlay::Sketch::new(&opts) else {
@@ -721,6 +733,10 @@ impl LiveInspector {
         Self::build_bounds_strokes(r, game, &view.selected_tags, &mut sketch);
         let _ = spatial::physics(game, &mut sketch);
         let _ = spatial::navigation(game, &r.frame, &opts, &mut sketch);
+        sketch.shadow_casters(
+            r.active_shadow_attribution().map(|(a, _)| a),
+            view.shadow_highlight.as_ref(),
+        );
         if sketch.needs("skeleton") || sketch.needs("joints") {
             let g = &r.steady.world;
             let (joints, _) = if let Some(v) = &g.visuals {

@@ -248,6 +248,7 @@ pub(crate) struct Timer {
     extensions: Shared<[Option<(u32, f32)>; 6 + crate::shadows::UPDATES]>,
     extra_passes: Shared<ExtraScreenPasses>,
     lighting: Shared<[Option<(u32, f32)>; LIGHTING_PAIRS]>,
+    core_latest: Shared<[Option<(u32, f32)>; PAIRS as usize]>,
     ready: Shared<Vec<f32>>,
     summary: Shared<Option<FrameTimingSummary>>,
     detail: Option<Shared<Vec<f64>>>,
@@ -282,6 +283,7 @@ impl Timer {
             extensions: Shared::default(),
             extra_passes: Shared::default(),
             lighting: Shared::default(),
+            core_latest: Shared::default(),
             prev_begin: Shared::default(),
         })
     }
@@ -338,6 +340,7 @@ impl Timer {
         let extensions = self.extensions.clone();
         let extra_passes = self.extra_passes.clone();
         let lighting = self.lighting.clone();
+        let core_latest = self.core_latest.clone();
         let result = self.ready.clone();
         let summary = self.summary.clone();
         let detail = self.detail.clone();
@@ -358,6 +361,9 @@ impl Timer {
             if prev.len() < QUERIES as usize / 2 {
                 prev.resize(QUERIES as usize / 2, 0);
             }
+            let mut batch_ext = [None; 6 + crate::shadows::UPDATES];
+            let mut batch_light = [None; LIGHTING_PAIRS];
+            let mut batch_core = [None; PAIRS as usize];
             for (row, (n, encoded)) in view.chunks_exact(STRIDE as usize).zip(frames) {
                 let t = |i: usize| u64::from_le_bytes(row[8 * i..8 * i + 8].try_into().unwrap());
                 // A backend may omit the timestamps of an empty compute pass
@@ -422,17 +428,23 @@ impl Timer {
                     *overlay.borrow_mut() = Some((n, ms));
                     ui_ms = Some(ms);
                 }
-                for (i, slot) in extensions.borrow_mut().iter_mut().enumerate() {
+                for (i, slot) in batch_ext.iter_mut().enumerate() {
                     let pair = 11 + i + usize::from(i >= 6);
-                    *slot = fresh(pair, &prev)
-                        .filter(|&(a, b)| a >= start && b > a && b <= end)
-                        .map(|(a, b)| (n, (b - a) as f32 * scale));
+                    retain_latest_in_batch(
+                        slot,
+                        fresh(pair, &prev)
+                            .filter(|&(a, b)| a >= start && b > a && b <= end)
+                            .map(|(a, b)| (n, (b - a) as f32 * scale)),
+                    );
                 }
-                for (i, slot) in lighting.borrow_mut().iter_mut().enumerate() {
+                for (i, slot) in batch_light.iter_mut().enumerate() {
                     let pair = LOCAL_QUERIES as usize / 2 + i;
-                    *slot = fresh(pair, &prev)
-                        .filter(|&(a, b)| a >= start && b > a && b <= end)
-                        .map(|(a, b)| (n, (b - a) as f32 * scale));
+                    retain_latest_in_batch(
+                        slot,
+                        fresh(pair, &prev)
+                            .filter(|&(a, b)| a >= start && b > a && b <= end)
+                            .map(|(a, b)| (n, (b - a) as f32 * scale)),
+                    );
                 }
                 for (i, slot) in extra_passes.borrow_mut().0.iter_mut().enumerate() {
                     let pair = LIGHTING_QUERIES as usize / 2 + i;
@@ -485,8 +497,10 @@ impl Timer {
                         }
                         let (a, b) = interval(i);
                         if a != 0 && a != prev[i] && a >= start && b >= a {
+                            let ms = (b - a) as f32 * scale;
                             intervals[i] = Some(((a - start) as f32 * scale, (b - start) as f32 * scale));
-                            list.push((b - a) as f32 * scale);
+                            retain_latest_in_batch(&mut batch_core[i], Some((n, ms)));
+                            list.push(ms);
                         } else {
                             list.push(f32::NAN);
                         }
@@ -500,6 +514,9 @@ impl Timer {
                     }
                 }
             }
+            *extensions.borrow_mut() = batch_ext;
+            *lighting.borrow_mut() = batch_light;
+            *core_latest.borrow_mut() = batch_core;
             drop(view);
             reader.unmap();
         });
@@ -570,6 +587,24 @@ impl Timer {
         let v = row[2 + i];
         (v.is_finite() && v > 0.).then_some((row[0] as u32, v))
     }
+    /// Latest completed measurement of core pass `i` within the last resolved
+    /// 32-frame batch, even when the final frame of the batch skipped it.
+    pub fn recent_pass_batch(&self, i: usize) -> Option<(u32, f32)> {
+        self.core_latest.borrow().get(i).copied().flatten()
+    }
+    /// Latest completed whole-pass GPU timing for sun shadow cascade `0..5`
+    /// (`near`, `far`, `distant0`, `distant1`, `detail`), if measured in the
+    /// last resolved timestamp batch.
+    pub fn sun_cascade_timing(&self, cascade: usize) -> Option<(u32, f32)> {
+        match cascade {
+            0 => self.recent_pass_batch(1),
+            1 => self.recent_pass_batch(2),
+            2 => self.lighting(2),
+            3 => self.lighting(3),
+            4 => self.lighting(7),
+            _ => None,
+        }
+    }
     pub fn ui(&self) -> Option<(u32, f32)> {
         *self.overlay.borrow()
     }
@@ -583,6 +618,15 @@ impl Timer {
             Some(s) => s.to_json(),
             None => json!({"unavailable": "No completed GPU timestamp batch yet."}),
         }
+    }
+}
+
+/// Retain the latest valid sample seen across a 32-frame timestamp batch so a
+/// staggered or cached pass that skipped the final frame of the batch does not
+/// get overwritten with `None`.
+fn retain_latest_in_batch(slot: &mut Option<(u32, f32)>, sample: Option<(u32, f32)>) {
+    if sample.is_some() {
+        *slot = sample;
     }
 }
 
@@ -689,5 +733,23 @@ mod tests {
         assert_eq!(Timer::screen_pass_pair(4), Some(LIGHTING_QUERIES / 2));
         assert_eq!(Timer::screen_pass_pair(world::graphics::MAX_SCREEN_PASSES), None);
         assert_eq!(Timer::screen_pass_pair(1000), None);
+    }
+
+    #[test]
+    fn batch_slot_reduction_preserves_staggered_passes_without_wiping_on_skip() {
+        let mut slot = None;
+        // Pass ran on frame 12, then skipped frames 13..32 of the batch.
+        retain_latest_in_batch(&mut slot, None);
+        retain_latest_in_batch(&mut slot, Some((12, 1.45)));
+        retain_latest_in_batch(&mut slot, None);
+        assert_eq!(slot, Some((12, 1.45)));
+        // A newer run in the same batch replaces the older sample.
+        retain_latest_in_batch(&mut slot, Some((28, 1.12)));
+        retain_latest_in_batch(&mut slot, None);
+        assert_eq!(slot, Some((28, 1.12)));
+        // A batch where the pass never executed stays None.
+        let mut silent = None;
+        retain_latest_in_batch(&mut silent, None);
+        assert_eq!(silent, None);
     }
 }

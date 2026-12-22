@@ -80,6 +80,7 @@ mod debug_draw;
 mod lamps;
 mod light_profiles;
 mod sun_pair;
+mod shadow_attribution;
 mod shadow_cache;
 mod quality;mod cascades;mod decals;mod bends;
 mod skin;

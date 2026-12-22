@@ -17,6 +17,8 @@ pub const LAYERS: usize = DISTANT + 1;
 /// All sun shadow cascades: near (0), far (1), distant 0 (2), distant 1 (3), detail (4).
 pub const CASCADES: usize = 2 + LAYERS;
 pub const DETAIL_CASCADE: usize = 2 + DETAIL;
+/// Canonical names of the five sun shadow cascades, matching index order `0..CASCADES`.
+pub const NAMES: [&str; CASCADES] = ["near", "far", "distant0", "distant1", "detail"];
 /// Metres across the detail cascade in every profile, so its texel is
 /// this over the profile's sun map side: 3.9 mm at 2048 texels.
 pub const DETAIL_WIDTH: f32 = 8.;
@@ -132,6 +134,75 @@ impl Action {
     }
 }
 
+/// Explicit explanation of why a sun shadow cascade refreshed (or skipped) on
+/// a frame. Unknown causes stay `Unknown` rather than guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RefreshReason {
+    Unchanged,
+    Disabled,
+    SkipMaps,
+    CadenceHold,
+    ColdStart,
+    CutOrReset,
+    OfflineFull,
+    SunMoved,
+    CameraMoved,
+    SceneOrPageChanged,
+    StaticCastersChanged,
+    DynamicCastersChanged,
+    WindInvalidated,
+    BudgetMiss,
+    BudgetEvicted,
+    CadencePolicy,
+    Unknown,
+}
+impl RefreshReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Disabled => "disabled",
+            Self::SkipMaps => "skipMaps",
+            Self::CadenceHold => "cadenceHold",
+            Self::ColdStart => "coldStart",
+            Self::CutOrReset => "cutOrReset",
+            Self::OfflineFull => "offlineFull",
+            Self::SunMoved => "sunMoved",
+            Self::CameraMoved => "cameraMoved",
+            Self::SceneOrPageChanged => "sceneOrPageChanged",
+            Self::StaticCastersChanged => "staticCastersChanged",
+            Self::DynamicCastersChanged => "dynamicCastersChanged",
+            Self::WindInvalidated => "windInvalidated",
+            Self::BudgetMiss => "budgetMiss",
+            Self::BudgetEvicted => "budgetEvicted",
+            Self::CadencePolicy => "cadencePolicy",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Inputs required to decide and explain one cascade's refresh action.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RefreshInput {
+    pub static_key: StaticKey,
+    pub dynamic_key: DynamicKey,
+    pub center_bits: [u32; 3],
+    pub width_bits: u32,
+    pub wind_hash: u64,
+    pub non_wind_hash: u64,
+    pub force_full: bool,
+    pub cut_or_reset: bool,
+    pub offline: bool,
+    pub allow_static_cache: bool,
+    pub cadence_due: bool,
+}
+
+/// Decided cache action together with explicit, non-fabricated reasons.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub action: Action,
+    pub reasons: Vec<RefreshReason>,
+}
+
 /// Per-cascade dirty-state and static/dynamic split controller.
 /// Pure state machine with two-frame stability hysteresis so a smoothly moving
 /// camera never wastes bandwidth populating a static cache that will immediately
@@ -141,6 +212,11 @@ pub struct CascadeCache {
     live_static: Option<StaticKey>,
     live_dynamic: Option<DynamicKey>,
     cached_static: Option<StaticKey>,
+    live_center_bits: Option<[u32; 3]>,
+    live_width_bits: Option<u32>,
+    live_wind_hash: u64,
+    live_non_wind_hash: u64,
+    invalidated_by_scene: bool,
     pub has_static_texture: bool,
 }
 impl CascadeCache {
@@ -148,6 +224,11 @@ impl CascadeCache {
         self.live_static = None;
         self.live_dynamic = None;
         self.cached_static = None;
+        self.live_center_bits = None;
+        self.live_width_bits = None;
+        self.live_wind_hash = 0;
+        self.live_non_wind_hash = 0;
+        self.invalidated_by_scene = true;
     }
     /// Relinquishing an optional backup leaves the live depth intact.
     pub fn release_static(&mut self) {
@@ -212,6 +293,101 @@ impl CascadeCache {
         self.live_dynamic = Some(dynamic_key);
         self.cached_static = None;
         Action::Full
+    }
+
+    /// Decide the cascade action and attribute every observed reason for a
+    /// refresh. If a refresh occurred without any tracked cause changing,
+    /// explicitly reports `[RefreshReason::Unknown]`.
+    pub fn decide_explained(&mut self, input: RefreshInput) -> Decision {
+        let prev_static = self.live_static;
+        let prev_dynamic = self.live_dynamic;
+        let prev_center = self.live_center_bits;
+        let prev_width = self.live_width_bits;
+        let prev_wind = self.live_wind_hash;
+        let prev_non_wind = self.live_non_wind_hash;
+        let prev_invalidated = self.invalidated_by_scene;
+
+        let action = self.decide(
+            input.static_key,
+            input.dynamic_key,
+            input.force_full,
+            input.allow_static_cache,
+        );
+        self.live_center_bits = Some(input.center_bits);
+        self.live_width_bits = Some(input.width_bits);
+        self.live_wind_hash = input.wind_hash;
+        self.live_non_wind_hash = input.non_wind_hash;
+        self.invalidated_by_scene = false;
+
+        if action == Action::Skip {
+            return Decision {
+                action,
+                reasons: vec![RefreshReason::Unchanged],
+            };
+        }
+
+        let mut reasons = Vec::with_capacity(4);
+        match prev_static {
+            None => {
+                if prev_invalidated {
+                    reasons.push(RefreshReason::SceneOrPageChanged);
+                } else {
+                    reasons.push(RefreshReason::ColdStart);
+                }
+                if input.offline {
+                    reasons.push(RefreshReason::OfflineFull);
+                } else if input.cut_or_reset {
+                    reasons.push(RefreshReason::CutOrReset);
+                }
+            }
+            Some(ps) => {
+                let sun_changed = ps.sun_bits != input.static_key.sun_bits;
+                let clip_changed = ps.clip_bits != input.static_key.clip_bits;
+                let cam_changed = clip_changed
+                    && (!sun_changed
+                        || prev_center != Some(input.center_bits)
+                        || prev_width != Some(input.width_bits));
+                let scene_changed = ps.scene_gen != input.static_key.scene_gen;
+                let static_casters_changed =
+                    ps.hash != input.static_key.hash || ps.count != input.static_key.count;
+                let dyn_changed = prev_dynamic != Some(input.dynamic_key);
+
+                if sun_changed {
+                    reasons.push(RefreshReason::SunMoved);
+                }
+                if cam_changed {
+                    reasons.push(RefreshReason::CameraMoved);
+                }
+                if scene_changed {
+                    reasons.push(RefreshReason::SceneOrPageChanged);
+                }
+                if static_casters_changed {
+                    reasons.push(RefreshReason::StaticCastersChanged);
+                }
+                if dyn_changed {
+                    let wind_changed = prev_wind != input.wind_hash;
+                    let non_wind_changed = prev_non_wind != input.non_wind_hash;
+                    if wind_changed {
+                        reasons.push(RefreshReason::WindInvalidated);
+                    }
+                    if non_wind_changed || !wind_changed {
+                        reasons.push(RefreshReason::DynamicCastersChanged);
+                    }
+                }
+                if reasons.is_empty() {
+                    if input.offline {
+                        reasons.push(RefreshReason::OfflineFull);
+                    } else if input.cut_or_reset {
+                        reasons.push(RefreshReason::CutOrReset);
+                    } else if input.cadence_due {
+                        reasons.push(RefreshReason::CadencePolicy);
+                    } else {
+                        reasons.push(RefreshReason::Unknown);
+                    }
+                }
+            }
+        }
+        Decision { action, reasons }
     }
 }
 
@@ -449,5 +625,74 @@ mod tests {
         assert_eq!(offline.decide(sk_a, dk_1, true, false), Action::Full);
         assert_eq!(offline.decide(sk_a, dk_1, true, false), Action::Full);
         assert!(!offline.has_static_texture);
+    }
+
+    #[test]
+    fn refresh_reasons_distinguish_camera_sun_wind_dynamic_and_unknown() {
+        let sun_a = vec3(0.54, 0.91, 0.34).normalize();
+        let sun_b = vec3(0.35, 0.90, 0.26).normalize();
+        let center_a = Vec3::ZERO;
+        let center_b = vec3(12., 0., 0.);
+        let clip_a = matrix(center_a, sun_a, 148., 2048, 118.);
+        let clip_cam = matrix(center_b, sun_a, 148., 2048, 118.);
+        let clip_sun = matrix(center_b, sun_b, 148., 2048, 118.);
+
+        let mk = |clip, sun, center: Vec3, scene_gen, sh, sc, dh, dc, wh, nwh| RefreshInput {
+            static_key: StaticKey::new(clip, sun, scene_gen, sh, sc),
+            dynamic_key: DynamicKey { hash: dh, count: dc },
+            center_bits: center.to_array().map(f32::to_bits),
+            width_bits: 148f32.to_bits(),
+            wind_hash: wh,
+            non_wind_hash: nwh,
+            force_full: false,
+            cut_or_reset: false,
+            offline: false,
+            allow_static_cache: true,
+            cadence_due: false,
+        };
+
+        let mut c = CascadeCache::default();
+        // Cold start
+        let d0 = c.decide_explained(mk(clip_a, sun_a, center_a, 0, 10, 5, 0, 0, 0, 0));
+        assert_eq!(d0.action, Action::Full);
+        assert_eq!(d0.reasons, vec![RefreshReason::ColdStart]);
+
+        // Unchanged -> Skip
+        let d1 = c.decide_explained(mk(clip_a, sun_a, center_a, 0, 10, 5, 0, 0, 0, 0));
+        assert_eq!(d1.action, Action::Skip);
+        assert_eq!(d1.reasons, vec![RefreshReason::Unchanged]);
+
+        // Wind only -> WindInvalidated (no false dynamic door or camera blame)
+        let d2 = c.decide_explained(mk(clip_a, sun_a, center_a, 0, 10, 5, 701, 2, 701, 0));
+        assert_eq!(d2.action, Action::BuildStaticAndCompose);
+        assert_eq!(d2.reasons, vec![RefreshReason::WindInvalidated]);
+
+        // Door moves while wind constant -> DynamicCastersChanged only
+        let d3 = c.decide_explained(mk(clip_a, sun_a, center_a, 0, 10, 5, 702, 3, 701, 99));
+        assert_eq!(d3.action, Action::ComposeOverStatic);
+        assert_eq!(d3.reasons, vec![RefreshReason::DynamicCastersChanged]);
+
+        // Camera moves only (same static casters & dynamic state) -> CameraMoved
+        let d4 = c.decide_explained(mk(clip_cam, sun_a, center_b, 0, 10, 5, 702, 3, 701, 99));
+        assert_eq!(d4.action, Action::Full);
+        assert_eq!(d4.reasons, vec![RefreshReason::CameraMoved]);
+
+        // Sun moves only (camera still at center_b) -> SunMoved (not CameraMoved!)
+        let d5 = c.decide_explained(mk(clip_sun, sun_b, center_b, 0, 10, 5, 702, 3, 701, 99));
+        assert_eq!(d5.action, Action::Full);
+        assert_eq!(d5.reasons, vec![RefreshReason::SunMoved]);
+
+        // Forced refresh with identical inputs and no cut/offline/cadence -> Unknown!
+        let mut mystery = mk(clip_sun, sun_b, center_b, 0, 10, 5, 702, 3, 701, 99);
+        mystery.force_full = true;
+        let d6 = c.decide_explained(mystery);
+        assert_eq!(d6.action, Action::Full);
+        assert_eq!(d6.reasons, vec![RefreshReason::Unknown]);
+
+        // Explicit scene invalidation reports SceneOrPageChanged, not ColdStart
+        c.invalidate();
+        let d7 = c.decide_explained(mk(clip_sun, sun_b, center_b, 1, 10, 5, 702, 3, 701, 99));
+        assert_eq!(d7.action, Action::Full);
+        assert_eq!(d7.reasons, vec![RefreshReason::SceneOrPageChanged]);
     }
 }

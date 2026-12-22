@@ -561,7 +561,9 @@ struct Part {
     /// Rigid shadow fingerprint from the previous frame for driven parts, and
     /// frames remaining in the dynamic shadow bucket after a change.
     last_shadow_stamp: u64,
+    last_non_lod_stamp: u64,
     dynamic_ttl: u8,
+    dynamic_reason: crate::shadow_attribution::CasterReasons,
 }
 fn is_movable_controller(p: &Project, entity: &world::Entity) -> bool {
     let mut current = Some(entity);
@@ -748,7 +750,9 @@ impl Root {
                 traced: vec![],
                 traced_slot: None,
                 last_shadow_stamp: 0,
+                last_non_lod_stamp: 0,
                 dynamic_ttl: 0,
+                dynamic_reason: crate::shadow_attribution::CasterReasons::EMPTY,
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
@@ -974,11 +978,17 @@ struct Planner {
     sun_static_count: [u32; crate::cascades::CASCADES],
     sun_dynamic_hash: [u64; crate::cascades::CASCADES],
     sun_dynamic_count: [u32; crate::cascades::CASCADES],
+    sun_wind_hash: [u64; crate::cascades::CASCADES],
+    sun_non_wind_dynamic_hash: [u64; crate::cascades::CASCADES],
     sun_actions: [crate::cascades::Action; crate::cascades::CASCADES],
     sun_drawn_parts: [usize; crate::cascades::CASCADES],
     sun_drawn_draws: [usize; crate::cascades::CASCADES],
     sun_piece_masks: Vec<(u8, u8)>,
     sun_unique_drawn: usize,
+    collect_shadow_attribution: bool,
+    sun_static_attr: [Vec<crate::shadow_attribution::RawCasterSubmission>; crate::cascades::CASCADES],
+    sun_dynamic_attr: [Vec<crate::shadow_attribution::RawCasterSubmission>; crate::cascades::CASCADES],
+    sun_committed_attr: Vec<crate::shadow_attribution::RawCasterSubmission>,
     focus: Vec3,
     /// The near and far pair also takes casters this close to the focus (for local maps).
     pair: f32,
@@ -1212,11 +1222,17 @@ impl Planner {
             sun_static_count: [0; crate::cascades::CASCADES],
             sun_dynamic_hash: [0; crate::cascades::CASCADES],
             sun_dynamic_count: [0; crate::cascades::CASCADES],
+            sun_wind_hash: [0; crate::cascades::CASCADES],
+            sun_non_wind_dynamic_hash: [0; crate::cascades::CASCADES],
             sun_actions: [crate::cascades::Action::Skip; crate::cascades::CASCADES],
             sun_drawn_parts: [0; crate::cascades::CASCADES],
             sun_drawn_draws: [0; crate::cascades::CASCADES],
             sun_piece_masks: vec![],
             sun_unique_drawn: 0,
+            collect_shadow_attribution: false,
+            sun_static_attr: std::array::from_fn(|_| vec![]),
+            sun_dynamic_attr: std::array::from_fn(|_| vec![]),
+            sun_committed_attr: vec![],
             focus: Vec3::ZERO,
             pair: 0.,
             strands: true,
@@ -1332,13 +1348,18 @@ impl Planner {
         self.sun_static_count = [0; crate::cascades::CASCADES];
         self.sun_dynamic_hash = [0; crate::cascades::CASCADES];
         self.sun_dynamic_count = [0; crate::cascades::CASCADES];
+        self.sun_wind_hash = [0; crate::cascades::CASCADES];
+        self.sun_non_wind_dynamic_hash = [0; crate::cascades::CASCADES];
         self.sun_piece_masks.clear();
         self.sun_unique_drawn = 0;
+        self.sun_committed_attr.clear();
         for k in 0..crate::cascades::CASCADES {
             self.sun_static[k].pending.clear();
             self.sun_static[k].draws.clear();
             self.sun_dynamic[k].pending.clear();
             self.sun_dynamic[k].draws.clear();
+            self.sun_static_attr[k].clear();
+            self.sun_dynamic_attr[k].clear();
         }
         let sun_frustums = self.sun_frustums;
         let mut current = vec![];
@@ -1363,7 +1384,9 @@ impl Planner {
                 for part in &mut root.parts {
                     part.drawn = false;
                     part.last_shadow_stamp = 0;
+                    part.last_non_lod_stamp = 0;
                     part.dynamic_ttl = 0;
+                    part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
                     if let Some(slot) = part.traced_slot
                         && root.controller.is_some()
                     {
@@ -1592,18 +1615,37 @@ impl Planner {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     h.write(bytemuck::bytes_of(&world));
                     h.write_u32(state.opacity.to_bits());
-                    h.write_u8(part.high as u8);
                     h.write_u32(section_mask);
+                    let non_lod_stamp = h.finish().max(1);
+                    h.write_u8(part.high as u8);
                     let stamp = h.finish().max(1);
                     if reset {
                         part.last_shadow_stamp = stamp;
+                        part.last_non_lod_stamp = non_lod_stamp;
                         part.dynamic_ttl = 0;
+                        part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
                     } else if part.last_shadow_stamp != 0 && part.last_shadow_stamp != stamp {
+                        let mut reason = crate::shadow_attribution::CasterReasons::EMPTY;
+                        if part.last_non_lod_stamp != 0 && part.last_non_lod_stamp != non_lod_stamp {
+                            reason.insert(crate::shadow_attribution::CasterReasons::MOVED);
+                        }
+                        if part.high != last_high {
+                            reason.insert(crate::shadow_attribution::CasterReasons::LOD_CHANGED);
+                        }
+                        if reason.is_empty() {
+                            reason.insert(crate::shadow_attribution::CasterReasons::UNKNOWN);
+                        }
                         part.last_shadow_stamp = stamp;
+                        part.last_non_lod_stamp = non_lod_stamp;
                         part.dynamic_ttl = 16;
+                        part.dynamic_reason = reason;
                     } else {
                         part.last_shadow_stamp = stamp;
+                        part.last_non_lod_stamp = non_lod_stamp;
                         part.dynamic_ttl = part.dynamic_ttl.saturating_sub(1);
+                        if part.dynamic_ttl == 0 {
+                            part.dynamic_reason = crate::shadow_attribution::CasterReasons::EMPTY;
+                        }
                     }
                     part.dynamic_ttl > 0
                 } else {
@@ -2374,7 +2416,65 @@ impl Planner {
                     }
                     if sun_frustums.is_some() && piece_any_sun {
                         let custom_masked_prog = custom_mat[0] != 0 && (custom_mat[2] & 2) != 0;
-                        let piece_dynamic = part_dynamic || piece.skin.is_some() || morph != 0 || wind_moving || has_pres_sim || (bent && self.bends_moving) || custom_masked_prog;
+                        let piece_non_wind_dynamic = part_dynamic
+                            || piece.skin.is_some()
+                            || morph != 0
+                            || has_pres_sim
+                            || (bent && self.bends_moving)
+                            || custom_masked_prog;
+                        let piece_dynamic = piece_non_wind_dynamic || wind_moving;
+                        let attr_info = self.collect_shadow_attribution.then(|| {
+                            use crate::shadow_attribution::{
+                                BoundsAabb, CasterBucket, CasterLod, CasterReasons,
+                            };
+                            let lod = if part.high {
+                                CasterLod::Fine
+                            } else if part.cluster_jobs.get(i).is_some_and(Option::is_some) {
+                                CasterLod::Foundation
+                            } else {
+                                CasterLod::Coarse
+                            };
+                            let (bucket, reasons) = if piece_dynamic {
+                                let mut r = CasterReasons::EMPTY;
+                                if piece.skin.is_some() {
+                                    r.insert(CasterReasons::SKINNED);
+                                }
+                                if has_pres_sim || part.deformation.is_some() {
+                                    r.insert(CasterReasons::PRESENTATION_SIM);
+                                }
+                                if !model.rig.is_empty() && piece.skin.is_none() {
+                                    r.insert(CasterReasons::MOVED);
+                                }
+                                if !part_rigged && part_dynamic {
+                                    r.insert(part.dynamic_reason);
+                                }
+                                if morph != 0 {
+                                    r.insert(CasterReasons::MORPH);
+                                }
+                                if wind_moving {
+                                    r.insert(CasterReasons::WIND);
+                                }
+                                if bent && self.bends_moving {
+                                    r.insert(CasterReasons::FOLIAGE_BEND);
+                                }
+                                if custom_masked_prog {
+                                    r.insert(CasterReasons::CUSTOM_MATERIAL);
+                                }
+                                if r.is_empty() {
+                                    r.insert(CasterReasons::UNKNOWN);
+                                }
+                                (CasterBucket::Dynamic, r)
+                            } else {
+                                (CasterBucket::Static, CasterReasons::STATIC_FULL_REDRAW)
+                            };
+                            (
+                                lod,
+                                bucket,
+                                reasons,
+                                ((root_index as u64) << 32) | (part_index as u64),
+                                BoundsAabb::from_min_max(reach.lo.to_array(), reach.hi.to_array()),
+                            )
+                        });
                         let mut sun_stamp = 0u64;
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -2403,11 +2503,49 @@ impl Planner {
                                 self.sun_dynamic[k].pending.push(item);
                                 self.sun_dynamic_hash[k] = self.sun_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 self.sun_dynamic_count[k] += 1;
+                                if wind_moving {
+                                    self.sun_wind_hash[k] = self.sun_wind_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
+                                }
+                                if piece_non_wind_dynamic {
+                                    self.sun_non_wind_dynamic_hash[k] = self.sun_non_wind_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
+                                }
+                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info {
+                                    self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
+                                        cascade: k,
+                                        source: crate::shadow_attribution::CasterSource::Visual,
+                                        asset: model.source.clone(),
+                                        lod,
+                                        bucket,
+                                        instance_key,
+                                        draw_key: u64::from(start),
+                                        triangles: count as usize / 3,
+                                        bounds,
+                                        reasons,
+                                        entity: Some(root.id.clone()),
+                                        tag: Some(root.tag),
+                                    });
+                                }
                                 dynamic_mask |= 1u8 << k;
                             } else {
                                 self.sun_static[k].pending.push(item);
                                 self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 self.sun_static_count[k] += 1;
+                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info {
+                                    self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
+                                        cascade: k,
+                                        source: crate::shadow_attribution::CasterSource::Visual,
+                                        asset: model.source.clone(),
+                                        lod,
+                                        bucket,
+                                        instance_key,
+                                        draw_key: u64::from(start),
+                                        triangles: count as usize / 3,
+                                        bounds,
+                                        reasons,
+                                        entity: Some(root.id.clone()),
+                                        tag: Some(root.tag),
+                                    });
+                                }
                                 static_mask |= 1u8 << k;
                             }
                         }
@@ -2483,6 +2621,7 @@ impl Planner {
         self.sun_actions = actions;
         self.sun_drawn_parts = [0; crate::cascades::CASCADES];
         self.sun_drawn_draws = [0; crate::cascades::CASCADES];
+        self.sun_committed_attr.clear();
         let mut static_drawn_mask = 0u8;
         let mut dynamic_drawn_mask = 0u8;
         let mut drawn_triangles = 0usize;
@@ -2497,10 +2636,16 @@ impl Planner {
                     .iter()
                     .map(|d| (d.indices.len() / 3) * d.instances.len())
                     .sum::<usize>();
+                if self.collect_shadow_attribution {
+                    self.sun_committed_attr.append(&mut self.sun_static_attr[k]);
+                } else {
+                    self.sun_static_attr[k].clear();
+                }
                 static_drawn_mask |= 1u8 << k;
             } else {
                 self.sun_static[k].pending.clear();
                 self.sun_static[k].draws.clear();
+                self.sun_static_attr[k].clear();
             }
             if action.draws_dynamic() {
                 let n = self.sun_dynamic[k].pending.len();
@@ -2512,10 +2657,16 @@ impl Planner {
                     .iter()
                     .map(|d| (d.indices.len() / 3) * d.instances.len())
                     .sum::<usize>();
+                if self.collect_shadow_attribution {
+                    self.sun_committed_attr.append(&mut self.sun_dynamic_attr[k]);
+                } else {
+                    self.sun_dynamic_attr[k].clear();
+                }
                 dynamic_drawn_mask |= 1u8 << k;
             } else {
                 self.sun_dynamic[k].pending.clear();
                 self.sun_dynamic[k].draws.clear();
+                self.sun_dynamic_attr[k].clear();
             }
         }
         self.sun_unique_drawn = self
@@ -3251,6 +3402,18 @@ impl Visuals {
             self.planner.sun_dynamic_hash,
             self.planner.sun_dynamic_count,
         )
+    }
+    pub fn sun_dynamic_split_hashes(&self) -> ([u64; crate::cascades::CASCADES], [u64; crate::cascades::CASCADES]) {
+        (self.planner.sun_wind_hash, self.planner.sun_non_wind_dynamic_hash)
+    }
+    pub fn set_shadow_attribution(&mut self, enabled: bool) {
+        self.planner.collect_shadow_attribution = enabled;
+    }
+    pub fn shadow_triangles(&self) -> usize {
+        self.planner.stats.shadow_triangles
+    }
+    pub(crate) fn shadow_attribution(&self) -> &[crate::shadow_attribution::RawCasterSubmission] {
+        &self.planner.sun_committed_attr
     }
     pub(crate) fn material_demand(&self) -> &[f32] {
         &self.planner.demand.scores

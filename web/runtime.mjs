@@ -889,6 +889,8 @@ async function render(data) {
   if(data.clip!==undefined)opts.clip=data.clip
   if(Number.isInteger(data.shadowCacheMiB))opts.shadowCacheMiB=data.shadowCacheMiB
   if(Number.isInteger(data.gpuBudgetMiB))opts.gpuBudgetMiB=data.gpuBudgetMiB
+  if(data.shadowAttribution||data.liveEdit?.shadowAttribution)opts.shadowAttribution=true
+  if(data.freezeShadowAttribution||data.liveEdit?.freezeShadowAttribution)opts.freezeShadowAttribution=true
   // Headset eyes sit at the game camera, after the spring arm has placed it.
   const stereo=headset(data)
   const views=stereo?[]:seatViews(data,sample,alpha)
@@ -932,13 +934,13 @@ async function render(data) {
   const breakdown=renderer.cpu()
   // The first submitted frame of a resident world owns the new lighting,
   // geometry and memory figures. A skipped surface must retain the cut.
-  if(rebuildLevel||data.reportDisplay||(data.sequence&31)===0){
+  if(rebuildLevel||data.reportDisplay||data.liveEdit?.requestShadowSnapshot||(data.sequence&31)===0){
      rebuildLevel=false
      // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(renderer.report())
      const cpu=g.timings(),gpu=renderer.timings()
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
-     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
+     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,sunShadows:snapshot.shading?.sunShadows,...(snapshot.sunShadowAttribution&&{sunShadowAttribution:snapshot.sunShadowAttribution}),opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
         internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),

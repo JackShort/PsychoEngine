@@ -8,7 +8,7 @@ export function installLiveEdit(config = {}) {
     'fog', 'emission', 'localRadiance', 'airVisibility',
     'depth', 'velocity', 'ids', 'materialIds', 'wireframe', 'cost',
   ]
-  const OVERLAYS = ['bounds', 'colliders', 'navigation', 'skeleton', 'joints']
+  const OVERLAYS = ['bounds', 'colliders', 'navigation', 'skeleton', 'joints', 'shadowCasters']
 
   const audioContexts = new Set()
   const NativeAudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext
@@ -36,6 +36,9 @@ export function installLiveEdit(config = {}) {
   let lastGameCamera = { eye: [0, 5, 10], target: [0, 0, 0], fov: 50 }
   let lastMatrix = null
   let latestMeta = null
+  let shadowHighlightBounds = null
+  let resampleShadowFrames = 0
+  let requestShadowSnapshot = false
   const listeners = new Set()
 
   const state = {
@@ -47,6 +50,9 @@ export function installLiveEdit(config = {}) {
     xray: false,
     isolate: false,
     highlightSelected: true,
+    shadowPanelOpen: false,
+    freezeShadows: true,
+    shadowHighlight: null,
     camera: { eye: [0, 5, 10], target: [0, 0, 0], fov: 50, yaw: 0, pitch: -0.35, speed: 10 },
     selection: [],
     hover: null,
@@ -54,6 +60,15 @@ export function installLiveEdit(config = {}) {
     historyOpen: false,
     revision: config.revision || null,
     build: config.build || null,
+  }
+
+  function cleanShadowHighlight(hl) {
+    if (!hl || typeof hl !== 'object') return null
+    const out = {}
+    for (const key of ['rowId', 'cascade', 'asset', 'lod', 'bucket']) {
+      if (typeof hl[key] === 'string' && hl[key].length > 0) out[key] = hl[key]
+    }
+    return Object.keys(out).length ? out : null
   }
 
   const held = new Set()
@@ -187,6 +202,7 @@ export function installLiveEdit(config = {}) {
         try { if (ctx.state === 'running') ctx.suspend() } catch {}
       }
       state.frozenTick = latestMeta?.tick ?? null
+      requestShadowSnapshot = true
       if (lastGameCamera?.eye && lastGameCamera?.target) {
         state.camera.eye = [...lastGameCamera.eye]
         state.camera.target = [...lastGameCamera.target]
@@ -212,19 +228,37 @@ export function installLiveEdit(config = {}) {
 
   function frameSelection() {
     const pts = state.selection.map(s => s.worldPos).filter(p => Array.isArray(p) && p.length === 3)
-    if (!pts.length) return false
-    const center = [0, 0, 0]
-    for (const p of pts) { center[0] += p[0]; center[1] += p[1]; center[2] += p[2] }
-    center[0] /= pts.length; center[1] /= pts.length; center[2] /= pts.length
-    let radius = 1.5
-    for (const p of pts) radius = Math.max(radius, len(sub(p, center)) + 1.2)
-    const dir = norm(sub(state.camera.eye, state.camera.target))
-    const dist = Math.max(2.5, radius * 2.6)
-    state.camera.target = center
-    state.camera.eye = add(center, scale(dir, dist))
-    syncYawPitchFromCamera()
-    emit()
-    return true
+    if (pts.length) {
+      const center = [0, 0, 0]
+      for (const p of pts) { center[0] += p[0]; center[1] += p[1]; center[2] += p[2] }
+      center[0] /= pts.length; center[1] /= pts.length; center[2] /= pts.length
+      let radius = 1.5
+      for (const p of pts) radius = Math.max(radius, len(sub(p, center)) + 1.2)
+      const dir = norm(sub(state.camera.eye, state.camera.target))
+      const dist = Math.max(2.5, radius * 2.6)
+      state.camera.target = center
+      state.camera.eye = add(center, scale(dir, dist))
+      syncYawPitchFromCamera()
+      emit()
+      return true
+    }
+    const b = shadowHighlightBounds
+    if (b && Array.isArray(b.min) && Array.isArray(b.max) && b.min.length === 3 && b.max.length === 3) {
+      const center = [
+        (b.min[0] + b.max[0]) * 0.5,
+        (b.min[1] + b.max[1]) * 0.5,
+        (b.min[2] + b.max[2]) * 0.5,
+      ]
+      const radius = Math.max(1.0, len(sub(b.max, b.min)) * 0.5)
+      const dir = norm(sub(state.camera.eye, state.camera.target))
+      const dist = Math.max(2.5, radius * 2.4)
+      state.camera.target = center
+      state.camera.eye = add(center, scale(dir, dist))
+      syncYawPitchFromCamera()
+      emit()
+      return true
+    }
+    return false
   }
 
   function setMode(mode) {
@@ -253,9 +287,24 @@ export function installLiveEdit(config = {}) {
   function framePayload() {
     stepFreeFly(performance.now())
     const active = state.paused || state.viewMode !== 'presented' || state.overlays.length > 0 || state.isolate
-    if (!active) return null
+    const resampling = resampleShadowFrames > 0
+    if (resampling) resampleShadowFrames--
+    const freezeShadows = state.paused && state.freezeShadows && !resampling
+    const reqSnap = requestShadowSnapshot || resampling
+    requestShadowSnapshot = false
+    if (!active) {
+      return {
+        paused: false,
+        shadowAttribution: true,
+        freezeShadowAttribution: false,
+        ...(reqSnap ? { requestShadowSnapshot: true } : {}),
+      }
+    }
     return {
       paused: state.paused,
+      shadowAttribution: true,
+      freezeShadowAttribution: freezeShadows,
+      ...(reqSnap ? { requestShadowSnapshot: true } : {}),
       camera: state.paused ? {
         eye: [...state.camera.eye],
         target: [...state.camera.target],
@@ -270,6 +319,8 @@ export function installLiveEdit(config = {}) {
         isolate: state.isolate && state.selection.length > 0,
         selectedTags: state.selection.map(s => s.tag).filter(t => Number.isInteger(t) && t > 0),
         highlightSelected: state.highlightSelected,
+        freezeShadows,
+        ...(state.shadowHighlight ? { shadowHighlight: { ...state.shadowHighlight } } : {}),
       },
     }
   }
@@ -287,6 +338,9 @@ export function installLiveEdit(config = {}) {
       xray: state.xray,
       isolate: state.isolate,
       highlightSelected: state.highlightSelected,
+      shadowPanelOpen: state.shadowPanelOpen,
+      freezeShadows: state.freezeShadows,
+      shadowHighlight: state.shadowHighlight ? { ...state.shadowHighlight } : null,
       gizmoMode: state.gizmoMode,
       historyOpen: state.historyOpen,
       pointerLocked: !!document.pointerLockElement,
@@ -501,6 +555,33 @@ export function installLiveEdit(config = {}) {
     setXray(v) { state.xray = Boolean(v); emit(); return state.xray },
     setIsolate(v) { state.isolate = Boolean(v); emit(); return state.isolate },
     setHighlight(v) { state.highlightSelected = Boolean(v); emit(); return state.highlightSelected },
+    setShadowPanelOpen(v) {
+      state.shadowPanelOpen = Boolean(v)
+      if (state.shadowPanelOpen) requestShadowSnapshot = true
+      emit()
+      return state.shadowPanelOpen
+    },
+    setFreezeShadows(v) {
+      state.freezeShadows = Boolean(v)
+      requestShadowSnapshot = true
+      emit()
+      return state.freezeShadows
+    },
+    setShadowHighlight(hl, bounds = null) {
+      const clean = cleanShadowHighlight(hl)
+      state.shadowHighlight = clean
+      shadowHighlightBounds = clean && bounds ? bounds : null
+      if (clean && !state.overlays.includes('shadowCasters')) {
+        state.overlays = [...state.overlays, 'shadowCasters']
+      }
+      emit()
+      return state.shadowHighlight
+    },
+    resampleShadows() {
+      resampleShadowFrames = 1
+      requestShadowSnapshot = true
+      emit()
+    },
     setGizmoMode(m) { if (['translate', 'rotate', 'scale'].includes(m)) { state.gizmoMode = m; emit() } },
     setHistoryOpen(v) { state.historyOpen = Boolean(v); emit(); return state.historyOpen },
     toggleHistory(force) {

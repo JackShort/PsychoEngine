@@ -33,7 +33,11 @@ pub struct Instances{
     pub pair:f32,
     pub draws:usize,pub fine:usize, pub count:usize,
     pub deferred:usize,pub peak:f32,pub requests:Vec<u32>,
-    pub triangles:usize
+    pub triangles:usize,
+    pub shadow_triangles:usize,
+    collect_shadow_attribution:bool,
+    pending_attr:[Vec<crate::shadow_attribution::RawCasterSubmission>;CASCADES],
+    committed_attr:Vec<crate::shadow_attribution::RawCasterSubmission>,
 }
 impl Instances{
     pub fn new(d:&Device,groups:&[Prototype],forest:&[art::refinement::Group],output:usize)->Result<Self,String>{
@@ -61,11 +65,21 @@ impl Instances{
             sun_frustums:None,local_shadows:true,
             focus:Vec3::ZERO,pair:0.,
             draws:0,fine:0,count:n,deferred:0,peak:0.,requests:vec![],triangles:0,
+            shadow_triangles:0,
+            collect_shadow_attribution:false,
+            pending_attr:std::array::from_fn(|_|vec![]),
+            committed_attr:vec![],
         })
     }
     pub fn set_sun_cascades(&mut self,frustums:[Frustum;CASCADES],local_shadows:bool){
         self.sun_frustums=Some(frustums);
         self.local_shadows=local_shadows;
+    }
+    pub fn set_shadow_attribution(&mut self,enabled:bool){
+        self.collect_shadow_attribution=enabled;
+    }
+    pub(crate) fn shadow_attribution(&self)->&[crate::shadow_attribution::RawCasterSubmission]{
+        &self.committed_attr
     }
     pub fn update(&mut self,q:&Queue,groups:&[Prototype],clusters:&[Cluster],sight:Sight<'_>){
         let compact=sight.first().compact;
@@ -74,9 +88,12 @@ impl Instances{
             self.cascades[k].clear();
             self.pending_objects[k].clear();
             self.pending_draws[k].clear();
+            self.pending_attr[k].clear();
             self.cascade_hashes[k]=0;
             self.cascade_counts[k]=0;
         }
+        self.committed_attr.clear();
+        self.shadow_triangles=0;
         self.items.push(Object{model:Mat4::IDENTITY,tint_tag:vec4(1.,1.,1.,0.)});
         self.draws=0;self.fine=0;self.deferred=0;self.peak=0.;self.triangles=0;
         self.jobs.reset();
@@ -133,6 +150,34 @@ impl Instances{
                       let use_fine=fine_shadow&&(k<2||k==crate::cascades::DETAIL_CASCADE);
                       let block=if use_fine{c.fine}else{c.coarse};
                       if use_fine{sun_fine[k].push(actor)}else{sun_coarse[k].push(actor)}
+                      if self.collect_shadow_attribution{
+                         let lod=if use_fine{
+                            crate::shadow_attribution::CasterLod::Fine
+                         }else if clustered.is_some(){
+                            crate::shadow_attribution::CasterLod::Foundation
+                         }else{
+                            crate::shadow_attribution::CasterLod::Coarse
+                         };
+                         let asset=if !proto.name.is_empty(){
+                            proto.name.clone()
+                         }else{
+                            format!("prototype#{}",proto.id)
+                         };
+                         self.pending_attr[k].push(crate::shadow_attribution::RawCasterSubmission{
+                            cascade:k,
+                            source:crate::shadow_attribution::CasterSource::Prototype,
+                            asset,
+                            lod,
+                            bucket:crate::shadow_attribution::CasterBucket::Static,
+                            instance_key:(u64::from(proto.id)<<32)|(placement as u64),
+                            draw_key:(u64::from(proto.id)<<1)|u64::from(use_fine),
+                            triangles:block[1] as usize/3,
+                            bounds:crate::shadow_attribution::BoundsAabb::from_sphere(p.to_array(),r),
+                            reasons:crate::shadow_attribution::CasterReasons::STATIC_FULL_REDRAW,
+                            entity:None,
+                            tag:(v.tag!=0).then_some(v.tag),
+                         });
+                      }
                       let stamp=(proto.id as u64).wrapping_mul(0x9e3779b97f4a7c15)
                          ^((placement as u64)<<16)
                          ^((block[0] as u64)<<32)
@@ -170,20 +215,44 @@ impl Instances{
     /// Append instance placements only for cascades that actually draw this frame,
     /// then upload the vertex buffer once.
     pub fn commit_shadows(&mut self,q:&Queue,actions:[Action;CASCADES],wind:bool){
+        self.shadow_triangles=0;
+        self.committed_attr.clear();
         for k in 0..CASCADES{
             let need=if wind{actions[k].draws_dynamic()}else{actions[k].draws_static()};
             if !need||self.pending_draws[k].is_empty(){
                 self.pending_objects[k].clear();
                 self.pending_draws[k].clear();
+                self.pending_attr[k].clear();
                 continue;
             }
             let base=self.items.len()as u32;
             self.items.extend_from_slice(&self.pending_objects[k]);
             for d in self.pending_draws[k].drain(..){
+                let tris=(d.indices.len()/3)*d.placements.len();
+                self.shadow_triangles+=tris;
                 self.cascades[k].push(Draw{
                     indices:d.indices,
                     placements:base+d.placements.start..base+d.placements.end,
                 });
+            }
+            if self.collect_shadow_attribution{
+                let bucket=if wind{
+                    crate::shadow_attribution::CasterBucket::Dynamic
+                }else{
+                    crate::shadow_attribution::CasterBucket::Static
+                };
+                let reasons=if wind{
+                    crate::shadow_attribution::CasterReasons::GLOBAL_WIND_BUCKET
+                }else{
+                    crate::shadow_attribution::CasterReasons::STATIC_FULL_REDRAW
+                };
+                for mut item in self.pending_attr[k].drain(..){
+                    item.bucket=bucket;
+                    item.reasons=reasons;
+                    self.committed_attr.push(item);
+                }
+            }else{
+                self.pending_attr[k].clear();
             }
             self.pending_objects[k].clear();
         }

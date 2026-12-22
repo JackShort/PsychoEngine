@@ -21,12 +21,20 @@ pub(crate) fn check_manifest(manifest:&Manifest)->Result<(),String>{
     Ok(())
 }
 
+pub(crate) struct StaticShadowCluster{
+ pub tag:u32,
+ pub asset:String,
+ pub triangles:usize,
+ pub bounds:crate::shadow_attribution::BoundsAabb,
+}
+
 pub struct Resources{
  pub fixed_signature:String,pub model_generation:u32,
  pub manifest:Manifest,pub visuals:Option<crate::visual::Visuals>,pub instances:crate::instances::Instances,
  /// Legacy scenery for the traced scene. Model parts keep theirs in `visuals`.
  pub scenery_trace:crate::traced::Library,
  pub fixed:Buffer,pub source:Buffer,pub shadow:Buffer,pub shadow_count:u32,
+ pub(crate) shadow_clusters:Vec<StaticShadowCluster>,
  pub sorted:Buffer,pub commands:Buffer,pub clusters:Buffer,
  pub ranges:Vec<Cluster>,pub resident:BTreeSet<u32>,pub requests:Vec<u32>,
  /// Pages that left residency, or were refused room, since the client
@@ -59,10 +67,29 @@ impl Resources{
     if vertex_count!=0{q.write_buffer(&fixed,0,bytemuck::cast_slice(&g.mesh.verts));}
     if index_count!=0{q.write_buffer(&source,0,bytemuck::cast_slice(&g.mesh.indices));}
     let mut shadow_indices=vec![];
+    let mut shadow_clusters=vec![];
     for c in &g.clusters{
         if c.fine[2]&CAST==0{continue}
         let begin=c.coarse[0]as usize;
-        shadow_indices.extend_from_slice(&g.mesh.indices[begin..begin+c.coarse[1]as usize])
+        let len=c.coarse[1]as usize;
+        let slice=&g.mesh.indices[begin..begin+len];
+        shadow_indices.extend_from_slice(slice);
+        let tag=c.coarse[2];
+        let asset=manifest.labels.get(&tag).cloned().unwrap_or_else(||match tag{
+            1000=>"terrain".to_owned(),
+            0=>"staticMesh".to_owned(),
+            id=>format!("staticMesh#{id}"),
+        });
+        let mut bounds=crate::shadow_attribution::BoundsAabb::empty();
+        for &idx in slice{
+            if let Some(v)=g.mesh.verts.get(idx as usize){
+                bounds.union_point(v.pos);
+            }
+        }
+        if !bounds.is_valid(){
+            bounds=crate::shadow_attribution::BoundsAabb::from_sphere([c.sphere[0],c.sphere[1],c.sphere[2]],c.sphere[3]);
+        }
+        shadow_clusters.push(StaticShadowCluster{tag,asset,triangles:len/3,bounds});
     }
     let shadow=if shadow_indices.is_empty(){empty(d,"empty shadow mesh",B::INDEX,4)}else{upload(d,"resident shadow mesh",B::INDEX,&shadow_indices)};
     let shadow_count=shadow_indices.len()as u32;
@@ -71,7 +98,7 @@ impl Resources{
     let commands=empty(d,"indexed indirect commands and counters",B::STORAGE|B::INDIRECT|B::COPY_DST|B::COPY_SRC,48+16*g.clusters.len().max(1));
     let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()
         +instances.cuts.as_ref().map_or(0,|v|v.bytes);
-    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,sorted,commands,clusters,
+    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,shadow_clusters,sorted,commands,clusters,
        ranges:g.clusters,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
  }
  /// Models count as they are now. Fine cloth, hair and instance lists add buffers while the game runs.
@@ -148,10 +175,13 @@ impl Resources{
     state.wind=wind;
     if let Some(v)=&self.visuals{
         let (sh,sc,dh,dc)=v.sun_shadow_hashes();
+        let (wh,nwh)=v.sun_dynamic_split_hashes();
         state.static_hashes=sh;
         state.static_counts=sc;
         state.dynamic_hashes=dh;
         state.dynamic_counts=dc;
+        state.wind_hashes=wh;
+        state.non_wind_dynamic_hashes=nwh;
     }
     let wind_mix=if wind{
         ((wind_strength.to_bits() as u64)<<32)|(seconds.to_bits() as u64)
@@ -162,6 +192,7 @@ impl Resources{
             if wind{
                 let h=(self.shadow_count as u64).wrapping_mul(0x9e3779b97f4a7c15)^wind_mix;
                 state.dynamic_hashes[k]=state.dynamic_hashes[k].wrapping_mul(0x100000001b3)^h;
+                state.wind_hashes[k]=state.wind_hashes[k].wrapping_mul(0x100000001b3)^h;
                 state.dynamic_counts[k]+=1;
             }else{
                 let h=(self.shadow_count as u64).wrapping_mul(0x9e3779b97f4a7c15);
@@ -172,7 +203,9 @@ impl Resources{
         if self.instances.cascade_counts[k]>0{
             let h=self.instances.cascade_hashes[k];
             if wind{
-                state.dynamic_hashes[k]=state.dynamic_hashes[k].wrapping_mul(0x100000001b3)^(h^wind_mix);
+                let wh=h^wind_mix;
+                state.dynamic_hashes[k]=state.dynamic_hashes[k].wrapping_mul(0x100000001b3)^wh;
+                state.wind_hashes[k]=state.wind_hashes[k].wrapping_mul(0x100000001b3)^wh;
                 state.dynamic_counts[k]+=self.instances.cascade_counts[k];
             }else{
                 state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^h;
@@ -182,9 +215,78 @@ impl Resources{
     }
     state
  }
+ pub fn set_shadow_attribution(&mut self,enabled:bool){
+    self.instances.set_shadow_attribution(enabled);
+    if let Some(v)=&mut self.visuals{
+        v.set_shadow_attribution(enabled);
+    }
+ }
  pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:bool)->bool{
     self.instances.commit_shadows(q,actions,wind);
     self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions))
+ }
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn build_shadow_attribution(
+    &self,
+    frame:u32,
+    tick:u32,
+    actions:[crate::cascades::Action;crate::cascades::CASCADES],
+    reasons:&[Vec<crate::cascades::RefreshReason>;crate::cascades::CASCADES],
+    has_dynamic:[bool;crate::cascades::CASCADES],
+    wind:bool,
+    clock:Option<&crate::timing::Timer>,
+ ) -> crate::shadow_attribution::ShadowAttribution {
+    use crate::cascades::{Action,CASCADES};
+    use crate::shadow_attribution::{
+        CasterBucket,CasterLod,CasterReasons,CasterSource,RawCasterSubmission,RendererShadowTotals,
+        ShadowAttribution,
+    };
+    let mut subs=Vec::new();
+    if let Some(v)=&self.visuals{
+        subs.extend_from_slice(v.shadow_attribution());
+    }
+    subs.extend_from_slice(self.instances.shadow_attribution());
+    let mut static_mesh_renderer_tris=0usize;
+    if self.shadow_count>0{
+        let (bucket,creasons)=if wind{
+            (CasterBucket::Dynamic,CasterReasons::GLOBAL_WIND_BUCKET)
+        }else{
+            (CasterBucket::Static,CasterReasons::STATIC_FULL_REDRAW)
+        };
+        for k in 0..CASCADES{
+            let drawn=if wind{
+                actions[k].draws_dynamic()&&(actions[k]==Action::Full||has_dynamic[k])
+            }else{
+                actions[k].draws_static()
+            };
+            if !drawn{continue}
+            static_mesh_renderer_tris+=self.shadow_count as usize/3;
+            for (cluster_idx,cluster) in self.shadow_clusters.iter().enumerate(){
+                if cluster.triangles==0{continue}
+                subs.push(RawCasterSubmission{
+                    cascade:k,
+                    source:CasterSource::StaticMesh,
+                    asset:cluster.asset.clone(),
+                    lod:CasterLod::Static,
+                    bucket,
+                    instance_key:cluster_idx as u64,
+                    draw_key:0,
+                    triangles:cluster.triangles,
+                    bounds:cluster.bounds,
+                    reasons:creasons,
+                    entity:None,
+                    tag:(cluster.tag!=0).then_some(cluster.tag),
+                });
+            }
+        }
+    }
+    let timings=std::array::from_fn(|k|clock.and_then(|c|c.sun_cascade_timing(k)));
+    let renderer_totals=RendererShadowTotals{
+        visuals:self.visuals.as_ref().map_or(0,|v|v.shadow_triangles()),
+        instances:self.instances.shadow_triangles,
+        static_mesh:static_mesh_renderer_tris,
+    };
+    ShadowAttribution::build(frame,tick,wind,actions,reasons,timings,subs,renderer_totals)
  }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize,custom:Option<&mut crate::materials::CustomMaterials>){
@@ -240,6 +342,8 @@ impl Resources{
        "residentPageBytes":self.manifest.pages.iter().filter(|p|self.resident.contains(&p.id)).map(|p|p.bytes).sum::<usize>(),
        "instances":self.instances.count,"visibleInstances":self.instances.draws,"fineInstances":self.instances.fine,
        "instancedTriangles":instanced_triangles,
+       "instancedShadowTriangles":self.instances.shadow_triangles,
+       "staticShadowMeshTriangles":self.shadow_count as usize/3,
        "directInstancedTriangles":self.instances.triangles,
        "opaqueTriangles":visual_opaque+instanced_triangles+self.index_count/3,
        "transparentTriangles":transparent_triangles,

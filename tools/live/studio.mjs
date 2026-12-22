@@ -30,8 +30,36 @@ export function installStudio() {
       .topbar{position:fixed;top:8px;left:8px;right:8px;display:flex;flex-direction:column;gap:6px;pointer-events:none}
       .row{display:flex;flex-wrap:wrap;gap:4px;align-items:center;background:rgba(10,15,24,.88);
         border:1px solid rgba(120,165,210,.25);border-radius:8px;padding:5px 8px;pointer-events:auto;backdrop-filter:blur(8px)}
-      .cache{gap:6px 14px;max-width:min(100%,820px);font-size:11px;color:#cfe2f7;font-variant-numeric:tabular-nums}
+      .cache{gap:6px 14px;max-width:min(100%,920px);font-size:11px;color:#cfe2f7;font-variant-numeric:tabular-nums;flex-direction:column;align-items:stretch}
+      .cache-bar{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
       .cache select{color-scheme:dark}
+      .sc-cascades{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+      .sc-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:5px;cursor:pointer;font:inherit;font-size:11px;
+        background:rgba(14,22,34,.9);border:1px solid rgba(120,165,210,.28);color:#cfe2f7}
+      .sc-pill:hover{border-color:rgba(112,216,255,.7)}
+      .sc-pill.on{background:rgba(32,148,204,.32);border-color:#4ae2ff;color:#fff}
+      .sc-act{font-size:9px;padding:1px 4px;border-radius:3px;text-transform:uppercase;background:rgba(120,165,210,.18);color:#a8cbe8}
+      .sc-act.full{background:rgba(255,152,72,.22);color:#ffc48c}
+      .sc-act.compose,.sc-act.build{background:rgba(74,226,255,.2);color:#9bf2ff}
+      .sc-act.skip{opacity:.6}
+      .sc-meta{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;justify-content:space-between;font-size:10px;color:#9ab6d4}
+      .sc-reasons{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+      .sc-chip{font-size:9px;padding:1px 5px;border-radius:3px;background:rgba(255,196,86,.16);border:1px solid rgba(255,196,86,.4);color:#ffe0a3}
+      .sc-chip.ok{background:rgba(91,227,125,.14);border-color:rgba(91,227,125,.42);color:#b8f8c7}
+      .sc-chip.unk{background:rgba(160,175,195,.16);border-color:rgba(160,175,195,.38);color:#cfdbe8}
+      .sc-table-wrap{max-height:210px;overflow:auto;border:1px solid rgba(120,165,210,.22);border-radius:5px;background:rgba(7,12,19,.86)}
+      .sc-table{width:100%;border-collapse:collapse;font-size:11px;font-variant-numeric:tabular-nums}
+      .sc-table th{position:sticky;top:0;background:rgba(15,23,36,.96);color:#8ad8ff;font-size:10px;text-align:left;padding:4px 6px;border-bottom:1px solid rgba(120,165,210,.24)}
+      .sc-table th.num,.sc-table td.num{text-align:right}
+      .sc-table td{padding:4px 6px;border-bottom:1px solid rgba(255,255,255,.05);vertical-align:middle}
+      .sc-row{cursor:pointer}
+      .sc-row:hover{background:rgba(74,226,255,.12)}
+      .sc-row.on{background:rgba(74,226,255,.24);outline:1px solid rgba(74,226,255,.75)}
+      .sc-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:4px}
+      .sc-dot.static{background:#52e5ff}
+      .sc-dot.dynamic{background:#ff55cc}
+      .sc-foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:10px;color:#8fa6bf}
+      .sc-empty{padding:10px 8px;text-align:center;color:#8fa6bf;font-size:11px}
       .tag{color:#7ee8ff;font-weight:700;margin-right:4px}
       .sep{width:1px;height:16px;background:rgba(255,255,255,.15);margin:0 4px}
       .hoverbar{position:fixed;left:10px;bottom:10px;background:rgba(10,15,24,.88);border:1px solid rgba(120,165,210,.28);
@@ -376,11 +404,14 @@ export function installStudio() {
       const open = cacheBox.classList.toggle('hidden') === false
       cacheBtn.setAttribute('aria-expanded', String(open))
       cacheBtn.classList.toggle('on', open)
+      edit.setShadowPanelOpen?.(open)
     })
     cacheBtn.dataset.action = 'shadow-cache'
     cacheBtn.setAttribute('aria-expanded', 'false')
     cacheBtn.classList.add('hidden')
     modeRow.appendChild(cacheBtn)
+    const cacheBar = document.createElement('div')
+    cacheBar.className = 'cache-bar'
     const budgetLabel = document.createElement('label')
     budgetLabel.textContent = 'Static depth '
     const budget = document.createElement('select')
@@ -404,15 +435,177 @@ export function installStudio() {
       pinned.classList.toggle('hidden', !show)
     })
     pin.setAttribute('aria-pressed', 'false')
-    cacheBox.append(budgetLabel, pin, usage, owners, activity, timing)
+    const freezeBtn = mkBtn('Frozen', () => {
+      edit.setFreezeShadows?.(!edit.state().freezeShadows)
+    }, 'pill sm on')
+    freezeBtn.dataset.action = 'shadow-freeze'
+    freezeBtn.title = 'Freeze the sampled sun shadow frame while orbiting so paused frames do not overwrite redraw attribution with Skip.'
+    const resampleBtn = mkBtn('Resample', () => {
+      edit.resampleShadows?.()
+    }, 'pill sm')
+    resampleBtn.dataset.action = 'shadow-resample'
+    resampleBtn.title = 'Capture a fresh sun shadow attribution snapshot from the current view.'
+    cacheBar.append(budgetLabel, pin, freezeBtn, resampleBtn, usage, owners, activity, timing)
+
+    const cascadeRow = document.createElement('div')
+    cascadeRow.className = 'sc-cascades'
+    cascadeRow.dataset.role = 'shadow-cascades'
+    const cascadeMeta = document.createElement('div')
+    cascadeMeta.className = 'sc-meta'
+    const casterWrap = document.createElement('div')
+    casterWrap.className = 'sc-table-wrap'
+    casterWrap.dataset.role = 'shadow-casters'
+    const casterFoot = document.createElement('div')
+    casterFoot.className = 'sc-foot'
+
+    cacheBox.append(cacheBar, cascadeRow, cascadeMeta, casterWrap, casterFoot)
     topbar.appendChild(cacheBox)
     budget.onchange = () => {
       globalThis.__studioShadowCache?.(budget.value)
+      edit.resampleShadows?.()
       budget.blur()
     }
     const mib = bytes => Math.round(bytes / 1048576 * 100) / 100
+    const fmtTris = n => {
+      if (!Number.isFinite(n)) return '0'
+      if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
+      if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k'
+      return String(Math.round(n))
+    }
+    let lastShadowAttr = null
+    let selectedCascade = null
+    let bucketFilter = 'all'
+
+    function renderShadowCasters() {
+      const st = edit.state()
+      freezeBtn.textContent = st.freezeShadows ? 'Frozen' : 'Live'
+      freezeBtn.classList.toggle('on', Boolean(st.freezeShadows))
+      const attr = lastShadowAttr
+      cascadeRow.replaceChildren()
+      cascadeMeta.replaceChildren()
+      casterWrap.replaceChildren()
+      casterFoot.replaceChildren()
+      if (!attr || !Array.isArray(attr.cascades)) {
+        const empty = document.createElement('div')
+        empty.className = 'sc-empty'
+        empty.textContent = 'Waiting for sampled sun shadow attribution… click Resample to sample now.'
+        casterWrap.appendChild(empty)
+        return
+      }
+      if (!selectedCascade || !attr.cascades.some(c => c.name === selectedCascade)) {
+        const busiest = [...attr.cascades].sort((a, b) => (b.submittedTriangles || 0) - (a.submittedTriangles || 0))[0]
+        selectedCascade = busiest?.submittedTriangles > 0 ? busiest.name : (attr.cascades[0]?.name || 'near')
+      }
+      for (const c of attr.cascades) {
+        const btn = document.createElement('button')
+        btn.className = 'sc-pill' + (c.name === selectedCascade ? ' on' : '')
+        btn.dataset.cascade = c.name
+        const actCls = c.action === 'full' ? 'full' : c.action === 'skip' ? 'skip' : 'compose'
+        const msTxt = Number.isFinite(c.gpuMs) ? c.gpuMs.toFixed(2) + 'ms' : '—'
+        btn.innerHTML = ''
+        const nEl = document.createElement('strong'); nEl.textContent = c.name
+        const aEl = document.createElement('span'); aEl.className = 'sc-act ' + actCls; aEl.textContent = c.action
+        const tEl = document.createElement('span'); tEl.textContent = fmtTris(c.submittedTriangles) + ' △'
+        const gEl = document.createElement('span'); gEl.textContent = msTxt; gEl.title = 'Whole-pass GPU duration from latest timestamp batch (not per-object)'
+        btn.append(nEl, aEl, tEl, gEl)
+        btn.onclick = () => { selectedCascade = c.name; renderShadowCasters() }
+        cascadeRow.appendChild(btn)
+      }
+      const cur = attr.cascades.find(c => c.name === selectedCascade) || attr.cascades[0]
+      if (!cur) return
+
+      const reasonsBox = document.createElement('div')
+      reasonsBox.className = 'sc-reasons'
+      const rLbl = document.createElement('span'); rLbl.textContent = 'Why:'
+      reasonsBox.appendChild(rLbl)
+      for (const reason of cur.refreshReasons || ['unknown']) {
+        const chip = document.createElement('span')
+        chip.className = 'sc-chip' + (reason === 'unchanged' || reason === 'cadenceHold' ? ' ok' : reason === 'unknown' ? ' unk' : '')
+        chip.textContent = reason
+        reasonsBox.appendChild(chip)
+      }
+      const splitSpan = document.createElement('span')
+      splitSpan.textContent = `Static ${fmtTris(cur.staticTriangles)} △ · Dynamic ${fmtTris(cur.dynamicTriangles)} △ · ${cur.drawCount} draws`
+      reasonsBox.appendChild(splitSpan)
+
+      const filterBox = document.createElement('div')
+      filterBox.className = 'sc-reasons'
+      for (const b of ['all', 'static', 'dynamic']) {
+        const fb = mkBtn(b[0].toUpperCase() + b.slice(1), () => { bucketFilter = b; renderShadowCasters() }, 'pill sm' + (bucketFilter === b ? ' on' : ''))
+        fb.dataset.bucketFilter = b
+        filterBox.appendChild(fb)
+      }
+      if (st.shadowHighlight) {
+        const clearBtn = mkBtn('Clear bounds', () => edit.setShadowHighlight?.(null), 'pill sm warn')
+        clearBtn.dataset.action = 'shadow-clear-highlight'
+        filterBox.appendChild(clearBtn)
+      }
+      cascadeMeta.append(reasonsBox, filterBox)
+
+      const rows = (cur.rows || []).filter(r => bucketFilter === 'all' || r.bucket === bucketFilter)
+      if (!rows.length) {
+        const empty = document.createElement('div')
+        empty.className = 'sc-empty'
+        empty.textContent = cur.redrawn
+          ? `No ${bucketFilter === 'all' ? '' : bucketFilter + ' '}casters submitted in ${cur.name}.`
+          : `${cur.name} skipped (${(cur.refreshReasons || ['unknown']).join(', ')}) — 0 shadow triangles redrawn on this frame.`
+        casterWrap.appendChild(empty)
+      } else {
+        const table = document.createElement('table')
+        table.className = 'sc-table'
+        const thead = document.createElement('thead')
+        const hr = document.createElement('tr')
+        for (const [label, isNum] of [['Asset', false], ['LOD', false], ['Bucket', false], ['Inst', true], ['Triangles', true], ['Share', true], ['Why', false]]) {
+          const th = document.createElement('th')
+          if (isNum) th.className = 'num'
+          th.textContent = label
+          hr.appendChild(th)
+        }
+        thead.appendChild(hr)
+        table.appendChild(thead)
+        const tbody = document.createElement('tbody')
+        const activeRowId = st.shadowHighlight?.rowId || null
+        for (const row of rows) {
+          const tr = document.createElement('tr')
+          const selected = activeRowId === row.rowId
+          tr.className = 'sc-row' + (selected ? ' on' : '')
+          tr.dataset.rowId = row.rowId
+          tr.title = 'Click to highlight world-space caster AABB bounds in the scene (press F to frame, X for X-Ray)'
+          tr.onclick = () => {
+            if (selected) edit.setShadowHighlight?.(null)
+            else edit.setShadowHighlight?.({ rowId: row.rowId }, row.bounds || null)
+          }
+          const tdAsset = document.createElement('td'); tdAsset.textContent = row.asset + (row.source !== 'visual' ? ` (${row.source})` : '')
+          const tdLod = document.createElement('td'); tdLod.textContent = row.lod
+          const tdBucket = document.createElement('td')
+          const dot = document.createElement('span'); dot.className = 'sc-dot ' + row.bucket
+          tdBucket.append(dot, document.createTextNode(row.bucket))
+          const tdInst = document.createElement('td'); tdInst.className = 'num'; tdInst.textContent = String(row.instanceCount)
+          const tdTris = document.createElement('td'); tdTris.className = 'num'; tdTris.textContent = fmtTris(row.submittedTriangles)
+          const tdShare = document.createElement('td'); tdShare.className = 'num'; tdShare.textContent = Math.round((row.cascadeShare || 0) * 100) + '%'
+          const tdWhy = document.createElement('td'); tdWhy.textContent = (row.reasons || ['unknown']).join(', ')
+          tr.append(tdAsset, tdLod, tdBucket, tdInst, tdTris, tdShare, tdWhy)
+          tbody.appendChild(tr)
+        }
+        table.appendChild(tbody)
+        casterWrap.appendChild(table)
+      }
+
+      const rec = attr.reconciliation
+      const recEl = document.createElement('span')
+      recEl.textContent = rec
+        ? `Frame #${attr.frame} · T:${attr.tick} · ${attr.frozen ? 'Frozen' : 'Live'} · Reconciles ${rec.reconciles ? '✓' : '✗'} (${fmtTris(rec.attributedTotalTriangles)}/${fmtTris(rec.rendererTotalTriangles)} △)`
+        : `Frame #${attr.frame} · T:${attr.tick}`
+      const noteEl = document.createElement('span')
+      noteEl.textContent = 'Geometry counts only — not per-object GPU time.'
+      casterFoot.append(recEl, noteEl)
+    }
+
     function cacheSample(detail) {
       const c = detail?.sunCascadeRefresh?.staticCache
+      if (detail?.sunShadowAttribution) {
+        lastShadowAttr = detail.sunShadowAttribution
+      }
       if (!c?.layerBytes || !globalThis.__studioShadowCache) {
         pinned.classList.add('hidden')
         cacheBtn.classList.add('hidden')
@@ -449,6 +642,7 @@ export function installStudio() {
       pinned.textContent = 'Sun cache ' + mib(c.usedBytes) + ' MiB · ' + c.hits + ' reuses · ' +
         c.bypasses + ' bypasses · ' + timing.textContent
       timing.title = 'Latest GPU pass spans. They can overlap. A dash means no timestamp is available.'
+      renderShadowCasters()
     }
     new PerformanceObserver(list => {
       const mark = list.getEntriesByName('game-passes').at(-1)
@@ -1122,6 +1316,7 @@ export function installStudio() {
       renderGizmo(st)
       renderInspector(st)
       renderHistory(st)
+      renderShadowCasters()
     }
 
     edit.subscribe(render)

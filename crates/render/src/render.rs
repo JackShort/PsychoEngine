@@ -62,6 +62,10 @@ struct Camera{
     /// A frame of a live player. Its `cut` and `clearGi` follow a resize or a quality change,
     /// which must not restart what is moving. Films and stills start afresh with them.
     live:bool,
+    /// Opt-in per-cascade sun shadow caster attribution for diagnostics and Studio.
+    shadow_attribution:bool,
+    /// Freeze the sampled sun shadow attribution snapshot while inspecting or orbiting.
+    freeze_shadow_attribution:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
     #[cfg(target_arch="wasm32")]live_view:Option<diagnostics::LiveView>,
     /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
@@ -77,7 +81,7 @@ impl Default for Camera{
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       measure_draw:None,mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -784,6 +788,8 @@ pub struct Renderer{
    /// Compiles later pipelines off the frame, where the host can.
    #[cfg(target_arch="wasm32")]pub(crate) pipelines:Option<PipelineBatch>,
    reference:std::cell::RefCell<Option<diagnostics::Reference>>,
+   shadow_attribution:Option<crate::shadow_attribution::ShadowAttribution>,
+   frozen_shadow_attribution:Option<crate::shadow_attribution::ShadowAttribution>,
    #[cfg(not(target_arch="wasm32"))]capture:Option<native::Capture>,
    /// When the device was ready and when its pipelines were, by `timestamp`.
    #[cfg(not(target_arch="wasm32"))]opened:[f64;2],
@@ -1245,6 +1251,8 @@ impl Plan{
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          reference:Default::default(),
+         shadow_attribution:None,
+         frozen_shadow_attribution:None,
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
          presentation:Default::default(),
          anti_aliasing:Default::default(),
@@ -1262,6 +1270,13 @@ impl Renderer{
       let (next,rebind)=self.steady.materials.material_slice(&self.device,&self.queue,slot,edge,data,offset).map_err(err)?;
       if next==0{self.material_ready(rebind)}
       Ok(next)
+   }
+   pub(crate) fn active_shadow_attribution(&self)->Option<(&crate::shadow_attribution::ShadowAttribution,bool)>{
+      if let Some(frozen)=&self.frozen_shadow_attribution{
+         Some((frozen,true))
+      }else{
+         self.shadow_attribution.as_ref().map(|live|(live,false))
+      }
    }
 }
 #[wasm_bindgen]
@@ -1467,6 +1482,9 @@ impl Renderer{
        report["localShadows"]["shadowModes"]=shadow_modes.clone();
        report["localLightShadowModes"]=shadow_modes;
        report["sunCascadeRefresh"]=r.distant.refresh_report();
+       if let Some((attr,frozen))=self.active_shadow_attribution(){
+           report["sunShadowAttribution"]=attr.to_json(frozen);
+       }
        report["scalableTargetBytes"]=json!(self.targets.scalable_bytes()+
            self.subs.iter().map(views::Sub::scalable_bytes).sum::<usize>());
        let (vis_opaque,inst_opaque,static_opaque)=r.world.opaque_triangles();
@@ -1733,8 +1751,22 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
       let skip_maps=offline&&matches!(f.settings[2],4|12);
-      let frustums=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
+      #[cfg(target_arch="wasm32")]
+      let (live_active,live_freeze,live_wants_shadows)=(
+          camera.live_view.as_ref().is_some_and(|v|v.active),
+          camera.live_view.as_ref().is_some_and(|v|v.active&&v.freeze_shadows),
+          camera.live_view.as_ref().is_some_and(|v|v.active&&(v.freeze_shadows||v.shadow_highlight.is_some()||v.overlays.iter().any(|o|o=="shadowCasters"))),
+      );
+      #[cfg(not(target_arch="wasm32"))]
+      let (live_active,live_freeze,live_wants_shadows)=(false,false,false);
+      let want_freeze=camera.freeze_shadow_attribution||live_freeze;
+      let want_attr=camera.shadow_attribution||live_wants_shadows||want_freeze;
+      let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
+      let r=&mut self.steady;
+      let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
+      let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
+      r.world.set_shadow_attribution(need_build_attr);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
@@ -1745,10 +1777,6 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // neither the mark nor the pass costs anything.
       let flesh=r.world.visuals.as_ref().map_or(0.,|v|v.flesh());
       f.shading[1]=(self.targets.skin.is_some()&&quality.has(quality::SUBSURFACE)&&camera.debug==0&&flesh>=crate::skin::NEAR[0])as u32;
-      #[cfg(target_arch="wasm32")]
-      let live_active=camera.live_view.as_ref().is_some_and(|v|v.active);
-      #[cfg(not(target_arch="wasm32"))]
-      let live_active=false;
       let vis_active=quality.has(quality::VIS_BUFFER)&&!matches!(f.settings[2],4|12)&&!live_active
           &&r.world.visuals.as_ref().is_some_and(|m|m.vis_supported);
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active);
@@ -1829,13 +1857,35 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
       };
       let r=&mut self.steady;
-      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustums,sun_position,&shadow_state,reset||offline,offline,skip_maps);
+      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,sun_position,&shadow_state,reset,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
       if instances_reallocated{
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
           self.targets.rebind_steady(&self.device,&self.program,&self.steady);
           self.rebind_subs();
           self.invalidate_live_inspector();
+      }
+      if need_build_attr{
+          let built=self.steady.world.build_shadow_attribution(
+              self.frames.wrapping_add(1),
+              ticks,
+              self.steady.distant.actions,
+              &self.steady.distant.reasons,
+              self.steady.distant.has_dynamic,
+              shadow_state.wind,
+              self.clock.as_ref(),
+          );
+          self.shadow_attribution=Some(built);
+      }
+      if want_freeze{
+          if self.frozen_shadow_attribution.is_none(){
+              self.frozen_shadow_attribution=self.shadow_attribution.clone();
+          }
+      }else{
+          self.frozen_shadow_attribution=None;
+          if !want_attr{
+              self.shadow_attribution=None;
+          }
       }
       let r=&mut self.steady;
       if offline && !camera.film_lights.is_empty()

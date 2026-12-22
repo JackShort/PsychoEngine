@@ -15,7 +15,14 @@ const FLOATS: &[&str] = &[
     "color", "direct", "indirect", "specular", "shadow", "albedo", "bounce", "emission", "fog",
     "normals", "material", "velocity", "localRadiance", "airVisibility", "skin", "cloud",
 ];
-const OVERLAYS: &[&str] = &["bounds", "colliders", "skeleton", "joints", "navigation"];
+const OVERLAYS: &[&str] = &[
+    "bounds",
+    "colliders",
+    "skeleton",
+    "joints",
+    "navigation",
+    "shadowCasters",
+];
 const SIGHT: &[&str] = &["depth", "deviceDepth", "ids", "materialIds"];
 
 pub(super) fn request(db: &Db, s: &Session, revision: &str, input: &mut Value) -> Result<()> {
@@ -69,6 +76,9 @@ pub(super) fn metadata(out: &Value, input: &Value, scope: &str, label: &str) -> 
     }
     if label == "bounds" {
         result["groundY"] = input["args"]["groundY"].clone()
+    }
+    if label == "shadowCasters" && input["args"].get("shadowHighlight").is_some() {
+        result["shadowHighlight"] = input["args"]["shadowHighlight"].clone()
     }
     // Hold the channel and scope out of the shared-frame key. A sight mask
     // must be reusable by the sibling color, shading and fragment channels.
@@ -130,6 +140,7 @@ pub(super) fn compare_conditions(
         "xray",
         "navigation",
         "groundY",
+        "shadowHighlight",
         "depthRange",
     ] {
         if l[key] != r[key] {
@@ -393,6 +404,36 @@ pub(super) fn summary(out: &Value, summary: &mut Value) {
         if !forward.is_empty(){
             summary["forwardStats"]=Value::Object(forward);
         }
+        if let Some(attr)=frame.get("sunShadowAttribution").and_then(Value::as_object){
+            let cascades=attr.get("cascades").and_then(Value::as_array).map(|list|{
+                list.iter().map(|c|{
+                    let top=c["rows"].as_array().map(|rows|rows.iter().take(3).map(|r|json!({
+                        "rowId":r["rowId"],"source":r["source"],"asset":r["asset"],"lod":r["lod"],
+                        "bucket":r["bucket"],"instanceCount":r["instanceCount"],
+                        "submittedTriangles":r["submittedTriangles"],"cascadeShare":r["cascadeShare"],
+                        "reasons":r["reasons"]
+                    })).collect::<Vec<_>>()).unwrap_or_default();
+                    json!({
+                        "name":c["name"],"action":c["action"],"redrawn":c["redrawn"],
+                        "refreshReasons":c["refreshReasons"],"gpuMs":c["gpuMs"],
+                        "submittedTriangles":c["submittedTriangles"],"staticTriangles":c["staticTriangles"],
+                        "dynamicTriangles":c["dynamicTriangles"],"rowCount":c["rows"].as_array().map_or(0,Vec::len),
+                        "topCasters":top
+                    })
+                }).collect::<Vec<_>>()
+            }).unwrap_or_default();
+            summary["shadowAttribution"]=json!({
+                "frame":attr.get("frame"),
+                "tick":attr.get("tick"),
+                "windActive":attr.get("windActive"),
+                "metricNote":attr.get("metricNote"),
+                "totalSubmittedTriangles":attr.get("totalSubmittedTriangles"),
+                "totalStaticTriangles":attr.get("totalStaticTriangles"),
+                "totalDynamicTriangles":attr.get("totalDynamicTriangles"),
+                "reconciliation":attr.get("reconciliation"),
+                "cascades":cascades,
+            });
+        }
     }
 }
 
@@ -442,6 +483,42 @@ pub(super) fn records(db: &Db, a: &Value) -> Result<Value> {
         "roster" | "contacts" | "batches" | "regions" => array(&out["continuity"][table]),
         "clusters" | "pages" => array(&out["refinement"][table]),
         "visuals" => array(&out["frame"]["geometry"]["visuals"]["audit"]),
+        "shadowCascades" => array(&out["frame"]["sunShadowAttribution"]["cascades"])
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "index": c["index"],
+                    "name": c["name"],
+                    "action": c["action"],
+                    "redrawn": c["redrawn"],
+                    "staticDrawn": c["staticDrawn"],
+                    "dynamicDrawn": c["dynamicDrawn"],
+                    "refreshReasons": c["refreshReasons"],
+                    "gpuMs": c["gpuMs"],
+                    "gpuTimingFrame": c["gpuTimingFrame"],
+                    "submittedTriangles": c["submittedTriangles"],
+                    "staticTriangles": c["staticTriangles"],
+                    "dynamicTriangles": c["dynamicTriangles"],
+                    "drawCount": c["drawCount"],
+                    "instanceCount": c["instanceCount"],
+                    "rowCount": c["rows"].as_array().map_or(0, Vec::len),
+                })
+            })
+            .collect(),
+        "shadowCasters" => array(&out["frame"]["sunShadowAttribution"]["cascades"])
+            .into_iter()
+            .flat_map(|c| {
+                let action = c["action"].clone();
+                let refresh_reasons = c["refreshReasons"].clone();
+                array(&c["rows"]).into_iter().map(move |mut row| {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("cascadeAction".into(), action.clone());
+                        obj.insert("cascadeRefreshReasons".into(), refresh_reasons.clone());
+                    }
+                    row
+                })
+            })
+            .collect(),
         "coverage" | "materials" => ["context", "isolated"]
             .into_iter()
             .flat_map(|scope| array(&out[table][scope]))
@@ -454,15 +531,16 @@ pub(super) fn records(db: &Db, a: &Value) -> Result<Value> {
             "materials":out["frame"]["materials"],"residentPages":out["frame"]["geometry"]["resident"]}),
         ],
         _ => bail!(
-            "choose joints, bounds, colliders, constraints, navigation, path, labels, draws, submissions, actors, roster, contacts, batches, regions, clusters, pages, visuals, coverage, materials, assets, occluders or conditions"
+            "choose joints, bounds, colliders, constraints, navigation, path, labels, draws, submissions, actors, roster, contacts, batches, regions, clusters, pages, visuals, shadowCascades, shadowCasters, coverage, materials, assets, occluders or conditions"
         ),
     };
     let query = a.opt("query").unwrap_or_default().to_lowercase();
     let tag = a.get("tag");
     let available = !rows.is_empty();
     rows.retain(|v| {
-        tag.is_none_or(|t| v["tag"] == *t)
-            && (query.is_empty() || v.to_string().to_lowercase().contains(&query))
+        tag.is_none_or(|t| {
+            v["tag"] == *t || v["tags"].as_array().is_some_and(|list| list.contains(t))
+        }) && (query.is_empty() || v.to_string().to_lowercase().contains(&query))
     });
     let key = world::fingerprint(&(id, table, tag, query));
     let mut v = page(rows, &key, a)?;

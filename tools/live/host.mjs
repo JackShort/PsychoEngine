@@ -970,6 +970,8 @@ async function dispatch({op,args:a={},token}){
         xray:!!edit?.xray,
         isolate:!!edit?.isolate,
         historyOpen:!!edit?.historyOpen,
+        freezeShadows:!!edit?.freezeShadows,
+        shadowHighlight:edit?.shadowHighlight??null,
         snapshots:studioBroker.listSnapshots(),
         camera:edit?.camera??null,
         selection:edit?.selection??[],
@@ -1059,6 +1061,9 @@ async function dispatch({op,args:a={},token}){
         if(cmd.pick)await e.pick(cmd.pick.u,cmd.pick.v,{select:!!cmd.pick.select,shift:!!cmd.pick.shift})
         if(cmd.isolate!==undefined)e.setIsolate(cmd.isolate)
         if(cmd.historyOpen!==undefined)e.setHistoryOpen(cmd.historyOpen)
+        if(cmd.freezeShadows!==undefined)e.setFreezeShadows?.(cmd.freezeShadows)
+        if(cmd.shadowHighlight!==undefined)e.setShadowHighlight?.(cmd.shadowHighlight)
+        if(cmd.resampleShadows)e.resampleShadows?.()
         if(cmd.camera)e.setCamera(cmd.camera)
         if(cmd.frameSelection)e.frameSelection()
         return e.state()

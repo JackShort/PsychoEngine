@@ -23,7 +23,7 @@ impl Sketch {
         for name in &options.overlays {
             if !matches!(
                 name.as_str(),
-                "bounds" | "colliders" | "skeleton" | "joints" | "navigation"
+                "bounds" | "colliders" | "skeleton" | "joints" | "navigation" | "shadowCasters"
             ) {
                 return Err(err("unknown diagnostic overlay"));
             }
@@ -67,6 +67,31 @@ impl Sketch {
                     self.line(name, corner(i), corner(i | edge), color, 1.15)
                 }
             }
+        }
+    }
+    pub fn shadow_casters(
+        &mut self,
+        attr: Option<&crate::shadow_attribution::ShadowAttribution>,
+        filter: Option<&crate::shadow_attribution::HighlightFilter>,
+    ) {
+        if !self.needs("shadowCasters") {
+            return;
+        }
+        let Some(attr) = attr else {
+            return;
+        };
+        for (bounds, bucket) in attr.matching_bounds(filter) {
+            let color = match bucket {
+                crate::shadow_attribution::CasterBucket::Static => 0x52e5ff,
+                crate::shadow_attribution::CasterBucket::Dynamic => 0xff55cc,
+            };
+            self.cube(
+                "shadowCasters",
+                Mat4::IDENTITY,
+                Vec3::from_array(bounds.min),
+                Vec3::from_array(bounds.max),
+                color,
+            );
         }
     }
     pub fn summary(&self) -> Value {

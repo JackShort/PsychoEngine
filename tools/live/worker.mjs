@@ -292,6 +292,11 @@ import * as observedPlayerTypes from './player.js'
           transform:ledger.play?.poses?.[sample.root]??e?.components.Transform}
       })
     }
+    if(want.has('shadows'))result.shadows=planar?{unavailable:'Unlit orthographic scene'}:{
+      ...(report.sunShadowAttribution??{unavailable:'No sun shadow attribution captured on this frame'}),
+      sunShadows:report.shading?.sunShadows,
+      sunCascadeRefresh:report.sunCascadeRefresh,
+    }
     if(want.has('memory'))result.memory={source:'WebGPU allocation estimates and Wasm linear memory lengths',
       gpuEstimate:report.memoryEstimate,allocations:report.allocations,wasm:wasm.memory.buffer.byteLength,decoderBytes,
       materialBytes:report.materialBytes,geometry:report.geometry,materials:report.materials,
@@ -473,9 +478,15 @@ render=async function(data){
       }catch(e){declined=String(e)}
       break
     }
-    if(request?.liveEdit?.liveView?.active){
+    const wantShadowQuery=request&&pending.size&&[...pending].some(job=>Array.isArray(job.args?.parts)&&job.args.parts.includes('shadows'))
+    const wantShadowAttr=Boolean(wantShadowQuery||request?.liveEdit?.shadowAttribution)
+    const wantLiveView=Boolean(request?.liveEdit?.liveView?.active)
+    const hasFreezeFlag=request?.liveEdit?.freezeShadowAttribution!==undefined
+    if(wantLiveView||wantShadowAttr||hasFreezeFlag){
       const cam=JSON.parse(text)
-      cam.liveView=request.liveEdit.liveView
+      if(wantLiveView)cam.liveView=request.liveEdit.liveView
+      if(wantShadowAttr)cam.shadowAttribution=true
+      if(hasFreezeFlag)cam.freezeShadowAttribution=Boolean(request.liveEdit.freezeShadowAttribution)
       if(liveFrozen){
         cam.seconds=liveFrozen.seconds
         cam.alpha=liveFrozen.alpha

@@ -47,6 +47,9 @@ fn camera(cam: &Value) -> Result<()> {
                 let limit = if k == "gi" { 2 } else { 192 };
                 ensure!(cam.int(k, 0)? <= limit, "camera.{k} must be 0–{limit}")
             }
+            "shadowCacheMiB" => {
+                ensure!(cam.int(k, 0)? <= 2048, "camera.shadowCacheMiB must be 0–2048")
+            }
             "lights" => {
                 let lights = v.as_array().context("camera.lights must be an array")?;
                 ensure!(lights.len() <= 64, "camera accepts at most 64 local lights");
@@ -181,7 +184,7 @@ fn validate(a: &mut Value) -> Result<()> {
         let name = item.as_str().context("expected diagnostic overlay name")?;
         ensure!(
             OVERLAYS.contains(&name),
-            "choose bounds, colliders, skeleton, joints or navigation"
+            "choose bounds, colliders, skeleton, joints, navigation or shadowCasters"
         );
         ensure!(seen.insert(name), "duplicate overlay {name}");
         ensure!(
@@ -194,6 +197,37 @@ fn validate(a: &mut Value) -> Result<()> {
         a.get("navigation").is_none() || seen.contains("navigation"),
         "navigation settings need the navigation overlay"
     );
+    if let Some(hl) = a.get("shadowHighlight") {
+        ensure!(
+            seen.contains("shadowCasters"),
+            "shadowHighlight settings need the shadowCasters overlay"
+        );
+        let obj = hl
+            .as_object()
+            .context("shadowHighlight must be an object with optional rowId, cascade, asset, lod, bucket")?;
+        for (k, v) in obj {
+            let text = v
+                .as_str()
+                .with_context(|| format!("shadowHighlight.{k} must be a string"))?;
+            ensure!(!text.is_empty() && text.len() <= 256, "shadowHighlight.{k} must be 1–256 bytes");
+            match k.as_str() {
+                "rowId" | "asset" => {}
+                "cascade" => ensure!(
+                    matches!(text, "near" | "far" | "distant0" | "distant1" | "detail"),
+                    "shadowHighlight.cascade must be near, far, distant0, distant1 or detail"
+                ),
+                "lod" => ensure!(
+                    matches!(text, "fine" | "coarse" | "foundation" | "static"),
+                    "shadowHighlight.lod must be fine, coarse, foundation or static"
+                ),
+                "bucket" => ensure!(
+                    matches!(text, "static" | "dynamic"),
+                    "shadowHighlight.bucket must be static or dynamic"
+                ),
+                _ => bail!("unknown shadowHighlight field {k}"),
+            }
+        }
+    }
     let required = w as usize * h as usize * stride;
     ensure!(
         required <= BUDGET,
@@ -298,5 +332,23 @@ mod tests {
         let mut a = json!({"passes":["ids","depth","materialIds","deviceDepth"],"width":2048,"height":1536});
         validate(&mut a).unwrap();
         assert_eq!(a["isolate"], false);
+    }
+    #[test]
+    fn shadow_casters_overlay_and_highlight_validation() {
+        let mut ok = json!({
+            "overlays": ["shadowCasters"],
+            "shadowHighlight": {"cascade": "near", "asset": "oak_tree", "lod": "fine", "bucket": "static"},
+            "camera": {"shadowCacheMiB": 0}
+        });
+        validate(&mut ok).unwrap();
+        for mut bad in [
+            json!({"shadowHighlight": {"cascade": "near"}}),
+            json!({"overlays": ["shadowCasters"], "shadowHighlight": {"cascade": "bogus"}}),
+            json!({"overlays": ["shadowCasters"], "shadowHighlight": {"lod": "ultra"}}),
+            json!({"overlays": ["shadowCasters"], "shadowHighlight": {"bucket": "both"}}),
+            json!({"overlays": ["shadowCasters"], "shadowHighlight": {"extra": "x"}}),
+        ] {
+            assert!(validate(&mut bad).is_err(), "{bad}");
+        }
     }
 }
