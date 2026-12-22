@@ -8,7 +8,7 @@ use crate::audio::{
 use crate::bundle::{Bundle, Res};
 use crate::display::{self, Display};
 use crate::input::{ActionQueue, Binding, Haptics, Pad, PadHub, round3};
-use crate::pacing::{Cadence, Resolution};
+use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
@@ -1397,7 +1397,7 @@ impl Platform {
                         self.cadence.feedback(frame, &gpu);
                         let spatial = report["mode"] != "planar";
                         let timestamps = report["device"]["timestampsAvailable"] != false;
-                        if self.resolution.update(frame, report["memoryEstimate"].as_f64().unwrap_or(0.), &gpu, spatial, timestamps, self.cadence.selected).is_some() {
+                        if self.resolution.update(frame, Memory::read(&report), &gpu, spatial, timestamps, self.cadence.selected).is_some() {
                             self.view.size.scale = self.resolution.scale;
                         }
                     }

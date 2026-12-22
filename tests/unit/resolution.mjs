@@ -50,13 +50,13 @@ test('shadow cache distinguishes auto, disabled and fixed caps from bad preferen
   }
 })
 
-function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz,scalableTargetBytes,sunCascadeRefresh}={}){
+function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB}={}){
    const gpu=[]
    for(let frame=begin+1;frame<=begin+32;frame++){
      r.present(frame,interval,refresh)
      if(cost!==null)gpu.push(frame,cost,...Array(10).fill(0))
    }
-   return r.update({frame:begin+32,bytes,gpu,renderer,scalableTargetBytes,sunCascadeRefresh,device:{timestampsAvailable:cost!==null}},targetHz)
+   return r.update({frame:begin+32,bytes,gpu,renderer,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB,device:{timestampsAvailable:cost!==null}},targetHz)
 }
 test('promotion reclaims automatic depth but respects fixed cache and non-cache headroom',()=>{
   const mib=1048576
@@ -100,7 +100,7 @@ test('locked scale, planar UI and paused samples never adapt',()=>{
   window(r,320,17,{renderer:'planar',bytes:500e6})
   assert.equal(r.scale,.88)
   r.reset(352)
-  assert.equal(window(r,352,7,{bytes:500e6}).reason,'memory')
+  assert.equal(window(r,352,7,{bytes:500e6,scalableTargetBytes:250e6}).reason,'memory')
   assert.equal(r.history.length,1)
 })
 test('reserve time for the next pixel count when presenting faster than the default',()=>{
@@ -241,7 +241,7 @@ test('fixed scale, light load, missing timestamps and compact ladder obey invari
   assert.equal(qc.tier,0)
 })
 test('memory pressure at floor scale does not starve per-frame GPU relief windows',()=>{
-  const r=new Resolution('standard')
+  const r=new Resolution('compact')
   const overMem=r.memoryBudget+16*1048576
   let frame=0,demoted=null
   // Drive per-frame updates (1 GPU sample/frame) while simultaneously over memory budget.
@@ -249,13 +249,60 @@ test('memory pressure at floor scale does not starve per-frame GPU relief window
     frame++
     const gpu=new Float64Array(12)
     gpu[0]=frame
-    gpu[1]=30
+    gpu[1]=60
     const ch=r.update({frame,bytes:overMem,gpu,renderer:'spatial',device:{timestampsAvailable:true}},60)
     if(ch?.kind==='relief')demoted=ch
   }
   assert.equal(r.scale,r.floor)
   assert.ok(demoted,'expected relief demotion despite sustained memory pressure at floor')
   assert.equal(r.relief.tier,1)
+})
+// Render targets follow the pixel count, everything else stays put.
+const held=(r,fixed,targets)=>({bytes:(fixed+targets*r.scale**2)*1048576,scalableTargetBytes:targets*r.scale**2*1048576})
+test('memory that no scale can fit leaves the scale to the GPU',()=>{
+  const r=new Resolution()
+  let frame=0
+  const run=(windows,cost)=>{for(let i=0;i<windows;i++){window(r,frame,cost,held(r,510,115));frame+=32}}
+  run(24,3)
+  assert.equal(r.scale,1)
+  assert.deepEqual([r.report().memory.over,r.report().memory.scaleCanFit],[true,false])
+  run(16,30)
+  assert.equal(r.scale,.66)
+  assert.ok(r.relief.tier>0)
+  run(90,3)
+  assert.equal(r.relief.tier,0)
+  assert.equal(r.scale,1)
+  assert.ok(r.report().history.every(c=>c.reason!=='memory'))
+})
+test('memory lowers the scale until it fits and stays there on a fast GPU',()=>{
+  const r=new Resolution()
+  for(let i=0;i<60;i++)window(r,i*32,3,held(r,310,115))
+  assert.deepEqual(r.report().history.map(c=>[c.to,c.reason]),[[.76,'memory']])
+  assert.equal(r.last.fits,false)
+  assert.equal(r.report().memory.over,false)
+})
+test('memory near the limit does not flap between fitting and not',()=>{
+  const r=new Resolution()
+  for(let i=0;i<200;i++)window(r,i*32,3,held(r,i%2?332:336,115))
+  assert.equal(r.scale,1)
+  assert.equal(r.history.filter(c=>c.reason==='memory').length,0)
+})
+test('the budget the renderer resolved for the game replaces the default',()=>{
+  const r=new Resolution()
+  for(let i=0;i<24;i++)window(r,i*32,3,{...held(r,510,115),memoryBudgetMiB:1024})
+  assert.equal(r.scale,1)
+  assert.equal(r.report().memory.over,false)
+  const tight=new Resolution()
+  window(tight,0,3,{...held(tight,510,115),memoryBudgetMiB:570})
+  assert.equal(tight.history[0].reason,'memory')
+})
+test('Compact and Mobile still give up scale for memory that cannot fit',()=>{
+  for(const profile of ['compact','mobile']){
+    const r=new Resolution(profile)
+    for(let i=0;i<30;i++)window(r,i*32,3,{...held(r,220,50),memoryBudgetMiB:192})
+    assert.equal(r.scale,.58,profile)
+    assert.equal(r.report().memory.scaleCanFit,false)
+  }
 })
 test('quantizeScale snaps cleanly to even pixel steps and avoids micro-step resize churn',()=>{
   assert.equal(quantizeScale(0.42,1920,1080,0.50,1.0),0.50)

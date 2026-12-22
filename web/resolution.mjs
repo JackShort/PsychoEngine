@@ -137,6 +137,7 @@ export class Resolution {
     this.low=profile==='compact'||profile==='mobile'
     this.ms=1000/(this.low?30:60)
     this.gpuBudget=this.low?24:12
+    // Until the renderer reports the budget it resolved for this game.
     this.memoryBudget=(this.low?192:384)*1048576
     const defaultFloor=this.low?.58:.66
     this.floor=typeof options.floor==='number'&&options.floor>=.46&&options.floor<=.95?options.floor:defaultFloor
@@ -147,6 +148,8 @@ export class Resolution {
     this.history=[]
     this.mode='auto'
     this.relief=new QualityController(profile)
+    this.memory=null
+    this.memoryStuck=false
     this.lastDirection=0
     this.oscillations=0
     this.pressureCeiling=null
@@ -184,6 +187,8 @@ export class Resolution {
     }else if(typeof mode==='number'&&mode>=.46&&mode<=1){
       this.mode=this.scale=mode
     }else return false
+    this.memory=null
+    this.memoryStuck=false
     this.lastDirection=0
     this.oscillations=0
     this.pressureCeiling=null
@@ -199,7 +204,21 @@ export class Resolution {
     if(refresh<=this.ms*1.2&&interval<250)this.intervals.push(interval)
     if(this.intervals.length>96)this.intervals.shift()
   }
-  update({frame,bytes,gpu,renderer,device,scalableTargetBytes=0,sunCascadeRefresh,resolveWidth,resolveHeight},targetHz=0){
+  // Whether memory may set the scale. Only the scene's own targets shrink with
+  // it, so when even the floor would not fit, a lower scale costs sharpness
+  // and leaves the game over budget. Compact and Mobile still take what little
+  // it frees, because their devices are the likeliest to run out.
+  weigh(bytes,scalable,reclaim,budgetMiB){
+    if(Number.isFinite(budgetMiB)&&budgetMiB>0)this.memoryBudget=budgetMiB*1048576
+    const least=bytes-reclaim-scalable*(1-(this.floor/this.scale)**2)
+    // Streaming moves the estimate a little all the time. Ask for 5% of room
+    // before memory takes over again.
+    this.memoryStuck=!this.low&&least>this.memoryBudget*(this.memoryStuck?.95:1)
+    const over=bytes>this.memoryBudget
+    this.memory={bytes,budget:this.memoryBudget,leastBytes:least,over,scaleCanFit:least<=this.memoryBudget}
+    return over&&!this.memoryStuck
+  }
+  update({frame,bytes,gpu,renderer,device,memoryBudgetMiB,scalableTargetBytes=0,sunCascadeRefresh,resolveWidth,resolveHeight},targetHz=0){
     if(this.mode!=='auto'||renderer!=='spatial')return
     const rw=Number.isFinite(resolveWidth)&&resolveWidth>=16?resolveWidth:this.resolveWidth
     const rh=Number.isFinite(resolveHeight)&&resolveHeight>=16?resolveHeight:this.resolveHeight
@@ -216,7 +235,11 @@ export class Resolution {
     const fallback=!timed&&this.intervals.length>=48&&
       (device?.timestampsAvailable===false||frame-this.seen>110)
     const atFloor=this.scale<=this.floor+1e-6
-    const memory=bytes>this.memoryBudget
+    // A promotion can reclaim optional Auto layers. A fixed cache is an
+    // explicit reservation.
+    const cache=sunCascadeRefresh?.staticCache
+    const reclaim=cache?.mode==='auto'?cache.usedBytes:0
+    const memory=this.weigh(bytes,scalableTargetBytes,reclaim,memoryBudgetMiB)
     // Only trigger immediate memory-only backoff while scale can still drop.
     // Once at floor, wait for a full timing window so memory pressure never
     // wipes GPU samples before the relief ladder can evaluate them.
@@ -232,13 +255,10 @@ export class Resolution {
     const interval=Number.isFinite(targetHz)&&targetHz>0?1000/targetHz:this.ms
     const basePromotionBudget=Math.min(this.gpuBudget*.65,interval*.88*(this.scale/goal)**2)
     const promotionBudget=basePromotionBudget*this.reboundMargin()
-    // A promotion can reclaim optional Auto layers. A fixed cache is an
-    // explicit reservation. Avoid promoting just to drop on memory pressure
-    // a window later, especially when a game is GPU-fast but memory-bound.
-    const cache=sunCascadeRefresh?.staticCache
-    const reclaim=cache?.mode==='auto'?cache.usedBytes:0
+    // Avoid promoting just to drop on memory pressure a window later,
+    // especially when a game is GPU-fast but memory-bound.
     const growth=scalableTargetBytes*((goal/this.scale)**2-1)
-    const fits=!growth||bytes-reclaim+growth<=this.memoryBudget
+    const fits=!growth||this.memoryStuck||bytes-reclaim+growth<=this.memoryBudget
     this.last={frame,p90,samples:xs.length,drops,memory,promotionBudget,fits}
     this.gpu=[]
     this.intervals=[]
@@ -312,7 +332,7 @@ export class Resolution {
   report(){
     return {mode:this.mode,scale:this.scale,floor:this.floor,oscillations:this.oscillations,
       promoteWindows:this.promoteWindows,last:this.last,history:this.history.slice(),
-      targetMs:this.ms,relief:this.relief.report()}
+      targetMs:this.ms,memory:this.memory,relief:this.relief.report()}
   }
 }
 // A display opportunity is a browser animation callback. The fixed tick clock
