@@ -235,6 +235,8 @@ impl Options {
 }
 
 pub struct Platform {
+    /// The window's.
+    title: String,
     pub runtime: Runtime,
     window: Arc<Window>,
     pub display: Display,
@@ -418,6 +420,7 @@ impl Platform {
             cameras,
             follows_default: true,
             camera_arm: None,
+            title: String::new(),
             phase: if loading { "loading" } else { "menu" }.into(),
             previous_mode: "playing".into(),
             replay_until: 0,
@@ -1458,6 +1461,7 @@ impl Platform {
         self.sequence += 1;
         // Do not advertise a menu to scripts or accept its input until an
         // actual menu frame has been presented, even if a surface skips one.
+        let shaders = self.runtime.compiling();
         let loading = self.runtime.startup.as_ref().filter(|s| s.waiting());
         let phase = if self.phase == "loading" && loading.is_none() { "menu".to_owned() } else { self.phase.clone() };
         let sent = Sent { phase, events: ui, pulse, values, ms };
@@ -1478,6 +1482,9 @@ impl Platform {
         }
         if let Some(startup) = loading {
             model["loading"] = startup.progress();
+            if let Some(shaders) = shaders {
+                model["loading"]["shaders"] = shaders;
+            }
         }
         let args = FrameArgs {
             elapsed: if active { (ms * 0.001).min(0.2) } else { 0. },
@@ -1515,6 +1522,7 @@ impl Platform {
             self.suit_tier(compact);
             self.measure();
         }
+        self.show_title();
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
         // The tick has used its input either way.
@@ -1605,8 +1613,14 @@ impl Platform {
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"selection":self.selection,"camera":self.camera,"nextId":self.next_id});
         let _ = self.saves.commit("recovery", &data);
     }
-    pub fn title(&self) -> String {
-        self.game["name"].as_str().unwrap_or("PsychoEngine").to_string()
+    /// The game's name, and what holds up a launch that takes too long.
+    pub fn show_title(&mut self) {
+        let name = self.game["name"].as_str().unwrap_or("PsychoEngine");
+        let title = self.runtime.delay().map_or_else(|| name.to_string(), |delay| format!("{name} — {delay}"));
+        if title != self.title {
+            self.window.set_title(&title);
+            self.title = title;
+        }
     }
     pub fn inspect(&mut self) -> Value {
         let mut frames: Vec<f64> = self.intervals.iter().copied().collect();

@@ -2163,6 +2163,17 @@ impl Runtime {
     pub fn opening(&self) -> bool {
         self.opening.is_some()
     }
+    /// The shaders that are compiled, and whether that takes unusually long.
+    pub fn compiling(&mut self) -> Option<Value> {
+        let opening = self.opening.as_mut()?;
+        let ((ready, total), slow) = (opening.progress(), opening.slow());
+        Some(json!({"ready":ready,"total":total,"slow":slow}))
+    }
+    /// What a window title says about a long compile.
+    pub fn delay(&mut self) -> Option<String> {
+        let c = self.compiling().filter(|c| c["slow"] == true)?;
+        Some(format!("still compiling shaders ({} of {})", c["ready"], c["total"]))
+    }
     /// Whether the game cannot be played yet: its pipelines are compiling or
     /// its menu waits for materials.
     pub fn loading(&self) -> bool {
@@ -2174,8 +2185,11 @@ impl Runtime {
         if self.suspended {
             return Ok(());
         }
-        if self.opening.as_ref().is_some_and(|o| o.ready()) {
-            self.complete(None)?;
+        if let Some(opening) = &mut self.opening {
+            opening.slow();
+            if opening.ready() {
+                self.complete(None)?;
+            }
         }
         if self.view.is_some() && self.startup.as_ref().is_some_and(Startup::waiting) {
             self.stream();

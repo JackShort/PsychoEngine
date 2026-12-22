@@ -340,6 +340,10 @@ impl<T: Send + 'static> Job<T> {
     }
 }
 
+/// Longer than a first launch takes, in milliseconds. One takes 7 to 24 s on
+/// the machines measured, and 42 s with seven of them at once.
+const SLOW: f64 = 60_000.;
+
 /// A renderer whose pipelines are still compiling. A first launch can spend
 /// ten seconds there, so it happens on another thread and the window's thread
 /// stays free to answer events and draw a loading screen. The level's contents
@@ -353,6 +357,9 @@ pub struct Opening {
     device_ready: f64,
     /// The pipelines and when they were ready.
     programs: Job<(Programs, f64)>,
+    progress: Arc<crate::pipeline_batch::Progress>,
+    /// When to say next that the wait is long, by `timestamp`.
+    report: f64,
     contents: Job<Contents>,
 }
 
@@ -387,8 +394,10 @@ impl Opening {
         let d = device.clone();
         // Error scopes belong to a thread. A driver's compiler reports failures
         // as internal errors, not validation.
+        let progress = Arc::<crate::pipeline_batch::Progress>::default();
+        let counts = progress.clone();
         let programs = Job::start("renderer", move || {
-            match crate::ray_query::caught(&d, || crate::pipeline_batch::try_together(&d, || recipe.build(&d))) {
+            match crate::ray_query::caught(&d, || crate::pipeline_batch::try_together(&d, &counts, || recipe.build(&d))) {
                 (Ok(programs), None) => Ok((programs, crate::timestamp())),
                 (_, Some(reason)) | (Err(reason), _) => Err(Failure { reason, backend: true }),
             }
@@ -407,6 +416,8 @@ impl Opening {
             presentation: Default::default(),
             device_ready,
             programs,
+            progress,
+            report: device_ready + SLOW,
             contents,
             plan,
         })
@@ -421,6 +432,30 @@ impl Opening {
             || self.programs.failed()
             || self.contents.failed()
             || self.fault().is_some()
+    }
+    /// The pipelines that are compiled and all there are.
+    pub fn progress(&self) -> (usize, usize) {
+        self.progress.count()
+    }
+    /// Whether the wait is long enough to tell the player about it. A graphics
+    /// driver can take minutes, or never return, and neither it nor a thread
+    /// inside it can be stopped. The launch goes on, and the log says what it
+    /// waits for, each time at twice the age.
+    pub fn slow(&mut self) -> bool {
+        let age = crate::timestamp() - self.device_ready;
+        if self.device_ready + age >= self.report {
+            self.report = self.device_ready + age * 2.;
+            let (done, all) = self.progress();
+            let seconds = age / 1e3;
+            if all == 0 {
+                eprintln!("Still preparing the shaders after {seconds:.0} s.");
+            } else if self.programs.thread.is_finished() {
+                eprintln!("Still loading after {seconds:.0} s: the shaders are ready, the level's contents are not.");
+            } else {
+                eprintln!("Still compiling shaders after {seconds:.0} s: {done} of {all} pipelines are ready. The graphics driver has not returned {}.", self.progress.waiting());
+            }
+        }
+        age >= SLOW
     }
     /// Why the device stopped working, such as a driver that crashed over a
     /// shader. The compiles still running are then left behind.
@@ -468,8 +503,9 @@ impl Opening {
     /// Wait for the pipelines and the contents, then create the rest of the
     /// renderer. `Ok(None)` when this backend could not: `Renderer::begin` then
     /// takes the next one, or gives every reason once none is left.
-    pub fn finish(self, game: &Game) -> JsResult<Option<Renderer>> {
+    pub fn finish(mut self, game: &Game) -> JsResult<Option<Renderer>> {
         while !self.ready() {
+            self.slow();
             std::thread::sleep(Duration::from_millis(2));
         }
         let attempt = crate::backend::Attempt::resumed(self.plan.context.device.adapter_info().backend);

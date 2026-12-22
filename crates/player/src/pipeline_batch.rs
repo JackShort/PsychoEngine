@@ -20,6 +20,43 @@ use std::{
 };
 use wgpu as w;
 
+/// How far a group is, for whoever waits for it.
+#[derive(Default)]
+pub struct Progress(Mutex<Counts>);
+#[derive(Default)]
+struct Counts {
+    done: usize,
+    /// The recipes that have not come back, in the order they started.
+    left: Vec<String>,
+}
+impl Progress {
+    /// Pipelines that are compiled, and all there are. Both are zero until the
+    /// group is known.
+    pub fn count(&self) -> (usize, usize) {
+        let c = self.0.lock().unwrap();
+        (c.done, c.done + c.left.len())
+    }
+    /// The first few that the graphics driver still has.
+    pub fn waiting(&self) -> String {
+        let c = self.0.lock().unwrap();
+        let mut names: Vec<String> = c.left.iter().take(3).map(|n| n.chars().take(60).collect()).collect();
+        if c.left.len() > names.len() {
+            names.push(format!("{} more", c.left.len() - names.len()));
+        }
+        names.join(", ")
+    }
+    fn begin(&self, jobs: &[Job]) {
+        *self.0.lock().unwrap() = Counts { done: 0, left: jobs.iter().map(|j| j.key.1.clone()).collect() };
+    }
+    fn end(&self, recipe: &str) {
+        let mut c = self.0.lock().unwrap();
+        if let Some(i) = c.left.iter().position(|n| n == recipe) {
+            c.left.remove(i);
+            c.done += 1;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Pipeline {
     Render(w::RenderPipeline),
@@ -105,7 +142,8 @@ pub(crate) fn awaited() {
         unsafe { pthread_set_qos_class_self_np(USER_INITIATED, 0) };
     }
 }
-fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool) -> Result<HashMap<Key, Pipeline>, String> {
+fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool, progress: &Progress) -> Result<HashMap<Key, Pipeline>, String> {
+    progress.begin(&jobs);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
     let (sender, results) = mpsc::channel();
@@ -129,6 +167,7 @@ fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool) -> Result<HashMap<Key, P
     drop(sender);
     let mut ready = HashMap::new();
     for (key, optional, pipeline, failure) in results {
+        progress.end(&key.1);
         match failure {
             None => _ = ready.insert(key, pipeline),
             Some(reason) if strict && !optional => {
@@ -141,14 +180,14 @@ fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool) -> Result<HashMap<Key, P
     Ok(ready)
 }
 
-fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool) -> Result<T, String> {
+fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool, progress: &Progress) -> Result<T, String> {
     if BATCH.with_borrow(Option::is_some) {
         return Ok(build());
     }
     BATCH.set(Some(Batch { modules: HashMap::new(), stand_ins: stand_ins(d), jobs: vec![], depth: DEPTH.get(), ready: None }));
     drop(build());
     let jobs = BATCH.with_borrow_mut(|b| b.as_mut().map(|b| std::mem::take(&mut b.jobs))).unwrap_or_default();
-    let value = compile(d, jobs, strict).map(|ready| {
+    let value = compile(d, jobs, strict, progress).map(|ready| {
         BATCH.with_borrow_mut(|b| {
             if let Some(b) = b {
                 b.ready = Some(ready);
@@ -163,12 +202,12 @@ fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool) -> Result<T, Strin
 /// must only create device objects, and must not read from the pipelines.
 /// Inside another call it runs once, as part of that group.
 pub fn together<T>(d: &w::Device, build: impl Fn() -> T) -> T {
-    run(d, build, false).unwrap_or_else(|_| unreachable!("only a strict group fails"))
+    run(d, build, false, &Default::default()).unwrap_or_else(|_| unreachable!("only a strict group fails"))
 }
 /// `together`, stopping at the first pipeline that fails outside
 /// `recoverable`. The error is the compiler's.
-pub fn try_together<T>(d: &w::Device, build: impl Fn() -> T) -> Result<T, String> {
-    run(d, build, true)
+pub fn try_together<T>(d: &w::Device, progress: &Progress, build: impl Fn() -> T) -> Result<T, String> {
+    run(d, build, true, progress)
 }
 
 /// A shader module, shared by both runs of a group.
@@ -271,11 +310,20 @@ mod tests {
         let (_, failure) = crate::ray_query::caught(&d, || together(&d, bad));
         assert!(failure.is_some_and(|e| e.contains("missing")));
         assert_eq!(MADE.swap(0, Ordering::Relaxed), 2);
+        // Somebody can follow the group, and learn what it still waits for.
+        let progress = Progress::default();
+        assert_eq!((progress.count(), progress.waiting()), ((0, 0), String::new()));
+        assert!(try_together(&d, &progress, good).is_ok());
+        assert_eq!((progress.count(), progress.waiting()), ((2, 2), String::new()));
+        *progress.0.lock().unwrap() = Counts { done: 1, left: ["a", "b", "c", "d", "e"].map(String::from).into() };
+        progress.end("b");
+        assert_eq!((progress.count(), progress.waiting()), ((2, 6), "a, c, d, 1 more".into()));
+        MADE.store(0, Ordering::Relaxed);
         // A strict group ends there instead, unless the caller can recover.
-        assert!(try_together(&d, bad).is_err_and(|e| e.contains("missing")));
+        assert!(try_together(&d, &Default::default(), bad).is_err_and(|e| e.contains("missing")));
         assert_eq!(MADE.swap(0, Ordering::Relaxed), 1);
         let kept = || crate::ray_query::caught(&d, bad).1;
-        assert!(try_together(&d, kept).unwrap().is_some_and(|e| e.contains("missing")));
+        assert!(try_together(&d, &Default::default(), kept).unwrap().is_some_and(|e| e.contains("missing")));
         assert_eq!(MADE.swap(0, Ordering::Relaxed), 2);
         // Outside a group a pipeline is created at once.
         one(&module(&d, "alone", code.into()), "a");

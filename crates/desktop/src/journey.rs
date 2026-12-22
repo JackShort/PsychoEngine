@@ -224,8 +224,12 @@ impl Journey {
         }
     }
     /// The page's cover, goal line, bag and dialogue, as one line of text.
-    fn caption(&self) -> String {
+    fn caption(&mut self) -> String {
+        let delay = self.runtime.delay();
         let name = self.game["name"].as_str().unwrap_or("PsychoEngine");
+        if let Some(delay) = delay {
+            return format!("{name} — {delay}");
+        }
         let j = self.journey();
         let line = match self.mode {
             "menu" => format!("Enter to start{}", if self.saved.is_some() { " · F9 to resume" } else { "" }),

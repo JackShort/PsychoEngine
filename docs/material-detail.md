@@ -78,6 +78,8 @@ function view(u) {
 }
 ```
 
+While the desktop player compiles shaders, `u.game.loading.shaders` holds `ready` and `total` for its pipelines, and `slow`, which is true after 60 seconds. Use them to tell the player that a long first launch is still at work. The browser player leaves the field out.
+
 Each marked layer counts once. Standard waits for its configured 1K or 2K pyramid if present, otherwise 512. Compact and mobile use 256. Virtual surfaces wait for their conventional base. Higher virtual tiles still depend on camera visibility. A decoded packet only counts as ready once all its rows have uploaded. Other scene detail resumes streaming after the opening wait.
 
 Nobody plays during the wait, so it is not held to the one upload per frame that applies later. Each loading frame uploads for up to 12 ms, and up to four maps are read at once, within 64 MiB of decoded pixels. The order does not change: every marked base map comes before any marked 1K or 2K pyramid.
