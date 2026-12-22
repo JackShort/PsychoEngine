@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-103. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-105. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -172,6 +172,14 @@ What a solution needs, read from the code and not tried:
 - A label tied to a place in the world showed in neither the player nor the capture of the test world. It may have been a mistake in that world.
 - Captures and films with the interface haven't run on Windows, nor on the injury route of Stillwater.
 
+### ER-103 · Preserve camera clip distances in offline previews
+
+*Optional, unassigned. Reproduced in Meridian on `433d2efc`, code checked on `3739de85`.* The district overview shows sky in a native `render.sweep` while five closer views render. Set a named camera's eye to [503.4235, 536.9042, 410.451], target [154, 20, −79], vertical FOV 32°, `nearMeters: 0.07`, `farMeters: 1940`. Put a solid building at the target, 793 m away. Sweep the named view at tick 96, 1280 × 720, 10 warmup frames. Inspect the tile lens. Both clip distances are missing.
+
+- **Confirmed.** `resolve_lens` in `crates/desktop/src/preview_worker/session.rs` and `drawView` in `tools/preview.mjs` rebuild the lens with eye, target, field of view and roll. The renderer falls back to 490 m for the far plane (`crates/world/src/schema.rs`). `PreviewCamera` in `crates/engine/src/preview.d.ts` omits the pair too. Browser observation is by source inspection.
+- **Today.** Use the exported player to review the wide shot and closer cameras for the sweep. No engine change in this report.
+- **Check.** Compare live play, native and browser stills, clips and sweeps for named, inline and game cameras. Near and far test props should enter and leave the picture at the same settings. Omitted values should retain today's defaults. Epic's [editor camera preview](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/UCameraComponent/GetEditorPreviewInfo) uses [shared view data](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/FMinimalViewInfo) including the perspective near distance and orthographic near and far distances. The useful precedent is sharing the camera data across paths.
+
 ### Captures of streamed worlds miss parts of the ground
 
 *Small to medium.*
@@ -240,6 +248,8 @@ What a solution needs, read from the code and not tried:
 - **Cue aliases** (`{'graph': 'growl', 'pitch': 0.94}`) were compared only in the offline mixer. Check them live and after a restore. *Small.*
 
 ## Input and interface
+
+- **ER-104 · Alt/Option as a pointer modifier.** *Optional, unassigned.* Meridian's original survey uses Option-click for demolition. On `433d2efc`, bind an action to `["AltLeft","AltRight"]` and run `project.validate`. The `project.compile` check reports `unavailable binding AltLeft`. On `3739de85`, `crates/interface/src/controls.rs` reserves modifier keys. The pointer paths in `crates/desktop/src/platform.rs`, `web/platform.mjs` and `crates/interface/src/input.rs` expose Shift and Control but omit Alt. The survey uses B + click or Control/Command-click. No engine change. Consider carrying Alt on delivered pointer events without claiming system shortcuts. Check left and right Option/Alt with click, release, Shift combinations and focus loss on desktop and web. Verify ordinary clicks and OS shortcuts still work. Epic models Alt in [action bindings](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/FInputActionKeyMapping) and exposes its state on [input events](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/SlateCore/FInputEvent).
 
 - **Two touchscreens on the desktop.** A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
 - **ER-87, a UI source over 48 KiB** is refused with the file's name and the limit only (`crates/interface/src/jsx.rs`). Add its size in UTF-8 bytes, and suggest `ui.initial` for fixed data. Check multibyte text on both sides of the limit, and that line numbers stay right. *Small, optional.*
