@@ -801,8 +801,9 @@ pub struct Renderer{
    /// SDR or extended-range presentation, and the display's headroom.
    pub(crate) output_mode:crate::output::Output,
 }
-/// Handing a new renderer to the page moves it about seven times within one call, and a
-/// browser build has 1 MiB of stack. Put large parts behind a `Box` to stay below this.
+/// While a new renderer is handed to the page, three copies of it are on the stack, next to
+/// about 600 KB that `connect` itself uses. A browser build has 1 MiB of stack in all. Put
+/// large parts behind a `Box` to stay below this.
 #[cfg(target_arch="wasm32")]const _:()=assert!(std::mem::size_of::<Renderer>()<=96*1024);
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
