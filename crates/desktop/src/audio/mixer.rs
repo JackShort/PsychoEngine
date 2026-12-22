@@ -1123,10 +1123,16 @@ impl Mixer {
             "file":if clip.is_some(){def["file"].clone()}else{Value::Null}}));
     }
     /// Route one batch of simulation events to cues at their own ticks.
-    pub fn events(&mut self, events: &[Value], tick: u32) {
-        self.with(|m, e| m.route(e, events, tick))
+    /// `acoustics` is what a probe beside the game measured with these
+    /// events. A sound that starts here takes its row along, so a wall
+    /// muffles it from its first sample.
+    pub fn events(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
+        self.with(|m, e| {
+            m.route(e, events, tick, acoustics);
+            m.acoustics(e, acoustics);
+        })
     }
-    fn route(&mut self, e: &mut Engine, events: &[Value], tick: u32) {
+    fn route(&mut self, e: &mut Engine, events: &[Value], tick: u32, acoustics: &Value) {
         let now = e.now();
         let tick = tick as i64;
         if let Some(g) = &mut self.graphs {
@@ -1236,6 +1242,10 @@ impl Mixer {
                 }
             }
             let cue = cue.to_string();
+            let name = event["voice"].as_str().or(event["instance"].as_str()).unwrap_or(&cue);
+            let measured = acoustics.as_array().into_iter().flatten().find(|row| row["voice"] == name);
+            let obstruction = measured.map_or(Value::Null, |row| row["obstruction"].clone());
+            event["obstruction"] = obstruction;
             self.play_at(e, &cue, &event, now + clamp(0.026 + delta, 0.003, 0.26));
         }
     }
@@ -1352,17 +1362,15 @@ impl Mixer {
         self.occlusion.take()
     }
     /// What that probe measured since the last update.
-    pub fn acoustics(&mut self, rows: &Value) {
-        self.with(|m, e| {
-            for row in rows.as_array().into_iter().flatten() {
-                if let Some(s) = m.sustained.iter_mut().find(|s| row["voice"] == s.instance.as_str()) {
-                    s.obstruction = Some(row["obstruction"].clone());
-                }
+    fn acoustics(&mut self, e: &mut Engine, rows: &Value) {
+        for row in rows.as_array().into_iter().flatten() {
+            if let Some(s) = self.sustained.iter_mut().find(|s| row["voice"] == s.instance.as_str()) {
+                s.obstruction = Some(row["obstruction"].clone());
             }
-            if let (true, Some(g)) = (m.running && m.prefs.sound(), &m.graphs) {
-                g.obstruct(e, rows);
-            }
-        })
+        }
+        if let (true, Some(g)) = (self.running && self.prefs.sound(), &self.graphs) {
+            g.obstruct(e, rows);
+        }
     }
     pub fn counters(&mut self) -> &mut Counters {
         &mut self.counters
@@ -1569,6 +1577,71 @@ mod tests {
         fs::write(dir.join("audio/short.wav"), changed).unwrap();
         assert!(library.sample_within("short", usize::MAX).unwrap_err().contains("Content has changed"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_wall_muffles_a_sound_from_its_first_sample() {
+        use std::time::{Duration, Instant};
+        let nodes = json!([{"id":"n","type":"noise","seed":3}]);
+        let config = json!({"graphs":{
+            "hiss":{"duration":0.05,"gain":0.15,"fade":0,"nodes":nodes},
+            "hum":{"continuous":true,"gain":0.15,"fade":0,"nodes":nodes}
+        },"graphMix":{"spatial":{"occlusion":{"default":{"transmission":0.1,"lowpass":800}}}}});
+        let dir = std::env::temp_dir().join(format!("pe-audio-wall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"wall-test","files":{}}"#).unwrap();
+        let library = Library::new(&Bundle::open(&dir).unwrap());
+        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
+        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library, &Value::Null, &Value::Null);
+        mixer.preload();
+        mixer.scene("playing", 1);
+        let start = Instant::now();
+        while mixer.graphs.is_none() {
+            mixer.update(1, &Value::Null);
+            assert!(mixer.errors.is_empty(), "{:?}", mixer.errors);
+            assert!(start.elapsed() < Duration::from_secs(10), "audio loader timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let render = |frames: usize| {
+            let mut out = vec![0.; frames * 2];
+            engine.lock().unwrap().render(&mut out, 2);
+            out.iter().map(|x| f64::from(x * x)).sum::<f64>()
+        };
+        // The first batch starts 42 ms ahead. Once 37 of them have passed, the
+        // same tick is 5 ms ahead, sooner than a later row could arrive.
+        let play = |mixer: &mut Mixer, id: &str, detail: Value, row: Value| {
+            let events = [json!({"id":id,"kind":"audio","tick":1,"voice":id,"detail":detail})];
+            mixer.events(&events, 1, &json!([{"voice":id,"obstruction":row}]));
+        };
+        let hiss = json!({"cue":"hiss","at":[0,0,-3]});
+        let mut heard = vec![];
+        for obstruction in [json!([1, 20000, 0, 20000]), json!([0.1, 800, 0, 20000])] {
+            for lead in [42, 5] {
+                mixer.scene("menu", 0);
+                mixer.scene("playing", 1);
+                render(48000);
+                play(&mut mixer, "far", json!({"cue":"hiss","at":[0,0,-3],"gain":0}), Value::Null);
+                render((42 - lead) * 48);
+                play(&mut mixer, "near", hiss.clone(), obstruction.clone());
+                heard.push(render(9600));
+            }
+        }
+        assert!(heard[0] > 0. && heard[0] > 10. * heard[2] && heard[1] > 10. * heard[3], "{heard:?}");
+
+        // A sustained sound comes back muffled when the game goes on.
+        mixer.scene("menu", 0);
+        mixer.scene("playing", 1);
+        let hum = json!({"cue":"hum","instance":"near","at":[0,0,-3]});
+        play(&mut mixer, "near", hum, json!([0.1, 800, 0, 20000]));
+        render(24000);
+        let steady = render(4800);
+        mixer.scene("paused", 1);
+        render(48000);
+        mixer.scene("playing", 1);
+        render(2400);
+        let again = render(4800);
+        assert!(steady > 0. && again > 0. && again < 1.5 * steady, "{again} after the pause, {steady} before");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
