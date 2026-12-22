@@ -228,3 +228,19 @@ fn morph_fbx_sparse_shape_weights_bake_at_source_units() {
         );
     }
 }
+
+/// The import is shared by every project. Whether a scene can carry a model
+/// is up to the project that places it.
+#[test]
+fn a_model_above_the_portable_blend_shape_limit_is_kept_for_native_projects() {
+    let mut a = convert("shape.glb", &glb(expressive_panel()), &Value::Null).unwrap();
+    let records = MAX_MORPH_DELTAS + 1;
+    a.imported.stream.deltas.resize(records, MorphDelta::default());
+    let back = Package::read(&a.encode().unwrap()).unwrap();
+    assert_eq!(back.imported.stream.deltas.len(), records);
+
+    bundle::check_deltas("crowd", records, true).unwrap();
+    assert!(bundle::check_deltas("crowd", NATIVE_MAX_MORPH_DELTAS + 1, true).is_err());
+    let error = bundle::check_deltas("crowd", records, false).unwrap_err().to_string();
+    assert!(error.contains("\"crowd\"") && error.contains("game.budgets.target"), "{error}");
+}

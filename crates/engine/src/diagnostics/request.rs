@@ -329,6 +329,14 @@ mod tests {
         }
     }
     #[test]
+    fn the_guide_and_the_request_agree_on_the_last_page() {
+        let mut root = json!({"properties":{}});
+        crate::evidence::diagnostics::guide::schema("view.diagnose", &mut root);
+        let last = root["properties"]["delayPages"]["items"]["maximum"].as_u64().unwrap();
+        validate(&mut json!({"delayPages":[last]})).unwrap();
+        assert!(validate(&mut json!({"delayPages":[last + 1]})).is_err());
+    }
+    #[test]
     fn packed_sight_is_one_transfer() {
         let mut a = json!({"passes":["ids","depth","materialIds","deviceDepth"],"width":2048,"height":1536});
         validate(&mut a).unwrap();

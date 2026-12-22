@@ -232,7 +232,7 @@ pub(super) fn generate(source: &mut Source, settings: &Value) -> Result<Value> {
         duplicates += vertices.len().saturating_sub(p.vertices.len());
         morph_samples += origins.len() * p.targets.len();
         ensure!(
-            morph_samples <= MAX_MORPH_DELTAS,
+            morph_samples <= NATIVE_MAX_MORPH_DELTAS,
             "UV seams exceed cooked blend shape budget"
         );
         for target in &mut p.targets {

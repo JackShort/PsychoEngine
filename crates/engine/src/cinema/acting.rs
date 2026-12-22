@@ -196,10 +196,10 @@ pub(super) fn foundation(
         meta.parent().context("missing scene folder")?,
         "scenery/foundation.mesh",
     )?;
-    let data = art::scene::Geometry::decode(page, &fs::read(file)?).map_err(anyhow::Error::msg)?;
+    let data = art::scene::Geometry::decode_for(page, &fs::read(file)?, true).map_err(anyhow::Error::msg)?;
     scene
         .visuals
-        .validate(&data.visuals)
+        .validate_for(&data.visuals, true)
         .map_err(anyhow::Error::msg)?;
     Ok(data)
 }

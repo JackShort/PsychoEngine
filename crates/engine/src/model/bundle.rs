@@ -62,10 +62,10 @@ impl Package {
         let layers = size(&mut data)?;
         ensure!(layers <= MAX_TEXTURES, "model texture capacity");
         let mut model: Model = serde_json::from_slice(take(&mut data, metadata)?)?;
-        let stream = Stream::read(take(&mut data, coarse)?).map_err(anyhow::Error::msg)?;
-        let detail = Stream::read(take(&mut data, high)?).map_err(anyhow::Error::msg)?;
-        model.validate(&stream).map_err(anyhow::Error::msg)?;
-        model.validate_detail(&detail).map_err(anyhow::Error::msg)?;
+        let stream = Stream::read_for(take(&mut data, coarse)?, true).map_err(anyhow::Error::msg)?;
+        let detail = Stream::read_for(take(&mut data, high)?, true).map_err(anyhow::Error::msg)?;
+        model.validate_for(&stream, true).map_err(anyhow::Error::msg)?;
+        model.validate_detail_for(&detail, true).map_err(anyhow::Error::msg)?;
         let mut maps = vec![];
         for _ in 0..layers {
             let n = size(&mut data)?;
@@ -104,6 +104,20 @@ impl Package {
             report: Value::Null,
         })
     }
+}
+/// Hold the blend shapes of a scene to what the project's target can carry.
+pub(super) fn check_deltas(name: &str, deltas: usize, native: bool) -> Result<()> {
+    let cap = art::visual::max_morph_deltas(native);
+    let hint = if native {
+        "Reduce triangles or blend shapes"
+    } else {
+        "Reduce triangles or blend shapes, or set game.budgets.target to \"native\" for a desktop game"
+    };
+    ensure!(
+        deltas <= cap,
+        "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored records (deltas and indices) > {cap}. {hint}"
+    );
+    Ok(())
 }
 pub fn describe(file: &str, data: &[u8], settings: &Value) -> Result<Value> {
     Ok(convert(file, data, settings)?.report)
@@ -399,11 +413,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
             detail_indices: asset.detail.indices.len(),
         });
         deltas += asset.stream.deltas.len() + asset.detail.deltas.len();
-        let morph_cap = art::visual::max_morph_deltas(p.budgets().is_native());
-        ensure!(
-            deltas <= morph_cap,
-            "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored records (deltas and indices) > {morph_cap}"
-        );
+        check_deltas(&name, deltas, p.budgets().is_native())?;
         models.insert(name.clone(), asset);
     }
     let usage = geometry_report(geom, &contributors);

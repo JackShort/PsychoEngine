@@ -76,7 +76,8 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                     "properties":{"pos_radius":vector(4),"color_watts":vector(4)}}}
             });
             p["camera"]["additionalProperties"] = json!(false);
-            p["delayPages"]=json!({"type":"array","maxItems":1055,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":1055},
+            let last = art::refinement::NATIVE_MAX_PAGE_ID - 1;
+            p["delayPages"]=json!({"type":"array","maxItems":last,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":last},
                 "description":"Hold detail pages out of this observation. Use view.records table pages to inspect IDs and misses."});
             p["navigation"]["description"] = json!(
                 "Set profile for play.navigation polygons, current blockers and links. Optional actor or from plus to draws a route in XYZ foot coordinates. Omit profile for the XZ sample grid, defaulting to 25×25 samples across 12×12 m around the target with 0.35 m clearance."

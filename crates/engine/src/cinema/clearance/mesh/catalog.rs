@@ -25,11 +25,11 @@ fn pages(dir: &Path, scene: &Manifest) -> Result<Pages> {
     let mut pages = Pages::new();
     for page in &scene.pages {
         let name = project::local(dir, &format!("scenery/{}.mesh", page.name))?;
-        let data = Geometry::decode(page, &fs::read(name)?).map_err(anyhow::Error::msg)?;
+        let data = Geometry::decode_for(page, &fs::read(name)?, true).map_err(anyhow::Error::msg)?;
         if page.id == 0 {
             scene
                 .visuals
-                .validate(&data.visuals)
+                .validate_for(&data.visuals, true)
                 .map_err(anyhow::Error::msg)?;
             refinement::validate_prototypes(scene, &data).map_err(anyhow::Error::msg)?;
             refinement::validate_models(scene, &data.visuals).map_err(anyhow::Error::msg)?;

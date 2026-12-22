@@ -319,7 +319,8 @@ impl Group {
     pub fn validate(&self, base: [u32; 2], pages: &BTreeMap<u32, u32>) -> Result<(), String> {
         let n = self.nodes.len();
         if !(0.05..=64.).contains(&self.pixels)
-            || n > MAX_PLACED_NODES
+            // The renderer holds the scene to the project's own limit.
+            || n > NATIVE_MAX_PLACED_NODES
             || self.roots == 0
             || self.roots as usize >= n
             || (!self.support.is_empty() && self.support.len()!=self.roots as usize)

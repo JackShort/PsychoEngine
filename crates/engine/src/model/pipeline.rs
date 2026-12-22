@@ -814,17 +814,19 @@ impl Source {
                 part.detail_morph = None;
             }
         }
+        // One import serves every project, so only the desktop ceiling applies
+        // here. The build holds the models of a scene to the project's own.
         ensure!(
-            pack.stream.deltas.len() + pack.detail.deltas.len() <= MAX_MORPH_DELTAS,
-            "model blend shapes exceed {MAX_MORPH_DELTAS} deltas across LODs. Reduce triangles or disable morphs"
+            pack.stream.deltas.len() + pack.detail.deltas.len() <= NATIVE_MAX_MORPH_DELTAS,
+            "model blend shapes exceed {NATIVE_MAX_MORPH_DELTAS} deltas across LODs. Reduce triangles or disable morphs"
         );
-        pack.stream.validate().map_err(anyhow::Error::msg)?;
-        pack.detail.validate().map_err(anyhow::Error::msg)?;
+        pack.stream.validate_for(true).map_err(anyhow::Error::msg)?;
+        pack.detail.validate_for(true).map_err(anyhow::Error::msg)?;
         pack.model
-            .validate_detail(&pack.detail)
+            .validate_detail_for(&pack.detail, true)
             .map_err(anyhow::Error::msg)?;
         pack.model
-            .validate(&pack.stream)
+            .validate_for(&pack.stream, true)
             .map_err(anyhow::Error::msg)?;
         if pack.stream.indices.len() / 3 > coarse + coarse / 10 {
             if lock_borders || max_coarse_error.is_some() {

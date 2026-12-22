@@ -146,8 +146,8 @@ impl RawPiece {
         }
         self.check_morphs()?;
         ensure!(
-            stream.deltas.len() + self.target_count() <= MAX_MORPH_DELTAS,
-            "blend shapes exceed {MAX_MORPH_DELTAS} deltas. Reduce triangles or disable morphs"
+            stream.deltas.len() + self.target_count() <= NATIVE_MAX_MORPH_DELTAS,
+            "blend shapes exceed {NATIVE_MAX_MORPH_DELTAS} deltas. Reduce triangles or disable morphs"
         );
         let mut span = MorphSpan {
             vertex: base,
