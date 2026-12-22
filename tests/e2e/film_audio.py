@@ -1,4 +1,4 @@
-"""Move a continuous emitter across the listener in the offline film mixer."""
+"""Move a continuous emitter across the listener in both preview workers' sound mixes."""
 from argparse import ArgumentParser
 from pathlib import Path
 import struct
@@ -40,24 +40,27 @@ def check(client, folder):
     game = client("run.step", run=run, expectedTick=0, ticks=20, requestKey="step")
     assert game["tick"] == 20, game.get("error")
     recording = client("run.recording", run=run)["recording"]
-    capture = client("render.capture", build=job["build"], recording=recording, camera="$game",
-                     profile="compact", resolution=[160, 90], tick=0, warmup=0, frames=10,
-                     fps=30, audio=True, requestKey="move")
-    report = capture["audioReport"]
-    assert report["maxDriftSamples"] <= 1 and not report["continuous"]["state"]["dropped"]
-    with wave.open(capture["audioPath"]) as track:
-        assert (track.getnchannels(), track.getsampwidth(), track.getframerate()) == (2, 2, 48000)
+    for backend in "native", "browser":
+        capture = client("render.capture", build=job["build"], recording=recording, camera="$game",
+                         profile="compact", resolution=[160, 90], tick=0, warmup=0, frames=10,
+                         fps=30, audio=True, backend=backend, requestKey="move-"+backend)
+        if backend == "browser":
+            # Only the browser's mix reports how its starts were scheduled.
+            report = capture["audioReport"]
+            assert report["maxDriftSamples"] <= 1 and not report["continuous"]["state"]["dropped"]
+        with wave.open(capture["audioPath"]) as track:
+            assert (track.getnchannels(), track.getsampwidth(), track.getframerate()) == (2, 2, 48000)
 
-        def energy(tick):
-            track.setpos(tick * 800)
-            left, right = zip(*struct.iter_unpack("<hh", track.readframes(1600)))
-            return sum(x*x for x in left), sum(x*x for x in right)
+            def energy(tick):
+                track.setpos(tick * 800)
+                left, right = zip(*struct.iter_unpack("<hh", track.readframes(1600)))
+                return sum(x*x for x in left), sum(x*x for x in right)
 
-        # Moving one voice must change its pan even if the move itself has no cue.
-        before, after, stopped = energy(4), energy(11), energy(18)
-        assert before[0] > before[1] and after[1] > after[0], (before, after)
-        assert max(stopped) * 100 < min(before[0], after[1]), stopped
-    print("Moving source crossed the listener and stopped", before, after, stopped)
+            # Moving one voice must change its pan even if the move itself has no cue.
+            before, after, stopped = energy(4), energy(11), energy(18)
+            assert before[0] > before[1] and after[1] > after[0], (before, after)
+            assert max(stopped) * 100 < min(before[0], after[1]), stopped
+        print(backend, "source crossed the listener and stopped", before, after, stopped)
 
 
 if __name__ == "__main__":
