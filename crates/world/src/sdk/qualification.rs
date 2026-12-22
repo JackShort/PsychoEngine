@@ -337,6 +337,32 @@ fn a_key_assembled_at_run_time_cannot_reach_shared_state() {
         let error = Rules::new(&code).unwrap().frame(&json!({"go":true})).unwrap_err();
         assert!(error.contains("not extensible"), "{target}: {error}");
     }
+    // Everything a script reaches is locked, whichever globals it names. Naming one can give out others.
+    let walk = "const seen=new Set(all),open=[];for(const o of all){if(!Object.isFrozen(o))open.push(typeof o+' '+String(o?.name??o));\
+        const p=Object.getPrototypeOf(o);if(p&&!seen.has(p)){seen.add(p);all.push(p)}\
+        for(const k of [...Object.getOwnPropertyNames(o),...Object.getOwnPropertySymbols(o)]){const d=Object.getOwnPropertyDescriptor(o,k);\
+        for(const v of [d.value,d.get,d.set])if(v&&(typeof v==='object'||typeof v==='function')&&!seen.has(v)){seen.add(v);all.push(v)}}}";
+    let of = "const of=(...v)=>v.map(x=>Object.getPrototypeOf(x));const caught=f=>{try{f()}catch(e){return e}};";
+    let core = "...of(1,'',true,0n,/a/,()=>1,function*(){},Object.getPrototypeOf(function*(){}()),[].values(),[].keys().map(x=>x),''[Symbol.iterator](),\
+        'a'.matchAll(/a/g),Object.getOwnPropertySymbols(Object.getPrototypeOf([]))[0],caught(()=>null.a),caught(()=>[].at.a.b),\
+        caught(()=>'a'.repeat(-1)),caught(()=>missing))";
+    let mut programs = vec![core.to_string()];
+    for name in psychoscript::global_names() {
+        // Values without members, and names that no script can write.
+        if !["undefined", "NaN", "Infinity"].contains(name) && cook_rules(&format!("return {{step(){{{name}}}}}")).is_ok() {
+            programs.push(format!("{core},{name}"));
+        }
+    }
+    programs.push(format!("{core},...of(new Uint8Array(1).buffer,Buffer.from('a'),Buffer.from('a').buffer,new TextEncoder().encode('a'))"));
+    programs.push(format!("{core},...of(new URL('a:b').searchParams,new URL('a:b').searchParams.entries())"));
+    programs.push(format!("{core},...of(new Headers().entries(),Array.fromAsync([]),new Map().entries(),new Set().entries())"));
+    for all in programs {
+        let source = format!("return {{step(){{{of}const all=[{all}];{walk};return {{open,n:all.length}}}}}}");
+        let code = cook_rules(&source).unwrap_or_else(|e| panic!("{all}: {e}"));
+        let out = Rules::new(&code).unwrap().frame(&json!({})).unwrap();
+        assert_eq!(out["open"], json!([]), "{all}");
+        assert!(out["n"].as_f64().unwrap() > 150., "{all}: {}", out["n"]);
+    }
     // Overriding what an object inherits still works.
     let source = "return {step(){const e=Error('m');e.name='Mine';const o={};o.toString=()=>'own';\
         class A{get n(){return 2}} class B extends A{} return {v:[String(e),String(o),new B().n]}}}";
