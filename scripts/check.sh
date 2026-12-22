@@ -28,10 +28,10 @@ run_fast() {
   ./scripts/with-env cargo test --locked --workspace --no-fail-fast
 
   echo "==> [fast] unit-node + unit-py offline suites (via tests/manifest.json)"
-  python3 -B scripts/run-tests.py --tier unit-node --tier unit-py
+  ./scripts/with-env python3 -B scripts/run-tests.py --tier unit-node --tier unit-py
 
   echo "==> [fast] privacy check (staged tree)"
-  python3 -B scripts/check-privacy.py --staged
+  ./scripts/with-env python3 -B scripts/check-privacy.py --staged
 }
 
 run_verify() {
@@ -106,15 +106,15 @@ run_faults() {
   echo "==> [faults] planted fault mutation check"
   shift_flag="${2:-}"
   if [ "$shift_flag" = "--no-gpu" ]; then
-    python3 -B scripts/check-faults.py --no-gpu
+    ./scripts/with-env python3 -B scripts/check-faults.py --no-gpu
   else
-    python3 -B scripts/check-faults.py
+    ./scripts/with-env python3 -B scripts/check-faults.py
   fi
 }
 
 run_tasks() {
   echo "==> [tasks] hidden-test benchmark proof"
-  python3 -B scripts/tasks.py prove all
+  ./scripts/with-env python3 -B scripts/tasks.py prove all
 }
 
 case "$mode" in
