@@ -209,7 +209,8 @@ pub fn component(name:&str)->Result<Value>{
                   "color":preset(color.clone(),json!("#ffd27d")),"lifetime":preset(range(0.05,10.,"seconds"),json!(0.6)),"radius":preset(range(0.002,4.,"m at the start"),json!(0.03)),
                   "onCollision":{"type":"boolean","default":true,"description":"Burst on a floor or scene hit."},"onWater":{"type":"boolean","default":true,"description":"Burst on entering water."}}});
             let settings=json!({"space":{"type":"string","enum":["local","world"],"default":"local","description":"'world' leaves particles where they were born and turns velocity, spread and volume with the emitter at each birth. 'local' (default) keeps them in world axes and carries live particles along with the emitter."},
-                "capacity":{"type":"integer","minimum":1,"maximum":8192,"description":"particles alive at once. Births beyond it are thinned evenly."},"lifetime":range(0.01,30.,"seconds"),
+                "capacity":{"type":"integer","minimum":1,"maximum":8192,"description":"particles alive at once. Births beyond it are thinned evenly. Leave room for burst + rate × lifetime."},
+                "burst":{"type":"integer","minimum":0,"maximum":8192,"default":0,"description":"particles born at once when a pulse starts, on top of the rate. At most capacity. A pulse starts when rate goes from 0 to above 0, and when an emitter enters with its rate set. A change between two rates above 0, or hiding and showing, starts none."},"lifetime":range(0.01,30.,"seconds"),
                 "start":range(0.,86400.,"seconds after the game starts before the first birth"),"seed":{"type":"integer","minimum":0,"maximum":4294967295u64},
                 "velocity":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"m/s at birth. See space for the axes.")},
                 "spread":{"type":"array","minItems":3,"maxItems":3,"items":range(0.,100.,"m/s plus or minus")},

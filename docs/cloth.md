@@ -127,6 +127,19 @@ These rules hold for every emitter with a `simulation`, analytic or stateful, in
 
 **Births** are counted on every 60 Hz tick, not on every frame. A pulse gives the same particles at any presentation rate, up to `capacity`, however long the emitter was idle first and even if it rises and falls between two frames. Beyond `capacity`, births are thinned evenly over a lifetime. Changing the rate leaves live particles alone.
 
+**A burst** (`burst`, 0 to `capacity`, default 0) is born whole at the moment a pulse starts, on top of the rate. The first frame that shows the pulse shows all of it, at any frame rate. Without it, a rate fills the first tick evenly, so a fast display sees a flash build up.
+
+| Change | Starts a pulse |
+| --- | --- |
+| `rate` goes from 0 to above 0 | Yes, at the beginning of that tick, where the emitter was then |
+| `rate` changes between two values above 0 | No. Set it to 0 for at least one tick to burst again |
+| The emitter enters with its rate set: game start, spawn, level entry, a streamed area loading | Yes. With `start`, once that time has passed |
+| Hidden and shown again | No. It carries on out of sight, and a pulse that starts there bursts there |
+| Hidden at rate 0, then shown with a rate in one tick | Yes |
+| Loaded save, seek, new renderer | No new one. A burst in flight returns at its own age |
+
+A `burst` above `capacity` is refused. If the burst and the rate together exceed `capacity`, analytic emitters thin both evenly, burst included. Stateful ones keep the burst already in the air and refuse later births. Allow `burst + rate × lifetime`.
+
 | | `space: "world"` | `space: "local"` (default) |
 | --- | --- | --- |
 | `velocity`, `spread`, `volume` | Turned by the emitter's rotation at each birth | World axes |

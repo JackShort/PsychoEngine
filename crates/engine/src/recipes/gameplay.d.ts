@@ -125,6 +125,8 @@ interface EmitterSimulation {
   space?:"local"|"world",
   /** Particles alive at once, default 256. */
   capacity?:number,
+  /** Particles born at once when a pulse starts, on top of the rate: when rate goes from 0 to above 0, or the emitter enters with its rate set. At most capacity, default 0. */
+  burst?:number,
   /** Seconds, default 3. */
   lifetime?:number,
   /** Seconds after the game starts before the first birth. */

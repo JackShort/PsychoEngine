@@ -8,6 +8,7 @@ use crate::{gpu, timing::Timer};
 use art::*;
 use bytemuck::{Pod, Zeroable};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
@@ -184,6 +185,17 @@ fn noise3(seed: u32) -> Vec3 {
     let draw = |n: u32| (world::mix(seed.wrapping_add(n)) >> 8) as f32 * (2. / 16777216.) - 1.;
     vec3(draw(0), draw(1), draw(2))
 }
+/// The births of an emitter with a burst in a scene without a game, and the log's time now.
+/// Without a burst, `Config::window` needs no log.
+fn authored(
+    rate: f32,
+    seconds: f64,
+    c: &world::particles::Config,
+) -> Option<(Cow<'static, RateLog>, f64)> {
+    (c.burst > 0).then(|| {
+        (Cow::Owned(RateLog::authored(rate, seconds, c)), RateLog::ticks(seconds))
+    })
+}
 impl Births {
     /// Births the simulation recorded since the last call. The first call takes up every particle
     /// still alive, so a loaded save or a new renderer shows what is in flight. The trail counts
@@ -231,6 +243,7 @@ impl Births {
         out: &mut Vec<Birth>,
     ) {
         let hz = f64::from(world::HZ);
+        let own = authored(rate, now, c).filter(|_| log.is_none());
         let source = log.map_or(Source::Steady(rate), |_| Source::Log);
         let steady = |s: f64| c.window(rate, s).births;
         let count = |at: f64, s: f64| log.map_or_else(|| steady(s), |l| l.count(at * hz));
@@ -251,6 +264,8 @@ impl Births {
         };
         if let Some(log) = log {
             log.runs(first, end).for_each(|run| push(run, at * hz));
+        } else if let Some((log, at)) = own {
+            log.runs(first, end).for_each(|run| push(run, at));
         } else if first < end {
             let every = hz / f64::from(rate);
             push(
@@ -553,10 +568,11 @@ impl Simulation {
                 } else if (!site.mount.direct
                     || c.driver.is_some()
                     || c.body.is_some()
-                    || !c.extensions.is_empty())
+                    || !c.extensions.is_empty()
+                    || config.burst > 0)
                     && trail_slots.saturating_add(trail) <= max_trail_slots
                 {
-                    // An actor can change the rate of this local emitter.
+                    // An actor can change the rate of this local emitter, or a burst starts it.
                     trail
                 } else {
                     0
@@ -843,16 +859,20 @@ impl Simulation {
                     });
                 }
                 (w, [first_sample, sample_count, 0, 0])
-            } else if let Some(log) = state
+            } else if let Some((log, at)) = state
                 .host()
                 .and_then(|g| g.emission.rates(&site.id))
+                .map(|log| {
+                    let at = world::particles::trail_seconds(state.tick, alpha);
+                    (Cow::Borrowed(log), at * f64::from(world::HZ))
+                })
+                .or_else(|| authored(site.source.rate, f64::from(self.seconds), c))
                 .filter(|_| {
                     self.packed_trails.len() + world::particles::MAX_TRAIL_SAMPLES
                         <= self.trail_capacity
                 })
             {
                 let hz = f64::from(world::HZ);
-                let at = world::particles::trail_seconds(state.tick, alpha) * hz;
                 let w = log.window(at, c);
                 site.window = w;
                 if !site.enabled || w.active == 0 {
@@ -1741,13 +1761,15 @@ mod tests {
         let mut twin = project.scene.entities[1].clone();
         twin.id = "twin".into();
         project.scene.entities.push(twin);
-        for space in [world::particles::Space::World, world::particles::Space::Local] {
+        let spaces = [world::particles::Space::World, world::particles::Space::Local];
+        for (space, burst) in spaces.into_iter().flat_map(|s| [(s, 0), (s, 7)]) {
             for e in &mut project.scene.entities[1..] {
                 let emitter = e.components.emitter.as_mut().unwrap();
                 emitter.rate = 0.;
                 let c = emitter.simulation.as_mut().unwrap();
-                (c.space, c.lifetime, c.gpu_sim) = (space, 1., e.id == "twin");
+                (c.space, c.lifetime, c.burst, c.gpu_sim) = (space, 1., burst, e.id == "twin");
             }
+            let one = 5 + burst as usize;
             for hz in [10., 24., 60., 144.] {
                 let code = world::cook_rules(script).unwrap();
                 let mut run = world::Run::new(&project, &code, 119, 0).unwrap();
@@ -1759,11 +1781,13 @@ mod tests {
                     let (tick, live) = (run.state.tick, sim.stateful_sites[0].births.live.len());
                     let shown = sim.packed_stateful[0].ribbon_info[3] & SIM_FLAG_ENABLED != 0;
                     let drawn = sim.analytic_count as usize;
-                    let what = format!("{space:?} {hz} Hz tick {tick}");
+                    let what = format!("{space:?} {hz} Hz tick {tick} burst {burst}");
                     match tick {
-                        13..20 => assert_eq!((drawn, live, shown), (5, 5, true), "{what}"),
+                        // The first frame of a pulse already has its whole burst.
+                        11 => assert!(drawn.min(live) >= burst as usize, "{what}: {drawn} {live}"),
+                        13..20 => assert_eq!((drawn, live, shown), (one, one, true), "{what}"),
                         20..40 => assert_eq!((drawn, shown), (0, false), "{what}"),
-                        40.. => assert_eq!((drawn, live, shown), (10, 10, true), "{what}"),
+                        40.. => assert_eq!((drawn, live, shown), (2 * one, 2 * one, true), "{what}"),
                         _ => {}
                     }
                 }
@@ -1776,9 +1800,37 @@ mod tests {
                 for (state, sim) in [(&run.state, &mut Simulation::new(&d, &project)), (&loaded.state, &mut sim)] {
                     sim.prepare(&q, state, at, 1., true, 0);
                     let (drawn, births) = (sim.analytic_count, &sim.stateful_sites[0].births);
-                    assert_eq!((drawn, births.live.len(), births.pending.len()), (10, 10, 10), "{space:?} {hz} Hz");
+                    let all = [drawn as usize, births.live.len(), births.pending.len()];
+                    assert_eq!(all, [2 * one; 3], "{space:?} {hz} Hz");
                 }
             }
+            // The kernel draws the whole burst at the pulse's first moment, all of one age. A
+            // scene without a game counts the same from its settings.
+            let code = world::cook_rules(script).unwrap();
+            let mut run = world::Run::new(&project, &code, 119, 0).unwrap();
+            run.advance(11).unwrap();
+            let mut sim = Simulation::new(&d, &project);
+            let bind = sim.bindings(&d, &pipeline, &uniform, &sprites, &water);
+            let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
+            enc.clear_buffer(&sprites, 0, None);
+            sim.prepare(&q, &run.state, 0.17, 0.1, true, 0);
+            sim.record(&d, &mut enc, &pipeline, &bind, None, 1, true);
+            q.submit([enc.finish()]);
+            if burst > 0 {
+                let out: Vec<SpriteOut> = read_buf(&d, &q, &sprites, sim.analytic_count as usize);
+                let sizes: Vec<_> = out.iter().take(burst as usize).map(|s| s.pos[3]).collect();
+                assert!(sizes == [out[0].pos[3]; 7] && sizes[0] > 0., "{space:?} {sizes:?}");
+            }
+            let mut still = project.clone();
+            for e in &mut still.scene.entities[1..] {
+                e.components.emitter.as_mut().unwrap().rate = 60.;
+            }
+            let mut state = run.state.clone();
+            (state.play, state.passive) = (None, None);
+            let mut sim = Simulation::new(&d, &still);
+            sim.prepare(&q, &state, 0.3, 1., true, 0);
+            let live = sim.stateful_sites[0].births.live.len();
+            assert_eq!([sim.analytic_count as usize, live], [19 + burst as usize; 2], "{space:?}");
         }
     }
 

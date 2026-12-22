@@ -991,7 +991,6 @@ impl Arcade{
         });
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
-        if stage.emitters.is_empty(){return}
         for spec in &stage.emitters{
             let local=spec.config.space==crate::particles::Space::Local;
             let member=spec.mount_actor.as_ref().is_none_or(|id|{
@@ -1056,6 +1055,7 @@ impl Arcade{
                 trail.record(tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,true,&spec.config)
             }));
         }
+        self.emission.recorded(tick);
     }
     /// The births of a `space:"world"` emitter as the renderer should draw them.
     pub fn emitter_trail(&self,id:&str)->Option<&crate::particles::EmitterTrail>{
