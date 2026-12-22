@@ -16,12 +16,24 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+/// Hears twice a second how many bytes an encoder has written so far. They
+/// grow while it works. An error stops it.
+pub(crate) type Watch<'a> = &'a mut dyn FnMut(u64) -> Result<()>;
+fn written(work: &Path) -> u64 {
+    let files = fs::read_dir(work).into_iter().flatten().flatten();
+    files
+        .filter_map(|f| f.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
 fn invoke(
     mut command: Command,
     settings: Option<&Value>,
     work: &Path,
     label: &str,
-    watch: &mut dyn FnMut() -> Result<()>,
+    watch: Watch,
 ) -> Result<String> {
     let report = work.join("adapter.log");
     let errors = work.join("adapter.err");
@@ -69,7 +81,7 @@ fn invoke(
         }
         if asked.elapsed() > Duration::from_millis(500) {
             asked = Instant::now();
-            if let Err(stopped) = watch() {
+            if let Err(stopped) = watch(written(work)) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(stopped);
@@ -95,7 +107,7 @@ pub(crate) struct ClipSpec<'a> {
 fn external(
     work: &Path,
     spec: &ClipSpec<'_>,
-    watch: &mut dyn FnMut() -> Result<()>,
+    watch: Watch,
 ) -> Result<Value> {
     let [p, q] = spec.fps;
     let fmt = spec.format;
@@ -230,7 +242,7 @@ pub(crate) fn encode_clip(
     db: &Db,
     spec: &ClipSpec<'_>,
     dest: &Path,
-    watch: &mut dyn FnMut() -> Result<()>,
+    watch: Watch,
     active: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     let fmt = spec.format;
@@ -429,7 +441,7 @@ pub(super) fn encode_checked(
         fps: plan.sequence.fps,
         audio_samples: s.has("wav").then_some(samples),
     };
-    let mut report = encode_clip(db, &spec, &dest, &mut || Ok(()), active)?;
+    let mut report = encode_clip(db, &spec, &dest, &mut |_| Ok(()), active)?;
     report["sourceSize"] = json!([s.width, s.height]);
     report["downsampled"] = json!(reduced);
     report["plan"] = json!(id);
