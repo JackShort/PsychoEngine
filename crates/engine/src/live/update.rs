@@ -308,6 +308,8 @@ pub(super) enum PlannedStep {
     ParamSwap {
         values: serde_json::Map<String, Value>,
         preview: bool,
+        /// Previews to drop, so each parameter shows its committed value again.
+        clear_preview: Vec<String>,
     },
 }
 
@@ -364,10 +366,11 @@ impl PlannedStep {
                 "digest": digest,
                 "path": path,
             }),
-            Self::ParamSwap { values, preview } => json!({
+            Self::ParamSwap { values, preview, clear_preview } => json!({
                 "kind": "paramSwap",
                 "keys": values.keys().collect::<Vec<_>>(),
                 "preview": preview,
+                "clearPreview": clear_preview,
             }),
         }
     }
@@ -516,6 +519,7 @@ pub(super) fn plan_between(
         keep_collider,
         params_arg,
         preview_params,
+        None,
         "preserve",
     )
 }
@@ -530,6 +534,7 @@ pub(super) fn plan_between_with_pose(
     keep_collider: bool,
     params_arg: Option<&Value>,
     preview_params: bool,
+    clear_arg: Option<&Value>,
     pose_mode: &str,
 ) -> Result<UpdatePlan> {
     let started = Instant::now();
@@ -785,6 +790,7 @@ pub(super) fn plan_between_with_pose(
     }
 
     // 5. Validate optional live runtime parameter writes up front.
+    let mut validated = serde_json::Map::new();
     if let Some(raw) = params_arg {
         let Some(map) = raw.as_object() else {
             issues.push(json!({
@@ -812,7 +818,6 @@ pub(super) fn plan_between_with_pose(
         };
         if !map.is_empty() {
             let specs = next.project.game.host().map(|h| &h.params);
-            let mut validated = serde_json::Map::new();
             for (k, v) in map {
                 match specs.and_then(|s| s.get(k)) {
                     None => issues.push(json!({
@@ -840,13 +845,19 @@ pub(super) fn plan_between_with_pose(
                     },
                 }
             }
-            if !validated.is_empty() && issues.iter().all(|i| i["domain"] != "params") {
-                steps.push(PlannedStep::ParamSwap {
-                    values: validated,
-                    preview: preview_params,
-                });
-            }
         }
+    }
+    let clear_preview = clear_arg
+        .map(|raw| cleared_previews(raw, preview_params, params_arg, old, next, &mut issues))
+        .unwrap_or_default();
+    if (!validated.is_empty() || !clear_preview.is_empty())
+        && issues.iter().all(|i| i["domain"] != "params")
+    {
+        steps.push(PlannedStep::ParamSwap {
+            values: validated,
+            preview: preview_params,
+            clear_preview,
+        });
     }
 
     let compatible = issues.is_empty();
@@ -1076,6 +1087,44 @@ fn plugin_rollback_review(
     .map_err(anyhow::Error::msg)
 }
 
+/// Check the previews an update asks to drop. Undoing an update that added a
+/// parameter names one that only the running build declares, so either build
+/// may declare it. The player drops every preview for an empty name, which no
+/// project can declare.
+fn cleared_previews(
+    raw: &Value,
+    preview: bool,
+    params: Option<&Value>,
+    old: &Snapshot,
+    next: &Snapshot,
+    issues: &mut Vec<Value>,
+) -> Vec<String> {
+    let names = raw.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut issue = |code: &str, id: &Value, message: String| {
+        issues.push(json!({"domain": "params", "code": code, "id": id, "message": message}));
+    };
+    if !names.is_empty() && !preview {
+        issue("clear_requires_preview", &Value::Null, "clearPreview requires preview: true".into());
+    }
+    let declared = |snap: &Snapshot, name: &str| {
+        snap.project.game.host().is_some_and(|h| h.params.contains_key(name))
+    };
+    let mut out = Vec::new();
+    for value in names {
+        match value.as_str() {
+            Some(name) if !declared(old, name) && !declared(next, name) => {
+                issue("unknown_param", value, format!("unknown runtime parameter {name:?}"));
+            }
+            Some(name) if params.is_some_and(|p| p.get(name).is_some()) => {
+                issue("param_conflict", value, format!("{name:?} is in both params and clearPreview"));
+            }
+            Some(name) => out.push(name.to_string()),
+            None => issue("invalid_params", value, "clearPreview must list parameter names".into()),
+        }
+    }
+    out
+}
+
 /// Build the rollback payload for a `ParamSwap` step, filtering out keys that
 /// should be cleared from preview rather than re-written as preview values.
 pub(super) fn param_rollback_payload(applied_res: &Value, preview: bool) -> Value {
@@ -1145,6 +1194,7 @@ pub(super) fn preflight(db: &Db, a: &Value) -> Result<Value> {
         a.flag("keepCollider"),
         a.get("params"),
         a.flag("preview"),
+        a.get("clearPreview"),
         pose_mode,
     )?;
     Ok(plan.to_json())
@@ -1186,6 +1236,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         keep,
         a.get("params"),
         preview,
+        a.get("clearPreview"),
         pose_mode,
     )?;
     if !plan.compatible {
@@ -1267,8 +1318,8 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                     let payload = ui_payload(&next, build)?;
                     intervene(db, s, "uiSwap", &step_a, &payload)
                 }
-                PlannedStep::ParamSwap { values, preview } => {
-                    let payload = json!({"values": values, "preview": preview});
+                PlannedStep::ParamSwap { values, preview, clear_preview } => {
+                    let payload = json!({"values": values, "preview": preview, "clearPreview": clear_preview});
                     intervene(db, s, "paramSwap", &step_a, &payload)
                 }
             }
@@ -1448,6 +1499,49 @@ mod tests {
         assert_eq!(plan.reused_files, 4);
         assert_eq!(plan.rebuilt_files, 1);
 
+        // Undoing a first preview sets no value and only drops the preview.
+        let result = json!({"rollback": {"beacon.intensity": 1.0}, "clearPreview": ["beacon.intensity"]});
+        let applied = [AppliedStep { index: 1, kind: "paramSwap", result }];
+        let mut undo = rollback_arguments(&plan, "a1", false, true, &applied);
+        assert_eq!(undo["clearPreview"], json!(["beacon.intensity"]));
+        assert!(undo.get("params").is_none());
+        undo["session"] = json!("s1");
+        undo["requestKey"] = json!("undo");
+        crate::registry::get("runtime.apply").unwrap().validate(&undo).unwrap();
+        let clear = |names: Value, params: Option<&Value>, preview: bool| {
+            plan_between_with_pose(
+                std::path::Path::new("."),
+                "b2",
+                "b1",
+                &s2,
+                &s1,
+                false,
+                params,
+                preview,
+                Some(&names),
+                "preserve",
+            )
+            .unwrap()
+        };
+        let back = clear(undo["clearPreview"].clone(), undo.get("params"), true);
+        assert!(back.compatible, "issues: {:?}", back.issues);
+        assert_eq!(
+            back.steps.last().unwrap().summary(),
+            json!({"kind": "paramSwap", "keys": [], "preview": true, "clearPreview": ["beacon.intensity"]})
+        );
+        // An empty name would drop every preview in the player.
+        for (names, params, preview, code) in [
+            (json!([""]), None, true, "unknown_param"),
+            (json!([3]), None, true, "invalid_params"),
+            (json!(["beacon.intensity"]), None, false, "clear_requires_preview"),
+            (json!(["beacon.intensity"]), Some(json!({"beacon.intensity": 2.0})), true, "param_conflict"),
+        ] {
+            let bad = clear(names, params.as_ref(), preview);
+            assert!(!bad.compatible);
+            assert_eq!(bad.issues[0]["code"], code);
+            assert!(bad.steps.iter().all(|step| step.kind() != "paramSwap"));
+        }
+
         // Out-of-range param fails preflight cleanly before any live write.
         let bad_param = plan_between(
             std::path::Path::new("."),
@@ -1494,6 +1588,7 @@ mod tests {
             PlannedStep::ParamSwap {
                 values: json!({"beacon.intensity": 2.0}).as_object().unwrap().clone(),
                 preview: true,
+                clear_preview: Vec::new(),
             },
         ];
 
@@ -1567,6 +1662,7 @@ mod tests {
             false,
             None,
             false,
+            None,
             "bakeSettled",
         )
         .unwrap();
@@ -1847,6 +1943,7 @@ mod tests {
             PlannedStep::ParamSwap {
                 values: json!({"speed": 5.0}).as_object().unwrap().clone(),
                 preview: true,
+                clear_preview: Vec::new(),
             },
         ];
 

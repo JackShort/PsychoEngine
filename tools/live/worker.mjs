@@ -60,9 +60,11 @@ import * as observedPlayerTypes from './player.js'
      const applied=[]
      const rollback={}
      const toClear=[]
+     const cleared=new Set(clearPreview)
      try{
-       const cleared=new Set(clearPreview)
        for(const name of cleared){
+         // Report a dropped preview's value, so undoing this call restores it.
+         if(before[name]?.source==='preview')rollback[name]=before[name].value
          if(typeof g.clear_param_preview==='function')g.clear_param_preview(name)
        }
        for(const [name,val] of Object.entries(values)){
@@ -88,6 +90,8 @@ import * as observedPlayerTypes from './player.js'
            }
          }catch{}
        }
+       for(const name of cleared)if(Object.hasOwn(rollback,name))
+         try{g.set_param_preview(name,JSON.stringify(rollback[name]))}catch{}
        throw err
      }
      mustRefresh=true

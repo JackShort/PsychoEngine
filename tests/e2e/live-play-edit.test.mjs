@@ -529,6 +529,34 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
       attachment: att, fromBuild: liveBuildAfterRedo, build: b3, expectedTick: frozenTick, requestKey: 'k-apply-prog',
     })], sid)
 
+    // 9b. Each returned rollback is a complete call. First undo and redo an edit that adds a parameter and
+    // previews it, so the build restored by the undo does not declare the preview it drops.
+    const paramPatch = await pe(['scene.patch', JSON.stringify({
+      base: rev,
+      requestKey: 'k-patch-param',
+      ops: [{ op: 'game.set', field: 'play.params', value: { glow: { type: 'number', default: 1, min: 0, max: 10 } } }],
+    })], sid)
+    rev = paramPatch.revision
+    const b4 = (await buildRevision(sid, rev, 'k-b4')).build
+    const previewed = await pe(['runtime.apply', JSON.stringify({
+      attachment: att, fromBuild: b3, build: b4, expectedTick: frozenTick,
+      params: { glow: 3.5 }, preview: true, requestKey: 'k-apply-param',
+    })], sid)
+    assert.deepEqual(previewed.rollback.clearPreview, ['glow'], JSON.stringify(previewed.rollback))
+    const undone = await pe(['runtime.apply', JSON.stringify({ ...previewed.rollback, requestKey: 'k-undo-param' })], sid)
+    assert.equal(undone.rollback.build, b4)
+    await pe(['runtime.apply', JSON.stringify({ ...undone.rollback, requestKey: 'k-redo-param' })], sid)
+    // Then preview it alone. The apply finds no preview left over, the undo reports the value it drops and
+    // the redo sets that value again.
+    const tuned = await pe(['runtime.apply', JSON.stringify({
+      attachment: att, fromBuild: b4, build: b4, params: { glow: 4.5 }, preview: true, requestKey: 'k-tune',
+    })], sid)
+    assert.deepEqual(tuned.rollback.clearPreview, ['glow'], JSON.stringify(tuned.rollback))
+    const untuned = await pe(['runtime.apply', JSON.stringify({ ...tuned.rollback, requestKey: 'k-untune' })], sid)
+    assert.deepEqual(untuned.rollback.params, { glow: 4.5 }, JSON.stringify(untuned.rollback))
+    const retuned = await pe(['runtime.apply', JSON.stringify({ ...untuned.rollback, requestKey: 'k-retune' })], sid)
+    assert.deepEqual(retuned.rollback.clearPreview, ['glow'], JSON.stringify(retuned.rollback))
+
     // 10. Resume (F1) and verify simulation resumes cleanly at T + 1 with the newly swapped script!
     await pe(['runtime.input', JSON.stringify({
       attachment: att,
@@ -567,7 +595,7 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     const expManifest = JSON.parse(await fs.readFile(path.join(sealedDir, 'manifest.json'), 'utf8'))
     const wasmRel = expManifest.files['player_bg.wasm'].path
     const expWasmStat = await fs.stat(path.join(sealedDir, wasmRel))
-    const devWasmStat = await fs.stat(path.join(proj, '.engine', 'builds', b3, wasmRel))
+    const devWasmStat = await fs.stat(path.join(proj, '.engine', 'builds', b4, wasmRel))
     assert.notEqual(expWasmStat.ino, devWasmStat.ino, 'standalone export must never hardlink into internal dev builds')
   } finally {
     if (sid && instance) {

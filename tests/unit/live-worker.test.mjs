@@ -124,3 +124,44 @@ test('development swaps serialize with frames, preserve the prior build on rejec
     [3,'b','rb',true],[4,'a','ra',false],[5,'a','ra',true]
   ])
 })
+test('development parameter previews are dropped, restored and undone',async()=>{
+  const module=[
+    `import {parentPort} from 'node:worker_threads'
+     globalThis.postMessage=packet=>parentPort.postMessage(packet)
+     let g,renderer,width=640,height=360,scale=1,mustRefresh=false,suspended=false
+     const manifest={build:'a'}`,
+    loads[1],
+    'async function render(){}',
+    observer,
+    `await start()
+     const base={boost:2,speed:1},preview={}
+     g.describe_params=()=>JSON.stringify({params:Object.fromEntries(Object.keys(base).map(name=>
+       [name,name in preview?{value:preview[name],source:'preview'}:{value:base[name],source:'default'}]))})
+     g.set_param=(name,json)=>{base[name]=JSON.parse(json)}
+     g.set_param_preview=(name,json)=>{
+       if(!(name in base))throw Error('unknown '+name)
+       preview[name]=JSON.parse(json)
+     }
+     g.clear_param_preview=name=>{delete preview[name]}
+     const steps=[]
+     const apply=plan=>{
+       let out
+       try{out=globalThis.__applyParams(plan)}catch(e){out={error:e.message}}
+       steps.push([{...preview},out.rollback,out.clearPreview,out.error])
+     }
+     apply({values:{speed:4},preview:true})
+     apply({preview:true,clearPreview:['speed']})
+     apply({values:{speed:4},preview:true})
+     apply({values:{boost:3,missing:1},preview:true,clearPreview:['speed']})
+     parentPort.postMessage(steps)`
+  ].join('\n').replaceAll("'./player.js'",JSON.stringify(player))
+  const worker=new Worker(new URL(url(module)))
+  const [[steps],[code]]=await Promise.all([once(worker,'message'),once(worker,'exit')])
+  assert.equal(code,0)
+  assert.deepEqual(steps,[
+    [{speed:4},{speed:1},['speed'],undefined],
+    [{},{speed:4},[],undefined],
+    [{speed:4},{speed:1},['speed'],undefined],
+    [{speed:4},undefined,undefined,'unknown missing']
+  ])
+})
