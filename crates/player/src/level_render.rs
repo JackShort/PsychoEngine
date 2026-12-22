@@ -14,7 +14,7 @@ pub struct PreparedLevel {
     rtt_program: bool,
     select: scene_order::Selection,
     compose: [BindGroup; 2],
-    dust: BindGroup,
+    dust: ParticleGroups,
 }
 
 impl Renderer {
@@ -89,7 +89,7 @@ impl Renderer {
         let s = &steady.world;
         let select = p.select.bind(d,u,s,&t.hiz.view);
         let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
-        let dust = Targets::dust_group(d, p, &steady, &t.depth);
+        let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
         let extensions=extensions::Runtime::new(d,q,project,t,p,&steady)?;
         Ok(PreparedLevel {
             extensions,

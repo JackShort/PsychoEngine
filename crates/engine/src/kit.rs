@@ -214,34 +214,42 @@ pub fn validate(p: &Project) -> Result<()> {
     }
     Ok(())
 }
-pub fn program(p: &Project) -> Result<String> {
+pub fn program(p: &Project) -> Result<world::Program> {
     let src = p
         .scripts
         .get(&p.game.rules)
         .context("missing orders program")?;
-    let filters: Vec<_> = p.kits.values().filter_map(|v| v.opt("filter")).collect();
+    let filters: Vec<_> = p.kits.iter().filter_map(|(k, v)| Some((k, v.opt("filter")?))).collect();
     if filters.is_empty() {
         return world::sdk::link(p, src).map_err(anyhow::Error::msg);
     }
     ensure!(p.game.play.is_none(), "order filters require an army game");
-    let filters = filters.join(",\n");
-    Ok(format!(
-        r#"const game = (() => {{
-{src}
-}})()
-const filters = [{filters}]
-return {{ orders(batch) {{
+    let mut out = world::Program::default();
+    out.push_str("const game = (() => {\n");
+    out.push_script(&world::sdk::script_file(&p.game.rules), src);
+    out.push_str("\n})()\nconst filters = [");
+    for (i, (id, filter)) in filters.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        // Lines count within the filter's own text.
+        out.push_script(&format!("kits/{id}.json filter"), filter);
+    }
+    out.push_str(
+        r#"]
+return { orders(batch) {
   const answers = game.orders(batch)
-  return answers.map((response, i) => {{
+  return answers.map((response, i) => {
     if (response.result !== "accept") return response
-    for (const filter of filters) {{
+    for (const filter of filters) {
       const result = filter(batch[i])
-      if (result !== "accept") return {{ id: response.id, result }}
-    }}
+      if (result !== "accept") return { id: response.id, result }
+    }
     return response
-  }})
-}} }}"#
-    ))
+  })
+} }"#,
+    );
+    Ok(out)
 }
 fn migrate(c: &mut Components, m: &Value) -> Result<bool> {
     let id = m.text("component")?;

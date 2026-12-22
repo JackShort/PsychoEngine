@@ -21,7 +21,7 @@ impl Renderer {
             return Err(err("expected 1–128 normalized [u,v] positions"));
         }
         let frame = self.frames;
-        let img = &self.targets.history[((frame - 1) % 2) as usize];
+        let img = &self.targets.history[self.targets.shown.get()];
         let (width, height) = (img.width, img.height);
         let read = self.staging(input.len() * 8);
         let mut commands = self

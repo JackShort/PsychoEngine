@@ -298,7 +298,7 @@ pub(super) fn app(db: &Db, build: &str) -> Result<(PathBuf, Project, Vec<u8>, St
     let dir = jobs::locate(db, build)?;
     let proof = pack::verify(&dir)?;
     let files = project::local(&dir, &format!("app-{build}"))?;
-    let p = project::json_file(project::local(&files, "world.json")?)?;
+    let p = project::cooked_world(&files)?;
     let bytes = fs::read(project::local(&files, "orders.psbc")?)?;
     Ok((dir, p, bytes, proof.text("manifestSha256")?.to_owned()))
 }

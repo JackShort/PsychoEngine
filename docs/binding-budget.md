@@ -42,6 +42,8 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Particle compute `emission/simulate_particles` (stateful GPU sim) | 1 | 0 | 7 | 0 | 2 | 8,560 B |
 | Particle compute `emission/simulate_sub_particles` (sub-emitters) | 0 | 0 | 6 | 0 | 2 | 8,560 B |
 | Particles draw `particles/particle` (Vertex) / `particles/dust` (Fragment) | 1 / 2 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,560 B |
+| Particle layer `particles/particle_layer` (Vertex) / `particles/dust_layer` (Fragment, 2 attachments) | 1 / 3 | 1 / 1 | 1 / 0 | 0 | 1 / 1 | 8,560 B |
+| Particle overlay `screen/particle_overlay` (Fragment, 2 attachments) | 5 | 1 | 0 | 0 | 1 | 8,560 B |
 | Particles draw with a `sceneLight` emitter in the scene | 3 / 2 | 2 / 1 | 4 / 0 | 0 | 3 / 1 | 44,032 B / 8,560 B |
 | XPBD cloth & hair `sim_xpbd` (`xpbd_predict`, `solve_distance`, `solve_bend`, `collide_and_finalize`, `solve_hair_chains`) | 0 | 0 | 1–3 | 0 | 1 | 80 B |
 | Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 8,560 B |

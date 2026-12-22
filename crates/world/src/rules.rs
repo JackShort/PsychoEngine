@@ -1,3 +1,9 @@
+#[cfg(any(feature="compiler",test))]
+mod names;
+#[cfg(any(feature="compiler",test))]
+mod program;
+#[cfg(any(feature="compiler",test))]
+pub use program::{Program,Source};
 mod timing;
 pub use timing::ScriptTiming;
 use crate::Result;
@@ -31,19 +37,17 @@ fn limits()->Limits {Limits{max_output_bytes:None,max_result_bytes:None,max_heap
 fn runtime()->Runtime{Runtime::make().globals(|_|[("__engineTelemetry",crate::sdk::metrics::host()),("__engineScene",crate::sdk::scene::host()),("__engineWorld",crate::sdk::world_view::host()),("__engineFreeze",crate::sdk::library::freeze_host()),("__engineUiRead",ui_read_host()),("__engineUiWrite",ui_write_host())]).limits(limits()).clock(DisabledClock::new("Use the supplied tick")).random(DisabledRandom::new("Gameplay randomness must come from the world"))}
 
 #[cfg(any(feature="compiler",test))]
-pub fn cook_rules(text:&str)->Result<Vec<u8>>{
+pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
+    let text=script.text();
     // One new lexical scope per call. No persistent private closure state across ticks.
-    let forbidden=["Date","crypto","random","globalThis","eval","Function","constructor","prototype","__proto__","import","export","console","Promise","async","await","RegExp","Atomics","WebAssembly","SharedArrayBuffer","setTimeout"];
-    for word in text.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_'){
-        if forbidden.contains(&word){return Err(format!("unsupported gameplay identifier {word}"))}
-    }
-    let uses_lib_cache=crate::sdk::library::verify_cooked_cache_calls(text)?;
-    let lib_prelude=if uses_lib_cache{
+    let cache_calls=crate::sdk::library::verify_cooked_cache_calls(text);
+    let lib_prelude=if cache_calls!=Ok(false){
         "const __engineLibrary=(()=>{const c=Object.create(null),p=Object.create(null);return (k,f)=>{if(Object.hasOwn(c,k))return p[k]?{...c[k]}:c[k];const v=__engineFreeze(f());c[k]=v;const plain=!!v&&typeof v===\"object\"&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype&&Object.keys(v).length<=256;p[k]=plain;return plain?{...v}:v}})();\n"
     }else{""};
-    let wrapped=format!(r#"{lib_prelude}return function(input, frame) {{
+    let head=format!(r#"{lib_prelude}{}return function(input, frame) {{
       const api = (() => {{
-{text}
+"#,names::READ_ONLY_BUILTINS);
+    let wrapped=format!(r#"{head}{text}
       }})();
       if (frame) {{
         if (!input.rows) {{
@@ -57,7 +61,10 @@ pub fn cook_rules(text:&str)->Result<Vec<u8>>{
       if (typeof api.step !== "function") throw new Error("Provide orders or step");
       return input.map(x => ({{ id:x.id, result:"accept" }}));
     }}"#);
-    let module=runtime().compile_module(&wrapped,"orders.psy").map_err(error)?;
+    // Compiling runs nothing. It also refuses source nested too deeply to parse again.
+    let module=runtime().compile_module(&wrapped,"orders.psy").map_err(|e|names::compile_error(script,&wrapped,head.len(),e))?;
+    cache_calls.map_err(|at|names::refused(script,at,"__engineLibrary"))?;
+    names::check(script,&wrapped,head.len())?;
     let bytes=module.to_bytes_stripped();
     let mut host=Rules::new(&bytes)?;
     host.preflight()?;

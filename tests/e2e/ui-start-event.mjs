@@ -29,7 +29,7 @@ function step(f){
   const s=f.state
   for(const e of f.uiEvents||[])s.seen.push([e.kind,f.tick])
   if(f.input.moveX||f.input.fire)s.moves++
-  return {ui:{seen:s.seen,moves:s.moves}}
+  return {ui:{seen:s.seen,moves:s.moves,seed:f.seed}}
 }
 return {step}`
 const ui={
@@ -40,6 +40,7 @@ function view(u){
   if(u.game.phase==='menu')return <screen>
     <button id="start" onPress="start">Start</button>
     <button id="quiet" onPress="quiet">Start muted</button>
+    <button id="fresh" onPress="fresh">New session</button>
   </screen>
   if(u.game.phase==='paused')return <screen>
     <button id="settings" onPress="settings">{u.state.saved?'Saved':'Settings'}</button>
@@ -54,8 +55,13 @@ function view(u){
   </screen>
 }
 function handle(e,s){
-  if(e.action==='start'||e.action==='restart'){
-    command(e.action)
+  if(e.action==='fresh'){
+    s.fresh=true
+    command('start',{seed:'session'})
+    send({kind:e.action})
+  }else if(e.action==='start'||e.action==='restart'){
+    if(e.action==='restart'&&s.fresh)command('restart',{seed:'session'})
+    else command(e.action)
     send({kind:e.action})
   }else if(e.action==='settings'){
     send({kind:'settings'})
@@ -133,6 +139,17 @@ try{
   await click('exit')
   await click('start')
   await check([['start',1]])
+  await click('pause')
+  await click('exit')
+  await click('fresh')
+  await check([['fresh',1]])
+  const chosen=await page.evaluate(()=>report().hud.play.seed)
+  assert(Number.isInteger(chosen)&&chosen>0&&chosen<=0xffffffff)
+  assert.equal(await page.evaluate(()=>report().hud.seed),chosen)
+  await click('pause')
+  await click('restart')
+  await check([['restart',1]])
+  assert.equal(await page.evaluate(()=>report().hud.play.seed),chosen)
   // The first click opens the audio output, and a mute can arrive before it
   // is ready. Turning sound on later must not wait for another key or click.
   for(const paused of [false,true]){

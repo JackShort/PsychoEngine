@@ -384,7 +384,10 @@ impl HotPatchRuntime {
 
         // Compile & preflight Psychoscript upfront so invalid scripts NEVER enter the schedule.
         let cooked_bytecode = if let Some(src) = &patch.script_source {
-            let bytes = sim(world::cook_rules(src))
+            let bytes = sim(world::cook_rules(&world::Program::script(
+                &world::sdk::script_file(&run.template().game.rules),
+                src,
+            )))
                 .with_context(|| format!("hotpatch {:?} script compilation failed", patch.patch_id))?;
             let mut next_project = run.template().clone();
             next_project
