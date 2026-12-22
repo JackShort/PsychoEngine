@@ -941,6 +941,15 @@ fn tsr_rcas_gain()->f32{
     let rcas_on=(f.shading.x&SHADE_TSR_RCAS)!=0u&&f.settings.z==0u&&f.display[0].w<.5&&f.lens.w>.01&&f.lens.w<.99;
     return select(0.,clamp((1.-f.lens.w)*1.15,0.,.55),rcas_on);
 }
+// How far the surface at an input texel moved by itself since the last frame,
+// in input pixels. What the camera alone would have moved it does not count.
+fn own_motion(at:vec2f)->f32{
+    let texel=vec2i(at*f.screen.xy);
+    let ray=camera_ray(at);
+    let p=f.eye.xyz+ray*(abs(textureLoad(image,texel,0).w)/max(1e-6,length(ray)));
+    let still=at-uv_for(f.previous*vec4f(p,1.));
+    return length((textureLoad(vectors,texel,0).xy-still)*f.screen.xy);
+}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
     let half_in=px*.5;
@@ -960,7 +969,10 @@ fn tsr_rcas_gain()->f32{
     var vm_has_both=false;
     var vm_min_d=abs(exact_w);
     var vm_max_d=abs(exact_w);
-    var vm_best_uv=uv;
+    // While upscaling, motion is read at whole texels. Between them it would mix
+    // two surfaces, and one would carry copies of the other along.
+    let center_uv=select(uv,(vec2f(cur_px)+.5)*px,upscaling);
+    var vm_best_uv=center_uv;
     // 3x3 neighborhood stats in tone-mapped YCoCg, sub-pixel Lanczos-2 / Blackman-Harris
     // spatial reconstruction for TSR upscaling, and closest-depth velocity dilation.
     // Every scale filters the stats around the output pixel. Whole input texels
@@ -972,7 +984,7 @@ fn tsr_rcas_gain()->f32{
     var lo_y=c_y;var hi_y=c_y;
     let center_d=current.w;
     var min_d=center_d;var max_d=center_d;
-    var best_uv=uv;var far_uv=uv;
+    var best_uv=center_uv;var far_uv=center_uv;
     var cross_x=vec3f(0.);var cross_y=vec3f(0.);
     var cross_lo=current.rgb;var cross_hi=current.rgb;
     let bh_sigma=mix(.85,.62,upscale_t);
@@ -1003,9 +1015,10 @@ fn tsr_rcas_gain()->f32{
             if s_vm{has_vm=true;}
             if !same_layer{vm_has_both=true;}
             let tap_uv=clamp(uv+vec2f(f32(ox),f32(oy))*px,half_in,vec2f(1.)-half_in);
+            let tap_mv=select(tap_uv,(vec2f(tap_px)+.5)*px,upscaling);
             if same_layer{
                 let ad=abs(sw);
-                if ad<vm_min_d{vm_min_d=ad;vm_best_uv=tap_uv;}
+                if ad<vm_min_d{vm_min_d=ad;vm_best_uv=tap_mv;}
                 vm_max_d=max(vm_max_d,ad);
                 if ox==1&&oy==0{d_east=ad;}
                 else if ox==-1&&oy==0{d_west=ad;}
@@ -1033,8 +1046,8 @@ fn tsr_rcas_gain()->f32{
             let sy=rgb_to_ycocg(taa_tonemap(s.rgb));
             m1+=sy;m2+=sy*sy;
             lo_y=min(lo_y,sy);hi_y=max(hi_y,sy);
-            if s.w<min_d{min_d=s.w;best_uv=tap_uv;}
-            if s.w>max_d{max_d=s.w;far_uv=tap_uv;}
+            if s.w<min_d{min_d=s.w;best_uv=tap_mv;}
+            if s.w>max_d{max_d=s.w;far_uv=tap_mv;}
             if oy==0||ox==0{
                 if oy==0{cross_x+=s.rgb;}
                 if ox==0{cross_y+=s.rgb;}
@@ -1218,6 +1231,11 @@ fn tsr_rcas_gain()->f32{
     if upscaling&&!stale&&!vm_case&&reactive<.30&&mismatch<.35{
         let landing=1.+2.8*stable*(1./6.-dot(sub_off_in,sub_off_in));
         k=1.-(1.-max(k,.95-reactive))*landing;
+    }
+    // Where something moves past something else, one can hold copies of the
+    // other. Forget those sooner. The camera moving past both leaves none.
+    if upscaling&&mismatch>.02&&!vm_case{
+        k*=1.-.08*smoothstep(.05,.25,min(mismatch,max(own_motion(best_uv),own_motion(far_uv))));
     }
     // After a cut, average the frames there are instead of trusting the first.
     k=min(k,1.-f.motion_ctrl.w);
