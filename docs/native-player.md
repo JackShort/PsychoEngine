@@ -263,7 +263,7 @@ The first launch of a game compiles its shaders, which takes most of that launch
 | `{"pads": [{"index": 1, "id": "B", "rumble": true, "buttons": [1], "axes": [0, 0, 0, 0]}]}` | Every connected controller. A controller missing from the list is unplugged. `rumble` gives it a motor, so rumble cues count as played. |
 | `{"focus": false}`, `{"visible": false}` | Window focus and visibility. |
 | `{"import": "file.json"}` | Hand the shell a recording file, as a drop would. |
-| `{"swap": "path/to/build", "poseMode": "preserve", "params": {...}, "preview": false}` | Live-swap materials, models, scene, bytecode, interface and/or runtime parameters from another sealed build folder (`content/` or `app-<build>/`), resetting virtual-texture caches and rolling back automatically on error. |
+| `{"swap": "path/to/build", "poseMode": "preserve", "params": {...}, "preview": false}` | Live-swap materials, models, scene, bytecode, interface and/or runtime parameters from another sealed build folder (`content/` or `app-<build>/`), resetting virtual-texture caches and rolling back automatically on error. With `"preview": true`, `"clearPreview": ["name"]` drops the preview of the listed parameters. |
 | `{"rollback": true}` | Roll back the most recent desktop live swap to its previous sealed build and parameter values. |
 | `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
 | `{"record": "played.json"}` | Write `{tick, digest, recording}`. |

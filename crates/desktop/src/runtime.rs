@@ -1323,13 +1323,37 @@ impl DesktopSwapPlan {
             }
         }
 
-        let has_params = options.params.as_ref().is_some_and(|m| !m.is_empty())
-            || !options.clear_preview.is_empty();
-        if has_params {
+        let clear = &options.clear_preview;
+        if !clear.is_empty() && !options.preview_params {
+            issues.push("clearPreview requires preview: true".into());
+        }
+        // The game reports only parameters that its running build declares. Drop
+        // the previews of any that `next` removes while it still can, so the
+        // undo data keeps their values.
+        let game = if clear.is_empty() {
+            Value::Null
+        } else {
+            next.text("world.json").map(|t| parse(&t)["game"].clone()).unwrap_or_default()
+        };
+        let (kept, removed): (Vec<_>, Vec<_>) = clear.iter().cloned().partition(|name| {
+            ["play", "passive"].iter().any(|host| game[host]["params"].get(name).is_some())
+        });
+        if !removed.is_empty() {
+            steps.insert(
+                0,
+                DesktopSwapStep::ParamSwap {
+                    values: Map::new(),
+                    preview: options.preview_params,
+                    clear_preview: removed,
+                },
+            );
+        }
+        let values = options.params.clone().unwrap_or_default();
+        if !values.is_empty() || !kept.is_empty() {
             steps.push(DesktopSwapStep::ParamSwap {
-                values: options.params.clone().unwrap_or_default(),
+                values,
                 preview: options.preview_params,
-                clear_preview: options.clear_preview.clone(),
+                clear_preview: kept,
             });
         }
 
@@ -1398,17 +1422,17 @@ fn apply_params_with_host(
         .cloned()
         .unwrap_or_default();
     let cleared: HashSet<&str> = clear_preview.iter().map(String::as_str).collect();
-    let mut cleared_prior: Vec<(String, Value)> = Vec::new();
+    let mut rollback = Map::new();
     for name in clear_preview {
+        // Report a dropped preview's value, so undoing this call restores it.
         if let Some(prev) = before.get(name)
             && prev["source"] == "preview"
         {
-            cleared_prior.push((name.clone(), prev["value"].clone()));
+            rollback.insert(name.clone(), prev["value"].clone());
         }
         host.clear_param_preview(name);
     }
     let mut applied: Vec<String> = Vec::new();
-    let mut rollback = Map::new();
     let mut to_clear: Vec<String> = Vec::new();
     let mut failure: Option<String> = None;
     for (name, val) in values {
@@ -1448,8 +1472,10 @@ fn apply_params_with_host(
                 };
             }
         }
-        for (name, prev_val) in cleared_prior.into_iter().rev() {
-            let _ = host.set_param_preview(&name, &prev_val.to_string());
+        for name in clear_preview {
+            if let Some(prev_val) = rollback.get(name) {
+                let _ = host.set_param_preview(name, &prev_val.to_string());
+            }
         }
         return Err(err);
     }
@@ -1472,6 +1498,21 @@ pub fn apply_params_to_game(
     clear_preview: &[String],
 ) -> Res<Value> {
     apply_params_with_host(game, values, preview, clear_preview)
+}
+
+/// The values and dropped previews that undo every parameter step of a swap.
+fn param_undo(applied: &[(DesktopSwapStep, Value)]) -> (Option<Map<String, Value>>, Vec<String>) {
+    let (mut values, mut clear) = (Map::new(), Vec::<String>::new());
+    for (step, result) in applied {
+        if matches!(step, DesktopSwapStep::ParamSwap { .. }) {
+            values.extend(result["rollback"].as_object().cloned().unwrap_or_default());
+            let names = result["clearPreview"].as_array().into_iter().flatten();
+            clear.extend(names.filter_map(|v| v.as_str().map(String::from)));
+        }
+    }
+    // The build this returns to may not declare a parameter it only clears.
+    values.retain(|name, _| !clear.contains(name));
+    ((!values.is_empty()).then_some(values), clear)
 }
 
 /// Execute planned desktop swap steps in order and roll back earlier steps in
@@ -3235,19 +3276,7 @@ impl Runtime {
         };
 
         self.bundle = target;
-        let param_res = applied
-            .iter()
-            .find(|(s, _)| matches!(s, DesktopSwapStep::ParamSwap { .. }))
-            .map(|(_, r)| r);
-        let param_rollback = param_res
-            .and_then(|r| r["rollback"].as_object().cloned())
-            .filter(|m| !m.is_empty());
-        let clear_preview: Vec<String> = param_res
-            .and_then(|r| r["clearPreview"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
+        let (param_rollback, clear_preview) = param_undo(&applied);
         if record_history {
             if self.swap_history.len() >= 16 {
                 self.swap_history.remove(0);
@@ -3671,6 +3700,37 @@ mod tests {
             vec!["sceneSwap", "programSwap", "uiSwap", "paramSwap"]
         );
 
+        // Returning to a build without a parameter drops its preview first, while
+        // the running build still declares it.
+        let world_params = world_v2.replace("\"state\"", "\"params\":{\"glow\":{}},\"state\"");
+        let (d_glow, b_glow) = write_bundle(
+            "plan-glow",
+            "b7",
+            Some("spatial"),
+            &[
+                ("world.json", world_params.as_bytes()),
+                ("orders.psbc", b"code-v2"),
+                ("scenery.json", b"{\"materials\":[]}"),
+                ("scenery/foundation.mesh", b"mesh-v2"),
+                ("interface.pui", b"ui-v2"),
+            ],
+        );
+        let mut drop_glow = LiveSwapOptions {
+            preview_params: true,
+            clear_preview: vec!["glow".into()],
+            ..LiveSwapOptions::default()
+        };
+        let kinds = |plan: &DesktopSwapPlan| {
+            plan.steps.iter().map(DesktopSwapStep::kind).collect::<Vec<_>>()
+        };
+        let away = DesktopSwapPlan::between(&b_glow, &b3, &drop_glow);
+        assert!(away.compatible, "{:?}", away.issues);
+        assert_eq!(kinds(&away), vec!["paramSwap", "sceneSwap"]);
+        let kept = DesktopSwapPlan::between(&b3, &b_glow, &drop_glow);
+        assert_eq!(kinds(&kept), vec!["sceneSwap", "paramSwap"]);
+        drop_glow.preview_params = false;
+        assert!(!DesktopSwapPlan::between(&b3, &b_glow, &drop_glow).compatible);
+
         // 4. Malformed virtual-page name fails preflight cleanly before mutating runtime.
         let (d_bad_vt, b_bad_vt) = write_bundle(
             "plan-bad-vt",
@@ -3718,7 +3778,7 @@ mod tests {
         let other = DesktopSwapPlan::between(&b1, &b_other, &LiveSwapOptions::default());
         assert!(!other.compatible && other.restart_required);
 
-        for d in [d1, d2, d3, d_bad_vt, d_planar, d_other] {
+        for d in [d1, d2, d3, d_glow, d_bad_vt, d_planar, d_other] {
             let _ = std::fs::remove_dir_all(d);
         }
     }
@@ -3801,8 +3861,24 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str().map(String::from))
             .collect();
-        apply_params_with_host(&mut host, &prior, true, &clear).unwrap();
+        let undone = apply_params_with_host(&mut host, &prior, true, &clear).unwrap();
         assert!(!host.preview.contains_key("speed"));
+
+        // The undo reports the value it dropped, so undoing it sets that again.
+        assert_eq!(undone["rollback"], json!({"speed": 4.5}));
+        let step = |clear_preview| DesktopSwapStep::ParamSwap {
+            values: Map::new(),
+            preview: true,
+            clear_preview,
+        };
+        let (values, clear) = param_undo(&[(step(vec!["speed".into()]), undone), (step(vec![]), applied)]);
+        assert_eq!((values, clear), (None, vec!["speed".to_string()]));
+        let dropped = apply_params_with_host(&mut host, &Map::new(), true, &["boost".into()]).unwrap();
+        assert!(host.preview.is_empty());
+        let (values, clear) = param_undo(&[(step(vec!["boost".into()]), dropped)]);
+        assert!(clear.is_empty());
+        apply_params_with_host(&mut host, &values.unwrap(), true, &clear).unwrap();
+        assert_eq!(host.preview.get("boost"), Some(&3.0));
 
         // Multi-step desktop swap rolls back MaterialSwap -> ProgramSwap -> UiSwap in reverse order.
         let steps = vec![
