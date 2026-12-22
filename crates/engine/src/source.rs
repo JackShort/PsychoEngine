@@ -52,6 +52,23 @@ pub fn ui(base:&Path)->Result<Value>{
     data["css"]=json!(fs::read_to_string(local(base,"ui/game.css")?)?);
     Ok(data)
 }
+// An authored scene can contain many megabytes of formatted mesh and instance
+// arrays. Hash the exact file, including whitespace, without another full copy.
+fn file_digest(path:&Path)->Result<String>{
+    use std::io::{Read,ErrorKind};
+    let mut file=fs::File::open(path)?;
+    let mut hasher=blake3::Hasher::new();
+    let mut block=[0;16*1024];
+    loop{
+        match file.read(&mut block){
+            Ok(0)=>break,
+            Ok(n)=>{hasher.update(&block[..n]);}
+            Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
 pub fn inspect(dir:&Path)->Result<Snapshot>{
     let mut names=["game.json","game.lock","ui/game.jsx","ui/game.css","ui/config.json"].map(str::to_string).to_vec();
     for (sub,ext) in [("scenes",".scene.json"),("kits",".json"),("scripts",".psy"),("routes",".json"),("documents",".json"),("assets",".asset.json")]{
@@ -70,8 +87,10 @@ pub fn inspect(dir:&Path)->Result<Snapshot>{
         let file=local(dir,&name)?;
         if file.exists(){
             let meta=fs::symlink_metadata(&file)?;
-            total+=meta.len();ensure!(meta.file_type().is_file()&&total<=32*1024*1024,"invalid or oversized project records");
-            out.insert(name,digest(&fs::read(file)?));
+            // Scene geometry is validated as a typed scene, separately from metadata.
+            if !name.starts_with("scenes/"){total+=meta.len();}
+            ensure!(meta.file_type().is_file()&&total<=32*1024*1024,"invalid or oversized project records");
+            out.insert(name,file_digest(&file)?);
         }
     }
     Ok(out)
@@ -103,7 +122,7 @@ pub fn apply(dir:&Path,old:&Snapshot,new:&Snapshot,p:&Project)->Result<()>{
     // Check each touched file again immediately before its atomic replacement.
     for k in changes(&current,new){
         let path=local(dir,&k)?;
-        let before=if path.exists(){Some(digest(&fs::read(&path)?))}else{None};
+        let before=if path.exists(){Some(file_digest(&path)?)}else{None};
         if before.as_ref()!=current.get(&k){return fault("disk_conflict","File changed during checkout",json!({"path":k}))}
         if let Some(sha)=new.get(&k){
             let data=records.get(&k).context("checkout record missing")?;

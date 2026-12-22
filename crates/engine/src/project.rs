@@ -74,7 +74,13 @@ fn files<T>(base:&Path,name:&str,ext:&str,load:impl Fn(&Path)->Result<T>)->Resul
 pub fn read(base:&Path)->Result<Project>{
     let game:world::Game=json_file(local(base,"game.json")?)?;
     ensure!(valid_id(&game.scene),"invalid scene id");
-    let scene=json_file(local(base,&format!("scenes/{}.scene.json",game.scene))?)?;
+    // Scene geometry has its own schema and budgets. Stream into the typed scene
+    // so checkout can read back large worlds emitted by source::records.
+    let path=local(base,&format!("scenes/{}.scene.json",game.scene))?;
+    ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid scene file");
+    let file=fs::File::open(&path).with_context(||format!("read {}",path.display()))?;
+    let scene=serde_json::from_reader(std::io::BufReader::new(file))
+        .with_context(||format!("parse {}",path.display()))?;
     let p=Project{game,scene,
         ui:crate::source::ui(base)?,
         kits:files(base,"kits",".json",|p|json_file(p))?,
