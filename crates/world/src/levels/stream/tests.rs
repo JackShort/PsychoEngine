@@ -491,6 +491,15 @@ fn packages_place_statics_and_let_moving_trees_follow_poses() {
     assert!(looks.places["box"] as usize >= most * 9 && looks.places["box"] < 4096 + 1024, "{:?} {most}", looks.places);
     let stamped = stamped_visuals(&w.project);
     assert_eq!(stamped.iter().map(|v| v.0).collect::<Vec<_>>(), ["cart", "crate"]);
+    // Materials set by slot make another look of the same model.
+    let mut dressed = Project::clone(&w.project);
+    dressed.materials.insert("rust".into(), Default::default());
+    let cart = dressed.scene.prefabs.get_mut("cart").unwrap().visual.as_mut().unwrap();
+    cart.materials.insert("*".into(), "rust".into());
+    let looks = Looks::new(&World::new(Arc::new(dressed)).unwrap());
+    let mut slots = looks.visuals.iter().map(|v| v.materials.len()).collect::<Vec<_>>();
+    slots.sort();
+    assert_eq!((slots, looks.places.len()), (vec![0, 1], 1), "{:?}", looks.visuals);
     // The catalogue page carries the crates as stand-ins.
     let page = far::page(&w, far::page_of(cell).0, 0).unwrap();
     let row = page["cells"].as_array().unwrap().iter().find(|r| r["cell"] == json!(cell)).unwrap();
