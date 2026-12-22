@@ -268,23 +268,31 @@ async function deliver({start,frames,width,height,sourceWidth=width,sourceHeight
   const video=document.createElement('video')
   video.muted=true
   video.preload='auto'
-  video.src='view.webm'
-  await new Promise((resolve,reject)=>{
-    video.onloadeddata=resolve
-    video.onerror=()=>reject(Error('WebM demux failed: '+video.error?.message))
-    setTimeout(()=>reject(Error('WebM demux timed out')),15000)
+  // A busy machine can take long to open or seek the video, so only 5 minutes
+  // in which it loads nothing more end the wait.
+  const media=(event,work,begin)=>new Promise((resolve,reject)=>{
+    const state=()=>{
+      const n=video.buffered.length
+      return 'ready state '+video.readyState+', '+(n?video.buffered.end(n-1):0).toFixed(2)+' s loaded'
+    }
+    let last=state(),quiet=0
+    const timer=setInterval(()=>{
+      const now=state()
+      if(now!==last){last=now;quiet=0}
+      else if(++quiet>=300)end(reject,Error('WebM '+work+' made no progress for 5 minutes ('+now+')'))
+    },1000)
+    const end=(settle,value)=>{clearInterval(timer);video[event]=video.onerror=null;settle(value)}
+    video[event]=()=>end(resolve)
+    video.onerror=()=>end(reject,Error('WebM '+work+' failed: '+video.error?.message))
+    begin()
   })
+  await media('onloadeddata','demux',()=>{video.src='view.webm'})
   const measured=video.duration
   if(!Number.isFinite(measured)||Math.abs(measured-duration)>q/p||video.videoWidth!==width||video.videoHeight!==height)
     throw Error('invalid muxed video dimensions or duration: '+measured)
   const gridChecks=[]
   for(const [index,reference] of probes){
-    await new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>reject(Error('WebM seek timed out at '+index)),15000)
-      video.onseeked=()=>{clearTimeout(timer);resolve()}
-      video.onerror=()=>{clearTimeout(timer);reject(Error('WebM seek failed at '+index))}
-      video.currentTime=(index+.5)*q/p
-    })
+    await media('onseeked','seek to frame '+(index+start),()=>{video.currentTime=(index+.5)*q/p})
     const actual=grid(video)
     const mean=actual.reduce((total,x,i)=>total+Math.abs(reference[i]-x),0)/actual.length
     if(!Number.isFinite(mean)||mean>=12)throw Error('WebM decoded color check failed at '+index+': '+mean)
