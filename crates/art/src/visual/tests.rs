@@ -573,3 +573,32 @@ fn metre_tiles_keep_their_scale_on_separate_faces_and_caps() {
     assert_eq!(side.y, 10.);
     assert!((side.x - std::f32::consts::PI).abs() < 0.01);
 }
+
+#[test]
+fn repeated_material_sections_are_distinct_from_model_and_rig_limits() {
+    let asset = shape::build(&visual(json!({"kind":"plane"}))).unwrap();
+    let mut model = asset.model;
+    let mut second: Piece = serde_json::from_value(serde_json::to_value(&model.pieces[0]).unwrap()).unwrap();
+    model.pieces[0].count = 3;
+    second.first = 3;
+    second.count = 3;
+    model.pieces.push(second);
+    let copies = MAX_PARTS / 2 + 1;
+    let mut catalog = Catalog {
+        models: vec![model],
+        slots: vec![0; copies],
+        ..Default::default()
+    };
+    assert_eq!(catalog.placement_counts(), Ok((copies * 2, 0)));
+    catalog.validate(&asset.stream).unwrap();
+
+    catalog.slots[0] = 1;
+    assert!(catalog.placement_counts().is_err());
+    catalog.slots[0] = 0;
+    catalog.slots.resize(MAX_PARTS + 1, 0);
+    assert!(catalog.validate(&asset.stream).is_err());
+    catalog.slots.truncate(copies);
+    catalog.models[0].rig.nodes.resize_with(4, Node::default);
+    let problem = catalog.validate(&asset.stream).unwrap_err();
+    assert!(problem.contains("131076 nodes"), "{problem}");
+}

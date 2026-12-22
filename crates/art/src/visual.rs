@@ -281,24 +281,43 @@ impl Catalog {
         {
             return Err("missing or excessive blend shape geometry".into());
         }
-        let mut morph_rows = 0usize;
-        let mut parts = 0usize;
-        let mut joints = 0usize;
-        let mut nodes = 0usize;
-        for &slot in &self.slots {
-            let model = &self.models[slot as usize];
-            parts += model.pieces.len();
-            joints += model.rig.joint_count();
-            nodes += model.rig.nodes.len();
-            morph_rows += model.morph_rows();
-            if morph_rows > MAX_MORPH_ROWS {
-                return Err("placed morph targets exceed scene capacity".into());
-            }
-            if parts > MAX_PARTS || joints > MAX_PALETTE || nodes > MAX_PALETTE {
-                return Err("placed visual parts or poses exceed scene capacity".into());
-            }
+        self.placement_counts().map(|_| ())
+    }
+
+    /// A placement identifies one model, not one draw per material section.
+    /// Count each rig and piece list once even for heavily repeated models.
+    /// GPU allocation additionally depends on the player's shadow passes and
+    /// device limits. Check those before expanding any per-placement data.
+    pub fn placement_counts(&self) -> Result<(usize, usize), String> {
+        if self.slots.len() > MAX_PARTS || self.models.len() > MAX_PARTS {
+            return Err("invalid visual model slot".into());
         }
-        Ok(())
+        let mut uses = vec![0u64; self.models.len()];
+        for &slot in &self.slots {
+            *uses.get_mut(slot as usize).ok_or("invalid visual model slot")? += 1;
+        }
+        let (mut parts, mut joints, mut nodes, mut rows) = (0u64, 0u64, 0u64, 0u64);
+        for (model, count) in self.models.iter().zip(uses) {
+            if count == 0 {
+                continue;
+            }
+            parts += count * model.pieces.len() as u64;
+            joints += count * model.rig.joint_count() as u64;
+            nodes += count * model.rig.nodes.len() as u64;
+            rows += count * model.morph_rows() as u64;
+        }
+        if rows > MAX_MORPH_ROWS as u64 {
+            return Err(format!("placed morph targets need {rows} rows, limit {MAX_MORPH_ROWS}"));
+        }
+        if joints > MAX_PALETTE as u64 || nodes > MAX_PALETTE as u64 {
+            return Err(format!("placed poses need {joints} joints and {nodes} nodes, limit {MAX_PALETTE} each"));
+        }
+        // The planner can address two vec4 descriptors per placed section.
+        // The model/slot count is not a limit on that expanded address space.
+        if parts > ADDRESS_LIMIT as u64 || parts > (isize::MAX as u64 / 32) {
+            return Err(format!("{parts} placed visual pieces exceed descriptor address space"));
+        }
+        Ok((parts as usize, joints as usize))
     }
 }
 
