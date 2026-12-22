@@ -32,9 +32,11 @@ class Client:
         if self.session:
             arguments["session"] = self.session
         data = json.dumps(arguments, separators=(",", ":"))
+        # Windows limits a command line to 32,767 characters.
+        long = len(data) > 16000
         proc = subprocess.run(
-            [self.binary, operation, data], text=True, cwd=root, env=self.env,
-            capture_output=True, timeout=300,
+            [self.binary, operation, "-" if long else data], text=True, cwd=root, env=self.env,
+            input=data if long else None, capture_output=True, timeout=300,
         )
         if proc.returncode:
             try:

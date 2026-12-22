@@ -97,7 +97,7 @@ for(const compact of [false,true]){
     }else{
       check.equal(report.enabled,true)
       check.equal(report.scene.available,true)
-      check.equal(report.scene.representation,'two-level triangle hierarchy in compute')
+      check.equal(report.scene.representation,'two-level triangle hierarchy with dynamic TLAS refit')
       // Four grounds, four pipes, two caps, a wall, the floor and the
       // panel: thirteen static parts placing two models, a box and a pipe,
       // whose tree shapes come cooked in the package.

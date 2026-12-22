@@ -12,9 +12,10 @@ const root=receipt.export,client='app-'+receipt.build
 const source=await readFile(path.join(root,client,'player_bg.wasm'))
 const proof={build:receipt.build,player:createHash('sha256').update(source).digest('hex'),profiles:{}}
 const zero=[0,0,0]
+// Readings are half floats, which hold eleven bits. Bright ones may be a step off.
 const close=(a,b,abs=.002)=>{
   check.equal(a.length,b.length)
-  for(const [i,x]of a.entries())check(Math.abs(x-b[i])<=abs,'observed '+a+' expected '+b)
+  for(const [i,x]of a.entries())check(Math.abs(x-b[i])<=Math.max(abs,Math.abs(b[i])/1024),'observed '+a+' expected '+b)
 }
 for(const compact of [false,true]){
  const profile=compact?'compact':'standard'

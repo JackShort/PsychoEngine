@@ -1,5 +1,6 @@
 """Two independent catalog selections with a compact reconnecting MCP bridge."""
 import argparse, json, os, sqlite3, subprocess, sys, tempfile
+from contextlib import closing
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"scripts"))
 from author import Client, root
@@ -76,7 +77,7 @@ def test(binary):
             assert reconnect.catalog()==b
             assert c("toolset.list",session=first)["loaded"]==[]
             # An older persisted catalog is the only simulated part of the test.
-            with sqlite3.connect(project/".engine"/"journal.sqlite") as db:
+            with closing(sqlite3.connect(project/".engine"/"journal.sqlite")) as db, db:
                 db.execute("update toolsets set schema='v0',domains=? where session=?",(json.dumps([alternate,"retired"]),second))
             assert c("toolset.list",session=second)["stale"] is True
             fresh=reconnect.use("toolset.refresh",second,requestKey="version")
