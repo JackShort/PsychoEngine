@@ -40,7 +40,7 @@ Both operations are exposed through the `pe` CLI, Psychoscript `call(...)`, and 
 
 ## `qa.playtest` — Deterministic Multi-Seed Headless Playtester
 
-`qa.playtest` fans up to 64 seeds across 1–16 scoped worker threads (bounded ticks, journal cap, and memory budget; identical reports for any worker count `1..=16`, excluding `execution` timing metadata). Large runs (or `background: true`) automatically queue as durable background jobs inspectable with `job.status` and `job.wait`.
+`qa.playtest` fans any number of seeds across scoped worker threads (one per core, or fewer when [free memory](parallel-simulation.md#limits) is short, or 1–1,024 with `workers`; identical reports for any worker count, excluding `execution` timing metadata). Large runs (or `background: true`) automatically queue as durable background jobs inspectable with `job.status` and `job.wait`.
 
 ### Autonomous exploration
 

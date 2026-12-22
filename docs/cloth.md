@@ -164,3 +164,15 @@ Give it in the `settings` of `models.prepare`, or of `asset.import` for a model.
 | `colliders` | none | Up to eight `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
 
 `{"liveCloth":{"wind":[0,0,-6],"colliders":[{"a":[0,1.4,0],"b":[0,0.9,0],"radius":0.18}]}}` is a cape in a head wind that rests on a torso.
+
+#### `settings.liveGroom`
+
+[Hair strands](materials.md) move by default, so this object only changes how. `gravity`, `wind`, `drag`, `friction`, `thickness` and `colliders` work as for cloth, with the defaults 0.4 for `drag`, 0.3 for `friction` and 0.005 for `thickness`. Without `colliders`, a skull is fitted to the roots. The rest is for hair:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `damping` | 3.2 | Loss of speed, 0–20. |
+| `ftlDamping` | 0.6 | How much a strand holds back when its length is corrected, 0–0.95. |
+| `inertia` | 0.85 | How far the hair stays behind when the head moves, 0–1. At 0 it is carried along. |
+| `maxHeadStep` | 1.5 | Metres the head may move in one frame before the hair starts again from rest, 0.05–20. |
+| `substeps` | 3 | 1–12. |

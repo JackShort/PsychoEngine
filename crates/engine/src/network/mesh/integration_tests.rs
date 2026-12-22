@@ -781,11 +781,15 @@ fn end_to_end_live_ws_proxy_coordinator_two_shards_seam_crossing() {
         hero_x_after_handoff.is_some_and(|x| x > 3.5),
         "expected post-handoff WebSocket inputs routed to Shard 1 to advance hero past 3.5m (got {hero_x_after_handoff:?})"
     );
-    assert!(
-        coordinator.status().checkpoints_stored >= 1,
-        "expected SQLite checkpoints stored on CoordinatorServer: {:?}",
-        coordinator.status()
-    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while coordinator.status().checkpoints_stored < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "expected SQLite checkpoints stored on CoordinatorServer: {:?}",
+            coordinator.status()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     drop(ws_stream);
     proxy.shutdown();

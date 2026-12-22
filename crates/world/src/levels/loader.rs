@@ -7,25 +7,28 @@ type Candidate = Result<(Arcade, Navigation)>;
 
 pub(crate) struct Loader {
     id: String,
+    world: Option<Arc<stream::World>>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<std::thread::JoinHandle<Candidate>>,
     result: Option<Candidate>,
 }
 impl Loader {
-    pub fn begin(project: &Arc<Project>, id: &str) -> Self {
+    pub fn begin(project: &Arc<Project>, id: &str, world: Option<Arc<stream::World>>) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let worker = {
             let source = project.clone();
+            let catalog = world.clone();
             let target = id.to_owned();
             std::thread::Builder::new()
                 .name("prepare level".into())
-                .spawn(move || load(&source, &target))
+                .spawn(move || load_with(&source, &target, catalog.as_ref()))
                 .ok()
         };
         #[cfg(target_arch = "wasm32")]
         let _ = project;
         Self {
             id: id.to_owned(),
+            world,
             #[cfg(not(target_arch = "wasm32"))]
             worker,
             result: None,
@@ -49,7 +52,7 @@ impl Loader {
                 return;
             }
         }
-        self.result = Some(load(p, &self.id));
+        self.result = Some(load_with(p, &self.id, self.world.as_ref()));
     }
     pub fn finish(mut self, p: &Project) -> Candidate {
         self.prepare(p);

@@ -52,6 +52,34 @@ fn reflection_and_cost() {
     assert_eq!(r[1].digest, changed[1].digest);
 }
 #[test]
+fn workgroup_memory_stays_within_what_webgpu_guarantees() {
+    let sized = |from: &str, to: &str| {
+        let mut g = sample();
+        assert!(g.passes[0].source.contains(from));
+        g.passes[0].source = g.passes[0].source.replace(from, to);
+        g
+    };
+    // The sample's array<f32,8> is its only workgroup variable: 4096 floats fit exactly.
+    let fits = sized("array<f32,8>", "array<f32,4096>");
+    assert_eq!(fits.compile().unwrap()[0].workgroup_bytes, WORKGROUP_BYTES);
+    check(&fits).unwrap();
+    let error = check(&sized("array<f32,8>", "array<f32,4097>")).unwrap_err();
+    let id = &sample().passes[0].id;
+    assert!(error.contains(&format!("shader {id} uses 16400 bytes")), "{error}");
+    assert!(error.contains("16384"), "{error}");
+    // A shared shader is named itself, not only the pass that uses it.
+    let mut shared = sized("array<f32,8>", "array<f32,9000>");
+    let source = std::mem::take(&mut shared.passes[0].source);
+    shared.shaders.insert("mixer".into(), source);
+    shared.passes[0].shader = "mixer".into();
+    let error = check(&shared).unwrap_err();
+    assert!(error.contains("shader mixer uses 36000 bytes"), "{error}");
+    // Memory that no entry point touches is not allocated.
+    let mut unused = sample();
+    unused.passes[0].source.push_str("\nvar<workgroup> spare:array<f32,9000>;\n");
+    assert_eq!(unused.compile().unwrap()[0].workgroup_bytes, 32);
+}
+#[test]
 fn denied_and_oversized_graphs() {
     let mut g = sample();
     for needed in ["gpu.compute", "gpu.frame", "gpu.render", "gpu.storage"] {

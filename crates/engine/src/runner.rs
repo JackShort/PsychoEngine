@@ -12,6 +12,7 @@ mod qa_check;
 mod qa_playtest;
 mod sweep;
 mod triage;
+mod workers;
 pub(crate) fn sweep_job(db:&Db,s:&Session,args:&Value,progress:&mut dyn FnMut(usize,usize)->Result<()>)->Result<sweep::Output>{
     if args["base"]["kind"]==qa_playtest::OP{
         qa_playtest::background(db,s,args,progress)

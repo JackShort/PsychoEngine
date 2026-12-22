@@ -35,10 +35,11 @@ pub struct Run{
 impl Run{
  pub fn new(project:&Project,code:&[u8],seed:u32,seat:u8)->Result<Self>{
      project.validate()?;
-     let (state,nav)=crate::levels::start(project,seed,seat)?;
+     let template=std::sync::Arc::new(project.clone());
+     let (state,nav)=crate::levels::start(&template,seed,seat,None)?;
      let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,template:std::sync::Arc::new(project.clone()),state:state.clone(),trail:Trail::default(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,template,state:state.clone(),trail:Trail::default(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -49,7 +50,7 @@ impl Run{
     self.rewind_rules(None)?;
     self.loading=None;
     if crate::levels::config(&self.template).is_some(){
-        (self.initial,self.nav)=crate::levels::start(&self.template,seed,seat)?;
+        (self.initial,self.nav)=crate::levels::start(&self.template,seed,seat,self.stream_world())?;
     }else{self.initial=State::start(&self.template,&self.nav,seed,seat)?;}
     self.state=self.initial.clone();self.trail=Trail::default();
     self.horizon=0;self.inputs.clear();self.keys.clear();self.cache.clear();self.events.clear();self.receipts.clear();self.opening();

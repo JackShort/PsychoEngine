@@ -280,6 +280,51 @@ fn walker(src: &str, w: i32) -> Project {
 }
 
 #[test]
+fn restart_reuses_only_the_matching_catalog_and_reopens_the_original_region() {
+    let p = walker(r#"return {step(f){
+        if(f.tick===3)return {level:{to:"c1_0_0",carry:{entities:["hero"],camera:true}}}
+        return {state:{visited:f.tick}}
+    }}"#, 12);
+    let mut r = run(&p);
+    let original = r.stream_world().unwrap();
+    let tile = original.tile([0; 3]).unwrap().unwrap();
+    let opening = live(&r).key();
+    r.advance(9).unwrap();
+    assert_ne!(live(&r).key(), opening);
+    assert!(Arc::ptr_eq(&original, &r.stream_world().unwrap()));
+    let recording = r.recording();
+
+    let mut copy = r.navigation_copy().unwrap();
+    assert!(copy.restart(45, 200).is_err());
+    assert_eq!(copy.recording(), recording);
+    copy.restart(45, 0).unwrap();
+    let warm = copy.stream_world().unwrap();
+    assert!(Arc::ptr_eq(&original, &warm));
+    assert!(Arc::ptr_eq(&tile, &warm.tile([0; 3]).unwrap().unwrap()));
+    assert_eq!(live(&copy).key(), opening);
+    let code = cook_rules(&sdk::link(&p, &p.scripts["main"]).unwrap()).unwrap();
+    let mut cold = Run::new(&p, &code, 45, 0).unwrap();
+    assert_eq!(copy.recording(), cold.recording());
+    copy.advance(9).unwrap();
+    cold.advance(9).unwrap();
+    assert_eq!(copy.recording(), cold.recording());
+    copy.restore(&recording).unwrap();
+    assert_eq!(copy.recording(), r.recording());
+    assert!(Arc::ptr_eq(&original, &copy.stream_world().unwrap()));
+
+    // A different edition may share every name, yet have different authored data.
+    let mut other = p.clone();
+    other.game.play.as_mut().unwrap().levels.as_mut().unwrap()
+        .cells.as_mut().unwrap().terrain.as_mut().unwrap().seed += 1;
+    let other = Arc::new(other);
+    let (state, nav) = crate::levels::start(&other, 45, 0, Some(original.clone())).unwrap();
+    let new_run = Run::new(&other, &code, 45, 0).unwrap();
+    assert_eq!(state.digest(), new_run.state.digest());
+    let context = nav.stage.as_ref().unwrap().level.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&context.stream.as_ref().unwrap().world.project, &other));
+}
+
+#[test]
 fn tiles_join_at_seams_into_one_region_mesh() {
     let p = walker(IDLE, 12);
     p.validate().unwrap();

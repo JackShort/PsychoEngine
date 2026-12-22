@@ -398,10 +398,18 @@ pub(crate) fn scoped(p: &Project, id: &str) -> Result<(Project, Navigation)> {
     Arc::make_mut(stage).level = Some(layout.context(p, config, id)?);
     Ok((active, nav))
 }
-pub(crate) fn start(p: &Project, seed: u32, seat: u8) -> Result<(State, Navigation)> {
+pub(crate) fn start(
+    p: &Arc<Project>, seed: u32, seat: u8, source: Option<Arc<stream::World>>,
+) -> Result<(State, Navigation)> {
     if stream::enabled(p) {
         let c = config(p).unwrap();
-        let (active, nav, live) = stream::region::open(p, &c.initial)?;
+        // Only the catalog and its derived data can survive a restart. Re-open the
+        // original cells even if the current stage has the same level name.
+        let world = match source {
+            Some(w) if Arc::ptr_eq(&w.project, p) => w,
+            _ => Arc::new(stream::World::new(p.clone())?),
+        };
+        let (active, nav, live) = stream::region::open_in(&world, &c.initial)?;
         let mut state = State::start(&active, &nav, seed, seat)?;
         let level = state.play.as_mut().and_then(|g| g.level.as_mut()).ok_or("missing streamed level")?;
         level.stream = Some(live);
@@ -420,8 +428,17 @@ pub(crate) fn start(p: &Project, seed: u32, seat: u8) -> Result<(State, Navigati
 /// Construct the active level with a blank runtime. All activation and transfer
 /// checks finish before the owner replaces either gameplay or navigation.
 pub(crate) fn load(p: &Project, id: &str) -> Result<(Arcade, Navigation)> {
+    load_with(p, id, None)
+}
+
+pub(crate) fn load_with(
+    p: &Project, id: &str, source: Option<&Arc<stream::World>>,
+) -> Result<(Arcade, Navigation)> {
     if stream::enabled(p) {
-        let (active, nav, live) = stream::region::open(p, id)?;
+        let (active, nav, live) = match source {
+            Some(w) if std::ptr::eq(w.project.as_ref(), p) => stream::region::open_in(w, id)?,
+            _ => stream::region::open(p, id)?,
+        };
         return stream::region::arcade(&active, nav, live);
     }
     let (active, nav) = scoped(p, id)?;
