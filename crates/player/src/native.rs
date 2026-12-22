@@ -41,7 +41,7 @@ pub(super) fn surface_config(
 /// Run a renderer future to completion. Adapter, device and error-scope
 /// futures are already resolved on native backends. A buffer mapping
 /// completes while its device is polled.
-pub(super) fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
+pub(crate) fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut task = Task::from_waker(Waker::noop());
     loop {
@@ -60,7 +60,7 @@ pub(super) fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
     }
 }
 
-pub(super) async fn mapped(buffer: &Buffer) -> JsResult<Vec<u8>> {
+pub(crate) async fn mapped(buffer: &Buffer) -> JsResult<Vec<u8>> {
     let state = Arc::new(Mutex::new(None));
     let slot = state.clone();
     buffer.map_async(w::MapMode::Read, .., move |result| {

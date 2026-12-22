@@ -398,7 +398,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
         deltas += asset.stream.deltas.len() + asset.detail.deltas.len();
         ensure!(
             deltas <= MAX_MORPH_DELTAS,
-            "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored deltas > {MAX_MORPH_DELTAS}"
+            "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored records (deltas and indices) > {MAX_MORPH_DELTAS}"
         );
         models.insert(name.clone(), asset);
     }

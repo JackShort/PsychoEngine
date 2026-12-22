@@ -304,18 +304,35 @@ struct ModelJoint{current:mat4x4f,old:mat4x4f}
 // last word of the morph row's header; zero with no row.
 struct ShapeSample{point:vec3f,normal:vec3f,previous:vec3f,wrinkle:u32}
 /*OE_STREAM_FUNCTIONS*/
+// A dense row contains the first word directly. A sparse one sets bit 31
+// and starts with one (prefix offset, low mask, high mask) per 64 vertices.
+// Offsets count 12-byte units, including the table. Address zero belongs
+// to the row prefix and cannot be a displacement.
+fn morph_address(tag:u32,vertex:u32)->u32{
+    if (tag & 0x80000000u)==0u {return tag+vertex*3u;}
+    let first=tag & 0x7fffffffu;
+    let table=first+(vertex>>6u)*3u;
+    let high=(vertex & 32u)!=0u;
+    let bit=1u<<(vertex & 31u);
+    let lo=model_deltas[table+1u];
+    let mask=select(lo,model_deltas[table+2u],high);
+    if (mask & bit)==0u {return 0u;}
+    let rank=countOneBits(mask & (bit-1u))+select(0u,countOneBits(lo),high);
+    return first+(model_deltas[table]+rank)*3u;
+}
 fn morph_vertex(v:ModelVertex,refs:u32,index:u32)->ShapeSample{
     var result=ShapeSample(v.pos,v.norm.xyz,v.pos,0u);
     var row=refs>>8u;
     /*OE_STREAM_MORPH*/
     if row==0u {return result;}
     let head=(row-1u)*4u;
-    let vertex=(index-model_deltas[head])*3u;
+    let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
     result.wrinkle=model_deltas[head+3u];
     for(var i=0u;i<count;i++){
         let base=head+(i+1u)*4u;
-        let first=model_deltas[base]+vertex;
+        let first=morph_address(model_deltas[base],vertex);
+        if first==0u {continue;}
         let scale=bitcast<f32>(model_deltas[base+1u]);
         let weight=bitcast<f32>(model_deltas[base+2u]);
         let prior=bitcast<f32>(model_deltas[base+3u]);
@@ -336,11 +353,12 @@ fn morph_point(v:ModelVertex,refs:u32,index:u32)->vec3f{
     /*OE_STREAM_MORPH*/
     if row==0u {return point;}
     let head=(row-1u)*4u;
-    let vertex=(index-model_deltas[head])*3u;
+    let vertex=index-model_deltas[head];
     let count=model_deltas[head+1u];
     for(var i=0u;i<count;i++){
         let base=head+(i+1u)*4u;
-        let first=model_deltas[base]+vertex;
+        let first=morph_address(model_deltas[base],vertex);
+        if first==0u {continue;}
         let scale=bitcast<f32>(model_deltas[base+1u]);
         let weight=bitcast<f32>(model_deltas[base+2u]);
         let xy=unpack2x16snorm(model_deltas[first]);

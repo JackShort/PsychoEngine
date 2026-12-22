@@ -60,6 +60,7 @@ fn morph_weights_preserve_history_and_move_shadow_and_probe_geometry() {
         first: 0,
         scales: vec![2.],
         blocks: vec![],
+        ends: vec![],
     });
     g.deltas = vec![MorphDelta::pack(Vec3::Y * 2., Vec3::ZERO, 2.); 3];
     let mut plan = Planner::new(&p, &m, &mut g).unwrap();
@@ -3114,6 +3115,7 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
                 first: 0,
                 scales: vec![2.],
                 blocks: vec![],
+                ends: vec![],
             }),
             material: Finish {
                 emissive_map: Some(last),
