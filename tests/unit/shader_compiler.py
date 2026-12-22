@@ -1,4 +1,5 @@
 """scripts/shader_compiler.py on made-up DLLs: what it accepts, what it copies and what it records."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,14 @@ class Compiler(unittest.TestCase):
         self.assertTrue(text.startswith("PsychoEngine desktop player\n"))
         for part in [dxc.HEADING, "dxcompiler.dll 1.6.2112.16", "Terms: its terms", "Not cleared for distribution", "LLVM terms"]:
             self.assertEqual(text.count(part), 1, part)
+
+    def test_a_receipt_beside_the_notices_follows_them(self):
+        notices, receipt = self.out / "NOTICES.txt", self.out / "psychoengine-player.json"
+        notices.write_text("PsychoEngine desktop player\n")
+        receipt.write_text(json.dumps(dict(target="windows-x64", noticesSha256="old")))
+        result = self.run_tool("--from", self.package((1, 9, 2607, 13)), "--notices", notices)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(receipt.read_text()), dict(target="windows-x64", noticesSha256=hashlib.sha256(notices.read_bytes()).hexdigest()))
 
     def test_the_record_is_complete(self):
         files = json.loads(dxc.RECORD.read_text())["files"]

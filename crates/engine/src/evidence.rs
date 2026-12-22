@@ -375,7 +375,7 @@ fn desktop(db:&Db,build:&str,route:&Value)->Result<Value>{
     fs::create_dir_all(&path)?;
     let outcome=(||->Result<Value>{
         fs::write(path.join("route.json"),serde_json::to_vec(route)?)?;
-        let mut child=std::process::Command::new(pack::native_player()?).arg(&dir)
+        let mut child=std::process::Command::new(crate::desktop::local()?).arg(&dir)
             .arg("--route").arg(path.join("route.json")).arg("--report").arg(path.join("report.json"))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
             .context("the desktop runner needs the native player, run scripts/native.sh")?;

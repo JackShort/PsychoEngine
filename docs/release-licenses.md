@@ -45,13 +45,15 @@ Web exports include `THIRD-PARTY-NOTICES.txt` with the engine grant, player depe
 
 ## Desktop games
 
-The collector resolves a third release root, the desktop player in `crates/desktop`, for the same native target as the CLI. Its packages carry the `desktop` or `desktop-build` role in `manifest.json`, beside `native` and `web`. `scripts/native.sh` runs `scripts/native_notices.py` after building the player and writes `NATIVE-THIRD-PARTY-NOTICES.txt` beside it. [`export.native`](native-player.md) copies that file into every desktop export as `THIRD-PARTY-NOTICES.txt` and refuses to export without it.
+The collector resolves a third release root, the desktop player in `crates/desktop`, for the same native target as the CLI. Its packages carry the `desktop` or `desktop-build` role in `manifest.json`, beside `native` and `web`. `scripts/native.sh` runs `scripts/native_notices.py` after building the player and writes `NATIVE-THIRD-PARTY-NOTICES.txt` beside it. [`export.native`](native-player.md) copies that file into every desktop export as `THIRD-PARTY-NOTICES.txt` and refuses to export without it, or with one from another build.
 
 A Windows player also needs Microsoft's `dxcompiler.dll`, which is not in the source or in this inventory. For a release, stage it from a DXC release with `scripts/shader_compiler.py --strict`, which accepts only files cleared in `licenses/shader-compiler.json` and adds their terms to the notice. See [the desktop player](native-player.md#direct3d-12-and-its-shader-compiler).
 
 ```sh
 python3 -B scripts/native_notices.py --output target/native/NATIVE-THIRD-PARTY-NOTICES.txt
 ```
+
+The notice for a Windows player built with Zig also has the texts for the C and C++ runtime Zig links in: Zig's own license, the LLVM libraries, MinGW-w64, and every copyright notice in the MinGW-w64 sources. They come from the local Zig installation and are kept whether or not the linker used the file.
 
 The summary lists `reviewRequired`: desktop packages with open review items. On macOS these are window, sound and controller bindings whose source archives declare MIT, Apache-2.0 or Zlib terms but contain no license file. Each is a `missingText` blocker in the inventory and is marked in the notice's dependency index with its declared terms. Supply and review the texts in `licenses/upstream/` with `third-party.json` before redistributing a desktop game, as for any other `missingText` entry. The tracked web notice does not change.
 

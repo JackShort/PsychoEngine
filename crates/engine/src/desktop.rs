@@ -1,0 +1,308 @@
+//! The desktop players this installation can pack, one per platform, and the
+//! checks each passes before `export.native` puts it beside a game.
+//! `scripts/native.sh` builds a player with its notices and a receipt.
+use crate::{VERSION, pack};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+};
+
+pub mod windows;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Macos,
+    Windows,
+    Linux,
+}
+/// A platform a game can be exported for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub os: Os,
+    pub arm: bool,
+}
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let os = match self.os {
+            Os::Macos => "macos",
+            Os::Windows => "windows",
+            Os::Linux => "linux",
+        };
+        write!(f, "{os}-{}", if self.arm { "arm64" } else { "x64" })
+    }
+}
+const NAMES: &str = "macos-arm64, macos-x64, windows-x64, windows-arm64, linux-x64 or linux-arm64";
+impl Target {
+    pub fn host() -> Self {
+        Self {
+            os: if cfg!(windows) {
+                Os::Windows
+            } else if cfg!(target_os = "macos") {
+                Os::Macos
+            } else {
+                Os::Linux
+            },
+            arm: cfg!(target_arch = "aarch64"),
+        }
+    }
+    /// `None` for `native`, which is this machine or whatever
+    /// `ENGINE_NATIVE_PLAYER` runs on. `macos-aarch64` and `windows-x86_64`
+    /// are accepted too.
+    pub fn parse(text: Option<&str>) -> Result<Option<Self>> {
+        let Some(text) = text.filter(|t| *t != "native") else {
+            return Ok(None);
+        };
+        let target = text.split_once('-').and_then(|(os, arch)| {
+            Some(Self {
+                os: match os {
+                    "macos" => Os::Macos,
+                    "windows" => Os::Windows,
+                    "linux" => Os::Linux,
+                    _ => return None,
+                },
+                arm: match arch {
+                    "arm64" | "aarch64" => true,
+                    "x64" | "x86_64" => false,
+                    _ => return None,
+                },
+            })
+        });
+        Ok(Some(target.with_context(|| format!("no desktop target {text:?}. Use native, {NAMES}"))?))
+    }
+    fn player(self) -> &'static str {
+        if self.os == Os::Windows { "psychoengine-player.exe" } else { "psychoengine-player" }
+    }
+    fn folder(self, root: &Path) -> PathBuf {
+        let native = root.join("target/native");
+        if self == Self::host() { native } else { native.join(self.to_string()) }
+    }
+    /// How to get a missing or refused player, as one command where there is one.
+    fn build(self, root: &Path) -> String {
+        let host = Self::host();
+        let here = self == host || host.os == Os::Macos && self.os == Os::Windows && !self.arm;
+        let folder = self.folder(root);
+        let flag = if self == host { String::new() } else { format!(" --target {self}") };
+        if !here {
+            return format!("Build it with ./scripts/native.sh on a {self} machine at PsychoEngine {VERSION}, then copy its target/native folder to {}", folder.display());
+        }
+        if !root.join("scripts/native.sh").is_file() {
+            return format!("This installation has no player source. Run ./scripts/native.sh{flag} in a PsychoEngine {VERSION} checkout, then copy that player's folder to {}", folder.display());
+        }
+        format!("Build it with: (cd '{}' && ./scripts/native.sh{flag})", root.display())
+    }
+    /// The program's file name for a project.
+    pub fn executable(self, id: &str) -> String {
+        match self.os {
+            // Windows opens the device for con.exe, whatever the folder.
+            Os::Windows if windows::reserved(id) => {
+                let (base, rest) = id.split_at(id.find('.').unwrap_or(id.len()));
+                format!("{base}-game{rest}.exe")
+            }
+            Os::Windows => format!("{id}.exe"),
+            _ => id.to_string(),
+        }
+    }
+}
+
+fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(data.get(at..at.checked_add(2)?)?.try_into().ok()?))
+}
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+/// The platform a file runs on, from its own header and never from its name.
+/// The flag is true for a library.
+fn identify(data: &[u8]) -> Option<(Target, bool)> {
+    let on = |os, arm, library| Some((Target { os, arm }, library));
+    if u32_at(data, 0)? == 0xfeed_facf {
+        let kind = u32_at(data, 12)?;
+        return match u32_at(data, 4)? {
+            _ if kind != 2 && kind != 6 => None,
+            0x0100_000c => on(Os::Macos, true, kind == 6),
+            0x0100_0007 => on(Os::Macos, false, kind == 6),
+            _ => None,
+        };
+    }
+    if data.starts_with(b"\x7fELF\x02\x01") {
+        // A static or position-independent program is type 2 or 3.
+        return match (u16_at(data, 16)?, u16_at(data, 18)?) {
+            (2 | 3, 62) => on(Os::Linux, false, false),
+            (2 | 3, 183) => on(Os::Linux, true, false),
+            _ => None,
+        };
+    }
+    if data.starts_with(b"MZ") {
+        let at = u32_at(data, 60)? as usize;
+        let flags = u16_at(data, at.checked_add(22)?)?;
+        if data.get(at..at + 4)? != b"PE\0\0" || u16_at(data, at + 24)? != 0x20b || flags & 2 == 0 {
+            return None;
+        }
+        return match u16_at(data, at + 4)? {
+            0x8664 => on(Os::Windows, false, flags & 0x2000 != 0),
+            0xaa64 => on(Os::Windows, true, flags & 0x2000 != 0),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// A player that passed every check, held in memory so the file that was
+/// checked is the file that ships.
+#[derive(Debug)]
+pub struct Player {
+    pub target: Target,
+    pub bytes: Vec<u8>,
+    pub notices: Vec<u8>,
+    /// Files that go beside the program: the Direct3D 12 shader compiler.
+    pub extras: Vec<(String, Vec<u8>)>,
+    pub warnings: Vec<String>,
+}
+
+/// The player for one platform. `ENGINE_NATIVE_PLAYER` names a file to use
+/// when it runs on the requested platform, or on any when none is requested.
+pub fn find(target: Option<Target>) -> Result<Player> {
+    find_in(&pack::root(), named(), target)
+}
+fn named() -> Option<PathBuf> {
+    std::env::var_os("ENGINE_NATIVE_PLAYER").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+/// The player this machine can start, for a route in its own process.
+pub fn local() -> Result<PathBuf> {
+    if let Some(path) = named() {
+        return Ok(path);
+    }
+    let (root, host) = (pack::root(), Target::host());
+    let path = host.folder(&root).join(host.player());
+    ensure!(path.is_file(), "missing native player. {}", host.build(&root));
+    Ok(path)
+}
+fn find_in(root: &Path, named: Option<PathBuf>, wanted: Option<Target>) -> Result<Player> {
+    let mut other = String::new();
+    if let Some(path) = named {
+        let bytes = fs::read(&path).with_context(|| format!("cannot read the player in ENGINE_NATIVE_PLAYER, {}", path.display()))?;
+        let (target, _) = identify(&bytes).with_context(|| format!("ENGINE_NATIVE_PLAYER is not a desktop program: {}", path.display()))?;
+        if wanted.is_none_or(|w| w == target) {
+            return open(root, &path, bytes, target);
+        }
+        other = format!(" ENGINE_NATIVE_PLAYER is a {target} program.");
+    }
+    let target = wanted.unwrap_or_else(Target::host);
+    let path = target.folder(root).join(target.player());
+    ensure!(path.is_file(), "no {target} player at {}.{other} {}", path.display(), target.build(root));
+    let bytes = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    open(root, &path, bytes, target)
+}
+fn open(root: &Path, path: &Path, bytes: Vec<u8>, target: Target) -> Result<Player> {
+    let again = || target.build(root);
+    let shown = path.display();
+    match identify(&bytes) {
+        Some((found, false)) if found == target => {}
+        Some((found, false)) => bail!("{shown} is a {found} program, not {target}. {}", again()),
+        _ => bail!("{shown} is not a {target} program. {}", again()),
+    }
+    let file = path.with_file_name("psychoengine-player.json");
+    let receipt: Value = fs::read(&file)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .with_context(|| format!("{shown} has no build receipt, so its version is unknown. {}", again()))?;
+    let field = |key: &str| receipt[key].as_str().unwrap_or("unknown").to_string();
+    ensure!(receipt["schema"] == 1 && field("target") == target.to_string(), "the receipt {} is not for a {target} player. {}", file.display(), again());
+    ensure!(field("version") == VERSION, "{shown} is from PsychoEngine {}, and this is {VERSION}. {}", field("version"), again());
+    ensure!(field("sha256") == pack::sha(&bytes), "{shown} differs from its build receipt. {}", again());
+    let notices = fs::read(path.with_file_name(pack::NATIVE_NOTICES)).with_context(|| format!("missing {} beside {shown}. {}", pack::NATIVE_NOTICES, again()))?;
+    ensure!(field("noticesSha256") == pack::sha(&notices), "{} beside {shown} belongs to another build. {}", pack::NATIVE_NOTICES, again());
+    let mut warnings = vec![];
+    if source_digest(root)?.is_some_and(|now| now != field("sourceSha256")) {
+        warnings.push(format!("the {target} player was built before the player's source last changed. {}", again()));
+    }
+    let mut extras = vec![];
+    if target.os == Os::Windows {
+        ensure!(windows::subsystem(&bytes) == Some(windows::WINDOWED), "{shown} would open a console window beside the game. {}", again());
+        extras = shader_compiler(path.parent().context("missing player folder")?, target)?;
+        if !extras.iter().any(|(name, _)| name == "dxcompiler.dll") {
+            warnings.push("dxcompiler.dll is not beside the player, so a 3D game needs a Vulkan driver, which current NVIDIA, AMD and Intel drivers include. See Direct3D 12 in docs/native-player.md".into());
+        } else if !extras.iter().all(|(_, data)| may_distribute(&pack::sha(data))) {
+            warnings.push("the copy of dxcompiler.dll in this export is not cleared for giving to others. Before you ship the game, take the file from a DXC release and review its terms. See docs/native-player.md".into());
+        }
+    }
+    Ok(Player { target, bytes, notices, extras, warnings })
+}
+/// Microsoft's shader compiler, which Direct3D 12 needs beside the player.
+/// `scripts/shader_compiler.py` puts it there and its terms in the notices.
+fn shader_compiler(folder: &Path, target: Target) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = vec![];
+    for name in ["dxcompiler.dll", "dxil.dll"] {
+        let path = folder.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let data = fs::read(&path)?;
+        ensure!(identify(&data) == Some((target, true)), "{} is not a {target} library. Take it from the matching folder of a DXC release", path.display());
+        out.push((name.to_string(), data));
+    }
+    Ok(out)
+}
+/// Whether Microsoft lets a game include this copy, from the reviewed list.
+fn may_distribute(sha256: &str) -> bool {
+    let known: Value = serde_json::from_str(include_str!("../../../licenses/shader-compiler.json")).unwrap_or_default();
+    known["files"].as_array().is_some_and(|f| f.iter().any(|f| f["sha256"] == sha256 && f["distribute"] == true))
+}
+/// What the player is compiled from, as `scripts/native_player.py` digests it.
+/// `None` in an installation without source.
+fn source_digest(root: &Path) -> Result<Option<String>> {
+    if !root.join("crates/desktop").is_dir() {
+        return Ok(None);
+    }
+    fn walk(path: &Path, name: String, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+        if path.is_file() {
+            out.push((name, path.into()));
+            return Ok(());
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let part = entry.file_name().to_string_lossy().into_owned();
+            let folder = entry.file_type()?.is_dir();
+            if !part.starts_with('.') && !(folder && matches!(part.as_str(), "tests" | "target")) {
+                walk(&entry.path(), format!("{name}/{part}"), out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut files = vec![];
+    for name in ["Cargo.lock", "crates/art", "crates/desktop", "crates/interface", "crates/player", "crates/world"] {
+        if root.join(name).exists() {
+            walk(&root.join(name), name.into(), &mut files)?;
+        }
+    }
+    files.sort();
+    let mut state = Sha256::new();
+    for (name, path) in files {
+        state.update(format!("{name}\0{}\n", pack::sha(&fs::read(path)?)));
+    }
+    Ok(Some(format!("{:x}", state.finalize())))
+}
+/// Write the verified program under its game's name.
+pub fn write_program(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+/// A Mac or Linux program needs a permission bit that Windows cannot store.
+pub fn check_host(target: Target) -> Result<()> {
+    ensure!(cfg!(unix) || target.os == Os::Windows, "a {target} export needs file permissions that Windows does not keep. Export it on macOS or Linux");
+    Ok(())
+}
+/// The extra files as the export reports them: SHA-256 by name.
+pub fn describe(extras: &[(String, Vec<u8>)]) -> Value {
+    extras.iter().map(|(name, data)| (name.clone(), json!(pack::sha(data)))).collect::<serde_json::Map<_, _>>().into()
+}
+
+#[cfg(test)]
+mod tests;

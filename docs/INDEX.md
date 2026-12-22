@@ -14,7 +14,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [embed.md](embed.md) | Mount an exported web player inside a host web page via `embed.mjs` (architecture boundary, lifecycle, params, sequences). |
 | [startup.md](startup.md) | Cold-browser startup bundle layout, streaming order, and measurement across Standard and Compact profiles. |
 | [mobile.md](mobile.md) | Mobile WebGPU reach: block compression formats, Mobile quality tier, touch controls, and memory budgets. |
-| [native-player.md](native-player.md) | Export and run a standalone desktop executable (Metal, Vulkan, or Direct3D 12) via `export.native`. |
+| [native-player.md](native-player.md) | Export and run a standalone desktop executable (Metal, Vulkan, or Direct3D 12) via `export.native`, for this machine or for Windows from a Mac. |
 | [distribution.md](distribution.md) | Build, package, and verify local PsychoEngine release archives on macOS. |
 | [cross-build.md](cross-build.md) | Cross-build native `pe` binaries per target architecture with `scripts/cross_build.py`. |
 | [platform-checks.md](platform-checks.md) | Current Windows and Linux build status and platform verification checklists. |

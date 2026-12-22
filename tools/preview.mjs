@@ -13,13 +13,17 @@ const engineRoot=fileURLToPath(new URL('..',import.meta.url))
 let browser, active, timer, closing=false, mixSink=null
 // What the capture is doing. `steps` counts everything it finishes, down to
 // single draws and files, so the engine can tell slow work from a stuck page.
+// Only work that got further counts. Reporting the same place again, from a
+// timer for example, or asking for the same file again does not.
 let work={phase:'load'}, steps=0
+const asked=new Set()
 // The page being used or loaded. Closing it stops whatever it is doing, even
 // inside one long call. `cancelled` covers the moments without a page.
 let current=null, cancelled=false
 const step=(phase,completed,total)=>{
-  steps++
+  const further=!phase||phase!==work.phase||completed===undefined||completed>work.completed
   if(phase)work={phase,completed,total}
+  if(further)steps++
 }
 const hash=data=>createHash('sha256').update(data).digest('hex')
 const origin='http://127.0.0.1/'
@@ -85,8 +89,8 @@ async function loadScene(q){
     const deliver=previewFiles(read)
     await page.exposeFunction('previewStep',step)
     await page.route('**/*',async route=>{
-      step()
       const url=route.request().url()
+      if(!asked.has(url)){asked.add(url);step()}
       if(url===origin)return route.fulfill({contentType:'text/html',body:'<!doctype html><style>*{margin:0}canvas{display:block;width:100vw;height:100vh}</style><canvas></canvas>'})
       if(url===origin+'__mix_chunk'&&route.request().method()==='POST'&&mixSink){
         const chunk=route.request().postDataBuffer()
@@ -560,6 +564,10 @@ async function shutdown(){
   await browser?.close().catch(()=>{})
   try{fs.rmdirSync(dir)}catch{}
 }
+// The engine clears the folder of a cancelled capture too, whichever is last.
+// Windows refuses one that is open or already being removed. What stays then
+// must not end this process, which the next capture may be waiting for.
+const clear=folder=>void fs.promises.rm(folder,{recursive:true,force:true,maxRetries:5,retryDelay:50}).catch(()=>{})
 let pending=Promise.resolve(),count=0
 function expire(){timer=setTimeout(shutdown,180000)}
 const server=net.createServer(socket=>{
@@ -594,7 +602,7 @@ const server=net.createServer(socket=>{
     socket.resume()
     const finish=reply=>{
       clearInterval(beat)
-      if(state==='gone')return fs.rmSync(q.work,{recursive:true,force:true})
+      if(state==='gone')return clear(q.work)
       state='done'
       socket.end(JSON.stringify(reply)+'\n')
     }
@@ -604,6 +612,7 @@ const server=net.createServer(socket=>{
         if(state==='gone')throw Error('Capture cancelled')
         state='active'
         cancelled=false
+        asked.clear()
         finish(await capture(q))
       }catch(e){finish({error:closing?'Preview closed before the capture finished':String(e.message).slice(0,1600)})}
       finally{if(!--count&&!closing)expire()}

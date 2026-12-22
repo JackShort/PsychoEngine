@@ -33,11 +33,29 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 
 The card changes its clock with the load, so GPU times differ between launches more than between backends. In one early series Direct3D 12 took 11 to 19 ms, nearly all of it more in the forward pass. It did not happen again in more than a dozen further launches, and the cause is not known. Direct3D 12 starts slower the first time because DXC compiles each shader before the driver does. Before the player [kept DXC's output](native-player.md#direct3d-12-and-its-shader-compiler), every launch paid for that, about 28 seconds. These times are with DXC 1.6 from the Windows SDK. A newer release has not been tried.
 
-**Stack.** Windows gives a program's main thread 1 MiB of stack, where a Mac gives 8 MiB. The player overflowed it before opening its menu. MSVC builds of the engine and player now ask for 8 MiB. The stack size of the binaries cross-built with Zig has not been checked.
+**Stack.** Windows gives a program's main thread 1 MiB of stack, where a Mac gives 8 MiB. The player overflowed it before opening its menu. MSVC builds of the engine and player now ask for 8 MiB. The player cross-built with Zig asks for 8 MiB too, read from its header.
 
 **Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/engine/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150. With other builds running on the PC, one cold start passed that too.
 
 Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPUs, film, and `pe fork`.
+
+**Changed since.** On 2026-12-22 the player became a windowed program on Windows, for MSVC and cross-built players alike: it opens no console, writes to the terminal that started it, and shows a failure to start in a message box. The export now writes the game's icon and name into the `.exe`. None of this has run on Windows. The [checklist below](#a-game-exported-on-a-mac) covers it.
+
+## Windows games exported from a Mac
+
+`pe export --target windows-x64` packs a game with a player cross-built on the Mac ([how](native-player.md#export-for-windows-from-a-mac)). **No exported game has started on Windows.** This Mac has no Wine, so nothing below ran the program.
+
+| Read on the Mac on 2026-12-22, by `tests/e2e/windows_export.py` | Result |
+| --- | --- |
+| Program | x64 PE32+, windowed subsystem, 8 MiB stack, high-entropy ASLR, dynamic base and NX |
+| Imports | System DLLs only: the `api-ms-win-crt` set, which Windows 10 and 11 include, and the same DLLs as [the earlier build](#results-from-the-mac) plus `api-ms-win-core-synch` |
+| Sections | Adjacent and in order, as the loader requires. The player's own are unchanged by the export. |
+| Icon and version details | Read back through the resource tree: nine sizes from 16 to 256 pixels, the game's name and the engine's version |
+| Content | Byte-identical to the Mac export of the same build. Every file matches its manifest. |
+| Two exports of one build | The same bytes |
+| Two player builds, the second after deleting its compiled files | The same bytes, in the same folder on the same Mac |
+
+These checks do not prove that Windows accepts the program, that Explorer draws the icon, or that a frame appears.
 
 ## Results from the Mac
 
@@ -66,6 +84,29 @@ Read from the code. On Windows the backend, block compression and ray queries ma
 * **Ray queries.** They are requested where the adapter offers wgpu's experimental feature. On Vulkan that needs `VK_KHR_ray_query` and acceleration structures. On Direct3D 12 it needs shader model 6.5, so DXC. If device creation, the probe pipeline or an acceleration-structure build fails with them requested, the renderer falls back to the software walk and says why in `device.rayQueryPath`. `PSYCHOENGINE_RAY_QUERY=off` selects the walk from the start.
 * **Block compression.** BC7 where the device offers BC, which every desktop GPU does. Otherwise ASTC 4×4, then ETC2, then RGBA8. The tile cache and arrays take whichever was chosen. Tiles are 136 texels, a multiple of the 4-texel block. The BC7 cache is 42 × 42 slots, 5,712 texels on a side, inside the default 8,192 limit.
 * **Shadow atlases** use only WebGPU core formats, the same on every backend.
+
+## A game exported on a Mac
+
+About ten minutes on a Windows 10 or 11 PC. On the Mac:
+
+```sh
+./scripts/native.sh && ./scripts/native.sh --target windows-x64
+./pe export examples/lantern-road --target windows-x64 --output dist/windows
+```
+
+Copy `examples/lantern-road/dist/windows` to the PC, to a folder such as `C:\Games\lantern-road`.
+
+1. In Explorer, `lantern-road.exe` has the PsychoEngine seal as its icon, at small and large sizes. Properties, Details gives the name Lantern Road.
+2. Double-click it. A SmartScreen warning is expected, because the file is unsigned. A game window opens and **no console window** does. The first start can take 20 to 40 seconds. A loading screen shows during it, and Windows should not call the window unresponsive.
+3. Play with the keyboard. Check the picture and the sound, then close the window. Start it again: it opens in about a second.
+4. In Task Manager the process is called Lantern Road.
+5. In Command Prompt, in that folder: `start /wait lantern-road.exe --version` prints the engine version in the same window. `lantern-road.exe --version > out.txt` writes it to the file.
+6. Rename `content` to `content2` and double-click the program. A message box says "No game content found" and lists the folders it looked in. Rename it back.
+7. In PowerShell, start it on Direct3D 12: `$env:WGPU_BACKEND="dx12"; .\lantern-road.exe`. Without `dxcompiler.dll` it should go to Vulkan and still play. With the DLL in the export (see [Direct3D 12](native-player.md#direct3d-12-and-its-shader-compiler)) it should play on Direct3D 12.
+8. Copy a route from `examples/lantern-road/routes` beside the program and run `start /wait lantern-road.exe --route walk.json --report report.json`, with that file's name. In `report.json`, `verdict` is `pass` and `digest` equals `status.digest` from `./pe dev.route examples/lantern-road --route walk` on the Mac. This shows that the cross-built simulation is exact.
+9. Export a game with its own icon (`--icon assets/icon.png`) and check the icon in Explorer and the taskbar.
+
+Record the result here with the Windows version and GPU.
 
 ## Checks for a person with the machine
 

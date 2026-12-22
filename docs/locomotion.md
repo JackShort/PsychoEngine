@@ -119,6 +119,7 @@ return {step}
 | `minRate`, `maxRate` | Cycle playback limits, default 0.65–1.45×. |
 | `grounded`, `plant`, `toePlant` | Contact solving defaults to grounded and full weight. Set `grounded:false` during an airborne action. `plant` controls the leg. `toePlant` multiplies that weight for the articulated forefoot. Each accepts 0–1. Use `toePlant:0` to keep the clip's toe pose. |
 | `stepHeight`, `maxPin`, `maxDrop`, `slopeLimit` | Probe 0.38 m above and below a candidate sole. Renew the pin beyond 0.38 m of reach. Allow the animated pelvis to drop at most 0.16 m. Reject supports steeper than 0.88 radians. |
+| `maxSlide` | Optional limit from 0.01 to 4 m on the horizontal part of `maxPin`, unset by default. On a slope, a planted foot rises or sinks from its anchor without sliding, so a narrow `maxPin` keeps renewing the pin. Keep `maxPin` above that rise and set `maxSlide` to the slide that should renew it, for example `{maxPin:.22,maxSlide:.022}`. |
 
 When the index lacks an idle clip, a stationary character holds the current cycle phase or the end of its stop clip. The decision reports `stationary` with a rate of zero. Movement resumes the normal stride limits.
 

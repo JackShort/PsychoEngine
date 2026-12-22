@@ -128,7 +128,12 @@ def exported(p, rev):
     folder = Path(out["path"])
     binary = Path(out["executable"])
     assert binary.parent == folder and os.access(binary, os.X_OK), out
-    assert binary.read_bytes() == PLAYER.read_bytes()
+    # On Windows the export adds the game's icon and name after the player's own bytes.
+    assert out["playerSha256"] == sha256(binary.read_bytes())
+    if os.name == "nt":
+        assert binary.stat().st_size > PLAYER.stat().st_size
+    else:
+        assert binary.read_bytes() == PLAYER.read_bytes()
     assert (folder/"THIRD-PARTY-NOTICES.txt").read_text().startswith("PsychoEngine desktop player")
     manifest = json.loads((folder/"content/manifest.json").read_text())
     assert manifest["kind"] == "local-native" and manifest["build"] == p.build == web["build"]

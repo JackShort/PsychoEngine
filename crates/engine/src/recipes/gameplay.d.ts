@@ -161,7 +161,7 @@ interface LocomotionRequest {
   enabled?:boolean, mode?:"match"|"graph"|"manual", velocity?:Vec3, facing?:[number,number],
   path?:[[number,number],[number,number],[number,number]], action?:string, normal?:Vec3, grounded?:boolean,
   plant?:number, toePlant?:number, interval?:number, fade?:number, transitionMode?:TransitionMode,
-  minRate?:number, maxRate?:number, stepHeight?:number, maxPin?:number, maxDrop?:number, slopeLimit?:number
+  minRate?:number, maxRate?:number, stepHeight?:number, maxPin?:number, maxSlide?:number, maxDrop?:number, slopeLimit?:number
 }
 interface AnimationGraphEnter { state:string, blend?:number, offset?:number, mode?:TransitionMode }
 interface AnimationGraphRequest {

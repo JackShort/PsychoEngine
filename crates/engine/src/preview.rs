@@ -625,6 +625,7 @@ fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Va
         }
         let encoding_now = json!({"phase":"encode","completed":frames,"total":frames});
         watch(&encoding_now)?;
+        let (mut most, mut moved) = (0, Instant::now());
         let mut encoding = crate::cinema::encode_clip(
             db,
             &crate::cinema::ClipSpec {
@@ -641,7 +642,18 @@ fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Va
                 audio_samples: audio.then_some(audio_samples),
             },
             &clip_dest,
-            &mut || watch(&encoding_now),
+            &mut |bytes| {
+                if bytes > most {
+                    most = bytes;
+                    moved = Instant::now();
+                }
+                ensure!(
+                    moved.elapsed() < PATIENCE.stall,
+                    "Video encoder wrote nothing for {} seconds. Retry the same request.",
+                    PATIENCE.stall.as_secs()
+                );
+                watch(&encoding_now)
+            },
             || store::check_active(&db.sql, s),
         )?;
         encoding["codec"] = encoding["video"].clone();

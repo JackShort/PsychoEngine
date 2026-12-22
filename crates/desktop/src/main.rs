@@ -1,9 +1,12 @@
 //! The native desktop player: a window, an event loop and device adapters
 //! around the same sealed build, simulation and renderer the browser runs.
+// Opening a game on Windows must not open a console. See console.rs.
+#![windows_subsystem = "windows"]
 mod audio;
 mod awake;
 mod bundle;
 mod clipboard;
+mod console;
 mod display;
 mod frame_time;
 // The icon grid is for the macOS Dock.
@@ -12,7 +15,6 @@ mod icon;
 mod input;
 mod journey;
 mod levels;
-mod notice;
 mod pacing;
 mod platform;
 mod route;
@@ -852,26 +854,19 @@ fn run() -> Res<()> {
     let mut host = Host { cli, live: None, script, origin: Instant::now(), failure: None, awake };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     let failure = host.failure.take();
-    let scripted = host.script.is_some();
-    // Close the window before anything waits for the player to read.
+    // Close the window before main shows the reason and waits for a click.
     drop(host);
-    match failure {
-        Some(reason) => {
-            if !scripted {
-                notice::show(&reason);
-            }
-            Err(reason)
-        }
-        None => Ok(()),
-    }
+    failure.map_or(Ok(()), Err)
 }
 fn main() -> ExitCode {
     // Launch stages count from here.
     player::timestamp();
+    console::open();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             eprintln!("{reason}");
+            console::show(&reason);
             ExitCode::FAILURE
         }
     }

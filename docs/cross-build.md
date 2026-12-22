@@ -37,7 +37,7 @@ python3 -B scripts/cross_build.py \
 
 The existing workspace package and internal executable are named `engine`. The requested file is the distributable CLI. Use a fresh destination or explicitly pass `--replace` to replace an existing binary after a successful build and validation. The child stages a complete file next to its destination before the final operation. A failed compile leaves the previous destination intact.
 
-The default is one Cargo job. `--jobs 2` is available for a quiet machine. The child limits Rust code generation units and Rayon workers to the same count. Zig can launch its own workers on a cold cache while building target runtime libraries. A file lock rejects a second build using the same lab. Use one target at a time. Cached Rust libraries and tools, Cargo registry data, target object files and Zig caches live in `target/cross-lab`. Neither `target/release` nor `target/client` serves as a compilation directory.
+The default is one Cargo job. `--jobs` takes up to 16 for a quiet machine. The child limits Rayon workers to the same count, and for the CLI also Rust code generation units. Zig can launch its own workers on a cold cache while building target runtime libraries. A file lock rejects a second build using the same lab. Use one target at a time. Cached Rust libraries and tools, Cargo registry data, target object files and Zig caches live in `target/cross-lab`. Neither `target/release` nor `target/client` serves as a compilation directory.
 
 On success, stdout is a single JSON object. Compiler output goes to stderr. A nonzero exit means there is no accepted result. For portable receipts, retain `target`, `triple`, `format`, `bytes`, `sha256` and `lockSha256`. Keep the full plan local because the diagnostic fields include absolute tool and workspace paths.
 
@@ -54,17 +54,21 @@ python3 -B scripts/cross_build.py --package desktop --check \
   --target linux-x64 --output target/linux-x64/psychoengine-player
 ```
 
-The Windows player links. Its build loads ALSA and udev through `pkg-config`, which has no target files on a Mac. So a check of the Linux player puts a stub `pkg-config` first on the path, which answers only for those two libraries. The plan lists them under `stubbed`. A stubbed check compiles everything else but proves nothing about those libraries. The Linux player cannot be linked here. It loads the system's ALSA, udev, X11 and Wayland libraries, which a static musl image cannot take. Build it on Linux against glibc.
+To export games, use [`scripts/native.sh --target windows-x64`](native-player.md#export-for-windows-from-a-mac). It calls this command, then writes the notices and the receipt that `export.native` checks.
+
+The Windows player links. Its bytes depend on the source and the tools, not on the clock or `--jobs`: it is linked with `-Brepro`, and keeps the profile's code generation units. The CLI's units follow `--jobs`, as described above.
+
+A build of the Linux player loads ALSA and udev through `pkg-config`, which has no target files on a Mac. So a check of the Linux player puts a stub `pkg-config` first on the path, which answers only for those two libraries. The plan lists them under `stubbed`. A stubbed check compiles everything else but proves nothing about those libraries. The Linux player cannot be linked here. It loads the system's ALSA, udev, X11 and Wayland libraries, which a static musl image cannot take. Build it on Linux against glibc.
 
 Two Windows link inputs reach Zig as files rather than flags. rustc passes a DLL's export list as `-Wl,<file>.def`, which Zig refuses as an argument but accepts as an input file. The `windows` and `winapi` crates ship import libraries as `lib<name>.a` and name them with `-l`, under which Zig does not look for them. The wrapper passes each archive's path from the `-L` folders.
 
-A Windows player also needs Microsoft's `dxcompiler.dll` beside it for Direct3D 12. A Mac has no copy of it. Unpack a DXC release and stage it with the player. The script reads the DLL without running it.
+A Windows player also needs Microsoft's `dxcompiler.dll` beside it for Direct3D 12. A Mac has no copy of it. Unpack a DXC release and name its folder when you build the player. The script reads the DLL without running it.
 
 ```sh
-python3 -B scripts/shader_compiler.py --from path/to/unpacked-dxc --output target/windows-x64
+PSYCHOENGINE_DXC_DIR=path/to/unpacked-dxc ./scripts/native.sh --target windows-x64
 ```
 
-Add `--notices FILE` with the player's notice file, so the export carries the DLL's terms. Without the DLL a 3D game runs only through Vulkan. [The desktop player](native-player.md#direct3d-12-and-its-shader-compiler) says which release to use.
+Without the DLL a 3D game runs only through Vulkan. [The desktop player](native-player.md#direct3d-12-and-its-shader-compiler) says which release to use.
 
 Results from this Mac on 2026-12-19, with Rust 1.99.1 and Zig 0.17.1:
 
@@ -72,6 +76,8 @@ Results from this Mac on 2026-12-19, with Rust 1.99.1 and Zig 0.17.1:
 | --- | --- | --- |
 | `engine` | Built and linked: static ELF, 66,074,864 bytes, 9 min 27 s at one job | Built and linked: PE32+, 67,396,096 bytes, 8 min 51 s |
 | `desktop` | Type-checks with ALSA and udev stubbed, 52 s. Not linked. | Built and linked: PE32+, 29,910,016 bytes, system DLLs only |
+
+On 2026-12-22 `scripts/native.sh --target windows-x64 --jobs 4` built the Windows player in about 6 minutes: 39,534,592 bytes, system DLLs only. It is larger than the row above because it keeps the release profile's eight code generation units.
 
 None of these binaries has run on its target. A build made on Windows with MSVC has. [Windows and Linux checks](platform-checks.md) lists what a person must check on each.
 

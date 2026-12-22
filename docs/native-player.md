@@ -12,7 +12,7 @@ Build the desktop player once for the platform you are on. The first build compi
 ./scripts/with-env ./scripts/native.sh
 ```
 
-This writes `target/native/psychoengine-player` and `NATIVE-THIRD-PARTY-NOTICES.txt` beside it. `scripts/build.sh` does not call it, so the web toolchain is unaffected.
+This writes `target/native/psychoengine-player`, with `NATIVE-THIRD-PARTY-NOTICES.txt` and a receipt beside it. `scripts/build.sh` does not call it, so the web toolchain is unaffected. A Mac can also build the player for Windows. See [Export for Windows from a Mac](#export-for-windows-from-a-mac).
 
 For a project on disk, export in one step:
 
@@ -23,21 +23,71 @@ For a project on disk, export in one step:
 
 Add `--icon assets/icon.png` to give the program the game's own icon, and `--app` on macOS to wrap it in an application bundle. See [Icon and application bundle](#icon-and-application-bundle).
 
-In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`, and optionally `icon` and `app`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
+In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`, and optionally `target`, `icon` and `app`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
 
 | Field | Meaning |
 | --- | --- |
 | `path` | The exported folder. |
 | `executable` | The program to run, named after the project ID. |
-| `target` | Operating system and architecture of the packed player, such as `macos-aarch64`. |
+| `target` | Operating system and architecture of the packed player, such as `macos-arm64` or `windows-x64`. |
 | `manifestSha256` | SHA-256 of `content/manifest.json`. |
-| `playerSha256` | SHA-256 of the executable. |
+| `playerSha256` | SHA-256 of the executable in the export. |
 | `icon` | `game` when the export carries the game's icon, `default` for the PsychoEngine seal. |
 | `app` | The application bundle, with `app`. The executable is then inside it. |
 | `shaderCompiler` | On Windows, the [shader compiler](#direct3d-12-and-its-shader-compiler) files in the export, by name, with their SHA-256. |
-| `warnings` | Present when the shader compiler is missing, or is a copy that may not be given to others. |
+| `warnings` | Things to know before shipping: a player older than its source, or a shader compiler that is missing or may not be given to others. |
 
-The export is for the platform that built the player. To export for another platform, build the player there and point the engine at it with `ENGINE_NATIVE_PLAYER=/path/to/psychoengine-player`. Its notice file must sit beside it, and for Windows the shader compiler too.
+## Export for Windows from a Mac
+
+Build the Windows player once. It needs [Zig](https://ziglang.org), which links it (`brew install zig`).
+
+```sh
+./scripts/native.sh --target windows-x64
+```
+
+The game then runs on PCs with a Vulkan driver. For Direct3D 12 as well, unpack a DXC release and name its folder in the same command: `PSYCHOENGINE_DXC_DIR=path/to/unpacked-dxc ./scripts/native.sh --target windows-x64`. A Mac has no copy of its own. See [Direct3D 12](#direct3d-12-and-its-shader-compiler).
+
+Then name the platform when you export:
+
+```sh
+./pe export ./game --target windows-x64 --output dist/windows
+```
+
+In a session, pass `target` to `export.native`:
+
+```json
+{"build": "BUILD", "path": "dist/windows", "target": "windows-x64", "requestKey": "windows"}
+```
+
+Copy the whole folder to a Windows 10 or 11 PC and open the `.exe`. Its `content/` is byte for byte the content of the Mac export of the same build.
+
+`target` is `native` (the default, this machine) or one of `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`, `linux-x64` and `linux-arm64`. The engine packs any of them once it has that player:
+
+| Player | How to get it |
+| --- | --- |
+| This machine | `scripts/native.sh` writes it to `target/native/`. |
+| `windows-x64`, on a Mac | `scripts/native.sh --target windows-x64` writes it to `target/native/windows-x64/`. |
+| Any other | Run `scripts/native.sh` on such a machine, then copy its `target/native/` folder to `target/native/<target>/` here. The copy is complete with the player, the notices and the receipt. |
+
+`ENGINE_NATIVE_PLAYER=/path/to/psychoengine-player` names a player kept elsewhere, with its notices and receipt beside it. It is used for the platform it runs on, and is the default when no `target` is given.
+
+### What is checked before a player ships
+
+The export refuses a player, and gives the command that builds a good one, unless all of these hold:
+
+- Its own header says it runs on the target. File names are not trusted.
+- Its receipt, `psychoengine-player.json`, names the target and this engine's version.
+- The player and its notices have the SHA-256 in the receipt.
+- On Windows, it is a windowed program, so no console opens beside the game.
+
+In a checkout, `warnings` also says when the player's source has changed since it was built. The export still works. Build the player again before you ship, or the game may run older engine code than the build was tested with.
+
+### What is different on Windows
+
+- **Icon and details.** The export writes the game's icon and name into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
+- **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
+- **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. Cmd and PowerShell do not wait for it, so use `start /wait game.exe --version` or `Start-Process -Wait`. A script that captures its output gets it as before. Started from Explorer, a failure to start shows a message box. After the game has opened, a failure also writes `last-error.txt`, as on other systems.
+- **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export.
 
 ## What the folder holds
 
@@ -87,7 +137,7 @@ The change can come while the [loading screen](#check-a-build) is up, since the 
 
 Direct3D 12 needs Microsoft's shader compiler, DXC, in `dxcompiler.dll` beside the player. Windows itself has only the older FXC. FXC rejects some of the engine's lighting shaders and had not finished others after 100 seconds, so a 3D game without DXC leaves Direct3D 12 at once for Vulkan. A planar game compiles with FXC.
 
-`scripts/native.sh` puts DXC beside the player on Windows, and `export.native` copies it into the game. The script takes it from the folder in `PSYCHOENGINE_DXC_DIR`, else from an installed Windows SDK. It downloads nothing. To do the same by hand, also for a player [built on a Mac](cross-build.md#the-desktop-player):
+`scripts/native.sh` puts DXC beside a Windows player, and `export.native` copies it into the game. The script takes it from the folder in `PSYCHOENGINE_DXC_DIR`, else from an installed Windows SDK. It downloads nothing. To do the same by hand, for a player that is already built (on a Mac its folder is `target/native/windows-x64`):
 
 ```sh
 python3 -B scripts/shader_compiler.py --from path/to/unpacked-dxc \
@@ -107,11 +157,11 @@ Without `icon` the player shows the PsychoEngine seal, which is built into it. W
 | System | Where the icon appears |
 | --- | --- |
 | macOS | The Dock and the application switcher while the game runs. With `app`, also Finder, Launchpad and the Dock before launch. |
-| Windows | The window's title bar and the taskbar while the game runs. The `.exe` file itself keeps the generic program icon. |
+| Windows | The `.exe` file in Explorer, the window's title bar and the taskbar. |
 | Linux on X11 | The window icon. |
 | Linux on Wayland | Nothing. Wayland compositors take icons from a desktop entry, which the export does not write. |
 
-`app` is for macOS and is refused elsewhere. It writes:
+`app` is for a macOS target and is refused for others. It writes:
 
 ```text
 dist/native/
@@ -275,6 +325,12 @@ The first launch of a game compiles its shaders, which takes most of that launch
 
 **The test.** `tests/e2e/desktop_player.py` does all of this on a small game it authors: it exports natively and checks the folder against the web manifest, plays one route through the engine, the player and the live authoring run, plays in a window with scripted keyboard, controller and mouse input, checks that the mix is not silent, saves, launches again, continues the save, and replays each recording headless. It exports the game again with an icon, and on macOS as an application bundle, and checks the icon family, the manifest entry and that the player shows the game's icon. Then it exports `examples/lantern-road` with `pe export --target native`, plays both its routes in the exported player against the headless runner, and plays the journey to its end in a window with the mix captured. Last, it plays a positional continuous voice under `graphMix.spatial` and checks its pitch in the captured mix.
 
+`tests/e2e/windows_export.py` runs on a Mac with both players built. It exports one build for the Mac and for Windows and compares them, and starts nothing. The content must be byte-identical. The Windows program must be a windowed x64 one that imports only system libraries, with the player's own sections unchanged and the game's icon and name added. A player with the wrong bytes, version or platform must be refused.
+
+```sh
+./scripts/with-env python3 -B tests/e2e/windows_export.py --engine target/release/engine --client target/client
+```
+
 `tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller, as `tests/split.mjs` does in the browser. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
@@ -342,11 +398,11 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 ## Limits and what was checked
 
 - Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves, icons, the application bundle and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
-- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The same checks also passed on Direct3D 12. The first start of each exported game compiles its shaders, which took 16 to 20 seconds on Vulkan and 25 to 34 on Direct3D 12. That was before the player showed its [loading screen](#check-a-build) during the compile, when Windows could call the window unresponsive. The loading screen has not been run on Windows. Later starts took one to three seconds. The player that [the cross-build](cross-build.md) makes on a Mac has not run.
+- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The same checks also passed on Direct3D 12. The first start of each exported game compiles its shaders, which took 16 to 20 seconds on Vulkan and 25 to 34 on Direct3D 12. That was before the player showed its [loading screen](#check-a-build) during the compile, when Windows could call the window unresponsive. The loading screen has not been run on Windows. Later starts took one to three seconds. The windowed program, its message box, the `.exe` icon and every game [exported on a Mac](#export-for-windows-from-a-mac) are also newer than those checks and have not run on Windows.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
-- An export is for one platform. There is no cross-platform `export.native`, no code signing and no installer. The application bundle is macOS only.
+- An export is for one platform. A Mac exports for itself and Windows. There is no code signing and no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
 - One game window. A monitor must offer a matching video mode for exclusive fullscreen.
 - Network play and [native extensions](native-extensions.md) are not part of this target.
-- The player is about 20 MB before the game's files on a Mac. On Windows it is 35 MB, and the shader compiler adds 16 MB.
+- Before the game's files, the player is about 28 MB on a Mac, 35 MB on Windows and 40 MB for Windows from a Mac. The shader compiler adds 16 MB.

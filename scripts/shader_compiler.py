@@ -129,7 +129,13 @@ def stage(folder, output, arch, notices=None, record=RECORD):
         shutil.copyfile(folder / item["name"], output / item["name"])
     if notices:
         kept = notices.read_text(encoding="utf-8").split("\n" + HEADING + "\n")[0].rstrip("\n") + "\n"
-        notices.write_bytes((kept + notice(files, reviewed, texts)).encode())
+        text = (kept + notice(files, reviewed, texts)).encode()
+        notices.write_bytes(text)
+        # native_player.py's receipt vouches for the notices, so it follows a change made by hand.
+        receipt = notices.with_name("psychoengine-player.json")
+        if receipt.is_file():
+            record = dict(json.loads(receipt.read_text(encoding="utf-8")), noticesSha256=hashlib.sha256(text).hexdigest())
+            receipt.write_bytes((json.dumps(record, indent=2) + "\n").encode())
     return dict(found=True, files=[dict(f, version=dotted(f)) for f in files],
                 notForDistribution=[f["name"] for f in files if not reviewed.get(f["sha256"], {}).get("distribute")])
 
@@ -151,8 +157,8 @@ def main():
     if not folder:
         clear(args.output)
         print(json.dumps(dict(found=False)))
-        print(f"No {COMPILER} from DXC 1.6 or newer. Install the Windows SDK or set PSYCHOENGINE_DXC_DIR. Without it a 3D game "
-              "cannot run on Direct3D 12. See docs/native-player.md.", file=sys.stderr)
+        print(f"No {COMPILER} from DXC 1.6 or newer. Set PSYCHOENGINE_DXC_DIR to an unpacked DXC release or, on Windows, install the "
+              "Windows SDK. Without it a 3D game cannot run on Direct3D 12. See docs/native-player.md.", file=sys.stderr)
         return 2 if args.strict else 0
     if args.strict:
         reviewed = {f["sha256"] for f in json.loads(RECORD.read_text(encoding="utf-8"))["files"] if f["distribute"]}

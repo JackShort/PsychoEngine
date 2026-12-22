@@ -1,5 +1,5 @@
 use anyhow::{Result,Context,ensure,bail};
-use engine::{error::{self,Args},jobs,mcp::Bridge,pack,project,registry::{self,read_file},service::{Service,GRANTS},transport::{self,Client}};
+use engine::{desktop,error::{self,Args},jobs,mcp::Bridge,pack,project,registry::{self,read_file},service::{Service,GRANTS},transport::{self,Client}};
 use serde_json::{Value,json};
 use std::{fs,io::{self,Write},path::{Path,PathBuf},env};
 
@@ -249,13 +249,14 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let output=data.opt("output").unwrap_or(if op=="cook"{"dist/core"}else{"dist/web"});
             let folder=project::local(&root,output)?;
             let target=data.opt("target").unwrap_or("web");
-            ensure!(op=="export"&&matches!(target,"web"|"webgpu"|"native")||target=="web","target must be web or native");
+            let web=matches!(target,"web"|"webgpu");
+            ensure!(op=="export"||target=="web","target must be web");
             let mut result=if op=="cook"{
                 project::cook_for(&p,&root,&folder)?
-            }else if target=="native"{
+            }else if !web{
                 // The same sealed build as the web export, staged beside the
                 // destination and packed with the desktop player.
-                let player=pack::native_player()?;
+                let player=desktop::find(desktop::Target::parse(Some(target))?)?;
                 ensure!(!folder.exists(),"destination exists. Choose an unused directory");
                 let staged=project::local(&root,&format!("{}.web",output.trim_end_matches('/')))?;
                 ensure!(!staged.exists(),"{} is in the way. Remove it or choose another output",staged.display());
