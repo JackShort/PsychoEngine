@@ -1,6 +1,6 @@
 # Fluids 0.4.0
 
-New in 0.4: an optional [detailed GPU layer](DETAIL.md) for fire, smoke, liquids and mud. Add `detail` to a region, or start from the `campfire`, `blaze`, `burst` or `mud` preset. The detailed layer is only for the picture. The committed solver still answers every query. Projects that do not use it keep their digests, saves, recordings and picture, and the package needs no new permission. Its GPU memory grows from 17.6 MB to 63.8 MB for every project that installs it, so check `budget` if your project is close to its limit.
+New in 0.4: an optional [detailed GPU layer](DETAIL.md) for fire, smoke, liquids and mud. Add `detail` to a region, or start from the `campfire`, `blaze`, `burst` or `mud` preset. The detailed layer is only for the picture. The committed solver still answers every query. Projects that do not use it keep their digests, saves, recordings and picture, and the package needs no new permission. Its GPU memory grows from 17.6 MB to 63.8 MB for every project that installs it, and its idle passes take up to about 1 ms per frame. See the [measured cost](DETAIL.md#cost).
 
 Author a bounded fountain, flooded room, smoke plume, lava channel or magical vortex through Psychoscript. One portable Wasm guest owns the committed fields. Nine WebGPU passes reconstruct the visible liquid and gas, and 43 more run only for detailed regions. Camera placement, quality changes and offline shutter samples leave the solver alone.
 

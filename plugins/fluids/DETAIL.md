@@ -91,9 +91,20 @@ The region's `material` still sets density, viscosity, damping, tint, absorption
 
 ## Cost
 
-@@COST@@
+Whole-frame GPU time on an Apple M2 Max, from timestamp queries. Each value is the middle one of three runs of 100 frames. "Off" is the same scene and camera with `enabled: false`, so it still includes the package's older reconstruction of the fluid.
 
-The package reserves its GPU memory when it is installed, whether or not a region uses `detail`: 63,842,624 bytes instead of 17,592,896 before. It declares 28,443,658 compute invocations, 793,377 vertices and 52 passes. All of this fits the existing package limits, and no limit was raised. The detailed passes read an empty indirect row and stop at once when no region uses them. The two new channels bring the reserved channel bytes to 38,016.
+| Preset | Standard, 1920 × 1080: off | on | on, 95th percentile | Compact, 1280 × 720: off | on | on, 95th percentile |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| campfire | 23.3 ms | 24.3 ms | 26.1 ms | 8.5 ms | 10.0 ms | 11.0 ms |
+| blaze | 18.7 ms | 21.0 ms | 22.3 ms | 7.2 ms | 8.9 ms | 9.7 ms |
+| burst | 20.2 ms | 22.5 ms | 23.5 ms | 8.0 ms | 9.6 ms | 10.4 ms |
+| mud | 22.4 ms | 26.8 ms | 27.9 ms | 8.7 ms | 11.3 ms | 12.1 ms |
+
+The detailed layer therefore added 1.0 to 4.4 ms on Standard and 1.5 to 2.6 ms on Compact. At 1080p on Standard these demo scenes were already slower than 60 frames per second without it. Mud costs most, because its viscosity needs extra solver passes.
+
+**Projects that install the package but do not use `detail` also pay a little.** The engine can skip an unused draw pass, but not a compute pass, so those passes start and stop at once. In the older fire and flood scenes this took about 0.6 ms on Compact, and between 0 and 1.2 ms on Standard, where runs varied by about as much.
+
+The package reserves its GPU memory when it is installed, whether or not a region uses `detail`: 63,842,624 bytes instead of 17,592,896 before. It declares 28,443,658 compute invocations, 793,377 vertices and 52 passes. All of this fits the existing package limits, and no limit was raised. The renderer's own estimate for a whole scene was 304 to 339 MB on Standard and 142 to 155 MB on Compact. The two new channels bring the reserved channel bytes to 38,016.
 
 The package asks for **no new permission**.
 
