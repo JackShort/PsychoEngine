@@ -212,7 +212,7 @@ mod unix_tools {
         ffi::OsStr,
         io::{Read, Write},
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::{Child, Command, Stdio},
         sync::mpsc,
         thread,
         time::{Duration, Instant},
@@ -340,31 +340,72 @@ mod unix_tools {
         None
     }
 
-    fn wait_bounded(child: &mut std::process::Child, timeout: Duration) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                    thread::sleep(Duration::from_millis(5));
+    /// A clipboard helper with a time limit. It leads a process group, so that
+    /// whatever it starts can be stopped with it.
+    struct Helper {
+        child: Child,
+        deadline: Instant,
+    }
+
+    impl Helper {
+        fn start(command: &mut Command, timeout: Duration) -> Option<Self> {
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(command, 0);
+            let deadline = Instant::now() + timeout;
+            Some(Self { child: command.spawn().ok()?, deadline })
+        }
+
+        fn left(&self) -> Duration {
+            self.deadline.saturating_duration_since(Instant::now())
+        }
+
+        /// Whether the helper has ended, without collecting it. Until then the
+        /// system cannot give its ID, which is also the group's, to another.
+        #[cfg(unix)]
+        fn ended(&mut self) -> std::io::Result<bool> {
+            // SAFETY: a zeroed siginfo_t is valid, and waitid only fills it in.
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+                if libc::waitid(libc::P_PID, self.child.id() as libc::id_t, &mut info, options) != 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
+                Ok(info.si_pid() != 0)
+            }
+        }
+        #[cfg(not(unix))]
+        fn ended(&mut self) -> std::io::Result<bool> {
+            Ok(self.child.try_wait()?.is_some())
+        }
+
+        /// Whether the helper ended before its deadline.
+        fn wait(&mut self) -> bool {
+            loop {
+                match self.ended() {
+                    Ok(true) => return true,
+                    Ok(false) if !self.left().is_zero() => thread::sleep(Duration::from_millis(5)),
+                    _ => return false,
                 }
             }
+        }
+
+        /// Stop the helper and everything still in its group. A process that
+        /// moved to a session of its own is out of reach.
+        fn stop(mut self) -> bool {
+            #[cfg(unix)]
+            // SAFETY: the helper is not collected yet, so the group is its own.
+            unsafe {
+                libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            self.child.wait().is_ok_and(|status| status.success())
         }
     }
 
     /// Run a clipboard write helper with null stdout/stderr (so daemonizing
     /// helpers like `wl-copy` and `xclip` never keep pipes open) and a strict
-    /// wall-clock deadline.
+    /// wall-clock deadline. What a successful helper leaves running stays, as
+    /// it serves the copied text.
     pub(crate) fn run_bounded_write(
         program: &OsStr,
         args: &[&str],
@@ -376,58 +417,51 @@ mod unix_tools {
         } else {
             data
         };
-        let mut child = match Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => return false,
+        let mut command = Command::new(program);
+        command.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let Some(mut helper) = Helper::start(&mut command, timeout) else {
+            return false;
         };
-        let writer = child.stdin.take().map(|mut stdin| {
+        let (tx, written) = mpsc::channel();
+        if let Some(mut stdin) = helper.child.stdin.take() {
             let owned = payload.to_vec();
             thread::spawn(move || {
                 let _ = stdin.write_all(&owned);
-            })
-        });
-        let ok = wait_bounded(&mut child, timeout).is_some_and(|status| status.success());
-        if let Some(handle) = writer {
-            let _ = handle.join();
+                drop(stdin);
+                let _ = tx.send(());
+            });
         }
-        ok
+        // A child of the helper can hold the input open without reading it.
+        if helper.wait() && written.recv_timeout(helper.left()).is_ok() {
+            return helper.child.wait().is_ok_and(|status| status.success());
+        }
+        helper.stop();
+        false
     }
 
-    /// Run a clipboard read helper with bounded output size and wall-clock timeout.
+    /// Run a clipboard read helper with bounded output size and wall-clock
+    /// timeout. The output ends when every process holding it has closed it,
+    /// so the limit covers those too, and none of them is left running.
     pub(crate) fn run_bounded_read(
         program: &OsStr,
         args: &[&str],
         max_bytes: usize,
         timeout: Duration,
     ) -> Option<String> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        let (tx, rx) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let res = stdout.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf);
-            let _ = tx.send(res.map(|_| buf));
-        });
-        let status = wait_bounded(&mut child, timeout);
-        let Some(status) = status.filter(|s| s.success()) else {
-            let _ = reader.join();
-            return None;
-        };
-        let _ = status;
-        let bytes = rx.recv_timeout(Duration::from_millis(100)).ok()?.ok()?;
-        let _ = reader.join();
+        let mut command = Command::new(program);
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut helper = Helper::start(&mut command, timeout)?;
+        let (tx, output) = mpsc::channel();
+        if let Some(stdout) = helper.child.stdout.take() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let res = stdout.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf);
+                let _ = tx.send(res.map(|_| buf));
+            });
+        }
+        let bytes = if helper.wait() { output.recv_timeout(helper.left()).ok() } else { None };
+        let ended_well = helper.stop();
+        let bytes = bytes.filter(|_| ended_well)?.ok()?;
         if bytes.len() > max_bytes {
             return None;
         }
@@ -714,5 +748,48 @@ mod tests {
             None
         );
         assert!(start.elapsed() < Duration::from_secs(120));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_subprocess_stops_a_child_that_keeps_a_pipe_open() {
+        let dir = std::env::temp_dir().join(format!("pe-clip-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pid");
+        let gone = || {
+            let pid: i32 = std::fs::read_to_string(&file).unwrap().trim().parse().unwrap();
+            let start = Instant::now();
+            // SAFETY: signal 0 only asks whether the process exists.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(start.elapsed() < Duration::from_secs(60), "the child still runs");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::remove_file(&file).unwrap();
+        };
+        let limit = Duration::from_secs(2);
+        // The helper ends at once, or runs on, while its child holds the output.
+        for last in ["exit 0", "sleep 300"] {
+            let script = format!("sleep 300 & echo $! > '{}'; echo text; {last}", file.display());
+            let start = Instant::now();
+            assert_eq!(run_bounded_read(OsStr::new("/bin/sh"), &["-c", &script], 1024, limit), None);
+            assert!(start.elapsed() < Duration::from_secs(120));
+            gone();
+        }
+        // The child holds the input, and more is written than a pipe takes.
+        let script = format!("exec 3<&0; sleep 300 <&3 & echo $! > '{}'", file.display());
+        let start = Instant::now();
+        assert!(!run_bounded_write(OsStr::new("/bin/sh"), &["-c", &script], &[b'a'; 1 << 20], limit));
+        assert!(start.elapsed() < Duration::from_secs(120));
+        gone();
+        // What a successful write leaves running keeps running.
+        let script = format!("cat > /dev/null; sleep 300 < /dev/null & echo $! > '{}'", file.display());
+        assert!(run_bounded_write(OsStr::new("/bin/sh"), &["-c", &script], b"text", Duration::from_secs(60)));
+        let pid: i32 = std::fs::read_to_string(&file).unwrap().trim().parse().unwrap();
+        // SAFETY: the process is the one this test started.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        gone();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
