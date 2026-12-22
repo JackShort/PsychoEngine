@@ -98,8 +98,9 @@ def play(binary, work, switch=None):
     for i in range(SAMPLES):
         steps += [{"wait": {"frames": 15}}, {"inspect": f"t{i}.json"}]
     # Synchronize both runs at the same simulation tick after the 420-frame
-    # sampling loop (240 warm-up + 12 * 15), since water and clouds move.
-    steps += [{"wait": {"tick": 720}}, {"capture": "view.png"}, {"exit": True}]
+    # sampling loop (240 warm-up + 12 * 15), since water and clouds move. The
+    # loop spans more ticks where the GPU is shared, so leave room for that.
+    steps += [{"wait": {"tick": 1200}}, {"capture": "view.png"}, {"exit": True}]
     (work/"script.json").write_text(json.dumps(steps))
     env = dict(os.environ)
     env.pop("PSYCHOENGINE_RAY_QUERY", None)
@@ -109,6 +110,7 @@ def play(binary, work, switch=None):
                            "--script", str(work/"script.json")], capture_output=True, text=True, timeout=600, cwd=work, env=env)
     assert not proc.returncode, proc.stderr[-4000:]
     states = [json.loads((work/f"t{i}.json").read_text()) for i in range(SAMPLES)]
+    assert states[-1]["tick"] < 1200, "The player ran too slowly to capture every run at one tick"
     rows = {}
     for state in states:
         gpu = state["metrics"]["graphics"].get("gpu") or []
