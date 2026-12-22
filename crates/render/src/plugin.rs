@@ -1,4 +1,4 @@
-//! Native compiled render plugin contracts for PsychoEngine (Unreal-style Tier 1 plugin crates).
+//! Native compiled render plugin contracts for PsychoEngine (Tier 1 plugin crates).
 //!
 //! Core renderer code depends only on these traits; compiled plugin crates implement
 //! [`RenderPlugin`] and [`RenderPluginInstance`] and register at target startup

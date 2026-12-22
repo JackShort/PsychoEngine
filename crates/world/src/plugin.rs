@@ -1,4 +1,4 @@
-//! Native compiled plugin contracts for PsychoEngine (Unreal-style Tier 1 plugin crates).
+//! Native compiled plugin contracts for PsychoEngine (Tier 1 plugin crates).
 //! Core crates depend only on these traits; plugin crates implement them and register
 //! at target startup (`pe`, `player`, `desktop`). Zero secondary VM or ABI marshalling.
 mod states;
@@ -38,7 +38,7 @@ impl Clone for Box<dyn PluginState> {
     }
 }
 
-/// Cross-domain engine service interfaces (Unreal `IModularFeatures` equivalent).
+/// Cross-domain engine service interfaces.
 /// Lets core (e.g. Physics buoyancy) and sibling plugins query each other with zero crate cycles.
 pub mod services {
     use glam::{Mat4, Vec3};
