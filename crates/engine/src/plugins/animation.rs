@@ -206,8 +206,11 @@ pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
 
 /// Run before stripping source settings. Match the live decoder against the
 /// actual pre-catalog model, including both LODs and all animation channels.
-pub fn retain(root: &Path, model: &Asset, active: bool) -> Result<Option<Value>> {
-    if !active {
+pub fn retain(root: &Path, model: &Asset, guest_reader: bool) -> Result<Option<Value>> {
+    // Native scene queries, hit regions and ragdolls consume single-rig
+    // bindings without a guest. Only ensemble actor pins are guest-only.
+    // The caller has already removed unreferenced assets.
+    if model.format == "actor" && !guest_reader {
         return Ok(None);
     }
     let Some(binding) = model.settings.get(FIELD) else {

@@ -37,7 +37,7 @@ The `plugin.animation.inspect` result includes rows for every matching placement
 
 Keys use FNV-1a over the exact UTF-8 spelling. The asset digest secures source bytes. The separate mesh identity covers the resolved rig, animation data and both geometry levels. A material-only change can preserve that identity. Recheck the cooker result before reusing a binding. `plugin.animation.bind` accepts `dryRun:true` and rejects a mismatched optional `meshId` before committing. Use `clear:true` to unbind. This leaves the authored animation and core renderer available.
 
-One binding holds the rig, model correction and clip keys for all placements of that model. A rig is limited to 2 MiB of compact JSON and the keys to 12 MiB of packed records. The simulation allows 24 MiB total encoded rig and key text per scene. Binding several models increases project storage. Export keeps pose data for referenced assets only when a guest imports a pose read or joint write.
+One binding holds the rig, model correction and clip keys for all placements of that model. A rig is limited to 2 MiB of compact JSON and the keys to 12 MiB of packed records. The simulation allows 24 MiB total encoded rig and key text per scene. Binding several models increases project storage. Export keeps explicit bindings on referenced models for gameplay bone queries, animated hit regions and ragdolls, including in pure PsychoScript projects. An ensemble actor profile is retained only when a guest imports a pose read or joint write. The inspection flag `active` reports guest imports.
 
 ## Read a pose
 
