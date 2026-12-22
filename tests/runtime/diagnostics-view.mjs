@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto'
 async function prepare({args,recording,shots,folder,resources}) {
   if (!r.diagnosticFrame) return {unavailable:'Rebuild the player with the diagnosticFrame renderer API'}
   const level = () => g.levelStatus ? JSON.parse(g.levelStatus())?.id : undefined
-  let current = level()
+  let current = level(), prefix = ''
   const header = () => g.levelHeader ? JSON.parse(g.levelHeader()) : {ids:world.scene.entities.map(e=>e.id)}
   const custom=args.camera??{}, alpha=custom.alpha??1
   const held=new Set(args.delayPages??[])
@@ -23,6 +23,12 @@ async function prepare({args,recording,shots,folder,resources}) {
     g.seek(previous)
   } else if(previous)g.advance(previous)
 
+  const get=async key=>{
+    if(!resources.includes(key))throw Error('Missing scene resource '+key)
+    const response=await fetch(folder+'/'+key)
+    if(!response.ok)throw Error('Scene resource failed '+key)
+    return new Uint8Array(await response.arrayBuffer())
+  }
   // Loading a level only changes the local renderer. Never draw the old level
   // over simulation state that already belongs to a different scene.
   async function install() {
@@ -31,15 +37,9 @@ async function prepare({args,recording,shots,folder,resources}) {
       for(const p of meta.pages.slice(1))if(!held.has(p.id))await load(p.id)
       return
     }
-    const get=async key=>{
-      if(!resources.includes(key))throw Error('Missing scene resource '+key)
-      const response=await fetch(folder+'/'+key)
-      if(!response.ok)throw Error('Scene resource failed '+key)
-      return new Uint8Array(await response.arrayBuffer())
-    }
     const decode=b=>new TextDecoder().decode(b)
     const index=JSON.parse(decode(await get('levels.json')))
-    const prefix=index.scenes[destination]
+    prefix=index.scenes[destination]
     if(!/^levels\/[0-9a-f]{20}\/$/.test(prefix)&&prefix!=='')throw Error('Unknown active scene')
     const optional=k=>resources.includes(prefix+k)?get(prefix+k):new Uint8Array()
     const raw=decode(await get(prefix+'scenery.json'))
@@ -70,11 +70,41 @@ async function prepare({args,recording,shots,folder,resources}) {
     if(Math.hypot(...camera.eye.map((x,i)=>x-camera.target[i]))<.001)throw Error('Camera eye and target must be distinct')
     return camera
   }
+  // The player streams virtual tiles as the camera asks for them. Do the same
+  // before the warmup, whose cut then drops the history of these extra draws.
+  // Await each frame's feedback, and stop once a full rotation of its 2 x 2
+  // samples wants nothing more, or at the limit when the cache cannot hold it.
+  // Cloud dither repeats every 64 frames. Whole periods keep its phase, so the
+  // number of draws a view needs never shows in the picture.
+  async function stream(camera,limit=256){
+    const status=()=>JSON.parse(r.report()).virtualTexture
+    if(!r.virtualRequests||!status()?.enabled||!status().feedback)return null
+    const {prepare_virtual_page}=await import('./'+folder+'/player.js')
+    const pages=new Map()
+    let frames=0,quiet=0
+    while(frames%64||frames<limit&&quiet<6){
+      await draw({...camera,cut:frames===0})
+      await r.linearPixels(0,0,1,1)
+      frames++
+      const wanted=r.virtualRequests()
+      for(let i=0;i<wanted.length;i+=5){
+        const [slot,detail,x,y,mask]=wanted.subarray(i,i+5)
+        const key=prefix+'materials/'+slot+'-v'+detail+'-'+x+'-'+y+'.mat'
+        if(!pages.has(key))pages.set(key,await get(key))
+        r.virtualTiles(slot,prepare_virtual_page(pages.get(key),mask,r.virtualFormat()))
+      }
+      const {missingTiles,staged}=status()
+      quiet=wanted.length||missingTiles||staged?0:quiet+1
+    }
+    const {residentTiles,missingTiles}=status()
+    return {frames,pages:pages.size,residentTiles,missingTiles,settled:quiet>=6}
+  }
   // The final pair spans exactly one simulation step (except at tick zero
   // and a level cut) so velocity also has an explicit sampling interval.
   if(g.tick()!==previous)return {ended:g.tick(),requested:tick}
   await install()
   const before=lens(previous)
+  let tiles=await stream(before)
   await draw({...before,cut:true,clearGi:true},args.warmup)
   if(tick>0)g.advance(1)
   if(g.tick()!==tick)return {ended:g.tick(),requested:tick}
@@ -83,7 +113,10 @@ async function prepare({args,recording,shots,folder,resources}) {
   if(recording&&tick===recording.ticks&&g.digest()!==recording.digest)throw Error('Replay digest differs at the requested tick')
   const camera=lens(tick)
   for(const id of held)if(!meta.pages.some(p=>p.id===id))throw Error('Unknown delayed page '+id)
-  if(cut)await draw({...camera,cut:true,clearGi:true},args.warmup)
+  if(cut){
+    tiles=await stream(camera)
+    await draw({...camera,cut:true,clearGi:true},args.warmup)
+  }
   const fingerprint=()=>[g.tick(),g.digest(),g.save(),g.game_camera(alpha),JSON.stringify(authored()),level()]
   const state=fingerprint()
   await draw(camera)
@@ -143,7 +176,7 @@ async function prepare({args,recording,shots,folder,resources}) {
     replay:{simulation,integrity,seed,seat,digest:state[1],gameCamera:JSON.parse(state[3]),scene:header().scene},
     sampling:{previousTick:cut?tick:previous,previousCamera:cut?camera:before,levelCut:cut,
       warmup:args.warmup,residency:held.size?'selected detail pages withheld before presentation':'all pages and profile material maps requested before presentation',
-      delayPages:[...held],
+      delayPages:[...held],virtualTiles:tiles,
       temporal:'one held camera warmup followed by a committed frame without jitter',alpha}}
 }
 
