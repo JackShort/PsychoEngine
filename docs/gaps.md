@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-103. ER-96, ER-97 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-103. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -232,7 +232,6 @@ What a solution needs, read from the code and not tried:
 
 ## Sound
 
-- **ER-100, native mix diagnostics.** *Small, optional, unassigned.* At `7ac132d1`, run `forest/tools/impact-bench.mjs --probes` once per backend (`--backend=native`, `--backend=browser`). The eight-second native tracks repeat exactly, but `audioReport` from `crates/desktop/src/preview_worker/session.rs` lacks the browser's `continuous.state.dropped` and `maxDriftSamples`. Tests still use the browser to check scheduling. Like [Audio Insights](https://dev.epicgames.com/documentation/unreal-engine/sounds-virtual-loops-and-plots-in-audio-insights-in-unreal-engine), distinguish requested and playing sounds. Check normal, late and oversubscribed events against decoded audio. Mark unavailable counters explicitly.
 - **ER-69, room reverb in streamed interiors.** `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Undo of a removed parameter.** When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
