@@ -1,6 +1,6 @@
 # Fluids authoring tools
 
-Create, validate, position and compile editable regions using pure Wasm and JSON. The source uses the public schema 1 recipes. The compiled plan contains the same ordered setup commands as the packaged Psychoscript helper for all five examples. Saving the document alone leaves the running world unchanged.
+Create, validate, position and compile editable regions using pure Wasm and JSON. The source uses the public schema 1 recipes. The compiled plan contains the same ordered setup commands as the packaged Psychoscript helper for all nine examples. Saving the document alone leaves the running world unchanged.
 
 ## Try a fountain
 
@@ -26,7 +26,7 @@ After review, commit with `plugin.apply` using the same fields and a fresh reque
 | Method | Purpose |
 |---|---|
 | describe | List solver keys, examples, packaged materials, input ranges and capacity limits. |
-| create | Start with flood, fountain, fire, volcano, vortex or a complete recipe. Flood is the default. |
+| create | Start with flood, fountain, fire, volcano, vortex, campfire, blaze, burst, mud or a complete recipe. Flood is the default. |
 | edit | Apply atomic JSON Pointer add, remove, replace and test operations. Recompute all limits before writing. |
 | translate | Add a world XYZ `offset` to every region, unbound input and shared field. Preserve target-relative offsets. |
 | validate | Check `report.ok`, `issues` and `warnings`. Fix the first invalid field before retrying. |
@@ -64,7 +64,24 @@ python3 -B tools/cookguest/verify.py fluids
 python3 -B plugins/fluids/cook/installed.py
 ~~~
 
-An optional argument to installed.py selects a separate Fluids checkout with its public tests. The Wasm harness checks determinism, edits, references and failure paths. The installed runtime test compares all five original recipes, stable IDs, allocation fields and 28 setup calls with the public Psychoscript planner. The repository verification tool compares every installed example through the CLI, dynamic MCP aliases and the independent Wasm harness. The Psychoscript example above uses a dry run so the agent can review changes before committing.
+An optional argument to installed.py selects a separate Fluids checkout with its public tests. The Wasm harness checks determinism, edits, references and failure paths. The installed runtime test compares all nine recipes, stable IDs, allocation fields and 59 setup calls with the public Psychoscript planner. The repository verification tool compares every installed example through the CLI, dynamic MCP aliases and the independent Wasm harness. The Psychoscript example above uses a dry run so the agent can review changes before committing.
+
+## Detailed recipe
+
+Set an optional `detail` object on a `gas3d`, `shallow` or `flip3d` region, with an explicit `enabled`. An emitter in that region may carry a `nozzle` object. The plan issues `detail` before the region's inputs, and each `nozzle` right after its emitter. See [settings](../DETAIL.md#settings) for every field.
+
+~~~json
+{"ops":[
+  {"op":"add","path":"/regions/0/detail","value":{"enabled":true,"turbulence":5,"fuelRatio":1.5}}
+]}
+~~~
+
+`budget`, `validate` and `compile` then add two things to the report:
+
+- `allocation.detail` lists, for each region, the grid, cell size, particles and liquid capacity on Standard and Compact.
+- `warnings` names planned liquid that will pass the capacity, with the number of seconds until then, and emitters that cover no committed cell centre.
+
+Settings out of range, a planar or gameplay-only region, a `nozzle` without `detail`, and two regions that do not both use `share: 2` are rejected with the path of the field.
 
 ## Thermal recipe
 

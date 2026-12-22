@@ -154,12 +154,12 @@ def build(p,*,cpu=False,write=True):
         for f in (ROOT/folder).rglob('*'):
             if f.is_file() and f.suffix in {'.md','.psy','.jsx','.css','.mjs','.wgsl','.json','.py'}:
                 files.append(f.relative_to(ROOT).as_posix())
-    for name in ['build.py','incandescence.py','render.py','fluids.d.ts','METHODS.md']:
+    for name in ['build.py','incandescence.py','render.py','fluids.d.ts','METHODS.md','DETAIL.md']:
         if (ROOT/name).is_file():files.append(name)
-    return guestbuild.package(p,ROOT, license_id="MIT", name='fluids',version='0.3.4',title='Fluids',
-        description='Local grid gas, shallow water and FLIP liquid with deterministic point, volume and visibility queries.',
+    return guestbuild.package(p,ROOT, license_id="MIT", name='fluids',version='0.4.0',title='Fluids',
+        description='Local grid gas, shallow water and FLIP liquid with deterministic queries, plus optional detailed GPU fire, smoke, water and mud.',
         features=['fluids.gas2d','fluids.gas3d','fluids.shallow','fluids.flip2d','fluids.flip3d',
-                  'fluids.thermal','fluids.visibility','fluids.contacts','fluids.transfer'],
+                  'fluids.thermal','fluids.visibility','fluids.contacts','fluids.transfer','fluids.detail'],
         simulation=schema(),grants=grants,providers=("lights.write",),limits=LIMITS,gpu=gpu,files=sorted(files),write_files=write)
 
 def install(p,cpu=False):

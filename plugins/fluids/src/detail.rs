@@ -7,6 +7,8 @@ use super::*;
 const ROWS: usize = 80;
 /// Bed heights per axis and region in the `ground` channel.
 const GRID: usize = 32;
+/// Size of both channels together, for all regions.
+pub const BYTES: u32 = (N * (ROWS * 16 + GRID * GRID * 4)) as u32;
 const BRICKS: [u32; 2] = [512, 128];
 const PARTICLES: [u32; 2] = [131_072, 32_768];
 /// Tile atlas size in cells. Shaders derive the same tile positions.
@@ -215,7 +217,7 @@ impl State {
             "compactParticles",
             if liquid { PARTICLES[1] / d.share } else { 0 },
         );
-        out("channelBytes", (2 * (ROWS * 16 + GRID * GRID * 4)) as u32);
+        out("channelBytes", BYTES);
     }
 
     pub fn publish_detail(&mut self, t: u32) {

@@ -151,6 +151,16 @@ fn channel_bytes() -> u32 {
     core::mem::size_of::<[Display; N]>() as u32
 }
 impl State {
+    /// Bytes the channels publish now. The two detail channels stay empty,
+    /// and out of this count, until a region turns the detailed layer on.
+    fn published_bytes(&self) -> u32 {
+        let detail = if self.detail.iter().any(|d| d.on()) {
+            detail::BYTES
+        } else {
+            0
+        };
+        channel_bytes() + (N * 64) as u32 + detail
+    }
     pub fn query(&self, t: u32) -> bool {
         if t == key("validate") {
             let result = self.validate();
@@ -166,7 +176,7 @@ impl State {
             out("substeps", a.substeps);
             out("available", channels(u("solver")));
             out("stateBytes", MEMORY as u32);
-            out("channelBytes", channel_bytes() + (N * 64) as u32);
+            out("channelBytes", self.published_bytes());
             out("fieldBytes", channel_bytes());
             out("lightBytes", (N * 64) as u32);
             return true;
@@ -497,7 +507,7 @@ impl State {
         out("work", a.work);
         out("steps", stats.steps);
         out("stateBytes", MEMORY as u32);
-        out("channelBytes", channel_bytes() + (N * 64) as u32);
+        out("channelBytes", self.published_bytes());
         out("fieldBytes", channel_bytes());
         out("lightBytes", (N * 64) as u32);
         out("missingBody", stats.missing);

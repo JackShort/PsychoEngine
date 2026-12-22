@@ -285,6 +285,32 @@ class Test:
         peaks=[s['frames'][3]['front']for s in travel]
         assert peaks[0]>peaks[1]>peaks[2],peaks
         self.record('incline',threshold=.004,dimensions=[14,1,5],length=5,travel=travel)
+    def detailed(self):
+        # The detail packet is outside the work estimate. The fullest regions
+        # with every input, a nozzle each and a light must stay in the fuel cap.
+        cap=read(ROOT/'plugin.json')['resources']['fuel']
+        trials=[]
+        def full(n,solver,res,share):
+            half=[i*.45 for i in res]
+            rows=[call('create',region=n,solver=solver,size=res,resolution=res,center=[40*n-40,0,0],initialConcentration=.3,
+                       initialHeat=.91,particles=96 if solver==5 else 0),call('material',region=n,viscosity=.1)]
+            if solver==2:rows.append(call('radiator',region=n,enabled=True,fullHeatK=1500,areaPerM3=.002))
+            rows.append(call('detail',region=n,enabled=True,share=share,capacity=200 if solver>2 else 0))
+            for j in range(1,5):
+                shape=dict(region=n,id=j,half=[18,18,18],center=[40*n-40,0,0])
+                source=dict(region=n,shape=2,velocity=[1,0,0],half=half,center=[40*n-40,0,0])
+                rows.extend([call('field',kind=4,strength=.7,**shape),call('emitter',id=j,flowM3s=.2,**source),
+                    call('nozzle',source=j,**source),call('collider',region=n,id=j,center=[80+j*2,0,1])])
+                if solver>2:rows.append(call('watch',**shape))
+            return rows
+        for name,layout in [('gas',[(2,[5,8,4])]),('shallow',[(3,[16,1,16])]),('liquid',[(5,[5,6,5])]),
+                            ('two',[(3,[16,1,8]),(2,[4,5,3])])]:
+            rows=[row for i,(solver,res) in enumerate(layout)for row in full(i+1,solver,res,len(layout))]
+            self.try_case(27,rows+[call('detailInfo',27)])
+            work=self.try_case(27,rows+[call('profile',27)])[-1]['work']
+            assert self.peak<.96*cap,(name,self.peak,cap)
+            trials.append(dict(case=name,peak=self.peak,reserved=work,cap=cap))
+        self.record('detailedLoad',trials=trials)
     def reserve(self):
         trials=[]
         for solver,res in [(1,[13,14,1]),(2,[5,8,4]),(3,[16,1,16]),(4,[13,13,1]),(5,[5,6,5])]:
@@ -308,7 +334,7 @@ def check(dest):
     with guestbuild.sandbox()as p:
         suite=Test(p)
         for method in ['install','prepare','uniform','fields','handling','stability','stress','projection','panel',
-                       'transfer','retries','viscosity','reserve','gate','full_receiver']:
+                       'transfer','retries','viscosity','reserve','detailed','gate','full_receiver']:
             getattr(suite,method)()
             save(dest,dict(**suite.data,peakFuel=suite.cost))
     return suite.data

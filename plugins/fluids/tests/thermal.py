@@ -188,7 +188,8 @@ def run(p):
             assert dark['field']==lit['field']
             assert dark['profile']==lit['profile']
             status=lit['profile']
-            assert status['channelBytes']==estimate['channelBytes']
+            # The guest counts what it publishes, the plan what is reserved.
+            assert status['channelBytes']==estimate['fieldBytes']+estimate['lightBytes']<estimate['channelBytes']
             assert status['fieldBytes']==estimate['fieldBytes']
             assert status['lightBytes']==estimate['lightBytes']
             assert lit['peak']<=status['work']==3_520_000
