@@ -261,18 +261,18 @@ pub fn schema(op: &str, input: &mut Value) {
             c["additionalProperties"] = json!(false);
             c["properties"] = json!({
                 "bounds":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"},"description":"[minX,minZ,maxX,maxZ] in metres"},
-                "cell":{"type":"number","minimum":0.125,"maximum":4},
-                "expansionsPerTick":{"type":"integer","minimum":1,"maximum":4096},
-                "rebakePerTick":{"type":"integer","minimum":0,"maximum":1024,
+                "cell":{"type":"number","minimum":0.05,"maximum":64},
+                "expansionsPerTick":{"type":"integer","minimum":1},
+                "rebakePerTick":{"type":"integer","minimum":0,
                     "description":"Grid columns repaired each tick after a baked body moves. 0 reports the change as an error instead"},
                 "avoidance":{"type":"object","additionalProperties":false,"properties":{
                     "enabled":{"type":"boolean"},"horizon":{"type":"number"},"range":{"type":"number"},"neighbors":{"type":"integer"}},
                     "description":"Local steering among followers. horizon in seconds, range in metres"},
-                "profiles":{"type":"object","minProperties":1,"maxProperties":4,
+                "profiles":{"type":"object","minProperties":1,
                     "description":"Agent settings by name. Use radius, height, stepHeight, maxSlopeDegrees, padding, supportRadius, wadeDepth, terrain, layer and mask. traversal {jumpDistance,jumpHeight,dropHeight,climbHeight} generates links. medium fly or swim with volume {cell,floor,ceiling,clearance} routes through air or water."},
-                "blockers":{"type":"array","items":{"type":"string"},"maxItems":512,
+                "blockers":{"type":"array","items":{"type":"string"},
                     "description":"Additional static Body IDs that may move or toggle at runtime"},
-                "links":{"type":"array","maxItems":64,"items":{
+                "links":{"type":"array","items":{
                     "type":"object","required":["id","from","to"],
                     "properties":{"id":{"type":"string"},"kind":{"enum":["passage","door","platform","jump","drop","climb","ladder"]},
                         "from":xyz,"to":xyz,"body":{"type":"string"},"width":{"type":"number"},"extraCost":{"type":"number"},

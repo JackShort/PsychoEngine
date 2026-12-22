@@ -102,7 +102,7 @@ The pair is little-endian X then Z. The default `offsetBytes` is zero and must b
 
 Bind a normal channel buffer separately if the shader needs the same offsets. For a row-major index `z * width + x` reconstruct the world position as `baseMetres + vec2f(offsetCells + vec2i(x,z)) * (f32(spacingMm) * 0.001)`. Add the integers before converting to float. This preserves sample positions across overlapping windows and after seeks. Use a spacing appropriate for f32 precision near your world coordinates.
 
-Moving grids share a limit of 65,536 cells per plugin and 262,144 per project. Each cell costs four GPU bytes in its declared buffer and four bytes of host cache. A new allocation samples every cell. On an offset change the host moves overlapping values, samples only exposed strips and writes one full row-major buffer before the plugin runs. Unchanged offsets need no terrain sampling or terrain upload. A rewind can recreate the buffer. Fixed-tick film checkpoint restoration rebuilds these read-only inputs from committed channels. The plugin owns how its writable history follows the change, for example by reprojection or clearing invalid edges.
+Moving grids share a limit of 16,777,216 cells per plugin and 67,108,864 per project. Each cell costs four GPU bytes in its declared buffer and four bytes of host cache. A new allocation samples every cell. On an offset change the host moves overlapping values, samples only exposed strips and writes one full row-major buffer before the plugin runs. Unchanged offsets need no terrain sampling or terrain upload. A rewind can recreate the buffer. Fixed-tick film checkpoint restoration rebuilds these read-only inputs from committed channels. The plugin owns how its writable history follows the change, for example by reprojection or clearing invalid edges.
 
 Inspect `extensions.packages[].terrainWindows` in the renderer report for resource, channel, `publishedTick`, `syncedTick`, `offsetCells`, `origin` in metres, `empty`, `sampledCells` and `uploadBytes` on the last sync. `cacheBytes`, `totalSamples` and `uploads` describe the current allocation. Static resources keep their original manifest and sampling behavior. Run the export fixture followed by the two-profile GPU comparison to check the actual buffers.
 
@@ -236,13 +236,13 @@ The same ranges work in `runtime.capture` alongside a PNG and optional `hdrPoint
 
 | Limit | Maximum |
 |---|---|
-| Resources and passes per package | 64 resources, 80 passes |
+| Resources and passes per package | 4,096 resources, 128 passes |
 | Per fixed allocation | 32 MiB |
-| Per package | 96 MiB, 67,108,864 compute invocations, 8,388,608 vertices |
-| Project | 192 MiB, 134,217,728 invocations, 16,777,216 vertices, 128 passes |
-| Dispatch | 65535 groups per axis, 256 invocations per workgroup, 64 along Z, 16 KiB shared memory |
+| Per package | 16 GiB, 17,179,869,184 compute invocations, 2,147,483,648 vertices |
+| Project | 32 GiB, 34,359,738,368 invocations, 4,294,967,296 vertices, 128 passes |
+| Dispatch | 65535 groups per axis, 256 invocations per workgroup, 64 along Z |
 | Per pass | 24 explicit bindings including at most 8 storage buffers, 16 sampled textures, 4 storage textures |
-| WGSL | 96 KiB source and 256 KiB expanded per pass. 2 MiB source across uses and 4 MiB expanded per graph. |
+| WGSL | 96 KiB source per pass and 2 MiB source across uses per graph. |
 
 Authoring parses and validates complete linked WGSL with Naga. The player also validates layouts and builds pipelines on the actual WebGPU device. Exclude ambient bindings, pipeline overrides, undeclared capabilities, dynamic loops and recursion. Use fixed-count expansion for up to 64 straight-line iterations, no nested repeats:
 
@@ -253,7 +253,7 @@ x+=values[i];
 // oe:end
 ```
 
-Each iteration has a local `const i:u32`. Repeats may contain barriers if control flow remains uniform. Compute workgroups have a shared-memory ceiling, and the inlined call graph has a statement and expression budget. These checks bound interface usage. They cannot predict the execution time of a valid draw with heavy overdraw. Profile on the actual device and record the profile, resolution and camera with any result.
+Each iteration has a local `const i:u32`. Repeats may contain barriers if control flow remains uniform. The engine does not limit shared workgroup memory or the size of the expanded code. WebGPU only guarantees 16 KiB of shared memory per workgroup, so a graph that uses more can pass authoring and fail on a player's device. The declared budgets are ceilings, not a promise that a graphics card has that much memory. The checks cannot predict the execution time of a valid draw with heavy overdraw. Profile on the actual device and record the profile, resolution and camera with any result.
 ## Read scene lighting
 
 To **add** world light sources from a simulation guest, use [fixed-tick point emitters](plugin-lights.md). Both authored and admitted guest sources are visible to the queries below.
