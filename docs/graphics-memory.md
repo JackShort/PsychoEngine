@@ -24,7 +24,7 @@ Every material always holds its base maps at 512, outside the pool. The pool hol
 
 The bias is separate for each layer, so a close-up stays sharp while its surroundings blur.
 
-A film keeps every texture at full detail whatever the pool, because it waits for them and has no frame rate to hold.
+A film keeps every texture at full detail whatever the pool, because it waits for them and has no frame rate to hold. So do `render.capture`, `render.sweep`, `view.capture` and `view.diagnose`. Their pictures do not show what a full pool looks like in the player. Use a live capture (`source: "live"`) for that. Only the tile cache keeps a limit there, the tier's own or the project's `virtualCacheMiB`, and `virtualTiles.blurredLayers` counts what did not fit. Measurements such as `gi.measure`, `profile.forward` and `fork.compare` keep the player's pool.
 
 ## Sizes
 

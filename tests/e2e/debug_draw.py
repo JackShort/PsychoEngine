@@ -84,7 +84,7 @@ WHITE = lambda r, g, b: r > 250 and g > 250 and b > 250
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", type=Path, default=root / "target/debug/engine")
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
     parser.add_argument("--out", type=Path)
     opt = parser.parse_args()
     out = opt.out.resolve() if opt.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="debug-draw-"))

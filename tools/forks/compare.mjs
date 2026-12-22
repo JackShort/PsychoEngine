@@ -50,14 +50,15 @@ async function trial(source,number){
       let scene=JSON.parse(g.levelStatus())?.id
       const directory=scene?(await (await fetch(name+'/levels.json')).json()).scenes:null
       const levelChanges=[]
+      let prefix=''
       async function transition(id){
-        const prefix=name+'/'+directory[id]
+        prefix=directory[id]
         const read=async k=>{
-          const file=await fetch(prefix+k)
+          const file=await fetch(name+'/'+prefix+k)
           if(!file.ok)throw Error('Missing level resource '+k)
           return new Uint8Array(await file.arrayBuffer())
         }
-        const raw=await (await fetch(prefix+'scenery.json')).text()
+        const raw=await (await fetch(name+'/'+prefix+'scenery.json')).text()
         const m=JSON.parse(raw)
         const data=await r.prepareLevel(g,id,raw,await read('scenery/foundation.mesh'),
           m.materials.length?await read('materials/coarse.mat'):new Uint8Array(),JSON.parse(g.levelHeader()).environment.sky?.asset?await read('world.sky'):new Uint8Array())
@@ -67,7 +68,11 @@ async function trial(source,number){
         levelChanges.push({id,tick:g.tick()})
         scene=id
       }
-      await draw({...view,seconds:0,cut:true},32)
+      // Load the view's virtual tiles first, so the timed frames draw them.
+      const stream=seconds=>settleTiles(first=>draw({...view,seconds,cut:first}),{prefix})
+      const tiles=await stream(0)
+      await draw({...view,seconds:0,cut:true,clearGi:!!tiles},32)
+      const warm=JSON.parse(r.report()).frame
       const times=[],gpu=[],cpu=[],states=[]
       let last=performance.now()
       for(let i=1;i<=frames;i++){
@@ -90,10 +95,13 @@ async function trial(source,number){
       await draw({...view,seconds:g.tick()/60},2)
       const rows=r.timings()
       for(let offset=0;offset<rows.length;offset+=12){
-        if(rows[offset]>32&&rows[offset]<=32+frames&&rows[offset+1]>0)gpu.push(rows[offset+1])
+        if(rows[offset]>warm&&rows[offset]<=warm+frames&&rows[offset+1]>0)gpu.push(rows[offset+1])
       }
       const report=JSON.parse(r.report())
-      return {checks,view,levelChanges,times,cpu,gpu,states,bytes:report.memoryEstimate,
+      // The route may have moved to a level or a tick that needs other tiles.
+      const virtualTiles=tiles&&await stream(g.tick()/60)
+      if(virtualTiles)await draw({...view,seconds:g.tick()/60,cut:true,clearGi:true},32)
+      return {checks,view,...(virtualTiles&&{virtualTiles}),levelChanges,times,cpu,gpu,states,bytes:report.memoryEstimate,
         wasm:wasm.memory.buffer.byteLength,physical:report.internal,device:report.device,
         passes:JSON.parse(r.frame_graph()).stages.map(x=>x.name)}
     },{routes,route,frames,camera,name,compact})

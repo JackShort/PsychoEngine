@@ -318,7 +318,7 @@ def bundled_frame(client, pinned):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--engine", type=Path, default=root / "target/debug/engine")
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--no-light-study", action="store_true")

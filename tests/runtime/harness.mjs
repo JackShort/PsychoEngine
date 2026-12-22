@@ -191,7 +191,7 @@ export function installTiles(){
 }
 export async function initFixture(page,config){
   await page.evaluate(installTiles)
-  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false})=>{
+  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
     if(!adapter)throw Error('No WebGPU adapter')
@@ -226,6 +226,9 @@ export async function initFixture(page,config){
     const g=new Game(world,code)
     const t1=performance.now()
     // `options` is the optional trailing JSON of Renderer.connect, such as {textures:'astc'}.
+    // A capture waits for its textures, so it keeps them whole like a film. A
+    // player without this method has no pool that could refuse one.
+    if(wholeTextures&&Renderer.prototype.materialGoals)options={...options,wholeTextures:true}
     const r=await Renderer.connect(surface,g,meta,base,compact,width,height,scale,fixedProducts,undefined,undefined,options&&JSON.stringify(options))
     if(JSON.parse(world).game.environment.sky?.asset)r.sky(await fetchItem('world.sky'))
     const loadBackground=async data=>{

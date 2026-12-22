@@ -121,7 +121,7 @@ async function loadScene(q){
     await page.evaluate(installCoverageProbe)
     await page.evaluate(installReplay)
     const app='app-'+build
-    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true})
+    await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true})
     await page.evaluate(async()=>{
       for(const p of meta.pages.slice(1))await load(p.id)
       window.opening=g.save()

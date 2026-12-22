@@ -167,7 +167,9 @@ Before this round both swaps were broken. The development host refused page name
 
 ## Captures
 
-`render.capture`, `render.sweep`, `view.capture`, `view.diagnose`, `view.visibility` and `gi.inspect` hold the camera and stream until it wants no more tiles, then start their warmup from a cut. Their pictures therefore show the detail the player shows once it has settled. The loop is `settleTiles` in `tests/runtime/harness.mjs`. It stops after 256 draws even if tiles are still missing. A view that needs more tiles than the cache holds settles on [coarser ones](graphics-memory.md#when-textures-do-not-fit), as in the player.
+`render.capture`, `render.sweep`, `view.capture`, `view.diagnose`, `view.visibility` and `gi.inspect` hold the camera and stream until it wants no more tiles, then start their warmup from a cut. Their pictures therefore show the detail the player shows once it has settled. The loop is `settleTiles` in `tests/runtime/harness.mjs`. It stops after 256 draws even if tiles are still missing. A view that needs more tiles than the cache holds settles on [coarser ones](graphics-memory.md#when-textures-do-not-fit), as in the player. The 1K and 2K arrays are always whole there, even when the player's texture pool would be full.
+
+`fork.compare` streams its view's tiles before the timed frames and again before its picture.
 
 The result's `virtualTiles` gives the extra `frames`, the `pages` served, `residentTiles`, `missingTiles`, `blurredLayers` and `settled`. A capture has one entry per view, a sweep has it on each tile, and `view.capture` has it in `summary`. It is absent when nothing streams, as on Compact.
 

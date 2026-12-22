@@ -117,7 +117,8 @@ try{
     await page.goto(server.url)
     if(operation==='route.play')await trial()
     else{
-      const info=await initFixture(page,{width,height,client:folder,content:folder,compact,scale:(cost||forward)?(args.scale??1):1})
+      const info=await initFixture(page,{width,height,client:folder,content:folder,compact,scale:(cost||forward)?(args.scale??1):1,
+        wholeTextures:operation==='view.capture'||operation==='view.diagnose'})
       Object.assign(report,{adapter:info.adapter,startup:info})
       if(cost){
         const {measureLighting}=await import('./gi-cost.mjs')

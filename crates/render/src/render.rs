@@ -839,8 +839,8 @@ pub(crate) struct ConnectOptions{
     /// Absent, the `compact` argument selects Standard or Compact as before.
     /// `auto` lets the project or the graphics card choose.
     tier:Option<String>,
-    /// Keep every texture at full detail, whatever the pool. For film, which
-    /// waits for all of them and has no frame rate to hold.
+    /// Keep every texture at full detail, whatever the pool. For films and
+    /// captures, which wait for all of them and have no frame rate to hold.
     #[serde(default)] whole_textures:bool,
     /// Pretend the graphics card has this much memory. For tests.
     #[cfg_attr(target_arch="wasm32",allow(dead_code))]
@@ -1195,7 +1195,12 @@ impl Plan{
       let mut asked=tier.resolve(&game.project,limits.max_texture_dimension_2d);
       asked.geometry_budget=asked.geometry_budget.min(limits.max_buffer_size as usize);
       let mut render_budgets=pools::fit(&asked,card.as_ref());
-      if options.whole_textures{render_budgets.texture_pool=usize::MAX/2}
+      if options.whole_textures{
+         render_budgets.texture_pool=usize::MAX/2;
+         // The pool had cut the tile cache as well.
+         let set=game.project.game.budgets.as_ref().and_then(|b|b.rendering.as_ref()).and_then(|r|r.virtual_cache_mib);
+         if !compact{render_budgets.virtual_cache_bytes=set.map_or(tier.virtual_budget(),|v|(v as usize)<<20)}
+      }
       let choice=Choice{tier,render_budgets,asked,card,source,reason};
       let graph=game.project.game.gpu.as_ref();
       if let Some(g)=graph{g.check().map_err(err)?}
