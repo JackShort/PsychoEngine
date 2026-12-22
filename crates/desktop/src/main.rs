@@ -743,7 +743,12 @@ impl ApplicationHandler for Host {
                 if let Some(gilrs) = &mut live.pads {
                     rumble(gilrs, &mut live.effects, batch);
                 }
-                match self.script(presented) {
+                let from = self.script.is_some().then(Instant::now);
+                let next = self.script(presented);
+                if let (Some(from), Some(live)) = (from, &mut self.live) {
+                    live.shell.runtime().times.script(from, Instant::now());
+                }
+                match next {
                     Ok(true) => {}
                     Ok(false) => {
                         if let Some(live) = &mut self.live {
