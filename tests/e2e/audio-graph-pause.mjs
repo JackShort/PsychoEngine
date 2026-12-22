@@ -100,7 +100,7 @@ try{
     globalThis.sampleRate=48000
     const nodes=[{id:'n',type:'noise',seed:3}]
     const m=new Mixer({
-      graphs:{hiss:{duration:.05,gain:.3,fade:0,nodes},hum:{continuous:true,gain:.3,fade:0,nodes}},
+      graphs:{hiss:{duration:.05,gain:.3,fade:0,nodes},hum:{continuous:true,gain:.3,fade:.2,nodes}},
       graphMix:{spatial:{occlusion:{default:{transmission:.1,lowpass:800}}}}
     },{sound:true,volume:.76},'test',null,wasm)
     await m.graphLoad
@@ -117,14 +117,15 @@ try{
       const outputs=Array.from({length:10},()=>[new Float32Array(128),new Float32Array(128)])
       assert(processor.process([],outputs))
       globalThis.currentFrame+=128
-      for(const v of JSON.parse(processor.bank.streamInspect()).active)(heard[v.instance]??=[]).push(v.obstruction[0])
+      for(const v of JSON.parse(processor.bank.streamInspect()).active)(heard[v.voice]??=[]).push(v.obstruction[0])
       return outputs.flat().reduce((sum,lane)=>lane.reduce((e,x)=>e+x*x,sum),0)
     }
     m.graphs.stream.node.port.postMessage=data=>{post(data);if(!data.reset)block()}
     m.scene('playing',1)
     const at=[0,0,-3],obstruction=[.1,800,0,20000]
+    // The probe names every positional start, and measures it by that name.
     const play=(tick,detail,voice,row)=>m.events([{id:voice,kind:'audio',tick,voice,detail:JSON.stringify({at,...detail})}],tick,
-      row?[{voice:voice??detail.instance,obstruction}]:[])
+      row?[{voice,obstruction}]:[])
     const clip=()=>Array.from({length:40},block).reduce((a,b)=>a+b)
     play(1,{cue:'hiss'},'v0',false)
     const open=clip()
@@ -135,18 +136,35 @@ try{
     const boxed=clip()
     assert(boxed>0&&open>10*boxed,`${boxed} of ${open} came through the wall`)
     near()
-    play(1,{cue:'hum',instance:'h'},undefined,true)
+    play(1,{cue:'hum',instance:'h'},'v2',true)
     for(let i=0;i<40;i++)block()
     m.prefs.sound=false
     m.settings()
     m.prefs.sound=true
     near()
-    const before=heard.h.length
+    const before=heard.v2.length
     m.settings()
     for(let i=0;i<40;i++)block()
-    assert(heard.h.length>before+20)
+    assert(heard.v2.length>before+20)
+    // Started again in the open while its release still sounds behind the wall.
+    // The release keeps its rows, and the next stop is for the new start.
+    const stop=id=>m.events([{id,kind:'audio',tick:1,detail:'{"stop":"h"}'}],1)
+    near()
+    stop('s1')
+    near()
+    play(1,{cue:'hum',instance:'h',at:[4,0,0]},'v3',false)
+    for(let i=0;i<8;i++)block()
+    m.events([],1,[{voice:'v2',obstruction:[.05,800,0,20000]},{voice:'v3',obstruction:[1,20000,0,20000]}])
+    for(let i=0;i<40;i++)block()
+    const voices=()=>JSON.parse(processor.bank.streamInspect()).active
+    assert.deepEqual(voices().map(v=>[v.voice,v.stop!=null]),[['v2',true],['v3',false]])
+    assert(heard.v2.at(-1)<.08&&Math.min(...heard.v3)===1,`${heard.v2.at(-1)}, ${Math.min(...heard.v3)}`)
+    near()
+    stop('s2')
+    for(let i=0;i<90;i++)block()
+    assert.deepEqual(voices(),[])
     assert.equal(Math.min(...heard.v0),1)
-    for(const name of ['v1','h'])assert(Math.max(...heard[name])<.1001,`${name} opened at ${Math.max(...heard[name])}`)
+    for(const name of ['v1','v2'])assert(Math.max(...heard[name])<.1001,`${name} opened at ${Math.max(...heard[name])}`)
     processor.port.onmessage({data:{dispose:true}})
   }
   for(const rate of [48000,44100]){

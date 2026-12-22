@@ -121,7 +121,7 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
     for(const {voice,sample,obstruction} of acoustics){
       if(typeof voice!=='string'||!Number.isSafeInteger(sample)||sample<0||sample>=offset+samples||obstruction?.length!==4)
         throw Error('invalid acoustics row '+voice)
-      stream.queue({sample:sample+guard,instance:voice,obstruction})
+      stream.queue({sample:sample+guard,voice,obstruction})
     }
   }
   await m.graphs?.stream?.bake(ctx)

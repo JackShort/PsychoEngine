@@ -1364,7 +1364,7 @@ impl Mixer {
     /// What that probe measured since the last update.
     fn acoustics(&mut self, e: &mut Engine, rows: &Value) {
         for row in rows.as_array().into_iter().flatten() {
-            if let Some(s) = self.sustained.iter_mut().find(|s| row["voice"] == s.instance.as_str()) {
+            if let Some(s) = self.sustained.iter_mut().find(|s| row["voice"] == s.event["voice"].as_str().unwrap_or(&s.instance)) {
                 s.obstruction = Some(row["obstruction"].clone());
             }
         }
@@ -1898,7 +1898,7 @@ mod tests {
         let nodes = json!([{"id":"n","type":"noise","seed":3}]);
         let config = json!({"graphs":{
             "hiss":{"duration":0.05,"gain":0.15,"fade":0,"nodes":nodes},
-            "hum":{"continuous":true,"gain":0.15,"fade":0,"nodes":nodes}
+            "hum":{"continuous":true,"gain":0.15,"fade":0.5,"nodes":nodes}
         },"graphMix":{"spatial":{"occlusion":{"default":{"transmission":0.1,"lowpass":800}}}}});
         let dir = std::env::temp_dir().join(format!("pe-audio-wall-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1944,8 +1944,15 @@ mod tests {
         // A sustained sound comes back muffled when the game goes on.
         mixer.scene("menu", 0);
         mixer.scene("playing", 1);
-        let hum = json!({"cue":"hum","instance":"near","at":[0,0,-3]});
+        let hum = json!({"cue":"hum","instance":"wind","at":[0,0,-3]});
         play(&mut mixer, "near", hum, json!([0.1, 800, 0, 20000]));
+        let heard = || {
+            let state: Value = serde_json::from_str(&engine.lock().unwrap().stream.as_ref().unwrap().inspect()).unwrap();
+            let row = |v: &Value| (v["voice"].as_str().unwrap().to_string(), (v["obstruction"][0].as_f64().unwrap() * 1000.).round() as u32);
+            state["active"].as_array().unwrap().iter().map(row).collect::<Vec<_>>()
+        };
+        render(4800);
+        assert_eq!(heard(), [("near".to_string(), 100)]);
         render(24000);
         let steady = render(4800);
         mixer.scene("paused", 1);
@@ -1954,6 +1961,15 @@ mod tests {
         render(2400);
         let again = render(4800);
         assert!(steady > 0. && again > 0. && again < 1.5 * steady, "{again} after the pause, {steady} before");
+        assert_eq!(heard(), [("near".to_string(), 100)]);
+        // Stopped and started again in the open, the release keeps its wall.
+        let stop = json!({"id":"stop","kind":"audio","tick":1,"detail":{"stop":"wind"}});
+        mixer.events(&[stop], 1, &Value::Null);
+        play(&mut mixer, "next", json!({"cue":"hum","instance":"wind","at":[4,0,0]}), json!([1, 20000, 0, 20000]));
+        render(4800);
+        assert_eq!(heard(), [("near".to_string(), 100), ("next".to_string(), 1000)]);
+        render(48000);
+        assert_eq!(heard(), [("next".to_string(), 1000)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

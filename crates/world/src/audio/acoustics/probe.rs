@@ -134,12 +134,17 @@ impl Obstruction {
 }
 
 /// One measurement for one voice, as carried by `mix.acoustics`. A voice is
-/// a trigger ID or a continuous instance. Values hold before the first row
-/// and after the last, and interpolate in between.
+/// a trigger ID or a continuous instance. `start` picks one start of an
+/// instance that starts more than once, counted from 0 in time order, so the
+/// release of an earlier start keeps its own rows. Without it a row belongs
+/// to the latest start at that sample. Values hold before the first row and
+/// after the last, and interpolate in between.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Acoustic {
     pub voice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,7 +405,14 @@ impl<'a> Tracer<'a> {
 }
 
 struct Tracked {
+    /// The name moves and stops use. Several starts can share it.
+    name: String,
+    /// What this one start's rows are called.
     voice: String,
+    number: Option<u32>,
+    /// A later start has taken the name, so moves and stops pass this one by.
+    replaced: bool,
+    stopped: bool,
     start: u64,
     end: u64,
     at: Vec3,
@@ -412,9 +424,29 @@ struct Tracked {
 }
 struct Moved {
     sample: u64,
-    voice: String,
+    source: usize,
     at: Option<Vec3>,
     velocity: Vec3,
+}
+impl Tracked {
+    fn shift(&mut self, at: Option<Vec3>, velocity: Vec3, sample: u64) {
+        self.at = at.unwrap_or(self.at + self.velocity * (sample.saturating_sub(self.epoch) as f32 / HZ));
+        self.velocity = velocity;
+        self.epoch = sample;
+    }
+    /// Its release, up to a second long, is still heard.
+    fn halt(&mut self, sample: u64) {
+        self.stopped = true;
+        self.end = self.end.min(sample.saturating_add(u64::from(RATE)))
+    }
+    /// A start under the same name takes over. A sound that was never stopped
+    /// ends there. One that was keeps its release, where it is.
+    fn replace(&mut self, sample: u64) {
+        self.replaced = true;
+        if !self.stopped {
+            self.end = self.end.min(sample)
+        }
+    }
 }
 
 /// Follows the positional voices of one request through its ticks and
@@ -440,23 +472,48 @@ impl Probe {
         if !scene.spatial.occlusion.enabled {
             return Ok(None);
         }
-        let mut sources = vec![];
-        let mut moves = vec![];
         let mut finite = 0;
-        for e in &request.events {
-            if let Some(voice) = &e.moved {
-                moves.push(Moved {
-                    sample: mix::when(e.sample, e.tick)?.saturating_add(u64::from(e.offset_samples)),
-                    voice: voice.clone(),
-                    at: e.at.map(Vec3::from),
-                    velocity: e.velocity.unwrap_or_default().into(),
-                });
+        let mut events = vec![];
+        for (i, e) in request.events.iter().enumerate() {
+            let stream = e.stream_event(bank)?.is_some();
+            let index = finite;
+            finite += usize::from(!stream);
+            let sample = mix::when(e.sample, e.tick)?.saturating_add(u64::from(e.offset_samples));
+            events.push((sample, i, e, (!stream).then_some(index)));
+        }
+        // Moves and stops reach the start that holds the name by then, in the
+        // order the stream takes them.
+        events.sort_by_key(|e| e.0);
+        let starts = mix::Starts::new(bank, request)?;
+        let mut sources = Vec::<(usize, Tracked)>::new();
+        let mut moves = vec![];
+        for (sample, i, e, finite) in events {
+            if let Some(name) = &e.moved {
+                if let Some(source) = sources.iter().rposition(|(_, s)| s.number.is_some() && s.name == *name && !s.replaced) {
+                    moves.push(Moved { sample, source, at: e.at.map(Vec3::from), velocity: e.velocity.unwrap_or_default().into() })
+                }
                 continue;
             }
-            let stream = e.stream_event(bank)?;
-            let index = finite;
-            finite += usize::from(stream.is_none());
-            let (Some(at), Some(binding)) = (e.at, bank.bindings.get(&e.cue)) else {
+            if let Some(name) = &e.stop {
+                if let Some((_, s)) = sources.iter_mut().rfind(|(_, s)| s.number.is_some() && s.name == *name && !s.replaced) {
+                    s.halt(sample)
+                }
+                continue;
+            }
+            let Some(binding) = bank.bindings.get(&e.cue) else {
+                continue;
+            };
+            let name = match finite {
+                Some(index) => e.id.clone().unwrap_or_else(|| format!("voice-{index}")),
+                None => e.instance.clone().unwrap_or_else(|| e.cue.clone()),
+            };
+            let number = starts.number(i);
+            if number.is_some() {
+                for (_, s) in sources.iter_mut().filter(|(_, s)| s.number.is_some() && s.name == name) {
+                    s.replace(sample)
+                }
+            }
+            let Some(at) = e.at else {
                 continue;
             };
             let emitter = e.spatial.clone().unwrap_or_default().over(&binding.spatial);
@@ -464,35 +521,39 @@ impl Probe {
             if source.occlusion == 0. {
                 continue;
             }
-            let start = mix::when(e.sample, e.tick)?.saturating_add(u64::from(e.offset_samples));
-            let (voice, end) = if stream.is_some() {
-                let name = e.instance.clone().unwrap_or_else(|| e.cue.clone());
-                let stop = request
-                    .events
-                    .iter()
-                    .filter(|s| s.stop.as_ref() == Some(&name))
-                    .filter_map(|s| mix::when(s.sample, s.tick).ok())
-                    .filter(|&s| s >= start)
-                    .min();
-                (name, stop.map_or(u64::MAX, |s| s.saturating_add(u64::from(RATE))))
+            let end = if number.is_some() {
+                u64::MAX
             } else {
                 let pitch = (e.pitch.unwrap_or(1.) * binding.pitch).clamp(0.22, 4.);
                 let frames = bank.plans[&binding.graph].samples as f64 / f64::from(pitch) * 1.25;
-                let end = e.window.map_or(start.saturating_add(frames as u64 + u64::from(TICK)), |w| w.until_sample);
-                (e.id.clone().unwrap_or_else(|| format!("voice-{index}")), end)
+                e.window.map_or(sample.saturating_add(frames as u64 + u64::from(TICK)), |w| w.until_sample)
             };
-            sources.push(Tracked {
-                voice,
-                start,
+            sources.push((i, Tracked {
+                voice: name.clone(),
+                name,
+                number,
+                replaced: false,
+                stopped: false,
+                start: sample,
                 end,
                 at: at.into(),
                 velocity: e.velocity.unwrap_or_default().into(),
-                epoch: start,
+                epoch: sample,
                 source,
                 last: None,
-            })
+            }))
         }
-        moves.sort_by_key(|m| m.sample);
+        // Voices of equal age share the ray budget in the order they were given.
+        let mut order = (0..sources.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&k| sources[k].0);
+        for m in &mut moves {
+            m.source = order.iter().position(|&k| k == m.source).unwrap_or_default()
+        }
+        sources.sort_by_key(|s| s.0);
+        let sources = sources.into_iter().map(|(_, mut s)| {
+            s.number = s.number.filter(|_| starts.repeats(&s.name));
+            s
+        }).collect::<Vec<_>>();
         Ok((!sources.is_empty()).then_some(Self {
             scene,
             sources,
@@ -513,7 +574,7 @@ impl Probe {
         let next_tick = sample.saturating_add(u64::from(TICK));
         let ahead = self.moves.partition_point(|m| m.sample < next_tick);
         for m in self.moves.drain(..ahead).collect::<Vec<_>>() {
-            self.moved(&m.voice, m.at.map(Into::into), m.velocity.into(), m.sample)
+            self.sources[m.source].shift(m.at, m.velocity, m.sample)
         }
         let place = |s: &Tracked| {
             let t = sample.max(s.start);
@@ -523,7 +584,7 @@ impl Probe {
             .filter(|&i| {
                 let s = &self.sources[i];
                 s.start < next_tick
-                    && s.end > sample
+                    && s.end > sample.max(s.start)
                     && s.source.distance.gain((place(s).1 - eye).length(), s.source.range) >= 0.001
             })
             .collect::<Vec<_>>();
@@ -565,6 +626,7 @@ impl Probe {
             self.probes += 1;
             self.rows.push(Acoustic {
                 voice: s.voice.clone(),
+                start: s.number,
                 sample: Some(t),
                 tick: None,
                 transmission: direct.transmission,
@@ -588,13 +650,29 @@ impl Probe {
     /// name the host gives its voice. False when the voice needs no rays:
     /// it has no position or its occlusion is zero.
     pub fn track(&mut self, bank: &Bank, voice: &str, e: &Trigger, start: u64) -> bool {
+        self.follow(bank, voice, voice, e, start)
+    }
+    /// `track` for a start whose rows go by `voice` while moves and stops use
+    /// `name`. A stopped start of that name is followed through its release.
+    fn follow(&mut self, bank: &Bank, name: &str, voice: &str, e: &Trigger, start: u64) -> bool {
+        self.sources.retain(|s| s.voice != voice);
+        for s in self.sources.iter_mut().filter(|s| s.name == name) {
+            s.replace(start)
+        }
         let (Some(at), Some(binding)) = (e.at, bank.bindings.get(&e.cue)) else {
             return false;
         };
         let emitter = e.spatial.clone().unwrap_or_default().over(&binding.spatial);
         let source = self.scene.spatial.source(&emitter, e.range.unwrap_or(binding.range));
-        if source.occlusion == 0. || self.sources.len() >= 256 {
+        if source.occlusion == 0. {
             return false;
+        }
+        if self.sources.len() >= 256 {
+            // A release that lost its name keeps the last row it was given.
+            let Some(i) = self.sources.iter().position(|s| s.replaced) else {
+                return false;
+            };
+            self.sources.remove(i);
         }
         let plan = &bank.plans[&binding.graph];
         let end = if plan.spec.continuous {
@@ -604,9 +682,12 @@ impl Probe {
             let pitch = (e.pitch.unwrap_or(1.) * binding.pitch).clamp(0.22, 4.);
             start.saturating_add((plan.samples as f64 / f64::from(pitch) * 2.) as u64 + u64::from(TICK))
         };
-        self.sources.retain(|s| s.voice != voice);
         self.sources.push(Tracked {
+            name: name.into(),
             voice: voice.into(),
+            number: None,
+            replaced: false,
+            stopped: false,
             start,
             end,
             at: at.into(),
@@ -618,8 +699,9 @@ impl Probe {
         true
     }
     /// Apply one sound packet of a running game: a start, a move or a stop.
-    /// `voice` is the name the host gave a one-shot. A continuous sound goes
-    /// by its instance. True when the packet started a voice that is measured.
+    /// `voice` is the name the host gave this start, and its rows carry it. A
+    /// continuous sound without one goes by its instance. True when the packet
+    /// started a voice that is measured.
     pub fn observe(&mut self, bank: &Bank, voice: Option<&str>, e: &Trigger, sample: u64) -> bool {
         if let Some(id) = &e.moved {
             self.moved(id, e.at, e.velocity.unwrap_or_default(), sample);
@@ -637,20 +719,18 @@ impl Probe {
             (false, Some(voice)) => voice,
             (false, None) => return false,
         };
-        self.track(bank, name, e, sample)
+        self.follow(bank, name, voice.unwrap_or(name), e, sample)
     }
     /// A followed voice is at `at`, or where it had got to, from `sample` on.
     pub fn moved(&mut self, voice: &str, at: Option<[f32; 3]>, velocity: [f32; 3], sample: u64) {
-        for s in self.sources.iter_mut().filter(|s| s.voice == voice) {
-            s.at = at.map_or(s.at + s.velocity * (sample.saturating_sub(s.epoch) as f32 / HZ), Vec3::from);
-            s.velocity = velocity.into();
-            s.epoch = sample;
+        for s in self.sources.iter_mut().filter(|s| s.name == voice && !s.replaced) {
+            s.shift(at.map(Vec3::from), velocity.into(), sample)
         }
     }
     /// A followed voice was stopped at `sample`. Its release is still heard.
     pub fn halt(&mut self, voice: &str, sample: u64) {
-        for s in self.sources.iter_mut().filter(|s| s.voice == voice) {
-            s.end = s.end.min(sample.saturating_add(u64::from(RATE)))
+        for s in self.sources.iter_mut().filter(|s| s.name == voice && !s.replaced) {
+            s.halt(sample)
         }
     }
     /// Take the rows measured since the last call and forget the voices

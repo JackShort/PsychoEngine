@@ -1094,9 +1094,9 @@ export class Mixer {
   get occlusion(){return this.graphs?.stream?.wide?this.graphs.stream.config:null}
   // What that probe measured since the last update.
   acoustics(rows){
-    if(Array.isArray(rows))for(const {voice,obstruction} of rows){
-      const s=this.sustained.get(voice)
-      if(s)s.obstruction=obstruction
+    if(Array.isArray(rows)&&rows.length){
+      const measured=new Map(rows.map(r=>[r.voice,r.obstruction]))
+      for(const [instance,s] of this.sustained)s.obstruction=measured.get(s.event.voice??instance)??s.obstruction
     }
     if(this.running&&this.prefs.sound)this.graphs?.obstruct(rows)
   }

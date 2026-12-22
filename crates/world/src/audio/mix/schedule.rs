@@ -181,10 +181,7 @@ pub(super) fn schedule(
         entry.push((when(row.sample, row.tick)?, row.row()?, row.diffraction));
     }
     for rows in measured.values_mut() {
-        rows.sort_by_key(|r| r.0);
-        if rows.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err("mix.acoustics repeats a sample for one voice".into());
-        }
+        rows.sort_by_key(|r| r.0)
     }
     let mut pending = vec![];
     if request.loops {

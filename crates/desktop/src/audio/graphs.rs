@@ -169,8 +169,9 @@ pub struct Graphs {
     ids: VecDeque<String>,
     last_send: Option<f64>,
     zone: Option<String>,
-    /// When each stream voice starts, to time the obstruction measured for it.
-    starts: VecDeque<(String, f64)>,
+    /// When each stream voice starts, to time the obstruction measured for
+    /// it, and whether it has a name of its own or goes by its instance.
+    starts: VecDeque<(String, f64, bool)>,
     /// The linked config when the stream places sounds in 3D.
     pub occlusion: Option<String>,
 }
@@ -408,7 +409,7 @@ impl Graphs {
         row.insert("sample".into(), json!((time * SOURCE_RATE).round() as u64));
         row.insert("cue".into(), json!(cue));
         // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
-        for key in ["instance", "gain", "pitch", "priority", "bus", "at", "range", "parameter", "value", "stop", "velocity", "spatial", "move"] {
+        for key in ["instance", "gain", "pitch", "priority", "bus", "at", "range", "parameter", "value", "stop", "velocity", "spatial", "move", "voice"] {
             if let Some(v) = event.get(key) {
                 row.insert(key.into(), v.clone());
             }
@@ -418,7 +419,10 @@ impl Graphs {
         }
         // What a probe measured before the start is heard from its first sample.
         let obstruction = cue.filter(|_| measured(&event["obstruction"])).map(|cue| {
-            json!({"sample":row["sample"],"instance":event["instance"].as_str().unwrap_or(cue),"obstruction":event["obstruction"]})
+            match event["voice"].as_str() {
+                Some(voice) => json!({"sample":row["sample"],"voice":voice,"obstruction":event["obstruction"]}),
+                None => json!({"sample":row["sample"],"instance":event["instance"].as_str().unwrap_or(cue),"obstruction":event["obstruction"]}),
+            }
         });
         if let Some(stream) = &mut e.stream {
             stream.queue(Value::Object(row));
@@ -518,12 +522,13 @@ impl Graphs {
                 event
             };
             self.submit(e, Some(cue), sent, t, elapsed.filter(|_| !placed));
-            if let Some(name) = &instance {
+            let named = event["voice"].as_str();
+            if let Some(name) = named.or(instance.as_deref()) {
                 if self.starts.len() >= 512 {
                     self.starts.pop_front();
                 }
-                self.starts.retain(|(k, _)| k != name);
-                self.starts.push_back((name.clone(), t));
+                self.starts.retain(|(k, ..)| k != name);
+                self.starts.push_back((name.into(), t, named.is_some()));
             }
             self.scheduled += 1;
             m.counters().scheduled += 1;
@@ -605,9 +610,10 @@ impl Graphs {
             let (Some(voice), Some(obstruction)) = (row["voice"].as_str(), Some(&row["obstruction"]).filter(|o| measured(o))) else {
                 continue;
             };
-            let start = self.starts.iter().find(|(k, _)| k == voice).map_or(0., |s| s.1);
+            let (start, named) = self.starts.iter().find(|(k, ..)| k == voice).map_or((0., true), |s| (s.1, s.2));
+            let target = if named { "voice" } else { "instance" };
             if let Some(stream) = &mut e.stream {
-                stream.queue(json!({"sample":(now.max(start)*SOURCE_RATE).round() as u64,"instance":voice,"obstruction":obstruction}));
+                stream.queue(json!({"sample":(now.max(start)*SOURCE_RATE).round() as u64,target:voice,"obstruction":obstruction}));
             }
         }
     }

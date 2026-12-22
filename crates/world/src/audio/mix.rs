@@ -276,7 +276,70 @@ impl Trigger {
             obstruction: None,
             diffraction: None,
             elapsed: None,
+            voice: None,
         }))
+    }
+}
+
+/// Every start of each continuous sound in one request. A name can start
+/// again while the release of its last start still sounds, so a start is
+/// told apart by its place among the starts of that name in time order.
+pub(in crate::audio) struct Starts {
+    numbers: BTreeMap<usize, (String, u32)>,
+    samples: BTreeMap<String, Vec<u64>>,
+}
+impl Starts {
+    pub fn new(bank: &Bank, request: &Request) -> Result<Self> {
+        let mut order = vec![];
+        for (i, e) in request.events.iter().enumerate() {
+            if e.moved.is_none() && e.stop.is_none() && e.parameter.is_none() && bank.is_continuous(&e.cue) {
+                let sample = when(e.sample, e.tick)?.saturating_add(u64::from(e.offset_samples));
+                order.push((sample, i, e.instance.as_ref().unwrap_or(&e.cue)))
+            }
+        }
+        order.sort_by_key(|row| row.0);
+        let mut starts = Self { numbers: BTreeMap::new(), samples: BTreeMap::new() };
+        for (sample, i, name) in order {
+            let list = starts.samples.entry(name.clone()).or_default();
+            starts.numbers.insert(i, (name.clone(), list.len() as u32));
+            list.push(sample)
+        }
+        Ok(starts)
+    }
+    /// Which start of its name event `i` is, when it starts a continuous sound.
+    pub fn number(&self, i: usize) -> Option<u32> {
+        self.numbers.get(&i).map(|n| n.1)
+    }
+    pub fn repeats(&self, name: &str) -> bool {
+        self.samples.get(name).is_some_and(|s| s.len() > 1)
+    }
+    fn tag(&self, name: &str, number: u32) -> Option<String> {
+        self.repeats(name).then(|| format!("{name}#{number}"))
+    }
+    /// The stream's own name for the start that event `i` makes.
+    fn voice(&self, i: usize) -> Option<String> {
+        self.numbers.get(&i).and_then(|(name, n)| self.tag(name, *n))
+    }
+    /// The start each row measures, refusing two rows of one start at once.
+    fn rows(&self, rows: &[Acoustic]) -> Result<Vec<Option<String>>> {
+        let mut seen = BTreeSet::new();
+        let mut names = vec![];
+        for row in rows {
+            let sample = when(row.sample, row.tick)?;
+            let list = self.samples.get(&row.voice).map(Vec::as_slice).unwrap_or(&[]);
+            let start = match row.start {
+                Some(n) if n as usize >= list.len() => {
+                    return Err(format!("mix.acoustics names start {n} of {}, which starts {} times", row.voice, list.len()));
+                }
+                Some(n) => Some(n),
+                None => list.partition_point(|s| *s <= sample).checked_sub(1).map(|n| n as u32),
+            };
+            if !seen.insert((row.voice.as_str(), start, sample)) {
+                return Err("mix.acoustics repeats a sample for one voice".into());
+            }
+            names.push(start.and_then(|n| self.tag(&row.voice, n)))
+        }
+        Ok(names)
     }
 }
 pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
@@ -306,8 +369,11 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     let mut live = vec![];
     let mut finite = request.clone();
     finite.events.clear();
-    for row in &request.events {
-        if let Some(command) = row.stream_event(bank)? {
+    let starts = Starts::new(bank, request)?;
+    let measured = starts.rows(&request.acoustics)?;
+    for (i, row) in request.events.iter().enumerate() {
+        if let Some(mut command) = row.stream_event(bank)? {
+            command.voice = starts.voice(i);
             if command.sample >= stop.into() {
                 return Err("continuous command starts beyond mix range".into());
             }
@@ -318,11 +384,12 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     }
     let (mut jobs, drops) = schedule(bank, &finite, stop, scene.as_ref(), &keys)?;
     // Rows that name no finite voice belong to a continuous instance.
-    for row in &request.acoustics {
+    for (row, voice) in request.acoustics.iter().zip(measured) {
         if bank.has_streams() && !jobs.iter().any(|j| j.voice.id == row.voice) {
             live.push(StreamEvent {
                 sample: when(row.sample, row.tick)?,
-                instance: Some(row.voice.clone()),
+                instance: voice.is_none().then(|| row.voice.clone()),
+                voice,
                 obstruction: Some(row.row()?),
                 diffraction: row.diffraction,
                 ..Default::default()

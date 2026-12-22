@@ -59,8 +59,8 @@ impl Lane {
     }
 }
 
-/// Name each positional clip that soundtrack() sends to the stream (its
-/// `voice`) and return the rows `{voice, sample, obstruction}` with a report.
+/// Name each positional sound that soundtrack() starts in the stream (its
+/// `voice`), so one that restarts is told apart from its release, and return the rows `{voice, sample, obstruction}` with a report.
 /// Nothing when the bank has no spatial block or occlusion is disabled.
 pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], windows: &[(&Shot, u32, u32)], eyes: &[DVec3])
     -> Result<Option<(Vec<Value>, Value)>> {
@@ -79,10 +79,9 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
         }
         let (Ok(trigger), Some(sample)) = (serde_json::from_value::<Trigger>(Value::Object(packet)),
             e["sample"].as_u64()) else { continue };
-        let clip = trigger.at.is_some() && trigger.moved.is_none() && trigger.stop.is_none()
-            && trigger.parameter.is_none() && bank.bindings.contains_key(&trigger.cue)
-            && !bank.is_continuous(&trigger.cue);
-        let voice = clip.then(|| format!("film.v{}", starts.len()));
+        let placed = trigger.at.is_some() && trigger.moved.is_none() && trigger.stop.is_none()
+            && trigger.parameter.is_none() && bank.bindings.contains_key(&trigger.cue);
+        let voice = placed.then(|| format!("film.v{}", starts.len()));
         if let Some(name) = &voice {
             e["voice"] = json!(name);
             starts.insert(name.clone(), sample);
@@ -157,7 +156,7 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
 }
 
 /// Each voice's rows in time order. Windows follow one another, so no two of
-/// them measure a voice at the same sample. A clip begins with its first
+/// them measure a voice at the same sample. A sound begins with its first
 /// measurement, as offline and live. The stream interpolates between rows,
 /// so a row inside a run of equal values changes nothing and is left out.
 fn thin(rows: Vec<Acoustic>, starts: &BTreeMap<String, u64>) -> Vec<Value> {
@@ -187,7 +186,7 @@ fn thin(rows: Vec<Acoustic>, starts: &BTreeMap<String, u64>) -> Vec<Value> {
 mod tests {
     use super::*;
     fn row(voice: &str, sample: u64, transmission: f32) -> Acoustic {
-        Acoustic { voice: voice.into(), sample: Some(sample), tick: None, transmission, lowpass: 900.,
+        Acoustic { voice: voice.into(), start: None, sample: Some(sample), tick: None, transmission, lowpass: 900.,
             portal_transmission: 1., portal_lowpass: 20000., diffraction: None }
     }
     #[test]

@@ -42,11 +42,15 @@ pub struct StreamEvent {
     /// Instance to move to `at` with `velocity`.
     #[serde(rename = "move", skip_serializing_if = "Option::is_none")]
     pub moved: Option<String>,
-    /// Measured transmission and corner of the direct path of `instance`,
-    /// then of its path through a portal.
+    /// A name for this one start, which an obstruction can then address. An
+    /// instance that starts again shares its name with its own release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Measured transmission and corner of the direct path of `voice`, or of
+    /// the latest start of `instance`, then of its path through a portal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub obstruction: Option<[f32; 4]>,
-    /// Optional diffracted path around a blocking obstacle edge for `instance`.
+    /// Optional diffracted path around a blocking obstacle edge for that voice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffraction: Option<DiffractionPath>,
     /// Samples ago that a continuous start or parameter change happened, for
@@ -77,6 +81,7 @@ struct Start {
     binding: Binding,
     plan: Arc<Plan>,
     instance: String,
+    voice: Option<String>,
     at: Option<[f32; 3]>,
     velocity: Vec3,
     /// The baked clip of a finite cue, played once through the 3D renderer.
@@ -102,13 +107,19 @@ struct Shot {
     moving: Option<Reader>,
     travelled: f64,
 }
+enum Target {
+    /// One start, by its own name.
+    Voice(String),
+    /// The latest start of an instance.
+    Instance(String),
+}
 enum Command {
     Start(Start),
     Stop(String),
     Set(usize, f32, u64),
     Listener(Key),
     Move(String, Option<Vec3>, Vec3),
-    Obstruct(String, [f32; 4], Option<DiffractionPath>),
+    Obstruct(Target, [f32; 4], Option<DiffractionPath>),
 }
 /// The listener of the 3D renderer, gliding from one report to the next.
 #[derive(Clone, Copy)]
@@ -130,6 +141,9 @@ impl Glide {
 }
 struct Playing {
     start: Start,
+    /// Its instance has started again. Only the release is left to hear, and
+    /// moves and stops go to the new start.
+    replaced: bool,
     dsp: Option<dsp::VoiceDsp>,
     shot: Option<Shot>,
     since: u64,
@@ -251,6 +265,9 @@ impl Stream {
             || e.instance.is_some()
             || e.at.is_some()
             || e.range.is_some();
+        if e.voice.as_ref().is_some_and(|v| v.is_empty() || v.len() > 128 || (e.cue.is_none() && e.obstruction.is_none())) {
+            return Err("voice names a start or the start an obstruction belongs to, in 1–128 bytes".into());
+        }
         let point = |p: [f32; 3], limit: f32| p.iter().all(|v| v.abs() <= limit);
         if e.velocity.is_some_and(|v| !point(v, 1000.)) {
             return Err("velocity exceeds 1000 m/s".into());
@@ -288,11 +305,16 @@ impl Stream {
             if let Some(diff) = &e.diffraction {
                 diff.validate()?;
             }
-            return match &e.instance {
-                Some(id) if valid && !other && e.listener.is_none() && e.at.is_none() => {
-                    Ok(Command::Obstruct(id.clone(), row, e.diffraction))
+            let target = match (&e.voice, &e.instance) {
+                (Some(id), None) => Some(Target::Voice(id.clone())),
+                (None, Some(id)) => Some(Target::Instance(id.clone())),
+                _ => None,
+            };
+            return match target {
+                Some(target) if valid && !other && e.listener.is_none() && e.at.is_none() => {
+                    Ok(Command::Obstruct(target, row, e.diffraction))
                 }
-                _ => Err("obstruction takes an instance and [transmission 0–1, lowpass Hz, portal transmission, portal lowpass]".into()),
+                _ => Err("obstruction takes a voice or an instance and [transmission 0–1, lowpass Hz, portal transmission, portal lowpass]".into()),
             };
         }
         if e.diffraction.is_some() {
@@ -365,6 +387,7 @@ impl Stream {
                     binding,
                     plan: plan.clone(),
                     instance: instance.clone(),
+                    voice: e.voice.clone(),
                     at: e.at,
                     velocity: e.velocity.unwrap_or_default().into(),
                     clip,
@@ -457,10 +480,15 @@ impl Stream {
         let mut count = 1;
         let (mut work, mut delay) = start.load();
         let mut remove = vec![false; self.voices.len()];
-        for (i, v) in self.voices.iter().enumerate() {
+        for (i, v) in self.voices.iter_mut().enumerate() {
             if v.start.instance == start.instance {
-                remove[i] = true;
-                continue;
+                // A stopped sound rings out beside its successor. One that
+                // was never stopped makes way for it.
+                if v.release.is_none() {
+                    remove[i] = true;
+                    continue;
+                }
+                v.replaced = true;
             }
             let (cost, memory) = v.start.load();
             work += cost;
@@ -469,6 +497,18 @@ impl Stream {
         }
         let mut steals = 0;
         while count > self.limit || work > MAX_STREAM_COST || delay > DELAY_LIMIT {
+            // Releases that lost their name never keep another sound out.
+            let spent = (self.voices.iter().enumerate())
+                .filter(|(i, v)| !remove[*i] && v.replaced)
+                .min_by_key(|(_, v)| v.release);
+            if let Some((i, v)) = spent {
+                remove[i] = true;
+                let (cost, memory) = v.start.load();
+                work -= cost;
+                delay -= memory;
+                count -= 1;
+                continue;
+            }
             let Some((i, v)) = self
                 .voices
                 .iter()
@@ -530,6 +570,7 @@ impl Stream {
             moved: self.cursor,
             spatial,
             start,
+            replaced: false,
             dsp,
             since: self.cursor,
             release: None,
@@ -592,17 +633,21 @@ impl Stream {
                 Command::Move(instance, at, velocity) => {
                     let now = self.cursor;
                     for v in &mut self.voices {
-                        if v.start.instance == instance && v.start.at.is_some() {
+                        if v.start.instance == instance && !v.replaced && v.start.at.is_some() {
                             v.origin = at.unwrap_or_else(|| v.place(now));
                             v.start.velocity = velocity;
                             v.moved = now;
                         }
                     }
                 }
-                Command::Obstruct(instance, row, diff) => {
+                Command::Obstruct(target, row, diff) => {
                     let now = self.cursor;
                     for v in &mut self.voices {
-                        if v.start.instance == instance
+                        let meant = match &target {
+                            Target::Voice(id) => v.start.voice.as_ref() == Some(id),
+                            Target::Instance(id) => v.start.instance == *id && !v.replaced,
+                        };
+                        if meant
                             && let Some(r) = &mut v.spatial
                         {
                             r.obstruct(now, row);
@@ -811,6 +856,7 @@ impl Stream {
             "start":v.since,"age":self.cursor-v.since,"stop":v.release,"cost":v.start.load().0
         });
         if v.shot.is_some(){row["once"]=json!(true)}
+        if let Some(name)=&v.start.voice{row["voice"]=json!(name)}
         if let Some(r)=&v.spatial{row["obstruction"]=json!(r.heard())}
         if let Some(readers)=v.dsp.as_ref().and_then(|d|d.readers(&v.start.plan)){row["readers"]=readers}
         row}).collect::<Vec<_>>();
@@ -953,5 +999,37 @@ mod tests {
         let expected: Vec<String> = (0..37).map(|i| format!("v{i}")).chain(["v39", "v37", "new"].map(String::from)).collect();
         assert_eq!(names, expected);
         assert_eq!((report["stolen"].as_u64(), report["dropped"].as_u64()), (Some(1), Some(0)));
+    }
+    #[test]
+    fn a_restart_keeps_the_release_but_never_at_the_cost_of_a_voice() {
+        let bank = Bank::compile(&json!({
+         "graphs":{"tone":{"continuous":true,"fade":0.5,"nodes":[{"id":"osc","type":"oscillator","hz":150}]}},
+         "graphMix":{"voices":3}
+        }))
+        .unwrap();
+        let mut s = Stream::new(&bank);
+        let mut rows = vec![json!({"sample":0,"cue":"tone","instance":"bed","priority":2})];
+        for i in 0..4 {
+            rows.push(json!({"sample":100 * i,"cue":"tone","instance":"gun","priority":1}));
+            rows.push(json!({"sample":100 * i + 50,"stop":"gun"}));
+        }
+        s.schedule(&events(json!(rows))).unwrap();
+        s.render(320, false).unwrap();
+        let heard = |s: &Stream| s.report()["active"].as_array().unwrap().iter()
+            .map(|v| (v["instance"].as_str().unwrap().to_string(), v["start"].as_u64().unwrap())).collect::<Vec<_>>();
+        // The oldest release yields first and nothing counts as stolen.
+        assert_eq!(heard(&s), [("bed".into(), 0), ("gun".into(), 200), ("gun".into(), 300)]);
+        // Even a quieter sound takes the place of a release that lost its name.
+        s.schedule(&events(json!([{"sample":320,"cue":"tone","instance":"low","priority":0}]))).unwrap();
+        s.render(1, false).unwrap();
+        assert_eq!(heard(&s), [("bed".into(), 0), ("gun".into(), 300), ("low".into(), 320)]);
+        assert_eq!((s.report()["stolen"].as_u64(), s.report()["dropped"].as_u64()), (Some(0), Some(0)));
+        // A sound that was never stopped is replaced, as before.
+        s.schedule(&events(json!([{"sample":321,"cue":"tone","instance":"bed","priority":2}]))).unwrap();
+        s.render(1, false).unwrap();
+        assert_eq!(heard(&s), [("gun".into(), 300), ("low".into(), 320), ("bed".into(), 321)]);
+        for bad in [json!([{"sample":400,"stop":"bed","voice":"x"}]), json!([{"sample":400,"voice":"x","instance":"bed","obstruction":[1,900,1,900]}])] {
+            assert!(s.schedule(&events(bad)).is_err());
+        }
     }
 }

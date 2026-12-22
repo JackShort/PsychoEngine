@@ -134,8 +134,8 @@ export class Occlusion{
     this.lastCue=new Map()
   }
   // Name each positional sound in this batch of game events (`event.voice`,
-  // which the mixer gives the stream as its instance), then measure the
-  // voices still playing from the listener's eye. `clock` is the tick the
+  // which the mixer passes on to the stream), so a sound that restarts is
+  // told apart from its own release. Then measure the voices still playing from the listener's eye. `clock` is the tick the
   // events are timed by, the game's own tick when omitted. Returns the rows
   // for `Mixer.events`, or nothing when occlusion is off.
   measure(game,eye,events,clock){
@@ -291,12 +291,12 @@ class Continuous{
     this.queue({sample:Math.max(at,Math.round(time*RATE)),listener})
   }
   submit(cue,e,time,elapsed){
-    const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move}=e
+    const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move,voice}=e
     // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
     const sample=Math.round(time*RATE)
-    const start={sample,cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move,elapsed}
+    const start={sample,cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move,elapsed,voice}
     // What a probe measured before the start is heard from its first sample.
-    if(cue!=null&&valid(e.obstruction))this.queue(start,{sample,instance:instance??cue,obstruction:e.obstruction})
+    if(cue!=null&&valid(e.obstruction))this.queue(start,{sample,...voice!=null?{voice}:{instance:instance??cue},obstruction:e.obstruction})
     else this.queue(start)
   }
   async bake(ctx){
@@ -346,7 +346,8 @@ class Continuous{
 class Sources{
   constructor(mixer,bank,milliseconds,spatial,module){
     if(bank.plan.graphs.some(g=>g.continuous)||bank.plan.graphMix.spatial)this.stream=new Continuous(mixer,bank,module)
-    // When each stream voice starts, to time the obstruction measured for it.
+    // When each stream voice starts, to time the obstruction measured for it,
+    // and whether it has a name of its own or goes by its instance.
     this.starts=new Map()
     this.m=mixer
     this.spatial=spatial
@@ -494,10 +495,11 @@ class Sources{
       const t=this.time(event,m.ctx.currentTime,when)
       const instance=placed?event.voice:event.instance??cue
       this.stream.submit(cue,placed?{...event,instance}:event,t,placed?undefined:elapsed)
-      if(instance!=null){
+      const voice=event.voice??instance
+      if(voice!=null){
         if(this.starts.size>=512)this.starts.delete(this.starts.keys().next().value)
-        this.starts.delete(instance)
-        this.starts.set(instance,t)
+        this.starts.delete(voice)
+        this.starts.set(voice,{time:t,named:event.voice!=null})
       }
       this.scheduled++
       m.scheduled++
@@ -563,7 +565,8 @@ class Sources{
     const now=this.m.ctx.currentTime+.012
     for(const {voice,obstruction} of rows){
       if(typeof voice!=='string'||!valid(obstruction))continue
-      this.stream.queue({sample:Math.round(Math.max(now,this.starts.get(voice)??0)*RATE),instance:voice,obstruction})
+      const {time,named}=this.starts.get(voice)??{time:0,named:true}
+      this.stream.queue({sample:Math.round(Math.max(now,time)*RATE),[named?'voice':'instance']:voice,obstruction})
     }
   }
   // Start the stream again from what the game has going: `parameters` as

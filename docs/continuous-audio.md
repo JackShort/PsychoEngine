@@ -34,6 +34,8 @@ return {step(f) {
 
 A tick contains 800 samples. Within a tick `offsetSamples` ranges from 0 to 799. A parameter update at sample s takes the previous ramp's exact value at s. It reaches its new target after `round(smoothMs × 48)` samples. Zero smoothing takes effect at s. The default scale is one and the default bias is zero. The compiler verifies that the entire declared parameter interval maps to a legal input range. Commands address global parameters and named voice instances independently.
 
+A stopped instance fades over its graph's `fade`. Starting the same `instance` again during that release begins a new voice beside it. The release keeps its place and its occlusion, and later moves and stops go to the new start. Parameters are global, so both hear them. When voices run out, such a release is the first to go. Starting an instance that was not stopped replaces it at once.
+
 Lower-level `audio.render` accepts the same events with `sample`, or with `tick` and `offsetSamples`.
 
 ```json

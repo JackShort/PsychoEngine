@@ -825,6 +825,107 @@ fn live_probe_follows_started_moved_and_stopped_voices() {
     assert_eq!((probe.drain(201 * 800).len(), probe.following()), (0, 0));
 }
 
+/// A sound that starts again under its own name sounds as it would under a
+/// new one: the release stays where it was, with its own measurements, and
+/// the next move and stop reach the new start. A live host agrees with the
+/// offline mix.
+#[test]
+fn a_restarted_sound_keeps_its_release_and_takes_the_next_controls() {
+    let terrain = void();
+    let mut worlds = [Physics::default(), Physics::default(), Physics::default()];
+    wall(&mut worlds[1], "west", [-3., 1., 0.], [0.2, 3., 3.], 1);
+    wall(&mut worlds[2], "east", [3., 1., 0.], [0.2, 3., 3.], 1);
+    // Walls come and go while releases sound.
+    let scene = |tick: u64| &worlds[(tick / 4 % 3) as usize];
+    let eye = [0., 1., 0.];
+    for fade in [0.005, 1.] {
+        let mut bank = Bank::compile(&json!({
+            "graphs":{"hum":{"continuous":true,"fade":fade,"gain":0.4,"nodes":[{"id":"n","type":"noise","seed":5}]}},
+            "graphMix":{"voices":16,"spatial":{"distance":{"min":1,"max":50}}}
+        })).unwrap();
+        for gap in [1, 3, 59, 60, 61] {
+            let events = |same: bool| {
+                let (mut rows, mut tick) = (vec![], 1);
+                for i in 0..4 {
+                    let name = if same { "a".to_string() } else { format!("a{i}") };
+                    let x = if i % 2 == 0 { -6. } else { 6. };
+                    rows.push(json!({"tick":tick,"offsetSamples":7 * i,"cue":"hum","instance":name,"at":[x,1,0]}));
+                    rows.push(json!({"tick":tick + 2,"move":name,"at":[x,1,2],"velocity":[0,0,-3]}));
+                    rows.push(json!({"tick":tick + 4,"offsetSamples":100,"stop":name}));
+                    tick += 4 + gap;
+                }
+                Value::Array(rows)
+            };
+            let samples = 800 * (4 * (4 + gap) + 62);
+            let offline = |bank: &mut Bank, same: bool| {
+                let mut r = request(json!({"samples":samples,"events":events(same),
+                    "listeners":[{"tick":0,"eye":eye,"target":[0,1,-1]}]}));
+                let mut probe = Probe::new(bank, &r).unwrap().unwrap();
+                for tick in 0..u64::from(samples / TICK) {
+                    probe.tick(tick * u64::from(TICK), eye, scene(tick), &terrain).unwrap()
+                }
+                probe.finish(&mut r);
+                (render(bank, &r).unwrap(), r)
+            };
+            let (one, measured) = offline(&mut bank, true);
+            let (apart, _) = offline(&mut bank, false);
+            assert!(one.report.rms > 0.005);
+            assert_eq!(one.report.digest, apart.report.digest, "fade {fade}, gap {gap}");
+            let stream = one.report.continuous.as_ref().unwrap();
+            assert_eq!((&stream["starts"], &stream["stops"]), (&json!(4), &json!(4)));
+            assert!(measured.acoustics.iter().any(|r| r.start == Some(0) && r.transmission < 1.));
+
+            // A game that plays the same packets, one tick at a time.
+            let mut probe = Probe::live(&bank).unwrap();
+            let mut live = Stream::new(&bank);
+            live.schedule(&serde_json::from_value::<Vec<_>>(json!([{"sample":0,"listener":{"eye":eye,"target":[0,1,-1]}}])).unwrap()).unwrap();
+            let mut heard = vec![];
+            let packets: Vec<Trigger> = serde_json::from_value(events(true)).unwrap();
+            for tick in 0..u64::from(samples / TICK) {
+                let now = tick * u64::from(TICK);
+                let mut rows = vec![];
+                for (i, e) in packets.iter().enumerate().filter(|(_, e)| e.tick == Some(tick as u32)) {
+                    let mut row = e.stream_event(&bank).unwrap().unwrap();
+                    let name = format!("v{i}");
+                    probe.observe(&bank, e.at.filter(|_| e.moved.is_none()).map(|_| name.as_str()), e, row.sample);
+                    if row.cue.is_some() {
+                        row.voice = Some(name)
+                    }
+                    rows.push(row)
+                }
+                probe.tick(now, eye, scene(tick), &terrain).unwrap();
+                rows.extend(probe.drain(now).into_iter().map(|r| StreamEvent {
+                    sample: r.sample.unwrap(),
+                    obstruction: Some(r.row().unwrap()),
+                    voice: Some(r.voice),
+                    ..Default::default()
+                }));
+                live.schedule(&rows).unwrap();
+                heard.extend(live.render(TICK as usize, false).unwrap())
+            }
+            let worst = one.interleaved().iter().zip(&heard).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+            assert!(worst < 1e-6, "fade {fade}, gap {gap}: {worst}");
+        }
+    }
+
+    // One start still takes one row per sample, however the row names it.
+    let mut bank = tone_bank(json!({}));
+    let mut r = request(json!({"samples":4800,"events":[
+        {"tick":0,"cue":"hum","at":[-6,1,0]},{"tick":1,"stop":"hum"},{"tick":2,"cue":"hum","at":[6,1,0]}]}));
+    let mut mix = |rows: Value| {
+        r.acoustics = serde_json::from_value(rows).unwrap();
+        render(&mut bank, &r).map(|_| ())
+    };
+    mix(json!([{"voice":"hum","start":0,"tick":2},{"voice":"hum","start":1,"tick":2}])).unwrap();
+    mix(json!([{"voice":"hum","start":0,"tick":2},{"voice":"hum","tick":2}])).unwrap();
+    for rows in [json!([{"voice":"hum","tick":2},{"voice":"hum","tick":2}]),
+        json!([{"voice":"hum","start":1,"tick":2},{"voice":"hum","sample":1600}]),
+        json!([{"voice":"hum","start":0,"tick":2},{"voice":"hum","start":0,"tick":2}])] {
+        assert_eq!(mix(rows).unwrap_err(), "mix.acoustics repeats a sample for one voice");
+    }
+    assert!(mix(json!([{"voice":"hum","start":2,"tick":2}])).unwrap_err().contains("starts 2 times"));
+}
+
 #[test]
 fn multi_hop_portal_legs_measure_intermediate_obstacles() {
     use glam::vec3;
