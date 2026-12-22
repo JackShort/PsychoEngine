@@ -298,7 +298,7 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 ## Limits and what was checked
 
 - Run and checked on macOS on Apple silicon with Metal: window, rendering, keyboard, mouse, a scripted controller, sound through the real device, saves, icons, the application bundle and the parity test above. A physical controller was not connected. Its events come through `gilrs` and the same mapping the scripted controller exercises.
-- Windows: the player builds and links for `x86_64-pc-windows-gnu` from a Mac through [the cross-build](cross-build.md). It imports only system DLLs. It has not run.
+- Windows 11 with an RTX 4090 Laptop GPU: an MSVC build ran the same checks on Vulkan: `tests/e2e/desktop_player.py --browser`, with its window, scripted input, saves, icons, sound and parity. A physical controller, HDR and exclusive fullscreen were not checked. The first start of each exported game compiles its shaders, which took about 20 seconds there. Windows can call the window unresponsive meanwhile. Later starts took about a second. The player that [the cross-build](cross-build.md) makes on a Mac has not run.
 - Linux: the player type-checks for `x86_64-unknown-linux-musl` with the ALSA and udev lookups stubbed. It has not been linked or run. A Linux build needs glibc and the ALSA and udev development packages.
 - [Windows and Linux checks](platform-checks.md) lists how the player should choose its backend, surfaces and formats there, and what a person must check on each.
 - An export is for one platform. There is no cross-platform `export.native`, no code signing and no installer. The application bundle is macOS only.

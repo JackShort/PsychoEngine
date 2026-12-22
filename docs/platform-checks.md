@@ -2,7 +2,29 @@
 
 Everything this week ran only on a Mac (Apple M3 Max, Metal) and in Chromium's WebGPU on that Mac. This page records what was done for Windows and Linux from that Mac, and what a person must check on a real machine.
 
-**"Compiles" and "ran" are different claims.** "Type-checks" means the Rust compiler accepted the code for the target. "Built and linked" means it also produced an executable with every symbol resolved. Neither starts a window, a GPU driver, an audio device or a controller. The engine and player have not run on Windows or Linux.
+**"Compiles" and "ran" are different claims.** "Type-checks" means the Rust compiler accepted the code for the target. "Built and linked" means it also produced an executable with every symbol resolved. Neither starts a window, a GPU driver, an audio device or a controller. The cross-built binaries have not run, and nothing has run on Linux. An MSVC build has run on one Windows PC, described next.
+
+## Results from a Windows PC
+
+Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, on 2026-12-21. The engine, the web player and the desktop player were built there with `scripts/build.sh` and `scripts/native.sh`.
+
+| Check | Result |
+| --- | --- |
+| Workspace Rust tests | Passed. |
+| `tests/e2e/reference.py`, `agent.py --socket --browser`, `sdk.py --native`, Echo with `--browser` | Passed. |
+| `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
+| Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
+| Direct3D 12 with `dxcompiler.dll` beside the player | Rendered correctly, with half precision and ray queries. |
+| Direct3D 12 without it | **Failed.** FXC refuses the probe shader: `error X3500: array reference cannot be used as an l-value` in `update_probes`. The menu had not opened after 85 seconds. |
+| Frame rate in a small scene | 60 frames per second on a 60 Hz display, with about 4.5 ms of GPU time. |
+
+**First start.** The NVIDIA driver compiles the shaders the first time each executable runs. The seven lighting pipelines took 32 of 36 seconds when built one after another. The player now builds them side by side, except on a Mac, which brought the first start from about 40 seconds to about 20. Windows can mark the window as not responding until it is done. Later starts took about a second. Chrome compiles the same shaders with its own compiler, and took about a minute the first time.
+
+**Stack.** Windows gives a program's main thread 1 MiB of stack, where a Mac gives 8 MiB. The player overflowed it before opening its menu. MSVC builds of the engine and player now ask for 8 MiB. The stack size of the binaries cross-built with Zig has not been checked.
+
+**Background work.** A Windows child process inherits its parent's output pipe. A program that captured the output of `build.create` therefore waited until the build ended. The engine now keeps its output from its workers, and `crates/engine/tests/background_job.rs` checks it. Live sessions (`pe play`, `runtime.open`) gave Chrome 30 seconds to show the first frame, which the shader compile above exceeds. They now allow 150.
+
+Not checked: HDR, a physical controller, exclusive fullscreen, AMD and Intel GPUs, film, and `pe fork`.
 
 ## Results from the Mac
 
@@ -21,10 +43,10 @@ Two link fixes made the Windows player link. rustc passes a DLL's export list as
 
 ## How the player chooses on Windows and Linux
 
-Read from the code, not run:
+Read from the code. On Windows the backend, block compression and ray queries matched it:
 
-* **Backend.** The player enables Vulkan, Metal and Direct3D 12, with no OpenGL. wgpu lists Vulkan adapters first, and its sort by device type keeps that order. With both drivers installed, Windows gets Vulkan. Direct3D 12 is used only without a Vulkan driver or with `WGPU_BACKEND=dx12`. Linux without a Vulkan driver has no adapter, and the player cannot start.
-* **Direct3D 12 shaders.** wgpu looks for `dxcompiler.dll` and uses FXC without it. The export does not ship the DLL. FXC means shader model 5.1: no half precision and no ray queries. Its compile of the larger modules may be slow at start-up.
+* **Backend.** The player enables Vulkan, Metal and Direct3D 12, with no OpenGL. wgpu lists Vulkan adapters first, and its sort by device type keeps that order. With both drivers installed, Windows gets Vulkan. Direct3D 12 is used only without a Vulkan driver or with `WGPU_BACKEND=dx12`, which the native player reads. Linux without a Vulkan driver has no adapter, and the player cannot start.
+* **Direct3D 12 shaders.** wgpu looks for `dxcompiler.dll` and uses FXC without it. The export does not ship the DLL. FXC cannot compile the probe shader (see the results above), so Direct3D 12 needs the DLL.
 * **SDR surface.** `Bgra8Unorm`, or `Rgba8Unorm`, as on the Mac. The present pass encodes sRGB itself.
 * **HDR surface.** Direct3D 12 and most Vulkan drivers offer `Rgba16Float` only in linear extended sRGB (scRGB). There the player writes linear values. On Windows it scales them by the desktop's SDR white level over 80 nits, because scRGB 1.0 is 80 nits there. The report gives `colorSpace: "extended-srgb-linear"` and the scale as `surfaceWhite`. On this Mac the same path ran with `PSYCHOENGINE_HDR_ENCODING=linear` ([HDR output](hdr-output.md)).
 * **Display range and headroom.** wgpu reads them from DXGI on Windows, on both backends. On Linux it reports neither. So `auto` gives SDR there, and `hdr` assumes a headroom of 3.
