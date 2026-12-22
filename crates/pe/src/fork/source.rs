@@ -81,6 +81,7 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
         "plugins/destruction",
         "plugins/crowds",
         "sdk",
+        "assets/favicons/icon-512.png",
         "scripts",
         "tools/forks",
         "tools/live",
@@ -144,4 +145,36 @@ pub(super) fn changes(a: &Files, b: &Files) -> Vec<Value> {
         .filter(|k| a.get(*k) != b.get(*k))
         .map(|k| json!({"file":k,"before":a.get(k),"after":b.get(k)}))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fork_holds_every_file_the_engine_compiles_in() -> Result<()> {
+        let root = ::engine::project::canonical(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+        let files = engine(&root)?;
+        let mut included = 0;
+        for name in files.keys().filter(|n| n.starts_with("crates/") && n.ends_with(".rs")) {
+            let text = fs::read_to_string(path(&root, name)?)?;
+            for call in ["include_str!(\"", "include_bytes!(\""] {
+                for file in text.split(call).skip(1).filter_map(|rest| rest.split('"').next()) {
+                    let mut at: Vec<&str> = name.split('/').collect();
+                    at.pop();
+                    for part in file.split('/') {
+                        if part == ".." { at.pop(); } else { at.push(part); }
+                    }
+                    let file = at.join("/");
+                    // Strings that only mention a file are not compiled in.
+                    if root.join(&file).is_file() {
+                        ensure!(files.contains_key(&file), "{name} compiles in {file}, which a fork leaves out");
+                        included += 1;
+                    }
+                }
+            }
+        }
+        ensure!(included > 50, "found only {included} included files");
+        Ok(())
+    }
 }
