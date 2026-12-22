@@ -38,6 +38,9 @@ pub const MAX_INVOCATIONS: u64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_VERTICES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_PASSES: usize = 128;
 pub const MAX_RESOURCES: usize = 4096;
+/// `maxComputeWorkgroupStorageSize` that every WebGPU device offers. A graph
+/// cannot ask for more, so more would build here and fail on some players.
+pub const WORKGROUP_BYTES: u64 = 16384;
 pub const FRAME_BYTES: u64 = 400;
 pub const PARAMS_BYTES: u64 = crate::params::GPU_PARAMS_BYTES;
 
