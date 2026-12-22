@@ -214,7 +214,7 @@ def inspect(client, out, setup, data, pinned):
     assert .01 < tone["luma"] < .99 and tone["rmsContrast"] > .02
     single = client("view.diagnose", **pinned, isolate=False, tick=30, passes=["color"], overlays=[],
                     requestKey="earlier")
-    assert single["verdict"] == "pass" and single["frameStamp"]["tick"] == 30
+    assert single["verdict"] == "pass" and single["frameStamp"]["tick"] == 30, json.dumps(single)[:3000]
     compare = client("view.compare", left=single["captures"]["context-color"], right=captures["context-color"])
     assert not compare["conditionsMatch"] and "tick" in compare["mismatches"]
     reject(client, "view.diagnose", "horizon", **pinned, tick=43, requestKey="invalid-tick")

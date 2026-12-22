@@ -38,7 +38,8 @@ try{
    await route.continue()
  })
  await page.goto(host.url)
- await page.waitForFunction(()=>window.cuts.length>0||document.body.dataset.phase==='failure',null,{timeout:15000})
+ // A browser with an empty shader cache compiles the whole renderer first.
+ await page.waitForFunction(()=>window.cuts.length>0||document.body.dataset.phase==='failure',null,{timeout:150000})
  await page.screenshot({path:path.join(out,'worker-parent.png')})
  await page.waitForFunction(()=>window.cuts.some(c=>c.resident>0&&!c.misses)||document.body.dataset.phase==='failure',null,{timeout:12000}).catch(()=>{})
  await page.screenshot({path:path.join(out,'worker-final.png')})
