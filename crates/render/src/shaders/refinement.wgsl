@@ -153,8 +153,8 @@ fn is_sw_node(flags:u32,reason:u32)->bool{
   return (flags&SW_RASTER)!=0u&&(reason==1u||reason==3u);
 }
 @compute @workgroup_size(64)
-fn assess(@builtin(global_invocation_id) id:vec3u){
-  let i=id.x;
+fn assess(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=((wg.x+(wg.y*65535u))*64u)+lane;
   if i>=arrayLength(&nodes){return;}
   let node=nodes[i];
   let placement=placements[node.tree.y];
@@ -228,8 +228,8 @@ fn obscured(box:Box)->bool{
 }
 
 @compute @workgroup_size(64)
-fn test_depth(@builtin(global_invocation_id) id:vec3u){
-  let i=id.x;
+fn test_depth(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32){
+  let i=((wg.x+(wg.y*65535u))*64u)+lane;
   if i>=arrayLength(&nodes){return;}
   let node=nodes[i];
   let placement=placements[node.tree.y];

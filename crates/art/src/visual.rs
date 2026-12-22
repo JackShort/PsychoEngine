@@ -34,6 +34,12 @@ pub use soles::{SoleProbe, SoleSurface};
 pub use cook::compile;
 
 pub const MAX_PARTS: usize = 65_536;
+/// Expanded placed part / model count ceiling for desktop-native builds
+/// (`game.budgets.target = "native"`).
+pub const NATIVE_MAX_PARTS: usize = 262_144;
+pub const fn max_parts(native: bool) -> usize {
+    if native { NATIVE_MAX_PARTS } else { MAX_PARTS }
+}
 const MAGIC: u32 = u32::from_le_bytes(*b"VIZ3");
 const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ4");
 /// Streams written before vertices carried a tangent: 40-byte vertices,
@@ -137,7 +143,10 @@ impl Stream {
             out.extend_from_slice(bytemuck::cast_slice(&self.deltas));
         }
     }
-    pub fn read(mut bytes: &[u8]) -> Result<Self, String> {
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        Self::read_for(bytes, false)
+    }
+    pub fn read_for(mut bytes: &[u8], native: bool) -> Result<Self, String> {
         if bytes.is_empty() {
             return Ok(Self::default());
         }
@@ -177,13 +186,14 @@ impl Stream {
         } else {
             read(&mut bytes, h[1] as usize)?
         };
+        let morph_cap = max_morph_deltas(native);
         let stream = Self {
             vertices,
             indices: read(&mut bytes, h[2] as usize)?,
             keys: read(&mut bytes, h[3] as usize)?,
             deltas: if matches!(h[0], MORPH_MAGIC | LEGACY_MORPH_MAGIC) {
                 let count = read::<u32>(&mut bytes, 1)?[0] as usize;
-                if !(1..=MAX_MORPH_DELTAS).contains(&count) {
+                if !(1..=morph_cap).contains(&count) {
                     return Err("invalid morph delta count".into());
                 }
                 read(&mut bytes, count)?
@@ -194,13 +204,16 @@ impl Stream {
         if !bytes.is_empty() {
             return Err("trailing visual bytes".into());
         }
-        stream.validate()?;
+        stream.validate_for(native)?;
         Ok(stream)
     }
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for(false)
+    }
+    pub fn validate_for(&self, native: bool) -> Result<(), String> {
         if !addressable_geometry(self.vertices.len(), self.indices.len())
             || self.keys.len() > MAX_KEYS
-            || self.deltas.len() > MAX_MORPH_DELTAS
+            || self.deltas.len() > max_morph_deltas(native)
             || self.indices.len() % 3 != 0
             || self
                 .indices
@@ -243,8 +256,12 @@ impl Catalog {
         self.slots.is_empty() && self.models.is_empty() && self.hierarchy.is_empty()
     }
     pub fn validate(&self, stream: &Stream) -> Result<(), String> {
-        if self.slots.len() > MAX_PARTS
-            || self.models.len() > MAX_PARTS
+        self.validate_for(stream, false)
+    }
+    pub fn validate_for(&self, stream: &Stream, native: bool) -> Result<(), String> {
+        let part_cap = max_parts(native);
+        if self.slots.len() > part_cap
+            || self.models.len() > part_cap
             || self.slots.iter().any(|&i| i as usize >= self.models.len())
         {
             return Err("invalid visual model slot".into());
@@ -270,18 +287,18 @@ impl Catalog {
                     .filter(|&n| n <= stream.indices.len())
                     .ok_or_else(|| model.issue(part,"excess visual geometry in index range or support"))?;
             }
-            model.validate(stream)?;
+            model.validate_for(stream, native)?;
         }
         if indices != stream.indices.len() {
             return Err("missing visual geometry".into());
         }
         self.validate_addresses(stream)?;
         if deltas != stream.deltas.len()
-            || deltas.saturating_add(self.detail_deltas()) > MAX_MORPH_DELTAS
+            || deltas.saturating_add(self.detail_deltas()) > max_morph_deltas(native)
         {
             return Err("missing or excessive blend shape geometry".into());
         }
-        self.placement_counts().map(|_| ())
+        self.placement_counts_for(native).map(|_| ())
     }
 
     /// A placement identifies one model, not one draw per material section.
@@ -289,7 +306,11 @@ impl Catalog {
     /// GPU allocation additionally depends on the player's shadow passes and
     /// device limits. Check those before expanding any per-placement data.
     pub fn placement_counts(&self) -> Result<(usize, usize), String> {
-        if self.slots.len() > MAX_PARTS || self.models.len() > MAX_PARTS {
+        self.placement_counts_for(false)
+    }
+    pub fn placement_counts_for(&self, native: bool) -> Result<(usize, usize), String> {
+        let part_cap = max_parts(native);
+        if self.slots.len() > part_cap || self.models.len() > part_cap {
             return Err("invalid visual model slot".into());
         }
         let mut uses = vec![0u64; self.models.len()];
@@ -350,6 +371,9 @@ pub struct Model {
 }
 impl Model {
     pub fn validate_detail(&self, stream: &Stream) -> Result<(), String> {
+        self.validate_detail_for(stream, false)
+    }
+    pub fn validate_detail_for(&self, stream: &Stream, native: bool) -> Result<(), String> {
         if !self.mesh_id.is_empty() && self.detail_vertex_count as usize != stream.vertices.len() {
             return Err("visual detail vertex count mismatch".into());
         }
@@ -372,11 +396,12 @@ impl Model {
                 .checked_add(count as usize)
                 .filter(|&end| end <= stream.indices.len())
                 .ok_or_else(|| self.issue(part,"detail range overflow"))?;
-            piece.validate_morph(
+            piece.validate_morph_for(
                 stream,
                 true,
                 &stream.indices[start as usize..next],
                 &self.rig,
+                native,
             ).map_err(|error|self.issue(part,error))?;
             if let Some(span) = &piece.detail_morph {
                 if span.first as usize != deltas {
@@ -402,9 +427,12 @@ impl Model {
         Ok(())
     }
     pub fn validate(&self, stream: &Stream) -> Result<(), String> {
+        self.validate_for(stream, false)
+    }
+    pub fn validate_for(&self, stream: &Stream, native: bool) -> Result<(), String> {
         self.validate_address(stream)?;
         if self.pieces.is_empty()
-            || self.pieces.len() > MAX_PARTS
+            || self.pieces.len() > max_parts(native)
             || self
                 .correction
                 .as_ref()
@@ -433,11 +461,12 @@ impl Model {
         }
         for (part,piece) in self.pieces.iter().enumerate() {
             let end = self.checked_end(part,piece,stream.indices.len())?;
-            piece.validate_morph(
+            piece.validate_morph_for(
                 stream,
                 false,
                 &stream.indices[piece.first as usize..end],
                 &self.rig,
+                native,
             ).map_err(|error|self.issue(part,error))?;
             if self.detail.is_some() && piece.morph.is_some() != piece.detail_morph.is_some()
                 || self.detail.is_none() && piece.detail_morph.is_some()

@@ -221,6 +221,9 @@ impl Geometry{
     (page,buf)
  }
  pub fn decode(page:&Page,bytes:&[u8])->Result<Self,String>{
+    Self::decode_for(page,bytes,false)
+ }
+ pub fn decode_for(page:&Page,bytes:&[u8],native:bool)->Result<Self,String>{
     fn list<T:Pod>(input:&mut &[u8],count:u32)->Result<Vec<T>,String>{
         let bytes=(count as usize).checked_mul(std::mem::size_of::<T>()).ok_or("range")?;
         let (data,rest)=input.split_at_checked(bytes).ok_or("truncated")?;
@@ -234,7 +237,7 @@ impl Geometry{
     let verts=list::<Vertex>(&mut cursor,header[2])?;
     let indices=list::<u32>(&mut cursor,header[3])?;
     let clusters=list::<Cluster>(&mut cursor,header[4])?;
-    let visuals=crate::visual::Stream::read(cursor)?;
+    let visuals=crate::visual::Stream::read_for(cursor,native)?;
     if visuals.vertices.len()!=page.visual_vertices as usize||visuals.indices.len()!=page.visual_indices as usize||indices.iter().any(|i|*i>=header[2])||clusters.iter().any(|c|
         !c.valid_range(page.id,header[3])||c.sphere.iter().any(|v|!v.is_finite()))||
         // A page with optional suffixes is packed in draw order. Check

@@ -40,13 +40,18 @@ pub struct Instances{
     committed_attr:Vec<crate::shadow_attribution::RawCasterSubmission>,
 }
 impl Instances{
-    pub fn new(d:&Device,groups:&[Prototype],forest:&[art::refinement::Group],output:usize)->Result<Self,String>{
+    pub fn new(d:&Device,groups:&[Prototype],forest:&[art::refinement::Group],output:usize,native:bool)->Result<Self,String>{
         let n=groups.iter().map(|g|g.instances.len()).sum::<usize>();
-        if n>50000||groups.len()>512||groups.iter().any(|g|g.instances.iter().any(|v|{
+        let (max_instances,max_groups)=if native{(200_000,2_048)}else{(50_000,512)};
+        if n>max_instances||groups.len()>max_groups||groups.iter().any(|g|g.instances.iter().any(|v|{
            let m=Mat4::from_cols_array(&v.matrix);
            !m.is_finite()||m.determinant().abs()<1e-10||v.color.iter().any(|x|!x.is_finite())
         })){return Err("invalid prototype placements".into())}
-        let buffer=empty(d,"prop instances",B::VERTEX|B::COPY_DST,(n*2+1)*std::mem::size_of::<Object>());
+        let buf_bytes=((n*2+1) as u64).saturating_mul(std::mem::size_of::<Object>() as u64);
+        if buf_bytes>d.limits().max_buffer_size{
+            return Err("prototype instance buffer exceeds adapter limit".into());
+        }
+        let buffer=empty(d,"prop instances",B::VERTEX|B::COPY_DST,buf_bytes as usize);
         let mut jobs=Jobs::default();
         let cluster_base=groups.iter().map(|g|{
             let group=forest.iter().position(|tree|tree.slot==g.id)?;
@@ -54,7 +59,7 @@ impl Instances{
             for v in &g.instances{jobs.add(group,v.tag);}
             Some(base)
         }).collect();
-        let cuts=Cuts::new(d,forest,&jobs,true,output)?;
+        let cuts=Cuts::new(d,forest,&jobs,true,output,native)?;
         Ok(Self{
             device:d.clone(),buffer,cuts,jobs,cluster_base,items:Vec::with_capacity(n*2+1),
             batches:vec![],shadows:vec![],

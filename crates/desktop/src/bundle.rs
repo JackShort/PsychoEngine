@@ -175,7 +175,9 @@ impl Reader {
                 format!("Could not load {name}")
             });
         };
-        if pin.bytes == 0 || pin.bytes > 64 * 1024 * 1024 {
+        // Desktop builds can carry much larger meshes and textures than the
+        // browser's 64 MiB transfer ceiling; bound local decompression at 1 GiB.
+        if pin.bytes == 0 || pin.bytes > 1024 * 1024 * 1024 {
             return Err(format!("Invalid transfer • {name}"));
         }
         let mut sidecar = path.into_os_string();

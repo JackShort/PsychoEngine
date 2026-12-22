@@ -268,7 +268,7 @@ impl Index {
         if page.bytes > MAX_BYTES {
             return Err("camera foundation exceeds 16 MiB".into());
         }
-        let data = Geometry::decode(page, bytes)?;
+        let data = Geometry::decode_for(page, bytes, true)?;
         let mut index = Self::default();
         for cluster in &data.clusters {
             let [first, _, key, _] = cluster.coarse;

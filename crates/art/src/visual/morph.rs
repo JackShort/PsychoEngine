@@ -3,6 +3,12 @@
 use super::*;
 
 pub const MAX_MORPH_DELTAS: usize = 4_194_304;
+/// Expanded morph delta ceiling for desktop-native (`game.budgets.target = "native"`)
+/// builds where GPU adapters exceed WebGPU's 128 MiB storage-binding baseline.
+pub const NATIVE_MAX_MORPH_DELTAS: usize = 16_777_216;
+pub const fn max_morph_deltas(native: bool) -> usize {
+    if native { NATIVE_MAX_MORPH_DELTAS } else { MAX_MORPH_DELTAS }
+}
 
 /// Three little-endian snorm16 pairs. The position range is per target
 /// and per LOD. A normal difference can span two unit lengths.
@@ -161,7 +167,11 @@ impl MorphSpan {
             ..self.clone()
         }
     }
+    #[cfg(test)]
     fn validate(&self, g: &Stream, indices: &[u32], targets: usize) -> Result<(), String> {
+        self.validate_for(g, indices, targets, false)
+    }
+    fn validate_for(&self, g: &Stream, indices: &[u32], targets: usize, native: bool) -> Result<(), String> {
         let end = self
             .vertex
             .checked_add(self.vertices)
@@ -179,7 +189,7 @@ impl MorphSpan {
                         .any(|(i, &b)| b as usize != i)))
             || self.vertices == 0
             || end as usize > g.vertices.len()
-            || self.count() > MAX_MORPH_DELTAS
+            || self.count() > max_morph_deltas(native)
             || (self.first as usize).saturating_add(self.count()) > g.deltas.len()
             || indices.iter().any(|&i| !(self.vertex..end).contains(&i))
             || self.scales.iter().any(|v| !(1e-20..=1e10).contains(v))
@@ -346,19 +356,20 @@ impl Piece {
         }
         (p, n.normalize_or(Vec3::Y))
     }
-    pub(super) fn validate_morph(
+    pub(super) fn validate_morph_for(
         &self,
         g: &Stream,
         high: bool,
         indices: &[u32],
         rig: &Rig,
+        native: bool,
     ) -> Result<(), String> {
         let targets = self
             .node
             .and_then(|n| rig.morphs.get(&n))
             .map_or(0, Vec::len);
         match self.targets(high) {
-            Some(span) => span.validate(g, indices, targets),
+            Some(span) => span.validate_for(g, indices, targets, native),
             None if targets == 0 => Ok(()),
             _ => Err("missing blend shape stream".into()),
         }

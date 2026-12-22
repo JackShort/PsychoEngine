@@ -30,9 +30,16 @@ pub(crate) struct Budget {
     canopies: Vec<(usize, Mesh)>,
     // At most one prototype can consume the dense-opacity pass.
     shared: Option<(usize, reuse::Shared)>,
+    max_vertices: usize,
+    max_indices: usize,
 }
 impl Default for Budget {
     fn default() -> Self {
+        Self::with_geometry_limits(crate::scene::MAX_VERTICES, crate::scene::MAX_INDICES)
+    }
+}
+impl Budget {
+    pub(crate) fn with_geometry_limits(max_vertices: usize, max_indices: usize) -> Self {
         Self {
             bytes: 52 * 1024,
             candidates: 6,
@@ -41,10 +48,10 @@ impl Default for Budget {
             additions: Vec::new(),
             canopies: Vec::new(),
             shared: None,
+            max_vertices,
+            max_indices,
         }
     }
-}
-impl Budget {
     /// Attach support to the just-emitted parent, once per shared prototype.
     #[cfg(test)]
     pub(crate) fn protect(&mut self, base: &mut Geometry, high: &Mesh, mask: &[u8]) {
@@ -101,6 +108,8 @@ impl Budget {
             &mut self.additions,
             &mut self.canopies,
             &mut self.shared,
+            self.max_vertices,
+            self.max_indices,
             |slot| {
                 let (map, mut branches) = read(slot)?;
                 branches.bytes = branches.bytes.min(branches::LIMIT.saturating_sub(occupied));
@@ -124,8 +133,8 @@ impl Budget {
         vertex_limit: usize,
         spare: usize,
     ) {
-        let max_v = vertex_limit.min(crate::scene::MAX_VERTICES);
-        let max_i = crate::scene::MAX_INDICES;
+        let max_v = vertex_limit.min(self.max_vertices);
+        let max_i = self.max_indices;
         if let Some(pending) = self.pending {
             pending.commit(base, groups, max_v, max_i);
         }
@@ -535,7 +544,9 @@ fn select(
 fn add(base: &mut Geometry, high: &Mesh, mask: &[u8], cap: usize) -> usize {
     extend(
         base, high, mask, cap, &mut None, &mut None, 0,
-        &mut Vec::new(), &mut Vec::new(), &mut None, |_| None,
+        &mut Vec::new(), &mut Vec::new(), &mut None,
+        crate::scene::MAX_VERTICES, crate::scene::MAX_INDICES,
+        |_| None,
     )
 }
 
@@ -551,6 +562,8 @@ fn extend(
     additions: &mut Vec<(usize, Mesh)>,
     canopies: &mut Vec<(usize, Mesh)>,
     shared: &mut Option<(usize, reuse::Shared)>,
+    max_vertices: usize,
+    max_indices: usize,
     read: impl FnOnce(u8) -> Option<(Vec<u8>, Branches)>,
 ) -> usize {
     let size_before = base.clusters.len();
@@ -594,8 +607,8 @@ fn extend(
     let room = (high.indices.len() - size) / 3;
     let mut selected = select(&patches, &mut demand, cap, room);
     let fits = |m: &Mesh| {
-        base.mesh.verts.len() + m.verts.len() <= crate::scene::MAX_VERTICES
-            && base.mesh.indices.len() + m.indices.len() <= crate::scene::MAX_INDICES
+        base.mesh.verts.len() + m.verts.len() <= max_vertices
+            && base.mesh.indices.len() + m.indices.len() <= max_indices
     };
     let mut extra = extract(high, &selected);
     let bytes = cost(&extra);
@@ -961,10 +974,7 @@ mod tests {
                 bytes: 0,
                 candidates: 1,
                 reserve: None,
-                pending: None,
-                additions: Vec::new(),
-                canopies: Vec::new(),
-                shared: None,
+                ..Budget::default()
             };
             budget.protect(&mut base, &high, &[41]);
             assert_eq!(base.clusters[0].support_indices(), 0);

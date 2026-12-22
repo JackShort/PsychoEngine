@@ -120,8 +120,9 @@ fn validate(a: &mut Value) -> Result<()> {
     if let Some(v)=a.get("delayPages"){
         let pages=v.as_array().context("delayPages expects positive detail page IDs")?;
         let mut seen=std::collections::BTreeSet::new();
-        ensure!(pages.len()<=1055&&pages.iter().all(|p|p.as_u64().is_some_and(|id|(1..1056).contains(&id)&&seen.insert(id))),
-                "delayPages requires distinct IDs from 1 to 1055. The foundation must stay resident");
+        let max_id=u64::from(art::refinement::NATIVE_MAX_PAGE_ID);
+        ensure!(pages.len()<max_id as usize&&pages.iter().all(|p|p.as_u64().is_some_and(|id|(1..max_id).contains(&id)&&seen.insert(id))),
+                "delayPages requires distinct IDs from 1 to {}. The foundation must stay resident", max_id - 1);
     }
     let w = a.int("width", 640)?;
     let h = a.int("height", 360)?;
@@ -320,7 +321,7 @@ mod tests {
             json!({"camera":{"clusterDepth":1}}),
             json!({"delayPages":[0]}),
             json!({"delayPages":[32,32]}),
-            json!({"delayPages":[1056]}),
+            json!({"delayPages":[art::refinement::NATIVE_MAX_PAGE_ID]}),
             json!({"camera":{"eye":[1,2,3],"target":[1,2,3]}}),
             json!({"camera":{"lights":[{"pos_radius":[0,0,0,0],"color_watts":[1,1,1,1]}]}}),
         ] {

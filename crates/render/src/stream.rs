@@ -13,10 +13,11 @@ pub(crate) fn fixed_signature(m:&Manifest,base:&[u8],visual_bytes:usize)->String
     world::fingerprint(&(m.version,geometry,pages,&m.prototypes,&m.prototype_hierarchy,&m.proxies,&m.lights,&m.labels))
 }
 
-pub(crate) fn check_manifest(manifest:&Manifest)->Result<(),String>{
+pub(crate) fn check_manifest(manifest:&Manifest,native:bool)->Result<(),String>{
+    let max_page_id=art::refinement::Limits::for_native(native).max_page_id;
     let mut ids=BTreeSet::new();
-    if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>1056
-      ||manifest.pages.iter().any(|p|p.id>=1056||!ids.insert(p.id)||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
+    if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>max_page_id as usize
+      ||manifest.pages.iter().any(|p|p.id>=max_page_id||!ids.insert(p.id)||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
       ||manifest.proxies.len()>2048||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
     Ok(())
 }
@@ -29,6 +30,7 @@ pub(crate) struct StaticShadowCluster{
 }
 
 pub struct Resources{
+ pub native:bool,
  pub fixed_signature:String,pub model_generation:u32,
  pub manifest:Manifest,pub visuals:Option<crate::visual::Visuals>,pub instances:crate::instances::Instances,
  /// Legacy scenery for the traced scene. Model parts keep theirs in `visuals`.
@@ -46,15 +48,16 @@ pub struct Resources{
 impl Resources{
  pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets)->Result<Self,String>{
     let compact=budgets.tier.compact();
-    check_manifest(&manifest)?;
-    let mut g=Geometry::decode(&manifest.pages[0],base)?;
+    let native=p.budgets().is_native();
+    check_manifest(&manifest,native)?;
+    let mut g=Geometry::decode_for(&manifest.pages[0],base,native)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
     let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets)?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
-    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,budgets.cut_indices)?;
+    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,budgets.cut_indices,native)?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
     let max_vertices=manifest.pages.iter().skip(1).try_fold(vertex_count,|s,t|s.checked_add(t.vertex_count as usize)).ok_or("vertex capacity")?;
     let max_indices=manifest.pages.iter().skip(1).try_fold(index_count,|s,t|s.checked_add(t.index_count as usize)).ok_or("index capacity")?;
@@ -62,6 +65,16 @@ impl Resources{
     let v_limit=geom.vertices.max(MAX_VERTICES);
     let i_limit=geom.indices.max(MAX_INDICES);
     if max_vertices>v_limit||max_indices>i_limit||g.clusters.len()>MAX_CLUSTERS{return Err("scene exceeds GPU buffer budget".into())}
+    let limits=d.limits();
+    let vertex_bytes=(max_vertices as u64).saturating_mul(VERTEX_BYTES as u64);
+    let index_bytes=(max_indices as u64).saturating_mul(4);
+    if vertex_bytes>limits.max_buffer_size||index_bytes>(limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size){
+        return Err(format!(
+            "scenery geometry ({:.1} MiB vertices, {:.1} MiB indices) exceeds adapter buffer limits ({:.1} MiB buffer, {:.1} MiB storage)",
+            vertex_bytes as f64 / 1_048_576., index_bytes as f64 / 1_048_576.,
+            limits.max_buffer_size as f64 / 1_048_576., limits.max_storage_buffer_binding_size as f64 / 1_048_576.
+        ))
+    }
     let fixed=empty(d,"resident scenery vertices",B::VERTEX|B::COPY_DST|B::COPY_SRC,max_vertices*VERTEX_BYTES);
     let source=empty(d,"source indices",B::STORAGE|B::COPY_DST|B::COPY_SRC|B::INDEX,max_indices*4);
     if vertex_count!=0{q.write_buffer(&fixed,0,bytemuck::cast_slice(&g.mesh.verts));}
@@ -98,7 +111,7 @@ impl Resources{
     let commands=empty(d,"indexed indirect commands and counters",B::STORAGE|B::INDIRECT|B::COPY_DST|B::COPY_SRC,48+16*g.clusters.len().max(1));
     let bytes=[&fixed,&source,&shadow,&clusters,&sorted,&commands,&instances.buffer].iter().map(|b|b.size()as usize).sum::<usize>()
         +instances.cuts.as_ref().map_or(0,|v|v.bytes);
-    Ok(Self{fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,shadow_clusters,sorted,commands,clusters,
+    Ok(Self{native,fixed_signature,model_generation:0,manifest,visuals,instances,scenery_trace,fixed,source,shadow,shadow_count,shadow_clusters,sorted,commands,clusters,
        ranges:g.clusters,resident:BTreeSet::from([0]),requests:vec![],released:vec![],vertex_count,index_count,bytes,pending:0,max_extent:0.,checks:0,misses:0,peak_error:0.})
  }
  /// Models count as they are now. Fine cloth, hair and instance lists add buffers while the game runs.
@@ -112,7 +125,7 @@ impl Resources{
  pub fn install(&mut self,q:&w::Queue,id:u32,blob:&[u8])->Result<(),String>{
     if self.resident.contains(&id){return Ok(())}
     let page=self.manifest.pages.iter().find(|p|p.id==id).ok_or("unknown page")?;
-    let mut data=Geometry::decode(page,blob)?;
+    let mut data=Geometry::decode_for(page,blob,self.native)?;
     if id>=32{
         let installed=self.visuals.as_mut().ok_or("no visual library")?.install(q,id,&self.manifest.visuals,data.visuals)?;
         self.release();
@@ -350,4 +363,35 @@ impl Resources{
        "residentVertices":self.vertex_count,"residentIndices":self.index_count,"bytes":self.gpu_bytes(),
        "parentCandidates":self.pending,"projectedDiameter":self.max_extent,"peakMissDiameter":self.peak_error,"missingCandidates":self.misses,"frames":self.checks})
  }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_manifest_distinguishes_portable_and_native_page_limits() {
+        let mut manifest = Manifest {
+            version: 1,
+            pages: vec![
+                Page { id: 0, name: "foundation".into(), ..Default::default() },
+                Page {
+                    id: art::refinement::PORTABLE_MAX_PAGE_ID,
+                    name: "models-1056".into(),
+                    visual_vertices: 3,
+                    visual_indices: 3,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(check_manifest(&manifest, false).is_err());
+        assert!(check_manifest(&manifest, true).is_ok());
+
+        manifest.pages[1].id = art::refinement::NATIVE_MAX_PAGE_ID - 1;
+        assert!(check_manifest(&manifest, true).is_ok());
+
+        manifest.pages[1].id = art::refinement::NATIVE_MAX_PAGE_ID;
+        assert!(check_manifest(&manifest, true).is_err());
+    }
 }

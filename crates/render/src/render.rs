@@ -1189,7 +1189,7 @@ impl Plan{
          &card.unwrap_or(pools::Card::unknown(pools::Kind::Unknown)),limits.max_texture_dimension_2d));
       let compact=tier.compact();
       let mut asked=tier.resolve(&game.project,limits.max_texture_dimension_2d);
-      asked.geometry_budget=asked.geometry_budget.min(limits.max_storage_buffer_binding_size as usize);
+      asked.geometry_budget=asked.geometry_budget.min(limits.max_buffer_size as usize);
       let mut render_budgets=pools::fit(&asked,card.as_ref());
       if options.whole_textures{render_budgets.texture_pool=usize::MAX/2}
       let choice=Choice{tier,render_budgets,asked,card,source,reason};

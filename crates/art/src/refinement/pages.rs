@@ -81,7 +81,7 @@ struct Use {
     blend: bool,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct Budget {
     placed_nodes: usize,
     indirect: usize,
@@ -91,8 +91,29 @@ pub(crate) struct Budget {
     vertices: usize,
     indices: usize,
     support: Support,
+    limits: Limits,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self::with_limits(Limits::PORTABLE)
+    }
 }
 impl Budget {
+    pub(crate) fn with_limits(limits: Limits) -> Self {
+        Self {
+            placed_nodes: 0,
+            indirect: 0,
+            floors: 0,
+            largest: 0,
+            vertices: 0,
+            indices: 0,
+            support: Support::default(),
+            limits,
+        }
+    }
+    pub(crate) fn for_project(project: &Project) -> Self {
+        Self::with_limits(Limits::for_project(project))
+    }
     /// Optional late additions for alpha cards may borrow only unused
     /// hierarchy support, after all opaque prototypes have been packed.
     pub(crate) fn spare(&self) -> usize {
@@ -103,14 +124,16 @@ impl Budget {
         self.indirect += count;
         self.floors += g.floor().min(g.capacity()) * count;
         self.largest = self.largest.max(g.capacity());
-        self.placed_nodes <= MAX_PLACED_NODES
-            && self.indirect <= MAX_PLACED_GROUPS
-            && self.floors + self.largest <= MAX_CUT_INDICES
+        self.placed_nodes <= self.limits.placed_nodes
+            && self.indirect <= self.limits.placed_groups
+            && self.floors + self.largest <= self.limits.cut_indices
     }
 }
 pub(crate) struct Models {
     uses: BTreeMap<String, Use>,
     budget: Budget,
+    max_vertices: usize,
+    max_indices: usize,
     dense_triangles: usize,
 }
 impl Models {
@@ -164,7 +187,10 @@ impl Models {
             }
             visit(p, v, moving, true, &mut uses);
         }
-        let mut budget = Budget::default();
+        let geom = p.budgets().geometry;
+        let max_vertices = geom.vertices.min(u32::MAX as usize);
+        let max_indices = geom.indices.min(u32::MAX as usize);
+        let mut budget = Budget::for_project(p);
         let mut dense_triangles = 0usize;
         for (key, u) in &uses {
             let Some(model) = models.get(key) else {
@@ -183,7 +209,7 @@ impl Models {
                 }
             }
         }
-        Self { uses, budget, dense_triangles }
+        Self { uses, budget, max_vertices, max_indices, dense_triangles }
     }
 
     /// The placement verdict alone, before any mesh is examined.
@@ -305,7 +331,7 @@ impl Models {
                     .last()
                     .is_none_or(|last| last.bytes() + need > settings_value.page_kib * 1024)
                 {
-                    if page_start as usize + staged.len() >= 1056 {
+                    if page_start as usize + staged.len() >= budget.limits.max_page_id as usize {
                         return Ok("page budget");
                     }
                     staged.push(Packed::new());
@@ -337,8 +363,8 @@ impl Models {
             .saturating_sub(data.stream.indices.len() + data.detail.indices.len())
             + foundation.indices.len()
             + staged.iter().map(|p| p.indices.len()).sum::<usize>();
-        if budget.vertices > crate::scene::MAX_VERTICES
-            || budget.indices > crate::scene::MAX_INDICES
+        if budget.vertices > self.max_vertices
+            || budget.indices > self.max_indices
         {
             return Ok("stream budget");
         }
@@ -372,6 +398,8 @@ pub(crate) fn prototype(
     base: u32,
     page_first: u32,
     budget: &mut Budget,
+    max_vertices: usize,
+    max_indices: usize,
 ) -> Result<Option<(Mesh, Mesh, Group)>, String> {
     // Like a model, a prototype is clustered only when its settings ask.
     if settings.get("clustered").is_none() {
@@ -428,9 +456,7 @@ pub(crate) fn prototype(
     drop(apex);
     next.vertices += root.vertices.len() + rest.vertices.len();
     next.indices += root.indices.len() + rest.indices.len();
-    if next.vertices > crate::scene::MAX_VERTICES / 2
-        || next.indices > crate::scene::MAX_INDICES / 2
-    {
+    if next.vertices > max_vertices || next.indices > max_indices {
         return Ok(None);
     }
     *budget = next;

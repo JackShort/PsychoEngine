@@ -381,7 +381,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    initial_bytes+=compressed.len()as u64;
    let entry=json!({"path":"index.html","bytes":initial.len(),"transfer":compressed.len(),"gzipSha256":sha(&compressed),"sha256":sha(initial),"type":mime("index.html")});
    let mut manifest=json!({"kind":"local-webgpu","schema":1,"wire":WIRE_FORMAT,"build":id,"project":p.game.id,"version":crate::VERSION,
-       "renderer":if planar{"planar"}else{"spatial"},"entry":entry,"files":catalog,"presentation":p.ui["presentation"],"entities":scene["entities"],"gameplay":scene["module"],"scene":scene["world"]});
+       "target":p.budgets().target.as_str(),"renderer":if planar{"planar"}else{"spatial"},"entry":entry,"files":catalog,"presentation":p.ui["presentation"],"entities":scene["entities"],"gameplay":scene["module"],"scene":scene["world"]});
    // The players hold cue, music and ambient files to the limits checked here.
    if audio["files"].as_array().is_some_and(|f|!f.is_empty()){manifest["audioLimits"]=audio["limits"].clone();}
    let data=serde_json::to_vec(&manifest)?;
@@ -770,6 +770,7 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     let mut manifest=json!({"kind":"local-native","schema":1,"source":sha(&fs::read(local(dir,"manifest.json")?)?),"files":files});
     if icon.is_some(){manifest["icon"]=json!(NATIVE_ICON)}
     for key in ["build","project","version","renderer","presentation","entities","gameplay","scene"]{manifest[key]=sealed[key].clone()}
+    if let Some(target)=sealed.get("target"){manifest["target"]=target.clone()}
     let text=serde_json::to_vec_pretty(&manifest)?;
     fs::write(content.join("manifest.json"),&text)?;
     let name=game["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);

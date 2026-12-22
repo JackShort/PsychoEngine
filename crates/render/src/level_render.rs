@@ -31,7 +31,7 @@ impl Renderer {
         sky: &[u8],
         catalog: bool,
     ) -> Result<PreparedLevel, String> {
-        crate::stream::check_manifest(&manifest)?;
+        crate::stream::check_manifest(&manifest, project.budgets().is_native())?;
         if project
             .scene
             .entities
