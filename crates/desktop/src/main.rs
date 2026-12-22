@@ -525,6 +525,12 @@ impl Host {
                 };
                 live.shell.live_swap(&path, options)?;
             }
+            if step["loseDevice"] == true {
+                live.shell.runtime.lose_device();
+            }
+            if step["loseAudio"] == true {
+                live.shell.output.lose_device();
+            }
             if step["rollback"] == true {
                 live.shell.rollback_live_swap()?;
             }

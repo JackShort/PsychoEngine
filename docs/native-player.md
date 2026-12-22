@@ -384,6 +384,8 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"rollback": true}` | Roll back the most recent desktop live swap to its previous sealed build and parameter values. |
 | `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
 | `{"record": "played.json"}` | Write `{tick, digest, recording}`. |
+| `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
+| `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |
 | `{"capture": "frame.png"}` | Write the next presented frame. |
 | `{"exit": true}` | Close. |
 
