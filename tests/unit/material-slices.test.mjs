@@ -13,10 +13,13 @@ function functions(start,end){
 const settle=()=>new Promise(resolve=>setImmediate(resolve))
 const layer=(slot,edge=2048)=>({slot,edge,extra:edge>512})
 const decoded=()=>Uint8Array.of(77,76,86,49,0)
-function stream(requests,{pages=0,prepare=decoded}={}){
+// `slow` spends a loading frame's whole upload time on each upload.
+function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
   const events=[],packets=[],warnings=[]
+  let clock=0
   const ctx={
-    activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
+    now:()=>slow?clock+=100:clock,
+    reading:[],activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
     decoder:null,complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
@@ -208,7 +211,7 @@ test('failed priority download remembers the selected upgrade for retry',async()
 })
 
 test('startup waits for the last row of hinted detail and leaves ordinary work queued',async()=>{
-  const t=stream([layer(7,512),{...layer(1,512),early:true},{...layer(1),early:true}],{pages:1})
+  const t=stream([layer(7,512),{...layer(1,512),early:true},{...layer(1),early:true}],{pages:1,slow:true})
   const {ctx}=t
   ctx.quality='standard'
   ctx.scenery.materials=[{slot:7},{slot:1,loadEarly:true,detailEdge:2048}]
@@ -231,6 +234,48 @@ test('startup waits for the last row of hinted detail and leaves ordinary work q
   assert.deepEqual(gets(),['materials/1-512.mat','materials/1-2048.mat'])
   t.tick()
   assert.deepEqual(gets().slice(2),['materials/7-512.mat','scenery/page0.mesh'])
+})
+
+test('a loading frame uploads for its time, reads ahead within a bound and keeps base maps first',async()=>{
+  const early=(slot,edge)=>({...layer(slot,edge),early:true})
+  const base=[1,2,3,4,5].map(slot=>early(slot,512))
+  const t=stream([layer(7,512),...base,early(1,1024),early(2,2048),early(3,2048)],{pages:1})
+  const {ctx,events}=t
+  const gets=()=>events.filter(e=>e[0]==='get').map(e=>e[1].slice(10,-4))
+  t.tick(true)
+  assert.deepEqual(gets(),['1-512','2-512','3-512','4-512'])
+  await settle()
+  // Every staged base map lands in one frame. Detail waits for the last one.
+  t.tick(true)
+  assert.equal(events.filter(e=>e[0]==='full').length,4)
+  assert.deepEqual(gets().slice(4),['5-512'])
+  await settle()
+  // One 2K pair fits beside the 1K pair, a second does not.
+  t.tick(true)
+  assert.deepEqual(gets().slice(5),['1-1024','2-2048'])
+  await settle()
+  // Each packet's rows are finished before the next packet's begin.
+  t.tick(true)
+  assert.deepEqual(events.filter(e=>e[0]==='part').map(e=>e.slice(1)),[
+    [1,1024,0],[1,1024,10],[1,1024,20],[2,2048,0],[2,2048,10],[2,2048,20]
+  ])
+  assert.deepEqual(gets().slice(7),['3-2048'])
+  await settle()
+  t.tick(true)
+  assert.equal(ctx.complete.length+ctx.activeLoads+ctx.reading.length,0)
+  assert.deepEqual(ctx.materialRequests.map(r=>r.slot),[7])
+  assert.deepEqual(t.warnings,[])
+})
+
+test('packets staged by a startup that timed out still upload one after another',async()=>{
+  const t=stream([{...layer(1,1024),early:true},{...layer(2,1024),early:true}],{slow:true})
+  t.tick(true)
+  await settle()
+  for(let i=0;i<6;i++)t.tick()
+  assert.deepEqual(t.events.filter(e=>e[0]==='part').map(e=>e.slice(1)),[
+    [1,1024,0],[1,1024,10],[1,1024,20],[2,1024,0],[2,1024,10],[2,1024,20]
+  ])
+  assert.deepEqual(t.warnings,[])
 })
 
 test('startup counts resident profile edges and only terminal failures',()=>{

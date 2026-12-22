@@ -195,6 +195,15 @@ struct MaterialRequest {
     early: bool,
 }
 
+/// Under the loading screen nobody plays, and frames come 30 times a second
+/// at most. One upload a frame, the rule during play, left most of each frame
+/// idle and made the wait a count of frames. Upload for this long instead.
+const STARTUP_UPLOADS: std::time::Duration = std::time::Duration::from_millis(12);
+/// Reads at once, and the decoded bytes they may hold. That is several 1K
+/// pairs, but still one 2K pair at a time.
+const STARTUP_READS: usize = 4;
+const STARTUP_BYTES: usize = 64 << 20;
+
 /// A single startup barrier, independent of simulation time. The target is
 /// the profile's final conventional mip pyramid, not just a completed read:
 /// preparing a packet and uploading its last row can be many frames apart.
@@ -276,6 +285,19 @@ impl Startup {
     fn next(requests: &[MaterialRequest], allow_extra: bool) -> Option<usize> {
         // All base requests precede the detail requests in queue_materials.
         requests.iter().position(|r| r.early && (!r.extra || allow_extra))
+    }
+
+    /// The next request to read, given how many reads are running and the
+    /// edges of the maps being read or waiting for their upload.
+    fn start(requests: &[MaterialRequest], active: usize, edges: &[u32]) -> Option<usize> {
+        if active >= STARTUP_READS {
+            return None;
+        }
+        // Two maps of RGBA8 with their mips, as `prepare_tile` returns them.
+        let bytes = |edge: u32| edge as usize * edge as usize * 32 / 3;
+        let index = Self::next(requests, edges.iter().all(|&edge| edge > 512))?;
+        let held: usize = edges.iter().map(|&edge| bytes(edge)).sum();
+        (edges.is_empty() || held + bytes(requests[index].edge) <= STARTUP_BYTES).then_some(index)
     }
 
     fn unavailable(&mut self, slot: u32, edge: u32) {
@@ -1714,6 +1736,8 @@ pub struct Runtime {
     virtual_pages: VirtualPageStream,
     background: bool,
     active: usize,
+    /// Edges of the material maps among the active reads.
+    reading: Vec<u32>,
     tx: Sender<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     rx: Receiver<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     events: Vec<Event>,
@@ -1860,6 +1884,7 @@ impl Runtime {
             virtual_pages: VirtualPageStream::default(),
             background: false,
             active: 0,
+            reading: vec![],
             tx,
             rx,
             events: vec![],
@@ -2308,10 +2333,6 @@ impl Runtime {
     /// Reconsider outstanding layers at dispatch, after the actual camera
     /// and poses have been submitted.
     fn next_material(&mut self, allow_extra: bool) -> Option<MaterialRequest> {
-        if self.startup.as_ref().is_some_and(Startup::waiting) {
-            let index = Startup::next(&self.requests, allow_extra)?;
-            return Some(self.requests.remove(index));
-        }
         let coverage = self
             .view
             .as_mut()
@@ -2372,6 +2393,28 @@ impl Runtime {
             return None;
         }
         best.map(|i| self.requests.remove(i))
+    }
+    /// Start reading the next early layers. Base maps go first, and detail
+    /// waits for the last of them, so none can replace its own detail.
+    fn start_early(&mut self) {
+        self.follow_goals();
+        loop {
+            let staged = self.complete.iter().map(|i| i.edge);
+            let edges: Vec<u32> = self.reading.iter().copied().chain(staged).collect();
+            let Some(index) = Startup::start(&self.requests, self.active, &edges) else {
+                return;
+            };
+            let request = self.requests.remove(index);
+            self.load_material(request);
+        }
+    }
+    fn load_material(&mut self, MaterialRequest { slot, edge, file, extra, .. }: MaterialRequest) {
+        let name = format!("{}materials/{slot}-{file}.mat", self.level_prefix);
+        if extra {
+            self.detail_jobs.insert(slot);
+        }
+        self.reading.push(edge);
+        self.load(name, Loaded::Material { slot, edge, file, extra });
     }
     /// Whether a base map in `next_material`'s first tier is still waiting.
     fn awaiting_visible_base(&self) -> bool {
@@ -2472,6 +2515,11 @@ impl Runtime {
                 continue;
             }
             self.active = self.active.saturating_sub(1);
+            if let Loaded::Material { edge, .. } = kind
+                && let Some(i) = self.reading.iter().position(|e| *e == edge)
+            {
+                self.reading.swap_remove(i);
+            }
             if generation != self.generation {
                 continue;
             }
@@ -2525,70 +2573,85 @@ impl Runtime {
             }
         }
     }
+    /// Hand the oldest finished read, or its next rows, to the renderer.
+    /// Returns whether there was one.
+    fn upload(&mut self) -> bool {
+        let Some(View::Spatial(r)) = &mut self.view else {
+            return false;
+        };
+        let Some(mut item) = self.complete.pop_front() else {
+            return false;
+        };
+        let p = &item.packet;
+        let applied = if item.background {
+            r.background_slice(p, item.offset)
+        } else if item.id >= 0 {
+            r.page(item.id as u32, p).map(|_| 0)
+        } else if item.edge > 512 && p.len() > 4 && p[..4] == *b"MLV1" {
+            // Keep one prepared packet and yield to ready mesh pages
+            // between bounded whole-row uploads.
+            r.material_slice((-1 - item.id) as u32, item.edge, p, item.offset)
+        } else {
+            r.materials(p).map(|_| 0) // Conventional maps or MAT1 fallback.
+        };
+        if item.edge > 512 && !matches!(applied, Ok(1..)) {
+            let slot = (-1 - item.id) as u32;
+            self.detail_jobs.remove(&slot);
+            if applied.is_err() {
+                self.detail_failed.insert(slot);
+            }
+        }
+        match applied {
+            Ok(0) => {}
+            Ok(offset) => {
+                item.offset = offset;
+                // The renderer takes one map's rows at a time.
+                let sliced = |i: &Item| !i.background && i.id < 0 && i.edge > 512;
+                if sliced(&item) && self.complete.iter().any(sliced) {
+                    self.complete.push_front(item);
+                } else {
+                    self.complete.push_back(item);
+                }
+            }
+            Err(e) if item.background => {
+                self.notice("Extra sky detail unavailable. Keeping the base sky.", e)
+            }
+            Err(e) => {
+                self.failed.insert(item.id);
+                if item.id < 0 && let Some(startup) = &mut self.startup {
+                    startup.unavailable((-1 - item.id) as u32, item.edge);
+                }
+                self.notice("Detail unavailable. Keeping distant scenery.", e);
+            }
+        }
+        true
+    }
     fn stream(&mut self) {
         self.collect();
         let Some(View::Spatial(_)) = &self.view else {
             return;
         };
-        if let Some(mut item) = self.complete.pop_front() {
-            let Some(View::Spatial(r)) = &mut self.view else {
-                return;
-            };
-            let p = &item.packet;
-            let applied = if item.background {
-                r.background_slice(p, item.offset)
-            } else if item.id >= 0 {
-                r.page(item.id as u32, p).map(|_| 0)
-            } else if item.edge > 512 && p.len() > 4 && p[..4] == *b"MLV1" {
-                // Keep one prepared packet and yield to ready mesh pages
-                // between bounded whole-row uploads.
-                r.material_slice((-1 - item.id) as u32, item.edge, p, item.offset)
-            } else {
-                r.materials(p).map(|_| 0) // Conventional maps or MAT1 fallback.
-            };
-            if item.edge > 512 && !matches!(applied, Ok(1..)) {
-                let slot = (-1 - item.id) as u32;
-                self.detail_jobs.remove(&slot);
-                if applied.is_err() {
-                    self.detail_failed.insert(slot);
+        // Leave bandwidth and memory to the maps the menu waits for.
+        if self.startup.as_ref().is_some_and(Startup::waiting) {
+            let begin = Instant::now();
+            loop {
+                let more = self.upload();
+                self.start_early();
+                if !more || begin.elapsed() >= STARTUP_UPLOADS {
+                    return;
                 }
-            }
-            match applied {
-                Ok(0) => {}
-                Ok(offset) => {
-                    item.offset = offset;
-                    self.complete.push_back(item);
-                }
-                Err(e) if item.background => {
-                    self.notice("Extra sky detail unavailable. Keeping the base sky.", e)
-                }
-                Err(e) => {
-                    self.failed.insert(item.id);
-                    if item.id < 0 && let Some(startup) = &mut self.startup {
-                        startup.unavailable((-1 - item.id) as u32, item.edge);
-                    }
-                    self.notice("Detail unavailable. Keeping distant scenery.", e);
-                }
+                self.collect();
             }
         }
+        self.upload();
         // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
         // stream first and keep at most one large decoded packet in flight.
         self.follow_goals();
         if !self.requests.is_empty() && self.active < 2 && self.complete.len() < 2 {
             let allow_extra = self.active == 0 && self.complete.is_empty();
-            if let Some(MaterialRequest { slot, edge, file, extra, .. }) = self.next_material(allow_extra)
-            {
-                let name = format!("{}materials/{slot}-{file}.mat", self.level_prefix);
-                if extra {
-                    self.detail_jobs.insert(slot);
-                }
-                self.load(name, Loaded::Material { slot, edge, file, extra });
+            if let Some(request) = self.next_material(allow_extra) {
+                self.load_material(request);
             }
-        }
-        // Leave room for the next large priority upload. Otherwise the mesh
-        // and background jobs can indefinitely prevent an idle queue.
-        if self.startup.as_ref().is_some_and(Startup::waiting) {
-            return;
         }
         if self.background && self.requests.is_empty() && self.active == 0 && self.complete.is_empty() {
             self.background = false;
@@ -3686,6 +3749,24 @@ mod tests {
         startup.settle(&[0, 0, 0], &[64, 1024, 512]);
         assert!(!startup.waiting());
         assert_eq!(startup.report()["failed"], Value::Null);
+    }
+
+    #[test]
+    fn startup_reads_several_maps_within_a_memory_bound_and_base_maps_first() {
+        let request = |slot, edge, early| MaterialRequest { slot, edge, file: edge, extra: edge > 512, flags: 0, early };
+        let base = [request(9, 512, false), request(1, 512, true), request(1, 1024, true)];
+        assert_eq!(Startup::start(&base, 0, &[]), Some(1));
+        assert_eq!(Startup::start(&base, STARTUP_READS - 1, &[512; 3]), Some(1));
+        assert_eq!(Startup::start(&base, STARTUP_READS, &[512; 4]), None);
+        // Detail waits for the last base map, read or not yet uploaded.
+        let detail = [request(9, 512, false), request(1, 1024, true), request(2, 2048, true)];
+        assert_eq!(Startup::start(&detail, 0, &[512]), None);
+        assert_eq!(Startup::start(&detail, 1, &[1024]), Some(1));
+        // One 2K pair at a time, and always one map when nothing is held.
+        assert_eq!(Startup::start(&detail[2..], 1, &[1024]), Some(0));
+        assert_eq!(Startup::start(&detail[2..], 1, &[2048]), None);
+        assert_eq!(Startup::start(&[request(2, 4096, true)], 0, &[]), Some(0));
+        assert_eq!(Startup::start(&detail[..1], 0, &[]), None);
     }
 
     #[test]

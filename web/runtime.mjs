@@ -208,6 +208,8 @@ const virtualPages=new VirtualPages({
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let recoveryCount = 0, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
+// Edges of the material maps among the active loads.
+const reading = []
 const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
 const now = () => performance.now()
 const text = data => new TextDecoder().decode(data)
@@ -431,7 +433,7 @@ function queueMaterials(resident){
 }
 // Reconsider outstanding layers at dispatch, after the actual camera and poses
 // have been submitted. No slot implies a character, landscape or other role.
-function nextMaterial(allowExtra=true,earlyOnly=false){
+function nextMaterial(allowExtra=true){
   const coverage=renderer.materialDemand?.()
   const model=32,fur=8,armour=16,leaves=2
   const pendingBase=new Set()
@@ -439,7 +441,6 @@ function nextMaterial(allowExtra=true,earlyOnly=false){
   let best=-1,tier=-1,score=-1,tie=-1
   for(let i=0;i<materialRequests.length;i++){
     const layer=materialRequests[i]
-    if(earlyOnly&&!layer.early)continue
     if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)))continue
     // `loadEarly` counts as filling the screen before its model is drawn.
     const projected=layer.early?1:coverage?.[layer.slot]||0
@@ -620,58 +621,91 @@ function recordDetailFailure(key, entry, text) {
   if (typeof failedDetails !== 'undefined') failedDetails.set(key, entry)
   send('notice', {text, reason: entry.reason, kind: entry.kind, id: entry.id, name: entry.name, url: entry.url})
 }
-function stream(earlyOnly=false) {
-  if (complete.length) {
-    const item = complete.shift()
-    const {id,bytes,edge,extra,file=edge} = item
-    try {
-       if(item.background){
-          item.offset=renderer.backgroundSlice(bytes,item.offset??0)
-          if(item.offset)complete.push(item)
-       }else if(id>=0)renderer.page(id,bytes)
-       else if(edge>512 && renderer.materialSlice && bytes[0]===77 && bytes[1]===76 && bytes[2]===86 && bytes[3]===49){
-          // MLV1 from the decoder. Keep a single transferred packet and
-          // yield to ready mesh pages between bounded whole-row uploads.
-          item.offset=renderer.materialSlice(-1-id,edge,bytes,item.offset??0)
-          if(item.offset)complete.push(item)
-       }else renderer.materials(bytes) // Conventional maps or MAT1 fallback.
-       if(extra&&!item.offset)detailJobs.delete(-1-id)
-    } catch (e) {
-       if(item.background)backgroundError(e)
-       else{
-         failed.add(id)
-         if(extra)detailJobs.delete(-1-id)
-         const page = id>=0 ? scenery.pages.find(p=>p.id===id) : null
-         const name = page ? page.name+'.mesh' : `material-${-1-id}-${file}`
-         const url = page ? levelPrefix+'scenery/'+page.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+file+'.mat'
-         // Only the completion queue uses negative material IDs. Retrying
-         // needs the original nonnegative slot, resolution and priority.
-         const failure=id>=0 ? {kind:'mesh',id} : {kind:'material',id:-1-id,edge:file,extra}
-         recordDetailFailure(id>=0 ? `mesh:${id}` : `mat:${-1-id}-${file}`, {...failure,name,url,reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
-       }
-    }
+// Hand the oldest finished read, or its next rows, to the renderer.
+function upload() {
+  if (!complete.length) return false
+  const item = complete.shift()
+  const {id,bytes,edge,extra,file=edge} = item
+  try {
+     if(item.background){
+        item.offset=renderer.backgroundSlice(bytes,item.offset??0)
+        if(item.offset)complete.push(item)
+     }else if(id>=0)renderer.page(id,bytes)
+     else if(edge>512 && renderer.materialSlice && bytes[0]===77 && bytes[1]===76 && bytes[2]===86 && bytes[3]===49){
+        // MLV1 from the decoder. Keep a single transferred packet and
+        // yield to ready mesh pages between bounded whole-row uploads.
+        item.offset=renderer.materialSlice(-1-id,edge,bytes,item.offset??0)
+        // The renderer takes one map's rows at a time.
+        if(item.offset)complete.some(i=>!i.background&&i.id<0&&i.edge>512)?complete.unshift(item):complete.push(item)
+     }else renderer.materials(bytes) // Conventional maps or MAT1 fallback.
+     if(extra&&!item.offset)detailJobs.delete(-1-id)
+  } catch (e) {
+     if(item.background)backgroundError(e)
+     else{
+       failed.add(id)
+       if(extra)detailJobs.delete(-1-id)
+       const page = id>=0 ? scenery.pages.find(p=>p.id===id) : null
+       const name = page ? page.name+'.mesh' : `material-${-1-id}-${file}`
+       const url = page ? levelPrefix+'scenery/'+page.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+file+'.mat'
+       // Only the completion queue uses negative material IDs. Retrying
+       // needs the original nonnegative slot, resolution and priority.
+       const failure=id>=0 ? {kind:'mesh',id} : {kind:'material',id:-1-id,edge:file,extra}
+       recordDetailFailure(id>=0 ? `mesh:${id}` : `mat:${-1-id}-${file}`, {...failure,name,url,reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
+     }
   }
+  return true
+}
+function loadMaterial({slot,edge,extra,file=edge}) {
+  const job=loadGeneration
+  activeLoads++;reading.push(edge)
+  if(extra)detailJobs.add(slot)
+  const url=levelPrefix+'materials/'+slot+'-'+file+'.mat'
+  asset(url,false,streamAbort.signal).then(bytes=>prepare(bytes,false,null,edge<file?edge:undefined))
+    .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,file,extra,bytes})})
+    .catch(e=>{if(job===loadGeneration)detailJobs.delete(slot),recordDetailFailure(`mat:${slot}-${file}`,{kind:'material',id:slot,name:`${slot}-${file}.mat`,url,edge:file,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
+    .finally(()=>{activeLoads--;reading.splice(reading.indexOf(edge),1)})
+}
+// Under the loading screen nobody plays, and frames come 30 times a second at
+// most. One upload a frame, the rule during play, left most of each frame idle
+// and made the wait a count of frames. Upload for this long instead.
+const startupUploadMs=12
+// Reads at once, and the decoded bytes they may hold. That is several 1K
+// pairs, but still one 2K pair at a time.
+const startupReads=4,startupBytes=64*1024*1024
+// Base maps go first, and detail waits for the last of them, so none can
+// replace its own detail.
+function startEarly(){
+  followGoals()
+  // Two maps of RGBA8 with their mips, as `prepare` returns them.
+  const bytes=edge=>edge*edge*32/3
+  while(activeLoads<startupReads){
+    const edges=[...reading,...complete.map(i=>i.edge||0)]
+    let next=materialRequests.findIndex(r=>r.early&&!r.extra)
+    if(next<0&&edges.every(edge=>edge>512))next=materialRequests.findIndex(r=>r.early)
+    if(next<0)return
+    const held=edges.reduce((sum,edge)=>sum+bytes(edge),0)
+    if(edges.length&&held+bytes(materialRequests[next].edge)>startupBytes)return
+    loadMaterial(materialRequests.splice(next,1)[0])
+  }
+}
+function stream(earlyOnly=false) {
+  // Leave bandwidth and memory to the maps the menu waits for, then use the
+  // normal camera-driven stream.
+  if(earlyOnly){
+    const begin=now()
+    let more
+    do{more=upload();startEarly()}while(more&&now()-begin<startupUploadMs)
+    return
+  }
+  upload()
   // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
   // stream first and keep at most one large decoded packet in flight.
   // Camera demand can move an upgrade ahead of offscreen base layers.
   // Gate the selected job, including retries, while a sliced packet is live.
   followGoals()
   const layer=materialRequests.length && activeLoads<2 && complete.length<2
-    && nextMaterial(activeLoads===0 && complete.length===0,earlyOnly)
-  if(layer) {
-    const {slot,edge,extra,file=edge}=layer
-    const job=loadGeneration
-    activeLoads++
-    if(extra)detailJobs.add(slot)
-    const url=levelPrefix+'materials/'+slot+'-'+file+'.mat'
-    asset(url,false,streamAbort.signal).then(bytes=>prepare(bytes,false,null,edge<file?edge:undefined))
-      .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,file,extra,bytes})})
-      .catch(e=>{if(job===loadGeneration)detailJobs.delete(slot),recordDetailFailure(`mat:${slot}-${file}`,{kind:'material',id:slot,name:`${slot}-${file}.mat`,url,edge:file,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
-      .finally(()=>activeLoads--)
-  }
-  // Leave bandwidth and the large-packet slot to the requested maps until
-  // startup finishes, then use the normal camera-driven stream.
-  if(earlyOnly)return
+    && nextMaterial(activeLoads===0 && complete.length===0)
+  if(layer)loadMaterial(layer)
   if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!complete.length){
     const job=loadGeneration
     backgroundRequest=false
