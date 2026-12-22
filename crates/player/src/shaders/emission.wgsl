@@ -56,7 +56,7 @@ struct ParticleState {
     prev_pos_size: vec4f, // xyz = previous pos, w = current radius
 }
 struct SimStepParams {
-    dt_time: vec4f, // x = clamped dt [0, 0.05], y = wall seconds, z = depth_valid (0/1), w = reserved
+    dt_time: vec4f, // x = clamped dt [0, MAX_STEP], y = wall seconds, z = depth_valid (0/1), w = reserved
     counts: vec4u,  // x = primary_count, y = sub_offset, z = sub_capacity, w = reset (0/1)
     offsets: vec4u, // x = sub_sprite_base, y = emitter_count, z = frame_index, w = ribbon_history_offset
 }
@@ -80,6 +80,8 @@ const SIM_FLAG_ATTR_LOCAL: u32 = 16u;
 const SIM_FLAG_SUB_COLLISION: u32 = 32u;
 const SIM_FLAG_SUB_WATER: u32 = 64u;
 const SIM_FLAG_FLOOR: u32 = 128u;
+// Longest step in seconds. A longer frame slows the particles down instead.
+const MAX_STEP: f32 = .1;
 const SCENE_LIT: u32 = 8u; // particles.wgsl: added to a sprite type lit by the scene
 const PARTICLE_SUB_BIT: u32 = 0x80000000u;
 const PARTICLE_FLAG_SUBMERGED: u32 = 1u;
@@ -494,7 +496,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
     var st=state_in[state_slot];
-    let dt=clamp(sim_params.dt_time.x,0.,.05);
+    let dt=clamp(sim_params.dt_time.x,0.,MAX_STEP);
     let age=st.pos_age.w+dt;
     let life=max(.01,st.vel_life.w);
     if st.pos_age.w<0.||age>=life{
@@ -571,7 +573,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let ribbon_segs=em.ribbon_info.x;
     let stride_sprites=max(1u,ribbon_segs);
     let sprite_base=em.ribbon_info.y+local_slot*stride_sprites;
-    let frame_dt=clamp(sim_params.dt_time.x,0.,.05);
+    let frame_dt=clamp(sim_params.dt_time.x,0.,MAX_STEP);
     let time=sim_params.dt_time.y;
     let life=max(.01,em.origin_life.w);
     let do_reset=(f.settings.y!=0u)||(sim_params.counts.w!=0u);

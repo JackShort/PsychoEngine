@@ -330,8 +330,9 @@ pub(crate) fn scene_graph_actor_ids_for(sg:bool,entities:&[Entity])->std::collec
     }).collect()
 }
 
+/// An emitter with a `simulation`. Those in local space are listed only under an actor.
 #[derive(Clone,Debug)]
-pub struct WorldEmitterSpec{
+pub struct EmitterSpec{
     pub id:String,
     pub mount_actor:Option<String>,
     pub direct:bool,
@@ -356,21 +357,13 @@ fn decompose_pos_rot(m:glam::Mat4)->([f32;3],[f32;4]){
     let rot=if rot.is_finite()&&rot.length_squared()>1e-8{rot.normalize()}else{Quat::IDENTITY};
     (pos.to_array(),rot.to_array())
 }
-impl WorldEmitterSpec{
+impl EmitterSpec{
     fn from_project(p:&Project,actor_ids:&std::collections::BTreeSet<String>)->Vec<Self>{
         Self::from_entities(p.game.terrain(), &p.scene.entities, actor_ids)
     }
     pub(crate) fn from_entities(terrain:&Terrain,entities:&[Entity],actor_ids:&std::collections::BTreeSet<String>)->Vec<Self>{
-        let has_world = entities.iter().any(|e| {
-            e.components
-                .emitter
-                .as_ref()
-                .and_then(|em| em.simulation.as_ref())
-                .is_some_and(|cfg| cfg.space == crate::particles::Space::World)
-        });
-        if !has_world {
-            return vec![];
-        }
+        let simulated=|e:&Entity|e.components.emitter.as_ref().is_some_and(|em|em.simulation.is_some());
+        if !entities.iter().any(simulated){return vec![]}
         let by_id: BTreeMap<&str, &Entity> = entities.iter().map(|e| (e.id.as_str(), e)).collect();
         fn world_mat(terrain: &Terrain, by_id: &BTreeMap<&str, &Entity>, e: &Entity) -> glam::Mat4 {
             let t = &e.components.transform;
@@ -390,7 +383,6 @@ impl WorldEmitterSpec{
         entities.iter().filter_map(|e|{
             let emitter=e.components.emitter.as_ref()?;
             let config=emitter.simulation.as_ref()?;
-            if config.space!=crate::particles::Space::World{return None}
             let world_m=world_mat(terrain, &by_id, e);
             let (static_pos,static_rot)=decompose_pos_rot(world_m);
             let (mount_actor,direct,local)=if actor_ids.contains(&e.id){
@@ -410,6 +402,8 @@ impl WorldEmitterSpec{
                 }
                 found.unwrap_or((None,false,glam::Mat4::IDENTITY))
             };
+            // Without an actor, a local emitter keeps its authored rate.
+            if config.space==crate::particles::Space::Local&&mount_actor.is_none(){return None}
             Some(Self{
                 id:e.id.clone(),
                 mount_actor,
@@ -446,7 +440,7 @@ pub struct Stage{
     pub world_id:String,
     pub actor_tags:BTreeMap<String,Vec<String>>,
     pub budgets:crate::ResolvedBudgets,
-    pub world_emitters:Vec<WorldEmitterSpec>,
+    pub emitters:Vec<EmitterSpec>,
     pub has_gpu:bool,
     pub gpu_materials:std::collections::BTreeSet<String>,
     pub gpu_passes:std::collections::BTreeSet<String>,
@@ -466,7 +460,7 @@ impl Stage{
             actor_tags.insert(e.id.clone(),e.tags.clone());
             Some((e.id.clone(),driver))
         }).collect();
-        let world_emitters=WorldEmitterSpec::from_project(p,&actor_ids);
+        let emitters=EmitterSpec::from_project(p,&actor_ids);
         let hierarchy=SceneHierarchy::from_project(p,&actor_ids);
         let plugins=crate::plugins::Plan::from_project(p);
         let subjects=if p.game.passive.is_some() && plugins.is_ok(){
@@ -477,7 +471,7 @@ impl Stage{
         let has_gpu=p.game.gpu.is_some();
         let gpu_materials=p.game.gpu.as_ref().map(|g|g.materials.iter().map(|m|m.id.clone()).collect()).unwrap_or_default();
         let gpu_passes=p.game.gpu.as_ref().map(|g|g.passes.iter().map(|p|p.id.clone()).collect()).unwrap_or_default();
-        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),world_emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
+        Self{subjects,sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project(p),plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -502,7 +496,7 @@ impl Stage{
             actors.insert(e.id.clone(), driver);
         }
         let hierarchy = SceneHierarchy::from_entities(sg, entities, &actor_ids);
-        let world_emitters = WorldEmitterSpec::from_entities(&terrain, entities, &actor_ids);
+        let emitters = EmitterSpec::from_entities(&terrain, entities, &actor_ids);
         let plan = source.game.play.as_ref().and_then(|p| p.sdk.as_ref()).map(|cfg| {
             crate::sdk::Plan::from_stream_entities(
                 &self.world_id,
@@ -520,7 +514,7 @@ impl Stage{
         self.actors = actors;
         self.actor_tags = actor_tags;
         self.hierarchy = hierarchy;
-        self.world_emitters = world_emitters;
+        self.emitters = emitters;
         self.plan = plan;
         self.terrain = terrain;
         self.walk = walk;
@@ -626,6 +620,8 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Storage>,
     /// Bounded world-space particle emission history (only populated for `space: "world"` emitters).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub emitter_trails:BTreeMap<String,crate::particles::EmitterTrail>,
+    /// Presentation-only births of local emitters. Never serialized, hashed or compared.
+    #[serde(skip)]pub emission:crate::particles::Ledger,
     /// Per-tick runtime parameter overrides for authored `game.gpu.materials` and `passes`.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub material_params:BTreeMap<String,[f32;4]>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub previous_material_params:BTreeMap<String,[f32;4]>,
@@ -978,7 +974,7 @@ impl Arcade{
         let previous_render_targets=render_targets.clone();
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,ensemble:Default::default(),joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
-            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
+            ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
@@ -995,11 +991,20 @@ impl Arcade{
         });
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
-        if stage.world_emitters.is_empty(){return}
-        for spec in &stage.world_emitters{
+        if stage.emitters.is_empty(){return}
+        for spec in &stage.emitters{
+            let local=spec.config.space==crate::particles::Space::Local;
+            let member=spec.mount_actor.as_ref().is_none_or(|id|{
+                self.sdk.as_ref().is_none_or(|s|s.members.contains_key(id))&&self.poses.contains_key(id)
+            });
+            if local{
+                let pose=spec.mount_actor.as_ref().filter(|_|spec.direct).and_then(|id|self.poses.get(id));
+                let rate=pose.and_then(|p|p.emitter.as_ref()).map_or(spec.base_rate,|e|e.rate);
+                self.emission.local(&spec.id,tick,member.then_some(rate),spec.base_rate,&spec.config);
+                continue
+            }
             let (pos,rot,prev_pos,prev_rot,rate,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
-                let active_member=self.sdk.as_ref().is_none_or(|s|s.members.contains_key(actor_id));
-                if active_member && let Some(pose)=self.poses.get(actor_id){
+                if member && let Some(pose)=self.poses.get(actor_id){
                     let visible=pose.visible&&self.physics.pose(actor_id).is_none_or(|b|b.enabled);
                     let prev=self.previous.get(actor_id).unwrap_or(pose);
                     let (pos,rot,prev_pos,prev_rot)=if spec.direct{
