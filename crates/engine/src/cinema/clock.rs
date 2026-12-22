@@ -169,6 +169,7 @@ impl Take {
         } else {
             supplied.cloned().map(serde_json::from_value).transpose()?
         };
+        let pinned = pinned.map(|r: Recording| r.as_written().into_owned());
         let seed = pinned
             .as_ref()
             .map_or(route.int("seed", p.game.seed)?, |r| r.seed);

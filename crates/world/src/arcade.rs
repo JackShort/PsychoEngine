@@ -1971,6 +1971,41 @@ mod tests{
     let mut branch=r.branch(5).unwrap();branch.enqueue(input(6,"back",-1.)).unwrap();branch.advance(245).unwrap();
     assert_ne!(end,branch.state.digest());assert_eq!(branch.state.result.unwrap().winner,None);
  }
+ // JavaScript reads 1.0 and writes 1. A recording must survive that, whoever wrote it.
+ #[test]fn recordings_survive_a_reader_that_rewrites_whole_numbers(){
+    let source=r#"
+      function step(f) {
+        const x=(f.state.x||0)+(f.input.right||0)
+        return {state:{x},actors:{mover:{translation:[x,0,0]}},camera:{eye:[x,4,7],target:[x,0,0],fov:53}}
+      }
+      return {step}"#;
+    let rewritten=|r:&Recording|{let mut v=json!(r);crate::portable_numbers(&mut v);serde_json::from_value::<Recording>(v).unwrap()};
+    // Devices give 1.0 and pages give 1. Both record the same text.
+    let (mut desktop,mut web)=(start(source),start(source));
+    for (r,held) in [(&mut desktop,json!({"right":1.0,"up":-0.0,"uiEvents":[{"kind":"set","at":[2.0,0.5]}]})),
+                     (&mut web,json!({"right":1,"up":0,"uiEvents":[{"kind":"set","at":[2,0.5]}]}))]{
+        r.control(held).unwrap();r.advance(3).unwrap();r.control(json!({"right":0.25})).unwrap();r.advance(3).unwrap();
+    }
+    let new=desktop.recording();
+    assert_eq!(serde_json::to_string(&new).unwrap(),serde_json::to_string(&web.recording()).unwrap());
+    assert_eq!(rewritten(&new),new);
+    // An older desktop recording keeps its own spelling and fingerprint.
+    let mut old=start(source);
+    old.enqueue(Command{input:json!({"right":1.0,"uiEvents":[{"kind":"set","at":2}]}),..input(1,"axes-1",1.)}).unwrap();
+    old.advance(6).unwrap();
+    let written=old.recording();
+    assert!(serde_json::to_string(&written).unwrap().contains(r#""right":1.0"#));
+    for r in [&mut desktop,&mut web]{
+        r.restore(&written).unwrap();assert_eq!(r.recording(),written);
+        // A copy that a page already rewrote gets the spelling back.
+        r.restore(&rewritten(&written)).unwrap();assert_eq!(r.recording(),written);
+    }
+    // The fingerprint still finds a changed value.
+    let mut damaged=rewritten(&written);damaged.inputs[0].input["right"]=json!(0.9999);
+    assert_eq!(desktop.restore(&damaged),Err("recording_mismatch".into()));
+    // Sending the same command again is not a conflict because of its spelling.
+    assert_eq!(old.issue(Command{input:json!({"right":1,"uiEvents":[{"kind":"set","at":2.0}]}),..input(1,"axes-1",1.)}),Ok(1));
+ }
  #[test]fn debug_draw_is_carried_for_presentation_and_absent_from_state(){
     let script=|debug:&str|format!(r#"
       function step(f) {{
@@ -2147,6 +2182,18 @@ mod tests{
     assert_eq!(r.events.iter().filter(|e|e.kind=="trigger.explosion").count(),1);
     r.restore(&rec).unwrap();
     assert_eq!(r.state.digest(),d5);
+    // Whole parameters are written like whole axes. Older recordings wrote them as 1.0.
+    let mut whole=r.branch(2).unwrap();
+    whole.set_param("fuse.progress",json!(1.0)).unwrap();whole.advance(1).unwrap();
+    let new=whole.recording();
+    let sent=|r:&Recording|r.inputs.last().unwrap().input.to_string();
+    assert_eq!(sent(&new),r#"{"params":{"fuse.progress":1}}"#);
+    whole=r.branch(2).unwrap();
+    whole.enqueue(Command{input:json!({"params":{"fuse.progress":1.0}}),..new.inputs.last().unwrap().clone()}).unwrap();
+    whole.advance(1).unwrap();
+    let old=whole.recording();let mut rewritten=old.clone();rewritten.inputs.last_mut().unwrap().input=json!({"params":{"fuse.progress":1}});
+    assert_eq!((old.digest.as_str(),sent(&old).as_str()),(new.digest.as_str(),r#"{"params":{"fuse.progress":1.0}}"#));
+    whole.restore(&rewritten).unwrap();assert_eq!(whole.recording(),old);
     let mut fork=r.branch(2).unwrap();
     fork.set_param("fuse.progress",json!(0.9)).unwrap();
     fork.advance(3).unwrap();

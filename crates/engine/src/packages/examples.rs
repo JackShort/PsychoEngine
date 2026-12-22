@@ -42,7 +42,7 @@ impl Budget {
             "example operation unavailable"
         );
         let mut value = args[1].to_json().context("expected JSON arguments")?;
-        crate::program::normalize(&mut value);
+        world::portable_numbers(&mut value);
         ensure!(
             serde_json::to_vec(&value)?.len() <= 65536,
             "example input exceeds 64 KiB"
@@ -146,7 +146,7 @@ fn run(
     let mut value = result
         .json()
         .map_err(|e| anyhow::anyhow!("example error: {}", e.message_lossy()))?;
-    crate::program::normalize(&mut value);
+    world::portable_numbers(&mut value);
     ensure!(
         b.calls > before,
         "example must exercise plugin.run or plugin.inspect"

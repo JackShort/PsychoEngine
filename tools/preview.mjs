@@ -156,7 +156,7 @@ function installReplay(){
     if(recording.epochs?.length)g.restore(JSON.stringify(recording))
     else{
       g.reset(recording.seed,recording.seat)
-      for(const input of recording.inputs)g.command(JSON.stringify(input))
+      for(const input of recording.inputs)g.command(typeof input==='string'?input:JSON.stringify(input))
       await advanceTo(recording.ticks)
       // `integrity` covers the seed, every input, the length and the digest.
       const played=JSON.parse(g.save())

@@ -228,6 +228,7 @@ pub(super) fn prepare(db: &Db, s: &Session, revision: &str, input: &mut Value) -
     if let Some(v) = recording {
         let record: world::Recording =
             serde_json::from_value(v).context("invalid pinned input recording")?;
+        let record = record.as_written();
         ensure!(
             record.epochs.is_empty(),
             "use an ordinary recording from one sealed build without module reloads"
@@ -244,6 +245,8 @@ pub(super) fn prepare(db: &Db, s: &Session, revision: &str, input: &mut Value) -
         a["tick"] = json!(tick);
         a["recordingDigest"] = json!(record.integrity);
         input["recording"] = json!(record);
+        // The page checks `integrity`, which covers 1.0 versus 1.
+        input["recordingText"] = json!(serde_json::to_string(&record)?);
     }
     input["revision"] = json!(revision);
     Ok(())

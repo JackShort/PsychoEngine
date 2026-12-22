@@ -378,23 +378,6 @@ pub(super) fn event_ids(events: &[world::Event]) -> Vec<String> {
         .collect()
 }
 
-// JSON.stringify emits whole-valued numbers without a decimal point. Keep a
-// new campaign's ordinary control records portable through such readers.
-// The transport also retains exact command text for older pinned recordings.
-fn portable_numbers(value: &mut Value) {
-    match value {
-        Value::Number(n) if n.is_f64() => {
-            let x = n.as_f64().unwrap();
-            if x.fract() == 0. && x.abs() <= 9_007_199_254_740_991. {
-                *value = json!(x as i64);
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(portable_numbers),
-        Value::Object(o) => o.values_mut().for_each(portable_numbers),
-        _ => {}
-    }
-}
-
 pub(super) fn compose(
     cfg: &Config,
     state: &State,
@@ -457,7 +440,7 @@ pub(super) fn compose(
                             tagged.insert("seat".into(), json!(proposal.seat));
                             let mut tagged = Value::Object(tagged);
                             if cfg.portable_inputs {
-                                portable_numbers(&mut tagged);
+                                world::portable_numbers(&mut tagged);
                             }
                             let cost =
                                 tagged.to_string().len() + usize::from(!ui_events.is_empty());
@@ -489,7 +472,7 @@ pub(super) fn compose(
             }
             let mut input = Value::Object(record);
             if cfg.portable_inputs {
-                portable_numbers(&mut input);
+                world::portable_numbers(&mut input);
             }
             return Ok(vec![Command {
                 action: Action::Input,
@@ -534,7 +517,7 @@ pub(super) fn compose(
                         tagged.insert("seat".into(), json!(proposal.seat));
                         let mut tagged = Value::Object(tagged);
                         if cfg.portable_inputs {
-                            portable_numbers(&mut tagged);
+                            world::portable_numbers(&mut tagged);
                         }
                         let cost = tagged.to_string().len() + usize::from(!ui_events.is_empty());
                         if ui_bytes + cost > world::MAX_UI_EVENTS_BYTES {
@@ -553,7 +536,7 @@ pub(super) fn compose(
         }
         let mut input = Value::Object(input);
         if cfg.portable_inputs {
-            portable_numbers(&mut input);
+            world::portable_numbers(&mut input);
         }
         return Ok(vec![Command {
             action: Action::Input,

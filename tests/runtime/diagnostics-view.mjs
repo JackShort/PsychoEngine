@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
 
-async function prepare({args,recording,shots,folder,resources}) {
+async function prepare({args,recording,recordingText,shots,folder,resources}) {
   if (!r.diagnosticFrame) return {unavailable:'Rebuild the player with the diagnosticFrame renderer API'}
   const level = () => g.levelStatus ? JSON.parse(g.levelStatus())?.id : undefined
   let current = level(), prefix = ''
@@ -18,7 +18,7 @@ async function prepare({args,recording,shots,folder,resources}) {
   const tick=args.tick??recording?.ticks??preset?.tick??0
   const previous=Math.max(0,tick-1)
   if(recording){
-    g.restore(JSON.stringify(recording))
+    g.restore(recordingText??JSON.stringify(recording))
     if(g.digest()!==recording.digest)throw Error('Restore digest differs from the pinned recording')
     g.seek(previous)
   } else if(previous)g.advance(previous)
@@ -205,10 +205,10 @@ async function collect({page,output,args,report},isolate,budget) {
 }
 
 export async function diagnose(ctx) {
-  const {args,recording,page,report,shots,folder,manifest,snap}=ctx
+  const {args,recording,recordingText,page,report,shots,folder,manifest,snap}=ctx
   report.layer='read-only WebGPU observation of a sealed replay'
   report.probeModule=createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex')
-  const data=await page.evaluate(prepare,{args,recording,shots,folder,resources:Object.keys(manifest.files)})
+  const data=await page.evaluate(prepare,{args,recording,recordingText,shots,folder,resources:Object.keys(manifest.files)})
   if(data.unavailable){report.reason=data.unavailable;return}
   if(data.ended!=null){
     report.tick=data.ended

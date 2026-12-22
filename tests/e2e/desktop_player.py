@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -244,7 +245,8 @@ def example(p, window):
 
 def routes(p, rev, binary):
     """One route through the engine's runner, the desktop player and, when asked, a browser."""
-    levels = [(3, {"fire": 1}), (4, {}), (40, {"moveX": 1}), (41, {"moveX": 1, "fire": 1}),
+    # One whole number is spelled 1.0, which a browser would write as 1.
+    levels = [(3, {"fire": 1.0}), (4, {}), (40, {"moveX": 1}), (41, {"moveX": 1, "fire": 1}),
               (42, {"moveX": 1}), (120, {"moveX": -0.5}), (150, {})]
     route = dict(ticks=180, seat=0, commands=[
         dict(tick=t, action="input", id="axes-%d" % t, input=v) for t, v in levels])
@@ -342,6 +344,8 @@ def windowed(p, folder, binary):
     assert play["phase"] == "playing" and paused["phase"] == "paused" and not paused["errors"], paused["errors"]
     assert (work/"menu.png").stat().st_size > 2000 and (work/"play.png").stat().st_size > 2000
     assert played["tick"] >= 120 and played["digest"] == played["recording"]["digest"]
+    # JavaScript reads 1.0 and writes 1, which would change the recording's fingerprint.
+    assert not re.search(r"[:,\[]-?\d+\.0[,}\]]", (work/"played.json").read_text())
     inputs = [c["input"] for c in played["recording"]["inputs"]]
     # Space, the first controller button and a left click each fire once. D
     # and the left stick move in opposite directions.

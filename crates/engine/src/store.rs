@@ -71,7 +71,7 @@ pub fn head(db:&Connection,name:&str)->Result<String>{
 /// serialized game state untouched, including ordered Psychoscript objects.
 pub fn canonical_request(input:&Value)->Value{
     let mut v=input.clone();
-    crate::program::normalize(&mut v);
+    world::portable_numbers(&mut v);
     v.sort_all_objects();
     v
 }

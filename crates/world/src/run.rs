@@ -1,5 +1,7 @@
 use crate::*;
 mod reload;
+mod numbers;
+pub use numbers::portable_numbers;
 mod hud;
 #[path="run/levels.rs"]mod level_runtime;
 mod experiment;
@@ -79,7 +81,7 @@ impl Run{
     let next=tick+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
     let id=if seq==0{format!("axes-{next}")}else{format!("axes-{next}-{seq}")};
-    self.enqueue(Command{action:Action::Input,seat:0,id,input,..Default::default()})
+    self.issue(Command{action:Action::Input,seat:0,id,input,..Default::default()})
  }
  pub fn set_param(&mut self,name:&str,value:Value)->Result<u32>{
     let stage=self.nav.stage.as_deref().ok_or("set_param requires a scripted scene")?;
@@ -95,7 +97,7 @@ impl Run{
     }
     let next=tick+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
-    self.enqueue(Command{
+    self.issue(Command{
         action:Action::Input,seat:0,id:format!("param-{next}-{seq}"),
         input:serde_json::json!({"params":{name:parsed.to_json()}}),..Default::default()
     })
@@ -114,7 +116,7 @@ impl Run{
     }
     let next=tick+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
-    self.enqueue(Command{
+    self.issue(Command{
         action:Action::Input,seat:0,id:format!("trigger-{next}-{seq}"),
         input:serde_json::json!({"triggers":[{"name":name,"detail":detail}]}),..Default::default()
     })
@@ -145,6 +147,12 @@ impl Run{
  fn input_capacity(&self)->usize{
     self.initial.limit.max(MAX_TICKS) as usize+1024
  }
+ /// Record a new command. Both players and the tools write its numbers one way.
+ pub fn issue(&mut self,mut input:Command)->Result<u32>{
+    portable_numbers(&mut input.input);self.enqueue(input)
+ }
+ /// Queue a command exactly as it is written. Replays use this, because `integrity`
+ /// covers the spelling of every number. New input goes through `issue`.
  pub fn enqueue(&mut self,mut input:Command)->Result<u32>{
     if input.action==Action::Input{
         if self.state.play.is_none(){return Err("input_requires_play".into())}
@@ -154,7 +162,7 @@ impl Run{
     if !valid_id(&input.id){return Err("invalid_input_id".into())}
     if let Some(&tick)=self.keys.get(&input.id){
         if input.tick==0{input.tick=tick}
-        return if self.inputs[&tick].contains(&input){Ok(tick)}else{Err("request_key_mismatch".into())}
+        return if self.inputs[&tick].iter().any(|c|numbers::same(c,&input)){Ok(tick)}else{Err("request_key_mismatch".into())}
     }
     if self.state.result.is_some(){return Err("match_finished".into())}
     if input.tick==0{input.tick=self.state.tick+1}
@@ -256,6 +264,7 @@ impl Run{
  /// tick, in order. It runs before the recording is verified. Trust it only on Ok.
  pub fn restore_observed(&mut self,r:&Recording,see:&mut dyn FnMut(&Run)->Result<()>)->Result<()>{
     if r.inputs.len()>self.input_capacity()||r.version!=ENGINE_API||r.epochs!=self.epochs()||(r.epochs.is_empty()&&r.simulation!=self.simulation)||r.ticks>self.state.limit{return Err("incompatible_recording".into())}
+    let r=&*r.as_written();
     let mut fresh=self.fork_empty()?;
     fresh.instrument(self.temp.profile.metrics.enabled);
     if self.temp.profile.capture{

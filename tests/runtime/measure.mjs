@@ -7,7 +7,7 @@ import { openGPU, serve, initFixture, delay } from './harness.mjs'
 import { shots } from './shots.mjs'
 
 const [root, output]=process.argv.slice(2)
-const {operation,args,route,recording}=JSON.parse(fs.readFileSync(0,'utf8'))
+const {operation,args,route,recording,recordingText}=JSON.parse(fs.readFileSync(0,'utf8'))
 const manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json')))
 if(args.build!==manifest.build)throw Error('Build pin does not match manifest')
 const folder='app-'+manifest.build
@@ -59,11 +59,11 @@ async function trial(){
     const t0=performance.now()
     game.reset(route.seed??config.seed,route.seat??255)
     for(const item of route.commands||[])game.command(JSON.stringify(item))
-    if(route.recording)game.restore(JSON.stringify(route.recording))
+    if(route.recording)game.restore(route.recordingText??JSON.stringify(route.recording))
     else game.advance(route.ticks??config.tickLimit)
     const ms=performance.now()-t0
     const status=JSON.parse(game.status())
-    const recording=JSON.parse(game.save())
+    const saved=game.save(),recording=JSON.parse(saved)
     const receipts=JSON.parse(game.receipts())
     const length=game.tick(),digest=game.digest()
     const checkpoints=[]
@@ -73,7 +73,7 @@ async function trial(){
         game.seek(length)
         checkpoints.push({tick,at,match:game.digest()===digest})
     }
-    game.restore(JSON.stringify(recording))
+    game.restore(saved)
     const restored=game.digest()===digest
     game.free()
     return {status,recording,receipts,ms,checkpoints,restored,memory:wasm.memory.buffer.byteLength,
@@ -127,7 +127,7 @@ try{
         await measureForward({args,page,report,camera})
       }else if(operation==='view.diagnose'){
         const {diagnose}=await import('./diagnostics-view.mjs')
-        await diagnose({args,recording,page,report,snap,shots,output,folder,manifest})
+        await diagnose({args,recording,recordingText,page,report,snap,shots,output,folder,manifest})
       }
       else if(operation==='view.capture')await capture()
       else{

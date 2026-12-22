@@ -188,7 +188,7 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             let cmd:Command=serde_json::from_value(a["command"].clone())?;
             let prior=live.run.revision_at(&live.revision).to_string();
             let count=live.run.epochs().len();
-            scheduled=Some(live.run.enqueue(cmd).map_err(anyhow::Error::msg)?);
+            scheduled=Some(live.run.issue(cmd).map_err(anyhow::Error::msg)?);
             if live.run.epochs().len()<count{
                 live.revision=prior;
                 live.build=None;

@@ -62,7 +62,7 @@ Pin `revision` alongside `build` when reopening a project. With no explicit revi
 
 The command line accepts a JSON object on standard input, including the session and source. For example, `engine sequence.sample - < sample.json`. A stored sequence can be referenced by its name and revision instead of an inline object. Use `sequence.create` with `base`, `sequence`, `timeline` and a stable `requestKey`. Read it with `sequence.read`. Change it through `sequence.patch` on a new base revision. Keep the source revision explicit when comparing alternatives.
 
-A multiplayer authority can provide the same film source. Ask `network.recording` for `lossless: true` and give `sequence.validate`, `sequence.sample`, `film.preview` or `film.plan` its `recordingText` alongside the original sealed build. Use one of `take`, `recording` or `recordingText`. Passing the exact text avoids a JavaScript conversion of a numeric token such as `1.0` to `1` that could otherwise change the command digest. The engine still verifies the entire replay.
+A multiplayer authority can provide the same film source. Ask `network.recording` for `lossless: true` and give `sequence.validate`, `sequence.sample`, `film.preview` or `film.plan` its `recordingText` alongside the original sealed build. Use one of `take`, `recording` or `recordingText`. Passing the exact text avoids a JavaScript conversion of a numeric token such as `1.0` to `1` that could otherwise change the command digest. New recordings never hold `1.0`, and the engine restores the spelling of an older player recording when that gives back its recorded digest, so only other sources need the exact text. The engine still verifies the entire replay.
 
 ### Select a build in Psychoscript
 

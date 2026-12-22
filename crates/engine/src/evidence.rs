@@ -417,6 +417,8 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         let mut route=if let Some(name)=a.opt("route"){p.routes.get(name).context("unknown route")?.clone()}else{a["route"].clone()};
         ensure!(route.is_object(),"expected a named or inline test");
         for field in ["seed","ticks"]{if let Some(value)=a.get(field){route[field]=value.clone()}}
+        // Every runner records the same commands, whichever way the route spells them.
+        if let Some(commands)=route.get_mut("commands"){world::portable_numbers(commands)}
         let mut native=if let Some(build)=a.opt("build"){
             let (sealed,code,_)=jobs::simulation(db,build)?;
             project::play(&sealed,&code,&route)?
@@ -425,6 +427,10 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             "native"=>{native["routeInput"]=route;native}
             other@("browser"|"desktop")=>{
                 input["route"]=route.clone();
+                if !route["recording"].is_null(){
+                    let r:world::Recording=serde_json::from_value(route["recording"].clone())?;
+                    input["route"]["recordingText"]=json!(serde_json::to_string(&r.as_written())?);
+                }
                 let mut out=if other=="desktop"{desktop(db,a.text("build")?,&route)?}else{browser(db,a.text("build")?,&input,&mut blobs)?};
                 if out["verdict"]=="pass"{
                     let mut checks=native["checks"].take();
@@ -432,8 +438,8 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                     for field in ["status","receipts","recording"]{
                         // JSON.stringify writes a whole-valued JS number such as 54.0 as 54.
                         // Canonicalize the JSON transport only. Digests stay bit-exact.
-                        crate::program::normalize(&mut native[field]);
-                        crate::program::normalize(&mut out[field]);
+                        world::portable_numbers(&mut native[field]);
+                        world::portable_numbers(&mut out[field]);
                         items.push(json!({"assert":format!("native.{field}"),"expected":world::fingerprint(&native[field]),
                            "observed":world::fingerprint(&out[field]),"pass":native[field]==out[field]}))
                     }

@@ -195,6 +195,22 @@ fn send(db: &Db, s: &Session, mut work: Value, watch: Watch) -> Result<Value> {
     result
 }
 
+/// A recording for the page. Its commands go as text, because `integrity` covers
+/// 1.0 versus 1 and JavaScript would write both as 1.
+fn replay(recording: &Value) -> Result<Value> {
+    if recording.is_null() {
+        return Ok(Value::Null);
+    }
+    let r: world::Recording =
+        serde_json::from_value(recording.clone()).context("invalid pinned input recording")?;
+    let r = r.as_written();
+    let mut out = json!(r);
+    if r.epochs.is_empty() {
+        let text = r.inputs.iter().map(serde_json::to_string);
+        out["inputs"] = json!(text.collect::<std::result::Result<Vec<_>, _>>()?);
+    }
+    Ok(out)
+}
 pub(crate) fn build(db: &Db, s: &Session, a: &Value, rev: &str) -> Result<String> {
     if let Some(b) = a.opt("build") {
         return Ok(b.into());
@@ -519,7 +535,7 @@ fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Va
         json!({"build":build,"seal":seal,"dir":dir,"work":scratch.0,"width":w,"height":h,
        "series":a["series"],"columns":a["columns"],"ranges":a["gpuRanges"],"measureDraw":a["measureDraw"],"extensionQueries":a["extensionQueries"],"candidate":candidate,"compact":profile=="compact",
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
-       "views":views,"tick":tick,"warmup":warmup,"recording":a["recording"],"frames":frames,"fps":fps,
+       "views":views,"tick":tick,"warmup":warmup,"recording":replay(&a["recording"])?,"frames":frames,"fps":fps,
        "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug,
        "debugDraw":!sweep&&a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false)}),
         watch,

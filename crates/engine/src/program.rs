@@ -6,16 +6,6 @@ use psychoscript::{Runtime,HostValue,HostFunction,Data,ProgramOptions,DisabledCl
 use rusqlite::{OptionalExtension,params};
 use std::{sync::{Arc,atomic::{AtomicUsize,Ordering}},time::Instant};
 
-pub fn normalize(v:&mut Value){
-    match v{
-        Value::Array(xs)=>for x in xs{normalize(x)},
-        Value::Object(obj)=>for x in obj.values_mut(){normalize(x)},
-        Value::Number(n) if n.is_f64()=>{
-            if let Some(d)=n.as_f64(){if d.fract()==0.0&&d.abs()<=9_007_199_254_740_991.{*v=json!(d as i64);}}
-        }
-        _=>{}
-    }
-}
 pub type Host=Arc<dyn Fn(&str,Value)->Result<Value>+Sync+Send>;
 const PRELUDE:&str=r#"async function call(name, args = {}) {
     const response = engineCall(name, args)
@@ -67,7 +57,7 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
             let n=invocations.fetch_add(1,Ordering::Relaxed);
             ensure!(n<128&&init_time.elapsed().as_millis()<u128::from(limits.timeout_ms.unwrap()),"host work budget exhausted");
             let mut arg=args[1].to_json().context("expected JSON arguments")?;
-            normalize(&mut arg);
+            world::portable_numbers(&mut arg);
             ensure!(arg.is_object()&&arg.get("session").is_none(),"the host binds the session");
             if command.is_some_and(|cmd|cmd.session()){arg["session"]=json!(session)}
             let input=world::fingerprint(&(op,crate::store::canonical_request(&arg)));let journal=Db::open(&root,&scope)?;
@@ -120,7 +110,7 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
                 _=>"Inspect the reported line after subtracting hostLines. Check the operation with describe."},
             "hostLines":prelude.lines().count(),"calls":calls,"context":{"task":task,"revision":context["revision"],"session":s.id},"logs":outcome.log_lines()}))
     };
-    normalize(&mut value);
+    world::portable_numbers(&mut value);
     let out=json!({"result":value,"usage":usage,"thumbnails":*thumbnails.lock().unwrap(),"previews":*preview_paths.lock().unwrap(),"videos":*video_paths.lock().unwrap(),"audios":*audio_paths.lock().unwrap(),"calls":calls,"revision":context["revision"],"task":task,"logs":outcome.log_lines(),"truncated":outcome.truncated});
     db.sql.execute("update programs set result=? where actor=? and task=? and result is null",params![out.to_string(),actor,task])?;
     let saved:String=db.sql.query_row("select result from programs where actor=? and task=?",params![actor,task],|r|r.get(0))?;
