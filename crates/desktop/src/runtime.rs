@@ -1333,28 +1333,32 @@ impl DesktopSwapPlan {
         if !clear.is_empty() && !options.preview_params {
             issues.push("clearPreview requires preview: true".into());
         }
-        // The game reports only parameters that its running build declares. Drop
-        // the previews of any that `next` removes while it still can, so the
-        // undo data keeps their values.
-        let game = if clear.is_empty() {
-            Value::Null
-        } else {
-            next.text("world.json").map(|t| parse(&t)["game"].clone()).unwrap_or_default()
+        // The game reports and writes only parameters that its running build
+        // declares. Write those that `next` removes while it still can, so the
+        // undo data keeps the values they had. They go with their parameter.
+        let values = options.params.clone().unwrap_or_default();
+        let declared = |bundle: &Bundle| -> HashSet<String> {
+            if clear.is_empty() && values.is_empty() {
+                return HashSet::new();
+            }
+            let game = bundle.text("world.json").map(|t| parse(&t)["game"].clone()).unwrap_or_default();
+            let hosts = ["play", "passive"].iter().filter_map(|host| game[host]["params"].as_object());
+            hosts.flat_map(|params| params.keys().cloned()).collect()
         };
-        let (kept, removed): (Vec<_>, Vec<_>) = clear.iter().cloned().partition(|name| {
-            ["play", "passive"].iter().any(|host| game[host]["params"].get(name).is_some())
-        });
-        if !removed.is_empty() {
+        let (before, after) = (declared(current), declared(next));
+        let leaves = |name: &String| before.contains(name) && !after.contains(name);
+        let (removed, kept): (Vec<_>, Vec<_>) = clear.iter().cloned().partition(leaves);
+        let (leaving, values): (Map<_, _>, Map<_, _>) = values.into_iter().partition(|(name, _)| leaves(name));
+        if !leaving.is_empty() || !removed.is_empty() {
             steps.insert(
                 0,
                 DesktopSwapStep::ParamSwap {
-                    values: Map::new(),
+                    values: leaving,
                     preview: options.preview_params,
                     clear_preview: removed,
                 },
             );
         }
-        let values = options.params.clone().unwrap_or_default();
         if !values.is_empty() || !kept.is_empty() {
             steps.push(DesktopSwapStep::ParamSwap {
                 values,
@@ -1446,7 +1450,9 @@ fn apply_params_with_host(
             continue;
         }
         if let Some(prev) = before.get(name) {
-            rollback.insert(name.clone(), prev["value"].clone());
+            // A write made while the game is paused still waits for its tick.
+            let waiting = prev.get("pending").filter(|_| prev["source"] != "preview");
+            rollback.insert(name.clone(), waiting.unwrap_or(&prev["value"]).clone());
             if preview && prev["source"] != "preview" {
                 to_clear.push(name.clone());
             }
@@ -3745,6 +3751,13 @@ mod tests {
         assert_eq!(kinds(&kept), vec!["sceneSwap", "paramSwap"]);
         drop_glow.preview_params = false;
         assert!(!DesktopSwapPlan::between(&b3, &b_glow, &drop_glow).compatible);
+        // So is a value that was set without a preview.
+        let set_glow = LiveSwapOptions {
+            params: Some(json!({"glow": 1.0}).as_object().unwrap().clone()),
+            ..LiveSwapOptions::default()
+        };
+        assert_eq!(kinds(&DesktopSwapPlan::between(&b_glow, &b3, &set_glow)), vec!["paramSwap", "sceneSwap"]);
+        assert_eq!(kinds(&DesktopSwapPlan::between(&b3, &b_glow, &set_glow)), vec!["sceneSwap", "paramSwap"]);
 
         // 4. Malformed virtual-page name fails preflight cleanly before mutating runtime.
         let (d_bad_vt, b_bad_vt) = write_bundle(

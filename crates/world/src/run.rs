@@ -114,7 +114,14 @@ impl Run{
     let Some(stage)=self.nav.stage.as_deref() else{return serde_json::json!({"params":{},"triggers":{},"gpuBinding":"@params","gpuParamSlots":crate::params::GPU_PARAM_SLOTS,"gpuTriggerOffset":crate::params::GPU_PARAM_SLOTS})};
     let empty=crate::params::RuntimeParams::default();
     let active=self.state.play.as_ref().map_or(&empty,|p|&p.params);
-    active.describe(&stage.param_specs,&stage.trigger_specs,preview)
+    let mut out=active.describe(&stage.param_specs,&stage.trigger_specs,preview);
+    // A write is committed by the next tick. Until then `value` is the old one.
+    for command in self.inputs.get(&(self.state.tick+1)).into_iter().flatten(){
+        for (name,value) in command.input.get("params").and_then(Value::as_object).into_iter().flatten(){
+            if let Some(row)=out["params"].get_mut(name){row["pending"]=value.clone();}
+        }
+    }
+    out
  }
  pub fn params_snapshot(&self,preview:Option<&BTreeMap<String,crate::params::ParamValue>>)->Value{
     let empty=crate::params::RuntimeParams::default();

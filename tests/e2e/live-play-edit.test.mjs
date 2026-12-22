@@ -520,7 +520,7 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     const liveBuildAfterRedo = afterRedo.build
 
     // 9. ProgramSwap in frozen frame (update gameplay script to state.version = 2 without restarting).
-    const scriptV2 = scriptV1.replace('version: 1', 'version: 2')
+    const scriptV2 = scriptV1.replace('version: 1', 'version: 2, glow: f.params?.glow ?? null')
     const progPatch = await pe(['scene.patch', JSON.stringify({
       base: rev,
       requestKey: 'k-patch-prog',
@@ -568,6 +568,17 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.deepEqual(untuned.rollback.params, { glow: 4.5 }, JSON.stringify(untuned.rollback))
     const retuned = await pe(['runtime.apply', JSON.stringify({ ...untuned.rollback, requestKey: 'k-retune' })], sid)
     assert.deepEqual(retuned.rollback.clearPreview, ['glow'], JSON.stringify(retuned.rollback))
+    // 9c. Undo and redo the same edit when it sets the value without a preview. The build restored by the
+    // undo does not declare the parameter, and the frozen game has not reached the tick that commits it.
+    await pe(['runtime.apply', JSON.stringify({ ...retuned.rollback, build: b3, requestKey: 'k-leave-param' })], sid)
+    const committed = await pe(['runtime.apply', JSON.stringify({
+      attachment: att, fromBuild: b3, build: b4, params: { glow: 2.5 }, requestKey: 'k-commit-param',
+    })], sid)
+    assert.deepEqual(committed.rollback.params, { glow: 1 }, JSON.stringify(committed.rollback))
+    const uncommitted = await pe(['runtime.apply', JSON.stringify({ ...committed.rollback, requestKey: 'k-undo-commit' })], sid)
+    assert.equal(uncommitted.rollback.build, b4)
+    assert.deepEqual(uncommitted.rollback.params, { glow: 2.5 }, JSON.stringify(uncommitted.rollback))
+    await pe(['runtime.apply', JSON.stringify({ ...uncommitted.rollback, requestKey: 'k-redo-commit' })], sid)
 
     // 10. Resume (F1) and verify simulation resumes cleanly at T + 1 with the newly swapped script!
     await pe(['runtime.input', JSON.stringify({
@@ -578,6 +589,7 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     const resumed = await pe(['runtime.query', JSON.stringify({ attachment: att, parts: ['gameplay'] })], sid)
     assert.ok(resumed.stamp.tick > frozenTick, `expected tick to advance past ${frozenTick}, got ${resumed.stamp.tick}`)
     assert.equal(resumed.gameplay.state.version, 2, 'resumed tick T+1 must run the live-swapped script')
+    assert.equal(resumed.gameplay.state.glow, 2.5, 'the redone parameter must reach the script')
     const resumedSel = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
     assert.equal(resumedSel.paused, false)
 

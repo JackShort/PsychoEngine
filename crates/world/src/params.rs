@@ -429,6 +429,27 @@ impl RuntimeParams {
         Ok(Self { values, triggers })
     }
 
+    /// The state of a build that declares `specs`, with what `self` has reached
+    /// in a build it replaces. `fresh` is the new build's own start. A value
+    /// someone set stays while its new declaration allows it. One nobody set
+    /// takes the new default. Triggers keep their counts.
+    pub fn carried(&self, specs: &BTreeMap<String, ParamSpec>, mut fresh: Self) -> Self {
+        for (name, entry) in &mut fresh.values {
+            let Some(old) = self.values.get(name).filter(|e| e.source != ParamSource::Default) else {
+                continue;
+            };
+            if let Ok(value) = specs[name].parse_value(name, &old.value.to_json()) {
+                *entry = ParamEntry { value, slot: entry.slot, ..old.clone() };
+            }
+        }
+        for (name, entry) in &mut fresh.triggers {
+            if let Some(old) = self.triggers.get(name) {
+                *entry = TriggerEntry { slot: entry.slot, ..old.clone() };
+            }
+        }
+        fresh
+    }
+
     pub fn set(
         &mut self,
         specs: &BTreeMap<String, ParamSpec>,
