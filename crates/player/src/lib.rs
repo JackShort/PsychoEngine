@@ -39,6 +39,8 @@ mod stream;
 mod levels;
 mod camera_arm;
 mod tier;
+mod pools;
+#[cfg(not(target_arch="wasm32"))]mod card;
 mod output;
 mod render;
 mod ui;

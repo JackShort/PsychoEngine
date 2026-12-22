@@ -38,18 +38,17 @@ pub struct Resources{
  pub checks:u32,pub misses:u32,pub peak_error:f32,
 }
 impl Resources{
- pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],tier:crate::tier::Tier,actors:&[ensemble::Outfit])->Result<Self,String>{
-    let compact=tier.compact();
+ pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets,actors:&[ensemble::Outfit])->Result<Self,String>{
+    let compact=budgets.tier.compact();
     check_manifest(&manifest)?;
     let mut g=Geometry::decode(&manifest.pages[0],base)?;
     art::refinement::validate_prototypes(&manifest,&g)?;
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
-    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},tier)?;
+    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets)?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
-    let render_budgets=tier.resolve(p,d.limits().max_texture_dimension_2d);
-    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,render_budgets.cut_indices)?;
+    let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,budgets.cut_indices)?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
     let max_vertices=manifest.pages.iter().skip(1).try_fold(vertex_count,|s,t|s.checked_add(t.vertex_count as usize)).ok_or("vertex capacity")?;
     let max_indices=manifest.pages.iter().skip(1).try_fold(index_count,|s,t|s.checked_add(t.index_count as usize)).ok_or("index capacity")?;

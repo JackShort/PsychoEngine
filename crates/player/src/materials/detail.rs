@@ -38,6 +38,10 @@ impl Detail {
             0
         }
     }
+    /// Bytes of the arrays that exist.
+    pub fn bytes(&self, blocks: bool) -> usize {
+        self.resident(0, blocks) + self.resident(1, blocks)
+    }
     fn planned(&self, blocks: bool) -> usize {
         if blocks {
             self.layout.count[0] as usize * paired_bc7_bytes(DETAIL_EDGES[0])

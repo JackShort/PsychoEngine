@@ -179,6 +179,13 @@ impl Materials{
     }
 }
 impl Materials{
+    /// The texture pool: virtual tiles and the 1K and 2K arrays. The base
+    /// arrays every material always has are counted apart.
+    pub fn pool_report(&self,budgets:&crate::tier::RenderBudgets)->serde_json::Value{
+        let (tiles,arrays)=(self.tiles.cache_bytes(),self.detail.bytes(self.format.compressed()));
+        serde_json::json!({"limit":budgets.texture_pool,"used":tiles+arrays,"tiles":tiles,"arrays":arrays,
+            "base":self.bytes.saturating_sub(tiles+arrays)})
+    }
     /// Once a frame: take the newest tile feedback and upload what has
     /// arrived. True when the tile cache was just allocated.
     pub fn virtual_frame(&mut self,d:&w::Device,q:&w::Queue)->bool{

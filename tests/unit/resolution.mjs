@@ -50,13 +50,13 @@ test('shadow cache distinguishes auto, disabled and fixed caps from bad preferen
   }
 })
 
-function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB}={}){
+function window(r,begin,cost,{interval=16.7,refresh=8.3,renderer='spatial',bytes=100e6,targetHz,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB,memoryPools}={}){
    const gpu=[]
    for(let frame=begin+1;frame<=begin+32;frame++){
      r.present(frame,interval,refresh)
      if(cost!==null)gpu.push(frame,cost,...Array(10).fill(0))
    }
-   return r.update({frame:begin+32,bytes,gpu,renderer,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB,device:{timestampsAvailable:cost!==null}},targetHz)
+   return r.update({frame:begin+32,bytes,gpu,renderer,scalableTargetBytes,sunCascadeRefresh,memoryBudgetMiB,memoryPools,device:{timestampsAvailable:cost!==null}},targetHz)
 }
 test('promotion reclaims automatic depth but respects fixed cache and non-cache headroom',()=>{
   const mib=1048576
@@ -66,6 +66,20 @@ test('promotion reclaims automatic depth but respects fixed cache and non-cache 
     for(let i=0;i<6;i++)window(r,i*32,3,{bytes:383*mib,scalableTargetBytes:48*mib,sunCascadeRefresh})
     assert.equal(r.scale,expected,mode+' '+used)
   }
+})
+
+test('full pools never lower the scale, only what is outside them does',()=>{
+  const mib=1048576
+  const run=(used,limit)=>{
+    const r=new Resolution()
+    const memoryPools={textures:{limit:600*mib,used:600*mib},other:{limit:limit*mib,used:used*mib}}
+    for(let i=0;i<6;i++)window(r,i*32,3,{bytes:(900+used)*mib,scalableTargetBytes:90*mib,memoryPools})
+    return r
+  }
+  assert.equal(run(150,384).scale,.93)
+  const full=run(400,384)
+  assert.equal(full.history.at(-1).reason,'memory')
+  assert(full.scale<.88)
 })
 
 test('sustained pressure backs off and delayed samples never drive a new scale',()=>{

@@ -135,7 +135,7 @@ This pass improves held close views. It cannot restore all shading, interiors, i
 
 ## Bounded residency
 
-Model hierarchy pages live in a pool with a fixed budget per profile: 128 MiB at Standard, 48 MiB at Compact and 24 MiB at Mobile. `renderer.report().tier.geometryBudget` gives the active value. The foundation, conventional detail levels and prototype hierarchy pages keep a fixed region of their own and never leave it. When every hierarchy page of a build fits the budget, the pool is exactly their total and nothing is evicted unless a diagnostic lowers the ceiling. Otherwise each of the vertex and index pools holds the budget plus the largest page.
+Model hierarchy pages live in a pool with a fixed budget per profile: 1024 MiB at Ultra, 512 MiB at High, 128 MiB at Standard, 48 MiB at Compact and 24 MiB at Mobile. It is one of three separate [graphics memory pools](graphics-memory.md), and a small card lowers it. `renderer.report().tier.geometryBudget` gives the active value. The foundation, conventional detail levels and prototype hierarchy pages keep a fixed region of their own and never leave it. When every hierarchy page of a build fits the budget, the pool is exactly their total and nothing is evicted unless a diagnostic lowers the ceiling. Otherwise each of the vertex and index pools holds the budget plus the largest page.
 
 1. The pack pass marks every page that a node of the current cut drew from or opened. A selected node whose children were prefetched also marks its children's page. The readback ring folds these marks into a last-needed frame per page.
 2. A page may leave only after it has been resident for 8 observed cut frames and no cut has marked it for 8 more. The foundation is never a candidate.

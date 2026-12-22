@@ -188,7 +188,7 @@ impl Renderer {
             next,
             geometry.visuals,
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
-            self.tier,
+            &self.render_budgets,
         )?;
         let mut materials = Materials::new_with_virtual_budget(&self.device, &next.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
         materials.install(&self.queue, coarse)?;
@@ -438,7 +438,7 @@ impl Renderer {
                 &manifest.materials,
             );
             let cast = Cast::new(&game.project);
-            let mut world = Resources::new(d, q, &game.project, manifest, &base, self.tier, &[])?;
+            let mut world = Resources::new(d, q, &game.project, manifest, &base, &self.render_budgets, &[])?;
             let transport = Transport::new(
                 d,
                 &world.manifest,
