@@ -45,6 +45,25 @@ fn texture_format(format:Format)->w::TextureFormat{
         Format::Etc2Rgba8=>w::TextureFormat::Etc2Rgba8Unorm,
     }
 }
+/// `Format::encode`, with a large level split over the processor cores. A map
+/// uploads on the thread that presents, which waits for this. Every block
+/// stands alone, so strips of whole block rows join to the same bytes.
+fn encode(format:Format,rgba:&[u8],width:u32,height:u32)->Option<Vec<u8>>{
+    #[cfg(not(target_arch="wasm32"))]
+    if format.compressed()&&height%4==0&&width*height>=256*256{
+        let cores=std::thread::available_parallelism().map_or(1,|n|n.get()).min(8) as u32;
+        let strip=(height/4).div_ceil(cores)*4;
+        return std::thread::scope(|scope|{
+            let parts:Vec<_>=rgba.chunks((width*4*strip) as usize)
+                .map(|part|scope.spawn(move||format.encode(part,width,part.len() as u32/(width*4))))
+                .collect();
+            let mut out=Vec::with_capacity(format.bytes(width,height));
+            for part in parts{out.extend(part.join().expect("block encoder")?)}
+            Some(out)
+        });
+    }
+    format.encode(rgba,width,height)
+}
 pub(super) fn write_mip(
     q:&w::Queue,
     texture:&w::Texture,
@@ -56,7 +75,7 @@ pub(super) fn write_mip(
     rgba:&[u8],
     format:Format,
 ){
-    if let Some(encoded)=format.encode(rgba,width,height){
+    if let Some(encoded)=encode(format,rgba,width,height){
         let bx=width.div_ceil(4);
         let by=height.div_ceil(4);
         q.write_texture(
@@ -232,5 +251,23 @@ impl Materials{
     pub fn virtual_receive(&mut self,slot:u32,packet:&[u8])->Result<usize,String>{
         if !self.tiles.active(){return Err("this profile streams no virtual tiles".into())}
         self.tiles.receive(slot,packet)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn a_level_split_over_cores_encodes_to_the_same_blocks(){
+        for (width,height) in [(256,256),(512,508),(1024,512),(2048,36)]{
+            let rgba:Vec<u8>=(0..width*height).flat_map(|i:u32|{
+                let (x,y)=(i%width,i/width);
+                [(x*y/7) as u8,(x^y) as u8,(i.wrapping_mul(2_654_435_761)>>24) as u8,if y%64<40{255}else{(x+y) as u8}]
+            }).collect();
+            for format in [Format::Bc7,Format::Astc4x4,Format::Etc2Rgba8]{
+                assert!(encode(format,&rgba,width,height)==format.encode(&rgba,width,height),"{format:?} {width}x{height}");
+            }
+            assert!(encode(Format::Rgba8,&rgba,width,height).is_none());
+        }
     }
 }
