@@ -485,8 +485,8 @@ fn matrix_stretch(m: mat4x4f) -> f32 {
 // GPU-side skinned cluster bound updater: poses every skinned node's AABB and
 // error directly from `model_joints` before `refinement.wgsl::assess`.
 @compute @workgroup_size(64)
-fn pose_skinned_nodes(@builtin(global_invocation_id) id: vec3u) {
-    let i = id.x;
+fn pose_skinned_nodes(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let i = ((wg.x + (wg.y * 65535u)) * 64u) + lane;
     if i >= arrayLength(&cluster_nodes) { return; }
     let rest = cluster_rest_nodes[i];
     let info = cluster_skin_meta[rest.tree.y];

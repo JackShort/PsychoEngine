@@ -27,11 +27,16 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  let mut index=Manifest{version:1,..Default::default()};
  let mut base=Geometry::default();
  let mut details:BTreeMap<u32,Geometry>=BTreeMap::new();
+ let geom=project.budgets().geometry;
+ let scenery_vertices=geom.vertices.min(u32::MAX as usize).saturating_sub(500_000);
+ let scenery_indices=geom.indices.min(u32::MAX as usize);
+ let proto_vertices=geom.vertices.min(u32::MAX as usize)/2;
+ let proto_indices=geom.indices.min(u32::MAX as usize)/2;
  // Keep tiny generated replacements whole. Removing an alpha-tested card
  // from a thicket can expose a hole much larger than the geometry it saves.
  let mut resident_budget=256*1024usize;
  let mut support=crate::refinement::Support::default();
- let mut cutouts=crate::refinement::foliage::Budget::default();
+ let mut cutouts=crate::refinement::foliage::Budget::with_geometry_limits(scenery_vertices,scenery_indices);
  for (id,name) in [(1000,"terrain"),(1001,"highlands"),(1002,"meadow"),(1003,"forest")]{index.labels.insert(id,name.into());}
  if ["spruce-tip","pine-spray","beech-bark"].iter().all(|k|project.assets.contains_key(*k)){
     let id=0x700000;
@@ -49,7 +54,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
     details.entry(7).or_default().add(&high,id,7,INSTANCE,0);
     index.prototypes.push(Prototype{id,name:"spruce".into(),role:"pine".into(),instances:vec![],scatter:true});
  }
- let mut spatial=crate::refinement::Budget::default();
+ let mut spatial=crate::refinement::Budget::for_project(project);
  for (key,asset) in &project.assets{
     if asset.format!="prototype"||!meshes.contains_key(key){continue}
     let index_id=0x700000+index.prototypes.len()as u32;
@@ -64,7 +69,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
             .filter(|p|p.asset.as_ref().map_or(p.kind==role,|id|id==key)).count()
     };
     let clustered=crate::refinement::prototype(&asset.settings,high,low,index_id,page,count,base.mesh.indices.len()as u32,
-        details.get(&page).map_or(0,|g|g.mesh.indices.len()as u32),&mut spatial)?;
+        details.get(&page).map_or(0,|g|g.mesh.indices.len()as u32),&mut spatial,proto_vertices,proto_indices)?;
     let (low,refined)=if let Some((foundation,children,_))=&clustered{(foundation,children)}else{(low,high)};
     base.add(low,index_id,page,INSTANCE|PARENT,threshold);
     let masked=matches!(role,"tree"|"pine"|"shrub")||asset.settings["parts"].as_array().is_some_and(|parts|
@@ -212,12 +217,12 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
           base.add(&mesh,id,page,flags,match p.kind.as_str(){"tree"=>128,"arch"=>90,"tower"=>95,_=>75});
           proxies(&mut index.proxies,m,p,id,&mesh);
        }
-       if base.mesh.verts.len()+details.values().map(|d|d.mesh.verts.len()).sum::<usize>()>MAX_VERTICES-500000{return Err("geometry exceeds vertex budget".into())}
+       if base.mesh.verts.len()+details.values().map(|d|d.mesh.verts.len()).sum::<usize>()>scenery_vertices{return Err("geometry exceeds vertex budget".into())}
     }
  }
  if index.lights.len()>256||index.proxies.len()>2048{return Err("too many lights or GI instances".into())}
  // Rounding slack may improve a masked parent only after every other range fits.
- let ceiling=(MAX_VERTICES-500000).saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
+ let ceiling=scenery_vertices.saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
  let model_pages=crate::visual::compile(project,meshes,models,&mut index.visuals,&mut base.visuals)?;
  index.traced=crate::trace::cook(project,&index.visuals,&base);

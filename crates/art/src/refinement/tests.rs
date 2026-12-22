@@ -421,7 +421,19 @@ mod cooker{
         mesh
     };
     let cook=|settings:serde_json::Value,high:&crate::Mesh|{
-        prototype(&settings,high,&sheet(16,12),0x700000,1,4,0,0,&mut Budget::default()).unwrap()
+        prototype(
+            &settings,
+            high,
+            &sheet(16,12),
+            0x700000,
+            1,
+            4,
+            0,
+            0,
+            &mut Budget::default(),
+            crate::scene::MAX_VERTICES / 2,
+            crate::scene::MAX_INDICES / 2,
+        ).unwrap()
     };
     // No key keeps the conventional pair whatever the size, as does false.
     let big=sheet(256,160);
@@ -553,6 +565,40 @@ mod cooker{
     assert_eq!(cook(&p).0.visuals.conventional[&0],"transparent");
     p.assets.get_mut("panels").unwrap().settings=json!({"clustered":false});
     assert_eq!(cook(&p).0.visuals.conventional[&0],"disabled");
+ }
+
+ #[test]
+ fn native_target_lifts_browser_clustering_and_page_limits() {
+    let mut web_project = scene();
+    web_project.game.budgets = Some(serde_json::from_value(json!({"profile": "web"})).unwrap());
+    assert_eq!(Limits::for_project(&web_project), Limits::PORTABLE);
+
+    let mut native_project = scene();
+    native_project.game.budgets = Some(serde_json::from_value(json!({"profile": "desktop"})).unwrap());
+    assert_eq!(Limits::for_project(&native_project), Limits::NATIVE);
+
+    let asset_settings = web_project.assets["panels"].settings.clone();
+    // Near the portable 1056 page ID ceiling: web/portable refuses clustering with
+    // "page budget", while desktop-native continues past 1056 into NATIVE_MAX_PAGE_ID.
+    let mut web_models = Models::new(&web_project, &BTreeMap::from([("panels".into(), grid())]));
+    let mut web_data = grid();
+    let mut web_groups = vec![];
+    let mut web_pages = BTreeMap::new();
+    let web_reason = web_models
+        .cook("panels", &asset_settings, 0, 0, PORTABLE_MAX_PAGE_ID - 1, &mut web_data, &mut web_groups, &mut web_pages)
+        .unwrap();
+    assert_eq!(web_reason, "page budget");
+    assert!(web_pages.is_empty());
+
+    let mut native_models = Models::new(&native_project, &BTreeMap::from([("panels".into(), grid())]));
+    let mut native_data = grid();
+    let mut native_groups = vec![];
+    let mut native_pages = BTreeMap::new();
+    let native_reason = native_models
+        .cook("panels", &asset_settings, 0, 0, PORTABLE_MAX_PAGE_ID - 1, &mut native_data, &mut native_groups, &mut native_pages)
+        .unwrap();
+    assert_eq!(native_reason, "clustered");
+    assert!(native_pages.keys().any(|&id| id >= PORTABLE_MAX_PAGE_ID));
  }
 }
 

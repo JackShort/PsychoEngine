@@ -201,7 +201,11 @@ pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
     Ok(c)
 }
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
-    crate::native_extensions::web(p)?;
+    if p.budgets().is_native() {
+        crate::native_extensions::validate(p)?;
+    } else {
+        crate::native_extensions::web(p)?;
+    }
     let bytes=compile(p)?;
     crate::assets::check_rights(p)?;
     crate::levels::cook(p,root,dir)?;

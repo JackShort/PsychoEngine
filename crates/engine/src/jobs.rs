@@ -19,21 +19,43 @@ pub fn enable_cli_workers() {
 fn frontend(files:&BTreeMap<String,Vec<u8>>)->BTreeMap<&String,String>{
     files.iter().map(|(k,v)|(k,world::digest(v))).collect()
 }
+fn build_limits(budgets: &world::ResolvedBudgets) -> Value {
+    let ref_limits = art::refinement::Limits::for_native(budgets.is_native());
+    let scenery_vertices = budgets.geometry.vertices.min(u32::MAX as usize).saturating_sub(500_000);
+    let scenery_indices = budgets.geometry.indices.min(u32::MAX as usize);
+    json!({
+        "standardStartup": 8_000_000,
+        "compactStartup": 6_000_000,
+        "detailPages": ref_limits.detail_pages,
+        "placedNodes": ref_limits.placed_nodes,
+        "placedGroups": ref_limits.placed_groups,
+        "cutIndices": ref_limits.cut_indices,
+        "morphDeltas": art::visual::max_morph_deltas(budgets.is_native()),
+        "parts": art::visual::max_parts(budgets.is_native()),
+        "sceneryVertices": scenery_vertices,
+        "sceneryIndices": scenery_indices,
+    })
+}
 fn plan(db:&Db,rev:&str)->Result<Value>{
     let p=store::read(&db.sql,rev)?;
-    crate::native_extensions::web(&p)?;
+    let budgets=p.budgets();
+    if budgets.is_native() {
+        crate::native_extensions::validate(&p)?;
+    } else {
+        crate::native_extensions::web(&p)?;
+    }
     let web=pack::frontend()?;
     let code=project::compile(&p)?;
     let rights=assets::check_rights(&p).err().map(|e|e.to_string());
     let sources=p.assets.iter().map(|(name,v)|(name,&v.digest)).collect::<BTreeMap<_,_>>();
     let bytes=p.assets.values().map(|v|v.bytes).sum::<usize>();
-    let budgets=p.budgets();
+    let build_target=if budgets.is_native(){"native"}else{"webgpu"};
     let settings=json!({"engine":crate::VERSION,"api":world::ENGINE_API,"tree":world::fingerprint(&p),
-        "module":world::digest(&code),"client":frontend(&web),"sources":sources,"target":"webgpu","wire":pack::WIRE_FORMAT});
+        "module":world::digest(&code),"client":frontend(&web),"sources":sources,"target":build_target,"wire":pack::WIRE_FORMAT});
     Ok(json!({"revision":rev,"inputs":settings,"fingerprint":world::fingerprint(&settings),"sourceBytes":bytes,
         "entities":p.scene.entities.len(),"deliverable":rights.is_none(),"rightsError":rights,
         "target":budgets.target.as_str(),"budgets":budgets,"webPortabilityWarnings":budgets.web_portability_warnings_for_project(&p),
-        "limits":{"standardStartup":8_000_000,"compactStartup":6_000_000}}))
+        "limits":build_limits(&budgets)}))
 }
 // Preflight offers a read-only snapshot of these same admission checks.
 // Only the transaction in queue reserves a slot.
@@ -400,7 +422,9 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     }
     let dir=locate(db,&build)?;
     let proof=pack::verify(&dir)?;
-    pack::require_notices(&project::json_file(dir.join("manifest.json"))?)?;
+    let sealed_manifest:Value=project::json_file(dir.join("manifest.json"))?;
+    ensure!(sealed_manifest["target"].as_str()!=Some("native"),"build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
+    pack::require_notices(&sealed_manifest)?;
     let options=pack::ExportOptions::from_args(a)?;
     let debug_draw=pack::debug_draw_requested(a)?;
     let input=Path::new(a.text("path")?);
@@ -641,5 +665,28 @@ mod tests {
         let loaded = store::read(&db.sql, &rev_web)?;
         assert!(!loaded.budgets().web_portability_warnings().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn build_limits_differentiate_desktop_native_from_web_target() {
+        let web = world::ResolvedBudgets::web();
+        let web_limits = build_limits(&web);
+        assert_eq!(web_limits["detailPages"], json!(art::refinement::PORTABLE_DETAIL_PAGES));
+        assert_eq!(web_limits["placedNodes"], json!(art::refinement::MAX_PLACED_NODES));
+        assert_eq!(web_limits["placedGroups"], json!(art::refinement::MAX_PLACED_GROUPS));
+        assert_eq!(web_limits["cutIndices"], json!(art::refinement::MAX_CUT_INDICES));
+        assert_eq!(web_limits["morphDeltas"], json!(art::visual::MAX_MORPH_DELTAS));
+        assert_eq!(web_limits["parts"], json!(art::visual::MAX_PARTS));
+        assert_eq!(web_limits["sceneryVertices"], json!(world::budgets::DEFAULT_GEOMETRY_VERTICES - 500_000));
+
+        let native = world::ResolvedBudgets::profile("desktop").unwrap();
+        let native_limits = build_limits(&native);
+        assert_eq!(native_limits["detailPages"], json!(art::refinement::NATIVE_DETAIL_PAGES));
+        assert_eq!(native_limits["placedNodes"], json!(art::refinement::NATIVE_MAX_PLACED_NODES));
+        assert_eq!(native_limits["placedGroups"], json!(art::refinement::NATIVE_MAX_PLACED_GROUPS));
+        assert_eq!(native_limits["cutIndices"], json!(art::refinement::NATIVE_MAX_CUT_INDICES));
+        assert_eq!(native_limits["morphDeltas"], json!(art::visual::NATIVE_MAX_MORPH_DELTAS));
+        assert_eq!(native_limits["parts"], json!(art::visual::NATIVE_MAX_PARTS));
+        assert!(native_limits["sceneryVertices"].as_u64().unwrap() > world::budgets::MAX_GEOMETRY_VERTICES as u64);
     }
 }

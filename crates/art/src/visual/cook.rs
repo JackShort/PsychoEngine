@@ -40,8 +40,9 @@ impl Cook<'_> {
                 } else {
                     shape::build(v)?
                 };
-                data.model.validate(&data.stream)?;
-                data.model.validate_detail(&data.detail)?;
+                let native = self.project.budgets().is_native();
+                data.model.validate_for(&data.stream, native)?;
+                data.model.validate_detail_for(&data.detail, native)?;
                 // Identity excludes atlas slots and proxy boxes. Compute it
                 // before optional hierarchy construction changes the mesh.
                 data.model.mesh_id = data.mesh_id();
@@ -88,7 +89,7 @@ impl Cook<'_> {
                         self.vertices, geom.vertices, self.indices, geom.indices
                     ));
                 }
-                if self.deltas > MAX_MORPH_DELTAS
+                if self.deltas > max_morph_deltas(native)
                     || self.base.keys.len() + data.stream.keys.len() > MAX_KEYS
                 {
                     return Err("visual geometry or animation budget exceeded".into());
@@ -146,7 +147,7 @@ impl Cook<'_> {
                 binding.check_mesh(&model.mesh_id,model.vertex_count,model.detail_vertex_count)?;
             }
             self.catalog.slots.push(slot);
-            if self.catalog.slots.len() > MAX_PARTS {
+            if self.catalog.slots.len() > max_parts(self.project.budgets().is_native()) {
                 return Err("too many placed visual parts".into());
             }
         }
@@ -184,14 +185,16 @@ pub fn compile(
                 .map_err(|err| format!("{} Visual: {err}", e.id))?;
         }
     }
-    c.base.validate()?;
-    c.catalog.validate(c.base)?;
+    let native = project.budgets().is_native();
+    c.base.validate_for(native)?;
+    c.catalog.validate_for(c.base, native)?;
     let geom = project.budgets().geometry;
+    let page_limit = crate::refinement::Limits::for_native(native).detail_pages;
     let total_v = c.base.vertices.len() + c.details.values().map(|s| s.vertices.len()).sum::<usize>();
     let total_i = c.base.indices.len() + c.details.values().map(|s| s.indices.len()).sum::<usize>();
-    if c.details.len() > 1024 || total_v > geom.vertices || total_i > geom.indices {
+    if c.details.len() > page_limit || total_v > geom.vertices || total_i > geom.indices {
         return Err(format!(
-            "visual geometry or page budget exceeded: {} pages (limit 1024), {total_v} vertices (limit {}), {total_i} indices (limit {})",
+            "visual geometry or page budget exceeded: {} pages (limit {page_limit}), {total_v} vertices (limit {}), {total_i} indices (limit {})",
             c.details.len(),
             geom.vertices,
             geom.indices

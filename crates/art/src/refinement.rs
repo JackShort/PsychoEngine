@@ -29,6 +29,52 @@ pub const MAX_PLACED_GROUPS: usize = 16_384;
 /// Indices of one domain's shared output when it must hold every floor and
 /// the largest cut together. The profile budget is usually far smaller.
 pub const MAX_CUT_INDICES: usize = 16 << 20;
+/// Visual detail pages use IDs `32..` outside the 32-bit scenery request mask.
+/// Portable/browser builds cap detail pages at 1,024 (`1056` max page ID).
+pub const PORTABLE_DETAIL_PAGES: usize = 1_024;
+pub const PORTABLE_MAX_PAGE_ID: u32 = 32 + PORTABLE_DETAIL_PAGES as u32;
+/// Desktop-native builds (`game.budgets.target = "native"`) lift browser-sized
+/// clustering and page limits so dense scenes can fill multi-hundred-MiB to GiB
+/// desktop geometry pools.
+pub const NATIVE_DETAIL_PAGES: usize = 16_384;
+pub const NATIVE_MAX_PAGE_ID: u32 = 32 + NATIVE_DETAIL_PAGES as u32;
+pub const NATIVE_MAX_PLACED_NODES: usize = 4 << 20;
+pub const NATIVE_MAX_PLACED_GROUPS: usize = 65_535;
+pub const NATIVE_MAX_CUT_INDICES: usize = 64 << 20;
+
+/// Active clustered-geometry and detail-page ceilings for either portable
+/// (browser/WebGPU) or desktop-native (`game.budgets.target = "native"`) builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub placed_nodes: usize,
+    pub placed_groups: usize,
+    pub cut_indices: usize,
+    pub detail_pages: usize,
+    pub max_page_id: u32,
+}
+
+impl Limits {
+    pub const PORTABLE: Self = Self {
+        placed_nodes: MAX_PLACED_NODES,
+        placed_groups: MAX_PLACED_GROUPS,
+        cut_indices: MAX_CUT_INDICES,
+        detail_pages: PORTABLE_DETAIL_PAGES,
+        max_page_id: PORTABLE_MAX_PAGE_ID,
+    };
+    pub const NATIVE: Self = Self {
+        placed_nodes: NATIVE_MAX_PLACED_NODES,
+        placed_groups: NATIVE_MAX_PLACED_GROUPS,
+        cut_indices: NATIVE_MAX_CUT_INDICES,
+        detail_pages: NATIVE_DETAIL_PAGES,
+        max_page_id: NATIVE_MAX_PAGE_ID,
+    };
+    pub const fn for_native(native: bool) -> Self {
+        if native { Self::NATIVE } else { Self::PORTABLE }
+    }
+    pub fn for_project(project: &world::Project) -> Self {
+        Self::for_native(project.budgets().is_native())
+    }
+}
 pub const MAX_DEPTH: u32 = 12;
 /// Levels of a group below its roots.
 pub const MAX_APEX: usize = 4;

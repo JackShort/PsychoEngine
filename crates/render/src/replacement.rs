@@ -188,10 +188,11 @@ impl Renderer {
         base: &[u8],
         coarse: &[u8],
     ) -> Result<(Option<Visuals>, Option<Materials>, SteadyBindings), String> {
-        check_manifest(next)?;
+        let native = game.project.budgets().is_native();
+        check_manifest(next, native)?;
         self.extensions.check_layers(next)?;
         let world = &self.steady.world;
-        let geometry = scene::Geometry::decode(&next.pages[0], base)?;
+        let geometry = scene::Geometry::decode_for(&next.pages[0], base, native)?;
         if fixed_signature(next, base, geometry.visuals.byte_len()) != world.fixed_signature {
             return Err("Static scenery, terrain instances, labels, lights or cast changed".into());
         }
@@ -377,9 +378,10 @@ impl Renderer {
             });
         let keep_materials = manifest_same && (coarse.is_empty() || all_digested_resident);
 
+        let native = self.steady.world.native;
         let staged = if keep_materials {
             (|| -> Result<Option<(Materials, SteadyBindings)>, String> {
-                check_manifest(&manifest)?;
+                check_manifest(&manifest, native)?;
                 self.extensions.check_layers(&manifest)?;
                 if !coarse.is_empty() {
                     material::check_initial(&manifest.materials, &coarse)?;
@@ -391,7 +393,7 @@ impl Renderer {
             let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
             let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
             let built = (|| -> Result<(Materials, SteadyBindings), String> {
-                check_manifest(&manifest)?;
+                check_manifest(&manifest, native)?;
                 self.extensions.check_layers(&manifest)?;
                 if !coarse.is_empty() {
                     material::check_initial(&manifest.materials, &coarse)?;
@@ -523,7 +525,7 @@ impl Renderer {
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
         let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, extensions::Runtime), String> {
-            check_manifest(&manifest)?;
+            check_manifest(&manifest, game.project.budgets().is_native())?;
             let d = &self.device;
             let q = &self.queue;
             let p = &self.program;

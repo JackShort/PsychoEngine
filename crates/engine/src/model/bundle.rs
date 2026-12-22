@@ -396,9 +396,10 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
             detail_indices: asset.detail.indices.len(),
         });
         deltas += asset.stream.deltas.len() + asset.detail.deltas.len();
+        let morph_cap = art::visual::max_morph_deltas(p.budgets().is_native());
         ensure!(
-            deltas <= MAX_MORPH_DELTAS,
-            "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored records (deltas and indices) > {MAX_MORPH_DELTAS}"
+            deltas <= morph_cap,
+            "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored records (deltas and indices) > {morph_cap}"
         );
         models.insert(name.clone(), asset);
     }

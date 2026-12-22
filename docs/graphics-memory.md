@@ -95,6 +95,20 @@ All are optional fields of `game.budgets.rendering`:
 
 Projects written before the pools existed keep working. `gpuBudgetMiB` used to be the number that saved shadows were taken from after everything else. A large value there was the way to get them above 1080p. That is no longer needed, because the shadow pool has its own room. The value now only limits, and can be removed.
 
+## Build ceilings: desktop-only vs web
+
+Projects targeting desktop only (`game.budgets.target = "native"`, or the `"desktop"`, `"native"` or `"ultra"` profiles) are cooked with desktop build ceilings instead of browser/WebGPU minimum limits:
+
+| Build ceiling | Portable / web (`"any"`, `"web"`) | Desktop-only (`"native"`) |
+| --- | --- | --- |
+| Detail pages per level | 1,024 (IDs `32..1055`) | 16,384 (IDs `32..16415`) |
+| Clustered placed nodes / groups | 1,048,576 / 16,384 | 4,194,304 / 65,535 |
+| Shared cut output ceiling | 16,777,216 indices | 67,108,864 indices |
+| Blend-shape records / placed parts | 4,194,304 / 65,536 | 16,777,216 / 262,144 |
+| Scenery & clustering vertex/index stream | Follows `game.budgets.geometry` (2.4M / 5.4M on `"web"`) | Follows `game.budgets.geometry` (unconstrained up to 32-bit addressable geometry) |
+
+At load time, the clustered geometry pool fits independently within the active GPU's `maxBufferSize` (vertices) and `maxStorageBufferBindingSize` (indices) rather than clamping the whole pool to `maxStorageBufferBindingSize`. `export.web` refuses builds targeting `"native"`. `build.plan` reports the active build ceilings under `limits`.
+
 ## Reading the pools
 
 `renderer.report().memoryPools`, also in `inspect().metrics.graphics.memoryPools`, gives bytes:

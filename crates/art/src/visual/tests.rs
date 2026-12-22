@@ -602,3 +602,32 @@ fn repeated_material_sections_are_distinct_from_model_and_rig_limits() {
     let problem = catalog.validate(&asset.stream).unwrap_err();
     assert!(problem.contains("131076 nodes"), "{problem}");
 }
+
+#[test]
+fn native_target_lifts_part_and_morph_validation_limits() {
+    let asset = shape::build(&visual(json!({"kind":"plane"}))).unwrap();
+    let mut catalog = Catalog {
+        models: vec![asset.model],
+        slots: vec![0; MAX_PARTS + 1],
+        ..Default::default()
+    };
+    assert!(catalog.placement_counts_for(false).is_err());
+    assert!(catalog.validate_for(&asset.stream, false).is_err());
+    assert_eq!(catalog.placement_counts_for(true), Ok((MAX_PARTS + 1, 0)));
+    catalog.validate_for(&asset.stream, true).unwrap();
+
+    // Native limit still bounds runaway allocations.
+    catalog.slots.resize(NATIVE_MAX_PARTS + 1, 0);
+    assert!(catalog.placement_counts_for(true).is_err());
+
+    // Native morph streams accept > MAX_MORPH_DELTAS records (up to NATIVE_MAX_MORPH_DELTAS).
+    let mut morph_stream = asset.stream;
+    morph_stream.deltas = vec![MorphDelta::default(); MAX_MORPH_DELTAS + 1];
+    assert!(morph_stream.validate_for(false).is_err());
+    morph_stream.validate_for(true).unwrap();
+    let mut encoded = Vec::new();
+    morph_stream.write(&mut encoded);
+    assert!(Stream::read_for(&encoded, false).is_err());
+    let decoded = Stream::read_for(&encoded, true).unwrap();
+    assert_eq!(decoded.deltas.len(), MAX_MORPH_DELTAS + 1);
+}

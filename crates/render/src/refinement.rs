@@ -1,7 +1,7 @@
 //! A portable indexed-indirect cut. The CPU uploads placements and verified
 //! page offsets only. GPU workgroups decide the cut, compact the selected
 //! triangle indices and populate demand counters for asynchronous streaming.
-use art::{Mat4, Vec3, refinement::{Group,MAX_PLACED_GROUPS,MAX_PLACED_NODES,MAX_CUT_INDICES}};
+use art::{Mat4, Vec3, refinement::{Group,Limits}};
 use crate::gpu::*;
 use bytemuck::{Pod,Zeroable};
 use wgpu::{self as w,Buffer,BufferUsages as B,Device,Queue,BindGroup};
@@ -313,7 +313,7 @@ fn floor(g:&Group)->Floor{
 }
 
 type Flat=(Vec<Record>,Vec<Element>,Vec<Floor>,Sizing,Vec<Posed>);
-fn flatten(groups:&[Group],jobs:&Jobs)->Result<Flat,String>{
+fn flatten(groups:&[Group],jobs:&Jobs,limits:Limits)->Result<Flat,String>{
     let mut bones=vec![];
     let mut records=vec![];
     let mut elements=vec![];
@@ -334,8 +334,12 @@ fn flatten(groups:&[Group],jobs:&Jobs)->Result<Flat,String>{
         sizing.whole+=capacity;
         sizing.floors+=element.least() as usize;
         sizing.largest=sizing.largest.max(capacity);
-        if start+g.nodes.len()>MAX_PLACED_NODES||i>=MAX_PLACED_GROUPS||sizing.floors+sizing.largest>MAX_CUT_INDICES{
-            return Err("placed clusters exceed portable indirect budget".into())
+        if start+g.nodes.len()>limits.placed_nodes||i>=limits.placed_groups||sizing.floors+sizing.largest>limits.cut_indices{
+            return Err(format!(
+                "placed clusters exceed indirect budget (nodes {}, groups {}, floor+largest {}; limits {}, {}, {})",
+                start+g.nodes.len(), i+1, sizing.floors+sizing.largest,
+                limits.placed_nodes, limits.placed_groups, limits.cut_indices
+            ))
         }
         elements.push(element);
         floors.push(low);
@@ -385,13 +389,30 @@ fn pose(records:&[Record],bones:&[Posed],first:u32,roots:u32,joints:&[Mat4],out:
 
 impl Cuts{
     /// `budget` is the profile's shared output in indices; see `Sizing::output`.
-    pub fn new(device:&Device,groups:&[Group],jobs:&Jobs,prototype:bool,budget:usize)->Result<Option<Self>,String>{
+    pub fn new(device:&Device,groups:&[Group],jobs:&Jobs,prototype:bool,budget:usize,native:bool)->Result<Option<Self>,String>{
         if jobs.rows.is_empty(){return Ok(None)}
-        let (records,elements,floor_rows,sizing,bones)=flatten(groups,jobs)?;
+        let limits=Limits::for_native(native);
+        let (records,elements,floor_rows,sizing,bones)=flatten(groups,jobs,limits)?;
         let output=sizing.output(budget);
         let pages=records.iter().map(|v|v.mesh[0]).filter(|&p|p!=0).collect::<BTreeSet<_>>();
         let last=*pages.last().ok_or("cluster hierarchy requires detail pages")?;
-        if last>=1056{return Err("cluster page id exceeds portable budget".into())}
+        if last>=limits.max_page_id{
+            return Err(format!("cluster page id {last} exceeds limit {}",limits.max_page_id - 1))
+        }
+        let device_limits=device.limits();
+        let max_storage=(device_limits.max_storage_buffer_binding_size as u64).min(device_limits.max_buffer_size);
+        let nodes_bytes=(records.len() as u64).saturating_mul(std::mem::size_of::<Record>() as u64);
+        let compacted_bytes=(output as u64).saturating_mul(4);
+        let status_bytes=(records.len() as u64).saturating_mul(16);
+        let sw_queue_bytes=SW_QUEUE_HEADER as u64+(records.len().max(1) as u64).saturating_mul(SW_CLUSTER_BYTES as u64);
+        let need_storage=nodes_bytes.max(compacted_bytes).max(status_bytes).max(sw_queue_bytes);
+        if need_storage>max_storage{
+            return Err(format!(
+                "cluster buffers ({:.1} MiB) exceed adapter storage binding limit ({:.1} MiB)",
+                need_storage as f64 / 1_048_576.,
+                max_storage as f64 / 1_048_576.
+            ))
+        }
         let mut offsets=vec![[0u32;2];last as usize+1];offsets[0][1]=1;
         let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
         let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
@@ -531,12 +552,15 @@ impl Cuts{
         }
         let bindings=cached.as_ref().unwrap();
         let n=self.records.len()as u32;
+        // One workgroup per 64 nodes, folded into rows past the 65,535 workgroup dimension limit.
+        let groups=n.div_ceil(64);
+        let (gx,gy)=(groups.min(65535),groups.div_ceil(65535));
         if !occlusion
             && let (Some(sk),Some((pose_nodes_bg,pose_floors_bg)))=(&self.skinned_gpu,&bindings.skinned)
         {
             pass.set_pipeline(&sk.pose_nodes);
             pass.set_bind_group(0,pose_nodes_bg,&[]);
-            pass.dispatch_workgroups(n.div_ceil(64),1,1);
+            pass.dispatch_workgroups(gx,gy,1);
             pass.set_pipeline(&sk.pose_floors);
             pass.set_bind_group(0,pose_floors_bg,&[]);
             pass.dispatch_workgroups((self.elements.len() as u32).div_ceil(64),1,1);
@@ -548,7 +572,7 @@ impl Cuts{
             pass.set_pipeline(&p.classify);
             pass.set_bind_group(0,&bindings.classify,&[]);
         }
-        pass.dispatch_workgroups(n.div_ceil(64),1,1);
+        pass.dispatch_workgroups(gx,gy,1);
         pass.set_pipeline(&p.rank);
         pass.set_bind_group(0,&bindings.rank,&[]);
         pass.dispatch_workgroups(self.elements.len()as u32,1,1);
@@ -557,9 +581,7 @@ impl Cuts{
         pass.dispatch_workgroups(1,1,1);
         pass.set_pipeline(&p.compact);
         pass.set_bind_group(0,&bindings.compact,&[]);
-        // One workgroup per 64 nodes, folded into rows past the dimension limit.
-        let groups=n.div_ceil(64);
-        pass.dispatch_workgroups(groups.min(65535),groups.div_ceil(65535),1);
+        pass.dispatch_workgroups(gx,gy,1);
     }
 
     pub fn schedule(&self,encoder:&mut w::CommandEncoder){
@@ -756,13 +778,14 @@ mod tests{
     }
     #[test]
     fn repeated_placements_have_independent_cuts_and_share_page_addresses(){
+        use art::refinement::{MAX_CUT_INDICES, MAX_PLACED_GROUPS};
         let root=Node{min:[-1.;3],max:[1.;3],geometry:[0,9,3],children:[1,2],error:0.12};
         let first=Node{geometry:[32,0,6],children:[0;2],error:0.,..root};
         let second=Node{geometry:[32,6,9],..first};
         let mut group=Group{nodes:vec![root,first,second],slot:5,piece:1,roots:1,pixels:1.25,..Default::default()};
         let mut jobs=Jobs::default();
         for tag in [2000,2100]{jobs.add(0,tag);}
-        let (records,draws,floors,sizing,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (records,draws,floors,sizing,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
         assert_eq!(records.len(),6);
         assert_eq!(sizing,Sizing{whole:30,floors:6,largest:15});
         assert_eq!(floors[0].range,[9,3,0,0]);
@@ -772,27 +795,31 @@ mod tests{
         assert_eq!(records[4].tree,[3,1,0,1]);
         assert_eq!((draws[1].floor,draws[1].tag,draws[1].nodes),([9,3],2100,[3,3]));
         group.support=vec![[12,6]];
-        let (rows,_,_,again,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (rows,_,_,again,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
         assert_eq!(again,sizing);
         assert_eq!(rows[3].tree,[u32::MAX,1,12,6<<8]);
         assert_eq!(rows[4].tree,[3,1,0,1]);
         // The coarsest apex level replaces the roots as the floor, and the
         // cut may choose any level.
         group.apex=vec![art::refinement::Apex{first:18,count:6,error:0.2},art::refinement::Apex{first:24,count:3,error:0.5}];
-        let (_,draws,floors,_,_)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (_,draws,floors,_,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
         assert_eq!((draws[0].floor,&draws[0].apex[..]),([24,3],&[[18,6],[24,3]][..]));
         assert_eq!((floors[0].range,floors[0].first,floors[0].count,floors[0].error),([24,3,2,0],[18,24,0,0],[6,3,0,0],[0.2,0.5,0.,0.]));
         group.nodes[2].geometry[2]=MAX_CUT_INDICES as u32;
-        assert!(flatten(std::slice::from_ref(&group),&jobs).is_err());
+        assert!(flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).is_err());
+        // Desktop-native builds accept cut indices past the portable 16M cap.
+        assert!(flatten(std::slice::from_ref(&group),&jobs,Limits::NATIVE).is_ok());
         // Thousands of copies fit while their floors do: the limit is on
         // the shared output, no longer on every full cut together.
         group.nodes[2].geometry[2]=6000;
         let mut crowd=Jobs::default();
         for tag in 0..MAX_PLACED_GROUPS as u32{crowd.add(0,tag);}
-        let (_,_,_,sizing,_)=flatten(std::slice::from_ref(&group),&crowd).unwrap();
+        let (_,_,_,sizing,_)=flatten(std::slice::from_ref(&group),&crowd,Limits::PORTABLE).unwrap();
         assert!(sizing.whole>MAX_CUT_INDICES&&sizing.floors+sizing.largest<=MAX_CUT_INDICES);
         crowd.add(0,0);
-        assert!(flatten(&[group],&crowd).is_err());
+        assert!(flatten(std::slice::from_ref(&group),&crowd,Limits::PORTABLE).is_err());
+        // Desktop-native builds accept placements past the portable 16,384 cap.
+        assert!(flatten(&[group],&crowd,Limits::NATIVE).is_ok());
         jobs.submit(1,5,Mat4::IDENTITY);
         assert_eq!(jobs.rows[1].instance,Some(5));
         jobs.reset();
@@ -811,7 +838,7 @@ mod tests{
         let group=Group{nodes:vec![root,left,right],roots:1,pixels:1.,bones:vec![vec![l,r],vec![l],vec![r]],..Default::default()};
         let mut jobs=Jobs::default();
         jobs.add(0,7);
-        let (records,elements,_,_,bones)=flatten(std::slice::from_ref(&group),&jobs).unwrap();
+        let (records,elements,_,_,bones)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
         assert_eq!((elements[0].bones,elements[0].roots,bones.len()),([0,4],1,4));
         // Joint 1 turns the right leaf up a quarter turn about the origin
         // and doubles it: the posed root reaches above its rest box.

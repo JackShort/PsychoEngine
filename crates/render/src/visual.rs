@@ -1031,7 +1031,7 @@ struct Planner {
 impl Planner {
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
         let catalog = &manifest.visuals;
-        catalog.validate(stream)?;
+        catalog.validate_for(stream, p.budgets().is_native())?;
         art::refinement::validate_models(manifest,stream)?;
         let mut roots = vec![];
         let mut streams=deformation::Streams::default();
@@ -2775,6 +2775,8 @@ pub struct Visuals {
     detail_delta_budget: usize,
     vertex_count: usize,
     index_count: usize,
+    /// True when this scene was built with desktop-native (`game.budgets.target = "native"`) limits.
+    native: bool,
     pub bytes: usize,
 }
 fn has_local_shadow_maps(p: &Project) -> bool {
@@ -2800,6 +2802,43 @@ fn instance_capacity(pieces: usize, local_shadows: bool, limit: u64) -> Result<u
     Ok(count)
 }
 
+/// Fit the clustered residency pool budget within both the adapter's vertex buffer
+/// ceiling (`max_buf`) and index storage-binding ceiling (`max_storage`), so
+/// desktop tiers can use large geometry pools even when `max_storage < max_buf`.
+fn fit_residency_budget(
+    requested: usize,
+    stride: usize,
+    fixed_vertices: usize,
+    fixed_indices: usize,
+    clustered: &[(u32, u32)],
+    max_buf: usize,
+    max_storage: usize,
+) -> usize {
+    let mut pool_budget = requested;
+    let total_v: u64 = clustered.iter().map(|p| u64::from(p.0)).sum();
+    let total_i: u64 = clustered.iter().map(|p| u64::from(p.1)).sum();
+    let total_v_bytes = (total_v as usize).saturating_mul(stride);
+    let total_i_bytes = (total_i as usize).saturating_mul(4);
+    let total_bytes = total_v_bytes.saturating_add(total_i_bytes);
+    if total_bytes > 0 {
+        let big_v_bytes = clustered.iter().map(|p| p.0 as usize).max().unwrap_or(0).saturating_mul(stride);
+        let big_i_bytes = clustered.iter().map(|p| p.1 as usize).max().unwrap_or(0).saturating_mul(4);
+        let room_v = max_buf.saturating_sub(fixed_vertices.saturating_mul(stride));
+        let room_i = max_storage.saturating_sub(fixed_indices.saturating_mul(4));
+        if total_v_bytes > room_v {
+            let avail = room_v.saturating_sub(big_v_bytes).saturating_sub(stride);
+            let cap_v = ((avail as u128 * total_bytes as u128) / total_v_bytes as u128) as usize;
+            pool_budget = pool_budget.min(cap_v);
+        }
+        if total_i_bytes > room_i {
+            let avail = room_i.saturating_sub(big_i_bytes).saturating_sub(4);
+            let cap_i = ((avail as u128 * total_bytes as u128) / total_i_bytes as u128) as usize;
+            pool_budget = pool_budget.min(cap_i);
+        }
+    }
+    pool_budget
+}
+
 impl Visuals {
     pub fn new(
         d: &Device,
@@ -2821,7 +2860,8 @@ impl Visuals {
             }
             return Ok(None);
         }
-        let (pieces, bones) = manifest.visuals.placement_counts()?;
+        let native = p.budgets().is_native();
+        let (pieces, bones) = manifest.visuals.placement_counts_for(native)?;
         let limits = d.limits();
         let storage_limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);
         let instance_cap = instance_capacity(pieces, has_local_shadow_maps(p), storage_limit)?;
@@ -2846,7 +2886,7 @@ impl Visuals {
                 }
             }
         }
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,budgets.cut_indices)?;
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,budgets.cut_indices,native)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         let max_v = manifest
@@ -2873,15 +2913,26 @@ impl Visuals {
             .map(|p| (p.visual_vertices, p.visual_indices)).collect::<Vec<_>>()).unwrap_or_default();
         let fixed_vertices = max_v - clustered.iter().map(|p| p.0 as usize).sum::<usize>();
         let fixed_indices = max_i - clustered.iter().map(|p| p.1 as usize).sum::<usize>();
-        let residency = cuts.as_ref().map(|_| crate::residency::Residency::new(budgets.geometry_budget, stride, &clustered));
+        let max_buf = d.limits().max_buffer_size as usize;
+        let max_storage = d.limits().max_storage_buffer_binding_size as usize;
+        let residency = cuts.as_ref().map(|_| {
+            let pool_budget = fit_residency_budget(
+                budgets.geometry_budget,
+                stride,
+                fixed_vertices,
+                fixed_indices,
+                &clustered,
+                max_buf,
+                max_storage,
+            );
+            crate::residency::Residency::new(pool_budget, stride, &clustered)
+        });
         let largest_page = clustered.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
         let (pool_v, pool_i) = residency.as_ref().map_or((0, 0), |r| r.pool());
         let max_v = fixed_vertices + pool_v as usize;
         let max_i = fixed_indices + pool_i as usize;
         let vertex_bytes = max_v.saturating_mul(stride);
         let index_bytes = max_i.saturating_mul(4);
-        let max_buf = d.limits().max_buffer_size as usize;
-        let max_storage = d.limits().max_storage_buffer_binding_size as usize;
         if vertex_bytes > max_buf {
             return Err(format!(
                 "resident model vertex buffer ({:.1} MiB for {max_v} vertices) exceeds adapter maxBufferSize ({:.1} MiB). Enable clustered streaming on dense models to keep resident geometry inside the tier pool.",
@@ -2983,6 +3034,7 @@ impl Visuals {
             detail_delta_budget,
             vertex_count,
             index_count,
+            native,
             bytes,
         }))
     }
@@ -3031,7 +3083,7 @@ impl Visuals {
             .enumerate()
             .find(|(_, m)| m.detail.as_ref().is_some_and(|d| d.page == id))
             .ok_or("unbound model detail page")?;
-        m.validate_detail(&stream)?;
+        m.validate_detail_for(&stream, self.native)?;
         if self.planner.models[slot].loaded.is_some() {
             return Err("duplicate visual detail page".into());
         }
@@ -3800,5 +3852,34 @@ mod strand_tests {
         }
         assert_eq!((fade, strand_fade(fade, false, false)), (0., 0.));
         assert_eq!((strand_fade(0.3, true, true), strand_fade(0.3, false, true)), (1., 0.));
+    }
+
+    #[test]
+    fn fit_residency_budget_unlocks_desktop_geometry_pool_above_storage_binding() {
+        let stride = std::mem::size_of::<ModelVertex>();
+        // 2000 clustered pages totaling ~2 GiB (~4:1 vertex:index bytes).
+        let page = (20_000u32, 60_000u32);
+        let clustered = vec![page; 1_700];
+        let ultra = 1024usize << 20;
+        let max_buf = 4096usize << 20;
+        let max_storage = 256usize << 20;
+        let fitted = fit_residency_budget(ultra, stride, 50_000, 150_000, &clustered, max_buf, max_storage);
+        // Ultra's full 1024 MiB pool fits cleanly because vertices live in maxBufferSize (4 GiB)
+        // and indices (~205 MiB) fit inside maxStorageBufferBindingSize (256 MiB).
+        assert_eq!(fitted, ultra);
+        let r = crate::residency::Residency::new(fitted, stride, &clustered);
+        let (pv, pi) = r.pool();
+        assert!((50_000 + pv as usize) * stride <= max_buf);
+        assert!((150_000 + pi as usize) * 4 <= max_storage);
+
+        // Even with a 128 MiB storage binding ceiling, we still keep a ~600+ MiB pool
+        // while staying strictly inside both adapter ceilings.
+        let tight_storage = 128usize << 20;
+        let fitted_tight = fit_residency_budget(ultra, stride, 50_000, 150_000, &clustered, max_buf, tight_storage);
+        assert!(fitted_tight > 500usize << 20, "expected >500 MiB pool, got {fitted_tight}");
+        let r_tight = crate::residency::Residency::new(fitted_tight, stride, &clustered);
+        let (pv_t, pi_t) = r_tight.pool();
+        assert!((50_000 + pv_t as usize) * stride <= max_buf);
+        assert!((150_000 + pi_t as usize) * 4 <= tight_storage);
     }
 }
