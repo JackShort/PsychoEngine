@@ -320,7 +320,8 @@ pub(super) fn verify_with_threshold(
         ensure!(entries.contains_key(key), "streamed shell is missing {key}");
     }
 
-    for (page, y) in pages(&w) {
+    // Each page's cells are files of their own, so threads share the pages.
+    crate::pack::each(&pages(&w), |&(page, y)| {
         let pname = far::page_name(page, y);
         let mfile = manifest_file(page, y);
         let pfile = page_file(page, y);
@@ -407,7 +408,8 @@ pub(super) fn verify_with_threshold(
                 );
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 

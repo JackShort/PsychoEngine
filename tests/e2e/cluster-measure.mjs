@@ -154,7 +154,7 @@ async function measure(label,run){
     }
   },{root:app,client:'.',content:'.',compact,width,height,options:mobile?{tier:'mobile'}:undefined})
   clearInterval(watch)
-  for(const c of others())seen.add(c)
+  for(const c of await others())seen.add(c)
   record.others=[...seen]
   record.contended=seen.size>0
   if(record.contended)console.log(`run ${run}`,label,'overlapped',record.others.join(' | '))
