@@ -84,6 +84,9 @@ const SIM_FLAG_FLOOR: u32 = 128u;
 const SIM_FLAG_CLEAR: u32 = 256u;
 // Longest step in seconds. A longer frame slows the particles down instead.
 const MAX_STEP: f32 = .1;
+// Most steps a particle takes to reach its age when it joins late. MAX_STEP times this is the
+// longest lifetime.
+const MAX_CATCH_UP: u32 = 300u;
 const SCENE_LIT: u32 = 8u; // particles.wgsl: added to a sprite type lit by the scene
 const PARTICLE_SUB_BIT: u32 = 0x80000000u;
 const PARTICLE_FLAG_SUBMERGED: u32 = 1u;
@@ -588,7 +591,11 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
         st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,life),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
     }
-    let dt=select(frame_dt,st.pos_age.w,just_spawned);
+    // One step, except for a particle born some time ago: after a loaded save or in a new
+    // renderer it flies its path up to now.
+    let span=select(frame_dt,st.pos_age.w,just_spawned);
+    let steps=select(1u,clamp(u32(ceil(span*60.-.01)),1u,MAX_CATCH_UP),just_spawned);
+    let dt=span/f32(steps);
     let age=select(st.pos_age.w+frame_dt,st.pos_age.w,just_spawned);
     let rng=st.state_meta.y;
     if st.pos_age.w<0.||age>=life{
@@ -601,7 +608,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
 
-    let prev_p=st.pos_age.xyz;
+    var prev_p=st.pos_age.xyz;
     var vel=st.vel_life.xyz;
     var pos=prev_p;
     let rel=sat(age/life);
@@ -610,67 +617,70 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var water_trigger=false;
     var impact_pos=pos;
     var impact_n=vec3f(0.,1.,0.);
+    var alive=true;
     var p_flags=st.state_meta.z&(~PARTICLE_FLAG_BORN);
 
-    if dt>0.{
-        vel=apply_forces(prev_p,vel,em,dt,time);
-        pos=prev_p+vel*dt;
-        let col_r=max(.005,radius*em.collide_cfg.z);
+    for(var i=0u;i<steps&&alive;i=i+1u){
+        let left=f32(steps-1u-i)*dt;
+        // Impacts further back count for the path alone. Their bursts are long over.
+        let recent=left<=max(frame_dt,.02);
+        if dt>0.{
+            prev_p=pos;
+            vel=apply_forces(prev_p,vel,em,dt,time-left);
+            pos=prev_p+vel*dt;
+            let col_r=max(.005,mix(em.size_spin.x,em.size_spin.y,sat((age-left)/life))*em.collide_cfg.z);
 
-        // 1. Explicit floor collision.
-        if (flags&SIM_FLAG_FLOOR)!=0u&&pos.y-col_r<em.turb_floor.w{
-            pos.y=em.turb_floor.w+col_r;
-            if vel.y<0.{
-                vel=reflect_with_friction(vel,vec3f(0.,1.,0.),em.collide_cfg.w,em.collide_cfg.x);
-            }
-            atomicAdd(&stats.hit,1u);
-            collided=true;
-            impact_pos=pos;
-            impact_n=vec3f(0.,1.,0.);
-        }
-
-        // 2. 3D scene BoxProxy BVH collision (works off-screen too).
-        if (flags&SIM_FLAG_COLLIDE_SCENE)!=0u{
-            let bvh=collide_scene_bvh(prev_p,pos,col_r);
-            if bvh.hit{
-                pos=bvh.pos;
-                vel=reflect_with_friction(vel,bvh.normal,em.collide_cfg.y,em.collide_cfg.x);
-                atomicAdd(&stats.sceneHit,1u);
-                collided=true;
-                impact_pos=bvh.pos;
-                impact_n=bvh.normal;
-            }else if (flags&SIM_FLAG_COLLIDE_DEPTH)!=0u{
-                // 3. Optional Reverse-Z screen-space depth buffer fallback.
-                let db=collide_depth_buffer(pos,vel,col_r,dt);
-                if db.hit{
-                    pos=db.pos;
-                    vel=reflect_with_friction(vel,db.normal,em.collide_cfg.y,em.collide_cfg.x);
-                    atomicAdd(&stats.sceneHit,1u);
+            // 1. Explicit floor collision.
+            if (flags&SIM_FLAG_FLOOR)!=0u&&pos.y-col_r<em.turb_floor.w{
+                pos.y=em.turb_floor.w+col_r;
+                if vel.y<0.{
+                    vel=reflect_with_friction(vel,vec3f(0.,1.,0.),em.collide_cfg.w,em.collide_cfg.x);
+                }
+                if recent{
+                    atomicAdd(&stats.hit,1u);
                     collided=true;
-                    impact_pos=db.pos;
-                    impact_n=db.normal;
+                    impact_pos=pos;
+                    impact_n=vec3f(0.,1.,0.);
+                }
+            }
+
+            // 2. 3D scene BoxProxy BVH collision (works off-screen too).
+            if (flags&SIM_FLAG_COLLIDE_SCENE)!=0u{
+                var solid=collide_scene_bvh(prev_p,pos,col_r);
+                if !solid.hit&&(flags&SIM_FLAG_COLLIDE_DEPTH)!=0u{
+                    // 3. Optional Reverse-Z screen-space depth buffer fallback.
+                    solid=collide_depth_buffer(pos,vel,col_r,dt);
+                }
+                if solid.hit{
+                    pos=solid.pos;
+                    vel=reflect_with_friction(vel,solid.normal,em.collide_cfg.y,em.collide_cfg.x);
+                    if recent{
+                        atomicAdd(&stats.sceneHit,1u);
+                        collided=true;
+                        impact_pos=solid.pos;
+                        impact_n=solid.normal;
+                    }
                 }
             }
         }
-    }
 
-    // 4. Water surface immersion and optional extinguish/splash sub-emitter.
-    var alive=true;
-    if immersed(pos){
-        atomicAdd(&stats.submerged,1u);
-        if (p_flags&PARTICLE_FLAG_SUBMERGED)==0u{
-            p_flags=p_flags|PARTICLE_FLAG_SUBMERGED;
-            if (flags&SIM_FLAG_SUB_WATER)!=0u{
-                water_trigger=true;
-                impact_pos=pos;
-                impact_n=vec3f(0.,1.,0.);
+        // 4. Water surface immersion and optional extinguish/splash sub-emitter.
+        if immersed(pos){
+            if i+1u==steps{atomicAdd(&stats.submerged,1u);}
+            if (p_flags&PARTICLE_FLAG_SUBMERGED)==0u{
+                p_flags=p_flags|PARTICLE_FLAG_SUBMERGED;
+                if recent&&(flags&SIM_FLAG_SUB_WATER)!=0u{
+                    water_trigger=true;
+                    impact_pos=pos;
+                    impact_n=vec3f(0.,1.,0.);
+                }
             }
+            if (flags&SIM_FLAG_EXTINGUISH_WATER)!=0u{
+                alive=false;
+            }
+        }else{
+            p_flags=p_flags&(~PARTICLE_FLAG_SUBMERGED);
         }
-        if (flags&SIM_FLAG_EXTINGUISH_WATER)!=0u{
-            alive=false;
-        }
-    }else{
-        p_flags=p_flags&(~PARTICLE_FLAG_SUBMERGED);
     }
 
     // 5. Atomic sub-emitter burst on solid collision or water entry.

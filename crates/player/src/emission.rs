@@ -181,8 +181,9 @@ fn noise3(seed: u32) -> Vec3 {
     vec3(draw(0), draw(1), draw(2))
 }
 impl Births {
-    /// Births the simulation recorded since the last call. The trail counts every tick, so a
-    /// pulse that rises and falls between two presented frames is kept.
+    /// Births the simulation recorded since the last call. The first call takes up every particle
+    /// still alive, so a loaded save or a new renderer shows what is in flight. The trail counts
+    /// every tick, so a pulse that rises and falls between two presented frames is kept.
     fn from_trail(
         &mut self,
         trail: &world::particles::EmitterTrail,
@@ -192,10 +193,11 @@ impl Births {
         out: &mut Vec<Birth>,
     ) {
         let end = trail.births_at_or_before(now);
-        // A first look, or a trail that restarted with its actor: take up from here.
         let first = match self.taken {
             Some(last) if last <= trail.total_births => last,
-            _ => end,
+            // The trail restarted with its actor.
+            Some(_) => end,
+            None => trail.births_at_or_before(now - f64::from(c.lifetime)),
         };
         for ordinal in first..end {
             // `end` rounds to the nearest birth. Do not lose one to the last bit of `now`.
@@ -214,7 +216,7 @@ impl Births {
         self.source = Source::Trail;
     }
     /// Births of a local emitter since the last call. `at` is the time on the trails' clock and
-    /// `now` the presentation time, both in seconds.
+    /// `now` the presentation time, both in seconds. The first call is as in `from_trail`.
     fn from_rate(
         &mut self,
         log: Option<&RateLog>,
@@ -229,11 +231,11 @@ impl Births {
         let steady = |s: f64| c.window(rate, s).births;
         let count = |at: f64, s: f64| log.map_or_else(|| steady(s), |l| l.count(at * hz));
         let end = count(at, now);
-        // A first look takes up from here. A change of source counts afresh up to the last frame.
+        // A change of source counts afresh up to the last frame.
         let first = match self.taken {
             Some(taken) if self.source == source => taken,
             Some(_) => count(self.at, last),
-            None => end,
+            None => count(at - f64::from(c.lifetime), now - f64::from(c.lifetime)),
         }
         .min(end);
         let mut push = |run: BirthRun, clock: f64| {
@@ -277,12 +279,18 @@ impl Births {
         let free = self.live.len() < capacity as usize;
         if self.live.len() + self.refused.len() >= capacity as usize {
             if !free || t < self.next {
-                self.refused.push_back(t);
-                self.dropped = self.dropped.wrapping_add(1);
+                self.refuse(t);
                 return;
             }
             self.next = self.next.max(t - gap) + gap;
         }
+        self.place(birth, t, capacity);
+    }
+    fn refuse(&mut self, t: f64) {
+        self.refused.push_back(t);
+        self.dropped = self.dropped.wrapping_add(1);
+    }
+    fn place(&mut self, birth: Birth, t: f64, capacity: u32) {
         self.live.push_back(t);
         self.pending.push(Pending {
             slot: self.cursor,
@@ -989,6 +997,7 @@ impl Simulation {
                     opacity *= pose.opacity;
                 }
                 let births = &mut s.births;
+                let first = births.taken.is_none();
                 fresh.clear();
                 let host = state.host();
                 let ended = host.map_or(0, |g| g.emission.life(&s.site.id));
@@ -1018,11 +1027,22 @@ impl Simulation {
                     );
                 }
                 births.at = at;
+                if first && !enabled {
+                    births.taken = None;
+                }
                 let life = f64::from(c.lifetime);
                 let age = |b: &Birth| ((f64::from(now) - b.seconds) * squeeze).max(0.);
                 if enabled {
-                    for b in &fresh {
-                        births.admit(*b, kernel_now - age(b), life, c.capacity);
+                    let (n, room) = (fresh.len(), c.capacity as usize);
+                    for (i, b) in fresh.iter().enumerate() {
+                        let t = kernel_now - age(b);
+                        if !first {
+                            births.admit(*b, t, life, c.capacity);
+                        } else if n <= room || (i + 1) * room / n > i * room / n {
+                            births.place(*b, t, c.capacity);
+                        } else {
+                            births.refuse(t);
+                        }
                     }
                 }
                 births.expire(kernel_now, life);
@@ -1730,6 +1750,17 @@ mod tests {
                         _ => {}
                     }
                 }
+                // Both pulses are in flight. A new renderer and a loaded save show them alike.
+                let saved = run.recording();
+                let mut loaded = world::Run::new(&project, &code, 7, 0).unwrap();
+                loaded.restore(&saved).unwrap();
+                let at = run.state.tick as f32 / 60.;
+                sim.enter(1);
+                for (state, sim) in [(&run.state, &mut Simulation::new(&d, &project)), (&loaded.state, &mut sim)] {
+                    sim.prepare(&q, state, at, 1., true, 0);
+                    let (drawn, births) = (sim.analytic_count, &sim.stateful_sites[0].births);
+                    assert_eq!((drawn, births.live.len(), births.pending.len()), (10, 10, 10), "{space:?} {hz} Hz");
+                }
             }
         }
     }
@@ -1892,11 +1923,11 @@ mod tests {
             std::mem::size_of::<crate::lighting::Frame>(),
         );
 
-        let mut run_frames = |sim: &mut Simulation, frames: u32, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
+        let mut run_frames = |sim: &mut Simulation, frames: std::ops::Range<u32>, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
             let mut total_scene_hits = 0u32;
             let mut total_sub_spawned = 0u32;
             let mut last_stats = vec![0u32; 8];
-            for step in 0..frames {
+            for step in frames {
                 let sec = step as f32 / 60.0;
                 frame.eye.w = sec;
                 frame.settings[1] = u32::from(cut);
@@ -1922,11 +1953,10 @@ mod tests {
                 total_scene_hits += last_stats[4];
                 total_sub_spawned += last_stats[5];
             }
-            let latest_ping = 1 - sim.ping.get();
             let states = read_buf::<ParticleStateGpu>(
                 &d,
                 &q,
-                &sim.state_ping[latest_ping],
+                &sim.state_ping[sim.ping.get()],
                 sim.primary_slots as usize,
             );
             let out_sprites = read_buf::<SpriteOut>(&d, &q, &sprites, sim.count as usize);
@@ -1935,7 +1965,7 @@ mod tests {
             (last_stats, states, out_sprites)
         };
 
-        let (stats, states, out_sprites) = run_frames(&mut sim, 35, false);
+        let (stats, states, out_sprites) = run_frames(&mut sim, 0..35, false);
         assert!(stats[0] > 0, "expected evaluated stateful particles, got {stats:?}");
         assert!(stats[3] > 0, "expected visible stateful sprites, got {stats:?}");
         assert!(
@@ -1979,15 +2009,32 @@ mod tests {
         assert!(spark_sprites > 0, "expected velocity-stretched spark sprites (kind 7)");
         assert!(ribbon_sprites > 0, "expected connected ribbon segment sprites (kind 6)");
 
+        // A new renderer at the same moment flies every live particle to where it was.
+        let mut late = Simulation::new(&d, &project);
+        let (_, refilled, _) = run_frames(&mut late, 34..35, false);
+        let (mut worst, mut found) = ([0f32; 2], 0);
+        for old in states.iter().filter(|s| s.pos_age[3] > 0.) {
+            // Over capacity, the two thin the same births differently.
+            let Some(new) = refilled.iter().find(|s| s.meta[..2] == old.meta[..2]) else {
+                continue;
+            };
+            found += 1;
+            assert!((new.pos_age[3] - old.pos_age[3]).abs() < 1e-3, "{:?} {:?}", new.pos_age, old.pos_age);
+            let off = Vec4::from_array(new.pos_age).truncate().distance(Vec4::from_array(old.pos_age).truncate());
+            let em = old.meta[0] as usize;
+            worst[em] = worst[em].max(off);
+        }
+        assert!(found >= 40 && worst.iter().all(|m| *m < 0.01), "{found} {worst:?}");
+
         // Starting over and re-running the same sequence reproduces identical sprites. New render
         // targets or a camera cut reset the picture's history, here on every frame, and must not
         // touch the particles.
         let mut sim_a = Simulation::new(&d, &project);
-        let (_, _, seq_a) = run_frames(&mut sim_a, 16, false);
+        let (_, _, seq_a) = run_frames(&mut sim_a, 0..16, false);
         sim_a.last_seconds = None;
         sim_a.reset_pending.set(true);
         sim_a.frame_seq = 0;
-        let (_, _, seq_b) = run_frames(&mut sim_a, 16, true);
+        let (_, _, seq_b) = run_frames(&mut sim_a, 0..16, true);
         assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
     }
 }
