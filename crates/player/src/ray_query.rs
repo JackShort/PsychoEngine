@@ -469,29 +469,39 @@ impl Scene {
         }
     }
     /// Update packed triangle albedo/emission rows in place (e.g. after coarse
-    /// diffuse texture arrival) with zero BLAS or TLAS rebuilds.
-    pub fn update_triangle_rows(&self, q: &w::Queue, mesh: &Mesh) {
+    /// diffuse texture arrival) with zero BLAS or TLAS rebuilds. `shapes` are
+    /// the models with a changed row, in order.
+    pub fn update_triangle_rows(&self, q: &w::Queue, mesh: &Mesh, shapes: &[usize]) {
         if self.failed() || !self.fits || self.blas.is_empty() {
             return;
         }
-        let mut tri_rows: Vec<Row> = Vec::with_capacity(self.triangles);
-        for shape in 0..mesh.shapes.len() {
-            let slice = mesh.shape_slice(shape);
-            let mut j = 0usize;
-            while j < slice.len() {
-                let count = slice[j][7] as usize;
-                tri_rows.extend_from_slice(&slice[j + 1..j + 1 + count]);
-                j += 1 + count;
+        let gather = |shapes: std::ops::Range<usize>| {
+            let mut rows: Vec<Row> = Vec::new();
+            for shape in shapes {
+                let slice = mesh.shape_slice(shape);
+                let mut j = 0usize;
+                while j < slice.len() {
+                    let count = slice[j][7] as usize;
+                    rows.extend_from_slice(&slice[j + 1..j + 1 + count]);
+                    j += 1 + count;
+                }
             }
-        }
-        if tri_rows.is_empty() || (self.slots + tri_rows.len()) * ROW_BYTES > self.rows.size() as usize {
+            rows
+        };
+        if self.pending.get() {
+            // The build that is still to come replaces every row.
+            *self.pending_triangle_rows.borrow_mut() = Some(gather(0..mesh.shapes.len()));
             return;
         }
-        if self.pending.get() {
-            *self.pending_triangle_rows.borrow_mut() = Some(tri_rows);
-        } else {
-            q.write_buffer(&self.rows, (self.slots * ROW_BYTES) as u64, bytemuck::cast_slice(&tri_rows));
+        for run in crate::traced::runs(shapes) {
+            let first = self.firsts[run.start] as u64;
+            q.write_buffer(&self.rows, first * ROW_BYTES as u64, bytemuck::cast_slice(&gather(run)));
         }
+    }
+    /// The buffer with the triangle rows and the first of them.
+    #[cfg(test)]
+    pub fn triangle_rows(&self) -> (&w::Buffer, usize) {
+        (&self.rows, self.slots)
     }
     /// Give up on the structures: the device takes the walk for the session.
     fn fail(&self, reason: String) {
