@@ -108,6 +108,17 @@ pub enum RenderTier {
     Ultra,
 }
 
+/// Depth layers of the sun: near, far, two distant and one of close detail.
+pub const SUN_LAYERS: u64 = 5;
+
+/// Default shadow pool: the live sun layers and local light atlas at their
+/// full size, and one copy of each for casters that stand still. Unreal's
+/// virtual shadow map pool doubles for static pages in the same way.
+pub const fn shadow_pool_mib(sun_edge: u32, atlas_edge: u32) -> u32 {
+    let texels = SUN_LAYERS * (sun_edge as u64).pow(2) + (atlas_edge as u64).pow(2);
+    (2 * 4 * texels).div_ceil(1 << 20) as u32
+}
+
 impl RenderTier {
     pub fn parse(name: &str) -> Result<Self> {
         match name {
@@ -139,7 +150,9 @@ impl RenderTier {
                 sun_shadow: 768,
                 local_shadow_atlas: 1024,
                 virtual_cache_mib: 0,
+                texture_pool_mib: 0,
                 geometry_pool_mib: 24,
+                shadow_pool_mib: shadow_pool_mib(768, 1024),
                 cut_indices: 1 << 19,
                 gpu_budget_mib: 192,
             },
@@ -148,7 +161,9 @@ impl RenderTier {
                 sun_shadow: 1024,
                 local_shadow_atlas: 2048,
                 virtual_cache_mib: 0,
+                texture_pool_mib: 0,
                 geometry_pool_mib: 48,
+                shadow_pool_mib: shadow_pool_mib(1024, 2048),
                 cut_indices: 1 << 20,
                 gpu_budget_mib: 192,
             },
@@ -157,7 +172,9 @@ impl RenderTier {
                 sun_shadow: 2048,
                 local_shadow_atlas: 4096,
                 virtual_cache_mib: 64,
+                texture_pool_mib: 600,
                 geometry_pool_mib: 128,
+                shadow_pool_mib: shadow_pool_mib(2048, 4096),
                 cut_indices: 2 << 20,
                 gpu_budget_mib: 384,
             },
@@ -166,7 +183,9 @@ impl RenderTier {
                 sun_shadow: 4096,
                 local_shadow_atlas: 8192,
                 virtual_cache_mib: 256,
+                texture_pool_mib: 1000,
                 geometry_pool_mib: 512,
+                shadow_pool_mib: shadow_pool_mib(4096, 8192),
                 cut_indices: 8 << 20,
                 gpu_budget_mib: 2048,
             },
@@ -175,7 +194,9 @@ impl RenderTier {
                 sun_shadow: 4096,
                 local_shadow_atlas: 8192,
                 virtual_cache_mib: 512,
+                texture_pool_mib: 3000,
                 geometry_pool_mib: 1024,
+                shadow_pool_mib: shadow_pool_mib(4096, 8192),
                 cut_indices: 16 << 20,
                 gpu_budget_mib: 4096,
             },
@@ -276,8 +297,12 @@ pub struct RenderingBudgets {
     pub local_shadow_atlas: Option<u32>,
     #[serde(rename = "virtualCacheMiB", skip_serializing_if = "Option::is_none")]
     pub virtual_cache_mib: Option<u32>,
+    #[serde(rename = "texturePoolMiB", skip_serializing_if = "Option::is_none")]
+    pub texture_pool_mib: Option<u32>,
     #[serde(rename = "geometryPoolMiB", skip_serializing_if = "Option::is_none")]
     pub geometry_pool_mib: Option<u32>,
+    #[serde(rename = "shadowPoolMiB", skip_serializing_if = "Option::is_none")]
+    pub shadow_pool_mib: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cut_indices: Option<u32>,
     #[serde(rename = "gpuBudgetMiB", skip_serializing_if = "Option::is_none")]
@@ -346,9 +371,16 @@ pub struct ResolvedRenderingBudgets {
     pub sun_shadow: u32,
     pub local_shadow_atlas: u32,
     #[serde(rename = "virtualCacheMiB")]
+    /// The part of the texture pool that virtual tiles may take.
     pub virtual_cache_mib: u32,
+    /// Streamed texture detail: virtual tiles and 1K and 2K material arrays.
+    #[serde(rename = "texturePoolMiB")]
+    pub texture_pool_mib: u32,
     #[serde(rename = "geometryPoolMiB")]
     pub geometry_pool_mib: u32,
+    /// Sun and local light depth, live and saved.
+    #[serde(rename = "shadowPoolMiB")]
+    pub shadow_pool_mib: u32,
     pub cut_indices: u32,
     #[serde(rename = "gpuBudgetMiB")]
     pub gpu_budget_mib: u32,
@@ -598,6 +630,18 @@ impl ResolvedBudgets {
                 self.rendering.geometry_pool_mib, std.geometry_pool_mib
             ));
         }
+        if self.rendering.texture_pool_mib > std.texture_pool_mib {
+            out.push(format!(
+                "rendering.texturePoolMiB ({}) exceeds Standard web tier ({})",
+                self.rendering.texture_pool_mib, std.texture_pool_mib
+            ));
+        }
+        if self.rendering.shadow_pool_mib > std.shadow_pool_mib {
+            out.push(format!(
+                "rendering.shadowPoolMiB ({}) exceeds Standard web tier ({})",
+                self.rendering.shadow_pool_mib, std.shadow_pool_mib
+            ));
+        }
         if self.rendering.gpu_budget_mib > std.gpu_budget_mib {
             out.push(format!(
                 "rendering.gpuBudgetMiB ({}) exceeds Standard web tier ({})",
@@ -668,6 +712,19 @@ fn check_shadow_edge(field: &str, v: u32, min: u32, max: u32) -> Result<u32> {
 }
 
 impl Budgets {
+    /// The render tier the project names, itself or through a desktop
+    /// profile. `None` leaves the choice to the player's hardware: guardrails
+    /// for the web or one raised limit do not ask for a tier.
+    pub fn named_tier(&self) -> Option<RenderTier> {
+        let named = self.rendering.as_ref().and_then(|r| r.tier.as_deref());
+        match (named, self.profile.as_deref()) {
+            (Some(name), _) => RenderTier::parse(name).ok(),
+            (None, Some("desktop" | "native")) => Some(RenderTier::High),
+            (None, Some("ultra")) => Some(RenderTier::Ultra),
+            _ => None,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.target.is_none()
             && self.profile.is_none()
@@ -811,7 +868,31 @@ impl Budgets {
                         "game.budgets.rendering.virtualCacheMiB must be in 0..=16384, got {v}"
                     ));
                 }
+                // A project that asks for a larger tile cache keeps the rest
+                // of its texture pool beside it.
+                let tier = out.rendering.tier.defaults();
+                out.rendering.texture_pool_mib += v.saturating_sub(tier.virtual_cache_mib);
                 out.rendering.virtual_cache_mib = v;
+            }
+            if let Some(v) = render.texture_pool_mib {
+                if v > 65_536 {
+                    return Err(format!(
+                        "game.budgets.rendering.texturePoolMiB must be in 0..=65536, got {v}"
+                    ));
+                }
+                out.rendering.texture_pool_mib = v;
+            }
+            if render.sun_shadow.is_some() || render.local_shadow_atlas.is_some() {
+                out.rendering.shadow_pool_mib =
+                    shadow_pool_mib(out.rendering.sun_shadow, out.rendering.local_shadow_atlas);
+            }
+            if let Some(v) = render.shadow_pool_mib {
+                if !(1..=65_536).contains(&v) {
+                    return Err(format!(
+                        "game.budgets.rendering.shadowPoolMiB must be in 1..=65536, got {v}"
+                    ));
+                }
+                out.rendering.shadow_pool_mib = v;
             }
             if let Some(v) = render.geometry_pool_mib {
                 if !(1..=65_536).contains(&v) {
@@ -1048,6 +1129,44 @@ mod tests {
         assert_eq!(u.rendering.virtual_cache_mib, 512);
         assert_eq!(u.rendering.geometry_pool_mib, 1024);
         assert_eq!(u.rendering.gpu_budget_mib, 4096);
+        // Unreal's Epic and Cinematic texture pools.
+        assert_eq!((d.rendering.texture_pool_mib, u.rendering.texture_pool_mib), (1000, 3000));
+    }
+
+    #[test]
+    fn pools_default_per_tier_and_old_projects_keep_their_values() {
+        let resolve = |v| serde_json::from_value::<Budgets>(v).unwrap().resolve().unwrap().rendering;
+        let pools = |t: RenderTier| {
+            let d = t.defaults();
+            (d.texture_pool_mib, d.geometry_pool_mib, d.shadow_pool_mib)
+        };
+        assert_eq!(pools(RenderTier::Mobile), (0, 24, 31));
+        assert_eq!(pools(RenderTier::Compact), (0, 48, 72));
+        assert_eq!(pools(RenderTier::Standard), (600, 128, 288));
+        assert_eq!(pools(RenderTier::High), (1000, 512, 1152));
+        assert_eq!(pools(RenderTier::Ultra), (3000, 1024, 1152));
+        // The overall number alone leaves every pool at its default.
+        let old = resolve(json!({"rendering": {"gpuBudgetMiB": 2048}}));
+        assert_eq!(old, ResolvedRenderingBudgets { gpu_budget_mib: 2048, ..RenderTier::Standard.defaults() });
+        // A raised tile cache comes on top of the whole material arrays.
+        let tiles = resolve(json!({"rendering": {"virtualCacheMiB": 1024}}));
+        assert_eq!((tiles.virtual_cache_mib, tiles.texture_pool_mib), (1024, 600 + 960));
+        assert_eq!(resolve(json!({"rendering": {"virtualCacheMiB": 16}})).texture_pool_mib, 600);
+        // Larger maps bring the room to keep them.
+        assert_eq!(resolve(json!({"rendering": {"sunShadow": 4096}})).shadow_pool_mib, 768);
+        let set = resolve(json!({"rendering": {"sunShadow": 4096, "shadowPoolMiB": 500, "texturePoolMiB": 40, "virtualCacheMiB": 512}}));
+        assert_eq!((set.shadow_pool_mib, set.texture_pool_mib), (500, 40));
+    }
+
+    #[test]
+    fn only_a_named_tier_or_desktop_profile_fixes_the_tier() {
+        let named = |v| serde_json::from_value::<Budgets>(v).unwrap().named_tier();
+        for v in [json!({}), json!({"profile": "web"}), json!({"profile": "tactical"}), json!({"target": "native"}), json!({"rendering": {"gpuBudgetMiB": 2048}})] {
+            assert_eq!(named(v.clone()), None, "{v}");
+        }
+        assert_eq!(named(json!({"profile": "desktop"})), Some(RenderTier::High));
+        assert_eq!(named(json!({"profile": "ultra"})), Some(RenderTier::Ultra));
+        assert_eq!(named(json!({"profile": "ultra", "rendering": {"tier": "standard"}})), Some(RenderTier::Standard));
     }
 
     #[test]
@@ -1105,6 +1224,8 @@ mod tests {
             json!({"rendering": {"sunShadow": 3000}}),
             json!({"rendering": {"localShadowAtlas": 3000}}),
             json!({"rendering": {"gpuBudgetMiB": 16}}),
+            json!({"rendering": {"shadowPoolMiB": 0}}),
+            json!({"rendering": {"texturePoolMiB": 100000}}),
         ] {
             let b: Budgets = serde_json::from_value(raw.clone()).unwrap();
             assert!(b.resolve().is_err(), "expected error for {raw}");

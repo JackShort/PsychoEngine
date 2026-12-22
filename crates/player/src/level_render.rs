@@ -47,7 +47,7 @@ impl Renderer {
         if dome.panorama && !dome.ready {
             return Err("missing level sky".into());
         }
-        let mut materials = crate::materials::Materials::new_with_virtual_budget(d, &manifest.materials, self.compact, self.render_budgets.virtual_cache_bytes)?;
+        let mut materials = crate::materials::Materials::new(d, &manifest.materials, self.compact, &self.render_budgets)?;
         if !coarse.is_empty() {
             // A masked foliage atlas may have a larger minimum resident
             // mip than other surfaces in the same level.
@@ -60,7 +60,7 @@ impl Renderer {
         let cast = Cast::new(project);
         // Authored scripted actors are Visual instances. Cast dossiers belong
         // to the separate formation and fixed-traveler modes.
-        let world = Resources::new(d, q, project, manifest, base, self.tier, &[])?;
+        let world = Resources::new(d, q, project, manifest, base, &self.render_budgets, &[])?;
         let transport = Transport::new(d, &world.manifest, self.compact, project.game.terrain(), &project.game.environment, world.trace(crate::lighting::TRACE_BASE));
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let steady = Persistent {

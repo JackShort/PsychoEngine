@@ -20,11 +20,20 @@ fn config(w: &World) -> Option<&walk::Config> {
     w.project.game.play.as_ref()?.navigation.as_ref()
 }
 impl World {
+    // Baking one tile also visits its neighbours' static content. Those
+    // neighbours still need their own walk data when the focus approaches.
+    pub(super) fn needs_warm(&self, c: Cell) -> bool {
+        !self.cached(c) || config(self).is_some() && !self.memo.lock().unwrap().tiles.contains_key(&c)
+    }
     /// The navigation tile of a cell, when the world configures navigation.
     pub fn tile(&self, c: Cell) -> Result<Option<Arc<Tile>>> {
         let Some(config) = config(self) else { return Ok(None) };
         if let Some(t) = self.memo.lock().unwrap().tiles.get(&c) {
             return Ok(Some(t.clone()));
+        }
+        if let Some(tile) = self.cooked.read(c, config, self.size()) {
+            let mut memo = self.memo.lock().unwrap();
+            return Ok(Some(memo.tiles.entry(c).or_insert_with(|| Arc::new(tile)).clone()));
         }
         let size = self.size();
         let play = self.project.game.play.as_ref().unwrap();

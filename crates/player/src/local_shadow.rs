@@ -323,6 +323,10 @@ impl Atlas {
     pub fn cache_bytes(&self) -> usize {
         self.cache.as_ref().map_or(0, |_| self.image.bytes)
     }
+    /// Depth maps alone, live and saved: what the shadow pool counts.
+    pub fn depth_bytes(&self) -> usize {
+        self.image.bytes + self.cache_bytes()
+    }
     pub fn bytes(&self) -> usize {
         self.image.bytes + self.cache_bytes() + self.legacy.bytes + BOOK_BYTES + TABLE_BYTES + self.uniforms.len() * std::mem::size_of::<Frame>() + self.profiles.bytes()
     }

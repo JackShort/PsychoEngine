@@ -735,7 +735,7 @@ pub struct Renderer{
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    anti_aliasing:quality::AntiAliasing,
-   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,fault:Arc<Mutex<Option<String>>>,
+   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
@@ -775,6 +775,7 @@ struct Context{
     device:Device,queue:Queue,output:w::Surface<'static>,config:w::SurfaceConfiguration,
     device_info:Value,clock:Option<crate::timing::Timer>,fault:Arc<Mutex<Option<String>>>,
     output_mode:crate::output::Output,
+    #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe,
 }
 /// Optional trailing argument of `Renderer.connect`. Absent fields keep the
 /// automatic choice, so existing callers are unaffected.
@@ -784,9 +785,16 @@ pub(crate) struct ConnectOptions{
     /// Force one block format for testing: `bc7`, `astc`, `etc2` or `rgba8`.
     /// A format the adapter lacks falls back to `rgba8`.
     textures:Option<String>,
-    /// Quality tier: `standard`, `compact` or `mobile`. Absent, the
-    /// `compact` argument selects Standard or Compact as before.
+    /// Quality tier: `mobile`, `compact`, `standard`, `high` or `ultra`.
+    /// Absent, the `compact` argument selects Standard or Compact as before.
+    /// `auto` lets the project or the graphics card choose.
     tier:Option<String>,
+    /// Keep every texture at full detail, whatever the pool. For film, which
+    /// waits for all of them and has no frame rate to hold.
+    #[serde(default)] whole_textures:bool,
+    /// Pretend the graphics card has this much memory. For tests.
+    #[cfg_attr(target_arch="wasm32",allow(dead_code))]
+    #[serde(rename="graphicsMemoryMiB")] graphics_memory_mib:Option<u32>,
     /// Display output: `auto`, `sdr` or `hdr`. Absent, SDR as before.
     output:Option<String>,
     /// `high` or `standard`, from the page's `dynamic-range` media query,
@@ -898,7 +906,8 @@ async fn connect_surface(canvas:Canvas,w:u32,h:u32,options:&ConnectOptions,#[cfg
       let request=crate::output::Request::parse(options.output.as_deref()).map_err(err)?;
       let output_mode=crate::output::Output::configure(&output,&adapter,&mut config,request,hint,options.headroom);
       output.configure(&device,&config);
-      Ok(Context{device,queue,output,config,device_info,clock,fault,output_mode})
+      Ok(Context{device,queue,output,config,device_info,clock,fault,output_mode,
+         #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe::new(&adapter,options.graphics_memory_mib)})
 }
 /// Which path the probe rays take, and why, in the report's device.
 #[cfg(not(target_arch="wasm32"))]
@@ -964,20 +973,36 @@ impl Renderer{
    #[allow(clippy::too_many_arguments)]
    async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,#[cfg(target_arch="wasm32")]pipelines:Option<PipelineBatch>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
       let options=ConnectOptions::parse(options)?;
-      let tier=if options.tier.is_none()&&!compact&&game.project.game.budgets.is_some(){
-         crate::tier::Tier::from_render_tier(game.project.budgets().rendering.tier)
-      }else{
-         crate::tier::Tier::new(compact,options.tier.as_deref()).map_err(err)?
+      use crate::{pools,tier::Tier};
+      let named=match options.tier.as_deref(){
+         Some("auto")=>None,
+         None if !compact&&game.project.game.budgets.is_some()=>
+            Some((Tier::from_render_tier(game.project.budgets().rendering.tier),"project","the project's budgets")),
+         None=>Some((Tier::new(compact,None).map_err(err)?,"default",if compact{"the compact profile"}else{"the standard profile"})),
+         name=>Some((Tier::new(compact,name).map_err(err)?,"player","asked for by the player")),
       };
-      let compact=tier.compact();
       let manifest:Manifest=world::parse_json(&manifest_text).map_err(err)?;
       let context=connect_surface(canvas,w,h,&options,#[cfg(not(target_arch="wasm32"))]attempt).await;
       #[cfg(not(target_arch="wasm32"))]
       let context=context.map_err(|e|attempt.blame(e));
-      let Context{device,queue,output,config,device_info,clock,fault,output_mode}=context?;
+      let Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]probe}=context?;
       #[cfg(not(target_arch="wasm32"))]
       if let Some(reason)=crate::backend::unfit(device.adapter_info().backend){return Err(attempt.blame(reason))}
-      let render_budgets=tier.resolve(&game.project,device.limits().max_texture_dimension_2d);
+      #[cfg(not(target_arch="wasm32"))]
+      let card=Some(probe.read());
+      // The browser does not tell a page how much memory the card has.
+      #[cfg(target_arch="wasm32")]
+      let card:Option<pools::Card>=None;
+      let limits=device.limits();
+      let (tier,source,reason)=named.unwrap_or_else(||pools::choose(&game.project,
+         &card.unwrap_or(pools::Card::unknown(pools::Kind::Unknown)),limits.max_texture_dimension_2d));
+      let compact=tier.compact();
+      let mut asked=tier.resolve(&game.project,limits.max_texture_dimension_2d);
+      asked.geometry_budget=asked.geometry_budget.min(limits.max_storage_buffer_binding_size as usize);
+      let mut render_budgets=pools::fit(&asked,card.as_ref());
+      if options.whole_textures{render_budgets.texture_pool=usize::MAX/2}
+      let pools=pools::Pools{asked,card,source,reason,watch:Default::default(),
+         #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.};
       let resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
       let dim=tier_dims(rw,rh,scale,tier);
@@ -1046,8 +1071,8 @@ impl Renderer{
              if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
          }))
       }).collect::<Result<Vec<_>,String>>().map_err(err)?;
-      let materials=super::materials::Materials::new_with_virtual_budget(&device,&manifest.materials,compact,render_budgets.virtual_cache_bytes).map_err(err)?;
-      let world=Resources::new(&device,&queue,&game.project,manifest,&base,tier,&actors).map_err(err)?;
+      let materials=super::materials::Materials::new(&device,&manifest.materials,compact, &render_budgets).map_err(err)?;
+      let world=Resources::new(&device,&queue,&game.project,manifest,&base,&render_budgets,&actors).map_err(err)?;
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
       let mut transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
       #[cfg(not(target_arch="wasm32"))]
@@ -1068,7 +1093,7 @@ impl Renderer{
          attempt.blame(&failure);
          return Err(err(failure))
       }
-      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Self{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,extensions,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
@@ -1108,6 +1133,10 @@ impl Renderer{
    }
    #[wasm_bindgen(js_name=residentMaterials)]
    pub fn resident_materials(&self)->Vec<u32>{self.steady.materials.parameters.iter().map(|p|p[0] as u32).collect()}
+   /// Per slot, the detail edge to load now, or zero. Empty while the texture
+   /// pool holds every layer's detail, so each layer simply loads once.
+   #[wasm_bindgen(js_name=materialGoals)]
+   pub fn material_goals(&self)->Vec<u32>{self.steady.materials.detail_goals()}
    pub fn materials(&mut self,data:&[u8])->JsResult<()>{
       let rebind=self.steady.materials.stream(&self.device,&self.queue,data).map_err(err)?;
       self.steady.transport.ingest_material_albedo(&self.queue,data);
@@ -1268,6 +1297,8 @@ impl Renderer{
            "depthBytes":self.targets.viewmodel_depth.as_ref().map_or(0,|d|d.bytes),
        });
        report["tier"]=self.render_budgets.report();
+       report["tier"]["source"]=json!(self.pools.source);report["tier"]["reason"]=json!(self.pools.reason);
+       report["memoryPools"]=self.pools_report(bytes);
        report["virtualTexture"]=self.virtual_report();
        report["renderTargets"]=self.rtt_report();
        report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
@@ -1305,6 +1336,8 @@ impl Renderer{
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}
 pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(reason)=self.fault.lock().unwrap().as_ref(){return Err(err(reason))}
+      #[cfg(not(target_arch="wasm32"))]
+      self.follow_memory();
       let mut camera:Camera=world::parse_json(options).map_err(err)?;
       // A headset frame has no depth of field or motion blur, and its 2D
       // interface runs without being drawn.
@@ -1636,8 +1669,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let shadow_state=r.world.shadow_state(&r.cast,&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.
-      let shadow_budget=crate::shadow_cache::Budget::new(camera.shadow_cache_mib,camera.gpu_budget_mib.or(Some(self.render_budgets.gpu_budget_mib)),
-          self.compact,self.non_cache_bytes(None),self.steady.distant.image.width);
+      let side=self.steady.distant.image.width;
+      let shadow_budget=match camera.gpu_budget_mib{
+          Some(total)=>crate::shadow_cache::Budget::new(camera.shadow_cache_mib,Some(total),self.compact,self.non_cache_bytes(None),side),
+          None=>crate::shadow_cache::Budget::pooled(camera.shadow_cache_mib,self.render_budgets.shadow_pool,self.live_shadow_bytes(),
+              self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
+      };
       let r=&mut self.steady;
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustums,sun_position,&shadow_state,reset||offline,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
@@ -1669,6 +1706,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.frame=f;
       self.prepare_cells(game,alpha);
       self.grade=grade;self.optics=lens;self.quality=quality;
+      if !self.steady.materials.detail_whole(){
+          let demand=self.material_demand();
+          self.steady.materials.rank_detail(&demand);
+      }
+      if self.steady.materials.take_changed(){self.material_ready(false)}
       if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       #[cfg(not(target_arch="wasm32"))]
       {
@@ -1766,6 +1808,67 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
    }
 }
 impl Renderer{
+  /// Every pool with its limit and use, and what the rest of the renderer
+  /// holds. `bytes` is the estimate of everything together.
+  fn pools_report(&self,bytes:usize)->Value{
+      let r=&self.steady;let b=&self.render_budgets;let p=&self.pools;
+      let copies=r.distant.static_bytes();
+      let live=self.live_shadow_bytes();
+      let geometry=r.world.visuals.as_ref().map(|v|v.residency_report()).unwrap_or_default();
+      let models=geometry["poolBytes"].as_u64().unwrap_or(0) as usize;
+      let textures=r.materials.pool_report(b);
+      let held=textures["used"].as_u64().unwrap_or(0) as usize;
+      let shadows=live+copies;
+      let other=bytes.saturating_sub(held+models+shadows);
+      let copying=r.distant.refresh_report()["staticCache"].take();
+      // A phone drops its shadow copies before anything runs short, unless
+      // the player reserved room for them.
+      let kept=held+models+shadows-if b.tier.compact()&&copying["mode"]=="auto"{copies}else{0};
+      json!({
+          "textures":textures,
+          "geometry":{"limit":b.geometry_budget,"used":geometry["residentBytes"].as_u64().unwrap_or(0),"allocated":models,
+              "evictions":geometry["evictions"].as_u64().unwrap_or(0),"pagesRefused":geometry["deferred"].as_u64().unwrap_or(0)},
+          "shadows":{"limit":b.shadow_pool,"used":shadows,"live":live,"copies":copies,
+              "evictions":copying["evictions"].as_u64().unwrap_or(0)},
+          "other":{"limit":crate::pools::rest(b,p.card.as_ref(),kept),"used":other},
+          "total":bytes,
+          "asked":{"textures":p.asked.texture_pool,"geometry":p.asked.geometry_budget,"shadows":p.asked.shadow_pool},
+          "card":p.card.map(|c|c.report()),
+          "systemCuts":p.watch.cuts,"systemRaises":p.watch.raises,
+      })
+  }
+  /// About once a second, see whether another program left this one less
+  /// graphics memory, and fit the pools to it.
+  #[cfg(not(target_arch="wasm32"))]
+  fn follow_memory(&mut self){
+      let now=crate::timestamp();
+      if now<self.pools.polled+1000.{return}
+      self.pools.polled=now;
+      let card=self.pools.probe.read();
+      self.pools.card=Some(card);
+      if let Some(next)=self.pools.watch.poll(&self.pools.asked,&self.render_budgets,&card){self.resize_pools(next)}
+  }
+  #[cfg(not(target_arch="wasm32"))]
+  fn resize_pools(&mut self,next:crate::tier::RenderBudgets){
+      self.render_budgets=next;
+      if let Some(r)=self.steady.world.visuals.as_mut().and_then(|v|v.residency.as_mut()){
+          r.set_limit(Some(next.geometry_budget.min(r.budget)));
+      }
+      let r=&mut self.steady;
+      let [tiles,arrays]=r.materials.resize(&self.device,&self.queue,&r.world.manifest.materials,&next);
+      if arrays{self.material_ready(true)}else if tiles{self.tiles_ready()}
+  }
+  /// The quality tier in use, after the project or graphics card had its say.
+  #[cfg(not(target_arch="wasm32"))]
+  pub fn tier_name(&self)->&'static str{self.tier.name()}
+  /// Pretend the card has this much memory, or stop pretending. The tier
+  /// stays; only the pools follow. For tests.
+  #[cfg(not(target_arch="wasm32"))]
+  pub fn pretend_memory(&mut self,mib:Option<u32>){self.pools.probe.pretend(mib);self.pools.polled=f64::NEG_INFINITY;}
+  /// Shadow depth a frame cannot do without, and the local lights' copies.
+  fn live_shadow_bytes(&self)->usize{
+      self.steady.shadow.iter().map(|i|i.bytes).sum::<usize>()+self.steady.distant.live_bytes()+self.steady.local.depth_bytes()
+  }
   /// Estimate from the same allocation inventory for cache admission and
   /// reporting. Exclude optional backups to avoid feeding them back into
   /// their own headroom. The draw path never serializes a report.

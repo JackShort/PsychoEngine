@@ -14,6 +14,16 @@ function worker(materials,quality='standard'){
     ;({reset:queueMaterials,next:nextMaterial,get size(){return materialRequests.length},demand})
   `,{materialRequests:[],quality,skyMap:null,backgroundRequest:false,renderer:{materialDemand:()=>demand},scenery:{materials},demand})
 }
+function pooled(materials){
+  const goals=new Uint32Array(128),failed=new Map()
+  const w={goals,failed,resident:[]}
+  const renderer={materialGoals:()=>goals.some(Boolean)?goals:new Uint32Array(0),residentMaterials:()=>w.resident}
+  return Object.assign(w,vm.runInNewContext(runtime.slice(start,end)+`
+    ;({reset:queueMaterials,follow:followGoals,early:earlyMaterials,jobs:detailJobs,
+       take(slot){materialRequests=materialRequests.filter(r=>!(r.extra&&r.slot===slot))},
+       queue:()=>JSON.stringify(materialRequests.map(r=>[r.slot,r.edge,r.file??null]))})
+  `,{materialRequests:[],quality:'standard',skyMap:null,backgroundRequest:false,renderer,failedDetails:failed,scenery:{materials}}))
+}
 test('dispatch follows camera changes and stays behind resident detail',()=>{
   const layers=[{slot:17,flags:32},{slot:0,flags:0},{slot:8,flags:32,detailEdge:2048},
                 {slot:117,flags:32,detailEdge:1024},{slot:28,flags:32}]
@@ -167,4 +177,44 @@ test('startup pipelines compile together and come back in creation order',async(
   restored()
   // Without asynchronous creation the renderer builds as before.
   assert.equal(batchFor({createRenderPipeline(){},createComputePipeline(){}}),undefined)
+})
+test('a texture pool with room for everything leaves the queue alone',()=>{
+  const layers=[{slot:3,flags:32,detailEdge:2048},{slot:5,flags:32,detailEdge:1024}]
+  const w=pooled(layers)
+  w.reset({3:512,5:512})
+  w.follow()
+  assert.deepEqual(JSON.parse(w.queue()),[[3,2048,null],[5,1024,null]])
+})
+test('a small texture pool names what to load, at which edge, and asks again',()=>{
+  const layers=[{slot:3,flags:32,detailEdge:2048},{slot:5,flags:32,detailEdge:1024},{slot:7,flags:32,detailEdge:2048},{slot:9,flags:32}]
+  const w=pooled(layers)
+  w.reset({3:512,5:512,7:512})
+  // Slot 3 falls to 1024 and reads the 2048 file. Slot 5 has no place.
+  w.goals[3]=1024;w.goals[7]=2048
+  w.follow()
+  assert.deepEqual(JSON.parse(w.queue()),[[9,512,null],[3,1024,2048],[7,2048,2048]])
+  // A slot that is loading, or whose file failed, is not queued twice.
+  w.jobs.add(3);w.take(3)
+  w.failed.set('mat:7-2048',{});w.take(7)
+  w.follow();w.follow()
+  assert.deepEqual(JSON.parse(w.queue()),[[9,512,null]])
+  // Loaded, then dropped for a closer material, then wanted again.
+  w.jobs.delete(3);w.goals[3]=0;w.goals[5]=1024
+  w.follow()
+  assert.deepEqual(JSON.parse(w.queue()),[[9,512,null],[5,1024,1024]])
+  w.goals[3]=2048
+  w.follow()
+  assert.deepEqual(JSON.parse(w.queue()),[[9,512,null],[5,1024,1024],[3,2048,2048]])
+  // A new level forgets what was loading.
+  w.jobs.add(3)
+  w.reset({3:512,5:512,7:512,9:512})
+  assert.equal(w.jobs.size,0)
+})
+test('startup counts a layer as ready once it holds all a small pool lets it',()=>{
+  const w=pooled([{slot:3,flags:32,detailEdge:2048,loadEarly:true},{slot:5,flags:32,detailEdge:2048,loadEarly:true}])
+  w.goals[5]=2048
+  w.resident=[0,0,0,1024,0,512]
+  assert.deepEqual({...w.early()},{ready:1,total:2})
+  w.resident[3]=256
+  assert.deepEqual({...w.early()},{ready:0,total:2})
 })

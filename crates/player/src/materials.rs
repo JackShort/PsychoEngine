@@ -1,9 +1,11 @@
 //! Two WebGPU arrays, with independently resident mip levels per surface.
 use art::material::{self,Layer,MAX_LAYERS,block::Format};
+use crate::tier::RenderBudgets;
 use wgpu as w;
 mod retain;
 mod detail;
 mod link;
+mod pool;
 pub(crate) mod tiles;
 pub(crate) use link::{link, link_rtt, link_virtual};
 pub struct Materials{
@@ -14,6 +16,12 @@ pub struct Materials{
     pub settings:w::Buffer,
     pub parameters:[[f32;4];MAX_LAYERS],
     pub bytes:usize,
+    /// The base arrays and tables, which every profile always holds.
+    fixed:usize,
+    /// Bytes of the texture pool the 1K and 2K arrays may take.
+    detail_limit:usize,
+    /// A material fell back to smaller maps since the last look.
+    changed:bool,
     pub inherited:Vec<[u32;3]>,
     /// Per slot, its relief map and height. See art::material::relief::link.
     pub links:[u32;MAX_LAYERS],
@@ -66,22 +74,30 @@ pub(super) fn write_mip(
         );
     }
 }
+/// How the texture pool divides between virtual tiles and the 1K and 2K
+/// arrays. Neither gets more than the level's layers need. When both do not
+/// fit, the arrays get what the tiles leave, but at least half.
+fn shares(layers:&[Layer],layout:&material::detail::Layout,format:Format,budgets:&RenderBudgets)->[usize;2]{
+    let tiles:u32=layers.iter().filter_map(|l|l.virtual_edge).map(material::tiled::total_tiles).sum();
+    let side=f64::from(tiles).sqrt().ceil() as usize;
+    let tiles=(side*side*2*material::tiled::tile_bytes(format)).min(budgets.virtual_cache_bytes);
+    let arrays=detail::needed(layout,format.compressed());
+    let pool=budgets.texture_pool;
+    if tiles.saturating_add(arrays)<=pool{return [tiles,arrays]}
+    let arrays=arrays.min(pool.saturating_sub(tiles).max(pool/2));
+    [tiles.min(pool-arrays),arrays]
+}
 impl Materials{
-    pub fn new_with_virtual_budget(device:&w::Device,layers:&[Layer],compact:bool,virtual_budget:usize)->Result<Self,String>{
-        let detail=detail::Detail::new(layers)?;
+    pub fn new(device:&w::Device,layers:&[Layer],compact:bool,budgets:&RenderBudgets)->Result<Self,String>{
         let count=layers.iter().map(|f|f.slot.saturating_add(1)).max().unwrap_or(1);
         if count>MAX_LAYERS as u32{return Err("material layer capacity exceeded".into())}
         let dim:u32=if layers.is_empty(){1}else if compact{256}else{512};
         let slices=device.limits().max_texture_array_layers;
         if count>slices{return Err(format!("scene needs {count} material layers, device supports {slices}"))}
-        if dim==512 {
-            for (edge,pairs) in material::detail::DETAIL_EDGES.into_iter().zip(detail.layout.count) {
-                if pairs*2>slices {
-                    return Err(format!("{pairs} detail maps at {edge}px exceed the device limit of {} pairs. Use fewer maps at this size or the compact profile.",slices/2));
-                }
-            }
-        }
         let format=if dim>=4{device_format(device)}else{Format::Rgba8};
+        let layout=material::detail::Layout::new(layers)?;
+        let [virtual_budget,detail_limit]=if dim==512{shares(layers,&layout,format,budgets)}else{[0,0]};
+        let detail=detail::Detail::new(layers,format.compressed(),detail_limit,slices)?;
         let levels=dim.ilog2()+1;
         let textures=std::array::from_fn(|i|device.create_texture(&w::TextureDescriptor{
             label:Some(if i==0{"surface RGB + opacity"}else{"normal roughness metal"}),
@@ -96,7 +112,7 @@ impl Materials{
             2*format.bytes(s,s)*count as usize
         }).sum::<usize>()+std::mem::size_of_val(&parameters);
         let names=layers.iter().map(|v|(v.id.clone(),(v.slot,v.average.unwrap_or([0.18;3])))).collect();
-        let tiles=tiles::Tiles::new(device,layers,format,if dim==512{virtual_budget}else{0})?;
+        let tiles=tiles::Tiles::new(device,layers,format,virtual_budget)?;
         let bytes=bytes+tiles.table_bytes();
         let mut links=[0;MAX_LAYERS];
         for layer in layers{
@@ -105,7 +121,7 @@ impl Materials{
             let layer=&material::Layer{layer:loaded(layer.layer),stretched:loaded(layer.stretched),compressed:loaded(layer.compressed),..layer.clone()};
             if layer.relief.is_some_and(|r|r<count){links[layer.slot as usize]=material::relief::link(layer)}
         }
-        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,names,detail,tiles,inherited:Vec::new(),links})
+        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,fixed:bytes,detail_limit,changed:false,names,detail,tiles,inherited:Vec::new(),links})
     }
     /// The slot of a level surface by its asset ID.
     pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
@@ -143,7 +159,7 @@ impl Materials{
         if stream.starts_with(b"MLV1"){
             let (slot,edge,flags,mut data)=material::pyramid(stream)?;
             if slot>=self.count||edge>self.dim{return Err("tile exceeds material allocation".into())}
-            if self.parameters[slot as usize][0]>=edge as f32{return Ok(())}
+            if self.base_state(slot)[0]>=edge as f32{return Ok(())}
             let first=self.dim.ilog2()-edge.ilog2();
             let format=self.format;
             for texture in &self.textures{
@@ -156,17 +172,19 @@ impl Materials{
             }
             // The shader reads the eight semantic bits. A cutout's test
             // level above them only steers the mip filter.
-            self.parameters[slot as usize]=[edge as f32,first as f32,(flags&255) as f32,self.dim as f32];
+            let dim=self.dim as f32;
+            *self.base_state(slot)=[edge as f32,first as f32,(flags&255) as f32,dim];
             q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));
             return Ok(())
         }
         let format=self.format;
         for layer in material::parse(stream)?{
             if layer.slot>=self.count||layer.edge>self.dim{return Err("material does not fit this profile".into())}
-            if self.parameters[layer.slot as usize][0]>=layer.edge as f32{continue}
+            if self.base_state(layer.slot)[0]>=layer.edge as f32{continue}
             let tile=layer.decode()?;
             let first=self.dim.ilog2()-tile.edge.ilog2();
-            self.parameters[tile.slot as usize]=[tile.edge as f32,first as f32,(tile.flags&255) as f32,self.dim as f32];
+            let dim=self.dim as f32;
+            *self.base_state(tile.slot)=[tile.edge as f32,first as f32,(tile.flags&255) as f32,dim];
             let slot=tile.slot;
             tile.levels(|n,color,response|{
                 let level=self.dim.ilog2()-n.ilog2();
@@ -179,11 +197,33 @@ impl Materials{
     }
 }
 impl Materials{
+    /// The texture pool: virtual tiles and the 1K and 2K arrays. The base
+    /// arrays every material always has are counted apart.
+    pub fn pool_report(&self,budgets:&RenderBudgets)->serde_json::Value{
+        let (tiles,arrays)=(self.tiles.cache_bytes(),self.detail.bytes(self.format.compressed()));
+        serde_json::json!({"limit":budgets.texture_pool,"used":tiles+arrays,"tiles":tiles,"arrays":arrays,"base":self.fixed,
+            "evictions":self.tiles.evictions()+self.detail.evictions,
+            "belowWanted":self.tiles.below()+self.detail_below()})
+    }
+    fn count_bytes(&mut self){
+        self.bytes=self.fixed+self.tiles.cache_bytes()+self.detail.bytes(self.format.compressed());
+    }
+    /// Whether a material lost its finer maps since the last call.
+    pub fn take_changed(&mut self)->bool{std::mem::take(&mut self.changed)}
+    /// Follow a pool that changed size. True for each of the tile cache and
+    /// the arrays whose bindings must follow.
+    pub fn resize(&mut self,d:&w::Device,q:&w::Queue,layers:&[Layer],budgets:&RenderBudgets)->[bool;2]{
+        if self.dim!=512{return [false;2]}
+        let [tiles,arrays]=shares(layers,&self.detail.layout,self.format,budgets);
+        let out=[self.tiles.resize(d,q,tiles),self.resize_detail(d,q,arrays)];
+        self.count_bytes();
+        out
+    }
     /// Once a frame: take the newest tile feedback and upload what has
     /// arrived. True when the tile cache was just allocated.
     pub fn virtual_frame(&mut self,d:&w::Device,q:&w::Queue)->bool{
         let allocated=self.tiles.update(d,q);
-        if allocated{self.bytes+=self.tiles.cache_bytes()}
+        if allocated{self.count_bytes()}
         allocated
     }
     /// Pages the camera needs: slot, level, column, row and tile mask each.

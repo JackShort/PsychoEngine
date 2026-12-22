@@ -80,6 +80,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [model-lod-advice.md](model-lod-advice.md) | Measure and choose startup coarse LOD budgets with `models.prepare`. |
 | [materials.md](materials.md) | Shared PBR material table, surface families (glass, skin, hair, foliage, coat, sheen), relief maps, and 60 Hz actor/per-slot `materials` overrides. |
 | [material-detail.md](material-detail.md) | Optional 1K and 2K material detail streaming (`settings.textureEdge`) for hero models and terrain. |
+| [graphics-memory.md](graphics-memory.md) | Separate memory pools for textures, geometry and shadows, and how the quality tier is chosen. |
 | [virtual-texturing.md](virtual-texturing.md) | On-demand GPU tile streaming for 4K material sources via virtual texturing. |
 | [blender-lightmaps.md](blender-lightmaps.md) | Bake and import UV2 lightmaps from Blender through glTF (`asset.import` with `lightmap: true`). |
 | [fab.md](fab.md) | Search, inspect, consent to, acquire, import, and audit free Fab catalog assets with provenance tracking. |

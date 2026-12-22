@@ -1,0 +1,120 @@
+# Graphics memory
+
+Textures, detailed geometry and shadows are the largest users of graphics memory. Each has a pool of its own with its own limit, its own count and its own eviction. A full pool never takes memory from another. The [quality tier](#the-tier) sets the sizes, and the graphics card caps them.
+
+## The pools
+
+| Pool | Holds | When it is full |
+| --- | --- | --- |
+| Textures | [Virtual tiles](virtual-texturing.md) and the 1K and 2K [material detail](material-detail.md) arrays | [Blurrier textures](#when-textures-do-not-fit), starting with what covers least of the screen |
+| Detailed geometry | [Model hierarchy pages](clustered-geometry.md#bounded-residency) | Pages that no recent cut needed leave, and their parents draw |
+| Shadows | Sun and local light depth, and saved copies of it for casters that stand still | Saved copies leave, the least useful first. Live maps stay, and the cascade is redrawn each frame |
+
+Everything else is counted and not limited. That covers the frame's own buffers, which follow the output resolution, and the base 512 material arrays, the sky, probes, ray tracing structures, particles and plugins. These are fixed by the scene or the resolution, so an eviction could not make them smaller. Only [automatic resolution](profiling.md) can, and it looks at this part alone. Full pools never lower the resolution.
+
+## When textures do not fit
+
+Every material always holds its base maps at 512, outside the pool. The pool holds what is finer, so a texture that loses its place is blurrier and never missing. Two kinds share it. The tile cache gets what the level's virtual layers need, up to the tier's tile budget. The 1K and 2K arrays get the rest, and at least half. When both fit whole, nothing below applies and every layer simply loads once.
+
+**Arrays.** The renderer ranks the materials each frame by the part of the screen they cover. The largest get the 2K places, the next the 1K places, and the rest draw their base maps. What left the screen longest ago is worth least. A material already in place counts double, so two of about the same size do not swap back and forth. One that must give up 2K keeps its own 1K levels when there is room, copied on the GPU without a new load. A material's maps leave only when another needs the room.
+
+**Virtual tiles.** When one view needs more tiles than the cache holds, layers move to coarser tiles one level at a time, starting with the layer that covers least of the screen. No layer gives up a second level before all have given up one. The player asks only for tiles that fit, so nothing loads and leaves again. A layer sharpens by one level after 60 calm feedback readings, and only if the result leaves 15% of the cache free. Between those two points nothing changes, which prevents flicker.
+
+Unreal's streamer also drops one mip at a time and starts with [textures that are off screen and were seen longest ago](https://dev.epicgames.com/documentation/unreal-engine/texture-streaming-overview-for-unreal-engine). Its virtual texture pool raises a [bias of up to four mips](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-texture-memory-pools-in-unreal-engine) for all textures alike. Here the bias is separate for each layer, so a close-up stays sharp while its surroundings blur.
+
+A film keeps every texture at full detail whatever the pool, because it waits for them and has no frame rate to hold.
+
+## Sizes
+
+| MiB | Mobile | Compact | Standard | High | Ultra |
+| --- | --- | --- | --- | --- | --- |
+| Textures | 0 | 0 | 600 | 1000 | 3000 |
+| Detailed geometry | 24 | 48 | 128 | 512 | 1024 |
+| Shadows | 31 | 72 | 288 | 1152 | 1152 |
+
+The texture sizes are Unreal Engine 5's Medium, Epic and Cinematic values of `r.Streaming.PoolSize`. High uses the 512 MB of `r.Nanite.Streaming.StreamingPoolSize`, which Unreal keeps at every level. The shadow pool holds the live sun and local maps at the tier's resolution and one saved copy of each. Unreal's virtual shadow maps also double their pool when static pages are kept apart. Its Epic level, 4,096 pages of 128 × 128, comes to about 512 MB with them.
+
+Epic publishes [the geometry pool](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-console-variables-reference), [the shadow page size](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine) and an older [texture pool table](https://dev.epicgames.com/documentation/en-us/unreal-engine/scalability-reference-for-unreal-engine) of 200, 400, 700 and 1000 MB. The current values per level come from a [third-party index](https://indxzero.github.io/ue544cvarwiki/articles/) of the scalability file in Unreal 5.4.4, not from Epic.
+
+### The card's share
+
+The three pools together may take 70% of the graphics memory the program can use, or 35% where the graphics share the computer's memory. When the tier asks for more, all three shrink by the same factor. Unreal limits its texture pool to 70% of the card in the same way. The rest is for the frame, the driver and what is only counted.
+
+The desktop player reads the memory from the driver:
+
+| Backend | Source |
+| --- | --- |
+| Vulkan | Device-local heaps, and [`VK_EXT_memory_budget`](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceMemoryBudgetPropertiesEXT.html) where the driver has it |
+| Direct3D 12 | [`QueryVideoMemoryInfo`](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info) of the adapter |
+| Metal | [`recommendedMaxWorkingSetSize`](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize) and `currentAllocatedSize` |
+
+The operating system lowers a program's budget when another one needs memory. The player reads it once a second. The pools shrink at once when their share falls by more than 3%, because Windows moves a program over its budget out of graphics memory and it then stutters. They grow back after ten calm readings. The tier stays the same. Textures and tiles that still fit move to the smaller arrays on the GPU. The geometry pool drops pages down to its new limit, but its buffer keeps its size until the next level.
+
+A browser does not say how much memory a card has. There the pools keep the tier's sizes. A page on a device without block compression needs four times the memory for the same textures, so its pool fills sooner.
+
+## The tier
+
+A browser page chooses between Mobile, Compact and Standard [as before](mobile.md#choosing-a-tier). The desktop player chooses from the graphics card:
+
+| Graphics card | Tier |
+| --- | --- |
+| 12 GB or more of its own | Ultra |
+| 6 GB or more | High |
+| 3 GB or more | Standard |
+| Less | Compact |
+| Apple silicon with a working set of 40 GB, 20 GB or 3 GB | Ultra, High or Standard |
+| Integrated, 3 GB or more to share | Standard |
+| Integrated with less, or a software renderer | Compact |
+| Unknown memory | Standard |
+
+The choice goes by the size of the card and not by what is free, so another program does not change the quality from one start to the next. It does not measure speed. Automatic resolution answers for a card with much memory and little speed.
+
+In order, the tier comes from:
+
+1. `--profile` on the player's [command line](native-player.md#command-line).
+2. The player's own choice, kept as `game.renderer.profile`. A game's interface sets it with `command("quality", {mode:"high"})` and reads `u.game.display.quality`. `auto` returns to the choice below.
+3. A tier the project names in `game.budgets.rendering.tier`, or the profile `desktop`, `native` or `ultra`.
+4. The graphics card. A project that sets `gpuBudgetMiB` and no tier gets the largest tier whose pools fit 70% of that number.
+
+A change of tier while the game runs connects a new renderer, like a change of Compact and Standard always has.
+
+A `--script` run without `--profile` uses the project's tier or Standard, so its captures are the same on every computer.
+
+## Project settings
+
+All are optional fields of `game.budgets.rendering`:
+
+| Field | Meaning |
+| --- | --- |
+| `tier` | Fixes the tier. The player can still choose another |
+| `texturePoolMiB` | Limit of the texture pool |
+| `virtualCacheMiB` | The part of the texture pool that virtual tiles may take. A value above the tier's raises the texture pool by the difference, unless `texturePoolMiB` is set too |
+| `geometryPoolMiB` | Limit of the detailed geometry pool |
+| `shadowPoolMiB` | Limit of the shadow pool. `sunShadow` and `localShadowAtlas` change the default with the size of the maps |
+| `gpuBudgetMiB` | A total for the whole renderer. The pools together stay within 70% of it, and automatic resolution counts them against it |
+
+Projects written before the pools existed keep working. `gpuBudgetMiB` used to be the number that saved shadows were taken from after everything else. A large value there was the way to get them above 1080p. That is no longer needed, because the shadow pool has its own room. The value now only limits, and can be removed.
+
+## Reading the pools
+
+`renderer.report().memoryPools`, also in `inspect().metrics.graphics.memoryPools`, gives bytes:
+
+| Field | Meaning |
+| --- | --- |
+| `textures`, `geometry`, `shadows` | `limit` and `used` of each pool, and its `evictions` |
+| `textures.belowWanted` | Materials on screen that draw coarser maps than they ask for |
+| `textures.tiles`, `textures.arrays`, `textures.base` | The tile cache, the detail arrays, and the base arrays outside the pool |
+| `geometry.pagesRefused` | Pages deferred because the pool had no room |
+| `shadows.live`, `shadows.copies` | Depth in use, and saved copies |
+| `other` | What is outside the pools, with the `limit` at which automatic resolution reacts |
+| `total`, `asked` | Everything together, and the pool sizes before the card's share |
+| `card` | What the driver said: `kind`, `totalBytes`, `budgetBytes`, `usedBytes` and its `source` |
+| `systemCuts`, `systemRaises` | Times the pools followed the operating system's budget |
+
+`renderer.report().materialDetail` has the places, residents and evictions of each array, and `virtualTexture.layers` the bias of each virtual layer.
+
+`build.plan` returns the resolved limits in `budgets.rendering`. With `usage:true`, `usage.textures.memory` compares the block-compressed detail of the fullest level with the texture pool: `detailArrayBytes`, `virtualTileBytes`, `texturePoolBytes` and `fits`. A scene that does not fit still plays, with blurrier textures where it matters least.
+
+`renderer.report().tier` names the tier with its `source` and `reason`.
+
+To see how a game behaves on a smaller card, start the player with `--graphics-memory 4096`. A script can also change it during a run with the command `graphicsMemory` and a number of MiB. It can only lower the real numbers.

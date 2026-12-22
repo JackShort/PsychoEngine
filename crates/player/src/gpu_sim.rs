@@ -4443,7 +4443,7 @@ mod tests {
             &manifest,
             base_stream,
             0,
-            crate::tier::Tier::Standard,
+            &crate::tier::Tier::Standard.resolve(&project, 8192),
         )
         .unwrap()
         .expect("visuals created");
@@ -4794,7 +4794,7 @@ mod tests {
             &manifest,
             stream,
             0,
-            crate::tier::Tier::Standard,
+            &crate::tier::Tier::Standard.resolve(&project, 8192),
         )
         .unwrap()
         .expect("visuals created");
@@ -4863,7 +4863,7 @@ mod tests {
             &manifest,
             stream,
             0,
-            crate::tier::Tier::Standard,
+            &crate::tier::Tier::Standard.resolve(&project, 8192),
         )
         .unwrap()
         .expect("visuals created");

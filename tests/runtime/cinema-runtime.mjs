@@ -93,7 +93,8 @@ export async function start(config){
   const canvas=new OffscreenCanvas(width,height)
   const [human,horse]=await Promise.all(['human','horse'].map(kind=>
     graph.actors?.includes(kind)?read('actors/'+kind+'.act'):new Uint8Array()))
-  r=await Renderer.connect(canvas,g,meta,base,human,horse,false,width,height,1)
+  r=await Renderer.connect(canvas,g,meta,base,human,horse,false,width,height,1,
+    undefined,undefined,undefined,'{"wholeTextures":true}')
   await catalog()
   const sky=active?.sky??!!scene.game.environment.sky?.asset
   if(sky)r.sky(await read('world.sky'))

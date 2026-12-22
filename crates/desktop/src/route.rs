@@ -14,7 +14,10 @@ pub fn play(content: Option<&Path>, route: &Path, report: &Path) -> Res<()> {
     let parse = |text: String| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string());
     let config = parse(world.clone())?["game"].take();
     let number = |key: &str, other: &str| route[key].as_u64().or(config[other].as_u64());
-    let mut game = player::Game::new(&world, &code)?;
+    let tiles = world::levels::stream::cooked::FILE;
+    let cache = if bundle.has(tiles) { bundle.read(tiles)? } else { Vec::new() };
+    let mut game = player::Game::with_navigation(&world, &code, &cache)?;
+    drop(cache);
     let start = Instant::now();
     game.reset(number("seed", "seed").unwrap_or(0) as u32, route["seat"].as_u64().unwrap_or(255) as u8)?;
     for item in route["commands"].as_array().into_iter().flatten() {

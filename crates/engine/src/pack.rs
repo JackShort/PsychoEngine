@@ -314,6 +314,13 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let scene=cook_for(p,project_dir,&temp)?;
    crate::levels::collect(p,&temp,&mut files)?;
    for name in ["scenery.json","orders.psbc","world.json"]{files.insert(name.into(),fs::read(local(&temp,name)?)?);}
+   if world::levels::stream::cooked::budget(p)>0{
+       // Key the cache to the same stripped world the player will deserialize.
+       let compiled:world::Project=world::parse_json_slice(&files["world.json"]).map_err(anyhow::Error::msg)?;
+       if let Some(bytes)=world::levels::stream::cooked::bake(&compiled).map_err(anyhow::Error::msg)?{
+           files.insert(world::levels::stream::cooked::FILE.into(),bytes);
+       }
+   }
    for name in ["world.sky","background.sky"]{
       if temp.join(name).is_file(){files.insert(name.into(),fs::read(temp.join(name))?);}
    }

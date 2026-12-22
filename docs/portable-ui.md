@@ -165,19 +165,22 @@ The [desktop player](native-player.md#moving-the-window-and-switching-modes) rem
 
 ### Scene resolution, render scale and anti-aliasing
 
-The official spatial players expose three independent settings on `u.game.display`. Read the current model after each change. Hide a selector when its capabilities are missing. The host owns these preferences, so changing them does not add a simulation input or change a recording.
+The official spatial players expose independent settings on `u.game.display`. Read the current model after each change. Hide a selector when its capabilities are missing. The host owns these preferences, so changing them does not add a simulation input or change a recording.
 
 | Setting | Model | Command |
 | --- | --- | --- |
 | Resolution | `outputResolution`, `outputResolutions` and actual `outputSize` in pixels | `command("outputResolution", {mode:"720p"})` |
 | Render scale | `resolution` for the preference and `scale` for the live fraction | `command("resolution", {scale:0.5})` |
 | Anti-aliasing | `antiAliasing` and `antiAliasingModes` | `command("antiAliasing", {mode:"fxaa"})` |
+| Quality, desktop only | `quality` for the preference and `profile` for the live tier | `command("quality", {mode:"high"})` |
 
 **Resolution** sets the scene output before compositing the UI. The default `auto` follows the profile limits. `native` fits the available surface up to 3840 × 2160. The host also offers heights from 540p through 2160p below the available height. These preserve the viewport aspect ratio. A smaller window temporarily limits the output and retains the selected mode for when the window grows again. Use `outputSize` to label the actual dimensions. The OS window, UI, hit testing and pointer coordinates stay on their original grids.
 
 **Render scale** applies inside that output. At 1280 × 720, `0.5` shades a 640 × 360 scene. Use `"auto"` for adaptive scaling or a numeric fraction from 0.46 through 1. Mobile applies its device budget to the internal grid.
 
 **Anti-aliasing** defaults to `tsr` for temporal reconstruction. `fxaa` smooths edges from the current frame and `off` skips edge filtering. Both spatial modes use bilinear scaling when needed, without projection jitter, sampled history or TSR sharpening. Switching back to TSR resets history. Authored render targets and offline film keep their own sampling settings.
+
+**Quality** takes `auto`, `mobile`, `compact`, `standard`, `high` or `ultra`. `auto` [chooses from the graphics card](graphics-memory.md#the-tier). A change connects a new renderer, so the picture is briefly held.
 
 Desktop remembers the choices per game. Browser storage is local to the origin. A browser that blocks storage still applies the change to the current session. To check the result in a stock player inspection, compare `display.outputSize` with `metrics.graphics.upscaling.resolve`, `internal` and `mode` after a fresh sample.
 

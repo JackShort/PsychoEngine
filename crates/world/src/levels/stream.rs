@@ -7,6 +7,7 @@ use super::*;
 use cells::{Address, Cell, Grid};
 
 mod content;
+pub mod cooked;
 pub mod far;
 mod live;
 pub mod region;
@@ -56,7 +57,11 @@ pub struct Budget {
     pub max_entities: u32,
     /// Moved actors whose cell left the region and keep their pose.
     pub max_parked: u32,
+    /// Optional byte budget in KiB for precomputed named-cell walk tiles.
+    #[serde(skip_serializing_if = "no_cache")]
+    pub navigation_cache_kib: u32,
 }
+fn no_cache(kib: &u32) -> bool { *kib == 0 }
 impl Default for Budget {
     fn default() -> Self {
         Self {
@@ -64,6 +69,7 @@ impl Default for Budget {
             loads_per_tick: 3,
             max_entities: 8192,
             max_parked: 256,
+            navigation_cache_kib: 0,
         }
     }
 }

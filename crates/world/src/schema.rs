@@ -1269,7 +1269,14 @@ impl Project {
         let gameplay=self.scene.entities.iter().filter(|e|e.components.player.is_some()||e.components.walkable.is_some()||e.components.goal.is_some()||e.components.interaction.is_some()).map(|e|(&e.id,self.position(e),&e.components.player,&e.components.goal,&e.components.interaction,&e.components.walkable,&e.components.custom)).collect::<Vec<_>>();
         let actors=self.scene.entities.iter().filter(|e|e.components.driver.is_some()||e.components.body.is_some()).map(|e|(&e.id,&e.components.transform,&e.components.driver,&e.components.body,crate::visual::signature(self,e.components.visual.as_ref()))).collect::<Vec<_>>();
         let ground=self.game.terrain.as_ref().map(|t|(&t.form,&t.water,t.seed,t.elevation,t.relief,t.wavelength,t.center,t.radius,t.shore,t.max_grade,t.wade_depth,&t.brushes,&t.field,self.game.environment.water_y));
-        let base=fingerprint(&(ENGINE_API,(&self.game.play,actors),ground,gameplay,self.game.seed,self.game.tick_limit,&self.game.armies.iter().map(|a|&a.id).collect::<Vec<_>>(),items,&self.game.rules,self.battle_settings().ok()));
+        // The export cache changes package bytes only, never replay identity.
+        let mut play=std::borrow::Cow::Borrowed(&self.game.play);
+        if crate::levels::stream::cooked::budget(self)>0
+            && let Some(s)=play.to_mut().as_mut().and_then(|g|g.levels.as_mut())
+                .and_then(|l|l.cells.as_mut()).and_then(|g|g.stream.as_mut()){
+            s.budget.navigation_cache_kib=0;
+        }
+        let base=fingerprint(&(ENGINE_API,(&*play,actors),ground,gameplay,self.game.seed,self.game.tick_limit,&self.game.armies.iter().map(|a|&a.id).collect::<Vec<_>>(),items,&self.game.rules,self.battle_settings().ok()));
         let base=if self.uses_scene_graph(){
             let graph=self.scene.entities.iter().map(|e|(&e.id,&e.name,&e.parent,&e.tags,&e.components.transform,&e.components.light,&e.components.emitter)).collect::<Vec<_>>();
             fingerprint(&(base,"sceneGraph.v1",graph))

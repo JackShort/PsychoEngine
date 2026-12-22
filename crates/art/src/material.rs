@@ -204,6 +204,21 @@ pub fn prepare(raw:&[u8])->Result<Vec<u8>,String>{
     });
     Ok(out)
 }
+/// The same packet without the levels finer than `edge`, for a texture pool
+/// that has no room for the whole of it.
+pub fn prepare_at(raw:&[u8],edge:u32)->Result<Vec<u8>,String>{
+    let full=prepare(raw)?;
+    let (slot,own,flags,data)=pyramid(&full)?;
+    if edge>=own{return Ok(full)}
+    if !detail::DETAIL_EDGES.contains(&edge){return Err("expected 1024 or 2048 material detail".into())}
+    let bytes=|n:u32|(0..=n.ilog2()).map(|i|4*((n>>i) as usize).pow(2)).sum::<usize>();
+    let (total,kept)=(bytes(own),bytes(edge));
+    let mut out=Vec::with_capacity(16+2*kept);
+    out.extend_from_slice(b"MLV1");
+    for i in [slot,edge,flags]{out.extend_from_slice(&i.to_le_bytes())}
+    for map in 0..2{out.extend_from_slice(&data[(map+1)*total-kept..(map+1)*total])}
+    Ok(out)
+}
 pub fn pyramid(raw:&[u8])->Result<(u32,u32,u32,&[u8]),String>{
     let (slot,edge,flags)=pyramid_header(raw,raw.len())?;
     Ok((slot,edge,flags,&raw[16..]))

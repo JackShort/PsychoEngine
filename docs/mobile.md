@@ -109,7 +109,7 @@ The player has three quality tiers. Standard and Compact are the two profiles th
 |---|---|---|---|
 | Material arrays | 512 px | 256 px | 256 px |
 | Optional 1K and 2K detail, photographed sky | Yes | No | No |
-| [Virtual material tiles](virtual-texturing.md), 4K sources | 64 MiB cache | No | No |
+| [Virtual material tiles](virtual-texturing.md), 4K sources | Up to 64 MiB of a 600 MiB [texture pool](graphics-memory.md) | No | No |
 | Sun cascades, two maps and the distant ones | 2048² | 1024² | 768² |
 | Volumetric fog grid | 120 × 68 × 48 | 72 × 40 × 32 | 48 × 28 × 24 |
 | Internal resolution | Host scale | Host scale | Host scale, at most 0.8 and 960 × 540 pixels |

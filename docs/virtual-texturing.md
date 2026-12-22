@@ -74,7 +74,7 @@ Parallax moves a relief material's reads by up to the height divided by the cosi
 
 **Transfer.** Once the base maps of everything on screen have been requested, and without waiting for offscreen ones, the browser worker fetches at most two pages at once and checks each against the manifest. Its decoder worker decodes only the masked tiles and encodes them in the device's block format: BC7, ASTC 4×4 or ETC2, or RGBA8 without one. `Renderer.virtualTiles` takes the result. The worker keeps the latest 32 MiB of compressed pages for a camera that turns back. A failed page is not requested again until the next level. The desktop player reads and decodes pages on its loader threads, two at a time, without a page cache.
 
-**Upload and eviction.** At most 2 MiB of tiles upload per frame, the same allowance as a detail slice, and at most 96 prepared tiles wait. A tile takes a free slot first. Otherwise it takes the least recently wanted tile that the latest feedback does not need. A tile nobody needs now never evicts another, and when every slot holds a needed tile the newcomer waits.
+**Upload and eviction.** At most 2 MiB of tiles upload per frame, the same allowance as a detail slice, and at most 96 prepared tiles wait. A tile takes a free slot first. Otherwise it takes the least recently wanted tile that the latest feedback does not need. A tile nobody needs now never evicts another. When a view needs more tiles than there are slots, the layers that cover least of the screen [ask for coarser ones](graphics-memory.md#when-textures-do-not-fit) until everything fits.
 
 **Sampling.** A page table holds, for every tile of every tiled level, the cache slot of the finest resident tile at or above it. Zero means none is resident and the array answers. The forward shader blends trilinearly between the two levels around its footprint. The coarser can be the array, so the blend continues into the array's mips. Within a level the cache is read with `textureSampleGrad` and an 8× anisotropic sampler. Gradients are clamped so that the longest footprint stays within 6 texels, inside the 4-texel border on each side, so filtering never reaches a neighbouring slot. Opacity reads blend two colour levels, as the array's mips do, and never read the response map.
 
@@ -82,9 +82,11 @@ The tiles add four bindings, 40 to 43: the page table, the cache, the layer tabl
 
 ## Profiles and memory
 
+The cache is part of the [texture pool](graphics-memory.md). High allows it 256 MiB and Ultra 512 MiB. It is never larger than the level's virtual layers need.
+
 | | Standard | Compact | Mobile |
 | --- | --- | --- | --- |
-| Tile cache | 64 MiB | None | None |
+| Tile cache, at most | 64 MiB | None | None |
 | Slots with BC7, ASTC or ETC2 | 42 × 42 = 1,764 | | |
 | Slots with RGBA8 | 21 × 21 = 441 | | |
 | Feedback attachment | 4 bytes per internal pixel | None | None |
@@ -100,6 +102,7 @@ The cache is allocated with the first tile, so a level that never streams one us
 | `enabled`, `feedback`, `reason` | Whether layers stream, whether the feedback attachment exists, and why not |
 | `format`, `budgetBytes`, `cacheBytes`, `allocated`, `slots`, `tableBytes` | Cache format, budget, current allocation and the page table, feedback and readback bytes |
 | `residentTiles`, `requestedTiles`, `missingTiles` | Tiles in the cache, and wanted and missing in the latest feedback |
+| `blurredLayers`, `layers[].bias` | Layers on screen that draw coarser tiles than they ask for, and by how many levels |
 | `misses`, `evictions`, `uploads`, `uploadedBytes`, `pagesReceived` | Running totals |
 | `staged`, `dropped`, `cacheFull`, `uploadBudget` | Prepared tiles waiting, tiles discarded, uploads refused because every slot was needed, and bytes per frame |
 | `feedbackFrame`, `feedbackSamples`, `feedbackSkipped`, `feedbackErrors`, `stride` | Readback health |
