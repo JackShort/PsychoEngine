@@ -375,10 +375,11 @@ impl Materials {
     /// True requests new texture bindings. Validate before allocation and
     /// publish the logical slot only after writing both complete pyramids.
     pub fn stream(&mut self, d: &w::Device, q: &w::Queue, stream: &[u8]) -> Result<bool, String> {
-        let prepared = stream.starts_with(b"MLV1");
+        let prepared = material::is_prepared(stream);
         let (slot, edge, flags) = if prepared {
-            let (s, n, f, _) = material::pyramid(stream)?;
-            (s, n, f)
+            let head = material::prepared(stream)?.head;
+            super::accepts(head.format, self.format)?;
+            (head.slot, head.edge, head.flags)
         } else {
             let tiles = material::parse(stream)?;
             if tiles.len() != 1 {
@@ -399,7 +400,7 @@ impl Materials {
             // levels there is room for.
             let target = self.detail.plan.target[slot as usize];
             if !prepared && target > self.held(slot as usize) && target < edge {
-                return self.stream(d, q, &material::prepare_at(stream, target)?);
+                return self.stream(d, q, &material::prepare(stream, self.format, Some(target))?);
             }
             return Ok(false);
         }
@@ -419,24 +420,17 @@ impl Materials {
         let tex = &self.detail.banks[i].as_ref().unwrap().texture;
         let first = u32::from(pair) * 2;
         let format = self.format;
-        let upload = |n: u32, map: u32, bytes: &[u8]| {
-            super::write_mip(q, tex, edge.ilog2() - n.ilog2(), 0, first + map, n, n, bytes, format);
+        let upload = |n: u32, map: u32, bytes: &[u8], packet: material::block::Format| {
+            super::write_prepared(q, tex, edge.ilog2() - n.ilog2(), 0, first + map, n, n, bytes, packet, format);
         };
         if let Some(tile) = raw {
             tile.levels(|n, a, b| {
-                upload(n, 0, a);
-                upload(n, 1, b);
+                upload(n, 0, a, material::block::Format::Rgba8);
+                upload(n, 1, b, material::block::Format::Rgba8);
             });
         } else {
-            let (_, _, _, mut data) = material::pyramid(stream)?;
-            for map in 0..2 {
-                for level in 0..=edge.ilog2() {
-                    let n = edge >> level;
-                    let (chunk, next) = data.split_at((n * n * 4) as usize);
-                    upload(n, map, chunk);
-                    data = next;
-                }
-            }
+            let packet = material::prepared(stream)?;
+            packet.levels(|map, n, bytes| upload(n, map, bytes, packet.head.format));
         }
         Ok(self.publish_detail(q, slot, edge, flags, pair))
     }

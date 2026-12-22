@@ -202,6 +202,10 @@ const STARTUP_UPLOADS: std::time::Duration = std::time::Duration::from_millis(12
 /// Reads at once, and the decoded bytes they may hold. That is several 1K
 /// pairs, but still one 2K pair at a time.
 const STARTUP_READS: usize = 4;
+/// How long a frame during play may go on uploading maps whose blocks are
+/// ready, and how many are read at once.
+const PLAY_UPLOADS: std::time::Duration = std::time::Duration::from_millis(2);
+const PLAY_READS: usize = 3;
 const STARTUP_BYTES: usize = 64 << 20;
 
 /// A single startup barrier, independent of simulation time. The target is
@@ -358,6 +362,14 @@ impl Launch {
         }
         json!({"loadingFrameMs":self.loading.map(crate::input::round3),"firstFrameMs":self.done.then_some(crate::input::round3(from)),"stagesMs":stages})
     }
+}
+
+/// Whether `prepare_tile` made this packet, and whether it holds blocks.
+fn prepared(packet: &[u8]) -> bool {
+    packet.starts_with(b"MLV1") || encoded(packet)
+}
+fn encoded(packet: &[u8]) -> bool {
+    packet.starts_with(b"MLB1")
 }
 
 enum Loaded {
@@ -1737,7 +1749,7 @@ pub struct Runtime {
     background: bool,
     active: usize,
     /// Edges of the material maps among the active reads.
-    reading: Vec<u32>,
+    reading: Vec<(u32, u32)>,
     tx: Sender<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     rx: Receiver<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
     events: Vec<Event>,
@@ -2363,10 +2375,14 @@ impl Runtime {
             .and_then(View::spatial)
             .map(|r| r.material_demand())
             .unwrap_or_default();
-        let reading_extra = self.reading.iter().any(|&edge| edge > 512);
-        Self::pick(&self.requests, &coverage, allow_extra, reading_extra).map(|i| self.requests.remove(i))
+        let reading_extra = self.reading.iter().any(|r| r.1 > 512);
+        let staged = self.complete.iter().filter(|i| i.id < 0 && i.edge <= 512).map(|i| (-1 - i.id) as u32);
+        let bases: Vec<u32> = self.reading.iter().filter(|r| r.1 <= 512).map(|r| r.0).chain(staged).collect();
+        Self::pick(&self.requests, &coverage, allow_extra, reading_extra, &bases).map(|i| self.requests.remove(i))
     }
-    fn pick(requests: &[MaterialRequest], coverage: &[f32], allow_extra: bool, reading_extra: bool) -> Option<usize> {
+    /// `bases` are the slots whose base map is on its way. Detail follows it,
+    /// so that it never replaces its own detail.
+    fn pick(requests: &[MaterialRequest], coverage: &[f32], allow_extra: bool, reading_extra: bool, bases: &[u32]) -> Option<usize> {
         const MODEL: u32 = 32;
         const FUR: u32 = 8;
         const ARMOUR: u32 = 16;
@@ -2379,7 +2395,7 @@ impl Runtime {
             .collect();
         let (mut best, mut tier, mut score, mut tie) = (None::<usize>, -1i32, -1f64, -1i32);
         for (i, layer) in requests.iter().enumerate() {
-            if layer.extra && (!allow_extra || pending.contains(&layer.slot)) {
+            if layer.extra && (!allow_extra || pending.contains(&layer.slot) || bases.contains(&layer.slot)) {
                 continue;
             }
             // `loadEarly` counts as filling the screen before its model is drawn.
@@ -2425,7 +2441,7 @@ impl Runtime {
         self.follow_goals();
         loop {
             let staged = self.complete.iter().map(|i| i.edge);
-            let edges: Vec<u32> = self.reading.iter().copied().chain(staged).collect();
+            let edges: Vec<u32> = self.reading.iter().map(|r| r.1).chain(staged).collect();
             let Some(index) = Startup::start(&self.requests, self.active, &edges) else {
                 return;
             };
@@ -2438,7 +2454,7 @@ impl Runtime {
         if extra {
             self.detail_jobs.insert(slot);
         }
-        self.reading.push(edge);
+        self.reading.push((slot, edge));
         self.load(name, Loaded::Material { slot, edge, file, extra });
     }
     /// Whether a base map in `next_material`'s first tier is still waiting.
@@ -2456,18 +2472,27 @@ impl Runtime {
             !l.extra && (l.early || l.flags & MODEL == 0 || seen())
         })
     }
+    /// Zero when the graphics card takes no block format.
+    fn block_format(&self) -> u32 {
+        match &self.view {
+            Some(View::Spatial(r)) => r.virtual_format(),
+            _ => 0,
+        }
+    }
     fn load(&mut self, name: String, kind: Loaded) {
         self.active += 1;
         let tx = self.tx.clone();
         let generation = self.generation;
         let job = self.bundle.job(&name);
+        let format = self.block_format();
         std::thread::spawn(move || {
             let result = job.and_then(|(reader, name, pin)| {
                 let bytes = reader.read(&name, &pin)?;
-                // Decompress textures and build mips off the presentation thread.
+                // Decompress textures, build mips and encode blocks off the
+                // presentation thread.
                 match kind {
                     Loaded::Material { edge, file, .. } => {
-                        player::prepare_tile(&bytes, (edge < file).then_some(edge))
+                        player::prepare_tile(&bytes, format, (edge < file).then_some(edge))
                     }
                     Loaded::Background => player::prepare_background(&bytes),
                     Loaded::Page(_) => Ok(bytes),
@@ -2540,8 +2565,8 @@ impl Runtime {
                 continue;
             }
             self.active = self.active.saturating_sub(1);
-            if let Loaded::Material { edge, .. } = kind
-                && let Some(i) = self.reading.iter().position(|e| *e == edge)
+            if let Loaded::Material { slot, edge, .. } = kind
+                && let Some(i) = self.reading.iter().position(|r| *r == (slot, edge))
             {
                 self.reading.swap_remove(i);
             }
@@ -2612,7 +2637,7 @@ impl Runtime {
             r.background_slice(p, item.offset)
         } else if item.id >= 0 {
             r.page(item.id as u32, p).map(|_| 0)
-        } else if item.edge > 512 && p.len() > 4 && p[..4] == *b"MLV1" {
+        } else if item.edge > 512 && prepared(p) {
             // Keep one prepared packet and yield to ready mesh pages
             // between bounded whole-row uploads.
             r.material_slice((-1 - item.id) as u32, item.edge, p, item.offset)
@@ -2668,16 +2693,33 @@ impl Runtime {
                 self.collect();
             }
         }
-        self.upload();
-        // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
-        // stream first and keep at most one large decoded packet in flight.
         self.follow_goals();
-        if !self.requests.is_empty() && self.active < 2 && self.complete.len() < 2 {
-            let allow_extra = self.active == 0 && self.complete.is_empty();
-            if let Some(request) = self.next_material(allow_extra) {
-                self.load_material(request);
+        // One upload a frame, and more while the next is only a copy.
+        let begin = Instant::now();
+        while self.upload() && begin.elapsed() < PLAY_UPLOADS && self.complete.front().is_some_and(|i| encoded(&i.packet)) {}
+        // A graphics card without block formats takes a 2048 pair as 42.7 MiB
+        // with mips. Then one map starts a frame, detail waits for an idle
+        // queue, and at most one large packet is in flight. In blocks a pair
+        // is a quarter of that, so only the reads are bounded.
+        let blocks = self.block_format() != 0;
+        let reads = if blocks { PLAY_READS } else { 2 };
+        while !self.requests.is_empty() && self.active < reads && self.complete.len() < reads {
+            let allow_extra = if blocks {
+                let mut detail = self.reading.iter().filter(|r| r.1 > 512);
+                detail.next().is_none_or(|r| r.1 < 2048) && detail.next().is_none()
+            } else {
+                self.active == 0 && self.complete.is_empty()
+            };
+            let Some(request) = self.next_material(allow_extra) else {
+                break;
+            };
+            self.load_material(request);
+            if !blocks {
+                break;
             }
         }
+        // Materials leave one more read for mesh pages.
+        let reads = if blocks { PLAY_READS + 1 } else { 2 };
         if self.background && self.requests.is_empty() && self.active == 0 && self.complete.is_empty() {
             self.background = false;
             let name = format!("{}background.sky", self.level_prefix);
@@ -2694,7 +2736,7 @@ impl Runtime {
                 self.held.remove(&id);
             }
         }
-        if self.active >= 2 {
+        if self.active >= reads {
             return;
         }
         let wanted = match &self.view {
@@ -2702,8 +2744,8 @@ impl Runtime {
             _ => return,
         };
         for id in wanted {
-            // At most one staged packet and two additional page jobs.
-            if self.active >= 2 || self.active + self.complete.len() >= 3 {
+            // At most one staged packet beside the running jobs.
+            if self.active >= reads || self.active + self.complete.len() > reads {
                 break;
             }
             if self.held.contains(&id) || self.failed.contains(&(id as i64)) {
@@ -3800,17 +3842,20 @@ mod tests {
         let model = |slot, edge| MaterialRequest { slot, edge, file: edge, extra: edge > 512, flags: 32, early: false };
         let requests = [model(1, 512), model(3, 1024), model(2, 2048), model(4, 1024)];
         let coverage = [0., 0., 0.4, 0.1];
-        assert_eq!(Runtime::pick(&requests, &coverage, true, false), Some(2));
+        assert_eq!(Runtime::pick(&requests, &coverage, true, false, &[]), Some(2));
         // It waits for an idle queue, which offscreen maps must not refill.
-        assert_eq!(Runtime::pick(&requests, &coverage, false, false), None);
+        assert_eq!(Runtime::pick(&requests, &coverage, false, false, &[]), None);
         // One may go beside a detail map that is still being read.
-        assert_eq!(Runtime::pick(&requests, &coverage, false, true), Some(0));
+        assert_eq!(Runtime::pick(&requests, &coverage, false, true, &[]), Some(0));
         // A visible base map need not wait, nor does its own detail go first.
         let base = [model(1, 512), model(2, 2048), model(2, 512)];
-        assert_eq!(Runtime::pick(&base, &coverage, false, false), Some(2));
+        assert_eq!(Runtime::pick(&base, &coverage, false, false, &[]), Some(2));
         // With nothing visible left, offscreen base maps go before detail.
-        assert_eq!(Runtime::pick(&requests, &[], false, false), Some(0));
-        assert_eq!(Runtime::pick(&requests, &[], true, false), Some(0));
+        assert_eq!(Runtime::pick(&requests, &[], false, false, &[]), Some(0));
+        assert_eq!(Runtime::pick(&requests, &[], true, false, &[]), Some(0));
+        // Detail waits for its own base map only.
+        assert_eq!(Runtime::pick(&requests, &coverage, true, false, &[requests[0].slot]), Some(2));
+        assert_ne!(Runtime::pick(&requests, &coverage, true, false, &[requests[2].slot]), Some(2));
     }
 
     #[test]

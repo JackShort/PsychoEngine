@@ -76,14 +76,7 @@ pub(super) fn write_mip(
     format:Format,
 ){
     if let Some(encoded)=encode(format,rgba,width,height){
-        let bx=width.div_ceil(4);
-        let by=height.div_ceil(4);
-        q.write_texture(
-            w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
-            &encoded,
-            w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(bx*16),rows_per_image:Some(by)},
-            w::Extent3d{width:width.max(4),height:height.max(4),depth_or_array_layers:1},
-        );
+        write_blocks(q,texture,mip_level,y,layer,width,height,&encoded);
     }else{
         q.write_texture(
             w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
@@ -92,6 +85,34 @@ pub(super) fn write_mip(
             w::Extent3d{width,height,depth_or_array_layers:1},
         );
     }
+}
+/// The same for texels that a reading job already encoded.
+pub(super) fn write_blocks(
+    q:&w::Queue,
+    texture:&w::Texture,
+    mip_level:u32,
+    y:u32,
+    layer:u32,
+    width:u32,
+    height:u32,
+    blocks:&[u8],
+){
+    q.write_texture(
+        w::TexelCopyTextureInfo{texture,mip_level,origin:w::Origin3d{x:0,y,z:layer},aspect:w::TextureAspect::All},
+        blocks,
+        w::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(width.div_ceil(4)*16),rows_per_image:Some(height.div_ceil(4))},
+        w::Extent3d{width:width.max(4),height:height.max(4),depth_or_array_layers:1},
+    );
+}
+/// Part of a prepared level, in the packet's format.
+pub(super) fn write_prepared(q:&w::Queue,texture:&w::Texture,mip_level:u32,y:u32,layer:u32,width:u32,height:u32,data:&[u8],packet:Format,format:Format){
+    if packet.compressed(){write_blocks(q,texture,mip_level,y,layer,width,height,data)}
+    else{write_mip(q,texture,mip_level,y,layer,width,height,data,format)}
+}
+/// Whether this device's arrays take a packet of that format.
+pub(super) fn accepts(packet:Format,format:Format)->Result<(),String>{
+    if packet.compressed()&&packet!=format{return Err("material was prepared for another texture format".into())}
+    Ok(())
 }
 /// How the texture pool divides between virtual tiles and the 1K and 2K
 /// arrays. Neither gets more than the level's layers need. When both do not
@@ -175,20 +196,17 @@ impl Materials{
         Ok((view,first))
     }
     pub fn install(&mut self,q:&w::Queue,stream:&[u8])->Result<(),String>{
-        if stream.starts_with(b"MLV1"){
-            let (slot,edge,flags,mut data)=material::pyramid(stream)?;
+        if material::is_prepared(stream){
+            let packet=material::prepared(stream)?;
+            let material::PreparedHeader{slot,edge,flags,..}=packet.head;
+            accepts(packet.head.format,self.format)?;
             if slot>=self.count||edge>self.dim{return Err("tile exceeds material allocation".into())}
             if self.base_state(slot)[0]>=edge as f32{return Ok(())}
             let first=self.dim.ilog2()-edge.ilog2();
-            let format=self.format;
-            for texture in &self.textures{
-                for level in first..=self.dim.ilog2(){
-                    let n=self.dim>>level;
-                    let (src,next)=data.split_at((n*n*4)as usize);
-                    write_mip(q,texture,level,0,slot,n,n,src,format);
-                    data=next;
-                }
-            }
+            packet.levels(|map,n,data|{
+                let level=self.dim.ilog2()-n.ilog2();
+                write_prepared(q,&self.textures[map as usize],level,0,slot,n,n,data,packet.head.format,self.format);
+            });
             // The shader reads the eight semantic bits. A cutout's test
             // level above them only steers the mip filter.
             let dim=self.dim as f32;

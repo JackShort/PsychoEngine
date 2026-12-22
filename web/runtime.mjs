@@ -11,7 +11,7 @@ let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
-let decoder=null,decoderBytes=0,nextTile=0,program
+let nextTile=0,program
 let CameraController
 let SoundProbe,occlusion=null
 let armController=null, armFoundation=null, armActive=false
@@ -92,38 +92,47 @@ function resolveArm(lens,opts,menu){
   }
 }
 
-const loading=new Map()
-function stopDecoder(){
-   decoder?.terminate()
-   decoder=null
-   decoderBytes=0
+// Workers that decode maps, each with the jobs it has. The second starts once
+// the first is busy. Compact and Mobile keep to one.
+const decoders=[]
+function stopDecoder(decoder){
+   decoder.worker.terminate()
+   const i=decoders.indexOf(decoder)
+   if(i>=0)decoders.splice(i,1)
+}
+function startDecoder(){
+   const worker=new Worker(new URL('./materials.mjs',import.meta.url),{type:'module'})
+   const decoder={worker,jobs:new Map(),bytes:0}
+   decoders.push(decoder)
+   worker.onmessage=({data})=>{
+     const job=decoder.jobs.get(data.id)
+     if(!job)return
+     decoder.jobs.delete(data.id)
+     if(data.error)job.reject(Error(data.error))
+     else{decoder.bytes=data.bytes;job.resolve(data.tile)}
+   }
+   worker.onerror=event=>{
+     for(const job of decoder.jobs.values())job.reject(Error('Material decode unavailable'))
+     decoder.jobs.clear();stopDecoder(decoder)
+     event.preventDefault()
+   }
+   try{worker.postMessage({module:program})}catch(e){stopDecoder(decoder);throw e}
+   return decoder
 }
 // `virtual` asks for the tiles of a virtual page named by its mask, in the
 // renderer's block format. Background and virtual work need the decoder.
 // `edge` drops the levels finer than it from a material packet.
 function prepare(bytes,background=false,virtual=null,edge=undefined){
-   if(!decoder){
-      try{
-         decoder=new Worker(new URL('./materials.mjs',import.meta.url),{type:'module'})
-         decoder.onmessage=({data})=>{
-           const job=loading.get(data.id)
-           if(!job)return
-           loading.delete(data.id)
-           if(data.error)job.reject(Error(data.error))
-           else{decoderBytes=data.bytes;job.resolve(data.tile)}
-         }
-         decoder.onerror=event=>{
-           for(const job of loading.values())job.reject(Error('Material decode unavailable'))
-           loading.clear();stopDecoder()
-           event.preventDefault()
-         }
-         decoder.postMessage({module:program})
-      }catch(e){stopDecoder();if(background||virtual)throw e;return bytes}
+   let decoder=decoders.find(d=>!d.jobs.size)
+   if(!decoder&&decoders.length<(reduced()?1:2)){
+      try{decoder=startDecoder()}
+      catch(e){if(!decoders.length){if(background||virtual)throw e;return bytes}}
    }
+   decoder??=decoders.reduce((a,b)=>b.jobs.size<a.jobs.size?b:a)
    return new Promise((resolve,reject)=>{
       const id=++nextTile
-      loading.set(id,{resolve,reject})
-      decoder.postMessage({id,bytes,background,virtual,edge},[bytes.buffer])
+      decoder.jobs.set(id,{resolve,reject})
+      decoder.worker.postMessage({id,bytes,background,virtual,edge,format:blockFormat()},[bytes.buffer])
    })
 }
 // Virtual material pages. The renderer names the pages its tile feedback
@@ -208,7 +217,7 @@ const virtualPages=new VirtualPages({
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let recoveryCount = 0, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
-// Edges of the material maps among the active loads.
+// Slot and edge of the material maps among the active loads.
 const reading = []
 const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
 const now = () => performance.now()
@@ -434,7 +443,9 @@ function queueMaterials(resident){
 }
 // Reconsider outstanding layers at dispatch, after the actual camera and poses
 // have been submitted. No slot implies a character, landscape or other role.
-function nextMaterial(allowExtra=true,readingExtra=false){
+// `bases` are the slots whose base map is on its way. Detail follows it, so
+// that it never replaces its own detail.
+function nextMaterial(allowExtra=true,readingExtra=false,bases=[]){
   const coverage=renderer.materialDemand?.()
   const model=32,fur=8,armour=16,leaves=2
   const pendingBase=new Set()
@@ -442,7 +453,7 @@ function nextMaterial(allowExtra=true,readingExtra=false){
   let best=-1,tier=-1,score=-1,tie=-1
   for(let i=0;i<materialRequests.length;i++){
     const layer=materialRequests[i]
-    if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)))continue
+    if(layer.extra&&(!allowExtra||pendingBase.has(layer.slot)||bases.includes(layer.slot)))continue
     // `loadEarly` counts as filling the screen before its model is drawn.
     const projected=layer.early?1:coverage?.[layer.slot]||0
     // Terrain, built-in actors and procedural foliage do not use Visual
@@ -623,6 +634,12 @@ function recordDetailFailure(key, entry, text) {
   if (typeof failedDetails !== 'undefined') failedDetails.set(key, entry)
   send('notice', {text, reason: entry.reason, kind: entry.kind, id: entry.id, name: entry.name, url: entry.url})
 }
+// Zero when the graphics card takes no block format.
+function blockFormat(){return renderer?.virtualFormat?.()??0}
+// Whether the decoder made this packet, and whether it holds blocks.
+const packetKind=bytes=>bytes[0]===77&&bytes[1]===76&&bytes[3]===49?bytes[2]:0
+const prepared=bytes=>packetKind(bytes)===86||encoded(bytes) // MLV1, MLB1
+const encoded=bytes=>packetKind(bytes)===66
 // Hand the oldest finished read, or its next rows, to the renderer.
 function upload() {
   if (!complete.length) return false
@@ -633,8 +650,8 @@ function upload() {
         item.offset=renderer.backgroundSlice(bytes,item.offset??0)
         if(item.offset)complete.push(item)
      }else if(id>=0)renderer.page(id,bytes)
-     else if(edge>512 && renderer.materialSlice && bytes[0]===77 && bytes[1]===76 && bytes[2]===86 && bytes[3]===49){
-        // MLV1 from the decoder. Keep a single transferred packet and
+     else if(edge>512 && renderer.materialSlice && prepared(bytes)){
+        // From the decoder. Keep a single transferred packet and
         // yield to ready mesh pages between bounded whole-row uploads.
         item.offset=renderer.materialSlice(-1-id,edge,bytes,item.offset??0)
         // The renderer takes one map's rows at a time.
@@ -659,13 +676,14 @@ function upload() {
 }
 function loadMaterial({slot,edge,extra,file=edge}) {
   const job=loadGeneration
-  activeLoads++;reading.push(edge)
+  const map={slot,edge}
+  activeLoads++;reading.push(map)
   if(extra)detailJobs.add(slot)
   const url=levelPrefix+'materials/'+slot+'-'+file+'.mat'
   asset(url,false,streamAbort.signal).then(bytes=>prepare(bytes,false,null,edge<file?edge:undefined))
     .then(bytes=>{if(job===loadGeneration)complete.push({id:-slot-1,edge,file,extra,bytes})})
     .catch(e=>{if(job===loadGeneration)detailJobs.delete(slot),recordDetailFailure(`mat:${slot}-${file}`,{kind:'material',id:slot,name:`${slot}-${file}.mat`,url,edge:file,extra:!!extra,reason:message(e)},extra?'Extra material detail unavailable. Keeping the resident maps.':'Using base material detail.')})
-    .finally(()=>{activeLoads--;reading.splice(reading.indexOf(edge),1)})
+    .finally(()=>{activeLoads--;reading.splice(reading.indexOf(map),1)})
 }
 // Under the loading screen nobody plays, and frames come 30 times a second at
 // most. One upload a frame, the rule during play, left most of each frame idle
@@ -674,6 +692,9 @@ const startupUploadMs=12
 // Reads at once, and the decoded bytes they may hold. That is several 1K
 // pairs, but still one 2K pair at a time.
 const startupReads=4,startupBytes=64*1024*1024
+// How long a frame during play may go on uploading maps whose blocks are
+// ready, and how many are read at once.
+const playUploadMs=2,playReads=3
 // Base maps go first, and detail waits for the last of them, so none can
 // replace its own detail.
 function startEarly(){
@@ -681,7 +702,7 @@ function startEarly(){
   // Two maps of RGBA8 with their mips, as `prepare` returns them.
   const bytes=edge=>edge*edge*32/3
   while(activeLoads<startupReads){
-    const edges=[...reading,...complete.map(i=>i.edge||0)]
+    const edges=[...reading.map(r=>r.edge),...complete.map(i=>i.edge||0)]
     let next=materialRequests.findIndex(r=>r.early&&!r.extra)
     if(next<0&&edges.every(edge=>edge>512))next=materialRequests.findIndex(r=>r.early)
     if(next<0)return
@@ -699,15 +720,29 @@ function stream(earlyOnly=false) {
     do{more=upload();startEarly()}while(more&&now()-begin<startupUploadMs)
     return
   }
-  upload()
-  // A 2048 pair expands to 42.7 MiB with mips. Drain the conventional
-  // stream first and keep at most one large decoded packet in flight.
+  // One upload a frame, and more while the next is only a copy.
+  const begin=now()
+  while(upload()&&now()-begin<playUploadMs&&complete.length&&complete[0].id<0&&encoded(complete[0].bytes));
+  // A graphics card without block formats takes a 2048 pair as 42.7 MiB with
+  // mips. Then one map starts a frame, detail waits for an idle queue, and at
+  // most one large packet is in flight. In blocks a pair is a quarter of that,
+  // so only the reads are bounded.
   // Camera demand can move an upgrade ahead of offscreen base layers.
   // Gate the selected job, including retries, while a sliced packet is live.
   followGoals()
-  const layer=materialRequests.length && activeLoads<2 && complete.length<2
-    && nextMaterial(activeLoads===0 && complete.length===0,reading.some(edge=>edge>512))
-  if(layer)loadMaterial(layer)
+  const blocks=blockFormat()!==0
+  let reads=blocks?playReads:2
+  while(materialRequests.length&&activeLoads<reads&&complete.length<reads){
+    const detail=reading.filter(r=>r.edge>512)
+    const layer=blocks
+      ?nextMaterial(detail.length<2&&detail.every(r=>r.edge<2048),detail.length>0,
+        [...reading.filter(r=>r.edge<=512).map(r=>r.slot),...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)])
+      :nextMaterial(activeLoads===0&&complete.length===0,detail.length>0)
+    if(layer)loadMaterial(layer)
+    if(!layer||!blocks)break
+  }
+  // Materials leave one more read for mesh pages.
+  if(blocks)reads++
   if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!complete.length){
     const job=loadGeneration
     backgroundRequest=false
@@ -727,13 +762,13 @@ function stream(earlyOnly=false) {
     }
     virtualPages.pump(renderer.virtualRequests(),renderer.virtualFormat())
   }
-  if(decoder&&!materialRequests.length&&!activeLoads&&!loading.size&&!virtualPages.busy)stopDecoder()
+  if(decoders.length&&!materialRequests.length&&!activeLoads&&!virtualPages.busy&&decoders.every(d=>!d.jobs.size))for(const d of decoders.slice())stopDecoder(d)
   // An evicted hierarchy page, or one refused room, may be fetched again.
   if (renderer.released) for (const id of renderer.released()) held.delete(id)
-  if (activeLoads >= 2) return
+  if (activeLoads >= reads) return
   for (const id of renderer.requests()) {
-    // At most one staged packet and two additional page jobs.
-    if (activeLoads >= 2 || activeLoads+complete.length >= 3) break
+    // At most one staged packet beside the running jobs.
+    if (activeLoads >= reads || activeLoads+complete.length > reads) break
     if (held.has(id) || failed.has(id)) continue
     const file = scenery.pages.find(p=>p.id===id)
     if (!file) continue
@@ -908,7 +943,7 @@ async function render(data) {
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
-      breakdown,worker:now()-before,memory:wasm.memory.buffer.byteLength+decoderBytes,
+      breakdown,worker:now()-before,memory:decoders.reduce((sum,d)=>sum+d.bytes,wasm.memory.buffer.byteLength),
       detail:settledNow,detailComplete:settledNow&&failedDetail.length===0,...(failedDetail.length&&{failedDetail}),
       complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
 }

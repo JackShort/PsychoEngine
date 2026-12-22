@@ -428,7 +428,7 @@ impl Transport{
     self.traced.tree=self.traced.summary.tree;
     self.traced.tlas_refits+=1;
  }
- /// Ingest a coarse `MAT1`/`MLV1` material stream into the CPU surface-albedo
+ /// Ingest a coarse `MAT1` or prepared material stream into the CPU surface-albedo
  /// cache and repack textured traced triangle rows in place (zero BVH/BLAS rebuild).
  pub fn ingest_material_albedo(&mut self,q:&w::Queue,stream:&[u8])->bool{
     if self.compact||stream.is_empty(){return false}

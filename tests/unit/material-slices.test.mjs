@@ -21,7 +21,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
     now:()=>slow?clock+=100:clock,
     reading:[],activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
-    decoder:null,complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
+    decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
     renderer:{
       requests:()=>Uint32Array.from(ctx.scenery.pages,r=>r.id),
@@ -115,6 +115,32 @@ test('ordinary maps, MAT1 fallback and older players keep the complete upload pa
     assert.equal(t.ctx.complete.length,0)
     assert.deepEqual(t.warnings,[])
   }
+})
+
+test('maps that arrive as blocks upload several a frame, and detail waits only for its own base map',async()=>{
+  const blocks=()=>Uint8Array.of(77,76,66,49,0)
+  const t=stream([layer(1,512),layer(2,512),layer(3,512),layer(4,512),layer(4),layer(2,1024),layer(5,1024)],{prepare:blocks,pages:2})
+  const {ctx,events}=t
+  ctx.renderer.virtualFormat=()=>1
+  const demand=new Float32Array(8)
+  demand[2]=.5;demand[4]=.4
+  ctx.renderer.materialDemand=()=>demand
+  t.tick()
+  // Both visible base maps and one more, but no detail of theirs, and a page.
+  const got=()=>events.filter(e=>e[0]==='get').map(e=>e[1])
+  assert.deepEqual(got(),['materials/2-512.mat','materials/4-512.mat','materials/1-512.mat','scenery/page0.mesh'])
+  await settle()
+  const before=events.length
+  t.tick()
+  // One page a frame as before, and every staged map beside it.
+  assert.deepEqual(events.slice(before).filter(e=>e[0]!=='get').map(e=>e[0]),['page','full','full','full'])
+  assert.deepEqual(got().slice(4,7),['materials/3-512.mat','materials/2-1024.mat','materials/4-2048.mat'])
+  for(let i=0;i<12;i++){await settle();t.tick()}
+  assert.equal(events.filter(e=>e[0]==='page').length,2)
+  assert.equal(events.filter(e=>e[0]==='full').length,4)
+  assert.equal(events.filter(e=>e[0]==='part'&&e[3]===20).length,3)
+  assert.equal(ctx.complete.length+ctx.activeLoads+ctx.materialRequests.length,0)
+  assert.deepEqual(t.warnings,[])
 })
 
 test('a failed partial upload leaves no dangling job and the next packet can proceed',async()=>{

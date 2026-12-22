@@ -6,7 +6,7 @@ Everything here was verified in desktop Chromium on an Apple silicon Mac, using 
 
 ## Material block compression
 
-A build ships one portable material stream per layer, `MAT1`, with JPEG colour and deflated response maps. Builds contain no GPU block format. The player decodes each tile and encodes 4×4 blocks as it uploads them, in the format the WebGPU device supports. Without a compression feature it uploads RGBA8.
+A build ships one portable material stream per layer, `MAT1`, with JPEG colour and deflated response maps. Builds contain no GPU block format. The player decodes each tile and encodes its 4×4 blocks on a worker, in the format the WebGPU device supports. The render worker then only copies them. The small maps a scene starts with are the exception: they are encoded as they upload. Without a compression feature it uploads RGBA8.
 
 | WebGPU feature | Format | Typical devices |
 |---|---|---|
@@ -74,7 +74,7 @@ These figures include the small `encode_blocks` export that the measurements use
 
 ### Cost: encode time per texture
 
-Encoding happens on the render worker when a tile is uploaded. One texture here is one material tile: its colour map and its response map, each with a full mip chain. The demo has 29 layers. Standard uploads them at 512 and Compact at 256. Times are from one run of `tests/texture-compression.mjs` on a 12-core Apple silicon Mac in Chromium 147. CPU throttling used `Emulation.setCPUThrottlingRate`. Rates of ×4 to ×6 are the usual stand-in for a mid-range phone, and ×20 for a low-end one.
+Encoding happened on the render worker, as a tile was uploaded, when these times were measured. It now happens on the decoding worker, with the same encoders. One texture here is one material tile: its colour map and its response map, each with a full mip chain. The demo has 29 layers. Standard uploads them at 512 and Compact at 256. Times are from one run of `tests/texture-compression.mjs` on a 12-core Apple silicon Mac in Chromium 147. CPU throttling used `Emulation.setCPUThrottlingRate`. Rates of ×4 to ×6 are the usual stand-in for a mid-range phone, and ×20 for a low-end one.
 
 Demo tiles: median and slowest single tile, and the total for all 29 layers.
 
@@ -99,7 +99,7 @@ Synthetic tile with albedo and response maps, at the edges the optional Standard
 | ×6 | 2048 | 4,314 ms | 4,581 ms | 6,320 ms |
 | ×20 | 2048 | 16,140 ms | 19,153 ms | 26,656 ms |
 
-ASTC takes 6–19% longer than BC7, and ETC2 40–55% longer. At ×6, a phone on the 256 edge would spend about 2.2 s encoding ASTC for the demo's 29 layers, in steps of roughly 75 ms each. Each step occupies the render worker for four to five frames at 60 Hz while materials stream in. Cooking blocks at build time would remove this cost. It would also add one stream per format to every build. This track does not decide that trade.
+ASTC takes 6–19% longer than BC7, and ETC2 40–55% longer. At ×6, a phone on the 256 edge would spend about 2.2 s encoding ASTC for the demo's 29 layers, in steps of roughly 75 ms each. The decoding worker spends that time, so it delays the maps and not the frames. Cooking blocks at build time would remove this cost. It would also add one stream per format to every build. This track does not decide that trade.
 
 ## Quality tiers
 
