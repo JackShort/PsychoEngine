@@ -2094,6 +2094,12 @@ impl Runtime {
             Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
             // Only a game with a startup gate knows the loading phase.
             self.interface.as_deref().filter(|_| self.startup.is_some()),
+            player::Level {
+                base: self.base.clone(),
+                human: self.humans.clone(),
+                horse: self.horses.clone(),
+                coarse: self.coarse.clone(),
+            },
         )?;
         self.tier = opening.tier_name();
         self.compact = matches!(self.tier, "compact" | "mobile");
@@ -2110,7 +2116,7 @@ impl Runtime {
         let s = self.size;
         let mut next = match self.opening.take() {
             Some(opening) => {
-                let Some(r) = opening.finish(&self.game, self.base.clone(), self.humans.clone(), self.horses.clone())? else {
+                let Some(r) = opening.finish(&self.game)? else {
                     self.begin()?;
                     return Ok(false);
                 };
@@ -2143,9 +2149,6 @@ impl Runtime {
             if let Some(sky) = &self.sky {
                 r.sky(sky)?;
             }
-            if let Some(coarse) = &self.coarse {
-                r.materials(coarse)?;
-            }
             // The coarse packet can already contain full Compact layers.
             resident = Some(r.resident_materials());
         }
@@ -2160,6 +2163,17 @@ impl Runtime {
     pub fn opening(&self) -> bool {
         self.opening.is_some()
     }
+    /// The shaders that are compiled, and whether that takes unusually long.
+    pub fn compiling(&mut self) -> Option<Value> {
+        let opening = self.opening.as_mut()?;
+        let ((ready, total), slow) = (opening.progress(), opening.slow());
+        Some(json!({"ready":ready,"total":total,"slow":slow}))
+    }
+    /// What a window title says about a long compile.
+    pub fn delay(&mut self) -> Option<String> {
+        let c = self.compiling().filter(|c| c["slow"] == true)?;
+        Some(format!("still compiling shaders ({} of {})", c["ready"], c["total"]))
+    }
     /// Whether the game cannot be played yet: its pipelines are compiling or
     /// its menu waits for materials.
     pub fn loading(&self) -> bool {
@@ -2171,8 +2185,11 @@ impl Runtime {
         if self.suspended {
             return Ok(());
         }
-        if self.opening.as_ref().is_some_and(|o| o.ready()) {
-            self.complete(None)?;
+        if let Some(opening) = &mut self.opening {
+            opening.slow();
+            if opening.ready() {
+                self.complete(None)?;
+            }
         }
         if self.view.is_some() && self.startup.as_ref().is_some_and(Startup::waiting) {
             self.stream();

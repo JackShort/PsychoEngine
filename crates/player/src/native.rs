@@ -4,6 +4,7 @@
 use super::*;
 use std::{
     future::Future,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context as Task, Poll, Waker},
     time::Duration,
 };
@@ -40,7 +41,7 @@ pub(super) fn surface_config(
 /// Run a renderer future to completion. Adapter, device and error-scope
 /// futures are already resolved on native backends. A buffer mapping
 /// completes while its device is polled.
-pub(super) fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
+pub(crate) fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut task = Task::from_waker(Waker::noop());
     loop {
@@ -59,7 +60,7 @@ pub(super) fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
     }
 }
 
-pub(super) async fn mapped(buffer: &Buffer) -> JsResult<Vec<u8>> {
+pub(crate) async fn mapped(buffer: &Buffer) -> JsResult<Vec<u8>> {
     let state = Arc::new(Mutex::new(None));
     let slot = state.clone();
     buffer.map_async(w::MapMode::Read, .., move |result| {
@@ -217,15 +218,18 @@ impl Renderer {
         resolve: Option<[u32; 2]>,
         options: Option<String>,
         interface: Option<&[u8]>,
+        level: Level,
     ) -> JsResult<Opening> {
-        let (plan, recipe) = crate::backend::open(|attempt| {
+        let (plan, recipe, manifest) = crate::backend::open(|attempt| {
             let canvas = canvas.clone().into();
             wait(
                 None,
                 Plan::new(canvas, game, manifest_text.into(), compact, width, height, scale, Some(fixed_products), resolve, options.clone(), attempt),
             )
         })?;
-        Opening::new(plan, recipe, interface)
+        let Level { base, human, horse, coarse } = level;
+        let source = Source { manifest, base, human, horse, coarse, ensemble: has_ensemble(game) };
+        Opening::new(plan, recipe, source, game.project.clone(), interface)
     }
     /// Whether an interface is loaded, as one that drew the loading screen is.
     pub fn has_interface(&self) -> bool {
@@ -294,9 +298,56 @@ impl Renderer {
     }
 }
 
+/// The level's files besides its manifest, as the bundle holds them.
+pub struct Level {
+    pub base: Vec<u8>,
+    pub human: Vec<u8>,
+    pub horse: Vec<u8>,
+    /// The maps to start with.
+    pub coarse: Option<Vec<u8>>,
+}
+/// Why a renderer could not be made, and whether another graphics backend may
+/// do better. It cannot when the fault is in the game's files.
+struct Failure {
+    reason: String,
+    backend: bool,
+}
+/// Work for the renderer on a thread of its own.
+struct Job<T> {
+    thread: std::thread::JoinHandle<Result<T, Failure>>,
+    failed: Arc<AtomicBool>,
+}
+impl<T: Send + 'static> Job<T> {
+    fn start(name: &str, work: impl FnOnce() -> Result<T, Failure> + Send + 'static) -> JsResult<Self> {
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                crate::pipeline_batch::awaited();
+                work().inspect_err(|_| flag.store(true, Ordering::Release))
+            })
+            .map_err(err)?;
+        Ok(Self { thread, failed })
+    }
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+    fn join(self) -> Result<T, Failure> {
+        let died = |_| Err(Failure { reason: "the renderer could not be created".into(), backend: true });
+        self.thread.join().unwrap_or_else(died)
+    }
+}
+
+/// Longer than a first launch takes, in milliseconds. One takes 7 to 24 s on
+/// the machines measured, and 42 s with seven of them at once.
+const SLOW: f64 = 60_000.;
+
 /// A renderer whose pipelines are still compiling. A first launch can spend
 /// ten seconds there, so it happens on another thread and the window's thread
-/// stays free to answer events and draw a loading screen.
+/// stays free to answer events and draw a loading screen. The level's contents
+/// are created meanwhile, on one more thread.
 pub struct Opening {
     plan: Plan,
     overlay: Option<crate::ui::Overlay>,
@@ -304,13 +355,17 @@ pub struct Opening {
     depth: w::TextureView,
     presentation: presentation::Presentation,
     device_ready: f64,
-    /// The pipelines and when they were ready, or the compiler's reason.
-    programs: std::thread::JoinHandle<JsResult<(Programs, f64)>>,
+    /// The pipelines and when they were ready.
+    programs: Job<(Programs, f64)>,
+    progress: Arc<crate::pipeline_batch::Progress>,
+    /// When to say next that the wait is long, by `timestamp`.
+    report: f64,
+    contents: Job<Contents>,
 }
 
 impl Opening {
-    fn new(plan: Plan, recipe: Recipe, interface: Option<&[u8]>) -> JsResult<Self> {
-        let Context { device, config, output_mode, .. } = &plan.context;
+    fn new(plan: Plan, recipe: Recipe, source: Source, project: world::Project, interface: Option<&[u8]>) -> JsResult<Self> {
+        let Context { device, queue, config, output_mode, .. } = &plan.context;
         let device_ready = crate::timestamp();
         // The interface's own small pipeline comes first, so that it does not
         // wait behind the large ones. A pack that fails here is loaded again
@@ -337,33 +392,70 @@ impl Opening {
             texture_binding_view_dimension: None,
         });
         let d = device.clone();
-        let programs = std::thread::Builder::new()
-            .name("renderer".into())
-            .stack_size(16 << 20)
-            .spawn(move || {
-                // Error scopes belong to a thread. A driver's compiler reports
-                // failures as internal errors, not validation.
-                match crate::ray_query::caught(&d, || crate::pipeline_batch::try_together(&d, || recipe.build(&d))) {
-                    (Ok(programs), None) => Ok((programs, crate::timestamp())),
-                    (_, Some(failure)) | (Err(failure), _) => Err(failure),
-                }
-            })
-            .map_err(err)?;
+        // Error scopes belong to a thread. A driver's compiler reports failures
+        // as internal errors, not validation.
+        let progress = Arc::<crate::pipeline_batch::Progress>::default();
+        let counts = progress.clone();
+        let programs = Job::start("renderer", move || {
+            match crate::ray_query::caught(&d, || crate::pipeline_batch::try_together(&d, &counts, || recipe.build(&d))) {
+                (Ok(programs), None) => Ok((programs, crate::timestamp())),
+                (_, Some(reason)) | (Err(reason), _) => Err(Failure { reason, backend: true }),
+            }
+        })?;
+        let (d, q, budgets) = (device.clone(), queue.clone(), plan.choice.render_budgets.clone());
+        let contents = Job::start("contents", move || {
+            match crate::ray_query::caught(&d, || Contents::new(&d, &q, &project, source, &budgets)) {
+                (Ok(contents), None) => Ok(contents),
+                (Err(reason), _) => Err(Failure { reason, backend: false }),
+                (_, Some(reason)) => Err(Failure { reason, backend: true }),
+            }
+        })?;
         Ok(Self {
             depth: depth.create_view(&Default::default()),
             overlay,
             presentation: Default::default(),
             device_ready,
             programs,
+            progress,
+            report: device_ready + SLOW,
+            contents,
             plan,
         })
     }
     pub fn tier_name(&self) -> &'static str {
         self.plan.choice.tier.name()
     }
-    /// Whether `finish` can go on without waiting for a pipeline.
+    /// Whether `finish` can go on without waiting. One failure is enough: the
+    /// other work is then left behind.
     pub fn ready(&self) -> bool {
-        self.programs.is_finished() || self.fault().is_some()
+        self.programs.thread.is_finished() && self.contents.thread.is_finished()
+            || self.programs.failed()
+            || self.contents.failed()
+            || self.fault().is_some()
+    }
+    /// The pipelines that are compiled and all there are.
+    pub fn progress(&self) -> (usize, usize) {
+        self.progress.count()
+    }
+    /// Whether the wait is long enough to tell the player about it. A graphics
+    /// driver can take minutes, or never return, and neither it nor a thread
+    /// inside it can be stopped. The launch goes on, and the log says what it
+    /// waits for, each time at twice the age.
+    pub fn slow(&mut self) -> bool {
+        let age = crate::timestamp() - self.device_ready;
+        if self.device_ready + age >= self.report {
+            self.report = self.device_ready + age * 2.;
+            let (done, all) = self.progress();
+            let seconds = age / 1e3;
+            if all == 0 {
+                eprintln!("Still preparing the shaders after {seconds:.0} s.");
+            } else if self.programs.thread.is_finished() {
+                eprintln!("Still loading after {seconds:.0} s: the shaders are ready, the level's contents are not.");
+            } else {
+                eprintln!("Still compiling shaders after {seconds:.0} s: {done} of {all} pipelines are ready. The graphics driver has not returned {}.", self.progress.waiting());
+            }
+        }
+        age >= SLOW
     }
     /// Why the device stopped working, such as a driver that crashed over a
     /// shader. The compiles still running are then left behind.
@@ -408,24 +500,28 @@ impl Opening {
         self.presentation.finish(frame, queue, submission)?;
         Ok(true)
     }
-    /// Wait for the pipelines, then create the rest of the renderer. `Ok(None)`
-    /// when this backend could not: `Renderer::begin` then takes the next one,
-    /// or gives every reason once none is left.
-    pub fn finish(self, game: &Game, base: Vec<u8>, human: Vec<u8>, horse: Vec<u8>) -> JsResult<Option<Renderer>> {
+    /// Wait for the pipelines and the contents, then create the rest of the
+    /// renderer. `Ok(None)` when this backend could not: `Renderer::begin` then
+    /// takes the next one, or gives every reason once none is left.
+    pub fn finish(mut self, game: &Game) -> JsResult<Option<Renderer>> {
+        while !self.ready() {
+            self.slow();
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let attempt = crate::backend::Attempt::resumed(self.plan.context.device.adapter_info().backend);
-        let compiled = match self.fault() {
-            Some(reason) => Err(reason),
-            None => self.programs.join().unwrap_or_else(|_| Err("the renderer's pipelines could not be created".into())),
+        let stopped = self.fault().map(|reason| Failure { reason, backend: true });
+        let Self { plan, overlay, device_ready, programs, contents, .. } = self;
+        let parts = match stopped {
+            Some(failure) => Err(failure),
+            // Do not wait for one part when the other has failed.
+            None if contents.failed() => contents.join().map(|_| unreachable!("it failed")),
+            None => programs.join().and_then(|programs| Ok((programs, contents.join()?))),
         };
-        // The device can also stop while this waits for the pipelines.
-        let compiled = match self.plan.context.fault.lock().unwrap().clone() {
-            Some(reason) => Err(reason),
-            None => compiled,
-        };
-        let made = compiled.map_err(|reason| attempt.blame(reason)).and_then(|(programs, compiled)| {
-            let mut renderer = wait(None, self.plan.finish(game, programs, base, human, horse, &attempt))?;
-            renderer.overlay = self.overlay;
-            renderer.opened = [self.device_ready, compiled];
+        let blame = |Failure { reason, backend }| if backend { attempt.blame(reason) } else { reason };
+        let made = parts.map_err(blame).and_then(|((programs, compiled), contents)| {
+            let mut renderer = wait(None, plan.finish(game, programs, contents, &attempt))?;
+            renderer.overlay = overlay;
+            renderer.opened = [device_ready, compiled];
             Ok(renderer)
         });
         crate::backend::finish(&attempt, made)

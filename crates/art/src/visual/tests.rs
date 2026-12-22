@@ -8,6 +8,34 @@ fn visual(v: Value) -> Visual {
 }
 
 #[test]
+fn visual_page_counts_are_independent_of_authoring_presets() {
+    let vertices = scene::MAX_CONFIGURED_VERTICES + 1;
+    let indices = scene::MAX_CONFIGURED_INDICES + 3;
+    assert!(addressable_geometry(vertices, indices));
+    assert!(!addressable_geometry(ADDRESS_LIMIT + 1, 3));
+    assert!(!addressable_geometry(3, ADDRESS_LIMIT + 1));
+
+    // The header alone cannot authorize an allocation. The input must
+    // actually contain every declared byte, also for large legacy pages.
+    for magic in [MAGIC, MORPH_MAGIC, LEGACY_MAGIC, LEGACY_MORPH_MAGIC] {
+        let header = [magic, vertices as u32, indices as u32, 0];
+        let error = Stream::read(bytemuck::cast_slice(&header)).unwrap_err();
+        assert_eq!(error, "truncated model stream");
+        let bad = [magic, 3, u32::MAX, 0];
+        let error = Stream::read(bytemuck::cast_slice(&bad)).unwrap_err();
+        assert_eq!(error, "invalid visual stream header");
+    }
+
+    let stream = Stream {
+        vertices: vec![ModelVertex::zeroed()],
+        indices: vec![0, 0, 1],
+        ..Default::default()
+    };
+    let error = stream.validate().unwrap_err();
+    assert!(error.contains("1 vertices, 3 indices"), "{error}");
+}
+
+#[test]
 fn morph_pose_layer_masks_crossfades_overrides_and_reverse_seeks() {
     let mut rig = Rig::default();
     rig.nodes = vec![
@@ -544,4 +572,33 @@ fn metre_tiles_keep_their_scale_on_separate_faces_and_caps() {
     let side = span(&column.stream.vertices[96..]);
     assert_eq!(side.y, 10.);
     assert!((side.x - std::f32::consts::PI).abs() < 0.01);
+}
+
+#[test]
+fn repeated_material_sections_are_distinct_from_model_and_rig_limits() {
+    let asset = shape::build(&visual(json!({"kind":"plane"}))).unwrap();
+    let mut model = asset.model;
+    let mut second: Piece = serde_json::from_value(serde_json::to_value(&model.pieces[0]).unwrap()).unwrap();
+    model.pieces[0].count = 3;
+    second.first = 3;
+    second.count = 3;
+    model.pieces.push(second);
+    let copies = MAX_PARTS / 2 + 1;
+    let mut catalog = Catalog {
+        models: vec![model],
+        slots: vec![0; copies],
+        ..Default::default()
+    };
+    assert_eq!(catalog.placement_counts(), Ok((copies * 2, 0)));
+    catalog.validate(&asset.stream).unwrap();
+
+    catalog.slots[0] = 1;
+    assert!(catalog.placement_counts().is_err());
+    catalog.slots[0] = 0;
+    catalog.slots.resize(MAX_PARTS + 1, 0);
+    assert!(catalog.validate(&asset.stream).is_err());
+    catalog.slots.truncate(copies);
+    catalog.models[0].rig.nodes.resize_with(4, Node::default);
+    let problem = catalog.validate(&asset.stream).unwrap_err();
+    assert!(problem.contains("131076 nodes"), "{problem}");
 }

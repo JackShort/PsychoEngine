@@ -387,11 +387,18 @@ impl<'a> Controller<'a> {
             }
             if !walkable {
                 blocked = true;
-                // Project onto the horizontal obstruction, otherwise pushing
-                // continuously into a steep slope would let a character climb.
+                // Remove uphill drive before projecting onto a steep face.
+                // While falling, keep the real contact plane for the slide:
+                // a vertical wall approximation leaves gravity pointing into
+                // the same rounded edge on every sweep, even on the way out.
                 let ny = n.dot(self.up);
                 if ny > 0. {
-                    n = (n - self.up * ny).normalize_or_zero();
+                    let wall = (n - self.up * ny).normalize_or_zero();
+                    if remaining.dot(self.up) < 0. {
+                        remaining -= wall * wall.dot(remaining).min(0.);
+                    } else {
+                        n = wall;
+                    }
                 }
             }
             if n == V::ZERO {

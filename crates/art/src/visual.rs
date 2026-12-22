@@ -89,6 +89,17 @@ pub struct Stream {
     pub keys: Vec<Key>,
     pub deltas: Vec<MorphDelta>,
 }
+// A serialized visual page can be larger than any one project's preset.
+// The cooker and player enforce project budgets. The wire format needs
+// representable element offsets and byte spans on the target host instead.
+const ADDRESS_LIMIT: usize = world::budgets::SAFE_MAX_COUNT;
+fn addressable_geometry(vertices: usize, indices: usize) -> bool {
+    vertices <= ADDRESS_LIMIT
+        && indices <= ADDRESS_LIMIT
+        && vertices <= isize::MAX as usize / size_of::<ModelVertex>()
+        && indices <= isize::MAX as usize / size_of::<u32>()
+}
+
 impl Stream {
     pub fn byte_len(&self) -> usize {
         if self.vertices.is_empty() {
@@ -144,8 +155,7 @@ impl Stream {
         }
         let h = read::<u32>(&mut bytes, 4)?;
         if !matches!(h[0], MAGIC | MORPH_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
-            || h[1] as usize > scene::MAX_CONFIGURED_VERTICES
-            || h[2] as usize > scene::MAX_CONFIGURED_INDICES
+            || !addressable_geometry(h[1] as usize, h[2] as usize)
             || h[3] as usize > MAX_KEYS
             || h[1] == 0
             || h[2] == 0
@@ -188,8 +198,7 @@ impl Stream {
         Ok(stream)
     }
     pub fn validate(&self) -> Result<(), String> {
-        if self.vertices.len() > scene::MAX_CONFIGURED_VERTICES
-            || self.indices.len() > scene::MAX_CONFIGURED_INDICES
+        if !addressable_geometry(self.vertices.len(), self.indices.len())
             || self.keys.len() > MAX_KEYS
             || self.deltas.len() > MAX_MORPH_DELTAS
             || self.indices.len() % 3 != 0
@@ -198,7 +207,10 @@ impl Stream {
                 .iter()
                 .any(|&i| i as usize >= self.vertices.len())
         {
-            return Err("invalid visual geometry range".into());
+            return Err(format!(
+                "invalid visual geometry range ({} vertices, {} indices, {} keys, {} morph records)",
+                self.vertices.len(), self.indices.len(), self.keys.len(), self.deltas.len()
+            ));
         }
         if self.vertices.iter().any(|v| {
             v.pos.iter().chain(&v.uv).any(|x| !x.is_finite())
@@ -269,24 +281,43 @@ impl Catalog {
         {
             return Err("missing or excessive blend shape geometry".into());
         }
-        let mut morph_rows = 0usize;
-        let mut parts = 0usize;
-        let mut joints = 0usize;
-        let mut nodes = 0usize;
-        for &slot in &self.slots {
-            let model = &self.models[slot as usize];
-            parts += model.pieces.len();
-            joints += model.rig.joint_count();
-            nodes += model.rig.nodes.len();
-            morph_rows += model.morph_rows();
-            if morph_rows > MAX_MORPH_ROWS {
-                return Err("placed morph targets exceed scene capacity".into());
-            }
-            if parts > MAX_PARTS || joints > MAX_PALETTE || nodes > MAX_PALETTE {
-                return Err("placed visual parts or poses exceed scene capacity".into());
-            }
+        self.placement_counts().map(|_| ())
+    }
+
+    /// A placement identifies one model, not one draw per material section.
+    /// Count each rig and piece list once even for heavily repeated models.
+    /// GPU allocation additionally depends on the player's shadow passes and
+    /// device limits. Check those before expanding any per-placement data.
+    pub fn placement_counts(&self) -> Result<(usize, usize), String> {
+        if self.slots.len() > MAX_PARTS || self.models.len() > MAX_PARTS {
+            return Err("invalid visual model slot".into());
         }
-        Ok(())
+        let mut uses = vec![0u64; self.models.len()];
+        for &slot in &self.slots {
+            *uses.get_mut(slot as usize).ok_or("invalid visual model slot")? += 1;
+        }
+        let (mut parts, mut joints, mut nodes, mut rows) = (0u64, 0u64, 0u64, 0u64);
+        for (model, count) in self.models.iter().zip(uses) {
+            if count == 0 {
+                continue;
+            }
+            parts += count * model.pieces.len() as u64;
+            joints += count * model.rig.joint_count() as u64;
+            nodes += count * model.rig.nodes.len() as u64;
+            rows += count * model.morph_rows() as u64;
+        }
+        if rows > MAX_MORPH_ROWS as u64 {
+            return Err(format!("placed morph targets need {rows} rows, limit {MAX_MORPH_ROWS}"));
+        }
+        if joints > MAX_PALETTE as u64 || nodes > MAX_PALETTE as u64 {
+            return Err(format!("placed poses need {joints} joints and {nodes} nodes, limit {MAX_PALETTE} each"));
+        }
+        // The planner can address two vec4 descriptors per placed section.
+        // The model/slot count is not a limit on that expanded address space.
+        if parts > ADDRESS_LIMIT as u64 || parts > (isize::MAX as u64 / 32) {
+            return Err(format!("{parts} placed visual pieces exceed descriptor address space"));
+        }
+        Ok((parts as usize, joints as usize))
     }
 }
 

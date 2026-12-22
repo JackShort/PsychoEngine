@@ -60,6 +60,7 @@ fn morph_weights_preserve_history_and_move_shadow_and_probe_geometry() {
         first: 0,
         scales: vec![2.],
         blocks: vec![],
+        ends: vec![],
     });
     g.deltas = vec![MorphDelta::pack(Vec3::Y * 2., Vec3::ZERO, 2.); 3];
     let mut plan = Planner::new(&p, &m, &mut g).unwrap();
@@ -3114,6 +3115,7 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
                 first: 0,
                 scales: vec![2.],
                 blocks: vec![],
+                ends: vec![],
             }),
             material: Finish {
                 emissive_map: Some(last),
@@ -3245,4 +3247,20 @@ fn viewmodel_rtt_scope_and_runtime_material_overrides_coexist_without_collision(
         assert!((inst.response.x - 0.3).abs() < 1e-6);
         assert!((inst.response.y - 0.9).abs() < 1e-6);
     }
+}
+
+#[test]
+fn repeated_sections_fit_the_adapter_including_shadow_passes() {
+    let pieces = MAX_PARTS + 1;
+    for local in [false, true] {
+        let passes = 1 + crate::cascades::CASCADES + usize::from(local);
+        let count = pieces * passes;
+        let bytes = (count * size_of::<Object>()) as u64;
+        assert_eq!(instance_capacity(pieces, local, bytes), Ok(count));
+        let problem = instance_capacity(pieces, local, bytes - 1).unwrap_err();
+        assert!(problem.contains(&format!("{pieces} placed pieces")));
+        assert!(problem.contains(&format!("{bytes} bytes")));
+    }
+    assert!(instance_capacity(usize::MAX, true, u64::MAX).is_err());
+    assert_eq!(instance_capacity(0, true, size_of::<Object>() as u64), Ok(1));
 }

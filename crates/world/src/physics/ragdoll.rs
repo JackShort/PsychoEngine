@@ -95,7 +95,7 @@ impl Region {
             Self::Foot => "foot",
         }
     }
-    /// Guess from common naming schemes: Mixamo, Blender, Unreal, Biped.
+    /// Guess from common naming schemes, such as Mixamo, Blender and Biped.
     pub fn of(name: &str) -> Option<Self> {
         let n = name
             .chars()

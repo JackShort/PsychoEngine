@@ -336,7 +336,7 @@ Skin is the `skin` family on a material: `settings.materials.<name>.shading = {"
 - At a distance the surface shader holds the profile integrated over the local curvature: Lambert with the terminator softened per colour, same total. Red sees the smoothest normal.
 - Between the two the blend follows the mean red distance in pixels, from 0.75, where the pass starts, to 2, where it carries all of it. Both sides compute the same number, so a face keeps its complexion as the camera moves.
 
-The pass does not run when no visible skin could reach 0.75 pixels, on the compact profile, in a diagnostic view, or on a draw that sets `shading.subsurface` to `false`. A world with no skin does not allocate the target, and nor does the compact profile. A project whose plugins request normals, object IDs and material IDs together leaves no room for it, and skin then uses the distant form at every range.
+The pass does not run when no visible skin could reach 0.75 pixels, on the compact profile, in a diagnostic view, or on a draw that sets `shading.subsurface` to `false`. A world with no skin does not allocate the target, and nor does the compact profile. A project whose plugins request normals together with object IDs or material IDs leaves no room for it, and skin then uses the distant form at every range.
 
 **Highlights.** The two GGX lobes use 0.75 and 1.3 times the surface roughness, mixed 85 to 15. The normal-variance filter keeps highlights stable at a distance. At import, an explicit `roughness` on an active skin layer sets the surface roughness factor. Omit it to keep the model's factor. In both cases the roughness texture still multiplies that factor. An instance layer uses the existing surface roughness.
 

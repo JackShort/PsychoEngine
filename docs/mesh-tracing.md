@@ -22,7 +22,7 @@ As with the other [lighting depth](lighting-depth.md) features, the member can o
 
 Three representations were considered for the WebGPU baseline.
 
-**Mesh signed distance fields**, as in Lumen's software path. Each mesh gets a distance volume at cook time and a global field merges them near the camera. Cone and sphere tracing are cheap and give soft visibility. Against it: a wall thinner than a voxel disappears, which is the leak this work set out to remove; colour needs a separate surface cache, a second large system; per-mesh volumes need 3D textures, and the forward shader already sits near the portable limit of 16 sampled textures per stage; and a distance field cannot give a mirror reflection a sharp edge.
+**Mesh signed distance fields.** Each mesh gets a distance volume at cook time and a global field merges them near the camera. Cone and sphere tracing are cheap and give soft visibility. Against it: a wall thinner than a voxel disappears, which is the leak this work set out to remove; colour needs a separate surface cache, a second large system; per-mesh volumes need 3D textures, and the forward shader already sits near the portable limit of 16 sampled textures per stage; and a distance field cannot give a mirror reflection a sharp edge.
 
 **A triangle hierarchy traced in compute.** Exact hits on the actual surfaces, a colour per triangle, and nothing but storage buffers. Each ray pays for a divergent walk of the tree. Memory grows with triangles, at about 1.8 rows of 48 bytes per triangle in the scenes measured below.
 

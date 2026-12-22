@@ -208,10 +208,10 @@ pub fn component(name:&str)->Result<Value>{
                   "burstCount":{"type":"integer","minimum":1,"maximum":32,"default":4,"description":"particles per hit"},"spread":preset(range(0.,50.,"m/s, random"),json!(1.5)),"speed":preset(range(0.,100.,"m/s off the surface"),json!(3.)),
                   "color":preset(color.clone(),json!("#ffd27d")),"lifetime":preset(range(0.05,10.,"seconds"),json!(0.6)),"radius":preset(range(0.002,4.,"m at the start"),json!(0.03)),
                   "onCollision":{"type":"boolean","default":true,"description":"Burst on a floor or scene hit."},"onWater":{"type":"boolean","default":true,"description":"Burst on entering water."}}});
-            let settings=json!({"space":{"type":"string","enum":["local","world"],"default":"local","description":"'local' (default) evaluates analytically from the emitter's current origin and rate; 'world' records a bounded fixed-tick history of transforms, colors and birth rates for world-space trails, pauses and replays."},
-                "capacity":{"type":"integer","minimum":1,"maximum":8192},"lifetime":range(0.01,30.,"seconds"),
-                "start":range(0.,86400.,"seconds"),"seed":{"type":"integer","minimum":0,"maximum":4294967295u64},
-                "velocity":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"m/s world axes")},
+            let settings=json!({"space":{"type":"string","enum":["local","world"],"default":"local","description":"'world' leaves particles where they were born and turns velocity, spread and volume with the emitter at each birth. 'local' (default) keeps them in world axes and carries live particles along with the emitter, except with the GPU simulation, which leaves them where they were born."},
+                "capacity":{"type":"integer","minimum":1,"maximum":8192,"description":"particles alive at once. Births beyond it are thinned evenly."},"lifetime":range(0.01,30.,"seconds"),
+                "start":range(0.,86400.,"seconds after the game starts before the first birth"),"seed":{"type":"integer","minimum":0,"maximum":4294967295u64},
+                "velocity":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"m/s at birth. See space for the axes.")},
                 "spread":{"type":"array","minItems":3,"maxItems":3,"items":range(0.,100.,"m/s plus or minus")},
                 "volume":{"type":"array","minItems":3,"maxItems":3,"items":range(0.,200.,"m half extent")},
                 "acceleration":{"type":"array","minItems":3,"maxItems":3,"items":range(-100.,100.,"m/s² world axes")},
@@ -226,9 +226,9 @@ pub fn component(name:&str)->Result<Value>{
                 "collision":{"type":["object","null"],"additionalProperties":false,"properties":{"floor":{"type":["number","null"],"minimum":-2000,"maximum":2000,"description":"world Y, needs negative Y acceleration"},
                   "restitution":range(0.,1.,"retained speed"),"extinguishInWater":{"type":"boolean"}}}
             });
-            ("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles per second"),"color":color.clone(),
+            ("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles born per second, for as long as it is above 0. At 0, live particles age out."),"color":color.clone(),
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
-              "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Set space:'world' for moving-emitter trails that preserve birth transforms and age out when rate drops to 0. Capacity admission precedes weather and visibility.",
+              "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",
               "properties":settings}}),json!(["kind","rate","color"]))},
         "Player"=>("simulation",json!({"goal":{"type":"string"},"color":color,"radius":range(0.15,1.5,"metres"),"speed":range(0.5,12.,"metres per second"),"inventory":{"type":"object"},"dashTicks":{"type":"integer","minimum":0,"maximum":180},"rechargeTicks":{"type":"integer","minimum":0,"maximum":3600}}),json!(["goal"])),
         "Walkable"=>("simulation",json!({"size":{"type":"array","items":range(2.,104.,"metres"),"minItems":2,"maxItems":2}}),json!(["size"])),

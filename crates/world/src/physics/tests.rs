@@ -745,6 +745,97 @@ fn controller_slides_stops_and_replays() {
     near(m.translation[2], 1.6, 0.001);
 }
 
+// A rounded foot can touch an unwalkable edge just above a walkable floor.
+// The mesh is tilted by less than half a degree. Its slight fall separates
+// the contacts and exposes a missed support that a flat floor masks.
+fn riser_world(at: [f32; 3], with_floor: bool) -> Physics {
+    let mut w = Physics::default();
+    put(
+        &mut w,
+        "walker",
+        Body {
+            shape: capsule(0.235, 0.605),
+            ..walker()
+        },
+        at,
+    );
+    put(
+        &mut w,
+        "riser",
+        solid(cube(1., 0.1275, 0.19166667)),
+        [0., 16.0075, 3.3083334],
+    );
+    if with_floor {
+        let height = |x: f64, z: f64| {
+            (16.000328
+                - ((x + 1.2136874) * 0.0054728976 + (z - 3.3738503) * 0.0041214703) / 0.9999765)
+                as f32
+        };
+        let vertices = [[-6., 0.], [-6., 9.], [3., 9.], [3., 0.]]
+            .map(|[x, z]| [x as f32, height(x, z), z as f32]);
+        put(
+            &mut w,
+            "bed",
+            solid(Shape::Mesh {
+                vertices: vertices.to_vec(),
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+            }),
+            [0.; 3],
+        );
+    }
+    w
+}
+
+fn riser_motion(dx: f32, dy: f32, dz: f32) -> CharacterMove {
+    CharacterMove {
+        displacement: [dx / 60., dy / 60., dz / 60.],
+        step_height: 0.204,
+        snap_distance: 0.14,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn controller_recovers_beside_a_riser_on_a_slanted_floor() {
+    let mut w = riser_world([-1.22603, 16.84125, 3.22578], true);
+    let mut vy = 0_f32;
+    let mut longest_fall = 0;
+    let mut fall = 0;
+    for tick in 1..=85 {
+        vy = if w.pose("walker").unwrap().grounded {
+            0.
+        } else {
+            (vy - 19. / 60.).max(-16.)
+        };
+        let request = if tick <= 55 {
+            riser_motion(0.18, vy, 1.79)
+        } else {
+            riser_motion(-5.45018, vy, 0.73863)
+        };
+        let result = walk(&mut w, &void(), request);
+        fall = if result.grounded { 0 } else { fall + 1 };
+        longest_fall = longest_fall.max(fall);
+    }
+    let p = w.pose("walker").unwrap();
+    assert!(p.translation[0] < -3.6 && p.grounded, "{p:?}");
+    assert!(longest_fall < 4, "ungrounded for {longest_fall} ticks");
+}
+
+#[test]
+fn controller_can_leave_a_lip_at_terminal_fall_speed() {
+    for with_floor in [true, false] {
+        let mut w = riser_world([-1.2124, 16.84057, 3.37482], with_floor);
+        let m = walk(&mut w, &void(), riser_motion(-5.45, -16., 0.74));
+        assert!(m.displacement[0] < -0.08, "{m:?}");
+        assert!(m.displacement[2] > 0.009, "{m:?}");
+        if with_floor {
+            assert_eq!(m.support.as_deref(), Some("bed"), "{m:?}");
+        } else {
+            assert!(!m.grounded && m.displacement[1] < -0.1, "{m:?}");
+        }
+    }
+}
+
 #[test]
 fn capsule_steps_up_only_with_headroom_and_walkable_tread() {
     for (riser, roof, success) in [(0.2, false, true), (0.5, false, false), (0.2, true, false)] {
@@ -781,6 +872,19 @@ fn capsule_steps_up_only_with_headroom_and_walkable_tread() {
             assert!(!stepped && p.translation[0] < 0.8, "{p:?}");
         }
     }
+}
+
+#[test]
+fn controller_falls_past_an_unsupported_edge_without_climbing() {
+    // Holding into the lip must not turn the downward slide into an uphill
+    // boost. There is no landing in snap range below or in front.
+    let mut w = riser_world([-1.2124, 16.84057, 3.37482], false);
+    for _ in 0..12 {
+        let m = walk(&mut w, &void(), riser_motion(4., -3., 0.));
+        assert!(!m.grounded && !m.stepped, "{m:?}");
+        assert!(m.displacement[1] <= 0., "{m:?}");
+    }
+    assert!(w.pose("walker").unwrap().translation[1] < 16.4);
 }
 
 #[test]

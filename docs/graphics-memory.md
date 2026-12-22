@@ -20,7 +20,7 @@ Every material always holds its base maps at 512, outside the pool. The pool hol
 
 **Virtual tiles.** When one view needs more tiles than the cache holds, layers move to coarser tiles one level at a time, starting with the layer that covers least of the screen. No layer gives up a second level before all have given up one. The player asks only for tiles that fit, so nothing loads and leaves again. A layer sharpens by one level after 60 calm feedback readings, and only if the result leaves 15% of the cache free. Between those two points nothing changes, which prevents flicker.
 
-Unreal's streamer also drops one mip at a time and starts with [textures that are off screen and were seen longest ago](https://dev.epicgames.com/documentation/unreal-engine/texture-streaming-overview-for-unreal-engine). Its virtual texture pool raises a [bias of up to four mips](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-texture-memory-pools-in-unreal-engine) for all textures alike. Here the bias is separate for each layer, so a close-up stays sharp while its surroundings blur.
+The bias is separate for each layer, so a close-up stays sharp while its surroundings blur.
 
 A film keeps every texture at full detail whatever the pool, because it waits for them and has no frame rate to hold.
 
@@ -32,13 +32,11 @@ A film keeps every texture at full detail whatever the pool, because it waits fo
 | Detailed geometry | 24 | 48 | 128 | 512 | 1024 |
 | Shadows | 31 | 72 | 288 | 1152 | 1152 |
 
-The texture sizes are Unreal Engine 5's Medium, Epic and Cinematic values of `r.Streaming.PoolSize`. High uses the 512 MB of `r.Nanite.Streaming.StreamingPoolSize`, which Unreal keeps at every level. The shadow pool holds the live sun and local maps at the tier's resolution and one saved copy of each. Unreal's virtual shadow maps also double their pool when static pages are kept apart. Its Epic level, 4,096 pages of 128 × 128, comes to about 512 MB with them.
-
-Epic publishes [the geometry pool](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-console-variables-reference), [the shadow page size](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine) and an older [texture pool table](https://dev.epicgames.com/documentation/en-us/unreal-engine/scalability-reference-for-unreal-engine) of 200, 400, 700 and 1000 MB. The current values per level come from a [third-party index](https://indxzero.github.io/ue544cvarwiki/articles/) of the scalability file in Unreal 5.4.4, not from Epic.
+The shadow pool holds the live sun and local maps at the tier's resolution and one saved copy of each.
 
 ### The card's share
 
-The three pools together may take 70% of the graphics memory the program can use, or 35% where the graphics share the computer's memory. When the tier asks for more, all three shrink by the same factor. Unreal limits its texture pool to 70% of the card in the same way. The rest is for the frame, the driver and what is only counted.
+The three pools together may take 70% of the graphics memory the program can use, or 35% where the graphics share the computer's memory. When the tier asks for more, all three shrink by the same factor. The rest is for the frame, the driver and what is only counted.
 
 The desktop player reads the memory from the driver:
 

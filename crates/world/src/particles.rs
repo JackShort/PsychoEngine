@@ -415,6 +415,30 @@ pub struct Window {
     pub phase: f32,
 }
 impl Window {
+    /// Live births `first..end`, thinned evenly over `period` once they exceed `capacity`.
+    /// `period` is the one held since demand last did.
+    fn thinned(first: u32, end: u32, period: u32, capacity: u32) -> Self {
+        let requested = end.saturating_sub(first);
+        let period = if requested <= capacity && period <= capacity {
+            1
+        } else {
+            period.max(requested).max(1)
+        };
+        let slots = capacity.min(period).max(1);
+        let admitted = |n: u32| n / period * slots + ((n % period) * slots).div_ceil(period);
+        let (first, admitted) = (admitted(first), admitted(end));
+        Self {
+            period,
+            slots,
+            first,
+            active: admitted.saturating_sub(first),
+            requested,
+            births: end,
+            admitted,
+            dropped: end.saturating_sub(admitted),
+            phase: 0.,
+        }
+    }
     pub fn report(&self, id: &str, source: &Emitter, c: &Config) -> Value {
         let peak = match c.space {
             Space::Local => {
@@ -767,27 +791,7 @@ impl EmitterTrail {
     /// Compute the admission window for `now_seconds`, matching `emission.wgsl`.
     pub fn window(&self, now_seconds: f64, config: &Config) -> Window {
         let (first_live, end_live) = self.live_birth_range(now_seconds, config);
-        let requested = end_live.saturating_sub(first_live);
-        let period = if requested <= config.capacity && self.admit_period <= config.capacity {
-            1
-        } else {
-            self.admit_period.max(requested).max(1)
-        };
-        let slots = config.capacity.min(period).max(1);
-        let admitted = |n: u32| n / period * slots + ((n % period) * slots).div_ceil(period);
-        let first = admitted(first_live);
-        let end = admitted(end_live);
-        Window {
-            period,
-            slots,
-            first,
-            active: end.saturating_sub(first),
-            requested,
-            births: end_live,
-            admitted: end,
-            dropped: end_live.saturating_sub(end),
-            phase: 0.,
-        }
+        Window::thinned(first_live, end_live, self.admit_period, config.capacity)
     }
 
     /// Evaluate the world-space birth transform and age of one `birth` ordinal,
@@ -850,6 +854,287 @@ impl EmitterTrail {
             color,
             opacity,
         })
+    }
+}
+/// Most steps a [`RateLog`] keeps. Each step takes at most two trail samples on the GPU.
+pub const MAX_RATE_STEPS: usize = MAX_TRAIL_SAMPLES / 2;
+
+/// A stretch of constant emission. Times are in ticks on the clock of [`trail_seconds`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RateStep {
+    from: f64,
+    /// Cumulative births at `from`. Ordinal `n` is born when this passes `n + 1`.
+    births: f64,
+    /// Births per tick.
+    rate: f64,
+}
+
+/// Evenly spaced births `first..first + count`, the first one at tick `at`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BirthRun {
+    pub first: u32,
+    pub count: u32,
+    pub at: f64,
+    /// Ticks between births.
+    pub every: f64,
+}
+
+/// Births of one local emitter whose rate has changed. A steady emitter needs none, because
+/// [`Config::window`] follows from its rate and the time alone.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RateLog {
+    steps: Vec<RateStep>,
+    /// Births before the first step.
+    base: u32,
+    /// Thinning period while over capacity, and the last tick that was. See [`EmitterTrail`].
+    period: u32,
+    peak: u32,
+}
+fn whole(births: f64) -> u32 {
+    // A pulse of exactly n births must not lose one to rounding.
+    (births + 1e-9).floor() as u32
+}
+impl RateLog {
+    /// An emitter that ran at `rate` until `tick`, with the same birth times and ordinals as
+    /// `Config::window`. The clock given to that function runs one tick ahead of the trails'.
+    fn steady(rate: f32, tick: u32, c: &Config) -> Self {
+        let from = f64::from(tick) - 1.;
+        let start = f64::from(c.start) * f64::from(crate::HZ) - 1.;
+        let mut log = Self::default();
+        if rate > 0. && start <= from {
+            let demand = (rate * c.lifetime).ceil() as u32;
+            log.steps.push(RateStep {
+                from: start,
+                births: 1.,
+                rate: f64::from(rate) / f64::from(crate::HZ),
+            });
+            if demand > c.capacity {
+                log.period = demand;
+                log.peak = tick;
+            }
+        } else {
+            // Starting halfway rounds a pulse to the nearest whole count.
+            log.steps.push(RateStep {
+                from: from.max(start),
+                births: 0.5,
+                rate: 0.,
+            });
+        }
+        log
+    }
+    /// The emitter ran at `rate` during `tick`.
+    fn record(&mut self, tick: u32, rate: f32, c: &Config) {
+        let hz = f64::from(crate::HZ);
+        let rate = f64::from(rate) / hz;
+        let now = f64::from(tick);
+        if let Some(last) = self.steps.last_mut().filter(|s| s.rate != rate) {
+            // The first step waits for `start`, so it can lie ahead of this tick.
+            if last.from >= now - 1. {
+                last.rate = rate;
+            } else {
+                let births = last.births + (now - 1. - last.from) * last.rate;
+                self.steps.push(RateStep {
+                    from: now - 1.,
+                    births,
+                    rate,
+                });
+            }
+        }
+        // Keep a lifetime, and at least the second a slow frame can span.
+        let life = f64::from(c.lifetime) * hz;
+        let keep = now - life.max(hz) - 2.;
+        while self.steps.len() > 1 && self.steps[1].from <= keep {
+            self.steps.remove(0);
+            self.base = whole(self.steps[0].births);
+        }
+        // Join the two shortest neighbours. Counts at every remaining step stay exact.
+        while self.steps.len() > MAX_RATE_STEPS {
+            let span = |i: &usize| self.steps[i + 1].from - self.steps[i - 1].from;
+            let i = (1..self.steps.len() - 1)
+                .min_by(|a, b| span(a).total_cmp(&span(b)))
+                .unwrap();
+            let next = self.steps[i + 1];
+            let joined = &mut self.steps[i - 1];
+            joined.rate = (next.births - joined.births) / (next.from - joined.from);
+            self.steps.remove(i);
+        }
+        let demand = self.count(now).saturating_sub(self.count(now - life));
+        if demand > c.capacity {
+            self.period = self.period.max(demand).max((rate * life).ceil() as u32);
+            self.peak = tick;
+        } else if demand == 0 || f64::from(tick.saturating_sub(self.peak)) > life {
+            self.period = 0;
+        }
+    }
+    /// The actor is gone, and its particles with it.
+    fn retire(&mut self, tick: u32) {
+        let from = f64::from(tick);
+        self.base = self.count(from);
+        self.period = 0;
+        self.steps.clear();
+        self.steps.push(RateStep {
+            from,
+            births: f64::from(self.base) + 0.5,
+            rate: 0.,
+        });
+    }
+    /// Births up to and including tick `at`.
+    pub fn count(&self, at: f64) -> u32 {
+        let i = self.steps.partition_point(|s| s.from <= at);
+        if i == 0 {
+            return self.base;
+        }
+        let s = &self.steps[i - 1];
+        let n = whole(s.births + (at - s.from) * s.rate);
+        // Read a step's end where the next one starts, so both agree to the last bit.
+        self.steps.get(i).map_or(n, |next| n.min(whole(next.births)))
+    }
+    /// Births `first..end` in order, as evenly spaced runs.
+    pub fn runs(&self, first: u32, end: u32) -> impl Iterator<Item = BirthRun> + '_ {
+        self.steps.iter().enumerate().filter_map(move |(i, s)| {
+            let from = if i == 0 { self.base } else { whole(s.births) };
+            let to = self.steps.get(i + 1).map_or(end, |next| whole(next.births));
+            let (from, to) = (from.max(first), to.min(end));
+            (from < to && s.rate > 0.).then(|| BirthRun {
+                first: from,
+                count: to - from,
+                at: s.from + (f64::from(from) + 1. - s.births) / s.rate,
+                every: s.rate.recip(),
+            })
+        })
+    }
+    pub fn window(&self, at: f64, c: &Config) -> Window {
+        let expired = self.count(at - f64::from(c.lifetime) * f64::from(crate::HZ));
+        Window::thinned(expired, self.count(at), self.period, c.capacity)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum History {
+    Local(RateLog),
+    World(EmitterTrail),
+}
+#[derive(Debug, Clone)]
+struct Entry {
+    history: History,
+    /// Counts how often the actor was destroyed. Particles do not outlive it.
+    life: u32,
+    gone: bool,
+}
+
+/// What the renderer needs to know about emission beyond the gameplay state: births of local
+/// emitters whose rate has changed, and births of world emitters that hidden or destroyed actors
+/// make differ from [`EmitterTrail`]. It is rebuilt by simulating, and never serialized, hashed
+/// or compared.
+#[derive(Debug, Clone, Default)]
+pub struct Ledger(std::collections::BTreeMap<String, Entry>);
+impl PartialEq for Ledger {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Ledger {
+    /// The emitter ran at `rate` during `tick`, or `None` if its actor does not exist.
+    pub(crate) fn local(
+        &mut self,
+        id: &str,
+        tick: u32,
+        rate: Option<f32>,
+        authored: f32,
+        c: &Config,
+    ) {
+        if !self.0.contains_key(id) {
+            if rate == Some(authored) {
+                return;
+            }
+            // An actor waiting in its pool has not started.
+            let before = if tick == 0 && rate.is_none() { 0. } else { authored };
+            self.0.insert(
+                id.into(),
+                Entry {
+                    history: History::Local(RateLog::steady(before, tick, c)),
+                    life: 0,
+                    gone: tick == 0 && rate.is_none(),
+                },
+            );
+        }
+        let Some(entry) = self.0.get_mut(id) else {
+            return;
+        };
+        let History::Local(log) = &mut entry.history else {
+            return;
+        };
+        match rate {
+            Some(rate) => {
+                log.record(tick, rate, c);
+                entry.gone = false;
+            }
+            None if !entry.gone => {
+                log.retire(tick);
+                entry.gone = true;
+                entry.life += 1;
+            }
+            None => {}
+        }
+    }
+    /// Follow a world emitter that differs from its `trail` from this tick on. Call it before
+    /// the trail records the tick.
+    pub(crate) fn split(&mut self, id: &str, trail: &EmitterTrail) {
+        if !self.0.contains_key(id) {
+            self.0.insert(
+                id.into(),
+                Entry {
+                    history: History::World(trail.clone()),
+                    life: 0,
+                    gone: false,
+                },
+            );
+        }
+    }
+    /// Give a world emitter that was split its next tick, or `None` if its actor does not exist.
+    pub(crate) fn world(&mut self, id: &str, record: Option<impl FnOnce(&mut EmitterTrail)>) {
+        let Some(entry) = self.0.get_mut(id) else {
+            return;
+        };
+        let History::World(trail) = &mut entry.history else {
+            return;
+        };
+        match record {
+            Some(record) => {
+                record(trail);
+                entry.gone = false;
+            }
+            None if !entry.gone => {
+                trail.samples.clear();
+                entry.gone = true;
+                entry.life += 1;
+            }
+            None => {}
+        }
+    }
+    pub(crate) fn remove(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+    pub(crate) fn trails_mut(&mut self) -> impl Iterator<Item = &mut EmitterTrail> {
+        self.0.values_mut().filter_map(|e| match &mut e.history {
+            History::World(trail) => Some(trail),
+            History::Local(_) => None,
+        })
+    }
+    pub fn trail(&self, id: &str) -> Option<&EmitterTrail> {
+        match &self.0.get(id)?.history {
+            History::World(trail) => Some(trail),
+            History::Local(_) => None,
+        }
+    }
+    pub fn rates(&self, id: &str) -> Option<&RateLog> {
+        match &self.0.get(id)?.history {
+            History::Local(log) => Some(log),
+            History::World(_) => None,
+        }
+    }
+    pub fn life(&self, id: &str) -> u32 {
+        self.0.get(id).map_or(0, |e| e.life)
     }
 }
 pub fn inspect(p: &Project, seconds: f64) -> Result<Value> {
@@ -1248,7 +1533,7 @@ mod tests {
             );
         }
 
-        // 2. Opt-in Niagara-style GPU sim fields parse, validate, and round-trip cleanly.
+        // 2. Opt-in GPU sim fields parse, validate, and round-trip cleanly.
         let full_json = json!({
             "capacity": 512,
             "lifetime": 2.5,
@@ -1307,6 +1592,60 @@ mod tests {
                 run_b.state.digest(),
                 "presentation GPU sim options must never change deterministic gameplay digest"
             );
+        }
+
+        // 5. A local emitter counts pulses from idle on every tick, outside the gameplay state.
+        let pulses = Config { lifetime: 0.5, capacity: 64, ..Default::default() };
+        let emitter = json!({"kind":"embers","rate":0.0,"color":"#ff8844","simulation":pulses});
+        let src = "return {step(f){return {actors:{mover:{emitter:{rate:f.tick%40===0?300:0}}}}}}";
+        let mut run = world_trail_run(src, emitter, vec![]);
+        run.advance(130).unwrap();
+        let log = run.state.host().unwrap().emission.rates("mover").unwrap().clone();
+        assert_eq!([79., 80., 119., 120.].map(|t| log.count(t)), [5, 10, 10, 15]);
+        let last: Vec<_> = log.runs(10, 15).collect();
+        assert!(matches!(last[..], [BirthRun { first: 10, count: 5, .. }]), "{last:?}");
+        assert!((last[0].at - 119.1).abs() < 1e-6 && (last[0].every - 0.2).abs() < 1e-6);
+        let w = log.window(125., &pulses);
+        assert_eq!((w.births, w.requested, w.active), (15, 5, 5));
+        assert!(!serde_json::to_string(&run.state).unwrap().contains("emission\":{"));
+        run.seek(35).unwrap();
+        run.advance(95).unwrap();
+        assert_eq!(run.state.host().unwrap().emission.rates("mover"), Some(&log));
+
+        // 6. Up to its first change, the log agrees with the steady window it takes over from.
+        for (rate, start) in [(7.3f32, 0.), (60., 0.4), (490., 0.)] {
+            let c = Config { start, lifetime: 1.3, capacity: 100, ..Default::default() };
+            let mut log = RateLog::steady(rate, 90, &c);
+            log.record(90, 0., &c);
+            for tick in [40., 63.25, 89.] {
+                let (steady, logged) = (c.window(rate, (tick + 1.) / 60.), log.window(tick, &c));
+                assert_eq!((logged.births, logged.requested), (steady.births, steady.requested), "{rate} {tick}");
+            }
+            assert_eq!(log.window(300., &c).requested, 0);
+        }
+
+        // 7. Rates that change every tick stay bounded and keep every birth.
+        let c = Config { lifetime: 30., ..Default::default() };
+        let mut log = RateLog::steady(0., 1, &c);
+        let mut total = 0.5;
+        for tick in 1..=3000u32 {
+            let rate = (tick % 7) as f32 * 60.;
+            log.record(tick, rate, &c);
+            total += f64::from(tick % 7);
+            assert!(log.steps.len() <= MAX_RATE_STEPS);
+            assert_eq!(log.count(f64::from(tick)), total as u32, "tick {tick}");
+        }
+
+        // 8. A hidden world emitter carries on for the renderer. Its gameplay trail stops.
+        let c = Config { space: Space::World, lifetime: 1., ..Default::default() };
+        let emitter = json!({"kind":"embers","rate":60.0,"color":"#ff8844","simulation":c});
+        let src = "return {step(f){return {actors:{mover:{visible:f.tick<=30||f.tick>60}}}}}";
+        let mut run = world_trail_run(src, emitter, vec![]);
+        for (ticks, gameplay, shown) in [(30, 30, 30), (30, 30, 60), (10, 40, 70)] {
+            run.advance(ticks).unwrap();
+            let game = run.state.host().unwrap();
+            assert_eq!(game.emitter_trails["mover"].total_births, gameplay);
+            assert_eq!(game.emitter_trail("mover").unwrap().total_births, shown);
         }
     }
 }

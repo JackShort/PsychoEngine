@@ -173,7 +173,9 @@ def observe(images,tag,camera,label,frame,fps):
     index=int(sum(y)/len(y))*WIDTH+int(sum(x)/len(x))
     result.update(cx=sum(x)/len(x),cy=sum(y)/len(y),bbox=[min(x),min(y),max(x),max(y)])
     assert ids[index]==tag and all(images["beauty"]["A"][i]==1. for i in front)
-    assert all(images["materialId"]["ID"][i]==193 for i in front)
+    # A surface without a material layer comes after the 64 built-in kinds and
+    # all 248 layers. The pass adds one, so zero means no surface.
+    assert all(images["materialId"]["ID"][i]==64+248+1 for i in front)
     for k,channels in [("beauty","RGB"),("normal","XYZ"),("motion","XY")]:
         result[k]=[images[k][q][index] for q in channels]
     result.update(depth=depth[index],material=images["materialId"]["ID"][index])

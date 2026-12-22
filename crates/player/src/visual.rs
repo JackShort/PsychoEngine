@@ -1060,7 +1060,7 @@ impl Planner {
             proxies: vec![],
             traced_updates: vec![],
             planes: planes::Rigid::default(),
-            shadow_keys: p.scene.entities.iter().any(|e|e.components.light.as_ref().and_then(|l|l.shadow)==Some(world::illumination::Shadow::Map)).then(Vec::new),
+            shadow_keys: has_local_shadow_maps(p).then(Vec::new),
             requests: BTreeSet::new(),
             demand: demand::Demand::default(),
             wind: 0.,
@@ -2303,6 +2303,29 @@ pub struct Visuals {
     index_count: usize,
     pub bytes: usize,
 }
+fn has_local_shadow_maps(p: &Project) -> bool {
+    p.scene.entities.iter().any(|entity| {
+        entity.components.light.as_ref().and_then(|light| light.shadow)
+            == Some(world::illumination::Shadow::Map)
+    })
+}
+
+/// Reserve a draw per view, per sun cascade (static or dynamic), and for
+/// local shadows when present. Account for the entire bound storage range,
+/// including all repeated pieces, before allocating CPU or GPU buffers.
+fn instance_capacity(pieces: usize, local_shadows: bool, limit: u64) -> Result<usize, String> {
+    let passes = 1 + crate::cascades::CASCADES + usize::from(local_shadows);
+    let count = pieces.saturating_mul(passes).max(1);
+    let bytes = (count as u64).saturating_mul(size_of::<Object>() as u64);
+    let limit = limit.min(isize::MAX as u64);
+    if count > u32::MAX as usize || bytes > limit {
+        return Err(format!(
+            "visual instances need {bytes} bytes for {pieces} placed pieces across {passes} passes, usable buffer limit {limit} bytes"
+        ));
+    }
+    Ok(count)
+}
+
 impl Visuals {
     pub fn new(
         d: &Device,
@@ -2324,6 +2347,10 @@ impl Visuals {
             }
             return Ok(None);
         }
+        let (pieces, bones) = manifest.visuals.placement_counts()?;
+        let limits = d.limits();
+        let storage_limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);
+        let instance_cap = instance_capacity(pieces, has_local_shadow_maps(p), storage_limit)?;
         let mut planner = Planner::new(p, manifest, &mut stream)?;
         let traced = planner.trace(&manifest.visuals, &manifest.traced, &stream, trace_rows);
         if !planner.pres_sim.is_empty() {
@@ -2395,13 +2422,6 @@ impl Visuals {
                 max_storage as f64 / 1_048_576.
             ));
         }
-        let mut pieces = 0;
-        let mut bones = 0;
-        for &slot in &manifest.visuals.slots {
-            let model = &manifest.visuals.models[slot as usize];
-            pieces += model.pieces.len();
-            bones += model.rig.joint_count();
-        }
         let vis_supported = cuts.is_some() && vertex_bytes <= max_storage;
         let vertex_usage = B::VERTEX
             | B::COPY_DST
@@ -2419,8 +2439,6 @@ impl Visuals {
             B::INDEX | B::COPY_DST | B::COPY_SRC | B::STORAGE,
             (max_i * 4).max(4),
         );
-        let shadow_copies = 6 + usize::from(planner.shadow_keys.is_some());
-        let instance_cap = (pieces * shadow_copies).max(1);
         let instances = empty(
             d,
             "visual instances",

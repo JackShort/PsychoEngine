@@ -134,8 +134,8 @@ impl Shell {
         let title = window.clone();
         let progress = move |amount: f64, caption: &str| title.set_title(&format!("{caption} · {:.0}%", amount * 100.));
         if bundle.has("interface.pui") {
-            let shell = Platform::open(bundle, window.clone(), options, progress)?;
-            window.set_title(&shell.title());
+            let mut shell = Platform::open(bundle, window.clone(), options, progress)?;
+            shell.show_title();
             Ok(Self::Platform(Box::new(shell)))
         } else {
             // The arcade and battle pages draw their interface in the DOM.

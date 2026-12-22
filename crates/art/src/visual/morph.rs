@@ -13,6 +13,12 @@ pub struct MorphDelta {
     pub normal: [i16; 3],
 }
 impl MorphDelta {
+    // A group index occupies exactly one 12-byte storage unit. The first
+    // word counts from this target's start, so relocation never patches it.
+    fn group(&self) -> (usize, u64) {
+        let [offset, lo, hi]: [u32; 3] = bytemuck::cast(*self);
+        (offset as usize, lo as u64 | ((hi as u64) << 32))
+    }
     pub fn pack(p: Vec3, n: Vec3, scale: f32) -> Self {
         let encode = |v: Vec3| {
             v.to_array()
@@ -43,16 +49,30 @@ pub struct MorphSpan {
     /// an ordinal into the stored blocks, or None for an exact zero block.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<Option<u16>>,
+    /// Cumulative stored lengths in live block order, relative to first.
+    /// Omitted for rectangular streams. Short blocks begin with one index
+    /// record per 64 source vertices, followed by only the nonzero deltas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<u32>,
 }
+
+const GROUP: usize = 64;
+
 impl MorphSpan {
-    pub fn count(&self) -> usize {
-        let stored = if self.blocks.is_empty() {
+    fn stored_blocks(&self) -> usize {
+        if self.blocks.is_empty() {
             self.scales.len()
         } else {
             self.blocks.iter().flatten().count()
-        };
-        (self.vertices as usize).saturating_mul(stored)
+        }
     }
+    pub fn count(&self) -> usize {
+        self.ends.last().map_or_else(
+            || (self.vertices as usize).saturating_mul(self.stored_blocks()),
+            |&end| end as usize,
+        )
+    }
+    /// Storage range, including any sparse index. Empty means a neutral shape.
     pub fn target(&self, t: usize) -> std::ops::Range<usize> {
         let block = if self.blocks.is_empty() {
             t
@@ -61,15 +81,78 @@ impl MorphSpan {
         } else {
             return 0..0;
         };
-        let first = self.first as usize + block * self.vertices as usize;
-        first..first + self.vertices as usize
+        let base = self.first as usize;
+        if self.ends.is_empty() {
+            let first = base + block * self.vertices as usize;
+            first..first + self.vertices as usize
+        } else {
+            let start = if block == 0 {
+                0
+            } else {
+                self.ends[block - 1] as usize
+            };
+            base + start..base + self.ends[block] as usize
+        }
+    }
+    /// Stored displacements only. Missing vertices have zero displacement.
+    pub fn payload(&self, t: usize) -> std::ops::Range<usize> {
+        let mut range = self.target(t);
+        if !range.is_empty() && range.len() < self.vertices as usize {
+            range.start += (self.vertices as usize).div_ceil(GROUP);
+        }
+        range
     }
     pub fn delta(&self, stream: &Stream, t: usize, vertex: u32) -> MorphDelta {
         let range = self.target(t);
         if range.is_empty() {
             return MorphDelta::default();
         }
-        stream.deltas[range.start + (vertex - self.vertex) as usize]
+        let v = (vertex - self.vertex) as usize;
+        if range.len() == self.vertices as usize {
+            return stream.deltas[range.start + v];
+        }
+        let (offset, mask) = stream.deltas[range.start + v / GROUP].group();
+        let bit = 1u64 << (v % GROUP);
+        if mask & bit == 0 {
+            return MorphDelta::default();
+        }
+        let rank = (mask & (bit - 1)).count_ones() as usize;
+        stream.deltas[range.start + offset + rank]
+    }
+    fn validate_index(&self, deltas: &[MorphDelta]) -> Result<(), String> {
+        if self.ends.is_empty() {
+            return Ok(());
+        }
+        let invalid = "invalid sparse blend shape index";
+        if self.ends.len() != self.stored_blocks() {
+            return Err(invalid.into());
+        }
+        let vertices = self.vertices as usize;
+        let groups = vertices.div_ceil(GROUP);
+        let mut start = 0usize;
+        for &end in &self.ends {
+            let block = deltas.get(start..end as usize).ok_or(invalid)?;
+            start = end as usize;
+            if block.len() == vertices {
+                continue;
+            }
+            if block.len() > vertices || block.len() <= groups {
+                return Err(invalid.into());
+            }
+            let mut expected = groups;
+            for (i, header) in block[..groups].iter().enumerate() {
+                let (offset, mask) = header.group();
+                let remaining = vertices - i * GROUP;
+                if offset != expected || (remaining < GROUP && mask >> remaining != 0) {
+                    return Err(invalid.into());
+                }
+                expected += mask.count_ones() as usize;
+            }
+            if expected != block.len() {
+                return Err(invalid.into());
+            }
+        }
+        Ok(())
     }
     pub fn shifted(&self, vertices: u32, deltas: u32) -> Self {
         Self {
@@ -86,8 +169,14 @@ impl MorphSpan {
         if targets == 0
             || self.scales.len() != targets
             || targets > MAX_MORPH_TARGETS
-            || (!self.blocks.is_empty() && (self.blocks.len() != targets
-                || self.blocks.iter().flatten().enumerate().any(|(i, &b)| b as usize != i)))
+            || (!self.blocks.is_empty()
+                && (self.blocks.len() != targets
+                    || self
+                        .blocks
+                        .iter()
+                        .flatten()
+                        .enumerate()
+                        .any(|(i, &b)| b as usize != i)))
             || self.vertices == 0
             || end as usize > g.vertices.len()
             || self.count() > MAX_MORPH_DELTAS
@@ -97,51 +186,115 @@ impl MorphSpan {
         {
             return Err("invalid blend shape vertex, target or delta range".into());
         }
-        Ok(())
+        let first = self.first as usize;
+        self.validate_index(&g.deltas[first..first + self.count()])
     }
 }
 
 #[cfg(feature = "cook")]
 impl Imported {
     /// A rig drives every primitive on its node. A smile may move the face but
-    /// leave a coat entirely still. Remove only blocks whose packed position AND
-    /// normal offsets are all zero. Keep rig weights, order and LODs independent.
+    /// leave a coat entirely still. Remove only exact packed zeroes in both
+    /// position and normal. Keep rig weights, order and LODs independent.
     pub fn compact_morphs(&mut self) -> Result<(), String> {
         fn pack<'a>(
             spans: impl Iterator<Item = &'a mut MorphSpan>,
             deltas: &mut Vec<MorphDelta>,
         ) -> Result<(), String> {
             let (mut read, mut write) = (0usize, 0usize);
+            let mut headers = Vec::new();
             for span in spans {
                 let len = span.vertices as usize;
-                if read != span.first as usize || len == 0 || span.scales.len() > MAX_MORPH_TARGETS
-                    || (!span.blocks.is_empty() && span.blocks.len() != span.scales.len())
+                if read != span.first as usize
+                    || len == 0
+                    || span.scales.len() > MAX_MORPH_TARGETS
+                    || (!span.blocks.is_empty()
+                        && (span.blocks.len() != span.scales.len()
+                            || span
+                                .blocks
+                                .iter()
+                                .flatten()
+                                .enumerate()
+                                .any(|(i, &b)| b as usize != i)))
                 {
                     return Err("inconsistent shape blocks before packing".into());
                 }
                 span.first = write as u32;
+                if !span.ends.is_empty() {
+                    let end = read
+                        .checked_add(span.count())
+                        .filter(|&n| n <= deltas.len())
+                        .ok_or("truncated sparse shape block")?;
+                    span.validate_index(&deltas[read..end])?;
+                    deltas.copy_within(read..end, write);
+                    write += end - read;
+                    read = end;
+                    continue;
+                }
                 let mut blocks = Vec::with_capacity(span.scales.len());
-                let mut stored = 0u16;
+                let mut ends = Vec::with_capacity(span.scales.len());
+                let mut sparse = false;
                 for t in 0..span.scales.len() {
                     if !span.blocks.is_empty() && span.blocks[t].is_none() {
                         blocks.push(None);
                         continue;
                     }
-                    let end = read.checked_add(len).filter(|&n| n <= deltas.len())
+                    let end = read
+                        .checked_add(len)
+                        .filter(|&n| n <= deltas.len())
                         .ok_or("truncated shape block")?;
-                    if deltas[read..end].iter().any(|d| *d != MorphDelta::default()) {
-                        if read != write {
-                            deltas.copy_within(read..end, write);
-                        }
-                        blocks.push(Some(stored));
-                        stored += 1;
-                        write += len;
-                    } else {
+                    let live = deltas[read..end]
+                        .iter()
+                        .filter(|&&d| d != MorphDelta::default())
+                        .count();
+                    if live == 0 {
                         blocks.push(None);
+                        read = end;
+                        continue;
                     }
+                    blocks.push(Some(ends.len() as u16));
+                    let groups = len.div_ceil(GROUP);
+                    if len >= GROUP && groups + live < len {
+                        // First compact left, then shift right into the saved space.
+                        // Inserting the headers earlier would overwrite unread data.
+                        sparse = true;
+                        headers.clear();
+                        let mut at = write;
+                        for base in (read..end).step_by(GROUP) {
+                            let mut mask = 0u64;
+                            let offset = groups + at - write;
+                            for i in base..end.min(base + GROUP) {
+                                let d = deltas[i];
+                                if d != MorphDelta::default() {
+                                    mask |= 1u64 << (i - base);
+                                    deltas[at] = d;
+                                    at += 1;
+                                }
+                            }
+                            headers.push(bytemuck::cast([
+                                offset as u32,
+                                mask as u32,
+                                (mask >> 32) as u32,
+                            ]));
+                        }
+                        deltas.copy_within(write..at, write + groups);
+                        deltas[write..write + groups].copy_from_slice(&headers);
+                        write = at + groups;
+                    } else {
+                        deltas.copy_within(read..end, write);
+                        write += len;
+                    }
+                    ends.push((write - span.first as usize) as u32);
                     read = end;
                 }
-                span.blocks = if stored as usize == blocks.len() { vec![] } else { blocks };
+                span.blocks = if ends.len() == blocks.len() {
+                    vec![]
+                } else {
+                    blocks
+                };
+                if sparse {
+                    span.ends = ends;
+                }
             }
             if read != deltas.len() {
                 return Err("unbound shape blocks before packing".into());
@@ -149,8 +302,20 @@ impl Imported {
             deltas.truncate(write);
             Ok(())
         }
-        pack(self.model.pieces.iter_mut().filter_map(|p| p.morph.as_mut()), &mut self.stream.deltas)?;
-        pack(self.model.pieces.iter_mut().filter_map(|p| p.detail_morph.as_mut()), &mut self.detail.deltas)
+        pack(
+            self.model
+                .pieces
+                .iter_mut()
+                .filter_map(|p| p.morph.as_mut()),
+            &mut self.stream.deltas,
+        )?;
+        pack(
+            self.model
+                .pieces
+                .iter_mut()
+                .filter_map(|p| p.detail_morph.as_mut()),
+            &mut self.detail.deltas,
+        )
     }
 }
 
@@ -233,6 +398,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indexed_channels_are_lossless_on_mixed_blocks_and_partial_groups() {
+        let mut asset = Imported::default();
+        let zero = MorphDelta::default();
+        let up = MorphDelta::pack(Vec3::Y, Vec3::ZERO, 1.);
+        let tilt = MorphDelta::pack(Vec3::ZERO, Vec3::X, 1.);
+        let n = 133;
+        let mut a = vec![zero; n];
+        for i in [0, 7, 31, 32, 40, 63, 64, 95, 96, 127, 128, 132] {
+            a[i] = if i % 2 == 0 { tilt } else { up };
+        }
+        let mut b = vec![zero; n];
+        b[132] = tilt;
+        let dense = vec![up; n];
+        let values = [a, vec![zero; n], dense, b];
+        for (lod, stream) in [&mut asset.stream, &mut asset.detail]
+            .into_iter()
+            .enumerate()
+        {
+            stream.vertices = vec![ModelVertex::new(Vec3::Z, Vec3::Y, Vec2::ZERO); n + 3];
+            for i in 0..4 {
+                let t = if lod == 0 { i } else { 3 - i };
+                stream.deltas.extend_from_slice(&values[t]);
+            }
+        }
+        let span = MorphSpan {
+            first: 0,
+            vertex: 3,
+            vertices: n as u32,
+            scales: vec![1.; 4],
+            blocks: vec![],
+            ends: vec![],
+        };
+        asset.model.pieces.push(Piece {
+            morph: Some(span.clone()),
+            detail_morph: Some(span),
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            asset.compact_morphs().unwrap();
+            for (high, stream) in [(false, &asset.stream), (true, &asset.detail)] {
+                let span = asset.model.pieces[0].targets(high).unwrap();
+                assert_eq!(span.count(), n + 12 + 1 + 6);
+                assert_eq!(span.count(), stream.deltas.len());
+                span.validate(stream, &[3, 5, 135], 4).unwrap();
+                for i in 0..4 {
+                    let row = &values[if high { 3 - i } else { i }];
+                    for (v, &expected) in row.iter().enumerate() {
+                        assert_eq!(span.delta(stream, i, v as u32 + 3), expected);
+                    }
+                }
+            }
+        }
+        let span = asset.model.pieces[0].targets(false).unwrap();
+        assert_eq!(span.blocks, [Some(0), None, Some(1), Some(2)]);
+        assert_eq!(span.ends, [15, 148, 152]);
+        let mut bad = span.clone();
+        for ends in [
+            vec![15, 148],
+            vec![15, 12, 152],
+            vec![15, 149, 152],
+            vec![2, 148, 152],
+        ] {
+            bad.ends = ends;
+            assert!(bad.validate(&asset.stream, &[3], 4).is_err());
+        }
+        // The last group has five valid vertices. A set bit in padding
+        // cannot make a second vertex reachable or point outside this block.
+        let stream = &mut asset.stream;
+        stream.deltas[2] = bytemuck::cast([13u32, 0x21, 0]);
+        assert!(span.validate(stream, &[3], 4).is_err());
+        stream.deltas[2] = bytemuck::cast([u32::MAX, 0x11, 0]);
+        assert!(span.validate(stream, &[3], 4).is_err());
+    }
+
+    #[test]
     fn compact_shapes_preserve_cpu_pose_and_logical_targets_across_lods() {
         let mut asset = Imported::default();
         let blank = MorphDelta::default();
@@ -244,6 +484,7 @@ mod tests {
             vertices: 2,
             scales: vec![1.; 3],
             blocks: vec![],
+            ends: vec![],
         };
         for offset in [0, 6] {
             asset.model.pieces.push(Piece {

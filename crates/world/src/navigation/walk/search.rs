@@ -154,6 +154,10 @@ pub(super) struct Search {
     pub stood: Option<Cell>,
     pub end: Cell,
     started_on: String,
+    // The joined mesh numbers spans across all resident tiles. This key is
+    // independent of the moving obstacles included in `started_on`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tiled_revision: Option<String>,
     open: BTreeSet<Rank>,
     labels: BTreeMap<Cell, Label>,
     pub expansions: usize,
@@ -169,6 +173,9 @@ pub(super) enum Outcome {
 }
 
 impl Search {
+    pub(super) fn matches_tiles(&self, mesh: &Mesh) -> bool {
+        self.tiled_revision.as_ref() == mesh.tiled.as_ref().map(|_| &mesh.revision)
+    }
     // Floor Euclidean lengths to account for the rounding of individual
     // edges to millimetres, including the smallest allowed cell spacing.
     fn rank(v: &View<'_>, cost: u32, n: Cell, aim: Point) -> Rank {
@@ -254,6 +261,7 @@ impl Search {
             // A route that leaves has no end until an exit is chosen.
             end: end.unwrap_or(start),
             started_on: v.revision.clone(),
+            tiled_revision: v.mesh.tiled.as_ref().map(|_| v.mesh.revision.clone()),
             expansions: 0,
             blockers: vec![],
             labels: BTreeMap::from([(start, initial)]),
@@ -309,6 +317,10 @@ impl Search {
         budget: usize,
         capacity: usize,
     ) -> Result<Outcome> {
+        // The heuristic dereferences the end before the first expansion.
+        if self.end as usize >= v.layer.spans.len() {
+            return Err("navigation search belongs to another bake".into());
+        }
         let aim = self.aim(v);
         for _ in 0..budget {
             // No cell still open can be a cheaper exit than the best one.
@@ -324,7 +336,7 @@ impl Search {
             let Some(current) = self.labels.get_mut(&n) else {
                 return Err("invalid navigation frontier".into());
             };
-            if n as usize >= v.layer.spans.len() || self.end as usize >= v.layer.spans.len() {
+            if n as usize >= v.layer.spans.len() {
                 return Err("navigation search belongs to another bake".into());
             }
             current.closed = true;

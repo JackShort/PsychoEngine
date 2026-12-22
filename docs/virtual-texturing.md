@@ -91,7 +91,7 @@ The cache is part of the [texture pool](graphics-memory.md). High allows it 256 
 | Slots with RGBA8 | 21 × 21 = 441 | | |
 | Feedback attachment | 4 bytes per internal pixel | None | None |
 
-The cache is allocated with the first tile, so a level that never streams one uses no cache. `renderer.report().tier.virtualCacheBytes` gives the profile's budget. The feedback attachment takes a slot in the forward pass's 32-byte colour budget after the plugin signals and skin light. When skin and all three plugin signals leave no room, the attachment is left out and virtual layers draw from their arrays. The report then gives the reason.
+The cache is allocated with the first tile, so a level that never streams one uses no cache. `renderer.report().tier.virtualCacheBytes` gives the profile's budget. The feedback attachment takes four bytes of the forward pass's 32-byte colour budget after the plugin signals and skin light. WebGPU counts 16 bytes for colour and motion, eight each for `@normals` and skin light, and four each for `@ids` and `@materialIds`. When they leave no room, as all three plugin signals or skin with `@normals` do, the attachment is left out and virtual layers draw from their arrays. The report then gives the reason.
 
 **Compact was weighed and left without a cache.** One close-up needs 128 to 272 tiles in the fixture, and a desktop window of 1690 × 950 internal pixels needed 205. The smallest cache that holds that with room to turn is 21 × 21 BC7 slots, 16.3 MB. Compact's whole material set measured 16.8 MB, so that cache would double it and add about 17% to the 98.2 MB the profile measured in [the mobile tiers](mobile.md). On a device with no block format the same bytes give 100 RGBA8 slots, fewer than one close-up needs. Compact already turns down the optional 1K and 2K detail layers. Its arrays stop at 256, so the 512 level a 4096 layer leaves to the array would be missing too, and the shader would need a level offset.
 
@@ -181,7 +181,7 @@ Films do the same. Before each exposure the worker draws all its shutter samples
 * Terrain requests leave out the forward pass's warp of the main ground layers, up to a tenth of their repeat. The tiles around a warped read are usually wanted by neighbouring pixels.
 * Compact and Mobile have no cache. Their 256 arrays hold every material whole.
 * A level change, live model swap or material swap that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. Rolling back keeps the feedback attachment and empties the cache. Swaps were tested in Chromium only, not in the desktop player.
-* When skin light and all three plugin signals fill the forward attachments, feedback is left out and virtual layers draw their arrays.
+* When plugin signals and skin light fill the forward attachments, feedback is left out and virtual layers draw their arrays.
 * A cooked model, tiles included, must fit in `game.budgets.assets.maxFileBytes` when the project sets it. The `web` profile sets 24 MiB.
 * The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.
 * Feedback runs three frames behind and covers the screen in four, so new tiles appear over a few frames. The fallback is always a coarser tile or the array.

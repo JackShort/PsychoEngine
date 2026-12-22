@@ -106,7 +106,7 @@ type LightSource = {kind:"sphere",radius:number}|{kind:"rect",width:number,heigh
 /** Set point to true to clear an existing cone and source to null to return to a point. Shadow mode is fixed by the authored Light. */
 type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null }
   & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
-/** Only the rate (particles per second) and color of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch. */
+/** Only the rate (particles born per second, 0 to stop) and color of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch. */
 interface EmitterEdit { color?:string, rate?:number }
 interface EmitterCollision { floor?:number, restitution?:number, extinguishInWater?:boolean }
 /** 3D divergence-free curl-noise turbulence acceleration for stateful GPU particles. */
@@ -121,9 +121,35 @@ interface EmitterRibbon { enabled?:boolean, width?:number, segments?:number, str
 interface EmitterSubEmitter { burstCount?:number, spread?:number, speed?:number, color?:string, lifetime?:number, radius?:number, onCollision?:boolean, onWater?:boolean }
 /** Authored Emitter.simulation schema (component.Emitter). Setting gpuSim, turbulence, collideScene, attractor, ribbon or subEmitter opts into the presentation-only stateful GPU compute path without affecting deterministic 60 Hz gameplay digests. */
 interface EmitterSimulation {
-  space?:"local"|"world", capacity?:number, lifetime?:number, start?:number, seed?:number,
-  velocity?:Vec3, spread?:Vec3, volume?:Vec3, acceleration?:Vec3,
-  drag?:number, wind?:number, rain?:number, radius?:Vec2, opacity?:number, spin?:number, aspect?:number,
+  /** "world" leaves particles where they were born and turns velocity, spread and volume with the emitter. "local" (default) keeps world axes. */
+  space?:"local"|"world",
+  /** Particles alive at once, default 256. */
+  capacity?:number,
+  /** Seconds, default 3. */
+  lifetime?:number,
+  /** Seconds after the game starts before the first birth. */
+  start?:number, seed?:number,
+  /** At birth, in m/s. Default [0,2,0]. */
+  velocity?:Vec3,
+  /** Random addition to velocity, plus or minus m/s on each axis. Default [0.6,0.5,0.6]. */
+  spread?:Vec3,
+  /** Half extents of the birth box in metres. */
+  volume?:Vec3,
+  /** m/s² in world axes. Gravity is [0,-9.81,0], the default none. */
+  acceleration?:Vec3,
+  /** Horizontal damping per second. */
+  drag?:number,
+  /** How strongly the weather's wind carries particles, a multiplier. Default 0.5. */
+  wind?:number,
+  /** Share of opacity lost in rain, 0 to 1. */
+  rain?:number,
+  /** Metres at birth and at the end of life. */
+  radius?:Vec2,
+  opacity?:number,
+  /** Radians per second. */
+  spin?:number,
+  /** Height over width. */
+  aspect?:number,
   collision?:EmitterCollision,
   /** Light every sprite, including ribbon trails and subEmitter bursts, with the scene's sun, sky and lamps instead of its own brightness. Default false. */
   sceneLight?:boolean,

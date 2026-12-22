@@ -990,7 +990,7 @@ impl Renderer{
    #[cfg(target_arch="wasm32")]
    #[allow(clippy::too_many_arguments)]
    async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
-      let (plan,recipe)=Plan::new(canvas,game,manifest_text,compact,w,h,scale,fixed_products,resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]),options).await?;
+      let (plan,recipe,manifest)=Plan::new(canvas,game,manifest_text,compact,w,h,scale,fixed_products,resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]),options).await?;
       let device=&plan.context.device;
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       // Pipelines created one by one compile in sequence, which can hold the
@@ -1005,18 +1005,60 @@ impl Renderer{
       let program=recipe.build(device);
       if let Some(batch)=&pipelines{batch.finish()}
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Renderer{pipelines,..plan.finish(game,program,base,human,horse).await?})
+      let scope=device.push_error_scope(w::ErrorFilter::Validation);
+      let source=Source{manifest,base,human,horse,coarse:None,ensemble:has_ensemble(game)};
+      let contents=Contents::new(device,&plan.context.queue,&game.project,source,&plan.choice.render_budgets).map_err(err)?;
+      if let Some(failure)=scope.pop().await{return Err(err(failure))}
+      Ok(Renderer{pipelines,..plan.finish(game,program,contents).await?})
    }
 }
 /// The quality tier and the memory pools that suit the game and the card.
 struct Choice{tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,asked:crate::tier::RenderBudgets,card:Option<crate::pools::Card>,source:&'static str,reason:&'static str}
+/// The files that `Contents` come from.
+struct Source{manifest:Manifest,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,
+   /// The maps to start with, unless the host installs them later.
+   coarse:Option<Vec<u8>>,
+   /// The game has background figures, whose files must be the ones it names.
+   ensemble:bool}
+fn has_ensemble(game:&Game)->bool{game.run.state.passive.as_ref().is_some_and(|p|!p.ensemble.is_empty())}
+/// The level's geometry, materials and traced scene. They take longest to
+/// create after the pipelines and need none of them, so the desktop player
+/// creates them while the pipelines compile.
+struct Contents{cast:Cast,materials:super::materials::Materials,world:Resources,transport:Transport}
+impl Contents{
+   fn new(device:&Device,queue:&Queue,project:&world::Project,source:Source,budgets:&crate::tier::RenderBudgets)->Result<Self,String>{
+      let Source{manifest,base,human,horse,coarse,ensemble}=source;
+      let compact=budgets.tier.compact();
+      let mut cast=Cast::new(project);
+      let actors=[("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{
+         if ensemble &&
+            let Some(pin)=project.assets.values().find(|a|a.format=="actor"&&a.settings["actor"]==key&&a.settings.get("poseBinding").is_some()) &&
+            (data.len()!=pin.bytes||world::digest(&data)!=pin.digest){
+             return Some(Err(format!("ACT1 profile digest mismatch for {key}")))
+         }
+         if data.is_empty()&&!manifest.actors.iter().any(|name|name==key){return None}
+         Some(art::ensemble::Outfit::decode(&data).and_then(|actor|{
+             if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
+         }))
+      }).collect::<Result<Vec<_>,String>>()?;
+      let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
+      let world=Resources::new(device,queue,project,manifest,&base,budgets,&actors)?;
+      let mut transport=Transport::new(device,&world.manifest,compact,project.game.terrain(),&project.game.environment,world.trace(crate::lighting::TRACE_BASE));
+      for actor in actors{cast.install(actor.body)?;}
+      if let Some(coarse)=coarse{
+         materials.stream(device,queue,&coarse)?;
+         transport.ingest_material_albedo(queue,&coarse);
+      }
+      Ok(Self{cast,materials,world,transport})
+   }
+}
 /// A renderer before its pipelines: the device, the configured surface and the
-/// choices that follow from the game. `finish` creates everything that needs
-/// the pipelines.
-struct Plan{context:Context,manifest:Manifest,choice:Choice,resolve:Option<[u32;2]>,scale:f32,rtt:bool}
+/// choices that follow from the game. `finish` joins the pipelines and the
+/// contents, and creates what needs both.
+struct Plan{context:Context,choice:Choice,resolve:Option<[u32;2]>,scale:f32,rtt:bool}
 impl Plan{
    #[allow(clippy::too_many_arguments)]
-   async fn new(canvas:Canvas,game:&Game,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe)>{
+   async fn new(canvas:Canvas,game:&Game,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
       let options=ConnectOptions::parse(options)?;
       use crate::{pools,tier::Tier};
       let named=match options.tier.as_deref(){
@@ -1061,10 +1103,10 @@ impl Plan{
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
       let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),demand,forward,detail,rtt};
-      Ok((Self{context,manifest,choice,resolve,scale,rtt},recipe))
+      Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
-   async fn finish(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Programs,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
-      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]probe},manifest,choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
+   async fn finish(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Programs,contents:Contents,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
+      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
       let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.};
       let compact=tier.compact();
@@ -1077,25 +1119,10 @@ impl Plan{
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
       let noise=grain_map(&device,&queue);
-      let mut cast=Cast::new(&game.project);
-      let actors=[("human",human),("horse",horse)].into_iter().filter_map(|(key,data)|{
-         if game.run.state.passive.as_ref().is_some_and(|p|!p.ensemble.is_empty()) &&
-            let Some(pin)=game.project.assets.values().find(|a|a.format=="actor"&&a.settings["actor"]==key&&a.settings.get("poseBinding").is_some()) &&
-            (data.len()!=pin.bytes||world::digest(&data)!=pin.digest){
-             return Some(Err(format!("ACT1 profile digest mismatch for {key}")))
-         }
-         if data.is_empty()&&!manifest.actors.iter().any(|name|name==key){return None}
-         Some(art::ensemble::Outfit::decode(&data).and_then(|actor|{
-             if key!=actor.body.info.kind{return Err("actor kind mismatch".to_owned())}Ok(actor)
-         }))
-      }).collect::<Result<Vec<_>,String>>().map_err(err)?;
-      let materials=super::materials::Materials::new(&device,&manifest.materials,compact, &render_budgets).map_err(err)?;
-      let world=Resources::new(&device,&queue,&game.project,manifest,&base,&render_budgets,&actors).map_err(err)?;
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
-      let mut transport=Transport::new(&device,&world.manifest,compact,game.project.game.terrain(),&game.project.game.environment,world.trace(crate::lighting::TRACE_BASE));
+      let Contents{cast,materials,world,mut transport}=contents;
       #[cfg(not(target_arch="wasm32"))]
       settle_ray_queries(&device,&mut program,&mut transport);
-      for actor in actors{cast.install(actor.body).map_err(err)?;}
       let fx=super::effects::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let hydrology=empty(&device,"water surfaces",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,world::water::GPU_BYTES as usize);

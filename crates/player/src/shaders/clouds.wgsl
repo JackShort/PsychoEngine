@@ -234,7 +234,7 @@ fn cloud_bake_weather(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 // ---------------------------------------------------------------------------
-// Curved-planet geometry, Nubis/UE5 multi-strata density & scattering
+// Curved-planet geometry, multi-strata density & scattering
 // ---------------------------------------------------------------------------
 fn cloud_intersect_sphere(eye: vec3f, d: vec3f, alt: f32) -> vec2f {
     let r = max(f.cloud_shell.x, 20000.0);
@@ -628,7 +628,7 @@ fn cloud_march(
                         od += cloud_density_sample(sp_far, salt_far, t, false) * (1.2 * shadow_scale);
                     }
                 }
-                // Multi-octave Beer-Powder energy conservation (UE5 / Hillaire approximation).
+                // Multi-octave Beer-Powder energy conservation (Hillaire approximation).
                 var ms_lit = 0.0;
                 var a_oct = 1.0;
                 var b_oct = 1.0;

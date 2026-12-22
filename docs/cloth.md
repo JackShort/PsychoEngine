@@ -117,11 +117,45 @@ simulation: {sceneLight: true, ribbon: {segments: 1}, subEmitter: {color: "#5a0a
 - Without the setting nothing changes. `dust`, `smoke` and `mist` keep taking the sun and sky but no lamps.
 - A scene with such an emitter draws all its particles through a second pipeline that also reads the lamps. Other scenes do not build it.
 
-Births follow the emitter's rate and the time elapsed, however long it was idle first. A short pulse gives the same number of particles at any presentation rate, up to `capacity`. Beyond that, births are thinned evenly over a lifetime. With `space: "world"`, births come from the simulated emission trail, as they do for an analytic world emitter. A pulse that rises and falls between two presented frames is kept. Position, orientation, color and opacity are taken at each birth, and the orientation turns `velocity`, `spread` and `volume`. `acceleration` stays in world axes. Turning the emitter or cutting its rate leaves live particles alone.
+All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0, 0.1]` (below 10 frames per second its particles slow down), draws from a PRNG seeded per birth, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
 
-With the default `space: "local"`, `velocity`, `spread` and `volume` stay in world axes, again as in the analytic path. Use `space: "world"` for a directional effect on an actor that turns. Use it for short pulses too: below 30 presented frames per second a local emitter can miss a one-tick pulse, because it sees only the two latest ticks of each frame.
+### Births, spaces and hidden actors
 
-All stateful simulation obeys frame resets (`f.settings.y`), clamps `dt` to `[0, 0.05]`, draws from a PRNG seeded per birth, and stays within WebGPU portable limits (`<= 7` storage buffers, `1` depth texture, zero extra forward bindings).
+These rules hold for every emitter with a `simulation`, analytic or stateful, in the browser and on the desktop.
+
+**Births** are counted on every 60 Hz tick, not on every frame. A pulse gives the same particles at any presentation rate, up to `capacity`, however long the emitter was idle first and even if it rises and falls between two frames. Beyond `capacity`, births are thinned evenly over a lifetime. Changing the rate leaves live particles alone.
+
+| | `space: "world"` | `space: "local"` (default) |
+| --- | --- | --- |
+| `velocity`, `spread`, `volume` | Turned by the emitter's rotation at each birth | World axes |
+| `acceleration` | World axes | World axes |
+| Color and opacity | Taken at birth | Analytic: the emitter's current ones. Stateful: taken at birth |
+| Live particles when the emitter moves | Stay where they are | Analytic: move with it. Stateful: stay where they are |
+| A pulse that adds up to a fraction of a birth | The fraction is dropped when the rate returns to 0 | Rounded to the nearest whole birth. The rest carries over |
+
+Use `space: "world"` for a directional effect on an actor that turns.
+
+**Hiding, stopping and destroying** differ:
+
+| Change | Live particles | Emission |
+| --- | --- | --- |
+| `rate: 0` | Finish their lives | Stops |
+| `visible: false`, or a disabled body | Disappear at once, and show again if they are still alive when the actor does | Carries on out of sight |
+| Destroying the actor or returning it to its pool | Gone for good | Ends. A new spawn starts empty |
+
+**To let blood, smoke or sparks finish after the thing they came from is gone**, put the emitter on an actor of its own, without a `parent`. Give the emitter a `simulation`, place the actor at the source, and pulse the rate:
+
+```js
+// `spray` is an entity with a Driver and an Emitter {rate: 0, simulation: {space: 'world', ...}}
+if (hit) return {actors: {crate: {visible: false}, spray: {snap: true, translation: at, rotation, emitter: {rate: 300}}}}
+return {actors: {spray: {emitter: {rate: 0}}}}
+```
+
+Hiding or destroying `crate` does not touch `spray`. If `spray` comes from a pool, destroy it only once its `lifetime` has passed. An emitter on `crate` itself disappears with it, and so does one attached to it that has no Driver. When the actor itself has to stay, set `rate: 0` and leave it visible until the particles are gone.
+
+A hidden emitter with a rate above 0 is in mid-flow when it shows again. Set its rate to 0 as well if it should start afresh.
+
+An emitter without a `simulation` keeps no births. All its particles disappear as soon as its rate is 0 or its actor is hidden, so it suits steady smoke or dust and not bursts.
 
 ### Interactive XPBD cloth & Verlet hair-strand grooms (`sim_xpbd.wgsl`)
 

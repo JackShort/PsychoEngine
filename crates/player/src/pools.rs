@@ -12,8 +12,7 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 /// Share of the memory a program may use that the pools take together at
-/// most. Unreal gives its texture pool 70% (`PoolSizeVRAMPercentage`). The
-/// rest is for the frame's buffers, probes, particles and the driver.
+/// most. The rest is for the frame's buffers, probes, particles and the driver.
 const SHARE: f64 = 0.7;
 /// The same where the processor and other programs use the same memory.
 const SHARED_MEMORY_SHARE: f64 = 0.35;

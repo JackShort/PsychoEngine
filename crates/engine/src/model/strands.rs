@@ -446,7 +446,7 @@ fn decode_guide_flags(raw: &[u8], curve_count: usize) -> Option<usize> {
     if raw.is_empty() {
         return None;
     }
-    // Check i32 flags first (UE5 `groom_guide` Int32), then u8 flags.
+    // Check i32 flags first (`groom_guide` as Int32), then u8 flags.
     for payload in [raw, raw.get(16..).unwrap_or(&[])] {
         if curve_count > 0 && payload.len() == curve_count * 4 {
             let mut guides = 0usize;
@@ -624,7 +624,7 @@ pub(super) fn inspect_alembic(path: &str, bytes: &[u8]) -> AlembicGroomInfo {
             positions: None,
             widths_raw: None,
             guides_raw: None,
-            // UE5 Alembic grooms default to centimetres (1 cm = 10 mm).
+            // Alembic grooms default to centimetres (1 cm = 10 mm).
             unit_to_mm: 10.0,
         };
         walk.walk_group(root_off, 0, &mut info);
@@ -983,7 +983,7 @@ fn decode_guide_mask(raw: &[u8], curve_count: usize) -> Option<Vec<bool>> {
 /// Extract simulatable guide-strand polyline chains directly from an Ogawa
 /// Alembic (`.abc`) groom buffer. Prefers curves flagged by `groom_guide == 1`
 /// when present and scales vertex positions by `unit_scale` (e.g. `0.01` for
-/// UE5 centimetre grooms or `1.0` for metre grooms).
+/// centimetre grooms or `1.0` for metre grooms).
 #[allow(dead_code)]
 pub fn extract_alembic_guides(bytes: &[u8], max_guides: usize, unit_scale: f32) -> GroomGuideRig {
     let scale = if unit_scale.is_finite() && unit_scale > 0. {

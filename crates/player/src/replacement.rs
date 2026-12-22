@@ -551,10 +551,13 @@ mod tests {
         assert!(prog_only.next_signals == base);
 
         // 4. Plugin signals consuming 28 B leave room for tile feedback (4 B) but not skin (8 B).
-        let crowded = opaque::Demand { normals: true, ids: true, material_ids: true, ..Default::default() };
+        let crowded = opaque::Demand { normals: true, ids: true, ..Default::default() };
         let capped = plan_surface_reconcile(crowded, true, false, false, false, true, true, true, false, false);
         assert!(!capped.next_signals.scatter && capped.next_signals.feedback && !capped.next_signals.indirect);
         assert!(capped.pipelines_rebuilt && capped.targets_rebuilt && !capped.add_skin_pipeline);
+        // Every plugin signal at once fills the 32 B, so feedback has no room either.
+        let full = opaque::Demand { material_ids: true, ..crowded };
+        assert!(!plan_surface_reconcile(full, true, false, false, false, true, true, true, false, false).next_signals.feedback);
 
         // 5. Compact profile never admits skin scatter, virtual tile feedback, detail banks, or indirect G-buf.
         let compact = plan_surface_reconcile(opaque::Demand::default(), true, false, false, true, true, true, true, true, false);

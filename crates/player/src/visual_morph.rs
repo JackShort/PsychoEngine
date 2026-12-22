@@ -26,8 +26,8 @@ impl Shapes {
 
     fn include(&mut self, span: &MorphSpan, stream: &Stream) {
         for (t, range) in self.ranges.iter_mut().enumerate() {
-            let block = span.target(t);
-            if block.is_empty() {
+            let block = span.payload(t);
+            if block.len() < span.vertices as usize {
                 // Include the neutral extent even when the other LOD moves.
                 range.add(Vec3::ZERO);
             }
@@ -138,8 +138,9 @@ impl MorphRows {
             }
             self.rows[at][1] += 1;
             let first = self.size(block.start) / 4;
+            let indexed = block.len() < span.vertices as usize;
             self.rows.push([
-                first as u32,
+                (first as u32) | ((indexed as u32) << 31),
                 span.scales[i].to_bits(),
                 now.to_bits(),
                 old.to_bits(),
@@ -158,10 +159,145 @@ impl MorphRows {
 mod tests {
     use super::*;
     #[test]
+    fn indexed_row_preserves_previous_pose_and_excludes_headers_from_bounds() {
+        let sparse = MorphSpan {
+            vertex: 5,
+            vertices: 64,
+            first: 0,
+            scales: vec![1.],
+            blocks: vec![],
+            ends: vec![2],
+        };
+        let stream = Stream {
+            deltas: vec![
+                bytemuck::cast([1u32, 0, 0x80000000]),
+                MorphDelta::pack(Vec3::Y, Vec3::ZERO, 1.),
+            ],
+            ..Default::default()
+        };
+        let mut shapes = Shapes::new(&sparse, &stream, vec![]);
+        shapes.install(&sparse, &stream, 64, 2);
+        let range = shapes.offset(&[-1.]);
+        assert_eq!((range.lo, range.hi), (-Vec3::Y, Vec3::ZERO));
+        let mut rows = MorphRows {
+            rows: vec![],
+            capacity: 4,
+        };
+        assert_eq!(rows.append(shapes.span(true), &[0.], &[1.], 42), 1 << 8);
+        assert_eq!(rows.rows[0], [69, 1, 64, 42]);
+        assert_eq!(
+            rows.rows[1],
+            [0x80000000 | 22, 1f32.to_bits(), 0, 1f32.to_bits()]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_sparse_shape_matches_dense_color_history_and_depth_at_group_boundaries() {
+        use crate::{
+            gpu::{buf, cs, dispatch, group, upload},
+            render::native::{mapped, wait},
+        };
+        use wgpu as w;
+        let Ok(adapter) = wait(
+            None,
+            w::Instance::default().request_adapter(&Default::default()),
+        ) else {
+            eprintln!("No GPU adapter for the morph readback");
+            return;
+        };
+        let (d, q) = wait(None, adapter.request_device(&Default::default())).unwrap();
+        // Call both production paths with the same pose in two storage formats.
+        let probe = r#"
+@group(0) @binding(70) var<storage,read_write> probe_out:array<vec4f>;
+@compute @workgroup_size(1)
+fn probe_morph(@builtin(global_invocation_id) id:vec3u) {
+    var v:ModelVertex;
+    v.norm=vec4f(0.,1.,0.,0.);
+    let refs=(1u+id.y*2u)<<8u;
+    let index=id.x+7u;
+    let shape=morph_vertex(v,refs,index);
+    let start=(id.y*65u+id.x)*4u;
+    probe_out[start]=vec4f(shape.point,1.);
+    probe_out[start+1u]=vec4f(shape.previous,1.);
+    probe_out[start+2u]=vec4f(shape.normal,f32(shape.wrinkle));
+    probe_out[start+3u]=vec4f(morph_point(v,refs,index),1.);
+}
+"#;
+        let source = crate::gpu::shader_source::link(
+            &[include_str!("shaders/main.wgsl"), probe].join("\n"),
+            true,
+        );
+        let module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("indexed morph probe"),
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        let pipe = cs(&d, &module, "probe_morph");
+        let sparse = MorphSpan {
+            vertex: 7,
+            vertices: 65,
+            first: 0,
+            scales: vec![1.],
+            blocks: vec![],
+            ends: vec![7],
+        };
+        let dense = MorphSpan {
+            first: 7,
+            ends: vec![],
+            ..sparse.clone()
+        };
+        let mut rows = MorphRows {
+            rows: vec![],
+            capacity: 4,
+        };
+        for span in [&sparse, &dense] {
+            rows.append(span, &[0.75], &[-0.25], 42);
+        }
+        let mut deltas: Vec<MorphDelta> = vec![
+            bytemuck::cast([2u32, 0x80000001, 0x80000001]),
+            bytemuck::cast([6u32, 1, 0]),
+        ];
+        let mut all = [MorphDelta::default(); 65];
+        for (n, i) in [0, 31, 32, 63, 64].into_iter().enumerate() {
+            let p = if i == 31 {
+                Vec3::ZERO
+            } else {
+                Vec3::Y * (n + 1) as f32 * 0.125
+            };
+            all[i] = MorphDelta::pack(p, Vec3::X, 1.);
+            deltas.push(all[i]);
+        }
+        deltas.extend(all);
+        let mut bytes = bytemuck::cast_slice::<_, u8>(&rows.rows).to_vec();
+        bytes.extend_from_slice(bytemuck::cast_slice(&deltas));
+        let input = upload(&d, "shapes", B::STORAGE, &bytes);
+        let size = 65 * 2 * 4 * 16;
+        let output = empty(&d, "out", B::STORAGE | B::COPY_SRC, size);
+        let readback = empty(&d, "read", B::MAP_READ | B::COPY_DST, size);
+        let bindings = group(&d, &pipe, &[buf(26, &input), buf(70, &output)]);
+        let mut e = d.create_command_encoder(&Default::default());
+        dispatch(&mut e, "shapes", &pipe, &bindings, 65, 2, None);
+        e.copy_buffer_to_buffer(&output, 0, &readback, 0, size as u64);
+        q.submit([e.finish()]);
+        let raw = wait(Some(&d), mapped(&readback)).unwrap();
+        assert_eq!(raw[..size / 2], raw[size / 2..]);
+        for (i, row) in raw[..size / 2].chunks_exact(64).enumerate() {
+            let [now, prior, normal, depth]: [[f32; 4]; 4] = bytemuck::pod_read_unaligned(row);
+            assert_eq!(now, depth);
+            let y = all[i].displacement(1.).y;
+            assert!((now[1] - y * 0.75).abs() < 0.0001);
+            assert!((prior[1] + y * 0.25).abs() < 0.0001);
+            assert!((normal[0] - all[i].direction().x * 0.75).abs() < 0.0001);
+            assert_eq!(normal[3], 42.);
+        }
+    }
+
+    #[test]
     fn packed_blocks_keep_history_bounds_and_wrinkle_only_rows() {
         let low = MorphSpan {
             vertex: 3, vertices: 1, first: 0, scales: vec![1.; 3],
             blocks: vec![None, Some(0), None],
+            ends: vec![],
         };
         let high = MorphSpan {
             blocks: vec![Some(0), None, None],
@@ -192,7 +328,7 @@ mod tests {
 
     #[test]
     fn wrinkle_weights_ride_in_the_last_word_of_the_morph_header() {
-        let span = MorphSpan { vertex: 4, vertices: 2, first: 0, scales: vec![1.; 2], blocks: vec![] };
+        let span = MorphSpan { vertex: 4, vertices: 2, first: 0, scales: vec![1.; 2], blocks: vec![], ends: vec![] };
         let stream = Stream { deltas: vec![MorphDelta::default(); 4], ..Default::default() };
         let shapes = Shapes::new(&span, &stream, vec![[1., 0., 0., 0.5], [0., -1., 0., 0.5]]);
         // Half of the first and all of the second, clamped to one.

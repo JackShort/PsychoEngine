@@ -183,8 +183,7 @@ impl Tier {
         }
     }
     /// Bytes of streamed texture detail. The compact tiers have none: their
-    /// 256 arrays hold every material whole. The others start from Unreal's
-    /// `r.Streaming.PoolSize` at Medium, Epic and Cinematic.
+    /// 256 arrays hold every material whole.
     pub fn texture_pool(self) -> usize {
         (self.defaults().texture_pool_mib as usize) << 20
     }

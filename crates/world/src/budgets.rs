@@ -1,6 +1,6 @@
 //! Project-level authoritative budget overrides (`game.budgets`).
 //!
-//! Follows an Unreal-style **unconstrained by default** philosophy:
+//! Follows an **unconstrained by default** philosophy:
 //! - Omitting `game.budgets` imposes **no artificial caps** on entities,
 //!   physics bodies, SDK slots, receiving/changed actors, geometry vertices or
 //!   indices, particles, or asset/audio counts and sizes (bounded only by
@@ -112,8 +112,7 @@ pub enum RenderTier {
 pub const SUN_LAYERS: u64 = 5;
 
 /// Default shadow pool: the live sun layers and local light atlas at their
-/// full size, and one copy of each for casters that stand still. Unreal's
-/// virtual shadow map pool doubles for static pages in the same way.
+/// full size, and one copy of each for casters that stand still.
 pub const fn shadow_pool_mib(sun_edge: u32, atlas_edge: u32) -> u32 {
     let texels = SUN_LAYERS * (sun_edge as u64).pow(2) + (atlas_edge as u64).pow(2);
     (2 * 4 * texels).div_ceil(1 << 20) as u32
@@ -1129,7 +1128,6 @@ mod tests {
         assert_eq!(u.rendering.virtual_cache_mib, 512);
         assert_eq!(u.rendering.geometry_pool_mib, 1024);
         assert_eq!(u.rendering.gpu_budget_mib, 4096);
-        // Unreal's Epic and Cinematic texture pools.
         assert_eq!((d.rendering.texture_pool_mib, u.rendering.texture_pool_mib), (1000, 3000));
     }
 

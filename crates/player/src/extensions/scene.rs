@@ -106,8 +106,8 @@ impl Demand {
         self
     }
     /// Adds the attachment for light on skin to a world that holds any.
-    /// Every plugin signal at once leaves no room for it. Skin then scatters
-    /// on the surface alone, as it does at a distance.
+    /// Normals together with either ID signal leave no room for it. Skin then
+    /// scatters on the surface alone, as it does at a distance.
     pub fn with_skin(mut self, held: bool) -> Self {
         self.scatter = held && self.bytes() + 4 * self.feedback as usize + 8 <= SAMPLE_BYTES;
         self
@@ -126,9 +126,10 @@ impl Demand {
             && self.bytes() + 8 * self.scatter as usize + 4 * self.feedback as usize + 8 <= SAMPLE_BYTES;
         self
     }
-    /// Colour, motion and the plugin signals.
+    /// Colour, motion and the plugin signals. WebGPU counts eight bytes for
+    /// the four that a normal is stored in.
     fn bytes(&self) -> usize {
-        16 + 4 * (self.normals as usize + self.ids as usize + self.material_ids as usize)
+        16 + 8 * self.normals as usize + 4 * (self.ids as usize + self.material_ids as usize)
     }
 
     pub fn formats(&self) -> &'static [TextureFormat] {
@@ -352,6 +353,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// What WebGPU counts for one sample of these attachments.
+    fn cost(formats: &[TextureFormat]) -> usize {
+        formats.iter().fold(0, |sum: u32, f| {
+            sum.next_multiple_of(f.target_component_alignment().unwrap()) + f.target_pixel_byte_cost().unwrap()
+        }) as usize
+    }
+
     fn valid(code: &str) {
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let module = naga::front::wgsl::parse_str(code).unwrap_or_else(|e| panic!("{}", e.emit_to_string(code)));
@@ -367,11 +375,10 @@ mod tests {
             let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
             let wide = plain.with_skin(true);
             let fits = wide.scatter;
-            // Only every plugin signal at once crowds it out.
-            assert_eq!(fits, mask != 7);
+            // Normals together with either ID signal crowd it out.
+            assert_eq!(fits, mask & 1 == 0 || mask & 6 == 0, "{mask}");
             assert!(!plain.with_skin(false).scatter);
-            let bytes = |formats: &[TextureFormat]| formats.iter().map(|f| if *f == HDR { 8 } else { 4 }).sum::<usize>();
-            assert!(bytes(wide.formats()) <= SAMPLE_BYTES, "{mask}");
+            assert!(cost(wide.formats()) <= SAMPLE_BYTES, "{mask}");
             if fits {
                 // The plugin signals keep their places.
                 assert_eq!(wide.formats(), [plain.formats(), &[HDR]].concat(), "{mask}");
@@ -388,17 +395,16 @@ mod tests {
     #[test]
     fn tile_feedback_yields_to_signals_and_skin_and_links_a_valid_shader() {
         let source = super::super::graphics::forward(None, true, true, false);
-        let bytes = |formats: &[TextureFormat]| formats.iter().map(|f| if *f == HDR { 8 } else { 4 }).sum::<usize>();
         for mask in 0..16 {
             let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
             let skin = plain.with_skin(mask & 8 != 0);
             let wide = skin.with_feedback(true);
             let signals = (mask & 7usize).count_ones() as usize;
             // Feedback takes four bytes after the signals and skin light.
-            assert_eq!(wide.feedback, !(skin.scatter && signals >= 2), "{mask}");
+            assert_eq!(wide.feedback, cost(skin.formats()) + 4 <= SAMPLE_BYTES, "{mask}");
             assert_eq!(wide.scatter, skin.scatter, "{mask}");
             assert!(!skin.with_feedback(false).feedback);
-            assert!(bytes(wide.formats()) <= SAMPLE_BYTES, "{mask}");
+            assert!(cost(wide.formats()) <= SAMPLE_BYTES, "{mask}");
             // The plugin signals keep their places and skin light stays last.
             assert_eq!(wide.formats()[..plain.formats().len()], *plain.formats(), "{mask}");
             if wide.scatter {
@@ -417,21 +423,15 @@ mod tests {
     #[test]
     fn indirect_gbuf_fits_within_32_byte_sample_budget_and_links_valid_shader() {
         let source = super::super::graphics::forward(None, true, true, false);
-        let bytes = |formats: &[TextureFormat]| {
-            formats
-                .iter()
-                .map(|f| if matches!(f, TextureFormat::Rgba16Float | TextureFormat::Rgba16Uint) { 8 } else { 4 })
-                .sum::<usize>()
-        };
         for mask in 0..32 {
             let base = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() }
                 .with_skin(mask & 8 != 0)
                 .with_feedback(mask & 16 != 0);
             let wide = base.with_indirect(true);
-            let expected = bytes(base.formats()) + 8 <= SAMPLE_BYTES;
+            let expected = cost(base.formats()) + 8 <= SAMPLE_BYTES;
             assert_eq!(wide.indirect, expected, "mask={mask}");
             assert!(!base.with_indirect(false).indirect);
-            assert!(bytes(wide.formats()) <= SAMPLE_BYTES, "mask={mask}");
+            assert!(cost(wide.formats()) <= SAMPLE_BYTES, "mask={mask}");
             let linked = wide.link(source.clone());
             assert_eq!(linked.contains("o.indirect=indirect_packed;"), expected, "mask={mask}");
             if expected {

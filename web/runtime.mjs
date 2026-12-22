@@ -785,6 +785,16 @@ function stream(earlyOnly=false) {
      }).finally(()=>activeLoads--)
   }
 }
+// Maps load with the frames, which stop while the tab is hidden. The ones the
+// menu waits for go on loading here, at the loading screen's pace.
+let unseen
+function streamUnseen(request){
+  clearTimeout(unseen)
+  if(!request.on||suspended||!renderer)return
+  stream(true)
+  const {ready,total,failed=0}=earlyMaterials()
+  if(ready+failed<total)unseen=setTimeout(()=>self.onmessage({data:request}),33)
+}
 function state(all=false,listener) {
   lastHud = g.tick()
   const hud = JSON.parse(g.hud())
@@ -967,6 +977,7 @@ async function handle(data) {
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
+    case 'unseen': return streamUnseen(data)
     case 'acoustics':
       // Sound plays without occlusion if this cannot start.
       occlusion?.free()
