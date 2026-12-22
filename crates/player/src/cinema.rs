@@ -14,7 +14,19 @@ pub(super) struct Film {
     pose_bytes: usize,
 }
 
+/// The images a sample can come from: beauty, a debug pass and motion.
+fn channels(d: &Device, targets: &Targets, resolve: &ComputePipeline, sum: &Buffer, params: &Buffer) -> [BindGroup; 3] {
+    [targets.resolved(), &targets.color, &targets.motion].map(|image| {
+        group(d, resolve, &[tex(0, &image.view), buf(1, sum), buf(2, params)])
+    })
+}
+
 impl Film {
+    /// Read the new images once a level has replaced the render targets.
+    pub(super) fn rebind(&mut self, d: &Device, targets: &Targets) {
+        self.channels = channels(d, targets, &self.resolve, &self.sum, &self.params);
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.sum.size() as usize + 16 + self.pose_bytes
     }
@@ -90,9 +102,7 @@ impl Renderer {
             source: w::ShaderSource::Wgsl(include_str!("shaders/cinema.wgsl").into()),
         });
         let resolve = cs(d, &shader, "accumulate");
-        let channels = [self.targets.resolved(), &self.targets.color, &self.targets.motion].map(|image| {
-            group(d, &resolve, &[tex(0, &image.view), buf(1, &sum), buf(2, &params)])
-        });
+        let channels = channels(d, &self.targets, &resolve, &sum, &params);
         self.film = Some(Film{ sum, params, resolve, channels, poses: Vec::new(), pose_bytes: 0 });
         Ok(())
     }

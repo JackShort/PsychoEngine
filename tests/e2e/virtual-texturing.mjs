@@ -440,7 +440,7 @@ function probe(){
   const handle=self.onmessage
   self.onmessage=e=>{
     if(e.data.op!=='virtual')return handle(e)
-    postMessage({type:'virtual',report:JSON.parse(renderer.report()).virtualTexture,transfer:virtualPages.report(),decoder:!!decoder})
+    postMessage({type:'virtual',report:JSON.parse(renderer.report()).virtualTexture,transfer:virtualPages.report(),decoder:decoders.length>0})
   }
 }
 async function play({build,camera}){
