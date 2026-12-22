@@ -281,6 +281,41 @@ return {
 - **Interpolation:** Numeric (`scalar`, `vec2`, `vec3`, `vec4`) and `color` overrides interpolate smoothly between 60 Hz simulation ticks (`color` interpolates in linear RGB); `surface` bindings snap cleanly on tick boundaries.
 - **Clearing:** Pass `null` for an individual parameter name to revert it to its authored default; pass `null` for an entire slot under `actors.<id>.materials` to clear that slot's override.
 
+### Zero-commit preview sweeps (`candidate.materialParams` & `candidate.materialInstances`)
+
+Iterate on material look-dev in `render.capture` or `render.sweep` without committing project revisions, re-cooking meshes/textures, or recompiling WGSL shaders by passing `candidate.materialParams` and/or `candidate.materialInstances`:
+
+- **`candidate.materialParams`** (up to 64 materials, up to 16 params each): overrides declared parameter values on existing `MaterialInstance`s or Master `Material` defaults temporarily in the private preview worker. Every override is validated against the master's `ParamSpec` (type, `min`/`max`, and cooked `"surface"` asset existence).
+- **`candidate.materialInstances`** (up to 64 instances): overlays data fields on an existing `MaterialInstance` (`color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `shading`, `baseSurface`, `blend`, `cutoff`, `twoSided`, `unlit`, and key-by-key `params` where `null` clears an override back to the parent default; `parent` cannot change), or defines a temporary preview instance by supplying `parent` referencing an existing Master `Material`. WGSL fields (`surface`, `mask`, `functions`) are not accepted in preview candidates so every trial stays on the zero-compile `ReloadTier::Materials` uniform-only fast path.
+
+```js
+const { render } = studio()
+
+// Sweep patina intensity and instance properties with zero commits and zero shader recompiles
+const variants = [0.15, 0.5, 0.9]
+const shots = []
+for (const patina of variants) {
+  const cap = await render.capture({
+    camera: "hero_cam",
+    resolution: [640, 360],
+    candidate: {
+      materialParams: {
+        weathered_bronze: { noise_scale: 2.4 },
+        aged_statue_bronze: { patina_amount: patina }
+      },
+      materialInstances: {
+        aged_statue_bronze: {
+          roughness: 0.35 + patina * 0.45,
+          params: { patina_color: null } // revert patina_color to parent default
+        }
+      }
+    }
+  })
+  shots.push({ patina, image: cap.image.id, candidate: cap.candidate })
+}
+return { shots }
+```
+
 ## WGSL authoring contract
 
 ### Input, output, and `oe_surface(p)`

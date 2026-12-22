@@ -228,6 +228,70 @@ fn prop_ancestors(p: &Project) -> BTreeSet<&str> {
     ids
 }
 
+/// Returns `(cooked_materials, materials)`:
+/// - `cooked_materials` hashes inputs that affect cooked `.mat` files and `scenery.json`
+///   (`surface` assets, terrain/level surface slots, plugin material bindings, and the set
+///   of surface asset IDs referenced by `materials` / `material_instances`).
+/// - `materials` additionally includes `p.materials`, `p.material_instances`, and
+///   `p.material_functions` so pure `MaterialAsset` / `MaterialInstance` param or WGSL
+///   edits skip `levels::cook` (`cook_key` unchanged -> `cooked == false`) while
+///   invalidating `ComponentHashes.materials` for warm `ReloadTier::Materials` updates.
+pub(super) fn materials_hashes(p: &Project) -> Result<(String, String)> {
+    let host = p.game.play.as_ref();
+    let level_cfg = world::levels::config(p);
+    let surface_assets: BTreeMap<_, _> = p
+        .assets
+        .iter()
+        .filter(|(_, a)| a.format == "surface")
+        .map(|(id, a)| (id.as_str(), (&a.digest, a.bytes, &a.settings)))
+        .collect();
+    let level_surfaces: BTreeMap<_, _> = level_cfg
+        .map(|c| {
+            c.scenes
+                .iter()
+                .map(|(name, level)| {
+                    (
+                        name.as_str(),
+                        level.terrain.as_ref().and_then(|t| t.surfaces.as_ref()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let plugin_material_bindings: Vec<_> = host
+        .map(|h| {
+            h.plugins
+                .iter()
+                .filter_map(|(pid, module)| {
+                    let graph = module.manifest.gpu.as_ref()?;
+                    let layers: Vec<_> = graph
+                        .passes
+                        .iter()
+                        .flat_map(|pass| &pass.bindings)
+                        .filter_map(|b| world::extension_gpu::material(&b.resource))
+                        .collect();
+                    (!layers.is_empty()).then_some((pid.as_str(), layers))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let referenced_material_surfaces = world::materials::referenced_surfaces_in_project(p);
+    let cooked_materials = sha_json(&(
+        &surface_assets,
+        &p.game.terrain().surfaces,
+        &level_surfaces,
+        &plugin_material_bindings,
+        &referenced_material_surfaces,
+    ))?;
+    let materials = sha_json(&(
+        &cooked_materials,
+        &p.materials,
+        &p.material_instances,
+        &p.material_functions,
+    ))?;
+    Ok((cooked_materials, materials))
+}
+
 /// Compute separate deterministic SHA-256 component hashes for incremental preview
 /// caching and warm worker resource diffing.
 pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
@@ -352,52 +416,9 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
         .collect();
     let visuals = sha_json(&(&geom_budget, &visual_entities, &visual_assets))?;
 
-    // 3. Materials: surface materials + detail textures + terrain surface slots + plugin material bindings.
-    let surface_assets: BTreeMap<_, _> = p
-        .assets
-        .iter()
-        .filter(|(_, a)| a.format == "surface")
-        .map(|(id, a)| (id.as_str(), (&a.digest, a.bytes, &a.settings)))
-        .collect();
-    let level_surfaces: BTreeMap<_, _> = level_cfg
-        .map(|c| {
-            c.scenes
-                .iter()
-                .map(|(name, level)| {
-                    (
-                        name.as_str(),
-                        level.terrain.as_ref().and_then(|t| t.surfaces.as_ref()),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let plugin_material_bindings: Vec<_> = host
-        .map(|h| {
-            h.plugins
-                .iter()
-                .filter_map(|(pid, module)| {
-                    let graph = module.manifest.gpu.as_ref()?;
-                    let layers: Vec<_> = graph
-                        .passes
-                        .iter()
-                        .flat_map(|pass| &pass.bindings)
-                        .filter_map(|b| world::extension_gpu::material(&b.resource))
-                        .collect();
-                    (!layers.is_empty()).then_some((pid.as_str(), layers))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let materials = sha_json(&(
-        &surface_assets,
-        &p.game.terrain().surfaces,
-        &level_surfaces,
-        &plugin_material_bindings,
-        &p.materials,
-        &p.material_instances,
-        &p.material_functions,
-    ))?;
+    // 3. Materials: separate cooked `.mat`/`scenery.json` inputs from live
+    // MaterialAsset / MaterialInstance / MaterialFunction data stored in world.json.
+    let (cooked_materials, materials) = materials_hashes(p)?;
 
     // 4. Sky: environment.sky + per-level sky + referenced sky asset digests.
     let mut sky_asset_ids = BTreeSet::new();
@@ -493,7 +514,7 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
         planar,
         &fixed_scenery,
         &visuals,
-        &materials,
+        &cooked_materials,
         &sky,
         &cell_audio_names,
     ));
@@ -1084,4 +1105,210 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
     }
 
     Ok(prepared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{assets, materials, surfaces};
+    use ::image::{Rgba, RgbaImage};
+    use world::materials::ParamValue;
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn empty(tag: &str) -> Result<Self> {
+            let id = store::token(&rusqlite::Connection::open_in_memory()?, tag)?;
+            let dir = std::env::temp_dir().join(id);
+            fs::create_dir(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_session(db: &Db) -> Result<Session> {
+        let grants = ["read", "stage", "commit", "execute"].map(String::from);
+        let opened = db.new_session("ada", &json!({"branch":"main","key":"open/main"}), &grants)?;
+        db.session("ada", opened.text("session")?)
+    }
+
+    fn add_surface_asset(root: &Path, p: &mut Project, id: &str, slot: u32, rgba: [u8; 4]) -> Result<()> {
+        let maps = surfaces::Maps {
+            color: Some(RgbaImage::from_pixel(16, 16, Rgba(rgba))),
+            ..Default::default()
+        };
+        let bytes = maps.encode(slot, art::material::MODEL, &json!({}))?;
+        let digest = world::digest(&bytes);
+        assets::persist(root, &digest, &bytes)?;
+        p.assets.insert(
+            id.into(),
+            world::Asset {
+                digest: digest.clone(),
+                format: "surface".into(),
+                source: assets::source_name(&digest, "surface"),
+                license: "MIT".into(),
+                author: "test".into(),
+                distribute: true,
+                bytes: bytes.len(),
+                settings: json!({"slot": slot, "flags": art::material::MODEL}),
+            },
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn material_instance_edit_skips_cook_and_updates_materials_hash() -> Result<()> {
+        let mut p = project::template("blank")?;
+        let tmp = TempDirGuard::empty("stage_mat_zero_cook")?;
+        add_surface_asset(&tmp.0, &mut p, "stone_tex", 0, [160, 145, 130, 255])?;
+        materials::edit(
+            &mut p,
+            "material.set",
+            &json!({
+                "id": "weathered_bronze",
+                "material": {
+                    "baseSurface": "stone_tex",
+                    "roughness": 0.4,
+                    "metallic": 0.9,
+                    "params": {
+                        "patina_amount": {"kind": "scalar", "default": 0.35, "min": 0.0, "max": 1.0},
+                        "patina_color": {"kind": "color", "default": "#3d7a68"}
+                    },
+                    "surface": "var o = oe_surface(p);\no.base = mix(o.base, params.patina_color, params.patina_amount);\nreturn o;"
+                }
+            }),
+        )?;
+        materials::edit(
+            &mut p,
+            "material.instance",
+            &json!({
+                "id": "aged_bronze",
+                "instance": {
+                    "parent": "weathered_bronze",
+                    "roughness": 0.55,
+                    "params": { "patina_amount": 0.7 }
+                }
+            }),
+        )?;
+        p.scene.entities.push(world::Entity {
+            id: "plinth".into(),
+            name: "Plinth".into(),
+            parent: None,
+            tags: vec![],
+            components: world::Components {
+                transform: world::Transform::at(0.0, 0.5, 0.0),
+                visual: Some(world::Visual {
+                    kind: "box".into(),
+                    material: Some("aged_bronze".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        });
+        project::write(&tmp.0, &p)?;
+
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+
+        let first = prepare(&db, &s, &s.head)?;
+        assert!(first.cooked, "initial stage must cook scenery and surfaces");
+        assert!(!first.exact_hit);
+
+        // 1. Tweaking a MaterialInstance parameter and scalar override must NOT recook!
+        let edit_inst = db.edit(
+            &s,
+            "material.instance",
+            &json!({"base": s.head, "key": "tweak-inst-param"}),
+            |proj| {
+                let inst = proj.material_instances.get_mut("aged_bronze").unwrap();
+                inst.roughness = Some(0.85);
+                inst.params
+                    .insert("patina_amount".into(), ParamValue::Scalar(0.25));
+                Ok(json!({}))
+            },
+        )?;
+        let rev_inst = edit_inst.text("revision")?.to_string();
+        let s = db.session("ada", &s.id)?;
+        let second = prepare(&db, &s, &rev_inst)?;
+
+        assert!(
+            !second.cooked,
+            "tweaking MaterialInstance params must skip levels::cook (zero mesh/texture recook)"
+        );
+        assert!(!second.exact_hit);
+        assert_eq!(second.hashes.cook_key, first.hashes.cook_key);
+        assert_ne!(
+            second.hashes.materials, first.hashes.materials,
+            "hashes.materials must change so preview worker classifies ReloadTier::Materials"
+        );
+        assert_ne!(second.world_sha, first.world_sha);
+        assert_eq!(second.orders_sha, first.orders_sha);
+        assert_eq!(second.hashes.fixed_scenery, first.hashes.fixed_scenery);
+        assert_eq!(second.hashes.visuals, first.hashes.visuals);
+        assert_eq!(second.hashes.sky, first.hashes.sky);
+        assert_eq!(second.hashes.gpu_graph, first.hashes.gpu_graph);
+
+        let cooked_world: Project = project::cooked_world(&second.dir)?;
+        assert_eq!(
+            cooked_world.material_instances["aged_bronze"].params["patina_amount"],
+            ParamValue::Scalar(0.25)
+        );
+        assert_eq!(
+            cooked_world.material_instances["aged_bronze"].roughness,
+            Some(0.85)
+        );
+
+        // 2. Editing a MaterialAsset WGSL surface body (without changing surface asset refs)
+        // also skips mesh/texture recook while invalidating hashes.materials.
+        let edit_wgsl = db.edit(
+            &s,
+            "material.set",
+            &json!({"base": rev_inst, "key": "tweak-master-wgsl"}),
+            |proj| {
+                let mat = proj.materials.get_mut("weathered_bronze").unwrap();
+                mat.surface = Some(
+                    "var o = oe_surface(p);\no.base = mix(o.base, params.patina_color, params.patina_amount * 0.5);\nreturn o;"
+                        .into(),
+                );
+                Ok(json!({}))
+            },
+        )?;
+        let rev_wgsl = edit_wgsl.text("revision")?.to_string();
+        let s = db.session("ada", &s.id)?;
+        let third = prepare(&db, &s, &rev_wgsl)?;
+        assert!(!third.cooked, "WGSL edit must not recook meshes or .mat files");
+        assert_eq!(third.hashes.cook_key, first.hashes.cook_key);
+        assert_ne!(third.hashes.materials, second.hashes.materials);
+        assert_ne!(third.world_sha, second.world_sha);
+        assert_eq!(third.hashes.fixed_scenery, first.hashes.fixed_scenery);
+        assert_eq!(third.hashes.visuals, first.hashes.visuals);
+        assert_eq!(third.hashes.sky, first.hashes.sky);
+        assert_eq!(third.hashes.gpu_graph, first.hashes.gpu_graph);
+
+        // 3. Adding and referencing a new surface asset MUST invalidate cook_key and recook.
+        let edit_surf = db.edit(
+            &s,
+            "material.instance",
+            &json!({"base": rev_wgsl, "key": "add-new-surface"}),
+            |proj| {
+                add_surface_asset(&tmp.0, proj, "moss_tex", 1, [60, 120, 70, 255])?;
+                proj.material_instances
+                    .get_mut("aged_bronze")
+                    .unwrap()
+                    .base_surface = Some("moss_tex".into());
+                Ok(json!({}))
+            },
+        )?;
+        let rev_surf = edit_surf.text("revision")?.to_string();
+        let s = db.session("ada", &s.id)?;
+        let fourth = prepare(&db, &s, &rev_surf)?;
+        assert!(fourth.cooked, "new surface asset must trigger cook");
+        assert_ne!(fourth.hashes.cook_key, first.hashes.cook_key);
+        assert_ne!(fourth.hashes.materials, third.hashes.materials);
+
+        Ok(())
+    }
 }

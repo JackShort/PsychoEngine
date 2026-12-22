@@ -45,7 +45,8 @@ pub const GUIDE: &str = concat!(
     "Assignment & Runtime Animation:\n",
     "- Paint any Visual primitive, mesh or model via Visual.material or per-slot Visual.materials.<slot>, geometry.generate appearance.material, geometry.interior SurfaceStyle, geometry.instance, geometry.pcg, and terrain.configure surfaces.\n",
     "- Bind imported glTF/FBX/OBJ/USD/MetaHuman model slots via settings.materials.<slot>.material (preserved across mergeStatic rebuilds) or top-level settings.material.\n",
-    "- Animate parameters at 60 Hz from Psychoscript via actors.<id>.materialParams and per-slot actors.<id>.materials.<slot>.params, and hot-reload live shader or uniform edits with runtime.preflight and runtime.apply (no restart required). See docs/materials.md."
+    "- Animate parameters at 60 Hz from Psychoscript via actors.<id>.materialParams and per-slot actors.<id>.materials.<slot>.params, and hot-reload live shader or uniform edits with runtime.preflight and runtime.apply (no restart required). See docs/materials.md.\n",
+    "- Sweep material look-dev variations with zero commits and zero shader recompiles via render.capture / render.sweep candidate:{materialParams:{...}, materialInstances:{...}} (data/parameter overrides only; see docs/custom-materials.md)."
 );
 
 pub fn presets(a: &Value) -> Result<Value> {

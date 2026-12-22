@@ -804,11 +804,16 @@ fn produce_with(
         &format!(".engine/work/{}", store::token(&db.sql, "preview")?),
     )?);
     store::private_dir(&scratch.0)?;
-    let candidate = trial::prepare(db, &rev, &dir, &build, &scratch.0, a)?;
+    let (candidate, candidate_materials_hash) =
+        trial::prepare_with_materials(db, &rev, &dir, &build, &scratch.0, a)?;
+    let mut effective_hashes = base_hashes;
+    if let Some(mat_hash) = candidate_materials_hash {
+        effective_hashes.materials = mat_hash;
+    }
     let effective_world = candidate.opt("world").unwrap_or(&base_world_sha);
     let effective_orders = candidate.opt("code").unwrap_or(&base_orders_sha);
     let fingerprints = stage::fingerprints_json(
-        &base_hashes,
+        &effective_hashes,
         &profile,
         effective_world,
         effective_orders,
@@ -1734,6 +1739,143 @@ mod tests {
         assert_ne!(fp1["world"], fp2["world"]);
         assert_eq!(fp2["world"], out2["candidate"]["world"]);
         assert_eq!(fp2["orders"], out2["candidate"]["code"]);
+
+        let closed = dispatch(&db, &s, "render.close", &json!({}))?;
+        assert_eq!(closed["closed"], true);
+        worker.join().unwrap();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn produce_with_candidate_material_params_updates_materials_fingerprint_only() -> Result<()> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let mut p = project::template("blank")?;
+        crate::materials::edit(
+            &mut p,
+            "material.set",
+            &json!({
+                "id": "bronze",
+                "material": {
+                    "roughness": 0.4,
+                    "params": {
+                        "patina": {"kind": "scalar", "default": 0.3, "min": 0.0, "max": 1.0}
+                    },
+                    "surface": "var o = oe_surface(p);\no.roughness = params.patina;\nreturn o;"
+                }
+            }),
+        )?;
+        crate::materials::edit(
+            &mut p,
+            "material.instance",
+            &json!({
+                "id": "bronze_aged",
+                "instance": {
+                    "parent": "bronze",
+                    "params": { "patina": 0.6 }
+                }
+            }),
+        )?;
+        let tmp = TempProject::new("preview_cand_mat_fp", &p)?;
+        let db = Db::open(&tmp.0, "ada")?;
+        let s = open_session(&db)?;
+        ensure_worker_tables(&db.sql)?;
+
+        let key = store::token(&db.sql, "mat_fp_worker")?;
+        let sock_dir = crate::browser::ipc::directory(&key);
+        store::private_dir(&sock_dir)?;
+        let _sock_guard = Scratch(sock_dir.clone());
+        let listener = UnixListener::bind(sock_dir.join("gpu"))?;
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let req_bg = Arc::clone(&requests);
+
+        let worker = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let mut writer = stream;
+                if msg["close"] == true {
+                    let _ = writeln!(&mut writer, r#"{{"closed":true}}"#);
+                    break;
+                }
+                let work = PathBuf::from(msg["work"].as_str().unwrap());
+                let png = pack::png_bytes(&::image::RgbaImage::new(1, 1)).unwrap();
+                fs::write(work.join("image.png"), &png).unwrap();
+                fs::write(work.join("thumb.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+                req_bg.lock().unwrap().push(msg);
+                let reply = json!({
+                    "warm": true,
+                    "loaded": false,
+                    "reloaded": true,
+                    "frames": 1,
+                    "fps": 24,
+                    "tick": 0,
+                    "digest": "0000",
+                    "warmup": 16,
+                    "lenses": [{"eye": [0, 8, 16], "target": [0, 1, 0], "fov": 52, "roll": 0}],
+                    "resolution": [640, 360]
+                });
+                let _ = writeln!(&mut writer, "{reply}");
+            }
+        });
+
+        db.sql.execute(
+            "insert into preview_workers(session, backend, channel) values(?,?,?)",
+            params![s.id, "native", key],
+        )?;
+        let resolved = ResolvedBackend {
+            backend: Backend::Native,
+            player_bin: Some(PathBuf::from("/unused")),
+            fallback: None,
+        };
+
+        let out1 = produce_with(
+            &db,
+            &s,
+            "render.capture",
+            &json!({"requestKey": "mcap-1", "resolution": [640, 360]}),
+            resolved.clone(),
+            &mut |_| Ok(()),
+        )?;
+        let stage_id = out1["build"].as_str().unwrap().to_owned();
+        let out2 = produce_with(
+            &db,
+            &s,
+            "render.capture",
+            &json!({
+                "requestKey": "mcap-2",
+                "build": stage_id,
+                "resolution": [640, 360],
+                "candidate": {
+                    "materialParams": { "bronze_aged": { "patina": 0.9 } }
+                }
+            }),
+            resolved,
+            &mut |_| Ok(()),
+        )?;
+        assert_eq!(out2["candidate"]["materialParams"], json!(["bronze_aged"]));
+        assert_eq!(out2["candidate"]["committed"], false);
+
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        let fp1 = &seen[0]["fingerprints"];
+        let fp2 = &seen[1]["fingerprints"];
+        assert_ne!(
+            fp1["materials"], fp2["materials"],
+            "candidate materialParams must update fingerprints.materials for ReloadTier::Materials"
+        );
+        assert_eq!(fp1["fixedScenery"], fp2["fixedScenery"]);
+        assert_eq!(fp1["visuals"], fp2["visuals"]);
+        assert_eq!(fp1["sky"], fp2["sky"]);
+        assert_eq!(fp1["gpuGraph"], fp2["gpuGraph"]);
+        assert_ne!(fp1["world"], fp2["world"]);
+        assert_eq!(fp1["orders"], fp2["orders"]);
 
         let closed = dispatch(&db, &s, "render.close", &json!({}))?;
         assert_eq!(closed["closed"], true);

@@ -337,6 +337,40 @@ fn strip_dynamic_world(world: &Value) -> Value {
     copy
 }
 
+/// SHA-256 digest of `world.json`'s authored material definitions
+/// (`materials`, `materialInstances`, `materialFunctions`).
+fn world_materials_sha(world_val: &Value) -> String {
+    sha256_hex(
+        json!({
+            "materials": world_val["materials"],
+            "materialInstances": world_val["materialInstances"],
+            "materialFunctions": world_val["materialFunctions"],
+        })
+        .to_string()
+        .as_bytes(),
+    )
+}
+
+/// SHA-256 digest of the cooked `.mat` texture set (`scenery.json`'s `materials`
+/// manifest plus all `materials/*` file digests in the sealed bundle).
+fn cooked_materials_fingerprint(store: &BuildStore, scenery_val: &Value) -> String {
+    let mat_files: BTreeMap<&str, Option<String>> = store
+        .bundle
+        .files()
+        .keys()
+        .filter(|k| k.starts_with("materials/") || k.contains("/materials/"))
+        .map(|k| (k.as_str(), store.sha256(k)))
+        .collect();
+    sha256_hex(
+        json!({
+            "manifest": scenery_val["materials"],
+            "files": mat_files,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+}
+
 /// Parse optional `req["fingerprints"]` (accepting both snake_case and camelCase)
 /// or derive identical SHA-256 fingerprints directly from the sealed bundle.
 #[allow(clippy::too_many_arguments)]
@@ -399,13 +433,24 @@ fn resolve_fingerprints(
         Some(s) => sha256_hex(format!("{s}:{world_struct_sha}").as_bytes()),
         None => derived.fixed_scenery,
     };
+    // Combine supplied `materials` (which covers the base stage's surface cook
+    // inputs) with `world.json`'s authored materials/instances/functions so
+    // candidate `world.json` overrides (e.g. `materialInstances` / `materialParams`
+    // sweeps) still classify as `ReloadTier::Materials` instead of `ReloadTier::Game`
+    // or `ReloadTier::Scene`.
+    let world_materials = world_materials_sha(world_val);
+    let supplied_materials = supplied.get("materials").and_then(Value::as_str);
+    let materials = match supplied_materials {
+        Some(s) => sha256_hex(format!("{s}:{world_materials}").as_bytes()),
+        None => derived.materials,
+    };
     Fingerprints {
         profile: pick("profile", "profile", derived.profile),
         renderer: pick("renderer", "renderer", derived.renderer),
         gpu_graph: pick("gpu_graph", "gpuGraph", derived.gpu_graph),
         fixed_scenery,
         visuals: pick("visuals", "visuals", derived.visuals),
-        materials: pick("materials", "materials", derived.materials),
+        materials,
         sky: pick("sky", "sky", derived.sky),
         world: pick("world", "world", derived.world),
         orders: pick("orders", "orders", derived.orders),
@@ -946,10 +991,25 @@ impl PreviewSession {
                 ReloadTier::Game
             }
             ReloadTier::Materials if !planar => {
-                let coarse = read_optional(&store, "materials/coarse.mat")?;
+                // When only `world.json`'s `materials`/`materialInstances`/`materialFunctions`
+                // changed (and cooked `.mat` files + `scenery["materials"]` are identical),
+                // skip re-reading `coarse.mat`, keep resident GPU textures + `virtual_cache`
+                // warm, and let `replace_materials_now` take the zero-texture-upload fast path.
+                let textures_unchanged = {
+                    let active = self.active.as_ref().expect("warm active");
+                    active.level_prefix.is_empty()
+                        && cooked_materials_fingerprint(&active.store, &active.scenery)
+                            == cooked_materials_fingerprint(&store, &scenery_val)
+                };
+                let coarse = if textures_unchanged {
+                    None
+                } else {
+                    read_optional(&store, "materials/coarse.mat")?
+                };
                 let active = self.active.as_mut().expect("warm active");
                 if active.fingerprints.world != next_fp.world
                     || active.fingerprints.orders != next_fp.orders
+                    || active.world != world_val
                 {
                     let nav_tiles = read_nav_tiles(&store)?;
                     let game = Game::with_navigation(&world_text, &orders_bytes, &nav_tiles)?;
@@ -972,17 +1032,19 @@ impl PreviewSession {
                     Ok(_) => {
                         active.scenery = scenery_val;
                         active.store = store;
-                        active.virtual_cache.clear();
-                        let r = active.view.spatial_mut().expect("spatial");
-                        upload_fine_materials(
-                            r,
-                            &active.store,
-                            &active.scenery,
-                            &active.level_prefix,
-                            compact,
-                            cancelled,
-                            progress,
-                        )?;
+                        if !textures_unchanged {
+                            active.virtual_cache.clear();
+                            let r = active.view.spatial_mut().expect("spatial");
+                            upload_fine_materials(
+                                r,
+                                &active.store,
+                                &active.scenery,
+                                &active.level_prefix,
+                                compact,
+                                cancelled,
+                                progress,
+                            )?;
+                        }
                         active.fingerprints = next_fp;
                         ReloadTier::Materials
                     }
@@ -2508,5 +2570,313 @@ mod tests {
         let mut d = b.clone();
         d["scene"]["entities"][1]["components"]["Light"]["lumens"] = json!(1200);
         assert_ne!(strip_dynamic_world(&a), strip_dynamic_world(&d));
+
+        // Authoring materials, materialInstances, and materialFunctions must never alter
+        // the structural world hash -> fixed_scenery stays untouched.
+        let mut e = a.clone();
+        e["materials"] = json!({
+            "glow": {
+                "roughness": 0.25,
+                "surface": "var o = oe_surface(p); o.base = params.tint; return o;"
+            }
+        });
+        e["materialInstances"] = json!({
+            "glow_a": {"parent": "glow", "params": {"tint": "#0044ff"}}
+        });
+        e["materialFunctions"] = json!({
+            "pulse": {"params": [], "returns": "f32", "body": "return 0.5;"}
+        });
+        assert_eq!(strip_dynamic_world(&a), strip_dynamic_world(&e));
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "pe_preview_session_{tag}_{}_{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_sealed_bundle(dir: &Path, world: &Value, scenery: &Value, coarse: &[u8]) -> String {
+        let world_bytes = serde_json::to_vec(world).unwrap();
+        let scenery_bytes = serde_json::to_vec(scenery).unwrap();
+        let orders_bytes = b"PSBC_TEST".to_vec();
+        let foundation_bytes = b"FOUNDATION_TEST".to_vec();
+
+        fs::create_dir_all(dir.join("scenery")).unwrap();
+        fs::create_dir_all(dir.join("materials")).unwrap();
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("world.json", world_bytes),
+            ("orders.psbc", orders_bytes),
+            ("scenery.json", scenery_bytes),
+            ("scenery/foundation.mesh", foundation_bytes),
+            ("materials/coarse.mat", coarse.to_vec()),
+        ];
+        let mut manifest_files = Map::new();
+        for (name, bytes) in &files {
+            fs::write(dir.join(name), bytes).unwrap();
+            manifest_files.insert(
+                (*name).into(),
+                json!({
+                    "bytes": bytes.len(),
+                    "sha256": sha256_hex(bytes),
+                }),
+            );
+        }
+        let manifest = json!({
+            "schema": 1,
+            "build": "stage-test",
+            "renderer": "spatial",
+            "files": manifest_files,
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        fs::write(dir.join("manifest.json"), &manifest_bytes).unwrap();
+        sha256_hex(&manifest_bytes)
+    }
+
+    fn resolve_for_bundle(
+        dir: &Path,
+        seal: &str,
+        supplied_fp: Option<Value>,
+        candidate_world: Option<&Value>,
+        work_dir: Option<&Path>,
+    ) -> (Fingerprints, String) {
+        let mut req = json!({
+            "dir": dir.to_string_lossy(),
+            "build": "stage-test",
+            "seal": seal,
+        });
+        if let Some(fp) = supplied_fp {
+            req["fingerprints"] = fp;
+        }
+        if let (Some(cw), Some(work)) = (candidate_world, work_dir) {
+            let cw_bytes = serde_json::to_vec(cw).unwrap();
+            let orders_bytes = fs::read(dir.join("orders.psbc")).unwrap();
+            fs::write(work.join("world.json"), &cw_bytes).unwrap();
+            fs::write(work.join("orders.psbc"), &orders_bytes).unwrap();
+            req["work"] = json!(work.to_string_lossy());
+            req["candidate"] = json!({
+                "parent": seal,
+                "world": sha256_hex(&cw_bytes),
+                "code": sha256_hex(&orders_bytes),
+            });
+        }
+        let store = BuildStore::open(&req).unwrap();
+        let world_bytes = store.read("world.json").unwrap();
+        let orders_bytes = store.read("orders.psbc").unwrap();
+        let world_val: Value = serde_json::from_slice(&world_bytes).unwrap();
+        let scenery_val: Value = serde_json::from_str(&store.text("scenery.json").unwrap()).unwrap();
+        let foundation_bytes = store.read("scenery/foundation.mesh").unwrap();
+        let cooked_sha = cooked_materials_fingerprint(&store, &scenery_val);
+        let fp = resolve_fingerprints(
+            &req,
+            &store,
+            &world_bytes,
+            &orders_bytes,
+            &world_val,
+            &scenery_val,
+            &foundation_bytes,
+            false,
+            1280,
+            720,
+        );
+        (fp, cooked_sha)
+    }
+
+    #[test]
+    fn material_instance_and_asset_edits_classify_as_materials_tier_with_and_without_supplied_fingerprints() {
+        let base_world = json!({
+            "game": {
+                "id": "mat-demo",
+                "scene": "yard",
+                "seed": 1,
+                "environment": {"exposure": 1.0, "sky": {"asset": "noon"}}
+            },
+            "materials": {
+                "glow": {
+                    "roughness": 0.4,
+                    "params": {
+                        "tint": {"kind": "color", "default": "#ff2244"}
+                    },
+                    "surface": "var o = oe_surface(p); o.base = params.tint; return o;"
+                }
+            },
+            "materialInstances": {
+                "glow_a": {
+                    "parent": "glow",
+                    "params": {"tint": "#00ff00"}
+                }
+            },
+            "materialFunctions": {
+                "boost": {"params": [], "returns": "f32", "body": "return 1.0;"}
+            },
+            "scene": {
+                "entities": [
+                    {"id": "box", "components": {"Transform": {"translation": [0, 0, 0]}, "Box": {}}}
+                ]
+            }
+        });
+        let scenery = json!({
+            "version": 1,
+            "materials": [{"slot": 0, "id": "stone", "digest": "a".repeat(64), "flags": 0}],
+            "pages": [],
+            "visuals": {"models": [], "slots": []},
+            "actors": []
+        });
+        let coarse = b"MAT1_COALESCE_FIXTURE";
+
+        // --- Part A: Derived fingerprints (no req["fingerprints"] supplied) ---
+        let base_dir = TempDir::new("mat_base");
+        let base_seal = write_sealed_bundle(&base_dir.0, &base_world, &scenery, coarse);
+        let (fp_base, cooked_base) = resolve_for_bundle(&base_dir.0, &base_seal, None, None, None);
+
+        // 1. Tweaking a MaterialInstance parameter -> ReloadTier::Materials;
+        //    fixed_scenery, visuals, sky, gpu_graph, and cooked texture fingerprint stay identical.
+        let mut inst_world = base_world.clone();
+        inst_world["materialInstances"]["glow_a"]["params"]["tint"] = json!("#0044ff");
+        let inst_dir = TempDir::new("mat_inst");
+        let inst_seal = write_sealed_bundle(&inst_dir.0, &inst_world, &scenery, coarse);
+        let (fp_inst, cooked_inst) = resolve_for_bundle(&inst_dir.0, &inst_seal, None, None, None);
+        assert_eq!(
+            classify_reload(Some(&fp_base), &fp_inst),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_base.fixed_scenery, fp_inst.fixed_scenery);
+        assert_eq!(fp_base.visuals, fp_inst.visuals);
+        assert_eq!(fp_base.sky, fp_inst.sky);
+        assert_eq!(fp_base.gpu_graph, fp_inst.gpu_graph);
+        assert_ne!(fp_base.materials, fp_inst.materials);
+        assert_eq!(cooked_base, cooked_inst);
+
+        // 2. Tweaking a MaterialAsset scalar -> ReloadTier::Materials (NOT Scene or Full).
+        let mut scalar_world = base_world.clone();
+        scalar_world["materials"]["glow"]["roughness"] = json!(0.85);
+        let scalar_dir = TempDir::new("mat_scalar");
+        let scalar_seal = write_sealed_bundle(&scalar_dir.0, &scalar_world, &scenery, coarse);
+        let (fp_scalar, _) = resolve_for_bundle(&scalar_dir.0, &scalar_seal, None, None, None);
+        assert_eq!(
+            classify_reload(Some(&fp_base), &fp_scalar),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_base.fixed_scenery, fp_scalar.fixed_scenery);
+        assert_eq!(fp_base.gpu_graph, fp_scalar.gpu_graph);
+
+        // 3. Tweaking a Master Material WGSL source -> ReloadTier::Materials (NOT Scene or Full).
+        let mut wgsl_world = base_world.clone();
+        wgsl_world["materials"]["glow"]["surface"] =
+            json!("var o = oe_surface(p); o.base = params.tint * 0.5; return o;");
+        let wgsl_dir = TempDir::new("mat_wgsl");
+        let wgsl_seal = write_sealed_bundle(&wgsl_dir.0, &wgsl_world, &scenery, coarse);
+        let (fp_wgsl, _) = resolve_for_bundle(&wgsl_dir.0, &wgsl_seal, None, None, None);
+        assert_eq!(
+            classify_reload(Some(&fp_base), &fp_wgsl),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_base.fixed_scenery, fp_wgsl.fixed_scenery);
+        assert_eq!(fp_base.visuals, fp_wgsl.visuals);
+        assert_eq!(fp_base.sky, fp_wgsl.sky);
+        assert_eq!(fp_base.gpu_graph, fp_wgsl.gpu_graph);
+
+        // --- Part B: Supplied stage.rs fingerprints + candidate world.json overrides ---
+        let base_world_sha = sha256_hex(&serde_json::to_vec(&base_world).unwrap());
+        let orders_sha = sha256_hex(b"PSBC_TEST");
+        let supplied_for_world = |w: &Value| {
+            let w_sha = sha256_hex(&serde_json::to_vec(w).unwrap());
+            json!({
+                "profile": "standard",
+                "gpuGraph": "stage-gpu-1",
+                "fixedScenery": "stage-fixed-1",
+                "visuals": "stage-vis-1",
+                // Base stage's materials hash stays pinned during candidate trials!
+                "materials": "stage-mat-1",
+                "sky": "stage-sky-1",
+                "world": w_sha,
+                "orders": orders_sha,
+                "width": 1280,
+                "height": 720,
+            })
+        };
+        let supplied_base = json!({
+            "profile": "standard",
+            "gpuGraph": "stage-gpu-1",
+            "fixedScenery": "stage-fixed-1",
+            "visuals": "stage-vis-1",
+            "materials": "stage-mat-1",
+            "sky": "stage-sky-1",
+            "world": base_world_sha,
+            "orders": orders_sha,
+            "width": 1280,
+            "height": 720,
+        });
+        let (fp_sup_base, _) =
+            resolve_for_bundle(&base_dir.0, &base_seal, Some(supplied_base), None, None);
+
+        // 4. Candidate MaterialInstance param override with pinned base stage fingerprints
+        //    MUST classify as ReloadTier::Materials (NOT ReloadTier::Game or ReloadTier::Scene).
+        let work_inst = TempDir::new("work_inst");
+        let (fp_sup_inst, cooked_sup_inst) = resolve_for_bundle(
+            &base_dir.0,
+            &base_seal,
+            Some(supplied_for_world(&inst_world)),
+            Some(&inst_world),
+            Some(&work_inst.0),
+        );
+        assert_eq!(
+            classify_reload(Some(&fp_sup_base), &fp_sup_inst),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_sup_base.fixed_scenery, fp_sup_inst.fixed_scenery);
+        assert_eq!(fp_sup_base.visuals, fp_sup_inst.visuals);
+        assert_eq!(fp_sup_base.sky, fp_sup_inst.sky);
+        assert_eq!(fp_sup_base.gpu_graph, fp_sup_inst.gpu_graph);
+        assert_ne!(fp_sup_base.materials, fp_sup_inst.materials);
+        assert_eq!(cooked_base, cooked_sup_inst);
+
+        // 5. Candidate MaterialAsset WGSL override with pinned base stage fingerprints
+        //    MUST classify as ReloadTier::Materials (NOT Scene or Full).
+        let work_wgsl = TempDir::new("work_wgsl");
+        let (fp_sup_wgsl, _) = resolve_for_bundle(
+            &base_dir.0,
+            &base_seal,
+            Some(supplied_for_world(&wgsl_world)),
+            Some(&wgsl_world),
+            Some(&work_wgsl.0),
+        );
+        assert_eq!(
+            classify_reload(Some(&fp_sup_base), &fp_sup_wgsl),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_sup_base.fixed_scenery, fp_sup_wgsl.fixed_scenery);
+        assert_eq!(fp_sup_base.gpu_graph, fp_sup_wgsl.gpu_graph);
+
+        // 6. Control: candidate exposure-only override keeps ReloadTier::Game (not Materials).
+        let mut exp_world = base_world.clone();
+        exp_world["game"]["environment"]["exposure"] = json!(1.75);
+        let work_exp = TempDir::new("work_exp");
+        let (fp_sup_exp, _) = resolve_for_bundle(
+            &base_dir.0,
+            &base_seal,
+            Some(supplied_for_world(&exp_world)),
+            Some(&exp_world),
+            Some(&work_exp.0),
+        );
+        assert_eq!(
+            classify_reload(Some(&fp_sup_base), &fp_sup_exp),
+            ReloadPlan { tier: ReloadTier::Game, resize: false }
+        );
+        assert_eq!(fp_sup_base.materials, fp_sup_exp.materials);
     }
 }
