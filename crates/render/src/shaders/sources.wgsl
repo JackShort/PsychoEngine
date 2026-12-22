@@ -208,7 +208,10 @@ fn lamp_soft(view:LampView,q:vec3f,n:vec3f,origin:vec3f,ndc:vec2f,d:f32,radius:f
         let z=textureLoad(local_depth,vec2i(at*side),0,0);
         if z<lamp_clip_depth(view,t){near+=lamp_linear(view,z);found+=1.;}
     }
-    if found==0.{return 1.;}
+    // A small blocker can stand between the taps, as in sun_soft.
+    if found==0.{
+        return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,lamp_clip_depth(view,d));
+    }
     if found==f32(search){return 0.;}
     let blocker=near/found;
     // Penumbra radius at the receiver in metres, then in clip units.
