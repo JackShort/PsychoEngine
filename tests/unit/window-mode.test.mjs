@@ -80,7 +80,7 @@ test('the worker applies choices on connect, changes only requested targets, and
   const block=(a,b)=>runtime.slice(runtime.indexOf(a),runtime.indexOf(b,runtime.indexOf(a)))
   const calls=[],ctx={
     output:{},g:{},scenery:{},base:null,humans:null,horses:null,manifest:{renderer:'spatial'},
-    reduced:()=>false,fixedProducts:true,connectOptions(){},loadGeneration:1,nextGeneration:()=>1,
+    reduced:()=>false,fixedProducts:true,connectOptions(){},pipelineBatch(){},loadGeneration:1,nextGeneration:()=>1,
     held:new Set(),failed:new Set(),interfacePack:null,skyMap:null,coarseMaterials:null,
     queueMaterials(){},discardArm(){},width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,
     renderer:null,antiAliasing:'fxaa',
