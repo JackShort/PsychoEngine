@@ -7,9 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 const KIND: &str = "local-network-game";
+/// Packages sealed before this file existed do not have it.
+const PIPELINES: &str = "pipelines.mjs";
 const SHELL: &[(&str, &str)] = &[
     ("network.mjs", "network.mjs"),
     ("network-render.mjs", "network-render.mjs"),
+    (PIPELINES, PIPELINES),
     ("network/session.mjs", "network-session.mjs"),
     ("network/controls.mjs", "network-controls.mjs"),
     ("network/effects.mjs", "network-effects.mjs"),
@@ -134,7 +137,7 @@ fn catalog(path: &Path, seal: &str) -> Result<Value> {
     for name in CORE
         .iter()
         .copied()
-        .chain(SHELL.iter().map(|(_, name)| *name))
+        .chain(SHELL.iter().map(|(_, name)| *name).filter(|name| *name != PIPELINES))
         .chain(["interface.pui", "input.mjs", "audio.mjs"])
     {
         ensure!(files.contains_key(name), "network package missing {name}");
@@ -399,13 +402,12 @@ impl Media {
                 ("text/javascript", fs::read(web.join("network.mjs"))?.into()),
             );
             if presentation {
-                public.insert(
-                    "network-render.mjs".into(),
-                    (
-                        "text/javascript",
-                        fs::read(web.join("network-render.mjs"))?.into(),
-                    ),
-                );
+                for name in ["network-render.mjs", PIPELINES] {
+                    public.insert(
+                        name.into(),
+                        ("text/javascript", fs::read(web.join(name))?.into()),
+                    );
+                }
             }
             let page = r#"<!doctype html><meta charset="utf-8"><title>Local simulation peer</title><link rel="license" href="./THIRD-PARTY-NOTICES.txt"><link rel="icon" href="data:,">"#;
             public.insert("".into(), ("text/html", Arc::from(page.as_bytes())));

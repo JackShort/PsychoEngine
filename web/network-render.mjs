@@ -1,6 +1,7 @@
 // One optional local presentation for an invited peer. Only NetworkPeer
 // advances simulation time. Asset loading can hold a frame, never a host tick.
 import * as Player from './player.js'
+import {compileLater,pipelineBatch} from './pipelines.mjs'
 
 const extent=(value,fallback)=>{
   const size=value??fallback
@@ -56,6 +57,7 @@ export class NetworkView{
   #compact
   #detail=[]
   #detailBusy=false
+  #completing=false
   #detailMissing=[]
   #get
   #levels=null
@@ -83,7 +85,7 @@ export class NetworkView{
       portable?get('interface.pui'):null])
     if(typeof canvas.transferControlToOffscreen==='function')canvas=canvas.transferControlToOffscreen()
     const gpu=planar?await Player.PlanarRenderer.connect(canvas,compact,width,height):
-      await Player.Renderer.connect(canvas,peer.game,b.graph,b.base,compact,width,height,scale,undefined,resolveWidth,resolveHeight)
+      await Player.Renderer.connect(canvas,peer.game,b.graph,b.base,compact,width,height,scale,undefined,resolveWidth,resolveHeight,undefined,pipelineBatch())
     try{
       if(ui)gpu.interface_load(ui)
       if(b){
@@ -208,6 +210,11 @@ export class NetworkView{
     this.#feedback=null
     if(ui)this.#renderer.interface_frame(JSON.stringify(ui))
     if(!this.#renderer.draw(actor,JSON.stringify(opts)))return false
+    if(!this.#completing){
+      const owner=this.#renderer
+      this.#completing=true
+      compileLater(owner,()=>owner===this.#renderer).catch(e=>console.warn('Later pipelines:',e))
+    }
     if(this.#hasInterface){
       const packet=this.#renderer.interface_feedback()
       if(packet)this.#feedback=JSON.parse(packet)

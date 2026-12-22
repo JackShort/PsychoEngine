@@ -1,5 +1,5 @@
 // One local player per worker. No socket or authoring transport.
-let Renderer, PlanarRenderer
+let Renderer, PlanarRenderer, pipelineBatch, compileLater, completing=null
 let fixedProducts=true
 
 const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, transfer)
@@ -362,42 +362,6 @@ async function navigate(mutate,beforeCommit){
   if(timeline){g.sequence_clear();timeline=null}
   changed()
 }
-// Compile the renderer's startup pipelines together. Created one at a time,
-// they compile in sequence whenever the system's shader cache cannot help.
-// The renderer builds twice: the first pass starts every compilation, and the
-// second receives the results in the same order. A pipeline that failed is
-// created the ordinary way, so its error reaches the renderer as before.
-function pipelineBatch(proto=self.GPUDevice?.prototype){
-  const calls=['createRenderPipeline','createComputePipeline']
-  if(!calls.every(call=>proto?.[call+'Async']))return
-  const own=calls.map(call=>proto[call]),jobs=[],waiting=new Set()
-  const install=make=>calls.forEach((call,i)=>{proto[call]=make(call,own[i])})
-  const finish=()=>install((call,create)=>create)
-  let done=[]
-  return {
-    collect(){
-      install(call=>function(desc){
-        const job={label:desc.label}
-        waiting.add(job)
-        jobs.push(this[call+'Async'](desc).then(pipeline=>({call,label:desc.label,pipeline}),()=>null)
-          .finally(()=>waiting.delete(job)))
-        return {}
-      })
-    },
-    async compile(){finish();done=await Promise.all(jobs)},
-    replay(){
-      let next=0
-      install((call,create)=>function(desc){
-        const job=done[next++]
-        return job?.call===call&&job.label===desc.label?job.pipeline:create.call(this,desc)
-      })
-    },
-    finish,
-    // How many are compiled, of how many, and the names of the others.
-    progress:()=>({ready:jobs.length-waiting.size,total:jobs.length,waiting:[...waiting].map(job=>job.label)}),
-    again:()=>pipelineBatch(proto)
-  }
-}
 // The device of the newest connection: `lost` says why it stopped, and `since`
 // when. Null until there is a device.
 let graphics=null
@@ -635,12 +599,13 @@ async function start(data) {
   // Verify its bytes against this build just like every other asset.
   const pending = fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
-  const [res, bindings, {LevelStream,CellFeed}] = await Promise.all([
-    fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs')
+  const [res, bindings, {LevelStream,CellFeed}, pipelines] = await Promise.all([
+    fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs')
   ])
   const {initSync,Game}=bindings
   Renderer=bindings.Renderer
   PlanarRenderer=bindings.PlanarRenderer
+  ;({pipelineBatch,compileLater}=pipelines)
   CameraController=bindings.CameraController
   SoundProbe=bindings.SoundProbe
   if (!res.ok) throw Error('The game manifest is missing.')
@@ -1037,6 +1002,11 @@ async function render(data) {
   const feedback=interfacePack?renderer.interface_feedback():null
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
+  // The first frame waited only for the pipelines this world draws with.
+  if(completing!==renderer&&renderer.laterPipeline&&renderer.frame_number()>2){
+    const owner=completing=renderer
+    compileLater(owner,()=>owner===renderer).catch(e=>console.warn('Later pipelines:',e))
+  }
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),

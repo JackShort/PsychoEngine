@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
+import {pipelineBatch} from '../../web/pipelines.mjs'
 
 // Exercise the worker's real queue in isolation without requiring a GPU.
 const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
@@ -98,12 +99,12 @@ test('renumbering import slots preserves priority and stable ties',()=>{
 })
 test('connection and device recovery query the new coarse map before dispatch',async()=>{
   const materials=[{slot:19,flags:3},{slot:81,flags:16},{slot:7,flags:32,detailEdge:1024}]
-  const begin=runtime.indexOf('function pipelineBatch(')
+  const begin=runtime.indexOf('let graphics=null')
   assert(begin>=0&&begin<start)
   for(const quality of ['compact','mobile','standard']){
     const connected=[]
     const context={
-      self:{},quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
+      self:{},pipelineBatch:()=>undefined,quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
       output:{},g:{},base:null,coarseMaterials:{19:64,81:256,7:64},
       width:640,height:360,resolveWidth:undefined,resolveHeight:undefined,scale:1,renderer:null,interfacePack:null,skyMap:null,
@@ -152,8 +153,6 @@ test('only a Standard world with a matching base requests a background, includin
   }
 })
 test('startup pipelines compile together and come back in creation order',async()=>{
-  const begin=runtime.indexOf('function pipelineBatch('),end=runtime.indexOf('async function connect()')
-  const batchFor=vm.runInNewContext(runtime.slice(begin,end)+';pipelineBatch',{self:{}})
   const pending=[],sync=[]
   const proto={
     createRenderPipeline(d){sync.push(d.label);return 'sync '+d.label},
@@ -165,7 +164,7 @@ test('startup pipelines compile together and come back in creation order',async(
     assert.deepEqual([proto.createRenderPipeline,proto.createComputePipeline],own)
   const device=Object.create(proto),build=()=>[device.createRenderPipeline({label:'sky'}),
     device.createComputePipeline({label:'cull'}),device.createRenderPipeline({label:'bad'})]
-  const batch=batchFor(proto)
+  const batch=pipelineBatch(proto)
   batch.collect()
   build()
   // Every compilation starts before any has finished, none of them in sequence.
@@ -195,15 +194,15 @@ test('startup pipelines compile together and come back in creation order',async(
   assert.equal(device.createRenderPipeline({label:'view'}),'view ready')
   later.finish()
   // Without asynchronous creation the renderer builds as before.
-  assert.equal(batchFor({createRenderPipeline(){},createComputePipeline(){}}),undefined)
+  assert.equal(pipelineBatch({createRenderPipeline(){},createComputePipeline(){}}),undefined)
 })
 test('a renderer that loses its device ends its own attempt before another starts',async()=>{
-  const begin=runtime.indexOf('function pipelineBatch(')
+  const begin=runtime.indexOf('let graphics=null')
   let tick,clock=0,stopped=0
   const sent=[],warned=[]
   const make=connect=>{
     const context={
-      self:{},quality:'standard',rendererOptions:undefined,manifest:{},scenery:{},opened:false,output:{},g:{},now:()=>clock,
+      self:{},pipelineBatch:()=>undefined,quality:'standard',rendererOptions:undefined,manifest:{},scenery:{},opened:false,output:{},g:{},now:()=>clock,
       send:(type,data)=>sent.push({type,...data}),console:{warn:text=>warned.push(text)},message:e=>String(e?.message||e),
       setTimeout,setInterval:f=>{tick=f;return 1},clearInterval(){stopped++},Renderer:{connect},
       base:0,width:1,height:1,scale:1,fixedProducts:true,resolveWidth:0,resolveHeight:0,reduced:()=>false,connectOptions:()=>undefined

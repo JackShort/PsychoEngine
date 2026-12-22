@@ -1,0 +1,49 @@
+// Compile the renderer's startup pipelines together. Created one at a time,
+// they compile in sequence whenever the system's shader cache cannot help.
+// The renderer builds twice: the first pass starts every compilation, and the
+// second receives the results in the same order. A pipeline that failed is
+// created the ordinary way, so its error reaches the renderer as before.
+export function pipelineBatch(proto=globalThis.GPUDevice?.prototype){
+  const calls=['createRenderPipeline','createComputePipeline']
+  if(!calls.every(call=>proto?.[call+'Async']))return
+  const own=calls.map(call=>proto[call]),jobs=[],waiting=new Set()
+  const install=make=>calls.forEach((call,i)=>{proto[call]=make(call,own[i])})
+  const finish=()=>install((call,create)=>create)
+  let done=[]
+  return {
+    collect(){
+      install(call=>function(desc){
+        const job={label:desc.label}
+        waiting.add(job)
+        jobs.push(this[call+'Async'](desc).then(pipeline=>({call,label:desc.label,pipeline}),()=>null)
+          .finally(()=>waiting.delete(job)))
+        return {}
+      })
+    },
+    async compile(){finish();done=await Promise.all(jobs)},
+    replay(){
+      let next=0
+      install((call,create)=>function(desc){
+        const job=done[next++]
+        return job?.call===call&&job.label===desc.label?job.pipeline:create.call(this,desc)
+      })
+    },
+    finish,
+    // How many are compiled, of how many, and the names of the others.
+    progress:()=>({ready:jobs.length-waiting.size,total:jobs.length,waiting:[...waiting].map(job=>job.label)}),
+    again:()=>pipelineBatch(proto)
+  }
+}
+
+// Compile what the game opened without, one pipeline at a time, while it runs.
+// `current` tells whether this renderer is still in use.
+export async function compileLater(renderer,current){
+  for(;;){
+    const kind=renderer.laterPipeline(),batch=pipelineBatch()
+    if(kind===undefined||!batch)return
+    try{batch.collect();renderer.createPipeline(kind)}finally{batch.finish()}
+    await batch.compile()
+    if(!current())return
+    try{batch.replay();renderer.admitPipeline(kind)}finally{batch.finish()}
+  }
+}

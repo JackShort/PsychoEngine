@@ -339,6 +339,7 @@ pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
         "web/audio.mjs",
         "web/audio-graphs.mjs",
         "web/materials.mjs",
+        "web/pipelines.mjs",
         "tests/runtime/harness.mjs",
         "tests/runtime/cinema-runtime.mjs",
         "tests/runtime/cinema-worker.mjs",

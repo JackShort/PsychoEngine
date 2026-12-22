@@ -1,5 +1,6 @@
 // No animation callback, wall-clock scheduling or screen capture.
 import init,* as player from './player.js'
+import {pipelineBatch} from './pipelines.mjs'
 const {Game,Renderer}=player
 let g,r,settings,scene,wasm,tiles,settled,host
 // Tell the worker that a step has finished, never that one has begun or been
@@ -121,7 +122,7 @@ export async function start(config,onVerified){
   g=files?.['navigation.tiles']?Game.with_navigation(world,orders,await read('navigation.tiles')):new Game(world,orders)
   const canvas=new OffscreenCanvas(width,height)
   r=await Renderer.connect(canvas,g,meta,base,false,width,height,1,
-    undefined,undefined,undefined,'{"wholeTextures":true}')
+    undefined,undefined,undefined,'{"wholeTextures":true}',pipelineBatch())
   tiles=window.tileStream(r,decodePage,read,{whole:true,served:finished,limit:256*1024*1024})
   settled=host=undefined
   await catalog()

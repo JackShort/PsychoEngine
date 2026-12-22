@@ -4,6 +4,7 @@ import path from 'node:path'
 import {randomBytes} from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
+import {pipelineBatch} from '../../web/pipelines.mjs'
 export {delay}
 export const types={'.html':'text/html; charset=utf-8','.txt':'text/plain; charset=utf-8','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript','.json':'application/json','.wasm':'application/wasm','.svg':'image/svg+xml','.woff2':'font/woff2','.png':'image/png','.ico':'image/x-icon'}
 export async function serve(root, {fixture=false,gzip=true,brotli=true,cache=false,link=null}={}){
@@ -95,6 +96,8 @@ export async function openGPU({headless=true,args=[],browserName='chromium'}={})
   const defaultGpu=/^(1|true|yes|on)$/i.test(process.env.DEFAULT_GPU||'')
   const flags=browserName==='chromium'&&!defaultGpu&&(process.env.CHROMIUM||process.platform==='linux')?
     ['--enable-unsafe-webgpu',
+     // Chromium rounds GPU times to 100 us, which a fast card's passes stay under.
+     '--disable-dawn-features=timestamp_quantization',
      ...(process.platform==='darwin'?['--use-angle=metal']:
          process.platform==='linux'?['--enable-features=Vulkan','--use-gl=angle','--use-angle=vulkan']:[]),
      '--ignore-gpu-blocklist']:[]
@@ -267,7 +270,8 @@ export function installInterface(){
 export async function initFixture(page,config){
   await page.evaluate(installTiles)
   await page.evaluate(installInterface)
-  return page.evaluate(async({compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false})=>{
+  // A fixture page has only the renderer's files, so it gets the function's text.
+  return page.evaluate(async({batchSource,compact,scale=1,width,height,fixedProducts=false,client='client',content='demo',options,previewRanges=false,wholeTextures=false})=>{
     const canvas=document.querySelector('canvas')
     const adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})
     if(!adapter)throw Error('No WebGPU adapter')
@@ -305,7 +309,8 @@ export async function initFixture(page,config){
     // A capture waits for its textures, so it keeps them whole like a film. A
     // player without this method has no pool that could refuse one.
     if(wholeTextures&&Renderer.prototype.materialGoals)options={...options,wholeTextures:true}
-    const r=await Renderer.connect(surface,g,meta,base,compact,width,height,scale,fixedProducts,undefined,undefined,options&&JSON.stringify(options))
+    const r=await Renderer.connect(surface,g,meta,base,compact,width,height,scale,fixedProducts,undefined,undefined,options&&JSON.stringify(options),
+      Function('return '+batchSource)()())
     if(JSON.parse(world).game.environment.sky?.asset)r.sky(await fetchItem('world.sky'))
     const loadBackground=async data=>{
       const bytes=prepare_background(data)
@@ -339,7 +344,7 @@ export async function initFixture(page,config){
     const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
     Object.assign(window,{r,g,wasm,fetchItem,draw,load,loadBackground,serveTiles,settleTiles,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
-  },config)
+  },{...config,batchSource:pipelineBatch.toString()})
 }
 export async function fixture(callback,{width=1200,height=760,compact=false,scale=1,fixedProducts=false,root='target',content='demo',client='client',options}={}){
  const server=await serve(root,{fixture:true})
